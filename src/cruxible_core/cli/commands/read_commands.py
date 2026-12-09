@@ -1271,7 +1271,14 @@ def next_work(
         if access_profile_path is None
         else _read_model(access_profile_path, CoverageAccessProfile).model_dump(mode="json")
     )
-    workspace_observation = _observe_next_workspace_fn()(Path(workspace_root))
+    from cruxible_client.authoring.workspace import (
+        observe_next_workspace as _default_observe_next_workspace,
+    )
+
+    observe_fn = _observe_next_workspace_fn()
+    workspace_observation = (
+        None if observe_fn is _default_observe_next_workspace else observe_fn(Path(workspace_root))
+    )
 
     def _next_at_scanned_coordinate(
         client: CruxibleClient, instance_id: str

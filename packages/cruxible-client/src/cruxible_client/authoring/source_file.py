@@ -456,8 +456,14 @@ def read_governed_sources(
             list_kwargs["cited_only"] = True
         page = client.list_sources(instance_id, **list_kwargs)
         page_oid = getattr(page, "git_oid", None)
-        if pinned_at is None and isinstance(page_oid, str) and page_oid:
-            pinned_at = page_oid
+        if pinned_at is None:
+            if isinstance(page_oid, str) and page_oid:
+                pinned_at = page_oid
+        elif page_oid != pinned_at:
+            raise SourceFileError(
+                "cruxible.source_file.coordinate_skew",
+                f"Governed source listing shifted coordinate from {pinned_at} to {page_oid!r}.",
+            )
         if coordinate is None:
             coordinate = AcceptedCoordinate(
                 git_oid=page_oid if isinstance(page_oid, str) and page_oid else "0" * 40,

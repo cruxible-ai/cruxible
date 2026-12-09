@@ -7432,11 +7432,18 @@ class Cruxible:
             expiring_within = Duration.days(count=7)
         requested_coordinate = self._read_at()
         access_profile = self._access_profile.model_dump()
+        from cruxible_client.authoring import workspace as _ws_mod
+
+        workspace_observation = (
+            None
+            if observe_next_workspace is _ws_mod.observe_next_workspace
+            else observe_next_workspace(self._workspace_root)
+        )
         observation, scanned_coordinate = observe_next_workspace_with_coverage(
             self._client,
             self._instance_id,
             self._workspace_root,
-            observation=observe_next_workspace(self._workspace_root),
+            observation=workspace_observation,
             coordinate=requested_coordinate,
             access_profile=access_profile,
             # Only procedure-projection-only workspaces need a separate head

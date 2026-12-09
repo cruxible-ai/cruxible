@@ -2410,12 +2410,10 @@ def observe_next_workspace_with_coverage(
                             reg = SourceRegistration.model_validate(
                                 entry.source.model_dump(mode="json")
                             )
-                            if (
-                                reg.source_id in only_set
-                                and reg.lifecycle.state == "live"
-                                and isinstance(reg.spec, WorkspaceSourceSpec)
-                            ):
-                                governed[reg.source_id] = reg
+                            if reg.source_id in only_set and reg.lifecycle.state == "live":
+                                governed_resolved_ids.add(reg.source_id)
+                                if isinstance(reg.spec, WorkspaceSourceSpec):
+                                    governed[reg.source_id] = reg
                 else:
                     for sid in ordered_ids:
                         call_kwargs = {
@@ -2439,10 +2437,10 @@ def observe_next_workspace_with_coverage(
                         reg = SourceRegistration.model_validate(
                             page.items[0].source.model_dump(mode="json")
                         )
-                        if reg.lifecycle.state == "live" and isinstance(
-                            reg.spec, WorkspaceSourceSpec
-                        ):
-                            governed[sid] = reg
+                        if reg.lifecycle.state == "live":
+                            governed_resolved_ids.add(sid)
+                            if isinstance(reg.spec, WorkspaceSourceSpec):
+                                governed[sid] = reg
             else:
                 _coord, governed = read_governed_sources(
                     cast(Any, client),

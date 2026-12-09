@@ -1798,40 +1798,359 @@ def test_unregistered_cited_ids_excludes_retired_claims_and_stays_flat_with_unre
         )
         assert res.status == "accepted", res
 
+    from tests.test_scale._counters import counting, trace_sqlite
+
     def _measure_steps() -> tuple[int, int]:
         coord = instance.accepted_coordinate()
-        unreg_steps = 0
-        reg_steps = 0
+        # Warm the projection cache before measuring the read queries.
+        assert list_unregistered_cited_source_ids(instance, coord) == ()
+        with counting(tmp_path) as win_unreg:
+            assert list_unregistered_cited_source_ids(instance, coord) == ()
+        with counting(tmp_path) as win_reg:
+            rows, _ = list_registered_sources(
+                instance, coord, source_class="workspace", cited_only=True
+            )
+            assert rows == ()
+        return win_unreg.counts["sql_vm_steps"], win_reg.counts["sql_vm_steps"]
 
-        def _count_unreg() -> int:
-            nonlocal unreg_steps
-            unreg_steps += 1
-            return 0
+    with trace_sqlite(tmp_path):
+        _add_self_captures(0, 12)
+        unreg_12, reg_12 = _measure_steps()
+        assert unreg_12 > 0 and reg_12 > 0, (unreg_12, reg_12)
+        _add_self_captures(12, 120)
+        unreg_132, reg_132 = _measure_steps()
+        assert unreg_132 == unreg_12, (unreg_12, unreg_132)
+        assert reg_132 == reg_12, (reg_12, reg_132)
 
-        def _count_reg() -> int:
-            nonlocal reg_steps
-            reg_steps += 1
-            return 0
 
-        with instance.bind_accepted_projection(coord) as proj:
-            proj.typed.connection.set_progress_handler(_count_unreg, 1)
-            try:
-                assert list_unregistered_cited_source_ids(instance, coord) == ()
-            finally:
-                proj.typed.connection.set_progress_handler(None, 0)
-            proj.typed.connection.set_progress_handler(_count_reg, 1)
-            try:
-                rows, _ = list_registered_sources(
-                    instance, coord, source_class="workspace", cited_only=True
+def test_cli_sdk_skip_retired_v1_file_mixed_page_oid_and_reclassified_remote_scope(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Cover CLI/SDK retired-file upload avoidance, multi-page OID skew, and remote scope."""
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from click.testing import CliRunner
+
+    from cruxible_client import Cruxible
+    from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+    from cruxible_client.contracts.projection import AcceptedCoordinate
+    from cruxible_client.contracts.sources import (
+        RemoteSourceSpec,
+        SourceListItem,
+        SourceListResponse,
+        WorkspaceSourceSpec,
+    )
+    from cruxible_client.contracts.write import (
+        RetireChange,
+        SetChange,
+        WriteRequest,
+        WriteSourceRegistration,
+    )
+    from cruxible_core.cli.main import cli
+    from cruxible_core.service.discovery.coverage import service_resolve_playbill_coverage
+    from cruxible_core.service.discovery.next import (
+        NextRequest,
+        NextWorkspaceObservation,
+        service_playbill_next,
+    )
+    from cruxible_core.service.discovery.source_reads import (
+        list_registered_sources,
+        list_unregistered_cited_source_ids,
+        source_by_id,
+    )
+    from cruxible_core.service.read_refusals import resolve_read_coordinate
+
+    eval_time = datetime.now(UTC)
+    inst_dir = tmp_path / "inst"
+    inst_dir.mkdir()
+    instance, keys = _seed_family_admitting_world(inst_dir)
+
+    ws_dir = tmp_path / "ws"
+    (ws_dir / ".cruxible").mkdir(parents=True)
+    (ws_dir / "docs").mkdir(parents=True)
+    legacy_bytes = b"elevenbytes"
+    ws_b_bytes = b"beta existing file\n"
+    (ws_dir / "docs" / "legacy.md").write_bytes(legacy_bytes)
+    (ws_dir / "docs" / "b.md").write_bytes(ws_b_bytes)
+    (ws_dir / ".cruxible" / "files.yaml").write_text(
+        "format: cruxible-sources-v1\n"
+        "sources:\n"
+        "  legacy-a:\n"
+        "    class: workspace\n"
+        "    path: docs/legacy.md\n"
+        "  ws-b:\n"
+        "    class: workspace\n"
+        "    path: docs/b.md\n"
+    )
+
+    # 1. Cite legacy-a then retire the only Claim citing it; leave its 11-byte file in v1 catalog.
+    out = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            changes=(
+                SetChange(
+                    subject=f"{KIND}/leg1",
+                    field="title",
+                    value="L",
+                    evidence=_whole_file_obs("legacy-a", legacy_bytes),
+                ),
+            ),
+            because="seed legacy-a",
+        ),
+        caller=_caller(keys),
+    )
+    assert out.status == "accepted", out
+    ret = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            changes=(RetireChange(target=f"{KIND}/leg1#title"),),
+            because="retire legacy-a claim",
+        ),
+        caller=_caller(keys),
+    )
+    assert ret.status == "accepted", ret
+
+    coverage_uploads: list[str] = []
+
+    class LiveClient:
+        def head(self, _instance_id: str, *, at: Any = None) -> Any:
+            coord = resolve_read_coordinate(instance, at=at)
+            return SimpleNamespace(coordinate=AcceptedCoordinate.from_internal(coord))
+
+        def whoami(self, _instance_id: str) -> Any:
+            coord = instance.accepted_coordinate()
+            return SimpleNamespace(coordinate=AcceptedCoordinate.from_internal(coord))
+
+        def list_sources(
+            self,
+            _instance_id: str,
+            *,
+            source_class: Any = None,
+            include_retired: bool = False,
+            cited_only: bool = False,
+            source_id: str | None = None,
+            source_ids: Any = None,
+            after: str | None = None,
+            limit: int = 200,
+            at: str | None = None,
+        ) -> SourceListResponse:
+            coord = resolve_read_coordinate(instance, at=at)
+            if source_id is not None:
+                found = source_by_id(
+                    instance,
+                    coord,
+                    source_id=source_id,
+                    source_class=source_class,
+                    include_retired=include_retired,
                 )
-                assert rows == ()
-            finally:
-                proj.typed.connection.set_progress_handler(None, 0)
-        return unreg_steps, reg_steps
+                items = (
+                    (SourceListItem(source=found[0], artifact_digest=found[1]),)
+                    if found is not None
+                    else ()
+                )
+                return SourceListResponse(git_oid=coord.git_oid, items=items)
+            rows, next_cursor = list_registered_sources(
+                instance,
+                coord,
+                source_class=source_class,
+                include_retired=include_retired,
+                cited_only=cited_only,
+                after=after,
+                limit=limit,
+            )
+            unregistered = (
+                list_unregistered_cited_source_ids(instance, coord)
+                if cited_only and after is None and source_class in (None, "workspace")
+                else ()
+            )
+            return SourceListResponse(
+                git_oid=coord.git_oid,
+                items=tuple(
+                    SourceListItem(source=src, artifact_digest=digest) for src, digest in rows
+                ),
+                next_cursor=next_cursor,
+                unregistered_cited_ids=unregistered,
+            )
 
-    _add_self_captures(0, 12)
-    unreg_12, reg_12 = _measure_steps()
-    _add_self_captures(12, 120)
-    unreg_132, reg_132 = _measure_steps()
-    assert unreg_132 == unreg_12, (unreg_12, unreg_132)
-    assert reg_132 == reg_12, (reg_12, reg_132)
+        def resolve_coverage(self, _instance_id: str, **kwargs: Any) -> Any:
+            from cruxible_core.coverage.adapter import WorkingSourceObservation
+
+            coverage_uploads.extend(
+                str(item["source"]["identity"]) for item in kwargs["observations"]
+            )
+            obs = [WorkingSourceObservation.model_validate(item) for item in kwargs["observations"]]
+            req_at = kwargs.get("at")
+            at_oid = req_at.git_oid if hasattr(req_at, "git_oid") else None
+            at_coord = (
+                AcceptedCoordinate.from_internal(resolve_read_coordinate(instance, at=at_oid))
+                if at_oid is not None
+                else None
+            )
+            result = service_resolve_playbill_coverage(
+                instance,
+                instance_id="inst_test",
+                observations=obs,
+                at=at_coord,
+                only_observed_sources=bool(kwargs.get("only_observed_sources", False)),
+            )
+            return SimpleNamespace(
+                coordinate=result.at,
+                result=result.model_dump(mode="json"),
+                observation_receipt=None,
+            )
+
+        def next(self, _instance_id: str, **kwargs: Any) -> Any:
+            req_at = kwargs.get("at")
+            at_oid = req_at.git_oid if hasattr(req_at, "git_oid") else req_at
+            at_coord = (
+                AcceptedCoordinate.from_internal(resolve_read_coordinate(instance, at=at_oid))
+                if at_oid is not None
+                else None
+            )
+            return service_playbill_next(
+                instance,
+                request=NextRequest(
+                    evaluation_time=eval_time,
+                    at=at_coord,
+                    access_profile=kwargs["access_profile"],
+                    workspace_observation=NextWorkspaceObservation.model_validate(
+                        kwargs["workspace_observation"]
+                    ),
+                ),
+            )
+
+    live_client = LiveClient()
+
+    # SDK cx.next() must send 0 files to /coverage/resolve for retired legacy-a.
+    from cruxible_client.authoring.sdk_types import AccessProfile
+
+    cx = Cruxible(
+        client=live_client,  # type: ignore[arg-type]
+        instance_id="inst_test",
+        workspace=ws_dir,
+        access_profile=AccessProfile(
+            profile_id="sdk",
+            permitted_access_classes=("instance", "public"),
+            disclose_restricted_existence=False,
+        ),
+        clock=lambda: eval_time,
+    )
+    cx.next()
+    assert coverage_uploads == [], coverage_uploads
+
+    # CLI `cruxible next` must also send 0 files to /coverage/resolve for retired legacy-a.
+    monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: live_client)
+    monkeypatch.chdir(ws_dir)
+    cli_res = CliRunner().invoke(
+        cli,
+        [
+            "--server-url",
+            "https://next.example.test",
+            "--instance-id",
+            "inst_test",
+            "next",
+            "--evaluation-time",
+            eval_time.isoformat(),
+        ],
+    )
+    assert cli_res.exit_code == 0, cli_res.output
+    assert coverage_uploads == [], coverage_uploads
+
+    # 2. Reclassify legacy-a as remote at head while keeping its local catalog entry;
+    #    scoped only_source_ids=("legacy-a",) must NOT read or upload the old local file!
+    reclass = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            changes=(
+                SetChange(
+                    subject=f"{KIND}/wsb",
+                    field="title",
+                    value="B",
+                    evidence=_whole_file_obs("ws-b", ws_b_bytes),
+                ),
+            ),
+            sources=(
+                WriteSourceRegistration(
+                    source_id="legacy-a",
+                    spec=RemoteSourceSpec(uri="https://example.com/legacy-a", provider="web.fetch"),
+                ),
+                WriteSourceRegistration(
+                    source_id="ws-b",
+                    spec=WorkspaceSourceSpec(root="default", path="docs/b.md"),
+                ),
+            ),
+            because="reclassify legacy-a as remote and cite ws-b",
+        ),
+        caller=_caller(keys),
+    )
+    assert reclass.status == "accepted", reclass
+    coord_a = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+
+    coverage_uploads.clear()
+    scoped_remote_obs, _ = observe_next_workspace_with_coverage(
+        live_client,  # type: ignore[arg-type]
+        "inst_test",
+        ws_dir,
+        only_source_ids=("legacy-a",),
+    )
+    assert coverage_uploads == [], coverage_uploads
+    assert scoped_remote_obs.get("source_observations") in (None, [])
+
+    # 3. Mixed-generation multi-page listing (page 1 at A, page 2 at B after retiring ws-b):
+    #    read_governed_sources detects OID skew, omits observed_roots, and emits 0 false gone rows!
+    ret_b = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            changes=(RetireChange(target=f"{KIND}/wsb#title"),),
+            because="retire ws-b at gen B",
+        ),
+        caller=_caller(keys),
+    )
+    assert ret_b.status == "accepted", ret_b
+    coord_b = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+
+    class TornPageClient(LiveClient):
+        def list_sources(
+            self,
+            _instance_id: str,
+            *,
+            after: str | None = None,
+            **kwargs: Any,
+        ) -> SourceListResponse:
+            if after is None:
+                return SourceListResponse(
+                    git_oid=coord_a.git_oid,
+                    items=(),
+                    next_cursor="Source:page-2",
+                )
+            return SourceListResponse(
+                git_oid=coord_b.git_oid,
+                items=(),
+                next_cursor=None,
+            )
+
+    # Pure governed workspace without files.yaml so any false observed_roots would trigger gone.
+    no_cat_ws = tmp_path / "ws_no_cat"
+    no_cat_ws.mkdir()
+    torn_obs, _ = observe_next_workspace_with_coverage(
+        TornPageClient(),  # type: ignore[arg-type]
+        "inst_test",
+        no_cat_ws,
+        coordinate=coord_a,
+    )
+    assert "observed_roots" not in torn_obs
+    torn_res = service_playbill_next(
+        instance,
+        request=NextRequest(
+            evaluation_time=eval_time,
+            at=coord_a,
+            access_profile={"profile_id": "test", "permitted_access_classes": ["instance"]},
+            workspace_observation=NextWorkspaceObservation.model_validate(torn_obs),
+        ),
+    )
+    assert not any(
+        item.reason == "citation_drifted" and item.detail.get("drift_state") == "gone"
+        for item in torn_res.items
+    ), torn_res.items
