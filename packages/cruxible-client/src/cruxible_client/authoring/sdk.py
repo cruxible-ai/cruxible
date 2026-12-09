@@ -6749,6 +6749,14 @@ class Cruxible:
 
         return Inbox(self)
 
+    def inbox_ack(self, item_id: str) -> api.InboxDispositionResult:
+        """Acknowledge one Line inbox item."""
+        return self.inbox().ack(item_id)
+
+    def inbox_dismiss(self, item_id: str, *, reason: str) -> api.InboxDispositionResult:
+        """Dismiss one Line inbox item with its reason."""
+        return self.inbox().dismiss(item_id, reason=reason)
+
     if TYPE_CHECKING:
 
         @overload

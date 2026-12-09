@@ -1853,6 +1853,8 @@ def run_counts_text(counts: Any) -> str:
     ]
     if counts.retired:
         parts.append(f"retired {counts.retired}")
+    if getattr(counts, "held", 0):
+        parts.append(f"held {counts.held}")
     refused = f"refused {counts.refused}"
     if counts.top_refusals:
         details = []

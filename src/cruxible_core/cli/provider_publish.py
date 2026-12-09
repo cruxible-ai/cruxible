@@ -522,6 +522,7 @@ class _PipelineBinding:
     refusals: dict[str, dict[str, Any]]
     observed_at_field: str | None = None
     optional_files: tuple[str, ...] = ()
+    item_holds: bool = False
 
 
 def _resolve_pipeline_binding(
@@ -697,6 +698,9 @@ def _resolve_pipeline_binding(
         refusals=refusals,
         observed_at_field=observed_at_field,
         optional_files=optional_files,
+        item_holds="holds" in out_contract.fields
+        and isinstance(pipeline_meta, Mapping)
+        and pipeline_meta.get("item_holds") is True,
     )
 
 
@@ -857,12 +861,14 @@ def _stage_pipeline_source(
         "            f'(or list of rows for a single-target pipeline), not '\n"
         "            f'{type(_returned).__name__}'\n"
         "        )\n"
+        f"    _extra = {{'holds': _doc.get('holds', [])}} if {binding.item_holds!r} else {{}}\n"
         "    _sources = []\n"
         f"    for _cap_name in {binding.capture_inputs!r}:\n"
         "        if _cap_name in kwargs:\n"
         "            _sources.extend(__cruxible_pipeline_collect_captures__(kwargs[_cap_name]))\n"
         "    if _sources:\n"
-        "        return {_out_field: _cruxible_derived_capture(_doc, derived_from=_sources)}\n"
+        "        _capture = _cruxible_derived_capture(_doc, derived_from=_sources)\n"
+        "        return {**_extra, _out_field: _capture}\n"
         "    _obs_raw = kwargs.get(_obs_field) if _obs_field is not None else None\n"
         "    if not isinstance(_obs_raw, str) or not _obs_raw:\n"
         "        raise ValueError(\n"
@@ -874,7 +880,8 @@ def _stage_pipeline_source(
         "            'state-only pipeline observation timestamp must be timezone-aware'\n"
         "        )\n"
         "    _obs_dt = _obs_dt.astimezone(_cruxible_timezone.utc)\n"
-        "    return {_out_field: _cruxible_derived_capture(_doc, observed_at=_obs_dt)}\n\n"
+        "    _capture = _cruxible_derived_capture(_doc, observed_at=_obs_dt)\n"
+        "    return {**_extra, _out_field: _capture}\n\n"
         "class __CruxiblePipelineDeriveOperation__(_cruxible_DeriveOperation):\n"
         "    def __call__(self, context):\n"
         "        _payload = dict(context.input)\n"

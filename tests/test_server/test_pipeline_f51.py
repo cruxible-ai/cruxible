@@ -544,3 +544,12 @@ def test_glob_and_optional_inputs_compile_and_run_locally(
         pipe.test(feeds=[1, 2, 3])
     preview = pipe.preview()
     assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
+
+    def hold_only() -> dict[str, list[dict[str, str]]]:
+        return {"advisory": [], "holds": [{"target": "two", "reason": "No status"}]}
+
+    held_rows, held_gate = pipe.test(hold_only, feeds=[])
+    assert held_rows == hold_only()
+    assert (held_gate.status, held_gate.cause) == ("review_required", "attention_required")
+    with pytest.raises(PipelineError, match="invalid holds"):
+        pipe.test(lambda: {"advisory": [], "holds": [{"target": "two"}]}, feeds=[])

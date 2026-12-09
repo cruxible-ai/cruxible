@@ -4,7 +4,15 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    TypeAdapter,
+    field_validator,
+    model_validator,
+)
 
 from cruxible_client.contracts.artifacts import ArtifactPin
 from cruxible_client.contracts.canonical import Sha256Value
@@ -183,7 +191,26 @@ class CompletenessReason(_Receipt):
     inputs: tuple[str, ...] = Field(default=(), max_length=20)
 
 
+# The wire contract, local preview and dispatch validate the same bounded list.
+PIPELINE_HOLD_LIMIT = 100
+PIPELINE_HOLD_FIELDS = {
+    "target": "string{min_len: 1, max_len: 256}",
+    "reason": "string{min_len: 1, max_len: 512}",
+}
+
+
+class PipelineHold(_Receipt):
+    target: str = Field(min_length=1, max_length=256)
+    reason: str = Field(min_length=1, max_length=512)
+
+
+PIPELINE_HOLDS: TypeAdapter[list[PipelineHold]] = TypeAdapter(
+    Annotated[list[PipelineHold], Field(max_length=PIPELINE_HOLD_LIMIT)]
+)
+
+
 FindingKind = Literal[
+    "item_held",
     "extract_refused",
     "duplicate_key",
     "incomplete_source",

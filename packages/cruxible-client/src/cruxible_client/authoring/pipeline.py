@@ -68,6 +68,11 @@ from cruxible_client.contracts.captures import (
     CaptureFormatError,
     capture_retention_policy,
 )
+from cruxible_client.contracts.claim_evidence import (
+    PIPELINE_HOLD_FIELDS,
+    PIPELINE_HOLD_LIMIT,
+    PIPELINE_HOLDS,
+)
 from cruxible_client.contracts.claim_types import (
     ClaimType,
     EvidenceRequirement,
@@ -1507,6 +1512,8 @@ def _infer_outputs_from_fn(
             raise PipelineError(f"{label}: TypedDict {sym_name!r} has no fields")
         mapped_ast: dict[str, PipelineTarget] = {}
         for rs_name, field_node in td_fields.items():
+            if rs_name == "holds":
+                continue
             resolved_rs = _unwrap_ast_list_of_row(
                 field_node,
                 closure_scope=closure_scope,
@@ -1615,6 +1622,8 @@ def _infer_outputs_from_fn(
         )
         mapped: dict[str, PipelineTarget] = {}
         for rs_name, rs_ann in raw_td_fields.items():
+            if rs_name == "holds":
+                continue
             resolved_rs = _unwrap_runtime_list_of_row(
                 rs_ann,
                 closure_scope=td_closure_scope,
@@ -1694,17 +1703,15 @@ def _normalize_refusals(
     return tuple(specs[code] for code in sorted(specs))
 
 
-def _canonical_contract_fields(fields: Mapping[str, str]) -> dict[str, Any]:
-    dumped = Contract.model_validate(
-        {"name": "tmp.check", "version": 1, "fields": dict(fields)}
-    ).model_dump(mode="json")
-    return dict(dumped["fields"])
-
-
 def _contracts_equal(existing: Contract, fields: Mapping[str, str]) -> bool:
-    existing_fields = existing.model_dump(mode="json")["fields"]
-    desired_fields = _canonical_contract_fields(fields)
-    return bool(existing_fields == desired_fields)
+    # Acceptance pins nested Contract references. Compare their canonical public
+    # spellings (including versions) while retaining every other field constraint.
+    desired = Contract.model_validate({"name": "tmp.check", "version": 1, "fields": dict(fields)})
+    return existing.fields.keys() == desired.fields.keys() and all(
+        field.spelling == desired.fields[name].spelling
+        and field.model_dump(exclude={"type"}) == desired.fields[name].model_dump(exclude={"type"})
+        for name, field in existing.fields.items()
+    )
 
 
 def _capture_contracts_equal(existing: Any, desired: Any) -> bool:
@@ -1818,6 +1825,8 @@ class PipelineDraft:
             resolved_outputs = outputs
         self._fn = fn
         self.outputs = _normalize_outputs(resolved_outputs)
+        if any(name == "holds" for name, _ in self.outputs):
+            raise PipelineError("The record set 'holds' is reserved for per-item review.")
         self.refusals = _normalize_refusals(refusals)
         raw_doc = (getattr(fn, "__doc__", None) or "").strip() if fn else ""
         fn_doc = raw_doc.splitlines()[0] if raw_doc else ""
@@ -2448,7 +2457,20 @@ class PipelineDraft:
         else:
             reused.append(f"Contract:{in_ref}")
 
-        out_fields = {"reduced": f"capture<{derived_cc_name}>"}
+        hold_name = f"{self.name}.hold"
+        hold_ver, hold_author = self._resolve_contract_version(
+            reader, hold_name, PIPELINE_HOLD_FIELDS
+        )
+        hold_ref = f"{hold_name}@{hold_ver}"
+        if hold_author:
+            contracts_to_author.append((hold_name, hold_ver, PIPELINE_HOLD_FIELDS, "Held item."))
+            created.append(f"Contract:{hold_ref}")
+        else:
+            reused.append(f"Contract:{hold_ref}")
+        out_fields = {
+            "reduced": f"capture<{derived_cc_name}>",
+            "holds": f"list<{hold_ref}>{{max_items: {PIPELINE_HOLD_LIMIT}}}?",
+        }
         out_name = f"{self.name}.out"
         out_ver, out_author = self._resolve_contract_version(reader, out_name, out_fields)
         out_ref = f"{out_name}@{out_ver}"
@@ -2587,6 +2609,7 @@ class PipelineDraft:
                 }
                 for r in self.refusals
             ],
+            "item_holds": True,
             "state_only": state_only,
             "observed_at_field": observed_at_field,
         }
@@ -2866,6 +2889,11 @@ class PipelineDraft:
                 f"got {type(returned).__name__}"
             )
 
+        try:
+            holds = PIPELINE_HOLDS.validate_python(raw_doc.pop("holds", []), strict=True)
+        except ValidationError as exc:
+            raise PipelineError(f"pipeline {self.name!r}: invalid holds: {exc}") from exc
+
         unknown_sets = sorted(set(raw_doc) - set(expected_sets))
         if unknown_sets:
             raise PipelineError(
@@ -2989,6 +3017,9 @@ class PipelineDraft:
             normalized[rs_name] = checked_rows
             total_rows += len(checked_rows)
 
+        if holds:
+            normalized["holds"] = [hold.model_dump() for hold in holds]
+            return normalized, GateOutcome(status="review_required", cause="attention_required")
         if total_rows == 0:
             return normalized, GateOutcome(status="no_changes", cause="no_changes")
         return normalized, GateOutcome(status="settled", cause="settled")
@@ -3183,7 +3214,7 @@ class PipelineDraft:
             name=line_name,
             procedure=self.name,
             bindings=line_bindings or None,
-            findings=findings,
+            findings=findings or LineFindings(inbox=("item_held",)),
             acquisition=merged_acquisition or None,
             max_authority=max_authority,
             trigger_input=trigger_input,
@@ -4194,7 +4225,7 @@ def compile_pipeline_definitions(
                 name=eff_line_name,
                 procedure_name=pipe.name,
                 bindings=eff_bindings,
-                findings=findings or LineFindings(),
+                findings=findings or LineFindings(inbox=("item_held",)),
                 max_authority=max_auth,
                 parameters=dict(parameters) if parameters is not None else {},
             )

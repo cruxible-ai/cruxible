@@ -1920,8 +1920,12 @@ def test_pipeline_workspace_glob_and_optional_file_on_a_line(
     reducer.write_text(
         "def collect(files, config):\n"
         "    paths = [view.coordinate['relative_path'] for view in files]\n"
-        "    return [{'slug': 'summary', 'files': ','.join(paths) + "
-        "(':' + config.text if config is not None else ':none')}]\n"
+        "    holds = [{'target': path, 'reason': 'needs review'} for path in paths]\n"
+        "    value = ','.join(paths) + (':' + config.text if config is not None else ':none')\n"
+        "    rows = [{'slug': 'summary', 'files': value}]\n"
+        "    if config is not None and config.text == 'create':\n"
+        "        rows.append({'slug': 'extra', 'files': value})\n"
+        "    return {'holds': holds, 'report': rows}\n"
     )
     installation = pipe.publish_provider(reducer, runtime_wheel=runtime).install
     assert installation.proposal_id
@@ -1934,14 +1938,41 @@ def test_pipeline_workspace_glob_and_optional_file_on_a_line(
     assert proposal
     _approve_and_activate(http, instance_id, reviewer, proposal)
 
-    def check(expected: str) -> None:
+    def check(expected: str, held: int = 0) -> None:
         run = cx.line("scan.collect").run()
         assert run.succeeded, str(run.outcome.terminal)
-        assert run.gate_outcome and run.gate_outcome.status == "settled", run.outcome
+        assert run.outcome.counts and run.outcome.counts.held == held
+        assert run.outcome.counts.refused == 0
+        assert run.outcome.counts.needs_attention == bool(held)
+        gate = run.gate_outcome
+        assert gate and gate.written_coordinate
+        assert gate.status == ("review_required" if held else "settled")
+        assert gate.cause == ("attention_required" if held else "settled")
         assert cx.get("scan.report/summary").claims("scan.report.files")[0].value == expected
 
     (workspace / "config1.json").write_text("unrelated")
     check(":none")
     for name in ("b.txt", "a.txt", "config[1].json"):
         (workspace / name).write_text("present")
-    check("a.txt,b.txt:present")
+    check("a.txt,b.txt:present", held=2)
+    entries = cx.inbox().list(status="unread").rows
+    assert len(entries) == 2
+    payloads = [cx.inbox().get(row.item_id).payload for row in entries]
+    assert sorted(p["target"] for p in payloads if isinstance(p, dict)) == ["a.txt", "b.txt"]
+    assert all(isinstance(p, dict) and p["kind"] == "item_held" for p in payloads)
+    assert cx.inbox_ack(entries[0].item_id).recorded
+    assert cx.inbox_dismiss(entries[1].item_id, reason="Already triaged").recorded
+    assert not cx.inbox().list(status="unread").rows
+
+    # A held item cannot authorize a partial settlement outside the Line's mandate.
+    restricted = pipe.bind_line("scan.restricted", max_authority="settle", mandate="settle")
+    proposal = restricted.submit(accept="never").proposal_id
+    assert proposal
+    _approve_and_activate(http, instance_id, reviewer, proposal)
+    (workspace / "config[1].json").write_text("create")
+    gate = cx.line("scan.restricted").run().gate_outcome
+    assert gate and gate.status == "review_required"
+    assert gate.cause == "policy_refusal" and gate.written_coordinate is None
+    assert (
+        cx.get("scan.report/summary").claims("scan.report.files")[0].value == "a.txt,b.txt:present"
+    )

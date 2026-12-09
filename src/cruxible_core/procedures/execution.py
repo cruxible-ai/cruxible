@@ -6709,6 +6709,29 @@ class ProcedureExecutor:
         expanded = expand_claims(
             node, executor=self, admission=admission, state=state, context=self.claims_context
         )
+        # A synthesized pipeline has one (possibly grouped) claims terminal.
+        # The operation's typed sibling output reports items the reducer withheld.
+        annotations = self.plan.definition.annotations if self.plan is not None else {}
+        pipeline = (
+            annotations.get("cruxible_pipeline_v1") if isinstance(annotations, Mapping) else None
+        )
+        reduced = state.outputs.get("reduce")
+        if isinstance(pipeline, Mapping) and pipeline.get("item_holds") is True:
+            from cruxible_client.contracts.claim_evidence import PIPELINE_HOLDS
+
+            if isinstance(reduced, dict) and "holds" in reduced:
+                try:
+                    holds = PIPELINE_HOLDS.validate_python(reduced["holds"], strict=True)
+                except ValueError as exc:
+                    raise _RunRefusal(
+                        "runtime_reference_unresolved",
+                        "The pipeline's holds output has an invalid item.",
+                        node_id=node.node_id,
+                    ) from exc
+                for hold in holds:
+                    expanded.diagnostics.add(
+                        ClaimsDiagnostic(kind="item_held", target=hold.target, problem=hold.reason)
+                    )
         policy = _node_policy_tokens(node, self.references)
         state.claims_items[node.node_id] = (
             expanded.values,
