@@ -29,6 +29,7 @@ from cruxible_client.contracts.documents import (
 )
 from cruxible_client.contracts.errors import FormatError
 from cruxible_client.contracts.projection import AcceptedCoordinate
+from cruxible_client.contracts.sources import SOURCE_ID_PATTERN
 from cruxible_client.contracts.workspace_layout import (
     WORKSPACE_DIRECTORY,
     WorkspaceError,
@@ -93,7 +94,7 @@ class FileCatalogEntry(_StrictCatalogModel):
     ``cruxible link FILE --guides`` records them.
     """
 
-    name: str = Field(pattern=r"^[a-z][a-z0-9_.-]{0,127}$")
+    name: str = Field(pattern=SOURCE_ID_PATTERN)
     locator: str = Field(min_length=1, max_length=4096)
     document_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_.-]{0,255}$")
     document_kind: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_.-]{0,255}$")

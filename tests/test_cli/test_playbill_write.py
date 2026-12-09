@@ -84,6 +84,7 @@ class _ServiceClient:
         from cruxible_client.contracts.sources import SourceListItem, SourceListResponse
         from cruxible_core.service.discovery.source_reads import (
             list_registered_sources,
+            list_unregistered_cited_source_ids,
             source_by_id,
             workspace_source_by_locator,
         )
@@ -127,10 +128,19 @@ class _ServiceClient:
             after=after,
             limit=limit,
         )
+        unregistered_cited_ids: tuple[str, ...] = ()
+        if (
+            cited_only
+            and after is None
+            and root is None
+            and (source_class is None or source_class == "workspace")
+        ):
+            unregistered_cited_ids = list_unregistered_cited_source_ids(self.instance, coordinate)
         return SourceListResponse(
             git_oid=coordinate.git_oid,
             items=tuple(SourceListItem(source=src, artifact_digest=digest) for src, digest in rows),
             next_cursor=next_cursor,
+            unregistered_cited_ids=unregistered_cited_ids,
         )
 
     def compile_authoring(

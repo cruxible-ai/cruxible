@@ -279,7 +279,7 @@ def _workspace_locator(root: Path, path: Path) -> str:
 
 
 #: A catalog name, as ``FileCatalogEntry.name`` takes it.
-_CATALOG_NAME = re.compile(r"[a-z][a-z0-9_.-]{0,127}")
+_CATALOG_NAME = re.compile(r"[a-z][a-z0-9_.-]{0,255}")
 
 
 def default_catalog_name(root: Path, path: Path) -> str:

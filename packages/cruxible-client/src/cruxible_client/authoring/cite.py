@@ -113,28 +113,46 @@ class CitationSpec:
             or self.source_id is not None
         )
 
+        def _safe_resolve(path: Path) -> Path | None:
+            try:
+                return path.resolve()
+            except OSError:
+                return None
+
+        def _safe_is_file(path: Path) -> bool:
+            try:
+                return path.is_file()
+            except OSError:
+                return False
+
         # Locate local file relative to workspace (first) or absolute/cwd.
         local_file: Path | None = None
         rel_workspace: str | None = None
         if raw_path.is_absolute():
-            resolved_abs = raw_path.resolve()
-            if ws_root is not None and resolved_abs.is_relative_to(ws_root):
-                rel_workspace = resolved_abs.relative_to(ws_root).as_posix()
-                if resolved_abs.is_file():
+            resolved_abs = _safe_resolve(raw_path)
+            if resolved_abs is not None:
+                if ws_root is not None and resolved_abs.is_relative_to(ws_root):
+                    rel_workspace = resolved_abs.relative_to(ws_root).as_posix()
+                    if _safe_is_file(resolved_abs):
+                        local_file = resolved_abs
+                elif _safe_is_file(resolved_abs):
                     local_file = resolved_abs
-            elif resolved_abs.is_file():
-                local_file = resolved_abs
         else:
             if ws_root is not None:
-                candidate = (ws_root / raw_path).resolve()
-                if candidate.is_relative_to(ws_root) and candidate.is_file():
+                candidate = _safe_resolve(ws_root / raw_path)
+                if (
+                    candidate is not None
+                    and candidate.is_relative_to(ws_root)
+                    and _safe_is_file(candidate)
+                ):
                     local_file = candidate
                     rel_workspace = candidate.relative_to(ws_root).as_posix()
-            if local_file is None and raw_path.is_file():
-                resolved_cwd = raw_path.resolve()
-                if ws_root is not None and resolved_cwd.is_relative_to(ws_root):
-                    rel_workspace = resolved_cwd.relative_to(ws_root).as_posix()
-                local_file = resolved_cwd
+            if local_file is None and _safe_is_file(raw_path):
+                resolved_cwd = _safe_resolve(raw_path)
+                if resolved_cwd is not None:
+                    if ws_root is not None and resolved_cwd.is_relative_to(ws_root):
+                        rel_workspace = resolved_cwd.relative_to(ws_root).as_posix()
+                    local_file = resolved_cwd
 
         if (
             explicit_snapshot

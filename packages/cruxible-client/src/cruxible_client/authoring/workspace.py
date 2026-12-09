@@ -2346,6 +2346,7 @@ def observe_next_workspace_with_coverage(
     # requested `only_source_ids` via keyed lookups for scoped repin/settlement checks.
     governed_workspace_paths: dict[str, tuple[Path, str | None]] = {}
     governed_resolved_ids: set[str] = set()
+    unregistered_cited_ids: set[str] = set()
     has_governed_workspace = False
     client_supports_sources = False
     source_listing_failed = False
@@ -2412,9 +2413,11 @@ def observe_next_workspace_with_coverage(
                     include_retired=False,
                     cited_only=True,
                     need_coordinate=False,
+                    unregistered_out=unregistered_cited_ids,
                 )
         except Exception:  # noqa: BLE001 - fake/offline coverage clients fall back gracefully
             governed = {}
+            unregistered_cited_ids.clear()
             client_supports_sources = False
             source_listing_failed = True
         if governed:
@@ -2437,7 +2440,9 @@ def observe_next_workspace_with_coverage(
                 ):
                     existing_missing = base.get("missing_bindings")
                     missing_list: list[dict[str, Any]] = (
-                        list(existing_missing) if isinstance(existing_missing, list) else []
+                        [dict(item) for item in existing_missing if isinstance(item, Mapping)]
+                        if isinstance(existing_missing, (list, tuple))
+                        else []
                     )
                     if not any(item.get("source_id") == source_id for item in missing_list):
                         missing_list.append(
@@ -2454,42 +2459,98 @@ def observe_next_workspace_with_coverage(
                         base["missing_bindings"] = missing_list
 
     # For scoped queries with legacy local-only catalog entries not found via governed
-    # `list_sources`, lazily look up only those unresolved IDs without running
-    # presentation policy across unrelated catalog entries.
+    # `list_sources`, or for accepted legacy citations reported via `unregistered_cited_ids`,
+    # lazily look up only those unresolved IDs without reading unrelated catalog entries.
     prefetched_content: dict[str, bytes] = {}
-    if observation is None and only_set is not None and valid_workspace:
-        unresolved_ids = only_set - governed_resolved_ids
-        if unresolved_ids:
-            try:
-                local_fallback = WorkspaceFiles(root)
-            except (OSError, ValueError, CruxibleError):
-                local_fallback = None
-            if local_fallback is not None:
-                fallback_entries: list[dict[str, object]] = []
-                for entry_obj in local_fallback.file_entries:
-                    if entry_obj.name not in unresolved_ids:
-                        continue
-                    try:
-                        resolved_local = local_fallback.path_for_file(entry_obj.name)
-                        content = read_projection_source(resolved_local)
-                    except (OSError, ValueError, CruxibleError):
-                        continue
-                    prefetched_content[entry_obj.name] = content
-                    fallback_entries.append(
-                        {
-                            "source_id": entry_obj.name,
-                            **(
-                                {}
-                                if entry_obj.document_id is None
-                                else {"document_id": entry_obj.document_id}
-                            ),
-                            "observed_source_digest": (
-                                "sha256:" + hashlib.sha256(content).hexdigest()
-                            ),
-                        }
+    added_local_entries = False
+    local_needed_ids: set[str] = set()
+    if valid_workspace:
+        if observation is None and only_set is not None:
+            local_needed_ids.update(only_set - governed_resolved_ids)
+        elif only_set is None and unregistered_cited_ids:
+            already_present_ids: set[str] = set(governed_resolved_ids)
+            existing_obs_raw = base.get("source_observations")
+            if isinstance(existing_obs_raw, (list, tuple)):
+                for item in existing_obs_raw:
+                    if isinstance(item, Mapping) and isinstance(item.get("source_id"), str):
+                        already_present_ids.add(item["source_id"])
+            existing_miss_raw = base.get("missing_bindings")
+            if isinstance(existing_miss_raw, (list, tuple)):
+                for item in existing_miss_raw:
+                    if isinstance(item, Mapping) and isinstance(item.get("source_id"), str):
+                        already_present_ids.add(item["source_id"])
+            local_needed_ids.update(unregistered_cited_ids - already_present_ids)
+    if valid_workspace and local_needed_ids:
+        try:
+            local_fallback = WorkspaceFiles(root)
+        except (OSError, ValueError, CruxibleError):
+            local_fallback = None
+        if local_fallback is not None:
+            fallback_entries: list[dict[str, object]] = []
+            for entry_obj in local_fallback.file_entries:
+                if entry_obj.name not in local_needed_ids:
+                    continue
+                try:
+                    resolved_local = local_fallback.path_for_file(entry_obj.name)
+                except (OSError, ValueError, CruxibleError):
+                    continue
+                if not resolved_local.exists() and not resolved_local.is_symlink():
+                    existing_missing = base.get("missing_bindings")
+                    missing_list = (
+                        [dict(item) for item in existing_missing if isinstance(item, Mapping)]
+                        if isinstance(existing_missing, (list, tuple))
+                        else []
                     )
-                if fallback_entries:
-                    base["source_observations"] = fallback_entries
+                    if not any(item.get("source_id") == entry_obj.name for item in missing_list):
+                        missing_list.append(
+                            {
+                                "tag": "playbill-next-missing-binding-v1",
+                                "source_id": entry_obj.name,
+                                "document_id": entry_obj.document_id,
+                                "locator": entry_obj.locator,
+                            }
+                        )
+                        missing_list.sort(
+                            key=lambda item: str(item.get("source_id", "")).encode("utf-8")
+                        )
+                        base["missing_bindings"] = missing_list
+                    continue
+                try:
+                    content = read_projection_source(resolved_local)
+                except (OSError, ValueError, CruxibleError):
+                    continue
+                prefetched_content[entry_obj.name] = content
+                fallback_entries.append(
+                    {
+                        "source_id": entry_obj.name,
+                        **(
+                            {}
+                            if entry_obj.document_id is None
+                            else {"document_id": entry_obj.document_id}
+                        ),
+                        "observed_source_digest": ("sha256:" + hashlib.sha256(content).hexdigest()),
+                    }
+                )
+            if fallback_entries:
+                existing_raw = base.get("source_observations")
+                merged_local: list[dict[str, object]] = (
+                    [dict(item) for item in existing_raw if isinstance(item, Mapping)]
+                    if isinstance(existing_raw, (list, tuple))
+                    else []
+                )
+                merged_local_ids = {
+                    str(item["source_id"])
+                    for item in merged_local
+                    if isinstance(item.get("source_id"), str)
+                }
+                for item in fallback_entries:
+                    sid = str(item["source_id"])
+                    if sid not in merged_local_ids:
+                        merged_local.append(item)
+                        merged_local_ids.add(sid)
+                merged_local.sort(key=lambda item: str(item.get("source_id", "")).encode("utf-8"))
+                base["source_observations"] = merged_local
+                added_local_entries = True
 
     # If governed source enumeration failed or is unavailable and this is an unscoped
     # observation over a `cruxible-sources-v1` catalog, recover local catalog entries
@@ -2502,11 +2563,11 @@ def observe_next_workspace_with_coverage(
     ):
         fallback_v1 = observe_next_workspace(workspace, skip_uncited_v1_sources=False)
         fallback_sources = fallback_v1.get("source_observations")
-        if isinstance(fallback_sources, list) and fallback_sources:
+        if isinstance(fallback_sources, (list, tuple)) and fallback_sources:
             existing_raw = base.get("source_observations")
             merged_sources: list[dict[str, object]] = (
                 [dict(item) for item in existing_raw if isinstance(item, Mapping)]
-                if isinstance(existing_raw, list)
+                if isinstance(existing_raw, (list, tuple))
                 else []
             )
             merged_ids = {
@@ -2525,11 +2586,11 @@ def observe_next_workspace_with_coverage(
             merged_sources.sort(key=lambda item: str(item.get("source_id", "")).encode("utf-8"))
             base["source_observations"] = merged_sources
         fallback_missing = fallback_v1.get("missing_bindings")
-        if isinstance(fallback_missing, list) and fallback_missing:
+        if isinstance(fallback_missing, (list, tuple)) and fallback_missing:
             existing_missing = base.get("missing_bindings")
             merged_missing: list[dict[str, Any]] = (
                 [dict(item) for item in existing_missing if isinstance(item, Mapping)]
-                if isinstance(existing_missing, list)
+                if isinstance(existing_missing, (list, tuple))
                 else []
             )
             missing_ids = {
@@ -2548,21 +2609,30 @@ def observe_next_workspace_with_coverage(
             merged_missing.sort(key=lambda item: str(item.get("source_id", "")).encode("utf-8"))
             base["missing_bindings"] = merged_missing
 
-    if only_set is not None and isinstance(base.get("missing_bindings"), list):
-        filtered_missing = [
-            dict(item)
-            for item in cast(list[object], base["missing_bindings"])
-            if isinstance(item, Mapping)
-            and isinstance(item.get("source_id"), str)
-            and item["source_id"] in only_set
-        ]
-        if filtered_missing:
-            filtered_missing.sort(key=lambda item: str(item.get("source_id", "")).encode("utf-8"))
-            base["missing_bindings"] = filtered_missing
-        else:
-            base.pop("missing_bindings", None)
+    raw_missing = base.get("missing_bindings")
+    if isinstance(raw_missing, (list, tuple)):
+        if only_set is not None:
+            filtered_missing = [
+                dict(item)
+                for item in raw_missing
+                if isinstance(item, Mapping)
+                and isinstance(item.get("source_id"), str)
+                and item["source_id"] in only_set
+            ]
+            if filtered_missing:
+                filtered_missing.sort(
+                    key=lambda item: str(item.get("source_id", "")).encode("utf-8")
+                )
+                base["missing_bindings"] = filtered_missing
+            else:
+                base.pop("missing_bindings", None)
+        elif isinstance(raw_missing, tuple):
+            base["missing_bindings"] = [
+                dict(item) for item in raw_missing if isinstance(item, Mapping)
+            ]
 
     entries_raw = base.get("source_observations")
+    has_entries_raw = isinstance(entries_raw, (list, tuple))
     entries_list: list[dict[str, object]] = (
         [
             dict(item)
@@ -2573,7 +2643,7 @@ def observe_next_workspace_with_coverage(
                 or (isinstance(item.get("source_id"), str) and item["source_id"] in only_set)
             )
         ]
-        if isinstance(entries_raw, list)
+        if isinstance(entries_raw, (list, tuple))
         else []
     )
     if has_governed_workspace:
@@ -2598,21 +2668,26 @@ def observe_next_workspace_with_coverage(
                 }
             )
             seen_ids.add(source_id)
-    if has_governed_workspace or (only_set is not None and isinstance(entries_raw, list)):
+    if (
+        has_governed_workspace
+        or added_local_entries
+        or (only_set is not None and has_entries_raw)
+        or isinstance(entries_raw, tuple)
+    ):
         entries_list.sort(key=lambda item: str(item.get("source_id", "")).encode("utf-8"))
         base["source_observations"] = entries_list
 
     if source_listing_failed:
         base.pop("observed_roots", None)
-    elif valid_workspace and (
-        has_governed_workspace or client_supports_sources or isinstance(entries_raw, list)
-    ):
+    elif valid_workspace and (has_governed_workspace or client_supports_sources):
         base["observed_roots"] = list(observed_roots)
+    elif isinstance(base.get("observed_roots"), tuple):
+        base["observed_roots"] = list(cast(tuple[object, ...], base["observed_roots"]))
     if only_set is not None:
         base["observed_source_ids"] = sorted(only_set, key=lambda item: item.encode("utf-8"))
 
     entries = base.get("source_observations")
-    if not isinstance(entries, list) or not entries:
+    if not isinstance(entries, (list, tuple)) or not entries:
         if only_set is not None:
             return base, None
         resolved_coordinate: contracts.AcceptedCoordinate | None = None
@@ -2653,8 +2728,9 @@ def observe_next_workspace_with_coverage(
             sources = WorkspaceFiles(root)
         except (OSError, ValueError, CruxibleError):
             sources = None
-    if sources is None and not governed_workspace_paths:
+    if sources is None and not governed_workspace_paths and not prefetched_content:
         base.pop("source_observations", None)
+        base.pop("observed_roots", None)
         return base, None
 
     material: dict[str, bytes] = {}

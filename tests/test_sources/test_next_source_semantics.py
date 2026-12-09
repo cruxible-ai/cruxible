@@ -1489,3 +1489,215 @@ def test_long_registered_source_ids_up_to_256_chars_work_end_to_end_in_next(
         _source_observation(too_long_257, body_129)
     with pytest.raises(ValidationError):
         NextMissingBinding(source_id=too_long_257, locator="docs/too-long.md")
+
+
+def test_scoped_fallback_prefetched_content_and_pydantic_tuples(tmp_path: Path) -> None:
+    """Prefetched fallback bytes reach coverage, tuples are filtered, and no false gone occurs."""
+    from types import SimpleNamespace
+
+    from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+    from cruxible_core.coverage.adapter import WorkingSourceObservation
+    from cruxible_core.service.discovery.coverage import service_resolve_playbill_coverage
+    from cruxible_core.service.discovery.next import NextMissingBinding
+
+    instance, keys = _seed_family_admitting_world(tmp_path)
+    ws_a = b"alpha file body\n"
+    ws_b = b"beta file body\n"
+
+    outcome = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            changes=(
+                SetChange(
+                    subject=f"{KIND}/sa",
+                    field="title",
+                    value="A",
+                    evidence=_whole_file_obs("ws-a", ws_a),
+                ),
+                SetChange(
+                    subject=f"{KIND}/sb",
+                    field="title",
+                    value="B",
+                    evidence=_whole_file_obs("ws-b", ws_b),
+                ),
+            ),
+            sources=(
+                WriteSourceRegistration(
+                    source_id="ws-a",
+                    spec=WorkspaceSourceSpec(root="default", path="docs/a.md"),
+                ),
+                WriteSourceRegistration(
+                    source_id="ws-b",
+                    spec=WorkspaceSourceSpec(root="default", path="docs/b.md"),
+                ),
+            ),
+            because="seed two cited workspace sources",
+        ),
+        caller=_caller(keys),
+    )
+    assert outcome.status == "accepted", outcome
+
+    ws_dir = tmp_path / "ws_scoped"
+    (ws_dir / ".cruxible").mkdir(parents=True)
+    (ws_dir / "docs").mkdir(parents=True)
+    (ws_dir / "docs" / "a.md").write_bytes(ws_a)
+    (ws_dir / "docs" / "b.md").write_bytes(ws_b)
+    (ws_dir / ".cruxible" / "files.yaml").write_text(
+        "format: cruxible-sources-v1\n"
+        "sources:\n"
+        "  ws-a:\n"
+        "    class: workspace\n"
+        "    path: docs/a.md\n"
+        "  ws-b:\n"
+        "    class: workspace\n"
+        "    path: docs/b.md\n"
+    )
+
+    sent_sources: list[str] = []
+
+    class BaseCoverageClient:
+        def resolve_coverage(self, _instance_id: str, **kwargs: Any) -> Any:
+            sent_sources.extend(str(item["source"]["identity"]) for item in kwargs["observations"])
+            obs = [WorkingSourceObservation.model_validate(item) for item in kwargs["observations"]]
+            res = service_resolve_playbill_coverage(
+                instance,
+                instance_id="inst_dummy",
+                observations=obs,
+                only_observed_sources=bool(kwargs.get("only_observed_sources", False)),
+            )
+            return SimpleNamespace(
+                coordinate=res.at,
+                result=res.model_dump(mode="json"),
+                observation_receipt=None,
+            )
+
+    class ThrowingListSourcesClient(BaseCoverageClient):
+        def list_sources(self, *args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("list_sources failed")
+
+    # 1. Throwing list_sources + observation=None + only_source_ids=["ws-a"]:
+    #    prefetched ws-a bytes must still reach coverage and yield a clean queue for ws-a.
+    sent_sources.clear()
+    obs_throw, _ = observe_next_workspace_with_coverage(
+        ThrowingListSourcesClient(),  # type: ignore[arg-type]
+        "inst_dummy",
+        ws_dir,
+        observation=None,
+        only_source_ids=("ws-a",),
+    )
+    assert sent_sources == ["ws-a"], sent_sources
+    assert "observed_roots" not in obs_throw
+    res_throw = _assert_warm_matches_oracle(
+        instance, workspace_observation=NextWorkspaceObservation.model_validate(obs_throw)
+    )
+    assert not any(
+        item.reason in {"citation_source_unobserved", "citation_drifted"}
+        for item in res_throw.items
+    ), res_throw.items
+
+    # 2. Client without list_sources + observation=None + only_source_ids=["ws-a"]:
+    #    prefetched ws-a reaches coverage and does NOT fabricate observed_roots=["default"].
+    sent_sources.clear()
+    obs_no_list, _ = observe_next_workspace_with_coverage(
+        BaseCoverageClient(),  # type: ignore[arg-type]
+        "inst_dummy",
+        ws_dir,
+        observation=None,
+        only_source_ids=("ws-a",),
+    )
+    assert sent_sources == ["ws-a"], sent_sources
+    assert "observed_roots" not in obs_no_list
+    res_no_list = _assert_warm_matches_oracle(
+        instance, workspace_observation=NextWorkspaceObservation.model_validate(obs_no_list)
+    )
+    assert not any(
+        item.reason in {"citation_source_unobserved", "citation_drifted"}
+        for item in res_no_list.items
+    ), res_no_list.items
+
+    # 3. Client without list_sources and no local catalog -> never asserts observed_roots/gone.
+    empty_dir = tmp_path / "ws_empty_no_list"
+    empty_dir.mkdir()
+    obs_empty, _ = observe_next_workspace_with_coverage(
+        BaseCoverageClient(),  # type: ignore[arg-type]
+        "inst_dummy",
+        empty_dir,
+        observation=None,
+        only_source_ids=("ws-a",),
+    )
+    assert "observed_roots" not in obs_empty
+    res_empty = _assert_warm_matches_oracle(
+        instance, workspace_observation=NextWorkspaceObservation.model_validate(obs_empty)
+    )
+    assert not any(
+        item.reason == "citation_drifted" and item.detail.get("drift_state") == "gone"
+        for item in res_empty.items
+    )
+
+    # 4. Default Pydantic model_dump() (tuples) + JSON dump both filter out-of-scope entries.
+    pydantic_obs = NextWorkspaceObservation(
+        source_observations=(
+            _source_observation("ws-a", ws_a),
+            _source_observation("ws-b", ws_b),
+        ),
+        missing_bindings=(NextMissingBinding(source_id="other", locator="docs/other.md"),),
+    )
+    for mode in ("python", "json"):
+        sent_sources.clear()
+        dumped = pydantic_obs.model_dump(mode=mode)
+        filtered, _ = observe_next_workspace_with_coverage(
+            ThrowingListSourcesClient(),  # type: ignore[arg-type]
+            "inst_dummy",
+            ws_dir,
+            observation=dumped,
+            only_source_ids=("ws-a",),
+        )
+        assert sent_sources == ["ws-a"], (mode, sent_sources)
+        assert "missing_bindings" not in filtered
+        validated = NextWorkspaceObservation.model_validate(filtered)
+        assert validated.observed_source_ids == ("ws-a",)
+        assert validated.source_observations is not None
+        assert [s.source_id for s in validated.source_observations] == ["ws-a"]
+        res_mode = _assert_warm_matches_oracle(instance, workspace_observation=validated)
+        assert not any(item.reason == "workspace_binding_missing" for item in res_mode.items)
+
+
+def test_long_source_ids_catalog_adapter_and_cite_snapshot_boundary(tmp_path: Path) -> None:
+    """v1 catalog adapter, workspace observer, and snapshot cite() handle 129..256-char IDs."""
+    from cruxible_client.authoring.cite import cite
+    from cruxible_client.authoring.workspace import WorkspaceFiles, observe_next_workspace
+    from cruxible_client.contracts.write import SnapshotEvidence
+
+    long_129 = "a" + "b" * 128
+    long_232 = "m" + "c" * 231
+    long_255 = "y" + "d" * 254
+    long_256 = "z" + "e" * 255
+
+    for idx, sid in enumerate((long_129, long_232, long_256)):
+        ws_dir = tmp_path / f"ws_{idx}"
+        (ws_dir / ".cruxible").mkdir(parents=True)
+        (ws_dir / "docs").mkdir(parents=True)
+        (ws_dir / "docs" / "short.md").write_text("short body\n")
+        (ws_dir / "docs" / "long.md").write_text(f"long body {len(sid)}\n")
+        (ws_dir / ".cruxible" / "files.yaml").write_text(
+            "format: cruxible-sources-v1\n"
+            "sources:\n"
+            "  short-id:\n"
+            "    class: workspace\n"
+            "    path: docs/short.md\n"
+            f"  {sid}:\n"
+            "    class: workspace\n"
+            "    path: docs/long.md\n"
+        )
+        catalog = WorkspaceFiles(ws_dir)
+        names = {entry.name for entry in catalog.file_entries}
+        assert names == {"short-id", sid}, (len(sid), names)
+        obs = observe_next_workspace(ws_dir, skip_uncited_v1_sources=False)
+        obs_ids = {item["source_id"] for item in obs["source_observations"]}  # type: ignore[index]
+        assert obs_ids == {"short-id", sid}, (len(sid), obs_ids)
+
+    # cite(..., snapshot=True).resolve(workspace=...) must not raise OSError(ENAMETOOLONG) at 256.
+    for sid in (long_255, long_256):
+        resolved = cite(sid, snapshot=True).resolve(workspace=tmp_path)
+        assert isinstance(resolved, SnapshotEvidence)
+        assert resolved.source_id == sid

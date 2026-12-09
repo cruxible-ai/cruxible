@@ -585,6 +585,7 @@ class SourceListResponse(_StrictSourceRegistrationModel):
     git_oid: str
     items: tuple[SourceListItem, ...] = ()
     next_cursor: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    unregistered_cited_ids: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
 
 
 class SourceCaptureAdmissionRequest(_StrictSourceRegistrationModel):

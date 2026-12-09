@@ -237,3 +237,165 @@ def test_mcp_next_does_not_report_existing_files_gone_when_list_sources_fails(
         item.reason == "citation_drifted" and item.detail.get("drift_state") == "gone"
         for item in res_no_cat.items
     )
+
+
+def test_handle_playbill_next_preserves_legacy_citation_in_v1_catalog_without_uncited_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Successful governed listing preserves accepted legacy citations while skipping uncited v1."""
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from cruxible_client.authoring import workspace as ws_mod
+    from cruxible_client.contracts.sources import SourceListItem, SourceListResponse
+    from cruxible_client.contracts.write import SetChange, WriteRequest
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.discovery.next import (
+        NextRequest,
+        NextWorkspaceObservation,
+        service_playbill_next,
+    )
+    from cruxible_core.service.discovery.source_reads import (
+        list_registered_sources,
+        list_unregistered_cited_source_ids,
+    )
+    from tests.test_sources.test_next_source_semantics import (
+        KIND,
+        _caller,
+        _seed_family_admitting_world,
+        _whole_file_obs,
+    )
+
+    eval_time = datetime.now(UTC)
+
+    instance, keys = _seed_family_admitting_world(tmp_path)
+    legacy_body = b"legacy cited body unchanged\n"
+    # Accept a Claim citing `legacy-a` with NO governed SourceRegistration.
+    outcome = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            changes=(
+                SetChange(
+                    subject=f"{KIND}/legacy-claim",
+                    field="title",
+                    value="Legacy",
+                    evidence=_whole_file_obs("legacy-a", legacy_body),
+                ),
+            ),
+            because="seed accepted legacy citation without governed SourceRegistration",
+        ),
+        caller=_caller(keys),
+    )
+    assert outcome.status == "accepted", outcome
+
+    ws_dir = tmp_path / "ws_legacy_v1"
+    (ws_dir / ".cruxible").mkdir(parents=True)
+    (ws_dir / "docs").mkdir(parents=True)
+    (ws_dir / "docs" / "legacy.md").write_bytes(legacy_body)
+    lines = [
+        "format: cruxible-sources-v1",
+        "sources:",
+        "  legacy-a:",
+        "    class: workspace",
+        "    path: docs/legacy.md",
+    ]
+    for i in range(20):
+        (ws_dir / "docs" / f"uncited-{i:02d}.md").write_text(f"uncited {i}\n")
+        lines.extend(
+            [
+                f"  uncited-{i:02d}:",
+                "    class: workspace",
+                f"    path: docs/uncited-{i:02d}.md",
+            ]
+        )
+    (ws_dir / ".cruxible" / "files.yaml").write_text("\n".join(lines) + "\n")
+
+    read_paths: list[str] = []
+    coverage_sources: list[str] = []
+    reads_at_coverage: list[str] = []
+    real_read = ws_mod.read_projection_source
+
+    def _tracking_read(path: Path) -> bytes:
+        read_paths.append(path.name)
+        return real_read(path)
+
+    monkeypatch.setattr(ws_mod, "read_projection_source", _tracking_read)
+
+    class GovernedClient:
+        def list_sources(
+            self,
+            _instance_id: str,
+            *,
+            source_class: Any = None,
+            include_retired: bool = False,
+            cited_only: bool = False,
+            after: str | None = None,
+            limit: int = 200,
+            at: str | None = None,
+        ) -> SourceListResponse:
+            coord = instance.accepted_coordinate()
+            rows, next_cursor = list_registered_sources(
+                instance,
+                coord,
+                source_class=source_class,
+                include_retired=include_retired,
+                cited_only=cited_only,
+                after=after,
+                limit=limit,
+            )
+            unregistered = (
+                list_unregistered_cited_source_ids(instance, coord)
+                if cited_only and after is None and source_class in (None, "workspace")
+                else ()
+            )
+            return SourceListResponse(
+                git_oid=coord.git_oid,
+                items=tuple(
+                    SourceListItem(source=src, artifact_digest=digest) for src, digest in rows
+                ),
+                next_cursor=next_cursor,
+                unregistered_cited_ids=unregistered,
+            )
+
+        def resolve_coverage(self, _instance_id: str, **kwargs: Any) -> Any:
+            from cruxible_core.coverage.adapter import WorkingSourceObservation
+            from cruxible_core.service.discovery.coverage import service_resolve_playbill_coverage
+
+            reads_at_coverage.extend(read_paths)
+            coverage_sources.extend(
+                str(item["source"]["identity"]) for item in kwargs["observations"]
+            )
+            obs = [WorkingSourceObservation.model_validate(item) for item in kwargs["observations"]]
+            result = service_resolve_playbill_coverage(
+                instance,
+                instance_id="inst_test",
+                observations=obs,
+                only_observed_sources=bool(kwargs.get("only_observed_sources", False)),
+            )
+            return SimpleNamespace(
+                coordinate=result.at,
+                result=result.model_dump(mode="json"),
+                observation_receipt=None,
+            )
+
+        def next(self, _instance_id: str, **kwargs: Any) -> Any:
+            return service_playbill_next(
+                instance,
+                request=NextRequest(
+                    evaluation_time=eval_time,
+                    access_profile=kwargs["access_profile"],
+                    workspace_observation=NextWorkspaceObservation.model_validate(
+                        kwargs["workspace_observation"]
+                    ),
+                ),
+            )
+
+    monkeypatch.setenv("CRUXIBLE_MCP_WORKSPACE_ROOT", str(ws_dir))
+    monkeypatch.setattr(handlers, "_get_client", lambda: GovernedClient())
+    result = handlers.handle_playbill_next("inst_test", evaluation_time=eval_time.isoformat())
+    assert not any(
+        item.reason in {"citation_source_unobserved", "citation_drifted"} for item in result.items
+    ), result.items
+    assert coverage_sources == ["legacy-a"], coverage_sources
+    assert reads_at_coverage == ["legacy.md"], reads_at_coverage

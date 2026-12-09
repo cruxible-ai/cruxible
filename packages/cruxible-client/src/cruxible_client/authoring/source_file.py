@@ -432,6 +432,7 @@ def read_governed_sources(
     cited_only: bool = False,
     at: str | None = None,
     need_coordinate: bool = True,
+    unregistered_out: set[str] | None = None,
 ) -> tuple[AcceptedCoordinate, dict[str, SourceRegistration]]:
     """Page all governed SourceRegistrations from the daemon at one consistent coordinate."""
 
@@ -463,6 +464,12 @@ def read_governed_sources(
                 generation_root="sha256:" + "0" * 64,
                 compiler_digest="sha256:" + "0" * 64,
             )
+        if unregistered_out is not None:
+            extra_unregistered = getattr(page, "unregistered_cited_ids", ())
+            if extra_unregistered:
+                unregistered_out.update(
+                    str(item) for item in extra_unregistered if isinstance(item, str)
+                )
         for item in page.items:
             reg = SourceRegistration.model_validate(item.source.model_dump(mode="json"))
             sources[reg.source_id] = reg
