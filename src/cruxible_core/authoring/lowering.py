@@ -321,13 +321,18 @@ from cruxible_core.claims.claim_retirement import (
 )
 from cruxible_core.claims.claim_type_migrations import (
     ClaimTypeDependentDisposition,
+    ClaimTypeMigrationDisposition,
     ClaimTypeMigrationError,
     ClaimTypeMigrationInventoryItemV1,
     build_dependent_closure_candidate,
     claim_type_migration_inventory,
     resolve_claim_type_succession,
 )
-from cruxible_core.claims.closure import selected_reverse_neighbors
+from cruxible_core.claims.closure import (
+    is_provenance_pin,
+    parse_dependency_artifact,
+    selected_reverse_neighbors,
+)
 from cruxible_core.claims.enum_resolution import tree_enum_resolver
 from cruxible_core.compiler.compiler import (
     admits_revision_74,
@@ -7770,17 +7775,17 @@ def _refuse_contended_succession_paths(
     """Refuse a set that settles one artifact twice: in a succession and as a member.
 
     A succession rewrites every dependent of the ClaimType it succeeds. Another
-    member that authors one of those same paths -- a `ClaimRetirementMember`
-    withdrawing a carried Claim, or an explicit `ProcedureMandate` member
-    simultaneously edited -- would chain off a version this generation never
+    member that authors one of those same paths -- such as a `ClaimRetirementMember`
+    withdrawing a carried Claim -- would chain off a version this generation never
     accepts, and the compiler would answer with a raw `stale_predecessor` or
     `predecessor_mismatch` diagnostic rather than a refusal an author can act
     on. Both members are named here instead, before the tree is compiled.
 
-    Two overlaps are legitimate and exempt: the re-authoring siblings these
-    successions lowered themselves, and the definition-stage members they
-    re-pin -- re-pinning what the same set just defined is what the staged tree
-    is for.
+    Three overlaps are legitimate and exempt: the re-authoring siblings these
+    successions lowered themselves, the definition-stage members they re-pin,
+    and explicit `ProcedureMandate` members that are deferred to the
+    `procedure_mandate` stage (excluded from `changed_paths` by the caller) so
+    ClaimType succession and Mandate revision coalesce cleanly in one change set.
     """
 
     for path in sorted(changed_paths, key=lambda item: item.encode("utf-8")):
@@ -7966,6 +7971,45 @@ def _stage_claim_type_successions(
     union_inventory = tuple(union_by_path[item_path] for item_path in sorted(union_by_path))
     union_by_identity = {item.identity.qualified: item for item in union_inventory}
 
+    # An explicit live ProcedureMandate member in the same change set owns its
+    # own successor, lowered in the later `procedure_mandate` stage against the
+    # successor ClaimTypes, Lines, and Queries and anchored to the accepted
+    # Mandate predecessor digest. Defer it from automatic carry whenever no
+    # other dependent in this closure pins that Mandate.
+    explicit_mandate_candidates: dict[str, int] = {
+        item_path: other
+        for item_path, item in union_by_path.items()
+        if "retire" in item.permitted_dispositions
+        and (other := owner_by_path.get(item_path)) is not None
+        and isinstance(members[other], ProcedureMandateAuthoringPayload)
+    }
+    pinned_explicit_mandates: set[str] = set()
+    if explicit_mandate_candidates:
+        explicit_ids = {
+            union_by_path[item_path].identity.qualified for item_path in explicit_mandate_candidates
+        }
+        for item_path in union_by_path:
+            if item_path in explicit_mandate_candidates:
+                continue
+            parsed_dep = parse_dependency_artifact(item_path, staged_tree[item_path], by_name=True)
+            if parsed_dep is None:
+                continue
+            for pin in parsed_dep.pins:
+                if (
+                    not is_provenance_pin(parsed_dep.artifact_kind, pin.role)
+                    and pin.target.qualified in explicit_ids
+                ):
+                    pinned_explicit_mandates.add(pin.target.qualified)
+    deferred_mandate_paths: dict[str, int] = {
+        item_path: other
+        for item_path, other in explicit_mandate_candidates.items()
+        if union_by_path[item_path].identity.qualified not in pinned_explicit_mandates
+    }
+    deferred_mandate_ids: dict[str, int] = {
+        union_by_path[item_path].identity.qualified: other
+        for item_path, other in deferred_mandate_paths.items()
+    }
+
     expanded_members: dict[int, ClaimTypeSuccessionMember] = {}
     original_positions: dict[tuple[int, str], int] = {}
     for index in staging:
@@ -7976,6 +8020,32 @@ def _stage_claim_type_successions(
         inventory = member_inventories[index]
         required = {item.identity.qualified: item for item in inventory}
         try:
+            for pos, dep in enumerate(member.dependents):
+                dep_id = dep.identity.qualified
+                explicit_idx = deferred_mandate_ids.get(dep_id)
+                if explicit_idx is None:
+                    continue
+                explicit_member = members[explicit_idx]
+                assert isinstance(explicit_member, ProcedureMandateAuthoringPayload)
+                expected_disp = "retire" if explicit_member.retire else "successor"
+                if dep.disposition != expected_disp:
+                    _refuse(
+                        "cruxible.authoring.claim_type_succession_dependent_invalid",
+                        f"dependents[{pos}].disposition",
+                        f"Succession disposition {dep.disposition!r} for {dep_id} disagrees with "
+                        f"explicit ProcedureMandate member {explicit_idx} "
+                        f"(retire={explicit_member.retire!r}).",
+                        repair_kind="replace_dependents",
+                        repair_description=(
+                            "Drop the conflicting dependent disposition or align it with the "
+                            "explicit ProcedureMandate member's lifecycle."
+                        ),
+                        replacement={
+                            "identity": dep_id,
+                            "members": sorted((index, explicit_idx)),
+                            "path": union_by_identity[dep_id].path,
+                        },
+                    )
             if member.carry_all:
                 # The server fills the closure: every member the author did not name is
                 # carried to the successor as it stands, retired Claims included, so a
@@ -7993,6 +8063,7 @@ def _stage_claim_type_successions(
                                         )
                                         for item in inventory
                                         if item.identity.qualified not in named
+                                        and item.identity.qualified not in deferred_mandate_ids
                                     ),
                                 ),
                                 key=lambda item: item.identity.qualified.encode("utf-8"),
@@ -8027,6 +8098,7 @@ def _stage_claim_type_successions(
                                         )
                                         for item in inventory
                                         if item.identity.qualified not in named
+                                        and item.identity.qualified not in deferred_mandate_ids
                                     ),
                                 ),
                                 key=lambda item: item.identity.qualified.encode("utf-8"),
@@ -8035,7 +8107,17 @@ def _stage_claim_type_successions(
                     }
                 )
             supplied = {item.identity.qualified: item for item in member.dependents}
-            if set(required) != set(supplied):
+            required_for_closure = {
+                dep_id: item
+                for dep_id, item in required.items()
+                if dep_id not in deferred_mandate_ids
+            }
+            supplied_for_closure = {
+                dep_id: dep
+                for dep_id, dep in supplied.items()
+                if dep_id not in deferred_mandate_ids
+            }
+            if set(required_for_closure) != set(supplied_for_closure):
                 _refuse(
                     "cruxible.authoring.claim_type_succession_closure_incomplete",
                     "dependents",
@@ -8054,10 +8136,14 @@ def _stage_claim_type_successions(
                         "migrate` in preflight mode."
                     ),
                     replacement={
-                        **_closure_difference(required, supplied),
-                        "required_dependents": [item.model_dump(mode="json") for item in inventory],
+                        **_closure_difference(required_for_closure, supplied_for_closure),
+                        "required_dependents": [
+                            item.model_dump(mode="json")
+                            for item in inventory
+                            if item.identity.qualified not in deferred_mandate_ids
+                        ],
                         "supplied_dependents": sorted(
-                            supplied, key=lambda item: item.encode("utf-8")
+                            supplied_for_closure, key=lambda item: item.encode("utf-8")
                         ),
                     },
                 )
@@ -8108,6 +8194,8 @@ def _stage_claim_type_successions(
     for index in staging:
         for dependent in expanded_members[index].dependents:
             dep_id = dependent.identity.qualified
+            if dep_id in deferred_mandate_ids:
+                continue
             existing = merged_entries.get(dep_id)
             if existing is None:
                 merged_entries[dep_id] = (index, dependent)
@@ -8282,13 +8370,16 @@ def _stage_claim_type_successions(
     _refuse_contended_succession_paths(
         owners_by_path=owners_by_path,
         default_index=staging[0],
-        changed_paths=set(union_by_path),
+        changed_paths=set(union_by_path) - set(deferred_mandate_paths),
         owner_by_path=owner_by_path,
         re_authored=re_authored_set,
         succession_indices=succession_set,
         members=members,
     )
 
+    closure_inventory = tuple(
+        item for item in union_inventory if item.path not in deferred_mandate_paths
+    )
     dispositions = tuple(
         ClaimTypeDependentDisposition(
             identity=entry.identity,
@@ -8296,14 +8387,14 @@ def _stage_claim_type_successions(
             claim_retirement_reason=entry.claim_retirement_reason,
             claim_effective_until=entry.claim_effective_until,
         )
-        for _owner, entry in (merged_entries[item.identity.qualified] for item in union_inventory)
+        for _owner, entry in (merged_entries[item.identity.qualified] for item in closure_inventory)
     )
     base_coordinate = AcceptedCoordinate.from_internal(base)
     try:
         writes, normalized = build_dependent_closure_candidate(
             tree=working,
             changed=changed,
-            inventory=union_inventory,
+            inventory=closure_inventory,
             dispositions=dispositions,
             authored_successors=authored,
             historical_procedure_provider=lambda digest: instance.accepted_artifact_version(
@@ -8366,6 +8457,14 @@ def _stage_claim_type_successions(
         members=members,
     )
     normalized_by_id = {item.identity.qualified: item for item in normalized}
+    for dep_path, explicit_idx in deferred_mandate_paths.items():
+        dep_item = union_by_path[dep_path]
+        explicit_member = members[explicit_idx]
+        assert isinstance(explicit_member, ProcedureMandateAuthoringPayload)
+        normalized_by_id[dep_item.identity.qualified] = ClaimTypeMigrationDisposition(
+            identity=dep_item.identity,
+            disposition="retire" if explicit_member.retire else "successor",
+        )
     per_member_resolved: dict[int, dict[str, object]] = {}
     for index in staging:
         member_norm = tuple(
