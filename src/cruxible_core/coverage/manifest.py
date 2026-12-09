@@ -121,7 +121,9 @@ class CoverageWorkingSetScopeV1(_StrictManifestModel):
     sources: tuple[LogicalSourceIdentity, ...] = ()
     complete: bool = True
     truncation_reason_codes: tuple[str, ...] = ()
-    _source_keys_cache: frozenset[bytes] | None = PrivateAttr(default=None)
+    _source_keys_cache: tuple[tuple[LogicalSourceIdentity, ...], frozenset[bytes]] | None = (
+        PrivateAttr(default=None)
+    )
 
     @field_validator("sources")
     @classmethod
@@ -146,10 +148,13 @@ class CoverageWorkingSetScopeV1(_StrictManifestModel):
         return self
 
     def covers(self, source: LogicalSourceIdentity) -> bool:
-        cache = self._source_keys_cache
-        if cache is None:
-            cache = frozenset(item.sort_key for item in self.sources)
-            self._source_keys_cache = cache
+        sources = self.sources
+        cached = self._source_keys_cache
+        if cached is not None and cached[0] is sources:
+            cache = cached[1]
+        else:
+            cache = frozenset(item.sort_key for item in sources)
+            self._source_keys_cache = (sources, cache)
         return source.sort_key in cache
 
     def _clear_caches(self) -> None:
@@ -159,6 +164,14 @@ class CoverageWorkingSetScopeV1(_StrictManifestModel):
         copied = super().model_copy(update=update, deep=deep)
         copied._clear_caches()
         return copied
+
+    def copy(self, *args: Any, **kwargs: Any) -> Self:
+        copied = super().copy(*args, **kwargs)
+        copied._clear_caches()
+        return copied
+
+    def __replace__(self, **changes: Any) -> Self:
+        return self.model_copy(update=changes)
 
     def __copy__(self) -> Self:
         copied = super().__copy__()
@@ -206,9 +219,9 @@ class CoverageManifestBodyV1(_StrictManifestModel):
     watcher_health: CoverageWatcherHealthV1 = "absent"
     completeness: Literal["complete", "partial"] = "complete"
     truncation_reason_codes: tuple[str, ...] = ()
-    _commitments_by_source_cache: dict[bytes, WorkingSourceCommitmentV1] | None = PrivateAttr(
-        default=None
-    )
+    _commitments_by_source_cache: (
+        tuple[tuple[WorkingSourceCommitmentV1, ...], dict[bytes, WorkingSourceCommitmentV1]] | None
+    ) = PrivateAttr(default=None)
 
     @field_validator("instance_id")
     @classmethod
@@ -252,10 +265,13 @@ class CoverageManifestBodyV1(_StrictManifestModel):
         return self
 
     def commitment_for(self, source: LogicalSourceIdentity) -> WorkingSourceCommitmentV1 | None:
-        cache = self._commitments_by_source_cache
-        if cache is None:
-            cache = {item.source.sort_key: item for item in self.sources}
-            self._commitments_by_source_cache = cache
+        sources = self.sources
+        cached = self._commitments_by_source_cache
+        if cached is not None and cached[0] is sources:
+            cache = cached[1]
+        else:
+            cache = {item.source.sort_key: item for item in sources}
+            self._commitments_by_source_cache = (sources, cache)
         return cache.get(source.sort_key)
 
     def _clear_caches(self) -> None:
@@ -265,6 +281,14 @@ class CoverageManifestBodyV1(_StrictManifestModel):
         copied = super().model_copy(update=update, deep=deep)
         copied._clear_caches()
         return copied
+
+    def copy(self, *args: Any, **kwargs: Any) -> Self:
+        copied = super().copy(*args, **kwargs)
+        copied._clear_caches()
+        return copied
+
+    def __replace__(self, **changes: Any) -> Self:
+        return self.model_copy(update=changes)
 
     def __copy__(self) -> Self:
         copied = super().__copy__()

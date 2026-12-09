@@ -221,12 +221,12 @@ class EvidenceCitationIndexV1(_StrictCoverageIndexModel):
     at: AcceptedCoordinate
     citations: tuple[EvidenceCitationV1, ...] = ()
     truncated: bool = False
-    _by_commitment_cache: dict[str, tuple[EvidenceCitationV1, ...]] | None = PrivateAttr(
-        default=None
-    )
-    _by_logical_source_cache: dict[bytes, tuple[EvidenceCitationV1, ...]] | None = PrivateAttr(
-        default=None
-    )
+    _by_commitment_cache: (
+        tuple[tuple[EvidenceCitationV1, ...], dict[str, tuple[EvidenceCitationV1, ...]]] | None
+    ) = PrivateAttr(default=None)
+    _by_logical_source_cache: (
+        tuple[tuple[EvidenceCitationV1, ...], dict[bytes, tuple[EvidenceCitationV1, ...]]] | None
+    ) = PrivateAttr(default=None)
 
     @field_validator("citations")
     @classmethod
@@ -239,24 +239,30 @@ class EvidenceCitationIndexV1(_StrictCoverageIndexModel):
         return value
 
     def by_commitment(self, commitment_digest: str) -> tuple[EvidenceCitationV1, ...]:
-        cache = self._by_commitment_cache
-        if cache is None:
+        citations = self.citations
+        cached = self._by_commitment_cache
+        if cached is not None and cached[0] is citations:
+            cache = cached[1]
+        else:
             grouped: dict[str, list[EvidenceCitationV1]] = {}
-            for item in self.citations:
+            for item in citations:
                 grouped.setdefault(item.commitment_digest, []).append(item)
             cache = {digest: tuple(items) for digest, items in grouped.items()}
-            self._by_commitment_cache = cache
+            self._by_commitment_cache = (citations, cache)
         return cache.get(commitment_digest, ())
 
     def by_logical_source(self, source: LogicalSourceIdentity) -> tuple[EvidenceCitationV1, ...]:
-        cache = self._by_logical_source_cache
-        if cache is None:
+        citations = self.citations
+        cached = self._by_logical_source_cache
+        if cached is not None and cached[0] is citations:
+            cache = cached[1]
+        else:
             grouped: dict[bytes, list[EvidenceCitationV1]] = {}
-            for item in self.citations:
+            for item in citations:
                 if item.accepted_source is not None:
                     grouped.setdefault(item.accepted_source.sort_key, []).append(item)
             cache = {source_key: tuple(items) for source_key, items in grouped.items()}
-            self._by_logical_source_cache = cache
+            self._by_logical_source_cache = (citations, cache)
         return cache.get(source.sort_key, ())
 
     def _clear_caches(self) -> None:
@@ -267,6 +273,14 @@ class EvidenceCitationIndexV1(_StrictCoverageIndexModel):
         copied = super().model_copy(update=update, deep=deep)
         copied._clear_caches()
         return copied
+
+    def copy(self, *args: Any, **kwargs: Any) -> Self:
+        copied = super().copy(*args, **kwargs)
+        copied._clear_caches()
+        return copied
+
+    def __replace__(self, **changes: Any) -> Self:
+        return self.model_copy(update=changes)
 
     def __copy__(self) -> Self:
         copied = super().__copy__()
@@ -475,18 +489,26 @@ class WorkingOccurrenceOverlayV2(_StrictCoverageIndexModel):
     source_scan_proofs: tuple[CoverageCommitmentScanProof, ...] = ()
     truncated: bool = False
     truncation_reason_codes: tuple[str, ...] = ()
-    _commitments_by_source_cache: dict[bytes, WorkingSourceCommitmentV1] | None = PrivateAttr(
-        default=None
-    )
-    _occurrences_by_source_cache: dict[bytes, tuple[WorkingOccurrence, ...]] | None = PrivateAttr(
-        default=None
-    )
-    _proofs_by_source_cache: dict[bytes, tuple[CoverageCommitmentScanProof, ...]] | None = (
-        PrivateAttr(default=None)
-    )
-    _scanned_by_source_cache: dict[bytes, frozenset[tuple[str, int]]] | None = PrivateAttr(
-        default=None
-    )
+    _commitments_by_source_cache: (
+        tuple[tuple[WorkingSourceCommitmentV1, ...], dict[bytes, WorkingSourceCommitmentV1]] | None
+    ) = PrivateAttr(default=None)
+    _occurrences_by_source_cache: (
+        tuple[tuple[WorkingOccurrence, ...], dict[bytes, tuple[WorkingOccurrence, ...]]] | None
+    ) = PrivateAttr(default=None)
+    _proofs_by_source_cache: (
+        tuple[
+            tuple[CoverageCommitmentScanProof, ...],
+            dict[bytes, tuple[CoverageCommitmentScanProof, ...]],
+        ]
+        | None
+    ) = PrivateAttr(default=None)
+    _scanned_by_source_cache: (
+        tuple[
+            tuple[CoverageCommitmentScanProof, ...],
+            dict[bytes, frozenset[tuple[str, int]]],
+        ]
+        | None
+    ) = PrivateAttr(default=None)
 
     @field_validator("sources")
     @classmethod
@@ -535,38 +557,51 @@ class WorkingOccurrenceOverlayV2(_StrictCoverageIndexModel):
         dict[bytes, tuple[CoverageCommitmentScanProof, ...]],
         dict[bytes, frozenset[tuple[str, int]]],
     ]:
-        proofs_cache = self._proofs_by_source_cache
-        scanned_cache = self._scanned_by_source_cache
-        if proofs_cache is None or scanned_cache is None:
-            grouped: dict[bytes, list[CoverageCommitmentScanProof]] = {}
-            scanned_grouped: dict[bytes, set[tuple[str, int]]] = {}
-            for item in self.source_scan_proofs:
-                source_key = item.source.sort_key
-                grouped.setdefault(source_key, []).append(item)
-                scanned_grouped.setdefault(source_key, set()).add(
-                    (item.commitment_digest, item.byte_length)
-                )
-            proofs_cache = {key: tuple(items) for key, items in grouped.items()}
-            scanned_cache = {key: frozenset(pairs) for key, pairs in scanned_grouped.items()}
-            self._proofs_by_source_cache = proofs_cache
-            self._scanned_by_source_cache = scanned_cache
+        proofs = self.source_scan_proofs
+        proofs_cached = self._proofs_by_source_cache
+        scanned_cached = self._scanned_by_source_cache
+        if (
+            proofs_cached is not None
+            and scanned_cached is not None
+            and proofs_cached[0] is proofs
+            and scanned_cached[0] is proofs
+        ):
+            return proofs_cached[1], scanned_cached[1]
+        grouped: dict[bytes, list[CoverageCommitmentScanProof]] = {}
+        scanned_grouped: dict[bytes, set[tuple[str, int]]] = {}
+        for item in proofs:
+            source_key = item.source.sort_key
+            grouped.setdefault(source_key, []).append(item)
+            scanned_grouped.setdefault(source_key, set()).add(
+                (item.commitment_digest, item.byte_length)
+            )
+        proofs_cache = {key: tuple(items) for key, items in grouped.items()}
+        scanned_cache = {key: frozenset(pairs) for key, pairs in scanned_grouped.items()}
+        self._proofs_by_source_cache = (proofs, proofs_cache)
+        self._scanned_by_source_cache = (proofs, scanned_cache)
         return proofs_cache, scanned_cache
 
     def commitment_for(self, source: LogicalSourceIdentity) -> WorkingSourceCommitmentV1 | None:
-        cache = self._commitments_by_source_cache
-        if cache is None:
-            cache = {item.source.sort_key: item for item in self.sources}
-            self._commitments_by_source_cache = cache
+        sources = self.sources
+        cached = self._commitments_by_source_cache
+        if cached is not None and cached[0] is sources:
+            cache = cached[1]
+        else:
+            cache = {item.source.sort_key: item for item in sources}
+            self._commitments_by_source_cache = (sources, cache)
         return cache.get(source.sort_key)
 
     def occurrences_for(self, source: LogicalSourceIdentity) -> tuple[WorkingOccurrence, ...]:
-        cache = self._occurrences_by_source_cache
-        if cache is None:
+        occurrences = self.occurrences
+        cached = self._occurrences_by_source_cache
+        if cached is not None and cached[0] is occurrences:
+            cache = cached[1]
+        else:
             grouped: dict[bytes, list[WorkingOccurrence]] = {}
-            for item in self.occurrences:
+            for item in occurrences:
                 grouped.setdefault(item.source.sort_key, []).append(item)
             cache = {key: tuple(items) for key, items in grouped.items()}
-            self._occurrences_by_source_cache = cache
+            self._occurrences_by_source_cache = (occurrences, cache)
         return cache.get(source.sort_key, ())
 
     def proofs_for(self, source: LogicalSourceIdentity) -> tuple[CoverageCommitmentScanProof, ...]:
@@ -602,6 +637,14 @@ class WorkingOccurrenceOverlayV2(_StrictCoverageIndexModel):
         copied = super().model_copy(update=update, deep=deep)
         copied._clear_caches()
         return copied
+
+    def copy(self, *args: Any, **kwargs: Any) -> Self:
+        copied = super().copy(*args, **kwargs)
+        copied._clear_caches()
+        return copied
+
+    def __replace__(self, **changes: Any) -> Self:
+        return self.model_copy(update=changes)
 
     def __copy__(self) -> Self:
         copied = super().__copy__()

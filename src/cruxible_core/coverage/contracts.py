@@ -165,7 +165,7 @@ class LogicalSourceIdentity(_StrictCoverageModel):
     tag: Literal["playbill-logical-source-identity-v1"] = "playbill-logical-source-identity-v1"
     plane: Literal["ledger", "external"]
     identity: str
-    _sort_key_cache: bytes | None = PrivateAttr(default=None)
+    _sort_key_cache: tuple[str, str, bytes] | None = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def _identity_grammar(self) -> "LogicalSourceIdentity":
@@ -184,10 +184,11 @@ class LogicalSourceIdentity(_StrictCoverageModel):
     @property
     def sort_key(self) -> bytes:
         cached = self._sort_key_cache
-        if cached is None:
-            cached = f"{self.plane}\x00{self.identity}".encode()
-            self._sort_key_cache = cached
-        return cached
+        if cached is not None and cached[0] == self.plane and cached[1] == self.identity:
+            return cached[2]
+        key = f"{self.plane}\x00{self.identity}".encode()
+        self._sort_key_cache = (self.plane, self.identity, key)
+        return key
 
     def _clear_caches(self) -> None:
         self._sort_key_cache = None
@@ -196,6 +197,14 @@ class LogicalSourceIdentity(_StrictCoverageModel):
         copied = super().model_copy(update=update, deep=deep)
         copied._clear_caches()
         return copied
+
+    def copy(self, *args: Any, **kwargs: Any) -> Self:
+        copied = super().copy(*args, **kwargs)
+        copied._clear_caches()
+        return copied
+
+    def __replace__(self, **changes: Any) -> Self:
+        return self.model_copy(update=changes)
 
     def __copy__(self) -> Self:
         copied = super().__copy__()

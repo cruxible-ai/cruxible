@@ -648,3 +648,117 @@ def test_warmed_coverage_model_copies_invalidate_derived_caches() -> None:
         assert empty_manifest.commitment_for(HANDBOOK) is None
     assert manifest.scope.covers(HANDBOOK) is True
     assert manifest.commitment_for(HANDBOOK) is not None
+
+
+def test_warmed_coverage_model_deprecated_copy_and_replace_invalidate_caches() -> None:
+    """Deprecated `BaseModel.copy(update=...)` and `copy.replace` also match fresh JSON models."""
+
+    import copy
+    import warnings
+
+    from cruxible_core.coverage.indexes import WorkingOccurrenceOverlayV2
+
+    other = LogicalSourceIdentity(plane="external", identity="other-doc")
+    citations = index_v2(
+        capture(HANDBOOK, CITED, name="handbook-cited"),
+        capture(other, PREAMBLE, name="other-preamble"),
+    )
+    snapshot = overlay(
+        working(HANDBOOK, HANDBOOK_BODY),
+        working(other, PREAMBLE + EPILOGUE),
+        citations=citations,
+    )
+    manifest = manifest_v2(citations, snapshot)
+
+    # Warm all five models before copying.
+    assert HANDBOOK.sort_key == b"ledger\x00documents/handbook.md"
+    first_digest = citations.citations[0].commitment_digest
+    assert len(citations.by_commitment(first_digest)) == 1
+    assert len(citations.by_logical_source(HANDBOOK)) == 1
+    assert snapshot.commitment_for(HANDBOOK) is not None
+    assert len(snapshot.occurrences_for(HANDBOOK)) >= 1
+    proof = snapshot.proofs_for(HANDBOOK)[0]
+    assert snapshot.scanned(HANDBOOK, proof.commitment_digest, proof.byte_length) is True
+    assert manifest.scope.covers(HANDBOOK) is True
+    assert manifest.commitment_for(HANDBOOK) is not None
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+
+        # 1. LogicalSourceIdentity via deprecated copy() (shallow & deep) and copy.replace().
+        for deep in (False, True):
+            copied_id = HANDBOOK.copy(update={"identity": "documents/other.md"}, deep=deep)
+            assert copied_id.sort_key == b"ledger\x00documents/other.md"
+        if hasattr(copy, "replace"):
+            replaced_id = copy.replace(HANDBOOK, identity="documents/other.md")
+            assert replaced_id.sort_key == b"ledger\x00documents/other.md"
+
+        # 2. EvidenceCitationIndexV2 via deprecated copy() and copy.replace().
+        for deep in (False, True):
+            empty_index = citations.copy(update={"citations": ()}, deep=deep)
+            assert empty_index.by_commitment(first_digest) == ()
+            assert empty_index.by_logical_source(HANDBOOK) == ()
+        if hasattr(copy, "replace"):
+            replaced_index = copy.replace(citations, citations=())
+            assert replaced_index.by_commitment(first_digest) == ()
+            assert replaced_index.by_logical_source(HANDBOOK) == ()
+
+        # 3. WorkingOccurrenceOverlayV2 via deprecated copy() and copy.replace() — resolver parity.
+        variants = [
+            snapshot.copy(update={"source_scan_proofs": ()}, deep=False),
+            snapshot.copy(update={"source_scan_proofs": ()}, deep=True),
+        ]
+        if hasattr(copy, "replace"):
+            variants.append(copy.replace(snapshot, source_scan_proofs=()))
+        for stripped_overlay in variants:
+            reconstructed = WorkingOccurrenceOverlayV2.model_validate_json(
+                stripped_overlay.model_dump_json()
+            )
+            assert stripped_overlay == reconstructed
+            assert stripped_overlay.proofs_for(HANDBOOK) == ()
+            assert stripped_overlay.scanned_for(HANDBOOK) == frozenset()
+            assert (
+                stripped_overlay.scanned(HANDBOOK, proof.commitment_digest, proof.byte_length)
+                is False
+            )
+            stripped_manifest = manifest_v2(citations, stripped_overlay)
+            from_copy = resolve_coverage_v3(
+                request(HANDBOOK),
+                index=citations,
+                overlay=stripped_overlay,
+                access=profile(),
+                manifest=stripped_manifest,
+            )
+            from_fresh = resolve_coverage_v3(
+                request(HANDBOOK),
+                index=citations,
+                overlay=reconstructed,
+                access=profile(),
+                manifest=stripped_manifest,
+            )
+            assert from_copy.spans[0].health == "partial"
+            assert from_copy.spans[0].match_state == "candidate"
+            assert from_copy.spans[0].commitment_scan_proofs == ()
+            assert canonical_bytes(from_copy.model_dump(mode="json")) == canonical_bytes(
+                from_fresh.model_dump(mode="json")
+            )
+
+        for deep in (False, True):
+            emptied_overlay = snapshot.copy(
+                update={"sources": (), "occurrences": (), "source_scan_proofs": ()},
+                deep=deep,
+            )
+            assert emptied_overlay.commitment_for(HANDBOOK) is None
+            assert emptied_overlay.occurrences_for(HANDBOOK) == ()
+
+        # 4. CoverageWorkingSetScopeV1 and CoverageManifestBodyV2 via copy() and copy.replace().
+        for deep in (False, True):
+            empty_scope = manifest.scope.copy(update={"sources": ()}, deep=deep)
+            assert empty_scope.covers(HANDBOOK) is False
+            empty_manifest = manifest.copy(update={"scope": empty_scope, "sources": ()}, deep=deep)
+            assert empty_manifest.commitment_for(HANDBOOK) is None
+        if hasattr(copy, "replace"):
+            replaced_scope = copy.replace(manifest.scope, sources=())
+            assert replaced_scope.covers(HANDBOOK) is False
+            replaced_manifest = copy.replace(manifest, scope=replaced_scope, sources=())
+            assert replaced_manifest.commitment_for(HANDBOOK) is None
