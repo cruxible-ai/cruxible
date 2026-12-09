@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -584,6 +585,7 @@ def parse_projection_tree(
     accepted_coordinates_by_sequence: Mapping[int, AcceptedCoordinate] | None = None,
     verified_change_sets: tuple[tuple[str, ChangeSetRecord], ...] | None = None,
     selected_member_history: tuple[tuple[str, ChangeSetRecord], ...] | None = None,
+    indexed_revision: Callable[[str, str], int] | None = None,
     carry_members: bool = False,
     by_name: bool = False,
 ) -> ParsedProjectionTree:
@@ -641,6 +643,12 @@ def parse_projection_tree(
     ] != list(range(1, len(change_sets) + 1)):
         raise ProjectionFormatError("change-set history must be contiguous from sequence one")
     accepted_change_sets = _IndexedRecords(change_sets)
+
+    def revision(*, path: str, artifact_digest: str) -> int:
+        if indexed_revision is not None:
+            return indexed_revision(path, artifact_digest)
+        return projected_revision(accepted_change_sets, path=path, artifact_digest=artifact_digest)
+
     accepted_coordinates = dict(accepted_coordinates_by_sequence or {})
     if coordinate is not None and change_sets:
         latest_sequence = change_sets[-1][1].sequence
@@ -673,8 +681,7 @@ def parse_projection_tree(
                         path=path,
                         artifact_digest=digest,
                         predecessor_digest=None,
-                        revision=projected_revision(
-                            accepted_change_sets,
+                        revision=revision(
                             path=path,
                             artifact_digest=digest,
                         ),
@@ -693,8 +700,7 @@ def parse_projection_tree(
                         path=path,
                         artifact_digest=digest,
                         predecessor_digest=None,
-                        revision=projected_revision(
-                            accepted_change_sets,
+                        revision=revision(
                             path=path,
                             artifact_digest=digest,
                         ),
@@ -722,8 +728,7 @@ def parse_projection_tree(
                         path,
                         digest,
                         shape.predecessor_digest,
-                        projected_revision(
-                            accepted_change_sets,
+                        revision(
                             path=path,
                             artifact_digest=digest,
                         ),
@@ -760,8 +765,7 @@ def parse_projection_tree(
                         path,
                         digest,
                         capability.predecessor_digest,
-                        projected_revision(
-                            accepted_change_sets,
+                        revision(
                             path=path,
                             artifact_digest=digest,
                         ),
@@ -799,8 +803,7 @@ def parse_projection_tree(
                         path,
                         digest,
                         subject_kind.lifecycle.predecessor_digest,
-                        projected_revision(
-                            accepted_change_sets,
+                        revision(
                             path=path,
                             artifact_digest=digest,
                         ),
@@ -826,8 +829,7 @@ def parse_projection_tree(
                         path,
                         digest,
                         trigger.lifecycle.predecessor_digest,
-                        projected_revision(
-                            accepted_change_sets,
+                        revision(
                             path=path,
                             artifact_digest=digest,
                         ),
@@ -862,8 +864,7 @@ def parse_projection_tree(
                         path,
                         digest,
                         runbook.lifecycle.predecessor_digest,
-                        projected_revision(
-                            accepted_change_sets,
+                        revision(
                             path=path,
                             artifact_digest=digest,
                         ),
@@ -891,8 +892,7 @@ def parse_projection_tree(
                         path,
                         digest,
                         source.lifecycle.predecessor_digest,
-                        projected_revision(
-                            accepted_change_sets,
+                        revision(
                             path=path,
                             artifact_digest=digest,
                         ),
@@ -918,8 +918,7 @@ def parse_projection_tree(
                         path,
                         digest,
                         note.lifecycle.predecessor_digest,
-                        projected_revision(
-                            accepted_change_sets,
+                        revision(
                             path=path,
                             artifact_digest=digest,
                         ),
@@ -948,8 +947,7 @@ def parse_projection_tree(
                         path,
                         digest,
                         contract.lifecycle.predecessor_digest,
-                        projected_revision(
-                            accepted_change_sets,
+                        revision(
                             path=path,
                             artifact_digest=digest,
                         ),
@@ -1138,8 +1136,7 @@ def parse_projection_tree(
                         path=path,
                         artifact_digest=artifact_digest,
                         predecessor_digest=subject_shell.lifecycle.predecessor_digest,
-                        revision=projected_revision(
-                            accepted_change_sets,
+                        revision=revision(
                             path=path,
                             artifact_digest=artifact_digest,
                         ),
@@ -1234,8 +1231,7 @@ def parse_projection_tree(
                         path=path,
                         artifact_digest=artifact_digest,
                         predecessor_digest=claim_type.lifecycle.predecessor_digest,
-                        revision=projected_revision(
-                            accepted_change_sets,
+                        revision=revision(
                             path=path,
                             artifact_digest=artifact_digest,
                         ),
@@ -1336,8 +1332,7 @@ def parse_projection_tree(
                         path=path,
                         artifact_digest=artifact_digest,
                         predecessor_digest=provider.lifecycle.predecessor_digest,
-                        revision=projected_revision(
-                            accepted_change_sets,
+                        revision=revision(
                             path=path,
                             artifact_digest=artifact_digest,
                         ),
@@ -1449,8 +1444,7 @@ def parse_projection_tree(
                         path=path,
                         artifact_digest=artifact_digest,
                         predecessor_digest=procedure_mandate.lifecycle.predecessor_digest,
-                        revision=projected_revision(
-                            accepted_change_sets,
+                        revision=revision(
                             path=path,
                             artifact_digest=artifact_digest,
                         ),
@@ -1501,8 +1495,7 @@ def parse_projection_tree(
                         path=path,
                         artifact_digest=artifact_digest,
                         predecessor_digest=procedure.lifecycle.predecessor_digest,
-                        revision=projected_revision(
-                            accepted_change_sets,
+                        revision=revision(
                             path=path,
                             artifact_digest=artifact_digest,
                         ),
@@ -1709,8 +1702,7 @@ def parse_projection_tree(
                         path=path,
                         artifact_digest=artifact_digest,
                         predecessor_digest=line.lifecycle.predecessor_digest,
-                        revision=projected_revision(
-                            accepted_change_sets,
+                        revision=revision(
                             path=path,
                             artifact_digest=artifact_digest,
                         ),
@@ -1791,8 +1783,7 @@ def parse_projection_tree(
                         path=path,
                         artifact_digest=artifact_digest,
                         predecessor_digest=query.lifecycle.predecessor_digest,
-                        revision=projected_revision(
-                            accepted_change_sets,
+                        revision=revision(
                             path=path,
                             artifact_digest=artifact_digest,
                         ),
@@ -1897,8 +1888,7 @@ def parse_projection_tree(
                         path=path,
                         artifact_digest=artifact_digest,
                         predecessor_digest=promotion.lifecycle.predecessor_digest,
-                        revision=projected_revision(
-                            accepted_change_sets,
+                        revision=revision(
                             path=path,
                             artifact_digest=artifact_digest,
                         ),
@@ -2006,8 +1996,7 @@ def parse_projection_tree(
                         path=path,
                         artifact_digest=artifact_digest,
                         predecessor_digest=capture_contract.lifecycle.predecessor_digest,
-                        revision=projected_revision(
-                            accepted_change_sets,
+                        revision=revision(
                             path=path,
                             artifact_digest=artifact_digest,
                         ),
@@ -2088,8 +2077,7 @@ def parse_projection_tree(
                         path=path,
                         artifact_digest=artifact_digest,
                         predecessor_digest=predecessor_digest,
-                        revision=projected_revision(
-                            accepted_change_sets,
+                        revision=revision(
                             path=path,
                             artifact_digest=artifact_digest,
                         ),

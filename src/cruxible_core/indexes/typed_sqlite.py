@@ -136,6 +136,7 @@ def parse_static_owners(
     accepted: Any,
     verified_change_sets: tuple[tuple[str, Any], ...] | None = None,
     selected_member_history: tuple[tuple[str, Any], ...] | None = None,
+    indexed_revision: Callable[[str, str], int] | None = None,
 ) -> ParsedProjectionTree:
     """Parse exact owner contracts without making CAS availability an index authority.
 
@@ -164,6 +165,7 @@ def parse_static_owners(
         {path: body for path, body in sources.items() if path not in documents},
         verified_change_sets=verified_change_sets,
         selected_member_history=selected_member_history,
+        indexed_revision=indexed_revision,
         carry_members=True,
         by_name=True,
     )
