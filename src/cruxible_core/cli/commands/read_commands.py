@@ -497,6 +497,16 @@ def _cursor_page_line(command: list[str], cursor: Mapping[str, Any]) -> str:
     default=None,
     help="With --detail body: write the body's exact bytes to this new file (read in ranges).",
 )
+@click.option(
+    "--raw",
+    "output_raw",
+    is_flag=True,
+    default=False,
+    help=(
+        "Print un-truncated raw value text without card formatting or escaping "
+        "(for a Claim, kind/id#field slot, Document body, or Subject fields)."
+    ),
+)
 @full_ids_option
 @json_option
 @handle_errors
@@ -510,6 +520,7 @@ def get_by_ref(
     cursor: str | None,
     field_name: str | None,
     output_path: str | None,
+    output_raw: bool,
     output_json: bool,
 ) -> None:
     """Read one governed thing by reference, values first.
@@ -527,12 +538,28 @@ def get_by_ref(
     from cruxible_client.contracts.get_reads import ByteRange, GetRequest
     from cruxible_client.contracts.get_text import claim_proof_summary, claim_proof_summary_lines
 
+    if output_raw:
+        if output_json:
+            raise click.UsageError("pass --raw or --json, not both")
+        if output_path is not None:
+            raise click.UsageError("pass --raw or --output, not both")
+        if detail not in {"summary", "evidence", "body"}:
+            raise click.UsageError(
+                "--raw applies to summary, evidence, or body reads "
+                "(omit --detail or pass --detail evidence/body)"
+            )
     proof_full = detail in {"proof-full", "proof_full", "full"}
+    effective_detail = detail
+    if output_raw and detail == "summary":
+        if ref.removeprefix("Claim:").startswith("CLM-") or "#" in ref:
+            effective_detail = "evidence"
+        elif ref.startswith("Document:"):
+            effective_detail = "body"
     try:
         request = GetRequest.model_validate(
             {
                 "ref": ref,
-                "detail": "proof" if proof_full else detail,
+                "detail": "proof" if proof_full else effective_detail,
                 "range": None if byte_range is None else ByteRange.parse(byte_range),
                 "at": at_oid,
                 "evaluation_time": evaluation_time,
@@ -553,6 +580,9 @@ def get_by_ref(
         if detail != "body":
             raise click.UsageError("--output writes a Document body; pass --detail body")
         _write_body(request, Path(output_path), whole=byte_range is None)
+        return
+    if output_raw:
+        _emit_get_raw(request)
         return
 
     def _get_with_context(client: Any, instance_id: str) -> tuple[Any, Mapping[str, str] | None]:
@@ -617,6 +647,131 @@ def get_by_ref(
             f"next: cruxible get {shlex.quote(ref)} --detail {detail}{narrowed} "
             f"--cursor {result.next_cursor}"
         )
+
+
+def _emit_raw_value(value: Any) -> None:
+    """Emit one Claim or payload value verbatim without escaping or truncation."""
+
+    from cruxible_client.contracts.read_values import ShownObject
+
+    if isinstance(value, ShownObject):
+        value = value.object
+    if isinstance(value, str):
+        click.echo(value, nl=False)
+        return
+    if value is None:
+        click.echo("null")
+        return
+    if isinstance(value, bool):
+        click.echo("true" if value else "false")
+        return
+    if isinstance(value, dict | list):
+        click.echo(json.dumps(value, ensure_ascii=False, indent=2))
+        return
+    click.echo(str(value))
+
+
+def _resolve_raw_value(
+    client: Any, instance_id: str, value: Any, *, at: str, evaluation_time: Any
+) -> Any:
+    """Replace any ``TruncatedText`` previews with their whole values at ``at``."""
+
+    from cruxible_client.contracts.get_reads import GetRequest
+    from cruxible_client.contracts.read_values import ShownObject, TruncatedText
+
+    if isinstance(value, TruncatedText):
+        if value.read_whole is not None:
+            ev = client.get(
+                instance_id,
+                request=GetRequest(
+                    ref=value.read_whole.ref,
+                    detail="evidence",
+                    at=value.read_whole.at,
+                    evaluation_time=evaluation_time,
+                    surface="cli",
+                ),
+            )
+            if ev.evidence is not None:
+                return ev.evidence.value
+        return value.preview
+    if isinstance(value, ShownObject):
+        return value.object
+    if isinstance(value, list):
+        return [
+            _resolve_raw_value(client, instance_id, item, at=at, evaluation_time=evaluation_time)
+            for item in value
+        ]
+    return value
+
+
+def _emit_get_raw(request: Any) -> None:
+    """Fetch and print the un-truncated raw text for ``cruxible get --raw``."""
+
+    from cruxible_client.contracts.get_reads import GetSubjectCard
+
+    def _run(client: Any, instance_id: str) -> tuple[str, Any]:
+        result = client.get(instance_id, request=request)
+        if result.evidence is not None:
+            return ("value", result.evidence.value)
+        if result.body is not None:
+            return ("body", result)
+        if result.kind == "claim":
+            ev_req = request.model_copy(
+                update={
+                    "ref": result.ref,
+                    "detail": "evidence",
+                    "at": result.coordinate.git_oid,
+                    "evaluation_time": result.evaluation_time,
+                }
+            )
+            ev = client.get(instance_id, request=ev_req)
+            if ev.evidence is not None:
+                return ("value", ev.evidence.value)
+        if result.kind == "document":
+            body_req = request.model_copy(
+                update={
+                    "ref": result.ref,
+                    "detail": "body",
+                    "at": result.coordinate.git_oid,
+                }
+            )
+            body_res = client.get(instance_id, request=body_req)
+            if body_res.body is not None:
+                return ("body", body_res)
+        if result.kind == "subject" and isinstance(result.card, GetSubjectCard):
+            expanded: list[tuple[str, Any]] = []
+            for row in result.card.claims:
+                if not row.claim:
+                    continue
+                whole = _resolve_raw_value(
+                    client,
+                    instance_id,
+                    row.value,
+                    at=result.coordinate.git_oid,
+                    evaluation_time=result.evaluation_time,
+                )
+                expanded.append((row.predicate, whole))
+            return ("subject", expanded)
+        return ("result", result)
+
+    mode, payload = _server_call(_run, command_name="cruxible get --raw")
+    if mode == "value":
+        _emit_raw_value(payload)
+        return
+    if mode == "body":
+        _emit_get_text(payload)
+        return
+    if mode == "subject":
+        if len(payload) == 1 and isinstance(payload[0][1], str):
+            _emit_raw_value(payload[0][1])
+            return
+        for predicate, whole in payload:
+            if isinstance(whole, str):
+                click.echo(f"{predicate}: {whole}")
+            else:
+                click.echo(f"{predicate}: {json.dumps(whole, ensure_ascii=False)}")
+        return
+    _emit_get_text(payload)
 
 
 def _based_on_context(

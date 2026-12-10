@@ -1882,6 +1882,7 @@ def _subject_card(
     evaluation_time: datetime,
     surface: ReadSurface,
     at_head: bool = False,
+    pinned: ClientCoordinate | None = None,
     access: BodyAccessContext | None = None,
 ) -> GetSubjectCard:
     """One Subject's fields, ends and pairs, and the reads that go further.
@@ -2107,7 +2108,7 @@ def _subject_card(
             if not (listed and surface == "cli") and _value_was_cut(
                 summary_value(value), surface=surface
             ):
-                evidence_steps.append(_render_get(surface, item.claim_id, "evidence"))
+                evidence_steps.append(_render_get(surface, item.claim_id, "evidence", at=pinned))
         for item in shown:
             marks.update(
                 verdict_flags(item.verdict, item.status, held=f"Claim:{item.claim_id}" in held)
@@ -2126,7 +2127,7 @@ def _subject_card(
         )
         if listed and surface == "cli" and _value_was_cut(displayed_value, surface=surface):
             # The whole list, with each value's Claim ID, is in the card's --json.
-            evidence_steps.append(f"{_render_get(surface, resolved.display)} --json")
+            evidence_steps.append(f"{_render_get(surface, resolved.display, at=pinned)} --json")
         entries.append(
             GetSubjectClaim(
                 predicate=predicate_label,
@@ -2143,29 +2144,33 @@ def _subject_card(
     next_steps = (
         (
             *dict.fromkeys(evidence_steps),
-            *((_render_get(surface, resolved.display, "why"),) if any_claim_flagged else ()),
-            _render_get(surface, resolved.display, "history"),
+            *(
+                (_render_get(surface, resolved.display, "why", at=pinned),)
+                if any_claim_flagged
+                else ()
+            ),
+            _render_get(surface, resolved.display, "history", at=pinned),
             *(_render_get(surface, item.proposal) for item in pending),
-            _render_get(surface, subject),
+            _render_get(surface, subject, at=pinned),
         )
         if slot_predicate is not None
         else (
             *dict.fromkeys(evidence_steps),
             # See the matching note in _claim_card: suggest ``why`` only when
             # some claim here is actually notable.
-            *((_render_get(surface, subject, "why"),) if any_claim_flagged else ()),
-            _render_get(surface, subject, "history"),
+            *((_render_get(surface, subject, "why", at=pinned),) if any_claim_flagged else ()),
+            _render_get(surface, subject, "history", at=pinned),
             # What points at it: the edges stored on other Subjects.
-            *((_render_get(surface, subject, "incoming"),) if incoming else ()),
+            *((_render_get(surface, subject, "incoming", at=pinned),) if incoming else ()),
             # Each note's section, and the read that names them all.
-            *((_render_get(surface, subject, "notes"),) if notes else ()),
+            *((_render_get(surface, subject, "notes", at=pinned),) if notes else ()),
             # The notes about it and the sections its Claims cite.
-            *((_render_backlinks(surface, subject, at=None),) if linked else ()),
+            *((_render_backlinks(surface, subject, at=pinned),) if linked else ()),
             # What a pending proposal would change, before anyone accepts it.
             *(_render_get(surface, item.proposal) for item in pending),
             # The rest of its pairs, when the card cut a group.
             *(
-                (_render_get(surface, subject, "pairs"),)
+                (_render_get(surface, subject, "pairs", at=pinned),)
                 if any(group.more for group in end_groups)
                 else ()
             ),
@@ -4454,6 +4459,7 @@ def service_playbill_get_with_path(
                 # Only an unpinned read is a head read: a pin, even to the head's
                 # own OID, names accepted state, and proposals are not part of it.
                 at_head=request.at is None,
+                pinned=pinned,
                 access=access,
             )
         elif resolved.kind == "claim_type":

@@ -218,12 +218,14 @@ def test_the_cli_lists_and_judges_inbox_items(playbill_http, tmp_path, monkeypat
 
 
 def test_a_long_payload_previews_as_truncated_text() -> None:
-    long = {"text": "x" * 600}
+    from cruxible_client.contracts.read_values import GET_SUMMARY_TEXT_MAX_CHARS
+
+    long = {"text": "x" * (GET_SUMMARY_TEXT_MAX_CHARS + 100)}
 
     shown = payload_preview(long)
 
     assert isinstance(shown, TruncatedText)
-    assert shown.length > 500 and shown.preview.startswith('{"text":"xxx')
+    assert shown.length > GET_SUMMARY_TEXT_MAX_CHARS and shown.preview.startswith('{"text":"xxx')
     assert payload_preview({"short": 1}) == ShownObject(object={"short": 1})
     assert payload_preview("plain") == "plain"
 

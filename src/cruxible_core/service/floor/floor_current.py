@@ -499,14 +499,14 @@ def render_subject(
 
 
 def stamped(part: SubjectPart, changed_at: int) -> dict[str, bytes]:
-    """One Subject's current/ file, its one-line header first, and its full texts."""
+    """One Subject's current/ file, its one-line header first, and its raw full-text sidecars."""
 
     at = stamp_text(changed_at)
     header = f"# {part.ref}  kind={part.kind}  {at}{part.header_extra}\n"
     directory = CURRENT_PREFIX + part.ref.rsplit("/", 1)[0]
     files = {current_path(part.ref): (header + part.body).encode("utf-8")}
-    for name, label, text in part.texts:
-        files[f"{directory}/{name}"] = f"# {part.ref}  {label}  {at}\n{text}".encode()
+    for name, _label, text in part.texts:
+        files[f"{directory}/{name}"] = text.encode("utf-8")
     return files
 
 

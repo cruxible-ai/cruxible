@@ -4661,7 +4661,7 @@ top-level headings; an uncatalogued file `cruxible.doc.file_not_catalogued`.
 
 ~~~text
 cruxible get REF [--detail summary|evidence|why|history|incoming|dependents|pairs|runs|backlinks|notes|proof|proof-full|proof_full|full|body]
-  [--range START:END] [--output FILE] [--limit N] [--cursor C] [--field FIELD]
+  [--range START:END] [--output FILE] [--raw] [--limit N] [--cursor C] [--field FIELD]
   [--at GIT_OID] [--evaluation-time TS] [--json]
 ~~~
 
@@ -4729,8 +4729,9 @@ single-value field); `--field FIELD` narrows them to that field's events, withou
 shell's revisions. Locating a page
 reads the Subject's own Claims and revisions; only the page's revisions are
 read. A body over 64 KiB needs `--range`. A summary cuts a string
-value over 500 characters, says how long it is, and names the read that shows
-it whole (`cruxible get CLM-… --detail evidence`, or `--json for all` when the
+value over 2048 characters, says how long it is, and names the read that shows
+it whole (`cruxible get CLM-… --detail evidence`, `--raw` for un-truncated verbatim
+text, or `--json for all` when the
 cut value has no single Claim). A Subject card that cuts a many-valued field
 adds one line, `cruxible get SUBJECT --json`, whose result carries every value
 with its Claim ID. Subject rows carry the Claim id behind each value. A

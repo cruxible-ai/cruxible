@@ -1050,8 +1050,10 @@ def write_projection_index(workspace: str | Path) -> int | None:
 
     - ``.gitignore``: ``*`` to ignore every floor file in Git, including itself;
 
-    - ``.ignore``: un-ignore floor files for ripgrep so ``rg .cruxible/floor``
-      searches exported state out of the box without changing Git status;
+    - ``.ignore``: un-ignore ``*.yaml``, ``INDEX``, and ``README.md`` for
+      ripgrep so ``rg .cruxible/floor`` searches governed state out of the box
+      without changing Git status, while excluding ``*.txt`` raw sidecars,
+      ``checksums.json``, and ``changes/*.json``;
 
     - ``sources/INDEX``: ``sources/LEDGER`` with each source's locator replaced
       by the workspace path its catalog entry (by source name, or by the
@@ -1081,7 +1083,7 @@ def write_projection_index(workspace: str | Path) -> int | None:
     _write_workspace_local(
         output_root,
         f"{FLOOR_PATH}/.ignore",
-        b"!*\n!*/\n.gitignore\n.ignore\n",
+        b"*\n!*/\n!*.yaml\n!INDEX\n!README.md\n",
         only_if_changed=True,
     )
     ledger = _sources_ledger(floor)

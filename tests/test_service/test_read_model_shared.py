@@ -469,7 +469,7 @@ def test_query_cuts_every_long_string_by_the_card_rule(tmp_path: Path) -> None:
     from cruxible_client.contracts.read_values import TruncatedText, summary_value
     from cruxible_client.contracts.shapes import claim_literal_problem, parse_type
 
-    text = "a long literal note " * 40
+    text = "a long literal note " * 120
     assert claim_literal_problem(text, parse_type("string{max_len: 256}")) == "out_of_range"
     # The generic renderer still bounds values from other surfaces.
     assert isinstance(summary_value(text), TruncatedText)
