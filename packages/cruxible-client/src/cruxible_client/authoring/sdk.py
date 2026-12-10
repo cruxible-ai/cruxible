@@ -5016,7 +5016,9 @@ class Cruxible:
     ) -> FilePipelineInput:
         """Read a bounded workspace glob into a path-ordered list of CaptureViews.
 
-        A reducer reads a member's path with view.coordinate["relative_path"].
+        A reducer reads a member's path with ``view.coordinate["relative_path"]``.
+
+        Next: pass the returned input to ``cx.pipeline(..., inputs=...)``.
         """
         return FilePipelineInput(
             name=name,
@@ -6814,11 +6816,17 @@ class Cruxible:
         return Inbox(self)
 
     def inbox_ack(self, item_id: str) -> api.InboxDispositionResult:
-        """Acknowledge one Line inbox item."""
+        """Acknowledge one Line inbox item.
+
+        Next: inspect remaining items with ``cx.inbox().list(status="unread")``.
+        """
         return self.inbox().ack(item_id)
 
     def inbox_dismiss(self, item_id: str, *, reason: str) -> api.InboxDispositionResult:
-        """Dismiss one Line inbox item with its reason."""
+        """Dismiss one Line inbox item with its reason.
+
+        Next: inspect remaining items with ``cx.inbox().list(status="unread")``.
+        """
         return self.inbox().dismiss(item_id, reason=reason)
 
     if TYPE_CHECKING:
