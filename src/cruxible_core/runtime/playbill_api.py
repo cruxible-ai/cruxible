@@ -3066,6 +3066,34 @@ def playbill_line_dispatch(
     return result
 
 
+def _compact_run_state(state: contracts.ProcedureRunState) -> contracts.ProcedureRunState:
+    """Collapse raw outcomes, egress children, findings, and large results for compact runs."""
+
+    from collections import Counter
+
+    from cruxible_client.contracts.operational_reads import (
+        summarize_terminal_egress,
+        trim_run_result_preview,
+    )
+
+    outcome_counts = Counter(str(item.get("event_kind", "unknown")) for item in state.outcomes)
+    preview, truncated = trim_run_result_preview(state.result)
+    egress_summary = [summarize_terminal_egress(item) for item in state.terminal_egress]
+    return state.model_copy(
+        update={
+            "outcomes": [],
+            "outcomes_count": len(state.outcomes),
+            "outcomes_by_kind": dict(sorted(outcome_counts.items())),
+            "terminal_egress": [],
+            "terminal_egress_summary": egress_summary,
+            "result": preview,
+            "result_truncated": truncated,
+            "receipt": None,
+            "findings": [],
+        }
+    )
+
+
 def playbill_line_run(
     instance_id: str,
     line_identity_digest: str,
@@ -3101,9 +3129,10 @@ def playbill_line_run(
         workspace_file_reader=workspace_file_reader,
         evaluation_instant_skew=manager.procedure_run_config().evaluation_instant_skew,
     )
-    return _withhold_run_values(
+    state = _withhold_run_values(
         instance_id, contracts.ProcedureRunState.model_validate(result.model_dump(mode="json"))
     )
+    return _compact_run_state(state) if request.compact else state
 
 
 def playbill_runbook_run(instance_id: str, name: str) -> RunbookRunResult:

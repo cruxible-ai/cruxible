@@ -8052,7 +8052,7 @@ class Line:
             event=event,
             repeat=repeat,
             evaluation_time=cx._evaluation_time(),
-            **({"parameters": dict(parameters)} if parameters is not None else {}),
+            parameters=None if parameters is None else dict(parameters),
         )
         return ProcedureRun(cx, result)
 

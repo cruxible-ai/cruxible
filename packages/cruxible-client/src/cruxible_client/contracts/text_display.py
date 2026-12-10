@@ -160,6 +160,10 @@ def render_orient(result: Mapping[str, Any]) -> str:
             )
             + ("" if behind == 0 else "; refresh: cruxible floor export --force")
         )
+        lines.append(
+            "  Floor map: changes/INDEX, ontology/{INDEX,lines/,procedures/,mandates/}, "
+            "current/<kind>/INDEX  (rg <term> .cruxible/floor)"
+        )
     files = result.get("workspace_files")
     if files is not None:
         more = files["total"] - len(files["paths"])
@@ -1827,9 +1831,17 @@ def inbox_item_lines(result: Any) -> list[str]:
         ("First", envelope.first_sighting),
         *(("Recent", item) for item in envelope.recent_sightings),
     ):
+        shown_caps = ", ".join(sighting.source_capture_digests)
+        if getattr(sighting, "source_captures_truncated", False):
+            total_caps = int(getattr(sighting, "source_capture_count", 0))
+            if shown_caps:
+                extra = max(0, total_caps - len(sighting.source_capture_digests))
+                shown_caps = f"{shown_caps} (+{extra} more of {total_caps})"
+            else:
+                shown_caps = f"(see recent; {total_caps} captures)"
         lines.append(
             f"{label}: {sighting.run_id} at {format_datetime(sighting.posted_at)} captures "
-            f"{', '.join(sighting.source_capture_digests) or '-'}"
+            f"{shown_caps or '-'}"
         )
     if envelope.disposition_count > len(result.recent_dispositions):
         lines.append(

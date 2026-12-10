@@ -12459,7 +12459,8 @@ def run_line(
             evaluation_time=(
                 None if request.evaluation_time is None else request.evaluation_time.isoformat()
             ),
-            **({"parameters": request.parameters} if request.parameters is not None else {}),
+            parameters=request.parameters,
+            compact=not output_full,
         ),
         command_name="cruxible line run",
     )
@@ -12509,22 +12510,34 @@ def _compact_line_run_payload(result: contracts.ProcedureRunState) -> dict[str, 
         payload["gate_outcome"] = result.gate_outcome.model_dump(mode="json")
     if result.completeness is not None:
         payload["completeness"] = result.completeness.model_dump(mode="json")
-    if result.outcomes:
+    if result.outcomes_count:
+        payload["outcomes_count"] = result.outcomes_count
+        if result.outcomes_by_kind:
+            payload["outcomes_by_kind"] = dict(sorted(result.outcomes_by_kind.items()))
+    elif result.outcomes:
         counts = Counter(str(item.get("event_kind", "unknown")) for item in result.outcomes)
         payload["outcomes_count"] = len(result.outcomes)
         payload["outcomes_by_kind"] = dict(sorted(counts.items()))
     if result.findings_count:
         payload["findings_count"] = result.findings_count
-    if result.terminal_egress:
+    if result.terminal_egress_summary:
+        payload["terminal_egress"] = [
+            item.model_dump(mode="json") for item in result.terminal_egress_summary
+        ]
+    elif result.terminal_egress:
         payload["terminal_egress"] = [
             summarize_terminal_egress(item).model_dump(mode="json")
             for item in result.terminal_egress
         ]
     if result.result is not None:
-        preview, truncated = trim_run_result_preview(result.result)
-        payload["result"] = preview
-        if truncated:
+        if result.result_truncated:
+            payload["result"] = result.result
             payload["result_truncated"] = True
+        else:
+            preview, truncated = trim_run_result_preview(result.result)
+            payload["result"] = preview
+            if truncated:
+                payload["result_truncated"] = True
     if result.terminal is not None:
         payload["terminal"] = result.terminal.model_dump(mode="json")
     if result.withheld is not None:
@@ -12532,7 +12545,7 @@ def _compact_line_run_payload(result: contracts.ProcedureRunState) -> dict[str, 
     if result.next_operation:
         payload["next_operation"] = result.next_operation
     if result.run_id is not None:
-        payload["proof"] = f"cruxible get ProcedureRun:{result.run_id} --detail proof"
+        payload["inspect"] = f"cruxible get ProcedureRun:{result.run_id}"
     return payload
 
 

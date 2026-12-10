@@ -2,8 +2,8 @@
   "format": "playbill-served-surface-v1",
   "succession": {
     "ratified_by": "maintainer",
-    "register_entry": "dd-roles-and-mandates-over-normative-gate",
-    "surface_digest": "sha256:46423dad11cfc67b7f664f39ac5844110dbfe5784b8bb88e8be66ac2e7239a33"
+    "register_entry": "dd-073-b1-floor-and-export-model",
+    "surface_digest": "sha256:8f39344ad7f66136afb71719f28aed64d1efec2c08c5af1a4e246e275e6098a8"
   },
   "surface": {
     "cli_leaves": [
@@ -1458,7 +1458,7 @@
         "request_model": "cruxible_client.contracts.get_reads.GetRequest",
         "request_schema_digest": "sha256:b8c89c0da406bf98bf221b29ef64a16ea8192786d34e9cb2206ec12ce07113b0",
         "response_model": "cruxible_client.contracts.get_reads.GetResult",
-        "response_schema_digest": "sha256:39468ec9b62a42d0d4f37228a9b0fb4e2901efac962743fd36879a7ca05beba5"
+        "response_schema_digest": "sha256:658c46ca5f64769460c6de955eca05081c82fb7276ca90c256aeab1b97920566"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.get_batch",
@@ -1470,7 +1470,7 @@
         "request_model": "cruxible_client.contracts.get_reads.GetBatchRequest",
         "request_schema_digest": "sha256:c268816290cbc8abc1a5f525e59a883707984afeb2ab9f3507b2b2864a6e9bba",
         "response_model": "cruxible_client.contracts.get_reads.GetBatchResult",
-        "response_schema_digest": "sha256:aed582df8f82927d403d6ff0ef818b3677929812efb854ebab12a37bef27a5f1"
+        "response_schema_digest": "sha256:035fed539b9598cfc4b0eebe15a30f75bf4de37c717ca7fa6b82965f91219864"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.head",
@@ -1494,7 +1494,7 @@
         "request_model": null,
         "request_schema_digest": null,
         "response_model": "cruxible_client.contracts.line_inbox.InboxList",
-        "response_schema_digest": "sha256:9bea5f171a9552cd9c4a3b007b6af95724b4bf9f4d5299ff053b90c4c54ffeab"
+        "response_schema_digest": "sha256:c8bf20b4a1b92e1f9f8223d83ac3ac7bf1ba088a7aa9dee7e587d7de9ee64fdf"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.get_inbox_item",
@@ -1506,7 +1506,7 @@
         "request_model": null,
         "request_schema_digest": null,
         "response_model": "cruxible_client.contracts.line_inbox.InboxItem",
-        "response_schema_digest": "sha256:023dc0e0deaa4a99eccc18fbcae26cbd1fed52c526204e6faee5cfcdf2442817"
+        "response_schema_digest": "sha256:a1978d1e54bf02de0d2e19fad6bd7c68767dae46ae35f87b29a8b19535e8bf97"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.ack_inbox_item",
@@ -1518,7 +1518,7 @@
         "request_model": null,
         "request_schema_digest": null,
         "response_model": "cruxible_client.contracts.line_inbox.InboxDispositionResult",
-        "response_schema_digest": "sha256:7d462ee7c35a087c6df28588662a57686549bf23b5665bc903bfa4e6618bfac9"
+        "response_schema_digest": "sha256:60d6401f21580230af88cb18ba553da6496405924b15b0de1c167784b7e37404"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.dismiss_inbox_item",
@@ -1530,7 +1530,7 @@
         "request_model": "cruxible_client.contracts.line_inbox.InboxDismissRequest",
         "request_schema_digest": "sha256:10508fbfcef93af555518c1cf18a4e180f667f0c7a1bf22396ec32550501334b",
         "response_model": "cruxible_client.contracts.line_inbox.InboxDispositionResult",
-        "response_schema_digest": "sha256:7d462ee7c35a087c6df28588662a57686549bf23b5665bc903bfa4e6618bfac9"
+        "response_schema_digest": "sha256:60d6401f21580230af88cb18ba553da6496405924b15b0de1c167784b7e37404"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.link_inbox_item",
@@ -1542,7 +1542,7 @@
         "request_model": "cruxible_client.contracts.line_inbox.InboxLinkRequest",
         "request_schema_digest": "sha256:1e0b82dea4ef31f29474461032db62a80e585294cfd48167920b0c580f8f07a1",
         "response_model": "cruxible_client.contracts.line_inbox.InboxDispositionResult",
-        "response_schema_digest": "sha256:7d462ee7c35a087c6df28588662a57686549bf23b5665bc903bfa4e6618bfac9"
+        "response_schema_digest": "sha256:60d6401f21580230af88cb18ba553da6496405924b15b0de1c167784b7e37404"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.playbill_init",
@@ -1720,9 +1720,9 @@
         "method": "POST",
         "path": "/api/v1/{instance_id}/lines/{line}/runs",
         "request_model": "cruxible_core.service.playbill_procedure_runs.LineRunRequest",
-        "request_schema_digest": "sha256:f9360750a34aa61c3f2d35598e6e4eb548192185bc5376ea138833057f6feff6",
+        "request_schema_digest": "sha256:a6124112c4ffba895d27f088594800cb3ce178d9301b2f54b554d8cf47c2a53c",
         "response_model": "cruxible_client.contracts.ProcedureRunState",
-        "response_schema_digest": "sha256:b56975379a29442e3aacd3ffdbe72b4d5761a36dea593923af9e9c554c86b9cd"
+        "response_schema_digest": "sha256:bae2f2343d4be87dc45e52fa9528a70a5a49029b789b025baf32cc61e39aff11"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.next_work",
@@ -1746,7 +1746,7 @@
         "request_model": null,
         "request_schema_digest": null,
         "response_model": "cruxible_client.contracts.orient.OrientResult",
-        "response_schema_digest": "sha256:5ce114d4aa256cff37d448c19e8905cfa2105611e2e0d8d94ac3046cea3c26a0"
+        "response_schema_digest": "sha256:a4556a8bab5513b34a22ff99da0eca7b28cc74ad59e64676d0e572054558382f"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.predict",
@@ -1806,7 +1806,7 @@
         "request_model": null,
         "request_schema_digest": null,
         "response_model": "cruxible_client.contracts.ProcedureRunState",
-        "response_schema_digest": "sha256:b56975379a29442e3aacd3ffdbe72b4d5761a36dea593923af9e9c554c86b9cd"
+        "response_schema_digest": "sha256:bae2f2343d4be87dc45e52fa9528a70a5a49029b789b025baf32cc61e39aff11"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.procedure_measure",
@@ -1866,7 +1866,7 @@
         "request_model": "cruxible_core.service.playbill_procedure_runs.ProcedureRunRequest",
         "request_schema_digest": "sha256:10d623da8b504dda8ab09740ddc2dcdff37f83fcb000934b45154c7e7e9fbf8d",
         "response_model": "cruxible_client.contracts.ProcedureRunState",
-        "response_schema_digest": "sha256:b56975379a29442e3aacd3ffdbe72b4d5761a36dea593923af9e9c554c86b9cd"
+        "response_schema_digest": "sha256:bae2f2343d4be87dc45e52fa9528a70a5a49029b789b025baf32cc61e39aff11"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.check_projection_blocks",
@@ -2190,7 +2190,7 @@
         "request_model": "cruxible_client.contracts.uploads.CaptureUploadCompleteRequest",
         "request_schema_digest": "sha256:2efbee143361ac3bb7887abb6291f9fee8fe0064b6c469b242d196d6c9836cb0",
         "response_model": "cruxible_client.contracts.uploads.CaptureUploadCompleteResult",
-        "response_schema_digest": "sha256:aedaee3c88696a258ec6e88297641cd59cabe242a7b3b721aefe56e75404678f"
+        "response_schema_digest": "sha256:5f9def9666a31b5236b4c7b7fcd5080ca3d9d3a2ff67eb3d655f07c27d316b65"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.capture_upload_complete_cas",
@@ -2586,7 +2586,7 @@
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_get",
         "input_schema_digest": "sha256:e10569a4d399e35f8f8db9d090888ecb9715558651a68ae88e5c6f1be5d8ed92",
         "name": "cruxible_get",
-        "output_schema_digest": "sha256:5147e4abc07ac8ed75c65312b06ec436ca9ae04836f3d2cc771a23fba6b6cdcf",
+        "output_schema_digest": "sha256:287c36109acb914fe836c6a90500bb01dca98237ab0750e189bee1ea8eb20ec1",
         "permission": "READ_ONLY"
       },
       {
@@ -2596,7 +2596,7 @@
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_inbox_ack",
         "input_schema_digest": "sha256:13f7420b521dfbc661f635292cfba38350f60453ce87838300f04ad111a4e71a",
         "name": "cruxible_inbox_ack",
-        "output_schema_digest": "sha256:f34aced3aeb170781078c817758622435ab22b401f7ec52a4164ecdb89d39151",
+        "output_schema_digest": "sha256:8c9b22208f9705326b43030fb0fe178f44514972bf364b639a7ffdb765acb2c1",
         "permission": "GOVERNED_WRITE"
       },
       {
@@ -2606,7 +2606,7 @@
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_inbox_dismiss",
         "input_schema_digest": "sha256:de0d618a916ef90d9356363b68bbc88e3be3fc1a5360097ba1ca3e7343045395",
         "name": "cruxible_inbox_dismiss",
-        "output_schema_digest": "sha256:f34aced3aeb170781078c817758622435ab22b401f7ec52a4164ecdb89d39151",
+        "output_schema_digest": "sha256:8c9b22208f9705326b43030fb0fe178f44514972bf364b639a7ffdb765acb2c1",
         "permission": "GOVERNED_WRITE"
       },
       {
@@ -2616,7 +2616,7 @@
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_inbox_get",
         "input_schema_digest": "sha256:194d2f2958fd7d03301c53556db5d33e26fc7bf08f22f1774042690168bbe9ff",
         "name": "cruxible_inbox_get",
-        "output_schema_digest": "sha256:2a076b1e8428c2a70da46c43d1cb7a3e9016e59fa7fcfe9593ab602a33bae707",
+        "output_schema_digest": "sha256:02bf96c6c694918e01e67f43d5b3a4d9ad4381a6ddc5f3ebc116303f4759a5d2",
         "permission": "READ_ONLY"
       },
       {
@@ -2626,7 +2626,7 @@
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_inbox_link",
         "input_schema_digest": "sha256:941297b87482f660940b40684e5d385232aa9db1bce840949f7d56f76ec534d5",
         "name": "cruxible_inbox_link",
-        "output_schema_digest": "sha256:f34aced3aeb170781078c817758622435ab22b401f7ec52a4164ecdb89d39151",
+        "output_schema_digest": "sha256:8c9b22208f9705326b43030fb0fe178f44514972bf364b639a7ffdb765acb2c1",
         "permission": "GOVERNED_WRITE"
       },
       {
@@ -2744,7 +2744,7 @@
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_line_run",
         "input_schema_digest": "sha256:ee4b9fe6fe326272bdce42fbe753c0067eb41901dbe3ae3e1e8716b2e52a75fa",
         "name": "cruxible_line_run",
-        "output_schema_digest": "sha256:9e3262456adf3b9660b8bd008cfbf8d9294e7ce3a81836caf08ea8900dd25559",
+        "output_schema_digest": "sha256:d8bdf2fb8cbe779430307855fcae05b3c644342b928fa25956d1c4559a6c7340",
         "permission": "READ_ONLY"
       },
       {
@@ -2781,7 +2781,7 @@
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_orient",
         "input_schema_digest": "sha256:997b8c89a9097ee269c6da41d5821073eedd28afa52cab849f03c45a8cf650fc",
         "name": "cruxible_orient",
-        "output_schema_digest": "sha256:728739715741146d0f7a242c73b7b6bd07889eba03851c6cfb0d5dcdf84b7878",
+        "output_schema_digest": "sha256:265e66018cfcfa828a0c51dcbed758a92ae5a7db43517db21fbc438b21b46501",
         "permission": "READ_ONLY"
       },
       {
@@ -2861,7 +2861,7 @@
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_procedure_run",
         "input_schema_digest": "sha256:db7a24f15a78a1f9cc3b8d25f65b8a6f6a71bdf43046632776e56f2ee7714e8c",
         "name": "cruxible_procedure_run",
-        "output_schema_digest": "sha256:9e3262456adf3b9660b8bd008cfbf8d9294e7ce3a81836caf08ea8900dd25559",
+        "output_schema_digest": "sha256:d8bdf2fb8cbe779430307855fcae05b3c644342b928fa25956d1c4559a6c7340",
         "permission": "READ_ONLY"
       },
       {

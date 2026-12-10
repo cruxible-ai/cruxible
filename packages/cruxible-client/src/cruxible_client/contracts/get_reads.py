@@ -487,6 +487,8 @@ class GetSubjectCard(_StrictGetModel):
     cited: tuple[GetCitedSection, ...] = Field(default=(), exclude_if=lambda value: not value)
     #: How many distinct sections they cite, only when the card lists fewer.
     cited_total: int | None = Field(default=None, ge=0, exclude_if=_omit_none)
+    #: Local floor card path when exported (``current/<kind>/<id>.yaml``).
+    floor_path: str | None = Field(default=None, exclude_if=_omit_none)
     next: tuple[str, ...] = ()
 
 
@@ -559,6 +561,8 @@ class GetClaimTypeCard(_StrictGetModel):
     guidance: tuple[GetGuidance, ...] = Field(default=(), exclude_if=lambda value: not value)
     # How many Documents guide it, only when the card lists fewer.
     guidance_total: int | None = Field(default=None, ge=0, exclude_if=_omit_none)
+    #: Local floor path when exported (kind card or claim-types INDEX).
+    floor_path: str | None = Field(default=None, exclude_if=_omit_none)
     next: tuple[str, ...] = ()
 
 
@@ -621,6 +625,13 @@ class GetProcedureCard(_StrictGetModel):
     guidance: tuple[GetGuidance, ...] = Field(default=(), exclude_if=lambda value: not value)
     #: How many Documents guide it, only when the card lists fewer.
     guidance_total: int | None = Field(default=None, ge=0, exclude_if=_omit_none)
+    #: Summary graph counts (the full authored spec lives in ``detail="proof"``
+    #: and the flat floor card at ``floor_path``).
+    node_count: int | None = Field(default=None, ge=0, exclude_if=_omit_none)
+    outputs_count: int | None = Field(default=None, ge=0, exclude_if=_omit_none)
+    output_kinds: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
+    #: Local floor card path when exported (``ontology/procedures/<name>.yaml``).
+    floor_path: str | None = Field(default=None, exclude_if=_omit_none)
     next: tuple[str, ...] = ()
 
 
@@ -635,6 +646,7 @@ class GetQueryCard(_StrictGetModel):
     definition: QuerySpecInput | QueryDefinition | None = Field(default=None, exclude_if=_omit_none)
     description: str | None = Field(default=None, exclude_if=_omit_none)
     params: tuple[GetQueryParameter, ...] = ()
+    floor_path: str | None = Field(default=None, exclude_if=_omit_none)
     next: tuple[str, ...] = ()
 
 
@@ -644,6 +656,7 @@ class GetCaptureContractCard(_StrictGetModel):
     lifecycle: str
     captures: dict[str, Any]
     admitted_by: tuple[str, ...]
+    floor_path: str | None = Field(default=None, exclude_if=_omit_none)
     next: tuple[str, ...] = ()
 
 
@@ -693,6 +706,8 @@ class GetSubjectKindCard(_StrictGetModel):
     live_subjects: int
     #: The installed kit that owns the SubjectKind; absent when no kit owns it.
     kit: str | None = Field(default=None, exclude_if=_omit_none)
+    #: Local floor card path when exported (``ontology/kinds/<kind>.yaml``).
+    floor_path: str | None = Field(default=None, exclude_if=_omit_none)
     next: tuple[str, ...] = ()
 
     @model_validator(mode="after")

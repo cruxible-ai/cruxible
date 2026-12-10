@@ -658,6 +658,14 @@ class LineRunRequest(_StrictProcedureSurfaceModel):
         default=False,
         description="Run on an event the enabled Line already admitted, deliberately again.",
     )
+    compact: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "Return a bounded summary over HTTP (collapsing raw outcomes, egress children, "
+            "and oversized results) instead of streaming the full run receipt."
+        ),
+    )
     line: str
     occurrence_id: str | None = None
     evaluation_time: datetime | None = Field(

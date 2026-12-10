@@ -202,7 +202,7 @@ from cruxible_client.contracts.line_inbox import InboxListEntry as InboxListEntr
 from cruxible_client.contracts.line_inbox import InboxRow as InboxRow
 from cruxible_client.contracts.line_inbox import InboxRows as InboxRows
 from cruxible_client.contracts.line_inbox import InboxSighting as InboxSighting
-from cruxible_client.contracts.operational_reads import GetRunNode
+from cruxible_client.contracts.operational_reads import GetRunNode, GetRunTerminalSummary
 from cruxible_client.contracts.orient import (
     ORIENT_DEFAULT_LIMIT as ORIENT_DEFAULT_LIMIT,
 )
@@ -1766,6 +1766,15 @@ class ProcedureRunState(BaseModel):
     withheld: BodyRestricted | None = Field(default=None, exclude_if=lambda value: value is None)
     #: F6.2: single top-level structured gate outcome for a finished run.
     gate_outcome: GateOutcome | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Compact wire summary fields populated when ``compact=True`` on Line runs.
+    outcomes_count: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    outcomes_by_kind: dict[str, int] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
+    terminal_egress_summary: list[GetRunTerminalSummary] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
+    result_truncated: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def _populate_gate_outcome(self) -> ProcedureRunState:

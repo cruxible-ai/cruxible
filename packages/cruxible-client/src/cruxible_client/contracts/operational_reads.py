@@ -47,6 +47,8 @@ LINE_CARD_RUNS = 5
 RUNBOOK_CARD_RUNS = 5
 #: Serialized character budget for ``result`` previews on run summaries.
 RUN_SUMMARY_RESULT_MAX_CHARS = 512
+#: Maximum MandateScope entries listed inline on summary cards before summarizing.
+MANDATE_CARD_INLINE_SCOPE_MAX = 10
 
 RunStatus: TypeAlias = Literal[
     "running",
@@ -189,6 +191,7 @@ class GetLineCard(_StrictOperationalModel):
     occurrences: tuple[GetLineOccurrence, ...] = ()
     recent_runs: tuple[RunRow, ...] = ()
     runs_total: int = Field(default=0, ge=0)
+    floor_path: str | None = Field(default=None, exclude_if=_omit_none)
     next: tuple[str, ...] = ()
 
 
@@ -393,12 +396,19 @@ class GetMandateCard(_StrictOperationalModel):
     valid_from: datetime
     expires_at: datetime
     namespace: tuple[str, ...] = ()
-    scope: tuple[MandateScope, ...] = ()
+    scope: tuple[MandateScope, ...] = Field(default=(), exclude_if=lambda value: not value)
+    scope_count: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
+    scope_defaults: str | None = Field(default=None, exclude_if=_omit_none)
+    scope_overrides: tuple[MandateScope, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+    scope_truncated: bool = Field(default=False, exclude_if=_omit_false)
     subject_scope: tuple[str, ...] | None = Field(default=None, exclude_if=_omit_none)
     subjects: Literal["expected"] | None = Field(default=None, exclude_if=_omit_none)
     condition: MandateConditionView | None = Field(default=None, exclude_if=_omit_none)
     subject_creation: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     suspended: bool = Field(default=False, exclude_if=_omit_false)
+    floor_path: str | None = Field(default=None, exclude_if=_omit_none)
     next: tuple[str, ...] = ()
 
 
@@ -723,6 +733,9 @@ class OrientMandate(_StrictOperationalModel):
     state: MandateState
     expires_at: datetime
     scope: tuple[MandateScope, ...] = Field(default=(), exclude_if=lambda value: not value)
+    scope_count: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
+    scope_defaults: str | None = Field(default=None, exclude_if=_omit_none)
+    scope_truncated: bool = Field(default=False, exclude_if=_omit_false)
     condition_query: str | None = Field(default=None, exclude_if=_omit_none)
     subject_creation: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     suspended: bool = Field(default=False, exclude_if=_omit_false)
@@ -732,6 +745,7 @@ __all__ = [
     "CAPTURE_HANDLE_HEX",
     "LINE_CARD_ARMS",
     "LINE_CARD_RUNS",
+    "MANDATE_CARD_INLINE_SCOPE_MAX",
     "OPERATIONAL_CARD_LIST_LIMIT",
     "RUNBOOK_CARD_RUNS",
     "RUN_SUMMARY_RESULT_MAX_CHARS",

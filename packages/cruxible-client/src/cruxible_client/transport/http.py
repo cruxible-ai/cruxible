@@ -2163,6 +2163,7 @@ class CruxibleClient:
         event: contracts.TriggerEventReference | None = None,
         repeat: bool = False,
         parameters: Mapping[str, Any] | None = None,
+        compact: bool = False,
     ) -> contracts.ProcedureRunState:
         response = self._client.post(
             f"/api/v1/{instance_id}/lines/{line}/runs",
@@ -2175,6 +2176,7 @@ class CruxibleClient:
                 ),
                 **({"event": event.model_dump(mode="json")} if event is not None else {}),
                 **({"repeat": True} if repeat else {}),
+                **({"compact": True} if compact else {}),
                 "tag": "playbill-line-run-request-v1",
                 "line": line,
                 "occurrence_id": occurrence_id,

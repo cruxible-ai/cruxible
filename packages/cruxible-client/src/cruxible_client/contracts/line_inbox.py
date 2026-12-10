@@ -64,6 +64,8 @@ INBOX_ITEM_MAX_BYTES = 65_536
 INBOX_RUN_MAX_BYTES = 1_048_576
 #: How many of an item's most recent sightings its envelope keeps, beside its first.
 INBOX_RECENT_SIGHTINGS = 5
+#: Maximum source Capture digests shown inline per sighting in served inbox responses.
+INBOX_SIGHTING_CAPTURES_PREVIEW = 5
 #: How many of an item's most recent dispositions a whole-item read returns.
 INBOX_RECENT_DISPOSITIONS = 10
 #: The longest dismissal reason recorded.
@@ -174,6 +176,9 @@ class InboxSighting(_StrictInboxModel):
     run_id: str
     posted_at: datetime
     source_capture_digests: tuple[str, ...] = ()
+    #: Total source Capture digests when truncated on served reads.
+    source_capture_count: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
+    source_captures_truncated: bool = Field(default=False, exclude_if=lambda value: not value)
 
     _time = field_validator("posted_at")(_utc)
 
@@ -474,6 +479,7 @@ __all__ = [
     "INBOX_REASON_MAX_CHARS",
     "INBOX_RECENT_DISPOSITIONS",
     "INBOX_RECENT_SIGHTINGS",
+    "INBOX_SIGHTING_CAPTURES_PREVIEW",
     "INBOX_RUN_ITEM_CAP_DEFAULT",
     "INBOX_RUN_ITEM_CAP_MAX",
     "INBOX_SUBJECT_REF_PATTERN",

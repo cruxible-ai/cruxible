@@ -2176,6 +2176,8 @@ def _subject_card(
             ),
         )
     )
+    from cruxible_core.service.floor.floor_current import current_path
+
     return GetSubjectCard(
         subject=subject,
         kind=kind,
@@ -2194,6 +2196,7 @@ def _subject_card(
         notes_total=notes_total,
         cited=cited,
         cited_total=cited_total,
+        floor_path=f".cruxible/floor/{current_path(subject)}",
         next=next_steps,
     )
 
@@ -2291,6 +2294,19 @@ def _claim_type_card(
         _render_get(surface, name) for name in evidence[:1] if not name.startswith("unresolved:")
     )
     next_steps.extend(more_guidance)
+    from cruxible_client.contracts.builtin_claim_types import concrete_subject_kinds
+    from cruxible_core.service.floor.floor_ontology import CLAIM_TYPES_INDEX, kind_card_path
+
+    ct_kinds = concrete_subject_kinds(claim_type.allowed_subject_kinds)
+    ct_floor_path = (
+        (
+            f".cruxible/floor/{kind_card_path(ct_kinds[0])}"
+            if len(ct_kinds) == 1
+            else f".cruxible/floor/{CLAIM_TYPES_INDEX}"
+        )
+        if claim_type.lifecycle.state == "live"
+        else None
+    )
     return GetClaimTypeCard(
         predicate=claim_type.predicate,
         subject_kinds=claim_type.allowed_subject_kinds,
@@ -2314,6 +2330,7 @@ def _claim_type_card(
         kit=kit,
         guidance=guidance,
         guidance_total=guidance_total,
+        floor_path=ct_floor_path,
         next=tuple(next_steps),
     )
 
@@ -2516,12 +2533,17 @@ def _procedure_card(
         guidance, guidance_total, more_guidance = _card_guidance(
             projection.typed.connection, resolved, surface=surface, pinned=pinned
         )
-    from cruxible_client.contracts.procedures.decompile import decompile_procedure
+    from cruxible_core.service.floor.floor_ontology import (
+        _procedure_summary_lines,
+        procedure_card_path,
+    )
 
+    proc_name = _name(resolved.identity)
+    proc_summary = _procedure_summary_lines(readiness.artifact)
     return GetProcedureCard(
-        authored=decompile_procedure(readiness.artifact),
+        authored=None,
         measurement_reviews=_procedure_reviews(instance, coordinate, resolved),
-        procedure=_name(resolved.identity),
+        procedure=proc_name,
         description=definition.description,
         lifecycle=readiness.artifact.lifecycle.state,
         inputs=inputs,
@@ -2536,11 +2558,19 @@ def _procedure_card(
         ),
         guidance=guidance,
         guidance_total=guidance_total,
+        node_count=len(definition.nodes),
+        outputs_count=len(proc_summary["outputs"]),
+        output_kinds=tuple(proc_summary["subject_kinds"]),
+        floor_path=(
+            f".cruxible/floor/{procedure_card_path(proc_name)}"
+            if readiness.artifact.lifecycle.state == "live"
+            else None
+        ),
         next=(
             *(
                 ()
                 if readiness.artifact.lifecycle.state == "retired"
-                else _render_procedure_run(surface, _name(resolved.identity), readiness.runnable)
+                else _render_procedure_run(surface, proc_name, readiness.runnable)
             ),
             _render_get(surface, resolved.display, "proof"),
             *more_guidance,
@@ -2584,6 +2614,8 @@ def _query_card(
             definition = query_spec_from_definition(query)
         except ValueError:
             definition = query
+    from cruxible_core.service.floor.floor_ontology import QUERIES_INDEX
+
     return GetQueryCard(
         query=query.identity.name,
         definition=definition,
@@ -2591,6 +2623,9 @@ def _query_card(
         params=tuple(
             GetQueryParameter(name=item.name, type=str(item.value_type), required=item.required)
             for item in query.parameters
+        ),
+        floor_path=(
+            f".cruxible/floor/{QUERIES_INDEX}" if query.lifecycle.state == "live" else None
         ),
         next=(_render_get(surface, resolved.display, "proof"),),
     )
@@ -2677,6 +2712,8 @@ def _subject_kind_card(
             for predicate in declared.keys
             if len(end_kinds := _end_kinds(projection, predicate)) == 1
         )
+    from cruxible_core.service.floor.floor_ontology import kind_card_path
+
     rule = declared.identity_rule
     return GetSubjectKindCard(
         pair=bool(ends),
@@ -2694,6 +2731,11 @@ def _subject_kind_card(
         uniqueness=getattr(rule, "uniqueness", None),
         live_subjects=int(live),
         kit=kit,
+        floor_path=(
+            f".cruxible/floor/{kind_card_path(kind)}"
+            if declared.lifecycle.state == "live"
+            else None
+        ),
         next=(
             _render_get(surface, resolved.display, "history"),
             {
@@ -2858,6 +2900,11 @@ def _capture_contract_card(
             and resolved.identity in names.admitted(item, qualified=True)
         )
     )
+    from cruxible_core.service.floor.floor_ontology import (
+        contract_card_path,
+        is_synthesized_contract,
+    )
+
     return GetCaptureContractCard(
         contract=resolved.identity,
         version=names.version_number(resolved.identity, row.artifact_digest) if row else 1,
@@ -2867,6 +2914,12 @@ def _capture_contract_card(
             "source_kinds": list(contract_source_kinds(contract)),
         },
         admitted_by=admitted_by,
+        floor_path=(
+            f".cruxible/floor/{contract_card_path(contract.identity.name)}"
+            if contract.lifecycle.state == "live"
+            and not is_synthesized_contract(contract.identity.name)
+            else None
+        ),
         next=tuple(
             [_render_get(surface, resolved.display, "history")]
             + [_render_get(surface, f"ClaimType:{item}") for item in admitted_by[:1]]
