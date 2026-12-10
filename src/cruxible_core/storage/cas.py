@@ -877,13 +877,25 @@ class ContentAddressedBodyStore:
         return content[start:end], len(content)
 
     def metadata(self, digest: str, *, access: BodyAccessContext) -> CasObjectMetadata:
-        if self._object_status(digest) is None:
+        status = self._object_status(digest)
+        if status is None:
             return CasObjectMetadata(
                 digest=digest,
                 present=False,
                 byte_length=None,
                 redacted=not access.can_read_body,
             )
+        if stat.S_ISREG(status.st_mode):
+            with _VERIFIED_LOCK:
+                known = _VERIFIED.get(self._memo_key(digest))
+            if known == _file_identity(status):
+                self._whole(digest)
+                return CasObjectMetadata(
+                    digest=digest,
+                    present=True,
+                    byte_length=status.st_size if access.can_read_body else None,
+                    redacted=not access.can_read_body,
+                )
         content = self._verified_bytes(digest)
         return CasObjectMetadata(
             digest=digest,

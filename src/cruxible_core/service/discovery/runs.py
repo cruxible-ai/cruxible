@@ -39,6 +39,7 @@ from cruxible_client.contracts.operational_reads import (
 )
 from cruxible_client.contracts.procedures.node_summary import (
     RUN_COUNTS_TOP_REFUSALS_MAX,
+    ClaimsRunSummary,
     RunCounts,
     RunRefusalCount,
 )
@@ -478,6 +479,8 @@ def procedure_run_card(
         # A running run: what its fired nodes derive from, as journaled so far.
         withheld = run_values_withheld(instance, run_id, access)
     nodes = _with_members(nodes, members, truncated_nodes, completeness)
+    if not compact:
+        nodes = _legacy_v071_run_nodes(nodes)
     if withheld is not None:
         # C14: values extracted from restricted Captures stay withheld, while
         # it runs and after: node summaries, the result, refusal details, nested
@@ -947,6 +950,24 @@ def withheld_terminal(terminal: object) -> object:
     if isinstance(cause, Mapping):
         result["cause"] = {**cause, "message": ""}
     return result
+
+
+def _legacy_v071_run_nodes(nodes: Sequence[GetRunNode]) -> list[GetRunNode]:
+    """Project node summaries into the v0.7.1 wire shape (omitting 0.7.2-only FindingKind keys)."""
+
+    projected: list[GetRunNode] = []
+    for node in nodes:
+        summary = node.summary
+        if isinstance(summary, ClaimsRunSummary) and "item_held" in summary.skipped:
+            filtered = {k: v for k, v in summary.skipped.items() if k != "item_held"}
+            projected.append(
+                node.model_copy(
+                    update={"summary": summary.model_copy(update={"skipped": filtered})}
+                )
+            )
+        else:
+            projected.append(node)
+    return projected
 
 
 def _legacy_v071_terminal_egress(egress: Sequence[Any]) -> tuple[Any, ...]:

@@ -567,3 +567,124 @@ def test_cas_read_range_serves_large_body_linearly_without_rereading(
     assert bytes(reconstructed) == payload
     assert full_reads <= 1
     assert pread_bytes <= size
+
+    # Repeated metadata() checks on the same verified object also avoid re-reading bytes.
+    for _ in range(4):
+        info = store.metadata(meta.digest, access=access)
+        assert info.present is True and info.byte_length == size
+    assert full_reads <= 1
+
+
+def test_legacy_v071_run_nodes_strip_item_held_from_claims_summary() -> None:
+    """Legacy v0.7.1 run cards omit the 0.7.2-only item_held key from ClaimsRunSummary.skipped."""
+
+    from cruxible_client.contracts.operational_reads import GetRunNode
+    from cruxible_client.contracts.procedures.node_summary import ClaimsRunSummary
+    from cruxible_core.service.discovery.runs import _legacy_v071_run_nodes
+
+    node = GetRunNode(
+        node="write_claims",
+        kind="claims",
+        sequence=1,
+        verdict="succeeded",
+        summary=ClaimsRunSummary(
+            written=3,
+            revised=0,
+            inverse_written=0,
+            subjects_created=0,
+            re_observed=0,
+            no_op=0,
+            retired=0,
+            surfaced=0,
+            downgraded=0,
+            skipped={"item_held": 2, "held_disagrees": 1},
+            delivery="settled",
+        ),
+    )
+    projected = _legacy_v071_run_nodes([node])
+    dumped = json.loads(projected[0].model_dump_json())
+    assert dumped["summary"]["skipped"] == {"held_disagrees": 1}
+    assert "item_held" not in dumped["summary"]["skipped"]
+
+
+def test_ranged_document_get_reads_large_body_linearly_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end ranged Document GET never re-reads the entire body per range via metadata()."""
+
+    from cruxible_client.contracts.documents import (
+        DocumentAuthority,
+        DocumentLifecycle,
+        DocumentShell,
+    )
+    from cruxible_client.contracts.get_reads import ByteRange, GetRequest
+    from cruxible_core.service.authoring.documents import (
+        service_activate_playbill_proposal,
+        service_propose_playbill_document,
+    )
+    from cruxible_core.service.discovery.get import service_playbill_get
+    from cruxible_core.storage.cas import BodyAccessContext
+    from tests.core_support._write_support import seed_write_surface
+
+    instance, _owner = seed_write_surface(tmp_path)
+    size = 1024 * 1024  # 1 MiB (4 x 256 KiB ranges)
+    body_text = "0123456789abcdef" * (size // 16)
+    body_bytes = body_text.encode("utf-8")
+
+    body_meta = instance.store_document_body(body_bytes)
+    shell = DocumentShell(
+        identity="document:big-body",
+        document_kind="design",
+        title="Big Body",
+        media_type="text/plain",
+        body_digest=body_meta.digest,
+        authority=DocumentAuthority(required_tier="graph_write"),
+        governance_scope=("project:playbill",),
+        lifecycle=DocumentLifecycle(revision=1),
+    )
+    proposed = service_propose_playbill_document(
+        instance,
+        shell=shell,
+        actor_id="owner",
+        proposal_name="seed-big-body",
+        timestamp="2026-12-09T00:00:00.000000Z",
+    )
+    assert proposed.proposal is not None
+    service_activate_playbill_proposal(
+        instance,
+        proposal_id=proposed.proposal.admission.proposal_id,
+        activated_by="owner",
+    )
+
+    raw_store = instance.body_store()
+    full_reads = 0
+    orig_verified = raw_store._verified_bytes
+
+    def counting_verified(digest: str) -> bytes:
+        nonlocal full_reads
+        full_reads += 1
+        return orig_verified(digest)
+
+    monkeypatch.setattr(raw_store, "_verified_bytes", counting_verified)
+
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+    step = 262_144
+    reconstructed: list[str] = []
+    for start in range(0, size, step):
+        res = service_playbill_get(
+            instance,
+            request=GetRequest(
+                ref="Document:big-body",
+                detail="body",
+                range=ByteRange(start=start, end=start + step),
+                surface="cli",
+            ),
+            access=access,
+        )
+        assert res.body is not None and res.body.text is not None
+        assert res.body.size == size
+        reconstructed.append(res.body.text)
+
+    assert "".join(reconstructed) == body_text
+    assert full_reads <= 1, f"expected <= 1 full body read across 4 ranges, got {full_reads}"
