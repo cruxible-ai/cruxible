@@ -75,7 +75,12 @@ from cruxible_client.contracts.cas_contracts import (
 )
 from cruxible_client.contracts.content_memo import ParseMemo, seal, sealed_memo
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
-from cruxible_client.contracts.errors import CasError, FormatError
+from cruxible_client.contracts.errors import (
+    CasError,
+    FormatError,
+    path_addressable_refusal,
+    path_addressable_value_error,
+)
 from cruxible_client.contracts.governance import PermissionTier, governance_identifier
 from cruxible_client.contracts.provider_execution import (
     ProviderEgressObservation,
@@ -309,7 +314,12 @@ class CaptureContractV1(_StrictCaptureModel):
         if self.identity.kind != "CaptureContract":
             raise ValueError("CaptureContract identity kind must be CaptureContract")
         if not _CONTRACT_ID_RE.fullmatch(self.identity.name):
-            raise ValueError("CaptureContract identity name is not path-addressable")
+            raise path_addressable_value_error(
+                code="cruxible.capture_contract.identity_invalid",
+                kind="CaptureContract",
+                value=self.identity.name,
+                pattern=_CONTRACT_ID_RE.pattern,
+            )
         if (
             "ledger" in self.allowed_source_kinds
             and "ledger" not in self.allowed_materialization_modes
@@ -393,8 +403,14 @@ class CaptureContract(_StrictCaptureModel):
         if self.identity.kind != "CaptureContract" or not _CONTRACT_ID_RE.fullmatch(
             self.identity.name
         ):
-            raise ValueError(
-                "CaptureContract identity must name a path-addressable CaptureContract"
+            raise path_addressable_value_error(
+                code="cruxible.capture_contract.identity_invalid",
+                kind="CaptureContract",
+                value=self.identity.qualified,
+                pattern=_CONTRACT_ID_RE.pattern,
+                detail="kind must be CaptureContract"
+                if self.identity.kind != "CaptureContract"
+                else None,
             )
         if (
             self.shape == "coordinator_self_source"
@@ -486,7 +502,15 @@ class NamedCaptureContract(_StrictCaptureModel):
         if self.identity.kind != "CaptureContract" or not _CONTRACT_ID_RE.fullmatch(
             self.identity.name
         ):
-            raise ValueError("CaptureContract identity must be path-addressable")
+            raise path_addressable_value_error(
+                code="cruxible.capture_contract.identity_invalid",
+                kind="CaptureContract",
+                value=self.identity.qualified,
+                pattern=_CONTRACT_ID_RE.pattern,
+                detail="kind must be CaptureContract"
+                if self.identity.kind != "CaptureContract"
+                else None,
+            )
         if (
             self.shape == "coordinator_self_source"
             and self.identity.name != COORDINATOR_SELF_SOURCE_CONTRACT_ID
@@ -962,10 +986,25 @@ def foreign_source_contract_id(logical_source_identity: str) -> str:
     """
 
     if not _CONTRACT_ID_RE.fullmatch(logical_source_identity):
-        raise CaptureFormatError("foreign logical source identity must be canonical and lowercase")
+        raise path_addressable_refusal(
+            CaptureFormatError,
+            code="cruxible.capture_contract.source_identity_invalid",
+            kind="CaptureContract logical source",
+            value=logical_source_identity,
+            pattern=_CONTRACT_ID_RE.pattern,
+        )
     contract_id = f"{FOREIGN_SOURCE_CONTRACT_PREFIX}{logical_source_identity}"
     if not _CONTRACT_ID_RE.fullmatch(contract_id):
-        raise CaptureFormatError("foreign logical source identity is not path-addressable")
+        raise path_addressable_refusal(
+            CaptureFormatError,
+            code="cruxible.capture_contract.source_identity_invalid",
+            kind="CaptureContract foreign source",
+            value=contract_id,
+            pattern=_CONTRACT_ID_RE.pattern,
+            detail=(
+                f"prefixed with {FOREIGN_SOURCE_CONTRACT_PREFIX!r} must fit within 256 characters"
+            ),
+        )
     return contract_id
 
 
@@ -1056,10 +1095,25 @@ def snapshot_source_contract_id(logical_source_identity: str) -> str:
     """Name the built-in CaptureContract governing one CAS-backed snapshot source."""
 
     if not _CONTRACT_ID_RE.fullmatch(logical_source_identity):
-        raise CaptureFormatError("snapshot logical source identity must be canonical and lowercase")
+        raise path_addressable_refusal(
+            CaptureFormatError,
+            code="cruxible.capture_contract.source_identity_invalid",
+            kind="CaptureContract snapshot source",
+            value=logical_source_identity,
+            pattern=_CONTRACT_ID_RE.pattern,
+        )
     contract_id = f"{SNAPSHOT_SOURCE_CONTRACT_PREFIX}{logical_source_identity}"
     if not _CONTRACT_ID_RE.fullmatch(contract_id):
-        raise CaptureFormatError("snapshot logical source identity is not path-addressable")
+        raise path_addressable_refusal(
+            CaptureFormatError,
+            code="cruxible.capture_contract.source_identity_invalid",
+            kind="CaptureContract snapshot source",
+            value=contract_id,
+            pattern=_CONTRACT_ID_RE.pattern,
+            detail=(
+                f"prefixed with {SNAPSHOT_SOURCE_CONTRACT_PREFIX!r} must fit within 256 characters"
+            ),
+        )
     return contract_id
 
 
@@ -1216,7 +1270,13 @@ def capture_contract_is_self_asserted(contract: CaptureContractAny) -> bool:
 
 def capture_contract_path(contract_id: str) -> str:
     if not _CONTRACT_ID_RE.fullmatch(contract_id):
-        raise CaptureFormatError("CaptureContract identity is not path-addressable")
+        raise path_addressable_refusal(
+            CaptureFormatError,
+            code="cruxible.capture_contract.identity_invalid",
+            kind="CaptureContract",
+            value=contract_id,
+            pattern=_CONTRACT_ID_RE.pattern,
+        )
     return f"capture-contracts/{contract_id}.json"
 
 

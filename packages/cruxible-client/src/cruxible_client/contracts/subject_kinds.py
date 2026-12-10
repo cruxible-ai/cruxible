@@ -60,7 +60,7 @@ from cruxible_client.contracts.canonical import (
 )
 from cruxible_client.contracts.claims import SubjectClaimObject
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
-from cruxible_client.contracts.errors import FormatError
+from cruxible_client.contracts.errors import FormatError, path_addressable_refusal
 from cruxible_client.contracts.governance import PermissionTier
 from cruxible_client.contracts.identity_normalizers import (
     LOWERCASING_NORMALIZERS,
@@ -265,7 +265,13 @@ class SubjectKind(_StrictSubjectKindModel):
 
 def subject_kind_path(kind: str) -> str:
     if not _KIND_RE.fullmatch(kind):
-        raise SubjectKindFormatError("SubjectKind is not path-addressable")
+        raise path_addressable_refusal(
+            SubjectKindFormatError,
+            code="cruxible.subject_kind.identity_invalid",
+            kind="SubjectKind",
+            value=kind,
+            pattern=_KIND_RE.pattern,
+        )
     return f"{SUBJECT_KIND_PREFIX}{kind}.json"
 
 

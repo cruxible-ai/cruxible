@@ -33,7 +33,12 @@ from cruxible_client.contracts.claim_verdicts import (
     EvidenceRelativeClaimVerdictV1,
 )
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
-from cruxible_client.contracts.errors import CanonicalEncodingError, FormatError
+from cruxible_client.contracts.errors import (
+    CanonicalEncodingError,
+    FormatError,
+    path_addressable_refusal,
+    path_addressable_value_error,
+)
 from cruxible_client.contracts.governance import PermissionTier
 from cruxible_client.contracts.query.grammar import (
     QueryArtifactsEntry,
@@ -236,8 +241,14 @@ class QueryDefinition(_StrictQueryDefinitionModel):
         if self.identity.kind != "QueryDefinition" or not _QUERY_NAME_RE.fullmatch(
             self.identity.name
         ):
-            raise ValueError(
-                "QueryDefinition identity must be kind QueryDefinition and path-addressable"
+            raise path_addressable_value_error(
+                code="cruxible.query.identity_invalid",
+                kind="QueryDefinition",
+                value=self.identity.qualified,
+                pattern=_QUERY_NAME_RE.pattern,
+                detail="must be kind QueryDefinition"
+                if self.identity.kind != "QueryDefinition"
+                else None,
             )
         if (self.artifact_format == "cruxible-query-definition-v4") != shifts_evaluation_time(
             (self.entry, self.where, self.traversal, self.includes, self.orderings, self.projection)
@@ -531,7 +542,13 @@ def query_definition_path(name: str) -> str:
     """Return the one canonical ledger path for a QueryDefinition identity name."""
 
     if not _QUERY_NAME_RE.fullmatch(name):
-        raise QueryDefinitionFormatError("QueryDefinition identity is not path-addressable")
+        raise path_addressable_refusal(
+            QueryDefinitionFormatError,
+            code="cruxible.query.identity_invalid",
+            kind="QueryDefinition",
+            value=name,
+            pattern=_QUERY_NAME_RE.pattern,
+        )
     return f"query-definitions/{name}.json"
 
 

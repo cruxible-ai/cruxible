@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, Self, TypeVar
 
 from cruxible_client._error_base import CoreError, printable
 
@@ -25,6 +25,98 @@ class MerkleIntegrityError(CruxibleError):
 
 class FormatError(CruxibleError):
     """A descriptor or stored artifact declares an unsupported format."""
+
+
+_FormatErrorT = TypeVar("_FormatErrorT", bound=FormatError)
+
+
+def path_addressable_message(
+    *,
+    code: str,
+    kind: str,
+    value: object,
+    pattern: str,
+    detail: str | None = None,
+) -> tuple[str, str]:
+    """Return ``(message, repair_line)`` for a non-path-addressable artifact identity."""
+    rendered_value = printable(str(value))
+    if detail is not None:
+        repair_line = f"Use a valid path-addressable {kind} identity ({detail}; pattern {pattern})."
+        message = (
+            f"{code}: {kind} identity {rendered_value!r} is not path-addressable "
+            f"({detail}; must match {pattern}). Repair: {repair_line}"
+        )
+    else:
+        repair_line = (
+            f"Use a path-addressable {kind} identity matching {pattern} (got {rendered_value!r})."
+        )
+        message = (
+            f"{code}: {kind} identity {rendered_value!r} is not path-addressable; "
+            f"must match {pattern}. Repair: {repair_line}"
+        )
+    return message, repair_line
+
+
+def path_addressable_refusal(
+    exc_cls: type[_FormatErrorT],
+    *,
+    code: str,
+    kind: str,
+    value: object,
+    pattern: str,
+    detail: str | None = None,
+) -> _FormatErrorT:
+    """Build a typed ``FormatError`` subclass refusal for a non-path-addressable identity."""
+    from cruxible_client.contracts.repairs import HandEditInstruction, HandEditRepair
+
+    message, repair_line = path_addressable_message(
+        code=code,
+        kind=kind,
+        value=value,
+        pattern=pattern,
+        detail=detail,
+    )
+    exc = exc_cls(message)
+    setattr(exc, "error_code", code)
+    setattr(exc, "repair_line", repair_line)
+    setattr(
+        exc,
+        "repair",
+        HandEditRepair(
+            hand_edit=HandEditInstruction(
+                target=kind,
+                required_change=repair_line,
+            )
+        ),
+    )
+    context: dict[str, Any] = {
+        "kind": kind,
+        "value": printable(str(value)),
+        "pattern": pattern,
+    }
+    if detail is not None:
+        context["detail"] = detail
+    setattr(exc, "context", context)
+    return exc
+
+
+def path_addressable_value_error(
+    *,
+    code: str,
+    kind: str,
+    value: object,
+    pattern: str,
+    detail: str | None = None,
+) -> ValueError:
+    """Build a ``ValueError`` for Pydantic validators with typed code and grammar hint."""
+    message, _repair_line = path_addressable_message(
+        code=code,
+        kind=kind,
+        value=value,
+        pattern=pattern,
+        detail=detail,
+    )
+    return ValueError(message)
 
 
 class SinceRequestInvalid(FormatError):
@@ -1068,4 +1160,7 @@ __all__ = [
     "SubjectFormatError",
     "SubjectNotFoundError",
     "WriteRefusalError",
+    "path_addressable_message",
+    "path_addressable_refusal",
+    "path_addressable_value_error",
 ]

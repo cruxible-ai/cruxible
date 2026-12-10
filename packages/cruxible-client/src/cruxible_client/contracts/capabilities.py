@@ -32,7 +32,7 @@ from cruxible_client.contracts.canonical import (
     pretty_canonical_bytes,
     typed_digest,
 )
-from cruxible_client.contracts.errors import FormatError
+from cruxible_client.contracts.errors import FormatError, path_addressable_refusal
 from cruxible_client.contracts.law_problems import LawProblem
 from cruxible_client.contracts.provider_operations import OperationEffect, OperationSignature
 from cruxible_client.contracts.shapes import (
@@ -246,7 +246,14 @@ def capability_ref_for_identity(identity: ArtifactIdentity) -> CapabilityRef:
 
 def capability_path(name: str, version: int) -> str:
     if not _CAPABILITY_NAME_RE.fullmatch(name) or version < 1:
-        raise CapabilityFormatError("capability is not path-addressable")
+        raise path_addressable_refusal(
+            CapabilityFormatError,
+            code="cruxible.capability.identity_invalid",
+            kind="Capability",
+            value=f"{name}/v{version}",
+            pattern=_CAPABILITY_NAME_RE.pattern,
+            detail="name must match pattern and version must be >= 1",
+        )
     return f"{CAPABILITY_PREFIX}{name}/v{version}.json"
 
 

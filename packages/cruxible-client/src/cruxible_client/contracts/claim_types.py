@@ -38,7 +38,7 @@ from cruxible_client.contracts.canonical_forms import (
 from cruxible_client.contracts.claim_type_structure import ClaimRole, ClaimTypeStructure
 from cruxible_client.contracts.content_memo import ParseMemo, sealed_memo
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
-from cruxible_client.contracts.errors import FormatError
+from cruxible_client.contracts.errors import FormatError, path_addressable_refusal
 from cruxible_client.contracts.governance import PermissionTier, governance_identifier
 from cruxible_client.contracts.policies import (
     ClaimAdmissionPolicy,
@@ -515,7 +515,13 @@ class ClaimType(_StrictClaimTypeModel):
 
 def claim_type_path(predicate: str) -> str:
     if not _PREDICATE_RE.fullmatch(predicate):
-        raise ClaimTypeFormatError("ClaimType predicate is not path-addressable")
+        raise path_addressable_refusal(
+            ClaimTypeFormatError,
+            code="cruxible.claim_type.identity_invalid",
+            kind="ClaimType",
+            value=predicate,
+            pattern=_PREDICATE_RE.pattern,
+        )
     namespace, _separator, name = predicate.rpartition(".")
     return f"claim-types/{namespace}/{name}.json"
 

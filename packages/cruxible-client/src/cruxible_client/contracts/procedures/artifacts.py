@@ -28,7 +28,11 @@ from cruxible_client.contracts.capabilities import CapabilityLookup
 from cruxible_client.contracts.captures import CaptureContractAny
 from cruxible_client.contracts.content_memo import ParseMemo, sealed_memo
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
-from cruxible_client.contracts.errors import FormatError
+from cruxible_client.contracts.errors import (
+    FormatError,
+    path_addressable_refusal,
+    path_addressable_value_error,
+)
 from cruxible_client.contracts.governance import PermissionTier
 from cruxible_client.contracts.procedures.acquisition_rules import (
     LineAcquisitionRule,
@@ -120,7 +124,13 @@ class ProcedureArtifact(_StrictProcedureArtifactModel):
         if self.identity.kind != "Procedure" or not _PROCEDURE_NAME_RE.fullmatch(
             self.identity.name
         ):
-            raise ValueError("Procedure identity must be path-addressable")
+            raise path_addressable_value_error(
+                code="cruxible.procedure.identity_invalid",
+                kind="Procedure",
+                value=self.identity.qualified,
+                pattern=_PROCEDURE_NAME_RE.pattern,
+                detail="kind must be Procedure" if self.identity.kind != "Procedure" else None,
+            )
         if self.definition.name != self.identity.name:
             raise ValueError("Procedure definition name must match its identity")
         if self.definition_digest != compute_procedure_definition_digest(self.definition).tagged:
@@ -205,7 +215,13 @@ def procedure_runnability(
 
 def procedure_path(name: str) -> str:
     if not _PROCEDURE_NAME_RE.fullmatch(name):
-        raise ProcedureFormatError("Procedure identity is not path-addressable")
+        raise path_addressable_refusal(
+            ProcedureFormatError,
+            code="cruxible.procedure.identity_invalid",
+            kind="Procedure",
+            value=name,
+            pattern=_PROCEDURE_NAME_RE.pattern,
+        )
     return f"procedures/{name}.json"
 
 

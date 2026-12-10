@@ -46,7 +46,7 @@ from cruxible_client.contracts.canonical import (
     pretty_canonical_bytes,
     typed_digest,
 )
-from cruxible_client.contracts.errors import FormatError
+from cruxible_client.contracts.errors import FormatError, path_addressable_refusal
 from cruxible_client.contracts.refs import Ref
 from cruxible_client.contracts.temporal import format_datetime, parse_datetime
 
@@ -1292,7 +1292,14 @@ def contract_ref_for_identity(identity: ArtifactIdentity) -> ContractRef:
 
 def contract_path(name: str, version: int) -> str:
     if not _CONTRACT_NAME_RE.fullmatch(name) or version < 1:
-        raise ContractFormatError("Contract is not path-addressable")
+        raise path_addressable_refusal(
+            ContractFormatError,
+            code="cruxible.contract.identity_invalid",
+            kind="Contract",
+            value=f"{name}/v{version}",
+            pattern=_CONTRACT_NAME_RE.pattern,
+            detail="name must match pattern and version must be >= 1",
+        )
     return f"{CONTRACT_PREFIX}{name}/v{version}.json"
 
 

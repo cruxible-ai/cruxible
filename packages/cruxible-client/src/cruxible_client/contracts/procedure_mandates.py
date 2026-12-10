@@ -33,7 +33,11 @@ from cruxible_client.contracts.canonical import (
     typed_digest,
 )
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
-from cruxible_client.contracts.errors import FormatError
+from cruxible_client.contracts.errors import (
+    FormatError,
+    path_addressable_refusal,
+    path_addressable_value_error,
+)
 from cruxible_client.contracts.governance import PermissionTier
 from cruxible_client.contracts.mandate_scope import (
     MANDATE_BASIS_ORDER,
@@ -95,7 +99,13 @@ occurrence, by claiming a time rather than by waiting for one.
 
 def procedure_mandate_path(name: str) -> str:
     if not _MANDATE_NAME_RE.fullmatch(name):
-        raise ProcedureMandateError("ProcedureMandate identity is not path-addressable")
+        raise path_addressable_refusal(
+            ProcedureMandateError,
+            code="cruxible.procedure_mandate.identity_invalid",
+            kind="ProcedureMandate",
+            value=name,
+            pattern=_MANDATE_NAME_RE.pattern,
+        )
     return f"procedure-mandates/{name}.json"
 
 
@@ -673,7 +683,15 @@ class ProcedureMandate(_StrictProcedureMandateModel):
         if self.identity.kind != "ProcedureMandate" or not _MANDATE_NAME_RE.fullmatch(
             self.identity.name
         ):
-            raise ValueError("ProcedureMandate identity is not path-addressable")
+            raise path_addressable_value_error(
+                code="cruxible.procedure_mandate.identity_invalid",
+                kind="ProcedureMandate",
+                value=self.identity.qualified,
+                pattern=_MANDATE_NAME_RE.pattern,
+                detail="kind must be ProcedureMandate"
+                if self.identity.kind != "ProcedureMandate"
+                else None,
+            )
         if self.line.role != "line" or self.line.target.kind != "Line":
             raise ValueError("A Mandate pins one exact Line with role line")
         if self.expires_at <= self.valid_from:

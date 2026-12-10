@@ -2769,7 +2769,23 @@ class _Planner:
                 repair="Fix the invalid definition member in definitions",
             ) from exc
         assert isinstance(lowered_set, ChangeSetAuthoringPayload)
-        checked_paths = automation_definition_paths(lowered_set.members)
+        from cruxible_client.contracts.errors import FormatError
+
+        try:
+            checked_paths = automation_definition_paths(lowered_set.members)
+        except FormatError as exc:
+            code = getattr(exc, "error_code", None)
+            repair_line = getattr(exc, "repair_line", None)
+            raise _refuse(
+                code if isinstance(code, str) and code else "cruxible.write.invalid_definition",
+                str(exc),
+                field_path="$.definitions",
+                repair=(
+                    str(repair_line)
+                    if isinstance(repair_line, str) and repair_line
+                    else "Fix the invalid definition member in definitions"
+                ),
+            ) from exc
         if checked_paths:
             self.plan.automation_definition_paths.extend(checked_paths)
             from cruxible_client.contracts.authoring.models import ProcedureAuthoringPayload

@@ -6939,6 +6939,30 @@ def _stage_member_order(
     return [next(reordered) if i in ordered_set else i for i in stage_indices]
 
 
+def _refuse_typed_identity_format_error(
+    exc: FormatError,
+    *,
+    offending_element: str,
+) -> None:
+    """Convert a typed path-addressable ``FormatError`` into a structured lowering refusal."""
+    code = getattr(exc, "error_code", None)
+    if (
+        isinstance(code, str)
+        and code.startswith("cruxible.")
+        and (code.endswith(".identity_invalid") or code.endswith(".source_identity_invalid"))
+    ):
+        repair_desc = getattr(exc, "repair_line", None) or (
+            "Use a valid path-addressable artifact identity."
+        )
+        _refuse(
+            code,
+            offending_element,
+            str(exc),
+            repair_kind="replace_identity",
+            repair_description=str(repair_desc),
+        )
+
+
 def _member_primary_path(
     member: AuthoringChangeSetMember,
     *,
@@ -7122,7 +7146,13 @@ def _lower_change_set(
     owner_by_path: dict[str, int] = {}
     primary_paths: list[str] = []
     for index, member in enumerate(payload.members):
-        path = _member_primary_path(member, claim_identities=claim_identities, creations=creations)
+        try:
+            path = _member_primary_path(
+                member, claim_identities=claim_identities, creations=creations
+            )
+        except FormatError as exc:
+            _refuse_typed_identity_format_error(exc, offending_element=f"members[{index}].name")
+            raise
         primary_paths.append(path)
         if (
             isinstance(member, SubjectCreationAuthoringPayload)
@@ -7295,6 +7325,11 @@ def _lower_change_set(
                             index=index,
                             sibling_member_by_claim_id=sibling_member_by_claim_id,
                         ) from error
+                    except FormatError as exc:
+                        _refuse_typed_identity_format_error(
+                            exc, offending_element=f"members[{index}].name"
+                        )
+                        raise
                     except RequestRefusedError as refused:
                         if isinstance(refused, ChangeRefusedError):
                             raise
@@ -8714,13 +8749,17 @@ def lower_authoring(
     accepted Subject of its kind (``_refuse_subject_collisions``).
     """
 
-    lowered = _lower_authoring(
-        instance,
-        intent=intent,
-        actor_id=actor_id,
-        derivation_procedure=derivation_procedure,
-        captures=captures,
-    )
+    try:
+        lowered = _lower_authoring(
+            instance,
+            intent=intent,
+            actor_id=actor_id,
+            derivation_procedure=derivation_procedure,
+            captures=captures,
+        )
+    except FormatError as exc:
+        _refuse_typed_identity_format_error(exc, offending_element="name")
+        raise
     _refuse_subject_collisions(instance, intent=intent, lowered=lowered)
     return lowered
 

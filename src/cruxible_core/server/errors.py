@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from cruxible_client.contracts.capture_erasure import CaptureEraseRefusedError
@@ -337,6 +338,10 @@ def error_to_response(exc: CoreError) -> tuple[int, ErrorResponse]:
         required_sources = getattr(exc, "required_workspace_sources", ())
         if required_sources:
             context["required_workspace_sources"] = list(required_sources)
+    if isinstance(exc, FormatError):
+        carried_context = getattr(exc, "context", None)
+        if isinstance(carried_context, Mapping):
+            context.update(carried_context)
     if isinstance(exc, ProposalReadmitNotStale):
         context["proposal_id"] = exc.proposal_id
         context["status"] = exc.status
