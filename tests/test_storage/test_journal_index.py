@@ -69,6 +69,7 @@ def test_selected_bytes_are_verified_not_served_from_sql(tmp_path: Path) -> None
 
 def _run_world(tmp_path: Path):  # type: ignore[no-untyped-def]
     from cruxible_client.contracts.canonical import canonical_bytes
+    from cruxible_core.exhaust.journal_index import _intern_partition, _intern_run, _intern_stream
     from cruxible_core.exhaust.records import JournalStreamIdentityV1
 
     backend = LocalJournalBackend(tmp_path)
@@ -81,20 +82,23 @@ def _run_world(tmp_path: Path):  # type: ignore[no-untyped-def]
     def record(partition: str, run_id: str, kind: str, occurrence: str | None = None) -> None:
         sequences[partition] = sequences.get(partition, 0) + 1
         with backend.index.connection() as conn:
+            stream_id = _intern_stream(conn, key)
+            part_id = _intern_partition(conn, partition)
+            run_ref = _intern_run(conn, run_id)
             conn.execute(
-                "INSERT INTO records(stream,partition_id,sequence,offset,size,digest,previous,"
-                "event_kind,run_id,occurrence_id,payload_digest,recorded_at) "
+                "INSERT INTO records(stream_id,part_id,sequence,offset,size,digest,previous,"
+                "event_kind,run_ref,occurrence_id,payload_digest,recorded_at) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
-                    key,
-                    partition,
+                    stream_id,
+                    part_id,
                     sequences[partition],
                     0,
                     0,
                     "d",
                     "p",
                     kind,
-                    run_id,
+                    run_ref,
                     occurrence,
                     "sha256:0",
                     "2026-09-01T00:00:00Z",
@@ -105,14 +109,22 @@ def _run_world(tmp_path: Path):  # type: ignore[no-untyped-def]
 
 
 def _reference_counts(conn, key: str, partition: str | None) -> tuple[int, int]:  # type: ignore[no-untyped-def]
-    where = "a.stream=? AND a.event_kind='admission_bound' AND a.run_id IS NOT NULL"
-    args: list[str] = [key]
+    from cruxible_core.exhaust.journal_index import _lookup_partition, _lookup_stream
+
+    stream_id = _lookup_stream(conn, key)
+    if stream_id is None:
+        return 0, 0
+    where = "a.stream_id=? AND a.event_kind='admission_bound' AND a.run_ref IS NOT NULL"
+    args: list[object] = [stream_id]
     if partition is not None:
-        where += " AND a.partition_id=?"
-        args.append(partition)
+        part_id = _lookup_partition(conn, partition)
+        if part_id is None:
+            return 0, 0
+        where += " AND a.part_id=?"
+        args.append(part_id)
     row = conn.execute(
         "SELECT count(*), coalesce(sum(NOT EXISTS(SELECT 1 FROM records f "
-        "WHERE f.stream=a.stream AND f.run_id=a.run_id "
+        "WHERE f.stream_id=a.stream_id AND f.run_ref=a.run_ref "
         "AND f.event_kind='attempt_finalized')),0) FROM records a WHERE " + where,
         args,
     ).fetchone()
@@ -147,11 +159,17 @@ def test_run_counts_and_open_runs_track_inserts_and_partition_rebuilds(tmp_path:
     # Replacing a partition deletes its rows: the finalization of RUN-x goes away
     # with it, so RUN-x is running again until the rebuilt rows land.
     with backend.index.connection() as conn:
-        conn.execute("DELETE FROM records WHERE partition_id='direct:x'")
+        conn.execute(
+            "DELETE FROM records WHERE part_id="
+            "(SELECT id FROM partition_names WHERE partition_id='direct:x')"
+        )
     check()
     assert backend.index.run_counts(stream) == (7, 3)
     with backend.index.connection() as conn:
-        conn.execute("DELETE FROM records WHERE partition_id='line:b'")
+        conn.execute(
+            "DELETE FROM records WHERE part_id="
+            "(SELECT id FROM partition_names WHERE partition_id='line:b')"
+        )
     check()
     assert backend.index.run_counts(stream, partition_id="line:b") == (0, 0)
 
@@ -294,7 +312,7 @@ def test_run_reads_use_bounded_index_ranges(tmp_path: Path, monkeypatch) -> None
     # empty, it visits nothing else.
     pending = next(plan for sql, plan in plans if "FROM invocation_pending p" in sql)
     assert pending[0].startswith(
-        "SEARCH p USING COVERING INDEX invocation_pending_stream (stream=?)"
+        "SEARCH p USING COVERING INDEX invocation_pending_stream (stream_id=?)"
     ), pending
     assert not any("records_stream_position" in line for line in pending), pending
     running = [plan for sql, plan in plans if "open_runs o" in sql]

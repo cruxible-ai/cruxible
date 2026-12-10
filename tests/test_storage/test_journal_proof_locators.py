@@ -15,6 +15,9 @@ from cruxible_core.exhaust.journal_index import (
     _SCHEMA,
     _SCHEMA_VERSION,
     _cited_rows,
+    _intern_partition,
+    _intern_run,
+    _intern_stream,
     _pending_rows,
     _statements,
 )
@@ -35,16 +38,19 @@ def _index() -> sqlite3.Connection:
 
 def _record(conn: sqlite3.Connection, run_id: str, kind: str, *locators: str) -> int:
     record_id = next(_ids)
+    stream_id = _intern_stream(conn, STREAM)
+    part_id = _intern_partition(conn, f"part-{run_id}")
+    run_ref = _intern_run(conn, run_id)
     conn.execute(
-        "INSERT INTO records(id,stream,partition_id,sequence,offset,size,digest,previous,"
-        "event_kind,run_id,occurrence_id,payload_digest,recorded_at) "
+        "INSERT INTO records(id,stream_id,part_id,sequence,offset,size,digest,previous,"
+        "event_kind,run_ref,occurrence_id,payload_digest,recorded_at) "
         "VALUES (?,?,?,?,0,1,'d','p',?,?,NULL,?,'2026-11-02T00:00:00Z')",
-        (record_id, STREAM, f"part-{run_id}", record_id, kind, run_id, f"payload-{record_id}"),
+        (record_id, stream_id, part_id, record_id, kind, run_ref, f"payload-{record_id}"),
     )
     conn.execute("DELETE FROM proof_pending WHERE record_id=?", (record_id,))
     for locator in locators:
         conn.execute(
-            "INSERT INTO proof_locators VALUES (?,?,?,?)", (record_id, STREAM, run_id, locator)
+            "INSERT INTO proof_locators VALUES (?,?,?,?)", (record_id, stream_id, run_ref, locator)
         )
     return record_id
 
@@ -101,13 +107,15 @@ def test_records_deferred_under_the_current_head_are_not_visited() -> None:
     for deferred in (10, 100):
         conn = _index()
         _run(conn, "RUN-1")
+        stream_id = _intern_stream(conn, STREAM)
+        run_ref = _intern_run(conn, "RUN-1")
         for _ in range(deferred):
             record_id = _record(conn, "RUN-1", "produced_capture")
             conn.execute(
-                "INSERT INTO proof_pending VALUES (?,?,?,?)", (record_id, STREAM, "RUN-1", "h:4")
+                "INSERT INTO proof_pending VALUES (?,?,?,?)", (record_id, stream_id, run_ref, "h:4")
             )
         fresh = _record(conn, "RUN-1", "produced_capture")
-        conn.execute("INSERT INTO proof_pending VALUES (?,?,?,NULL)", (fresh, STREAM, "RUN-1"))
+        conn.execute("INSERT INTO proof_pending VALUES (?,?,?,NULL)", (fresh, stream_id, run_ref))
         assert [row["id"] for row in _pending_rows(conn, STREAM, "RUN-1", head="h:4")] == [fresh]
         measured.append(_steps(conn, lambda: _pending_rows(conn, STREAM, "RUN-1", head="h:4")))
         # Once the head moves, or on a retry, every deferred record is tried again.

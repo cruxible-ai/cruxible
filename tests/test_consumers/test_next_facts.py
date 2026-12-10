@@ -915,15 +915,28 @@ def test_the_exact_work_assertion_rejects_extra_and_missing_derivations(
 def _sized_state(size: int) -> sqlite3.Connection:
     connection = sqlite3.connect(":memory:")
     connection.executescript(facts._SCHEMA)
+    connection.execute("INSERT INTO intern_slots(id,slot) VALUES (1,'x')")
+    connection.execute(
+        "INSERT INTO intern_digests(id,digest) VALUES (1,?)", (facts._pack_digest("x"),)
+    )
     required = [
-        str(row[1])
+        (str(row[1]), str(row[2]))
         for row in connection.execute("PRAGMA table_info(claim_facts)")
         if row[3] and row[1] not in {"claim_id", "lower_us", "upper_us"}
     ]
+    req_cols = ",".join(name for name, _ in required)
     connection.executemany(
-        f"INSERT INTO claim_facts(claim_id,{','.join(required)},lower_us,upper_us) "
+        f"INSERT INTO claim_facts(claim_id,{req_cols},lower_us,upper_us) "
         f"VALUES ({','.join('?' for _ in range(len(required) + 3))})",
-        ((f"Claim:{index}", *("x" for _ in required), index, index + 100) for index in range(size)),
+        (
+            (
+                f"Claim:{index}",
+                *(1 if col_type == "INTEGER" else "x" for _name, col_type in required),
+                index,
+                index + 100,
+            )
+            for index in range(size)
+        ),
     )
     return connection
 
@@ -972,19 +985,27 @@ def _current_state(size: int) -> sqlite3.Connection:
 
     connection = sqlite3.connect(":memory:")
     connection.executescript(facts._SCHEMA)
+    connection.execute("INSERT INTO intern_slots(id,slot) VALUES (1,'x')")
+    connection.execute(
+        "INSERT INTO intern_digests(id,digest) VALUES (1,?)", (facts._pack_digest("x"),)
+    )
     required = [
-        str(row[1])
+        (str(row[1]), str(row[2]))
         for row in connection.execute("PRAGMA table_info(claim_facts)")
         if row[3] and row[1] != "claim_id"
     ]
+    req_cols = ",".join(name for name, _ in required)
     connection.executemany(
-        f"INSERT INTO claim_facts(claim_id,{','.join(required)},lower_us,upper_us,"
+        f"INSERT INTO claim_facts(claim_id,{req_cols},lower_us,upper_us,"
         f"max_support_expiry_us) VALUES "
         f"({','.join('?' for _ in range(len(required) + 4))})",
         (
             (
                 f"Claim:{index}",
-                *("live" if column == "lifecycle" else "x" for column in required),
+                *(
+                    "live" if column == "lifecycle" else (1 if col_type == "INTEGER" else "x")
+                    for column, col_type in required
+                ),
                 index % 7,
                 1000 + index,
                 1000 + index,

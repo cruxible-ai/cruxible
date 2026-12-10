@@ -21,6 +21,9 @@ import pytest
 from cruxible_core.exhaust.journal_index import (
     _SCHEMA,
     _SCHEMA_VERSION,
+    _intern_partition,
+    _intern_run,
+    _intern_stream,
     _statements,
     source_landing_page,
 )
@@ -36,13 +39,17 @@ def _index() -> sqlite3.Connection:
     return conn
 
 
-def _record(conn: sqlite3.Connection, record_id: int, *, stream: str = STREAM, at: str) -> None:
+def _record(conn: sqlite3.Connection, record_id: int, *, stream: str = STREAM, at: str) -> int:
+    stream_id = _intern_stream(conn, stream)
+    part_id = _intern_partition(conn, f"run:{record_id}")
+    run_ref = _intern_run(conn, f"RUN-{record_id}")
     conn.execute(
-        "INSERT INTO records(id,stream,partition_id,sequence,offset,size,digest,previous,"
-        "event_kind,run_id,occurrence_id,payload_digest,recorded_at) "
+        "INSERT INTO records(id,stream_id,part_id,sequence,offset,size,digest,previous,"
+        "event_kind,run_ref,occurrence_id,payload_digest,recorded_at) "
         "VALUES (?,?,?,?,0,1,'d','p','produced_capture',?,NULL,?,?)",
-        (record_id, stream, f"run:{record_id}", 1, f"RUN-{record_id}", f"payload-{record_id}", at),
+        (record_id, stream_id, part_id, 1, run_ref, f"payload-{record_id}", at),
     )
+    return stream_id
 
 
 def _land(
@@ -55,17 +62,22 @@ def _land(
     stream: str = STREAM,
     lost: bool = False,
 ) -> None:
-    _record(conn, record_id, stream=stream, at=at)
+    stream_id = _record(conn, record_id, stream=stream, at=at)
     conn.execute(
-        "INSERT INTO capture_selectors(record_id,contract_digest,logical_source,stream,"
+        "INSERT INTO capture_selectors(record_id,contract_digest,logical_source,stream_id,"
         "landed_at,source_lost) VALUES (?,?,?,?,?,?)",
-        (record_id, contract, source, stream, at, int(lost)),
+        (record_id, contract, source, stream_id, at, int(lost)),
     )
 
 
 def _tallies(conn: sqlite3.Connection) -> list[tuple[Any, ...]]:
     return [
-        tuple(row) for row in conn.execute("SELECT * FROM capture_source_tallies ORDER BY 1, 2, 3")
+        tuple(row)
+        for row in conn.execute(
+            "SELECT s.stream, t.logical_source, t.contract_digest, t.landings "
+            "FROM capture_source_tallies t JOIN streams s ON s.id=t.stream_id "
+            "ORDER BY 1, 2, 3"
+        )
     ]
 
 
@@ -73,11 +85,14 @@ def _recount(conn: sqlite3.Connection) -> list[tuple[Any, ...]]:
     return [
         tuple(row)
         for row in conn.execute(
-            "SELECT stream, logical_source, contract_digest, count(*) FROM capture_selectors "
-            "WHERE logical_source IS NOT NULL GROUP BY 1, 2, 3 "
-            "UNION ALL SELECT stream, '', '', count(*) FROM ("
-            " SELECT stream FROM capture_selectors WHERE logical_source IS NULL AND source_lost=1"
-            " UNION ALL SELECT stream FROM capture_unattributed) GROUP BY 1 "
+            "SELECT s.stream, c.logical_source, c.contract_digest, count(*) "
+            "FROM capture_selectors c JOIN streams s ON s.id=c.stream_id "
+            "WHERE c.logical_source IS NOT NULL GROUP BY 1, 2, 3 "
+            "UNION ALL SELECT s.stream, '', '', count(*) FROM ("
+            " SELECT stream_id FROM capture_selectors "
+            "WHERE logical_source IS NULL AND source_lost=1"
+            " UNION ALL SELECT stream_id FROM capture_unattributed) u "
+            "JOIN streams s ON s.id=u.stream_id GROUP BY 1 "
             "ORDER BY 1, 2, 3"
         )
     ]
@@ -90,8 +105,8 @@ def test_tallies_follow_landings_and_partition_rebuilds() -> None:
     _land(conn, 3, "cisa.kev.catalog", "c2", at="2026-10-03T00:00:00Z")
     _land(conn, 4, None, "c1", at="2026-10-04T00:00:00Z")  # emitted: no source, not lost
     _land(conn, 5, None, "c1", at="2026-10-05T00:00:00Z", lost=True)  # envelope lost
-    _record(conn, 6, at="2026-10-06T00:00:00Z")
-    conn.execute("INSERT INTO capture_unattributed VALUES (6, ?)", (STREAM,))  # payload lost
+    stream_id = _record(conn, 6, at="2026-10-06T00:00:00Z")
+    conn.execute("INSERT INTO capture_unattributed VALUES (6, ?)", (stream_id,))  # payload lost
     assert _tallies(conn) == [
         (STREAM, "", "", 2),
         (STREAM, "cisa.kev.catalog", "c1", 2),
@@ -116,8 +131,8 @@ def test_tallies_equal_a_recount_after_random_landings_and_rebuilds() -> None:
         at = f"2026-10-01T00:{step // 60:02d}:{step % 60:02d}Z"
         roll = rng.random()
         if roll < 0.1:
-            _record(conn, step, stream=stream, at=at)
-            conn.execute("INSERT INTO capture_unattributed VALUES (?, ?)", (step, stream))
+            stream_id = _record(conn, step, stream=stream, at=at)
+            conn.execute("INSERT INTO capture_unattributed VALUES (?, ?)", (step, stream_id))
         else:
             source = None if roll < 0.25 else rng.choice(("kev", "pypi", "osv"))
             _land(
@@ -155,16 +170,17 @@ def test_a_page_walks_the_tallies_and_seeks_each_latest_landing() -> None:
     def plan(sql: str, args: tuple[object, ...]) -> list[str]:
         return [str(row[3]) for row in conn.execute("EXPLAIN QUERY PLAN " + sql, args)]
 
+    stream_id = _intern_stream(conn, STREAM)
     assert plan(
         "SELECT logical_source, contract_digest, landings FROM capture_source_tallies "
-        "WHERE stream=? AND logical_source>? ORDER BY logical_source, contract_digest",
-        (STREAM, ""),
-    ) == ["SEARCH capture_source_tallies USING PRIMARY KEY (stream=? AND logical_source>?)"]
+        "WHERE stream_id=? AND logical_source>? ORDER BY logical_source, contract_digest",
+        (stream_id, ""),
+    ) == ["SEARCH capture_source_tallies USING PRIMARY KEY (stream_id=? AND logical_source>?)"]
     (seek, *_join) = plan(
         "SELECT r.id FROM capture_selectors c INDEXED BY capture_source_latest "
-        "JOIN records r ON r.id=c.record_id WHERE c.stream=? AND c.logical_source=? "
+        "JOIN records r ON r.id=c.record_id WHERE c.stream_id=? AND c.logical_source=? "
         "ORDER BY c.landed_at DESC, c.record_id DESC LIMIT 1",
-        (STREAM, "pypi.release"),
+        (stream_id, "pypi.release"),
     )
     assert seek.startswith("SEARCH c USING ") and "capture_source_latest" in seek, seek
     assert "TEMP B-TREE" not in " ".join(_join)
@@ -175,12 +191,13 @@ def _assert_guarded(conn: sqlite3.Connection) -> None:
 
     _land(conn, 1, "kev", "c1", at="2026-10-01T00:00:00Z")
     _land(conn, 3, "pypi", "c1", at="2026-10-03T00:00:00Z")
-    _record(conn, 2, at="2026-10-02T00:00:00Z")
-    conn.execute("INSERT INTO capture_unattributed VALUES (2, ?)", (STREAM,))
+    stream_id = _record(conn, 2, at="2026-10-02T00:00:00Z")
+    other_stream_id = _intern_stream(conn, "stream-b")
+    conn.execute("INSERT INTO capture_unattributed VALUES (2, ?)", (stream_id,))
     for update in (
         "UPDATE capture_selectors SET logical_source='pypi' WHERE record_id=1",
         "UPDATE capture_selectors SET contract_digest='c2' WHERE record_id=1",
-        "UPDATE capture_selectors SET stream='stream-b' WHERE record_id=1",
+        f"UPDATE capture_selectors SET stream_id={other_stream_id} WHERE record_id=1",
         "UPDATE capture_selectors SET source_lost=1 WHERE record_id=1",
         # Moving a row onto another's key would delete that one with no trigger.
         "UPDATE OR REPLACE capture_selectors SET record_id=3 WHERE record_id=1",
@@ -192,17 +209,19 @@ def _assert_guarded(conn: sqlite3.Connection) -> None:
         "UPDATE OR REPLACE capture_unattributed SET rowid=1",
         "UPDATE OR REPLACE capture_unattributed SET _rowid_=1",
         "UPDATE OR REPLACE capture_unattributed SET oid=1",
-        "UPDATE capture_unattributed SET stream='stream-b'",
+        f"UPDATE capture_unattributed SET stream_id={other_stream_id}",
         "UPDATE OR REPLACE capture_unattributed SET record_id=1",
     ):
         with pytest.raises(sqlite3.IntegrityError, match="keeps its"):
             conn.execute(update)
     for replace in (
-        "INSERT OR REPLACE INTO capture_selectors(record_id,contract_digest,logical_source,"
-        "stream,landed_at,source_lost) VALUES (1,'c1','kev','stream-a','2026-10-01T00:00:00Z',0)",
-        "INSERT OR REPLACE INTO capture_selectors(record_id,contract_digest,logical_source,"
-        "stream,landed_at,source_lost) VALUES (1,'c1','pypi','stream-a','2026-10-01T00:00:00Z',0)",
-        "INSERT OR REPLACE INTO capture_unattributed VALUES (2, 'stream-a')",
+        f"INSERT OR REPLACE INTO capture_selectors(record_id,contract_digest,logical_source,"
+        f"stream_id,landed_at,source_lost) "
+        f"VALUES (1,'c1','kev',{stream_id},'2026-10-01T00:00:00Z',0)",
+        f"INSERT OR REPLACE INTO capture_selectors(record_id,contract_digest,logical_source,"
+        f"stream_id,landed_at,source_lost) "
+        f"VALUES (1,'c1','pypi',{stream_id},'2026-10-01T00:00:00Z',0)",
+        f"INSERT OR REPLACE INTO capture_unattributed VALUES (2, {stream_id})",
     ):
         with pytest.raises(sqlite3.IntegrityError, match="never replaced"):
             conn.execute(replace)
@@ -256,7 +275,7 @@ def _old_index(root: Path, written_by: str) -> Path:
             "capture_selectors BEGIN SELECT RAISE(ABORT, 'keeps its'); END"
         )
     conn.execute("INSERT INTO initialized VALUES (1)")
-    conn.execute("PRAGMA user_version=9")
+    conn.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
     conn.close()
     return path
 

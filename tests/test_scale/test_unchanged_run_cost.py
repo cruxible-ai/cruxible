@@ -288,3 +288,144 @@ def test_unchanged_workspace_files_glob_is_constant_from_5_to_50_files(tmp_path:
         small_counts,
         large_counts,
     )
+
+
+def test_fresh_capture_with_identical_reducer_output_writes_zero_new_terminal_item_cas_blobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Re-running a claims terminal over a fresh Capture with identical reducer output
+    reuses every per-item terminal CAS body (``playbill-terminal-request-items-v3`` and v2
+    prepared/children/receipt bodies) and writes 0 new per-item terminal CAS blobs."""
+
+    import json
+
+    from cruxible_core.procedures.terminal_payloads import (
+        TERMINAL_PREPARED_ITEMS_V2,
+        TERMINAL_RECEIPT_CHILDREN_V2,
+        TERMINAL_REQUEST_ITEMS_V3,
+    )
+
+    count = 16
+    _roomy_selection_budget(monkeypatch)
+    _advertise_on_the_measuring_thread(monkeypatch)
+    instance, root, line = settle_support.settle_world(
+        tmp_path,
+        max_authority="propose",
+        claims_terminal=True,
+        claims_within=tuple(subject_path(SUBJECT_KIND, _subject_id(i)) for i in range(count)),
+    )
+    _create_subjects(instance, settle_support.OWNERS[instance.root], count)
+    items = [_item(index) for index in range(count)]
+
+    from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
+    from cruxible_core.service.proposals.proposals import service_withdraw_playbill_proposal
+
+    # Run 1: propose and activate initial 16 claims so every Claim has a settled CLM-* path.
+    (root / fixtures.RELATIVE_PATH).write_bytes(canonical.canonical_bytes({"proposals": items}))
+    run1 = _run(instance, root, line, minutes=10)
+    assert run1.status == "succeeded"
+    (egress1,) = run1.terminal_egress
+    assert egress1.proposal_id is not None
+    activated = service_activate_playbill_proposal(
+        instance, proposal_id=egress1.proposal_id, activated_by="owner"
+    )
+    assert activated.status == "accepted", activated
+
+    # Run 2: revise all 16 existing claims (propose only) -> lands v3/v2 per-item CAS bodies.
+    revised_items = [
+        {**item, "severity": "low" if item["severity"] == "high" else "high"} for item in items
+    ]
+    (root / fixtures.RELATIVE_PATH).write_bytes(
+        canonical.canonical_bytes({"proposals": revised_items})
+    )
+    run2 = _run(instance, root, line, minutes=20)
+    assert run2.status == "succeeded"
+    (egress2,) = run2.terminal_egress
+    assert egress2.proposal_id is not None
+    # Withdraw run 2's open proposal so run 3 executes the full proposal-submission path
+    # rather than returning a deduplicated-open-proposal receipt.
+    service_withdraw_playbill_proposal(
+        instance,
+        proposal_id=egress2.proposal_id,
+        actor_id="owner",
+        reason="re-run for CAS dedup check",
+        withdrawn_at=(fixtures.NOW + timedelta(minutes=25)).strftime("%Y-%m-%dT%H:%M:%S.000000Z"),
+        dry_run=False,
+    )
+
+    # Run 3: re-run at a later instant with identical reducer output -> must reuse EVERY
+    # per-item terminal CAS body (0 new per-item terminal CAS blobs).
+    cas_before = {
+        path for path in _files(Path(instance.root)) if "/cas/" in path.replace("\\", "/")
+    }
+    run3 = _run(instance, root, line, minutes=30)
+    assert run3.status == "succeeded"
+    cas_after = {path for path in _files(Path(instance.root)) if "/cas/" in path.replace("\\", "/")}
+    new_cas_digests = {Path(path).name for path in cas_after - cas_before}
+
+    # Inspect the raw terminal_egress journal payloads for run 2 and run 3 in CAS.
+    from cruxible_core.exhaust.records import JournalStreamIdentityV1
+
+    backend = LocalJournalBackend(
+        instance.root / instance.descriptor.storage.exhaust / "procedure-runs"
+    )
+    assert run2.receipt is not None
+    stream = JournalStreamIdentityV1(
+        instance_id=instance.descriptor.instance_id,
+        journal_family=run2.receipt.journal_family,
+        stream_id=run2.receipt.stream_id,
+    )
+    from cruxible_core.storage.cas import BodyAccessContext
+
+    bodies = instance.body_store()
+    access = BodyAccessContext(
+        principal_id="unchanged_run_cost_test",
+        can_read_body=True,
+        can_read_restricted=True,
+    )
+
+    def _terminal_digests(run_id: str) -> tuple[dict[str, str], set[str]]:
+        digests: dict[str, str] = {}
+        captures: set[str] = set()
+        for row in backend.select_records(stream, run_id=run_id, event_kind="terminal_egress"):
+            envelope = json.loads(bodies.read(row.record.payload_digest, access=access))
+            payload = envelope.get("payload", envelope)
+            verdict = payload.get("verdict")
+            captures.update(payload.get("capture_digests", ()))
+            if isinstance(payload.get("request"), dict) and "items_digest" in payload["request"]:
+                digests[f"{verdict}:request.items_digest"] = payload["request"]["items_digest"]
+            if isinstance(payload.get("prepared"), dict) and "items_digest" in payload["prepared"]:
+                digests[f"{verdict}:prepared.items_digest"] = payload["prepared"]["items_digest"]
+            if "children_digest" in payload:
+                digests[f"{verdict}:children_digest"] = payload["children_digest"]
+            if "evidence_digest" in payload:
+                digests[f"{verdict}:evidence_digest"] = payload["evidence_digest"]
+            receipt = payload.get("receipt")
+            if isinstance(receipt, dict) and "children_digest" in receipt:
+                digests[f"{verdict}:receipt.children_digest"] = receipt["children_digest"]
+        return digests, captures
+
+    digests2, captures2 = _terminal_digests(run2.run_id)
+    digests3, captures3 = _terminal_digests(run3.run_id)
+    assert digests2 and digests3
+    assert captures2 and captures3
+    reused_keys = (
+        "prepared:request.items_digest",
+        "prepared:prepared.items_digest",
+        "prepared:children_digest",
+        "prepared:evidence_digest",
+        "delivered:children_digest",
+    )
+    for key in reused_keys:
+        assert key in digests2 and digests3[key] == digests2[key], (key, digests2, digests3)
+    # None of the reused per-item terminal CAS bodies were newly written on run 3.
+    assert {digests3[k].removeprefix("sha256:") for k in reused_keys}.isdisjoint(new_cas_digests)
+    # Verify the stored CAS bodies use the additive v3/v2 dedup formats.
+    req_body = json.loads(bodies.read(digests3["prepared:request.items_digest"], access=access))
+    prep_body = json.loads(bodies.read(digests3["prepared:prepared.items_digest"], access=access))
+    rcpt_body = json.loads(
+        bodies.read(digests3["delivered:receipt.children_digest"], access=access)
+    )
+    assert req_body["tag"] == TERMINAL_REQUEST_ITEMS_V3
+    assert prep_body["tag"] == TERMINAL_PREPARED_ITEMS_V2
+    assert rcpt_body["tag"] == TERMINAL_RECEIPT_CHILDREN_V2

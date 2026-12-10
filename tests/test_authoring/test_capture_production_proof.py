@@ -418,15 +418,19 @@ def test_records_indexed_without_their_locators_are_projected_for_the_cited_run_
     source_capture, _terminal = _genuine(world)
     _pad_journal(world, 5, start=0)  # appended without notes: pending
     with sqlite3.connect(_journal_index(world)) as connection:
+        run_ref = connection.execute(
+            "SELECT id FROM run_names WHERE run_id=?", (world.run_id,)
+        ).fetchone()[0]
         connection.execute(
-            "DELETE FROM proof_locators WHERE record_id IN (SELECT id FROM records WHERE run_id=?)",
-            (world.run_id,),
+            "DELETE FROM proof_locators "
+            "WHERE record_id IN (SELECT id FROM records WHERE run_ref=?)",
+            (run_ref,),
         )
         connection.execute(
-            "INSERT INTO proof_pending SELECT id, stream, run_id, NULL FROM records "
-            "WHERE run_id=? AND event_kind IN ('provider_invocation_completed',"
+            "INSERT INTO proof_pending SELECT id, stream_id, run_ref, NULL FROM records "
+            "WHERE run_ref=? AND event_kind IN ('provider_invocation_completed',"
             "'terminal_egress','produced_capture','source_request_derived','source_read')",
-            (world.run_id,),
+            (run_ref,),
         )
     calls = _count_run_lookups(monkeypatch)
 
@@ -437,7 +441,8 @@ def test_records_indexed_without_their_locators_are_projected_for_the_cited_run_
     with sqlite3.connect(_journal_index(world)) as connection:
         pending = dict(
             connection.execute(
-                "SELECT run_id, count(*) FROM proof_pending GROUP BY run_id"
+                "SELECT rn.run_id, count(*) FROM proof_pending pp "
+                "JOIN run_names rn ON rn.id=pp.run_ref GROUP BY rn.run_id"
             ).fetchall()
         )
     # The cited run was projected; the other runs' records were never visited.
@@ -491,15 +496,18 @@ def _requeue_run(world: ProducedCaptures) -> None:
     """The cited run as a migrated or rebuilt index holds it: every proof record pending."""
 
     with sqlite3.connect(_journal_index(world)) as connection:
+        run_ref = connection.execute(
+            "SELECT id FROM run_names WHERE run_id=?", (world.run_id,)
+        ).fetchone()[0]
         connection.execute(
-            "DELETE FROM proof_locators WHERE stream IN (SELECT stream FROM records "
-            "WHERE run_id=?) AND run_id=?",
-            (world.run_id, world.run_id),
+            "DELETE FROM proof_locators WHERE stream_id IN (SELECT stream_id FROM records "
+            "WHERE run_ref=?) AND run_ref=?",
+            (run_ref, run_ref),
         )
         connection.execute(
-            "INSERT OR IGNORE INTO proof_pending SELECT id, stream, run_id, NULL FROM records "
-            f"WHERE run_id=? AND event_kind IN {_PROOF_KINDS_SQL}",
-            (world.run_id,),
+            "INSERT OR IGNORE INTO proof_pending SELECT id, stream_id, run_ref, NULL FROM records "
+            f"WHERE run_ref=? AND event_kind IN {_PROOF_KINDS_SQL}",
+            (run_ref,),
         )
 
 
@@ -507,24 +515,27 @@ def _unsync_run(world: ProducedCaptures) -> None:
     """The cited run as appended after the index last synced: no record of it indexed or noted."""
 
     with sqlite3.connect(_journal_index(world)) as connection:
-        stream, partition, sequence, offset, previous = connection.execute(
-            "SELECT stream, partition_id, sequence, offset, previous FROM records "
-            "WHERE run_id=? ORDER BY sequence LIMIT 1",
-            (world.run_id,),
+        run_ref = connection.execute(
+            "SELECT id FROM run_names WHERE run_id=?", (world.run_id,)
+        ).fetchone()[0]
+        stream_id, part_id, sequence, offset, previous = connection.execute(
+            "SELECT stream_id, part_id, sequence, offset, previous FROM records "
+            "WHERE run_ref=? ORDER BY sequence LIMIT 1",
+            (run_ref,),
         ).fetchone()
         connection.execute(
-            "DELETE FROM records WHERE stream=? AND partition_id=? AND sequence>=?",
-            (stream, partition, sequence),
+            "DELETE FROM records WHERE stream_id=? AND part_id=? AND sequence>=?",
+            (stream_id, part_id, sequence),
         )
         signature = connection.execute(
-            "SELECT signature FROM partitions WHERE stream=? AND partition_id=?",
-            (stream, partition),
+            "SELECT signature FROM partitions WHERE stream_id=? AND part_id=?",
+            (stream_id, part_id),
         ).fetchone()[0]
         device, inode = signature.split(":")[:2]
         connection.execute(
             "UPDATE partitions SET end_offset=?, sequence=?, digest=?, signature=? "
-            "WHERE stream=? AND partition_id=?",
-            (offset, sequence - 1, previous, f"{device}:{inode}:0:0:0", stream, partition),
+            "WHERE stream_id=? AND part_id=?",
+            (offset, sequence - 1, previous, f"{device}:{inode}:0:0:0", stream_id, part_id),
         )
 
 
@@ -547,11 +558,13 @@ def test_a_proof_payload_missing_while_unprojected_is_found_once_restored(
     refused = _outcome(world, source_capture)
     assert refused != "verified"
     assert _outcome(world, source_capture, full_journal=True) == refused
+    from cruxible_core.exhaust.journal_index import _pack_digest
+
     with sqlite3.connect(_journal_index(world)) as connection:
         held = connection.execute(
             "SELECT count(*) FROM proof_pending p JOIN records r ON r.id=p.record_id "
             "WHERE r.payload_digest=?",
-            (produced.payload_digest,),
+            (_pack_digest(produced.payload_digest),),
         ).fetchone()[0]
     assert held == 1, "the unreadable record is kept for retry, not dropped"
 
@@ -828,24 +841,27 @@ def test_a_run_appended_since_the_index_synced_is_found_by_catching_up(
     # were appended after the index last synced: the log holds them, the index
     # does not.
     with sqlite3.connect(_journal_index(world)) as connection:
-        stream, partition, sequence, offset, previous = connection.execute(
-            "SELECT stream, partition_id, sequence, offset, previous FROM records "
-            "WHERE run_id=? ORDER BY sequence LIMIT 1",
-            (world.run_id,),
+        run_ref = connection.execute(
+            "SELECT id FROM run_names WHERE run_id=?", (world.run_id,)
+        ).fetchone()[0]
+        stream_id, part_id, sequence, offset, previous = connection.execute(
+            "SELECT stream_id, part_id, sequence, offset, previous FROM records "
+            "WHERE run_ref=? ORDER BY sequence LIMIT 1",
+            (run_ref,),
         ).fetchone()
         connection.execute(
-            "DELETE FROM records WHERE stream=? AND partition_id=? AND sequence>=?",
-            (stream, partition, sequence),
+            "DELETE FROM records WHERE stream_id=? AND part_id=? AND sequence>=?",
+            (stream_id, part_id, sequence),
         )
         signature = connection.execute(
-            "SELECT signature FROM partitions WHERE stream=? AND partition_id=?",
-            (stream, partition),
+            "SELECT signature FROM partitions WHERE stream_id=? AND part_id=?",
+            (stream_id, part_id),
         ).fetchone()[0]
         device, inode = signature.split(":")[:2]
         connection.execute(
             "UPDATE partitions SET end_offset=?, sequence=?, digest=?, signature=? "
-            "WHERE stream=? AND partition_id=?",
-            (offset, sequence - 1, previous, f"{device}:{inode}:0:0:0", stream, partition),
+            "WHERE stream_id=? AND part_id=?",
+            (offset, sequence - 1, previous, f"{device}:{inode}:0:0:0", stream_id, part_id),
         )
     calls = _count_run_lookups(monkeypatch)
     catch_ups = {"count": 0}
@@ -873,7 +889,10 @@ def test_a_run_the_caught_up_index_still_lacks_refuses_without_reading_the_journ
     # Rows dropped from the index with the log unchanged: nothing was appended
     # since the last sync, so catching up adds nothing and the citation refuses.
     with sqlite3.connect(_journal_index(world)) as connection:
-        connection.execute("DELETE FROM records WHERE run_id=?", (world.run_id,))
+        run_ref = connection.execute(
+            "SELECT id FROM run_names WHERE run_id=?", (world.run_id,)
+        ).fetchone()[0]
+        connection.execute("DELETE FROM records WHERE run_ref=?", (run_ref,))
     calls = _count_run_lookups(monkeypatch)
 
     with pytest.raises(CaptureProductionUnproven):

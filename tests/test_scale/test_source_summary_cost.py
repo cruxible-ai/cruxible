@@ -26,7 +26,14 @@ from pathlib import Path
 
 import pytest
 
-from cruxible_core.exhaust.journal_index import _SCHEMA, _statements, source_landing_page
+from cruxible_core.exhaust.journal_index import (
+    _SCHEMA,
+    _intern_partition,
+    _intern_run,
+    _intern_stream,
+    _statements,
+    source_landing_page,
+)
 from tests.test_scale._counters import counting, trace_sqlite
 from tests.test_scale.test_scale_guard import RATIO, SLACK
 
@@ -42,34 +49,36 @@ def root(tmp_path: Path) -> Iterator[Path]:
         yield tmp_path
 
 
-def _landing(record_id: int, source: str | None, index: int) -> tuple[tuple[object, ...], ...]:
+def _landing(
+    stream_id: int, part_id: int, run_ref: int, record_id: int, source: str | None, index: int
+) -> tuple[tuple[object, ...], ...]:
     at = f"2026-10-{1 + index // 1440:02d}T{index // 60 % 24:02d}:{index % 60:02d}:00Z"
     record = (
         record_id,
-        STREAM,
-        f"run:{record_id}",
+        stream_id,
+        part_id,
         1,
         0,
         1,
         "d",
         "p",
         "produced_capture",
-        f"RUN-{record_id}",
+        run_ref,
         None,
         f"payload-{record_id}",
         at,
     )
-    selector = (record_id, f"contract-{index % 2}", source, STREAM, at, 0)
+    selector = (record_id, f"contract-{index % 2}", source, stream_id, at, 0)
     return record, selector
 
 
 _RECORD = (
-    "INSERT INTO records(id,stream,partition_id,sequence,offset,size,digest,previous,"
-    "event_kind,run_id,occurrence_id,payload_digest,recorded_at) "
+    "INSERT INTO records(id,stream_id,part_id,sequence,offset,size,digest,previous,"
+    "event_kind,run_ref,occurrence_id,payload_digest,recorded_at) "
     "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
 )
 _SELECTOR = (
-    "INSERT INTO capture_selectors(record_id,contract_digest,logical_source,stream,"
+    "INSERT INTO capture_selectors(record_id,contract_digest,logical_source,stream_id,"
     "landed_at,source_lost) VALUES (?,?,?,?,?,?)"
 )
 
@@ -79,12 +88,15 @@ def _index(root: Path, per_source: int) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("BEGIN")
     _statements(conn, _SCHEMA)
+    stream_id = _intern_stream(conn, STREAM)
     records, selectors = [], []
     record_id = 0
     for source in (*SOURCES, None):
         for index in range(per_source):
             record_id += 1
-            record, selector = _landing(record_id, source, index)
+            part_id = _intern_partition(conn, f"run:{record_id}")
+            run_ref = _intern_run(conn, f"RUN-{record_id}")
+            record, selector = _landing(stream_id, part_id, run_ref, record_id, source, index)
             records.append(record)
             selectors.append(selector)
     conn.executemany(_RECORD, records)
@@ -116,8 +128,8 @@ def test_a_sources_page_is_flat_in_the_landings_per_source(root: Path, after: st
         steps.append(window.counts["sql_vm_steps"])
         statements.append(window.counts["sql_statements"])
         conn.close()
-    # One tally walk, one latest-landing seek per source, one unattributed read.
-    assert statements == [5, 5]
+    # One stream lookup, one tally walk, one latest-landing seek per source, one unattributed read.
+    assert statements == [6, 6]
     assert _flat(steps), (steps, window.attribution[:3])
 
 
@@ -125,7 +137,10 @@ def test_projecting_one_landing_is_flat_in_the_landings_already_tallied(root: Pa
     steps = []
     for per_source in SIZES:
         conn = _index(root, per_source)
-        record, selector = _landing(10**6, SOURCES[2], 7)
+        stream_id = _intern_stream(conn, STREAM)
+        part_id = _intern_partition(conn, f"run:{10**6}")
+        run_ref = _intern_run(conn, f"RUN-{10**6}")
+        record, selector = _landing(stream_id, part_id, run_ref, 10**6, SOURCES[2], 7)
         conn.execute(_RECORD, record)
         with counting(root) as window:
             conn.execute(_SELECTOR, selector)
@@ -133,8 +148,8 @@ def test_projecting_one_landing_is_flat_in_the_landings_already_tallied(root: Pa
         steps.append(window.counts["sql_vm_steps"])
         tallied = conn.execute(
             "SELECT landings FROM capture_source_tallies "
-            "WHERE stream=? AND logical_source=? AND contract_digest='contract-1'",
-            (STREAM, SOURCES[2]),
+            "WHERE stream_id=? AND logical_source=? AND contract_digest='contract-1'",
+            (stream_id, SOURCES[2]),
         ).fetchone()
         assert tallied == (per_source // 2 + 1,)
         conn.close()

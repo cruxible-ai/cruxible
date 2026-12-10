@@ -18,12 +18,34 @@ def _index_world(tmp_path: Path):  # type: ignore[no-untyped-def]
     sequence = iter(range(1, 100))
 
     def record(run_id: str, kind: str, at: str) -> None:
+        from cruxible_core.exhaust.journal_index import (
+            _intern_partition,
+            _intern_run,
+            _intern_stream,
+        )
+
         with backend.index.connection() as conn:
+            stream_id = _intern_stream(conn, key)
+            part_id = _intern_partition(conn, "p")
+            run_ref = _intern_run(conn, run_id)
             conn.execute(
-                "INSERT INTO records(stream,partition_id,sequence,offset,size,digest,previous,"
-                "event_kind,run_id,occurrence_id,payload_digest,recorded_at) "
+                "INSERT INTO records(stream_id,part_id,sequence,offset,size,digest,previous,"
+                "event_kind,run_ref,occurrence_id,payload_digest,recorded_at) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (key, "p", next(sequence), 0, 0, "d", "p", kind, run_id, None, "sha256:0", at),
+                (
+                    stream_id,
+                    part_id,
+                    next(sequence),
+                    0,
+                    0,
+                    "d",
+                    "p",
+                    kind,
+                    run_ref,
+                    None,
+                    "sha256:0",
+                    at,
+                ),
             )
 
     return backend, stream, record
