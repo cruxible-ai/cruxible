@@ -26,14 +26,15 @@ with Cruxible.connect() as cx:
             cite=[cite("docs/adr.md#mfa"), cite("/abs/external/packet.md")],
             based_on=[(mit, "active")],
         )
-        tx.update(Mitigation, "m2", active=False, cite=cite("docs/spec.md:20-25"))
+        tx.update(Mitigation, "m2", active=False, keep_citations=True)  # keeps live non-self Captures
+        tx.note("docs/notes.md", heading="Check", text="Verified.", about=["mitigation/m1"])
         tx.rebind("CLM-...", citation="a1b2c3d4e5f6", cite=cite("src/app.py:12-18"))
         tx.repin(all_stale=True)  # ok in same tx over pure citation-only tx.rebind
-        tx.retire(Decision, "old-d0", reason="superseded")  # was-rescinded|was-wrong|superseded
+        tx.retire("CLM-...")  # or tx.retire(Decision, "old-d0", reason="superseded")
     receipt = tx.receipt  # hand proposal_id + candidate_digest to reviewer; do not dump full review
 ```
 
-- `because=` must be 1 line `<= 280` chars. `role="observation"` requires unversioned `contracts=("domain.scan",)`. Submit colliding enum successions in their own proposal first. Use `dry_run=True` on foundational edits.
+- `because=` must be 1 line `<= 280` chars. `role="observation"` requires unversioned `contracts=("domain.scan",)`. Set `Field(revision_evidence="accumulate")` on fields whose revisions should preserve prior primary Captures automatically (both manual and Line updates), or pass `keep_citations=True` on `tx.update(...)`. `cx.list(Model | "kind", limit=...)` auto-paginates up to `5000`. Submit colliding enum successions in their own proposal first. Use `dry_run=True` on foundational edits.
 
 ## 3. Provenance and governance
 

@@ -10,7 +10,7 @@ description: Diagnose requested questions about Cruxible state, evidence, propos
 ## 1. Read minimally and stay read-only
 
 - CLI `--json` is compact single-line by default (`--pretty` opt-in). `orient`, `next --json` (omits `repair.alternatives`; add `--verbose` only if needed), and `get REF --json` stay concise. Heavy outputs (`> 8 KiB`, `get --detail proof|full`, `inbox get`, decoded `capture read` bodies) auto-export to `.cruxible/inspect/` with a `< 1 KiB` receipt (`rg` the file, pass `--inline`, or `capture read --metadata-only`).
-- Prefer one `cruxible python` script or `cruxible query KIND --limit 5000` over many CLI calls. Distinguish `none`, `unknown`, `uncovered`, and `contested` verdicts, naming evidence, coordinate, and scope checked.
+- Prefer one `cruxible python` script (`cx.list(Model | "kind", limit=...)` auto-paginates up to `5000`; `cx.run_source_captures(run_id)` reads bounded run provenance) or `cruxible query KIND --limit 5000` over many CLI calls. Use `cruxible get REF --detail evidence` on Subjects (Capture-grouped) or `ProcedureRun:<id>` instead of dumping full proofs. Distinguish `none`, `unknown`, `uncovered`, and `contested` verdicts, naming evidence, coordinate, and scope checked.
 - Attestations record signed examination of one Claim version only when asked; they never approve proposals, rebind drifted citations, or refresh stale pins.
 
 ## 2. Independent proposal review
