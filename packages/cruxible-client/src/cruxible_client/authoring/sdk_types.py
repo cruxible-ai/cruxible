@@ -281,6 +281,22 @@ class CaptureView:
 
 
 @dataclass(frozen=True)
+class RunSourceCapture:
+    """One consumed source Capture recorded on a ProcedureRun."""
+
+    capture: str
+    digest: str
+    contract: str | None = None
+    grade: Literal["observed", "derived"] | None = None
+    source: str | None = None
+    observed_at: datetime | None = None
+    byte_length: int | None = None
+    path: str | None = None
+    fields: tuple[str, ...] = ()
+    withheld: bool = False
+
+
+@dataclass(frozen=True)
 class LiteralValue:
     """One literal object typed to the exact ClaimType that admits it.
 
@@ -690,6 +706,7 @@ __all__ = [
     "RefKind",
     "CaptureRef",
     "CaptureView",
+    "RunSourceCapture",
     "ReferenceKindError",
     "ReferentSensitivity",
     "SourceMapEntry",

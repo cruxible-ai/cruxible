@@ -9,10 +9,19 @@ and the full accepted envelope sit behind ``detail="proof"``.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Annotated, Any, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Discriminator,
+    Field,
+    Tag,
+    field_validator,
+    model_validator,
+)
 
 from cruxible_client.contracts import AcceptedCoordinate
 from cruxible_client.contracts.blast_radius import BlastRadius
@@ -154,7 +163,7 @@ GET_DETAILS_BY_KIND: dict[str, tuple[str, ...]] = {
     "capture": ("summary", "proof"),
     "resolution_contract": ("summary", "history", "proof"),
     "mandate": ("summary", "history", "proof"),
-    "procedure_run": ("summary", "proof"),
+    "procedure_run": ("summary", "evidence", "proof"),
     "principal": ("summary", "proof"),
     "approval_policy": ("summary", "history", "proof"),
     "procedure_runtime_policy": ("summary", "history", "proof"),
@@ -1005,6 +1014,79 @@ class GetEvidence(_StrictGetModel):
     rationale: str | None = Field(default=None, exclude_if=_omit_none)
 
 
+class GetRunSourceCapture(_StrictGetModel):
+    """One Capture consumed by a ProcedureRun, without expanding the full proof envelope."""
+
+    capture: str = Field(
+        description="Capture handle (CAP-<12 hex>) or full sha256 digest when full_ids=True."
+    )
+    digest: str = Field(description="Full sha256:<64 hex> Capture digest.")
+    contract: str | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="CaptureContract identity; omitted when withheld or unavailable.",
+    )
+    grade: Literal["observed", "derived"] | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Epistemic grade of the CaptureContract; omitted when withheld or unavailable.",
+    )
+    source: str | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Logical source identity; omitted when withheld or unavailable.",
+    )
+    observed_at: datetime | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="When the Capture was observed; omitted when withheld or unavailable.",
+    )
+    byte_length: int | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Committed byte length; omitted when withheld or unavailable.",
+    )
+    path: str | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Relative workspace or source path when recorded; omitted when withheld.",
+    )
+    fields: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=lambda value: not value,
+        description="Node/field associations recorded by source_capture_association_groups.",
+    )
+    withheld: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="True when C14 BodyRestricted withheld this Capture's metadata and body.",
+    )
+
+
+class GetRunEvidence(_StrictGetModel):
+    """Consumed source Captures for one ProcedureRun (``detail="evidence"``)."""
+
+    kind: Literal["procedure_run"] = "procedure_run"
+    run: str
+    procedure: str
+    captures: tuple[GetRunSourceCapture, ...]
+    withheld: BodyRestricted | None = Field(default=None, exclude_if=_omit_none)
+
+
+def _evidence_discriminator(value: object) -> str:
+    if isinstance(value, Mapping):
+        kind = value.get("kind")
+        return kind if isinstance(kind, str) else "claim"
+    kind = getattr(value, "kind", None)
+    return kind if isinstance(kind, str) else "claim"
+
+
+GetEvidenceAny = Annotated[
+    Annotated[GetEvidence, Tag("claim")] | Annotated[GetRunEvidence, Tag("procedure_run")],
+    Discriminator(_evidence_discriminator),
+]
+
+
 #: A change-set reason longer than this is cut, as a summary value is; the
 #: proposal card (``get <proposal>``) reads its whole rationale.
 GET_REASON_MAX_CHARS = 500
@@ -1242,7 +1324,7 @@ class GetResult(_StrictGetModel):
     kind: GetRefKind
     detail: GetDetail
     card: GetCard | None = Field(default=None, exclude_if=_omit_none)
-    evidence: GetEvidence | None = Field(default=None, exclude_if=_omit_none)
+    evidence: GetEvidenceAny | None = Field(default=None, exclude_if=_omit_none)
     history: GetHistoryAny | None = Field(default=None, exclude_if=_omit_none)
     incoming: GetIncoming | None = Field(default=None, exclude_if=_omit_none)
     dependents: BlastRadius | None = Field(default=None, exclude_if=_omit_none)
@@ -1366,6 +1448,9 @@ __all__ = [
     "GetDocumentCard",
     "GetDocumentLink",
     "GetEvidence",
+    "GetEvidenceAny",
+    "GetRunEvidence",
+    "GetRunSourceCapture",
     "GetFieldChanged",
     "GetFieldEvent",
     "GetFieldRebound",

@@ -775,6 +775,10 @@ class ExistingCaptureCitationSource(_StrictAuthoringModel):
         "playbill-existing-capture-citation-source-v1"
     )
     capture_digest: str
+    citation_role: Literal["evidence", "copy"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
 
     @field_validator("capture_digest")
     @classmethod

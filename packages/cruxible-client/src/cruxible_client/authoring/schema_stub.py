@@ -389,6 +389,8 @@ def render_schema_stub(
             implicit_evidence = "captured" if set(ct.permitted_roles) == {"observation"} else "self"
             if ct.evidence_requirement != implicit_evidence:
                 field_kwargs.append(f"evidence={json.dumps(ct.evidence_requirement)}")
+            if ct.revision_evidence != "replace":
+                field_kwargs.append(f"revision_evidence={json.dumps(ct.revision_evidence)}")
             shaped_contracts = sorted(
                 {
                     public_name(item.target.name)

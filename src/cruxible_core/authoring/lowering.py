@@ -2770,7 +2770,12 @@ def _lower_claim(
         (payload.source, payload.citation_role, "source", payload.located_at, primary_replaces)
     ]
     for index, extra in enumerate(payload.additional_sources):
-        sources.append((extra, "evidence", f"additional_sources[{index}]", None, set()))
+        extra_role: Literal["evidence", "copy"] = (
+            extra.citation_role
+            if isinstance(extra, ExistingCaptureCitationSource) and extra.citation_role is not None
+            else "evidence"
+        )
+        sources.append((extra, extra_role, f"additional_sources[{index}]", None, set()))
     for index, binding in enumerate(payload.additional_rebinds):
         sources.append(
             (

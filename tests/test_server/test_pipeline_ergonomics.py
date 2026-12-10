@@ -115,11 +115,24 @@ def test_state_input_model_and_field_validation() -> None:
     id_inp = Cruxible.state_input("waiver_ids", model=Waiver, field="id", all=100)
     assert id_inp.claim_type == "erg.waiver.id"
 
-    with pytest.raises(PipelineError, match=r"requires field="):
-        Cruxible.state_input("w", model=Waiver)
+    multi_inp = Cruxible.state_input("w", model=Waiver)
+    assert multi_inp.model is Waiver
+    assert multi_inp.subject_kind == "erg.waiver"
+    assert multi_inp.fields == ("cve", "active")
+    assert multi_inp.claim_type is None
+
+    selected_inp = Cruxible.state_input("w_sel", model=Waiver, fields=["cve"], max_rows=25)
+    assert selected_inp.fields == ("cve",)
+    assert selected_inp.all == 25
 
     with pytest.raises(PipelineError, match=r"field= requires model="):
         Cruxible.state_input("w", field="active", claim_type="erg.waiver.active")
+
+    with pytest.raises(PipelineError, match=r"fields= requires model="):
+        Cruxible.state_input("w", fields=["active"], claim_type="erg.waiver.active")
+
+    with pytest.raises(PipelineError, match=r"do not combine field= with fields="):
+        Cruxible.state_input("w", model=Waiver, field="active", fields=["cve"])
 
     with pytest.raises(PipelineError, match=r"do not combine model="):
         Cruxible.state_input("w", model=Waiver, field="active", claim_type="erg.waiver.active")

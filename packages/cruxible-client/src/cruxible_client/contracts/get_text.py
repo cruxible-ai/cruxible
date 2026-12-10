@@ -780,6 +780,35 @@ def render_get(
             lines.append(f"next: {_id(step)}")
         return "\n".join(lines)
     if result.evidence is not None:
+        if getattr(result.evidence, "kind", None) == "procedure_run":
+            run_ev = result.evidence
+            lines.append(f"procedure: {public_name(run_ev.procedure)}")
+            if not run_ev.captures:
+                lines.append("(no consumed captures)")
+            for item in run_ev.captures:
+                if item.withheld:
+                    fields_part = f"  fields={','.join(item.fields)}" if item.fields else ""
+                    lines.append(f"capture {item.capture}  withheld (body restricted){fields_part}")
+                    continue
+                parts = [f"capture {item.capture}"]
+                if item.contract:
+                    parts.append(public_name(item.contract))
+                if item.grade:
+                    parts.append(f"grade={item.grade}")
+                if item.source:
+                    parts.append(f"source={file_shown(item.source, file_paths, public=True)}")
+                if item.path:
+                    parts.append(f"path={printable(item.path)}")
+                if item.observed_at is not None:
+                    parts.append(f"observed={item.observed_at.isoformat()}")
+                if item.byte_length is not None:
+                    parts.append(f"bytes={item.byte_length}")
+                if item.fields:
+                    parts.append(f"fields={','.join(item.fields)}")
+                lines.append("  ".join(parts))
+            if run_ev.withheld is not None:
+                lines.append("withheld: body_restricted")
+            return "\n".join(lines)
         # Evidence carries the whole value; a summary card cuts a long one.
         whole = result.evidence.model_dump(mode="json")["value"]
         if isinstance(whole, str):

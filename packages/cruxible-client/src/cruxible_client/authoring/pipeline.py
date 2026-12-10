@@ -50,6 +50,7 @@ from cruxible_client.contracts.authoring.inputs import (
     LineInput,
     ProcedureInput,
     ProcedureMandateInput,
+    QueryDefinitionInput,
     SubjectKindInput,
     TriggerInput,
 )
@@ -92,12 +93,30 @@ from cruxible_client.contracts.procedures.authored import (
 from cruxible_client.contracts.procedures.line_specs import LineFindings
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.query.authored import AuthoredQueryDefinition, QuerySpecInput
-from cruxible_client.contracts.query.definitions import QueryDefinition, QueryDefinitionSpec
+from cruxible_client.contracts.query.definitions import (
+    QueryDefinition,
+    QueryDefinitionSpec,
+    QueryEvaluationPolicy,
+)
+from cruxible_client.contracts.query.grammar import (
+    QueryBudgets,
+    QueryClaimValueRef,
+    QueryEntry,
+    QueryOrdering,
+    QueryParameterDeclaration,
+    QueryParameterRef,
+    QueryProjection,
+    QueryProjectionField,
+    QuerySubjectFieldRef,
+)
 from cruxible_client.contracts.shapes import (
     MAX_LIST_ITEMS,
     Contract,
     ContractRef,
     FieldInvalid,
+    FieldType,
+    ListType,
+    SubjectType,
     check_value,
     parse_contract_ref,
     parse_type,
@@ -343,6 +362,8 @@ class StatePipelineInput:
     name: str
     query: str | None = None
     claim_type: str | None = None
+    model: type[Any] | None = None
+    fields: tuple[str, ...] | None = None
     subject: str | None = None
     subject_kind: str | None = None
     subject_param: str | None = None
@@ -352,13 +373,41 @@ class StatePipelineInput:
 
     def __post_init__(self) -> None:
         _check_field_identifier(self.name, label="state_input name")
-        if bool(self.query) == bool(self.claim_type):
+        modes = int(bool(self.query)) + int(bool(self.claim_type)) + int(self.model is not None)
+        if modes != 1:
             raise PipelineError(
-                f"state_input {self.name!r}: pass exactly one of query= or claim_type="
+                f"state_input {self.name!r}: pass exactly one of query=, claim_type=, or model="
             )
+        if self.model is not None:
+            if not _is_subject_type(self.model):
+                raise PipelineError(
+                    f"state_input {self.name!r}: model= must be a Subject subclass, "
+                    f"got {self.model!r}"
+                )
+            model_kind = self.model.subject_kind()
+            if self.subject_kind is not None and self.subject_kind != model_kind:
+                raise PipelineError(
+                    f"state_input {self.name!r}: subject_kind={self.subject_kind!r} conflicts "
+                    f"with {self.model.__name__}.subject_kind() ({model_kind!r})"
+                )
+            if self.fields is not None:
+                model_fields = self.model.subject_fields()
+                for fname in self.fields:
+                    if fname not in model_fields:
+                        avail = ", ".join(sorted(model_fields)) or "none"
+                        raise PipelineError(
+                            f"state_input {self.name!r}: {self.model.__name__} has no field "
+                            f"{fname!r} (available: {avail})"
+                        )
         if self.subject is not None:
             _check_state_input_subject(self.subject, name=self.name, subject_kind=self.subject_kind)
-        if self.claim_type is not None and self.subject_param is not None:
+        if self.subject is not None and self.subject_param is not None:
+            raise PipelineError(
+                f"state_input {self.name!r}: do not combine subject= with subject_param="
+            )
+        if (self.claim_type is not None or self.model is not None) and (
+            self.subject_param is not None
+        ):
             _check_field_identifier(self.subject_param, label="state_input subject_param")
         if self.all is not None and self.all < 1:
             raise PipelineError(f"state_input {self.name!r}: all= must be a positive integer")
@@ -1776,6 +1825,224 @@ def _validate_file_input_capture_contract(
         ) from exc
 
 
+def _query_scalar_spelling(ft: FieldType) -> str:
+    """Row-contract type spelling for a Claim object projected by query/engine.py."""
+    if isinstance(ft, SubjectType):
+        return "string"
+    if isinstance(ft, ListType):
+        return f"list<{_query_scalar_spelling(ft.item)}>{{max_items: {ft.max_items}}}"
+    return render_type(ft)
+
+
+def _query_row_field_spelling(ct: ClaimType) -> str:
+    """Nullable row-contract type spelling matching query/engine.py projected values."""
+    base = _query_scalar_spelling(ct.structure.value)
+    if ct.cardinality == "many":
+        base = f"list<{base}>{{max_items: {MAX_LIST_ITEMS}}}"
+    return f"{base}?"
+
+
+def _query_definition_matches(
+    existing: QueryDefinition,
+    desired: QueryDefinitionSpec,
+    *,
+    row_contract_name: str,
+    row_contract_version: int,
+) -> bool:
+    """Return True when an accepted QueryDefinition matches a synthesized spec semantically."""
+    if (
+        existing.row_contract is None
+        or existing.row_contract.name != row_contract_name
+        or existing.row_contract.version != row_contract_version
+    ):
+        return False
+    return (
+        existing.description == desired.description
+        and existing.entry == desired.entry
+        and existing.traversal == desired.traversal
+        and existing.where == desired.where
+        and existing.result_binding == desired.result_binding
+        and existing.result_shape == desired.result_shape
+        and existing.result_cardinality == desired.result_cardinality
+        and existing.dedupe == desired.dedupe
+        and existing.projection == desired.projection
+        and existing.orderings == desired.orderings
+        and existing.includes == desired.includes
+        and existing.parameters == desired.parameters
+        and existing.parameter_contract == desired.parameter_contract
+        and existing.evaluation_policy == desired.evaluation_policy
+        and existing.default_budgets == desired.default_budgets
+        and existing.maximum_budgets == desired.maximum_budgets
+    )
+
+
+def _format_query_ref_value(raw: object) -> object:
+    if isinstance(raw, str):
+        if raw.startswith("Subject:"):
+            return raw
+        bare = raw.removeprefix("subjects/").removesuffix(".json")
+        return f"Subject:{bare}"
+    return raw
+
+
+def _subject_instance_to_query_row(
+    obj: Any,
+    *,
+    model: type[Any],
+    field_names: tuple[str, ...],
+) -> dict[str, Any]:
+    """Convert one Subject model instance to the exact wire row shape of query/engine.py."""
+    from cruxible_client.authoring.schema import Ref, to_wire_claim_value
+
+    sid = getattr(obj, "id", None)
+    if not isinstance(sid, str) or not sid:
+        raise PipelineError(
+            f"state_input Subject instance {obj!r} must have a non-empty string .id"
+        )
+    row: dict[str, Any] = {"subject_id": sid}
+    model_fields = model.subject_fields()
+    for fname in field_names:
+        info = model_fields[fname]
+        val = getattr(obj, fname, None)
+        if val is None:
+            continue
+        if info.cardinality == "many":
+            if not val:
+                continue
+            distinct: dict[bytes, Any] = {}
+            for item_val in val:
+                wire = (
+                    f"Subject:{item_val.canonical}"
+                    if isinstance(item_val, Ref)
+                    else (
+                        _format_query_ref_value(to_wire_claim_value(info, item_val))
+                        if info.is_ref
+                        else to_wire_claim_value(info, item_val)
+                    )
+                )
+                distinct[canonical_bytes(wire)] = wire
+            row[fname] = [distinct[key] for key in sorted(distinct)]
+        else:
+            if isinstance(val, Ref):
+                row[fname] = f"Subject:{val.canonical}"
+            elif info.is_ref:
+                wire = to_wire_claim_value(info, val)
+                row[fname] = (
+                    [_format_query_ref_value(v) for v in wire]
+                    if isinstance(wire, list)
+                    else _format_query_ref_value(wire)
+                )
+            else:
+                row[fname] = to_wire_claim_value(info, val)
+    return row
+
+
+def _hydrate_model_state_input(
+    cx: Cruxible,
+    inp: StatePipelineInput,
+    *,
+    default_limit: int,
+) -> list[dict[str, Any]]:
+    """Read live accepted state for a multi-field model state_input matching live line run."""
+    from cruxible_client.authoring.tx import _fetch_live_claims_for_subjects
+
+    assert inp.model is not None
+    model = inp.model
+    model_kind = model.subject_kind()
+    model_fields = model.subject_fields()
+    field_names = inp.fields if inp.fields is not None else tuple(model_fields.keys())
+    limit = inp.all if inp.all is not None else default_limit
+    read_at: AcceptedCoordinate | str | None = cx.coordinate if cx._pinned else None
+
+    subject_ids: list[str] = []
+    seen_sids: set[str] = set()
+    pinned_coord: AcceptedCoordinate | str | None = read_at
+
+    if inp.subject is not None:
+        from cruxible_client.contracts.errors import ReadRefusalError
+
+        try:
+            res = cx.query(
+                model_kind,
+                where=[{"field": "subject_id", "eq": inp.subject}],
+                limit=1,
+                at=pinned_coord,
+            )
+        except ReadRefusalError as exc:
+            if exc.error_code == "cruxible.query.unknown_ref":
+                return []
+            raise
+        pinned_coord = res.page.receipt.coordinate.git_oid
+        if res.rows:
+            subject_ids.append(inp.subject)
+    else:
+        cursor: str | None = None
+        while len(subject_ids) < limit:
+            page_limit = min(500, limit - len(subject_ids))
+            res = cx.query(
+                model_kind,
+                limit=page_limit,
+                cursor=cursor,
+                at=pinned_coord,
+            )
+            if pinned_coord is None:
+                pinned_coord = res.page.receipt.coordinate.git_oid
+            for qrow in res.rows:
+                raw_sid = qrow.get("subject_id") or qrow.get("subject")
+                if not isinstance(raw_sid, str) or not raw_sid:
+                    continue
+                bare = raw_sid.removeprefix("Subject:").removeprefix(f"{model_kind}/")
+                if bare not in seen_sids:
+                    seen_sids.add(bare)
+                    subject_ids.append(bare)
+            if not res.truncated or res.next_cursor is None:
+                break
+            cursor = res.next_cursor
+
+    if not subject_ids:
+        return []
+    subject_ids.sort(key=lambda sid: sid.encode("utf-8"))
+    subject_paths = tuple(subject_path(model_kind, sid) for sid in subject_ids)
+    predicates = tuple(sorted({model_fields[fname].predicate for fname in field_names}))
+    claims_map, _ = _fetch_live_claims_for_subjects(
+        cx,
+        subject_paths,
+        at=pinned_coord,
+        predicates=predicates,
+    )
+
+    rows: list[dict[str, Any]] = []
+    for sid in subject_ids:
+        spath = subject_path(model_kind, sid)
+        row: dict[str, Any] = {"subject_id": sid}
+        by_pred: dict[str, list[Any]] = {}
+        for view in claims_map.get(spath, ()):
+            if (
+                view.lifecycle_state != "live"
+                or view.verdict != "supported"
+                or view.object_kind == "none"
+            ):
+                continue
+            by_pred.setdefault(view.predicate, []).append(view)
+        for fname in field_names:
+            info = model_fields[fname]
+            views = by_pred.get(info.predicate, ())
+            if not views:
+                continue
+            distinct: dict[bytes, Any] = {}
+            for view in views:
+                val: Any = view.value
+                if view.object_kind == "subject":
+                    val = _format_query_ref_value(val)
+                distinct[canonical_bytes(val)] = val
+            if info.cardinality == "many":
+                row[fname] = [distinct[key] for key in sorted(distinct)]
+            elif len(distinct) == 1:
+                row[fname] = next(iter(distinct.values()))
+        rows.append(row)
+    return rows
+
+
 @dataclass
 class _SynthesizedMembers:
     plan: PipelinePlan
@@ -1784,6 +2051,7 @@ class _SynthesizedMembers:
     capture_contract_to_author: CaptureContractInputRecord | None
     input_capture_contracts_to_author: tuple[CaptureContractInputRecord, ...]
     capability_to_author: tuple[str, int, str, str, str] | None
+    query_definitions_to_author: tuple[QueryDefinitionSpec, ...]
     claim_type_successions: tuple[ClaimType, ...]
     procedure_sequence: ProcedureSequence
 
@@ -2098,6 +2366,7 @@ class PipelineDraft:
         # (step_name, input_field_name, path_param, literal_path, logical_source, cc, workspace)
         direct_capture_inputs: list[tuple[str, str]] = []  # (input_field_name, proc_param)
         state_step_specs: list[tuple[StatePipelineInput, str | None, str | None]] = []
+        query_definitions_to_author: list[QueryDefinitionSpec] = []
         first_query_state_name: str | None = None
         max_read_rows = (
             self._hard_caps.read_rows
@@ -2330,7 +2599,162 @@ class PipelineDraft:
                         direct_source_rules_meta[param_name] = dict(rule_meta)
             else:
                 assert isinstance(inp, StatePipelineInput)
-                if inp.query is not None:
+                if inp.model is not None:
+                    model_cls = inp.model
+                    model_kind = model_cls.subject_kind()
+                    model_fields = model_cls.subject_fields()
+                    selected_names = (
+                        inp.fields if inp.fields is not None else tuple(model_fields.keys())
+                    )
+                    if "subject_id" in selected_names:
+                        raise PipelineError(
+                            f"pipeline {self.name!r}: state_input {inp.name!r} model "
+                            f"{model_cls.__name__} declares a field named 'subject_id', which "
+                            "collides with the projected Subject identity column"
+                        )
+                    state_row_fields: dict[str, str] = {"subject_id": "string"}
+                    proj_fields: list[QueryProjectionField] = [
+                        QueryProjectionField(
+                            name="subject_id",
+                            value=QuerySubjectFieldRef(binding="s", field="subject_id"),
+                        )
+                    ]
+                    for fname in selected_names:
+                        finfo = model_fields[fname]
+                        ct_proof = self._fetch_proof(reader, f"ClaimType:{finfo.predicate}")
+                        ct_env = ct_proof.get("envelope") if isinstance(ct_proof, Mapping) else None
+                        if not isinstance(ct_env, Mapping):
+                            raise PipelineError(
+                                f"pipeline {self.name!r}: state_input {inp.name!r} ClaimType "
+                                f"{finfo.predicate!r} is not accepted at this coordinate "
+                                f"(commit tx.schema({model_cls.__name__}) first)"
+                            )
+                        ct = ClaimType.model_validate(ct_env)
+                        state_row_fields[fname] = _query_row_field_spelling(ct)
+                        proj_fields.append(
+                            QueryProjectionField(
+                                name=fname,
+                                value=QueryClaimValueRef(binding="s", predicate=finfo.predicate),
+                            )
+                        )
+                    proj_fields.sort(key=lambda pf: pf.name.encode("utf-8"))
+
+                    state_row_name = f"{self.name}.state.{inp.name}.row"
+                    state_row_ver, state_row_author = self._resolve_contract_version(
+                        reader, state_row_name, state_row_fields
+                    )
+                    state_row_ref = f"{state_row_name}@{state_row_ver}"
+                    if state_row_author:
+                        contracts_to_author.append(
+                            (
+                                state_row_name,
+                                state_row_ver,
+                                state_row_fields,
+                                f"Row contract for state_input {inp.name} of {self.name}.",
+                            )
+                        )
+                        created.append(f"Contract:{state_row_ref}")
+                    else:
+                        reused.append(f"Contract:{state_row_ref}")
+
+                    q_name = f"{self.name}.state.{inp.name}"
+                    row_limit = inp.all if inp.all is not None else max_read_rows
+                    uses_subject_filter = inp.subject is not None or inp.subject_param is not None
+                    if inp.subject is not None:
+                        _check_state_input_subject(
+                            inp.subject, name=inp.name, subject_kind=model_kind
+                        )
+                    q_entry = QueryEntry(
+                        binding="s",
+                        subject_kinds=(model_kind,),
+                        subject_id=(
+                            QueryParameterRef(parameter="subject_id")
+                            if uses_subject_filter
+                            else None
+                        ),
+                    )
+                    q_params = (
+                        (
+                            QueryParameterDeclaration(
+                                name="subject_id", value_type="string", required=True
+                            ),
+                        )
+                        if uses_subject_filter
+                        else ()
+                    )
+                    q_spec = QueryDefinitionSpec(
+                        identity=ArtifactIdentity(kind="QueryDefinition", name=q_name),
+                        description=(
+                            inp.description
+                            or (
+                                f"Synthesized state read for {inp.name} ({model_kind}) "
+                                f"of {self.name}."
+                            )
+                        ),
+                        entry=q_entry,
+                        result_binding="s",
+                        result_shape="subject",
+                        result_cardinality="many",
+                        dedupe="subject",
+                        projection=QueryProjection(fields=tuple(proj_fields)),
+                        orderings=(
+                            QueryOrdering(
+                                key=QuerySubjectFieldRef(binding="s", field="subject_id"),
+                                direction="ascending",
+                                value_type="string",
+                            ),
+                        ),
+                        parameters=q_params,
+                        row_contract=parse_contract_ref(state_row_ref),
+                        evaluation_policy=QueryEvaluationPolicy(
+                            visible_verdicts=("supported",),
+                            visible_currency=("current",),
+                            conflict_behavior="surface_conflicts",
+                        ),
+                        default_budgets=QueryBudgets(
+                            max_results=row_limit,
+                            max_traversal_depth=0,
+                        ),
+                        maximum_budgets=QueryBudgets(
+                            max_results=max(row_limit, 2000),
+                            max_traversal_depth=0,
+                        ),
+                    )
+                    existing_q_proof = self._fetch_proof(reader, f"QueryDefinition:{q_name}")
+                    existing_q_env = (
+                        existing_q_proof.get("envelope")
+                        if isinstance(existing_q_proof, Mapping)
+                        else None
+                    )
+                    reuse_query = False
+                    if isinstance(existing_q_env, Mapping) and not state_row_author:
+                        existing_q = QueryDefinition.model_validate(existing_q_env)
+                        if existing_q.lifecycle.state == "live" and _query_definition_matches(
+                            existing_q,
+                            q_spec,
+                            row_contract_name=state_row_name,
+                            row_contract_version=state_row_ver,
+                        ):
+                            reuse_query = True
+                    if reuse_query:
+                        reused.append(f"QueryDefinition:{q_name}")
+                    else:
+                        query_definitions_to_author.append(q_spec)
+                        if isinstance(existing_q_env, Mapping):
+                            revised.append(f"QueryDefinition:{q_name}")
+                        else:
+                            created.append(f"QueryDefinition:{q_name}")
+
+                    reduce_in_fields[inp.name] = f"list<{state_row_ref}>{{max_items: {row_limit}}}"
+                    if first_query_state_name is None:
+                        first_query_state_name = inp.name
+                    subj_param: str | None = None
+                    if inp.subject_param is not None:
+                        subj_param = inp.subject_param
+                        if subj_param not in proc_param_fields:
+                            proc_param_fields[subj_param] = "string{min_len: 1, max_len: 256}"
+                    state_step_specs.append((inp, subj_param, q_name))
+                elif inp.query is not None:
                     q_name = inp.query.removeprefix("QueryDefinition:")
                     q_proof = self._fetch_proof(reader, f"QueryDefinition:{q_name}")
                     q_env = q_proof.get("envelope") if isinstance(q_proof, Mapping) else None
@@ -2416,16 +2840,16 @@ class PipelineDraft:
                         reduce_in_fields[inp.name] = state_ref
                     else:
                         reduce_in_fields[inp.name] = f"list<{state_ref}>{{max_items: {inp.all}}}"
-                    subj_param: str | None = None
+                    claim_subj_param: str | None = None
                     if inp.subject is None:
-                        subj_param = inp.subject_param or f"{inp.name}_subject"
-                        if subj_param not in proc_param_fields:
-                            proc_param_fields[subj_param] = "string{min_len: 1, max_len: 256}"
+                        claim_subj_param = inp.subject_param or f"{inp.name}_subject"
+                        if claim_subj_param not in proc_param_fields:
+                            proc_param_fields[claim_subj_param] = "string{min_len: 1, max_len: 256}"
                     else:
                         _check_state_input_subject(
                             inp.subject, name=inp.name, subject_kind=resolved_sk
                         )
-                    state_step_specs.append((inp, subj_param, resolved_sk))
+                    state_step_specs.append((inp, claim_subj_param, resolved_sk))
 
         state_only = not file_step_specs and not direct_capture_inputs
         observed_at_field: str | None = None
@@ -2665,7 +3089,24 @@ class PipelineDraft:
             reduce_call_inputs[inp_name] = seq.input[param_name]
 
         for state_inp, subj_param, resolved_sk in state_step_specs:
-            if state_inp.query is not None:
+            if state_inp.model is not None:
+                assert resolved_sk is not None
+                read_params: dict[str, Any] | None = None
+                if state_inp.subject is not None:
+                    read_params = {"subject_id": state_inp.subject}
+                elif subj_param is not None:
+                    read_params = {"subject_id": seq.params[subj_param]}
+                read_handle = seq.read(
+                    f"read_{state_inp.name}",
+                    query=resolved_sk,
+                    params=read_params,
+                )
+                reduce_call_inputs[state_inp.name] = read_handle["rows"]
+                if observed_at_field is not None and state_inp.name == first_query_state_name:
+                    reduce_call_inputs[observed_at_field] = read_handle.ref(
+                        "result", "evaluated_at"
+                    )
+            elif state_inp.query is not None:
                 read_handle = seq.read(
                     f"read_{state_inp.name}",
                     query=state_inp.query,
@@ -2757,7 +3198,7 @@ class PipelineDraft:
         else:
             created.append(f"Procedure:{self.name}")
 
-        plan_digest_payload = {
+        plan_digest_payload: dict[str, Any] = {
             "name": self.name,
             "coordinate": self._coordinate.model_dump(mode="json"),
             "capability": cap_ref,
@@ -2773,6 +3214,10 @@ class PipelineDraft:
         if input_ccs_to_author:
             plan_digest_payload["input_capture_contracts"] = [
                 rec.name for rec in input_ccs_to_author
+            ]
+        if query_definitions_to_author:
+            plan_digest_payload["query_definitions"] = [
+                q.model_dump(mode="json") for q in query_definitions_to_author
             ]
         plan_digest = "sha256:" + hashlib.sha256(canonical_bytes(plan_digest_payload)).hexdigest()
 
@@ -2801,6 +3246,7 @@ class PipelineDraft:
             capture_contract_to_author=cc_to_author,
             input_capture_contracts_to_author=tuple(input_ccs_to_author),
             capability_to_author=capability_to_author,
+            query_definitions_to_author=tuple(query_definitions_to_author),
             claim_type_successions=tuple(claim_type_successions),
             procedure_sequence=seq,
         )
@@ -2830,6 +3276,11 @@ class PipelineDraft:
                 f"declared inputs: {known}"
             )
         has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        default_read_rows = (
+            self._hard_caps.read_rows
+            if self._hard_caps is not None and self._hard_caps.read_rows is not None
+            else 10_000
+        )
         for inp in self.inputs:
             if isinstance(inp, FilePipelineInput):
                 if inp.optional:
@@ -2840,6 +3291,38 @@ class PipelineDraft:
                         raise PipelineError(
                             f"files_input {inp.name!r} expects at most {inp.max_files} files"
                         )
+            elif isinstance(inp, StatePipelineInput) and inp.model is not None:
+                field_names = (
+                    inp.fields if inp.fields is not None else tuple(inp.model.subject_fields())
+                )
+                if inp.name not in inputs:
+                    if inp.subject_param is None:
+                        inputs[inp.name] = _hydrate_model_state_input(
+                            self._cx,
+                            inp,
+                            default_limit=default_read_rows,
+                        )
+                else:
+                    raw_rows = inputs[inp.name]
+                    if isinstance(raw_rows, list):
+                        normalized_state_rows: list[dict[str, Any]] = []
+                        for item_row in raw_rows:
+                            if isinstance(item_row, inp.model):
+                                normalized_state_rows.append(
+                                    _subject_instance_to_query_row(
+                                        item_row,
+                                        model=inp.model,
+                                        field_names=field_names,
+                                    )
+                                )
+                            elif isinstance(item_row, Mapping):
+                                normalized_state_rows.append(dict(item_row))
+                            else:
+                                raise PipelineError(
+                                    f"state_input {inp.name!r} expects a list of dicts or "
+                                    f"{inp.model.__name__} instances, got {type(item_row).__name__}"
+                                )
+                        inputs[inp.name] = normalized_state_rows
         missing_required = [
             p_name
             for p_name, p in sig.parameters.items()
@@ -3059,6 +3542,10 @@ class PipelineDraft:
 
         synth = self._synthesize()
         draft = self._provider_definitions(rationale)
+        for q_spec in synth.query_definitions_to_author:
+            draft.query_definition(
+                QueryDefinitionInput(kind="query_definition", query_definition=q_spec)
+            )
         for successor_ct in synth.claim_type_successions:
             draft.succeed_claim_type(successor_ct, carry_all=True)
         draft.procedure(definition=synth.procedure_sequence)
@@ -3846,6 +4333,8 @@ def _synth_to_inputs(pipe: PipelineDraft) -> list[WriteDefinitionInput]:
                 }
             )
         )
+    for q_spec in synth.query_definitions_to_author:
+        out.append(QueryDefinitionInput(kind="query_definition", query_definition=q_spec))
     for successor_ct in synth.claim_type_successions:
         out.append(
             ClaimTypeSuccessionInput(

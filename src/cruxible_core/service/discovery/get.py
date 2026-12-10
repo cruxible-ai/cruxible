@@ -216,6 +216,7 @@ from cruxible_core.service.discovery.read_flags import (
 )
 from cruxible_core.service.discovery.runs import (
     procedure_run_card,
+    procedure_run_evidence,
     procedure_run_proof,
     run_ids_with_prefix,
     run_rows,
@@ -4570,14 +4571,24 @@ def service_playbill_get_with_path(
         elif isinstance(card, GetProcedureCard) and card.measurement_reviews:
             fields["live"] = live_view(instance, ("measurement_reviews",))
     elif request.detail == "evidence":
-        fields["evidence"] = _claim_evidence(
-            instance,
-            coordinate,
-            target,
-            evaluation_time=evaluation_time,
-            access=access,
-            include_citation_id=extended,
-        )
+        if target.kind == "procedure_run":
+            fields["evidence"] = procedure_run_evidence(
+                instance,
+                coordinate,
+                target.identity,
+                access=access,
+                full_ids=request.full_ids,
+            )
+            fields["live"] = live_view(instance, ("evidence",))
+        else:
+            fields["evidence"] = _claim_evidence(
+                instance,
+                coordinate,
+                target,
+                evaluation_time=evaluation_time,
+                access=access,
+                include_citation_id=extended,
+            )
     elif request.detail == "why":
         fields["why"] = _why(
             instance, coordinate, target, evaluation_time=evaluation_time, access=access

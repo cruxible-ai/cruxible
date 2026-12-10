@@ -1126,6 +1126,7 @@ class Tx:
         cite: CiteInput | Sequence[CiteInput] | None = None,
         based_on: Any = None,
         role: WriteRole | None = None,
+        keep_citations: bool = False,
         **fields: Any,
     ) -> Ref[S]:
         """Partially patch only the supplied fields on an existing (or same-tx) Subject."""
@@ -1219,6 +1220,7 @@ class Tx:
                         evidence=evidence,
                         based_on=pins,
                         role=effective_role,
+                        keep_citations=keep_citations,
                     )
                 )
         self._ensure_claim_because_for_new_changes(
