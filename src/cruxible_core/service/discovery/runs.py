@@ -608,11 +608,16 @@ def procedure_run_evidence(
 
     all_digests = tuple(sorted({*consumed_digests, *assoc_by_digest.keys()}))
     reader = access or NO_RESTRICTED_ACCESS
+    if not known and not reader.can_read_restricted:
+        return GetRunEvidence(
+            run=run_id,
+            procedure=procedure_id,
+            captures=(),
+            withheld=BodyRestricted(provenance_unavailable=True),
+        )
     withheld_set, notice = capture_access_resolver(instance, coordinate).withheld(
         all_digests, reader
     )
-    if not known and notice is None and not reader.can_read_restricted:
-        notice = BodyRestricted(provenance_unavailable=True)
 
     service_access = BodyAccessContext(
         principal_id="playbill-run-evidence",

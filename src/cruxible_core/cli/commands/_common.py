@@ -627,12 +627,17 @@ def _emit_json(
         if workspace is not None:
             ctx = click.get_current_context(silent=True)
             default_slug = (ctx.info_name if ctx and ctx.info_name else "output") or "output"
-            receipt = export_json_payload(
-                data,
-                workspace=workspace,
-                category=category,
-                slug=slug or default_slug,
-            )
+            try:
+                receipt = export_json_payload(
+                    data,
+                    workspace=workspace,
+                    category=category,
+                    slug=slug or default_slug,
+                )
+            except OSError as exc:
+                raise click.ClickException(
+                    f"refusing to write inspect export under .cruxible/inspect/: {exc}"
+                ) from exc
             if use_compact:
                 click.echo(compact_json(receipt, default=str, sort_keys=sort_keys))
             else:

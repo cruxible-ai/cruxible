@@ -1938,7 +1938,23 @@ class Tx:
                     "(pass provider=/bindings= on initial registration, or carry_lines=True on "
                     "succession)."
                 )
-            for lname in staged_line_names:
+            if line_name is not None:
+                selected_line = line_name.removeprefix("Line:")
+                if selected_line not in staged_line_names:
+                    raise PipelineError(
+                        f"tx.stage({name!r}, line_name={line_name!r}, enable=True) did not stage "
+                        f"Line {selected_line!r}; staged Lines: {', '.join(staged_line_names)}."
+                    )
+                enable_targets = [selected_line]
+            elif len(staged_line_names) == 1:
+                enable_targets = staged_line_names
+            else:
+                raise PipelineError(
+                    f"tx.stage({name!r}, enable=True) is ambiguous across multiple carried Lines "
+                    f"({', '.join(staged_line_names)}): pass line_name='<name>' to enable one "
+                    "Line, or call cx.line(name).enable() explicitly after commit."
+                )
+            for lname in enable_targets:
                 if lname not in self._lines_to_enable:
                     self._lines_to_enable.append(lname)
         merged_defs = _merge_staged_pipeline_definitions(
@@ -2224,14 +2240,6 @@ class Tx:
 
         self._resolve_minted_refs(outcome)
         status = _map_status(outcome.status)
-        if self._lines_to_enable and status == "accepted":
-            landed_at = (
-                outcome.accepted_coordinate.git_oid
-                if outcome.accepted_coordinate is not None
-                else None
-            )
-            for lname in self._lines_to_enable:
-                self._cx._client.enable_line(self._cx._instance_id, lname, at=landed_at)
         claims_written = sum(
             1 for ch in outcome.changes if ch.op in ("set", "add") and not ch.already_live
         )
@@ -2257,6 +2265,35 @@ class Tx:
             retained_citations_omitted=outcome.retained_citations_omitted or 0,
             outcome=outcome,
         )
+        if self._lines_to_enable and status == "accepted":
+            landed_at = (
+                outcome.accepted_coordinate.git_oid
+                if outcome.accepted_coordinate is not None
+                else None
+            )
+            enabled: list[str] = []
+            for idx, lname in enumerate(self._lines_to_enable):
+                try:
+                    self._cx._client.enable_line(self._cx._instance_id, lname, at=landed_at)
+                except Exception as err:
+                    remaining = list(self._lines_to_enable[idx:])
+                    coord_str = (
+                        self.receipt.coordinate.git_oid[:12]
+                        if self.receipt.coordinate is not None
+                        else "unknown"
+                    )
+                    detail = (
+                        f"Transaction accepted at {coord_str} (tx.receipt is populated), "
+                        f"but enabling Line {lname!r} failed: {err}. "
+                        f"Enabled: {enabled}; remaining: {remaining}. "
+                        f"Retry only `cx.line({lname!r}).enable()`."
+                    )
+                    raise TxRefusalError(
+                        getattr(err, "error_code", "cruxible.tx.post_accept_enable_failed"),
+                        detail,
+                        repair_line=f"cruxible line enable {lname}",
+                    ) from err
+                enabled.append(lname)
         return self.receipt
 
     def _receipt_or_raise(self) -> TxReceipt:

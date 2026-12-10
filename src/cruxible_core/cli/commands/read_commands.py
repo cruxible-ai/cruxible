@@ -992,18 +992,31 @@ def _emit_get_text(
         workspace = inspect_workspace_root()
         if workspace is not None:
             ext = ".md" if "markdown" in str(getattr(body, "media_type", "")).lower() else ".txt"
-            receipt = export_text_payload(
-                text,
-                workspace=workspace,
-                category="documents",
-                slug=f"{result.ref}.body",
-                ext=ext,
-            )
+            range_suffix = f".{body.range.start}-{body.range.end}" if body.range is not None else ""
+            try:
+                receipt = export_text_payload(
+                    text,
+                    workspace=workspace,
+                    category="documents",
+                    slug=f"{result.ref}.body{range_suffix}",
+                    ext=ext,
+                )
+            except OSError as exc:
+                raise click.ClickException(
+                    f"refusing to write inspect export under .cruxible/inspect/: {exc}"
+                ) from exc
             click.echo(
                 f"Exported {receipt['bytes']} bytes ({receipt['lines']} lines) to "
                 f"{receipt['exported_to']}"
             )
             click.echo(receipt["hint"])
+            if body.range is not None and body.range.end < body.size:
+                following = min(body.size, 2 * body.range.end - body.range.start)
+                click.echo(
+                    f"(bytes {body.range.start}:{body.range.end} of {body.size}; next: "
+                    f"--range {body.range.end}:{following})",
+                    err=True,
+                )
             return
     click.echo(text, nl=False)
     if body.range is not None and body.range.end < body.size:

@@ -4373,7 +4373,12 @@ def read_capture(
     if not inline_output_enabled(flag=output_inline):
         workspace = inspect_workspace_root()
         if workspace is not None:
-            receipt = export_capture_read(result, workspace=workspace)
+            try:
+                receipt = export_capture_read(result, workspace=workspace)
+            except OSError as exc:
+                raise click.ClickException(
+                    f"refusing to write inspect export under .cruxible/inspect/: {exc}"
+                ) from exc
             if receipt is not None:
                 _emit_json(receipt, inline=True)
                 return

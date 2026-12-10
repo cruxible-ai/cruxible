@@ -19,7 +19,7 @@ import json
 import re
 import shlex
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, cast
@@ -3027,6 +3027,33 @@ def _latest_generation(
         return None if latest is None else h.generation(latest.sequence)
 
 
+def _colliding_live_predicates(
+    projection: Any, kind: str, predicates: Iterable[str]
+) -> frozenset[str]:
+    """Live accepted predicates that collide with a short field name for ``kind``.
+
+    Bounds ``short_field_name`` lookups to O(unique predicates on the target Subject)
+    via indexed primary-key lookups rather than scanning the full ClaimType vocabulary.
+    """
+
+    prefix = f"{kind}."
+    candidates = sorted({pred[len(prefix) :] for pred in predicates if pred.startswith(prefix)})
+    if not candidates:
+        return frozenset()
+    identities = [f"ClaimType:{name}" for name in candidates]
+    found: set[str] = set()
+    for start in range(0, len(identities), 500):
+        chunk = identities[start : start + 500]
+        placeholders = ", ".join("?" for _ in chunk)
+        sql = (
+            "SELECT identity FROM claim_types "
+            f"WHERE lifecycle='live' AND identity IN ({placeholders})"
+        )
+        for (identity,) in projection.typed.connection.execute(sql, chunk):
+            found.add(str(identity).removeprefix("ClaimType:"))
+    return frozenset(found)
+
+
 def _subject_evidence(
     instance: PlaybillInstance,
     coordinate: AcceptedProjectionCoordinate,
@@ -3056,7 +3083,6 @@ def _subject_evidence(
     claim_ids: set[str] = set()
     grouped: dict[str, dict[str, set[str]]] = {}
     with instance.bind_accepted_projection(coordinate) as projection:
-        accepted_predicates = _live_predicates(projection)
         rows = projection.typed.connection.execute(
             "SELECT c.identity, c.predicate, u.capture_digest, u.origin "
             "FROM claims c "
@@ -3066,6 +3092,9 @@ def _subject_evidence(
             "ORDER BY c.predicate, c.identity",
             (path,),
         ).fetchall()
+        accepted_predicates = _colliding_live_predicates(
+            projection, kind, (str(predicate) for _, predicate, _, _ in rows)
+        )
         for identity, predicate, cap_digest, origin in rows:
             claim_id = str(identity).removeprefix("Claim:")
             claim_ids.add(claim_id)

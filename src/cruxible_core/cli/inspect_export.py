@@ -13,9 +13,12 @@ import base64
 import json
 import os
 import re
-from collections.abc import Callable, Mapping
+import secrets
+import stat
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Iterator, TypeVar
 
 import click
 
@@ -23,9 +26,13 @@ from cruxible_client.contracts.workspace_layout import INSPECT_PATH
 
 #: Inline threshold for CLI JSON and Document body outputs (8 KiB).
 CLI_INLINE_MAX_BYTES = 8 * 1024
-#: Maximum files retained under ``.cruxible/inspect/`` (oldest pruned by mtime).
+#: Maximum files retained under ``.cruxible/inspect/`` (oldest exporter-owned pruned first).
 INSPECT_MAX_FILES = 50
+_MANIFEST_NAME = ".manifest.json"
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_O_DIR_NOFOLLOW = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_O_FILE_NOFOLLOW = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+_O_TMP_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 
@@ -134,48 +141,175 @@ def safe_inspect_slug(raw: str, *, fallback: str = "output") -> str:
     return cleaned[:96]
 
 
-def _ensure_inspect_dir(workspace: Path, category: str) -> Path:
-    from cruxible_client.authoring.workspace import _ensure_workspace_config_ignored
+def _validate_single_component(name: str, *, label: str = "filename") -> str:
+    if not name or name in {".", ".."} or "/" in name or "\\" in name or "\x00" in name:
+        raise OSError(f"invalid {label}: {name!r}")
+    return name
 
-    inspect_root = workspace / INSPECT_PATH
-    target_dir = inspect_root / safe_inspect_slug(category, fallback="output")
-    target_dir.mkdir(parents=True, exist_ok=True)
-    # Keep `.cruxible/.ignore` and `.git/info/exclude` protecting inspect/.
-    ignore_file = workspace / ".cruxible" / ".ignore"
-    if not ignore_file.exists():
+
+def _open_subdir_nofollow(parent_fd: int, name: str, *, create: bool = True) -> int:
+    _validate_single_component(name, label="directory")
+    if create:
         try:
-            ignore_file.write_text("floor/\ninspect/\n", encoding="utf-8")
+            os.mkdir(name, 0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+    return os.open(name, _O_DIR_NOFOLLOW, dir_fd=parent_fd)
+
+
+def _write_atomic_fd(dir_fd: int, filename: str, data: bytes) -> None:
+    _validate_single_component(filename)
+    tmp_name = f".{filename}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    fd = os.open(tmp_name, _O_TMP_FLAGS, 0o600, dir_fd=dir_fd)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
         except OSError:
             pass
+        raise
+
+
+def _ensure_cruxible_ignore_fd(cruxible_fd: int) -> None:
     try:
-        _ensure_workspace_config_ignored(workspace)
+        fd = os.open(".ignore", _O_TMP_FLAGS, 0o600, dir_fd=cruxible_fd)
+    except FileExistsError:
+        return
+    except OSError:
+        return
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(b"floor/\ninspect/\n")
     except OSError:
         pass
-    return target_dir
 
 
-def _prune_inspect_dir(inspect_root: Path, *, max_files: int = INSPECT_MAX_FILES) -> None:
+@contextmanager
+def _open_inspect_category(workspace: Path, category: str) -> Iterator[tuple[int, int, str]]:
+    """Anchor ``.cruxible/inspect/<category>`` with ``O_NOFOLLOW`` directory descriptors."""
+    from cruxible_client.authoring.workspace import _ensure_workspace_config_ignored
+
+    safe_cat = safe_inspect_slug(category, fallback="output")
+    ws_fd = os.open(workspace, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    cruxible_fd: int | None = None
+    inspect_fd: int | None = None
+    cat_fd: int | None = None
     try:
-        files = [path for path in inspect_root.rglob("*") if path.is_file()]
-    except OSError:
-        return
-    if len(files) <= max_files:
-        return
-    try:
-        files.sort(key=lambda item: item.stat().st_mtime)
-    except OSError:
-        return
-    for victim in files[: len(files) - max_files]:
+        cruxible_fd = _open_subdir_nofollow(ws_fd, ".cruxible", create=False)
+        inspect_fd = _open_subdir_nofollow(cruxible_fd, "inspect", create=True)
+        cat_fd = _open_subdir_nofollow(inspect_fd, safe_cat, create=True)
+        _ensure_cruxible_ignore_fd(cruxible_fd)
         try:
-            victim.unlink()
+            _ensure_workspace_config_ignored(workspace)
         except OSError:
             pass
+        yield inspect_fd, cat_fd, safe_cat
+    finally:
+        for fd in (cat_fd, inspect_fd, cruxible_fd, ws_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
-def _write_atomic(path: Path, data: bytes) -> None:
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp.write_bytes(data)
-    tmp.replace(path)
+def _read_manifest_entries(inspect_fd: int) -> list[tuple[str, str]]:
+    try:
+        fd = os.open(_MANIFEST_NAME, _O_FILE_NOFOLLOW, dir_fd=inspect_fd)
+    except OSError:
+        return []
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            raw = json.loads(handle.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, Mapping):
+        return []
+    files = raw.get("files")
+    if not isinstance(files, list):
+        return []
+    entries: list[tuple[str, str]] = []
+    for item in files:
+        if not isinstance(item, Mapping):
+            continue
+        cat = item.get("category")
+        name = item.get("name")
+        if isinstance(cat, str) and isinstance(name, str):
+            try:
+                _validate_single_component(cat, label="directory")
+                _validate_single_component(name)
+            except OSError:
+                continue
+            entries.append((cat, name))
+    return entries
+
+
+def _is_regular_in_category(inspect_fd: int, category: str, name: str) -> bool:
+    cat_fd: int | None = None
+    try:
+        cat_fd = _open_subdir_nofollow(inspect_fd, category, create=False)
+        st = os.stat(name, dir_fd=cat_fd, follow_symlinks=False)
+        return stat.S_ISREG(st.st_mode)
+    except OSError:
+        return False
+    finally:
+        if cat_fd is not None:
+            try:
+                os.close(cat_fd)
+            except OSError:
+                pass
+
+
+def _unlink_owned_file(inspect_fd: int, category: str, name: str) -> None:
+    cat_fd: int | None = None
+    try:
+        cat_fd = _open_subdir_nofollow(inspect_fd, category, create=False)
+        st = os.stat(name, dir_fd=cat_fd, follow_symlinks=False)
+        if stat.S_ISREG(st.st_mode):
+            os.unlink(name, dir_fd=cat_fd)
+    except OSError:
+        pass
+    finally:
+        if cat_fd is not None:
+            try:
+                os.close(cat_fd)
+            except OSError:
+                pass
+
+
+def _record_and_prune_fd(
+    inspect_fd: int,
+    category: str,
+    filenames: Sequence[str],
+    *,
+    max_files: int = INSPECT_MAX_FILES,
+) -> None:
+    """Record newly exported filenames and prune only oldest exporter-owned regular files."""
+    existing = _read_manifest_entries(inspect_fd)
+    new_pairs = [(category, name) for name in filenames]
+    new_set = set(new_pairs)
+    ordered = [
+        pair
+        for pair in existing
+        if pair not in new_set and _is_regular_in_category(inspect_fd, pair[0], pair[1])
+    ]
+    ordered.extend(new_pairs)
+    if len(ordered) > max_files:
+        victims = ordered[: len(ordered) - max_files]
+        ordered = ordered[len(ordered) - max_files :]
+        for victim_cat, victim_name in victims:
+            _unlink_owned_file(inspect_fd, victim_cat, victim_name)
+    payload = (
+        json.dumps(
+            {"files": [{"category": cat, "name": name} for cat, name in ordered]},
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+    _write_atomic_fd(inspect_fd, _MANIFEST_NAME, payload)
 
 
 def _describe_sections(data: Any) -> dict[str, Any]:
@@ -201,14 +335,13 @@ def export_json_payload(
 ) -> dict[str, Any]:
     """Write ``data`` as line-greppable JSON under ``.cruxible/inspect/`` and return a receipt."""
 
-    target_dir = _ensure_inspect_dir(workspace, category)
     filename = f"{safe_inspect_slug(slug)}.json"
-    out_path = target_dir / filename
     rendered = json.dumps(data, indent=2, ensure_ascii=False, default=str) + "\n"
     raw = rendered.encode("utf-8")
-    _write_atomic(out_path, raw)
-    _prune_inspect_dir(workspace / INSPECT_PATH)
-    rel = out_path.relative_to(workspace).as_posix()
+    with _open_inspect_category(workspace, category) as (inspect_fd, cat_fd, safe_cat):
+        _write_atomic_fd(cat_fd, filename, raw)
+        _record_and_prune_fd(inspect_fd, safe_cat, (filename,))
+        rel = f"{INSPECT_PATH}/{safe_cat}/{filename}"
     receipt: dict[str, Any] = {
         "exported_to": rel,
         "bytes": len(raw),
@@ -231,13 +364,13 @@ def export_text_payload(
 ) -> dict[str, Any]:
     """Write a large text body under ``.cruxible/inspect/`` and return a compact receipt."""
 
-    target_dir = _ensure_inspect_dir(workspace, category)
     suffix = ext if ext.startswith(".") else f".{ext}"
-    out_path = target_dir / f"{safe_inspect_slug(slug)}{suffix}"
+    filename = f"{safe_inspect_slug(slug)}{suffix}"
     raw = text.encode("utf-8")
-    _write_atomic(out_path, raw)
-    _prune_inspect_dir(workspace / INSPECT_PATH)
-    rel = out_path.relative_to(workspace).as_posix()
+    with _open_inspect_category(workspace, category) as (inspect_fd, cat_fd, safe_cat):
+        _write_atomic_fd(cat_fd, filename, raw)
+        _record_and_prune_fd(inspect_fd, safe_cat, (filename,))
+        rel = f"{INSPECT_PATH}/{safe_cat}/{filename}"
     return {
         "exported_to": rel,
         "bytes": len(raw),
@@ -314,18 +447,17 @@ def export_capture_read(result: Any, *, workspace: Path) -> dict[str, Any] | Non
 
     digest = str(getattr(result, "capture_digest", ""))
     handle = "CAP-" + digest.removeprefix("sha256:")[:12]
-    target_dir = _ensure_inspect_dir(workspace, "captures")
-    body_path = target_dir / f"{safe_inspect_slug(handle)}{ext}"
-    meta_path = target_dir / f"{safe_inspect_slug(handle)}.meta.json"
-    _write_atomic(body_path, raw_bytes)
+    body_name = f"{safe_inspect_slug(handle)}{ext}"
+    meta_name = f"{safe_inspect_slug(handle)}.meta.json"
     meta_bytes = (
         json.dumps(capture_metadata_only(result), indent=2, ensure_ascii=False, default=str) + "\n"
     ).encode("utf-8")
-    _write_atomic(meta_path, meta_bytes)
-    _prune_inspect_dir(workspace / INSPECT_PATH)
-
-    body_rel = body_path.relative_to(workspace).as_posix()
-    meta_rel = meta_path.relative_to(workspace).as_posix()
+    with _open_inspect_category(workspace, "captures") as (inspect_fd, cat_fd, safe_cat):
+        _write_atomic_fd(cat_fd, body_name, raw_bytes)
+        _write_atomic_fd(cat_fd, meta_name, meta_bytes)
+        _record_and_prune_fd(inspect_fd, safe_cat, (body_name, meta_name))
+        body_rel = f"{INSPECT_PATH}/{safe_cat}/{body_name}"
+        meta_rel = f"{INSPECT_PATH}/{safe_cat}/{meta_name}"
     receipt: dict[str, Any] = {
         "status": result.status,
         "capture": handle,
