@@ -29,12 +29,18 @@ from cruxible_client.contracts.operational_reads import (
     GetRunCurrentNode,
     GetRunListMember,
     GetRunNode,
+    GetRunOutcome,
     GetRunTerminalSummary,
     GetRunTrigger,
     RunRow,
     RunStatus,
     summarize_terminal_egress,
     trim_run_result_preview,
+)
+from cruxible_client.contracts.procedures.node_summary import (
+    RUN_COUNTS_TOP_REFUSALS_MAX,
+    RunCounts,
+    RunRefusalCount,
 )
 from cruxible_client.contracts.procedures.results import (
     ProcedureOperationalFailureCode,
@@ -345,6 +351,7 @@ def procedure_run_card(
     render: Callable[[str, str | None], str],
     viewer: OperationalViewer | None = None,
     access: BodyAccessContext | None = None,
+    compact: bool = True,
 ) -> GetProcedureRunCard:
     """One run with its live progress, read from the journal index and a few payloads.
 
@@ -413,10 +420,12 @@ def procedure_run_card(
     terminal: ProcedureTerminal | None = None
     result: object | None = None
     result_truncated = False
-    counts = None
+    counts: RunCounts | None = None
     outcomes_count: int | None = None
     outcomes_by_kind: dict[str, int] | None = None
+    outcomes: tuple[GetRunOutcome, ...] = ()
     egress_summary: tuple[GetRunTerminalSummary, ...] = ()
+    terminal_egress: tuple[Any, ...] = ()
     elapsed: int | None = None
     basis: Literal["read_time", "measured_wall_clock"] | None = None
     completeness = None
@@ -440,13 +449,23 @@ def procedure_run_card(
         status = state.status
         receipt_digest = state.receipt_digest
         terminal = state.terminal
-        result, result_truncated = trim_run_result_preview(state.result)
-        counts = state.counts
         completeness = state.completeness
-        outcomes_count = len(state.outcomes)
-        kind_counts = Counter(item.event_kind for item in state.outcomes)
-        outcomes_by_kind = dict(sorted(kind_counts.items())) if kind_counts else None
-        egress_summary = tuple(summarize_terminal_egress(item) for item in state.terminal_egress)
+        if compact:
+            result, result_truncated = trim_run_result_preview(state.result)
+            counts = state.counts
+            outcomes_count = len(state.outcomes)
+            kind_counts = Counter(item.event_kind for item in state.outcomes)
+            outcomes_by_kind = dict(sorted(kind_counts.items())) if kind_counts else None
+            egress_summary = tuple(
+                summarize_terminal_egress(item) for item in state.terminal_egress
+            )
+        else:
+            result = state.result
+            outcomes = tuple(
+                GetRunOutcome.model_validate(item.model_dump(mode="json"))
+                for item in state.outcomes
+            )
+            terminal_egress = state.terminal_egress
         withheld = run_values_withheld(
             instance, run_id, access, source_observations=state.source_observations
         )
@@ -459,9 +478,11 @@ def procedure_run_card(
     nodes = _with_members(nodes, members, truncated_nodes, completeness)
     if withheld is not None:
         # C14: values extracted from restricted Captures stay withheld, while
-        # it runs and after: node summaries, the result, refusal details.
+        # it runs and after: node summaries, the result, refusal details, and
+        # any target-bearing refusal details inside aggregate counts.
         result = None
         result_truncated = False
+        counts = _withheld_counts(counts)
         nodes = [node.model_copy(update={"summary": None}) for node in nodes]
         if terminal is not None:
             terminal = _TERMINAL.validate_python(
@@ -500,8 +521,10 @@ def procedure_run_card(
         result_truncated=result_truncated,
         outcomes_count=outcomes_count,
         outcomes_by_kind=outcomes_by_kind,
+        outcomes=outcomes,
         terminal=terminal,
         terminal_egress_summary=egress_summary,
+        terminal_egress=terminal_egress,
         completeness=completeness,
         withheld=withheld,
         next=tuple(next_steps),
@@ -923,6 +946,49 @@ def withheld_terminal(terminal: object) -> object:
     return result
 
 
+def _withheld_counts(counts: RunCounts | None) -> RunCounts | None:
+    """Keep aggregate counts on restricted runs while stripping target-bearing refusal details."""
+
+    if counts is None or not counts.top_refusals:
+        return counts
+    from collections import Counter
+
+    by_code: Counter[str] = Counter()
+    for entry in counts.top_refusals:
+        by_code[entry.code] += entry.count
+    redacted = tuple(
+        RunRefusalCount(code=code, count=count)
+        for code, count in sorted(by_code.items(), key=lambda item: (-item[1], item[0]))[
+            :RUN_COUNTS_TOP_REFUSALS_MAX
+        ]
+    )
+    return counts.model_copy(update={"top_refusals": redacted})
+
+
+def _withheld_counts_dump(raw: object) -> object:
+    """JSON-dump counterpart to ``_withheld_counts`` for restricted run proofs and states."""
+
+    if not isinstance(raw, Mapping):
+        return raw
+    top = raw.get("top_refusals")
+    if not isinstance(top, list) or not top:
+        return raw
+    from collections import Counter
+
+    by_code: Counter[str] = Counter()
+    for entry in top:
+        if isinstance(entry, Mapping) and isinstance(entry.get("code"), str):
+            count = entry.get("count")
+            by_code[entry["code"]] += count if isinstance(count, int) else 0
+    redacted = [
+        {"code": code, "count": count}
+        for code, count in sorted(by_code.items(), key=lambda item: (-item[1], item[0]))[
+            :RUN_COUNTS_TOP_REFUSALS_MAX
+        ]
+    ]
+    return {**raw, "top_refusals": redacted}
+
+
 def _withheld_dump(dump: dict[str, object], notice: BodyRestricted) -> dict[str, object]:
     receipt = dump.get("receipt")
     if isinstance(receipt, Mapping) and "terminal" in receipt:
@@ -939,6 +1005,8 @@ def _withheld_dump(dump: dict[str, object], notice: BodyRestricted) -> dict[str,
         ],
         withheld=notice.model_dump(mode="json"),
     )
+    if "counts" in dump:
+        dump["counts"] = _withheld_counts_dump(dump["counts"])
     dump.pop("gate_outcome", None)
     return dump
 

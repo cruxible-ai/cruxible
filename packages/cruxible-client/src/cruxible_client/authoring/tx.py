@@ -1802,21 +1802,40 @@ class Tx:
 
         clean_mandate = mandate_name.removeprefix("ProcedureMandate:").removeprefix("Mandate:")
         resolved_line = None if line_name is None else line_name.removeprefix("Line:")
-        if resolved_line is None:
-            reader = self._cx if self._at is None else self._cx.at(self._at)
-            proof_res = reader._get(f"ProcedureMandate:{clean_mandate}", "proof", None, None)
-            proof = proof_res.proof if isinstance(proof_res.proof, Mapping) else None
-            env = proof.get("envelope") if isinstance(proof, Mapping) else None
-            if not isinstance(env, Mapping):
-                raise PipelineError(
-                    f"ProcedureMandate {clean_mandate!r} is not accepted; pass an accepted "
-                    "Mandate name."
+        draft_cx: Cruxible = self._cx
+        if resolved_line is None or self._at is not None:
+            if isinstance(self._at, str):
+                proof_res = self._cx._get(
+                    f"ProcedureMandate:{clean_mandate}",
+                    "proof",
+                    None,
+                    None,
+                    at_text=self._at,
                 )
-            current = ProcedureMandate.model_validate(env)
-            resolved_line = current.line.target.name
+            else:
+                proof_res = self._cx._get(
+                    f"ProcedureMandate:{clean_mandate}",
+                    "proof",
+                    None,
+                    self._at,
+                )
+            if proof_res.accepted_coordinate is not None:
+                draft_cx = self._cx.at(proof_res.accepted_coordinate)
+            elif self._at is not None and not isinstance(self._at, str):
+                draft_cx = self._cx.at(self._at)
+            if resolved_line is None:
+                proof = proof_res.proof if isinstance(proof_res.proof, Mapping) else None
+                env = proof.get("envelope") if isinstance(proof, Mapping) else None
+                if not isinstance(env, Mapping):
+                    raise PipelineError(
+                        f"ProcedureMandate {clean_mandate!r} is not accepted; pass an accepted "
+                        "Mandate name."
+                    )
+                current = ProcedureMandate.model_validate(env)
+                resolved_line = current.line.target.name
 
         draft = MandateRenewalDraft(
-            self._cx,
+            draft_cx,
             line_name=resolved_line,
             mandate_name=clean_mandate,
             preserve_scope=preserve_scope,

@@ -308,3 +308,65 @@ def test_historical_subject_card_next_commands_preserve_at_pin(tmp_path: Path) -
     )
     assert isinstance(cli_head.card, GetSubjectCard)
     assert all("--at " not in cmd for cmd in cli_head.card.next)
+
+
+def test_cli_get_raw_reads_large_document_past_64kib_in_ranges(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`cruxible get Document:... --raw` reads large bodies using coordinate-pinned ranges."""
+
+    from cruxible_client.contracts.get_reads import GET_BODY_RANGE_MAX_BYTES, ByteRange
+    from cruxible_core.cli.main import cli
+
+    big_text = ("0123456789abcdef" * (GET_BODY_RANGE_MAX_BYTES // 16)) + "X"
+    assert len(big_text.encode("utf-8")) == GET_BODY_RANGE_MAX_BYTES + 1
+    big_bytes = big_text.encode("utf-8")
+    now = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+    coord = GetCoordinate(git_oid="b" * 12, generation=9)
+    seen: list[GetRequest] = []
+
+    class _LargeDocClient:
+        def get(self, instance_id: str, *, request: GetRequest) -> GetResult:
+            seen.append(request)
+            assert request.detail == "body"
+            assert request.range is not None, "unbounded body request would hit body_too_large"
+            start = request.range.start
+            end = min(request.range.end, len(big_bytes))
+            return GetResult(
+                ref="Document:large",
+                kind="document",
+                detail="body",
+                coordinate=coord,
+                evaluation_time=now,
+                body=GetBody(
+                    document="Document:large",
+                    media_type="text/plain",
+                    body_digest="sha256:" + "d" * 64,
+                    size=len(big_bytes),
+                    range=ByteRange(start=start, end=end),
+                    text=big_bytes[start:end].decode("utf-8"),
+                ),
+            )
+
+    monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: _LargeDocClient())
+    runner = CliRunner()
+    res = runner.invoke(
+        cli,
+        [
+            "--server-url",
+            "https://raw.invalid",
+            "--instance-id",
+            "inst",
+            "get",
+            "Document:large",
+            "--raw",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert res.stdout == big_text
+    assert len(seen) == 2
+    assert seen[0].range == ByteRange(start=0, end=GET_BODY_RANGE_MAX_BYTES)
+    assert seen[1].range == ByteRange(
+        start=GET_BODY_RANGE_MAX_BYTES, end=GET_BODY_RANGE_MAX_BYTES + 1
+    )
+    assert seen[1].at == coord.git_oid

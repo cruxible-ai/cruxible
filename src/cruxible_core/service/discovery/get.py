@@ -2984,6 +2984,7 @@ def _claim_evidence(
     *,
     evaluation_time: datetime,
     access: BodyAccessContext | None = None,
+    include_citation_id: bool = True,
 ) -> GetEvidence:
     from cruxible_core.indexes.sql_batch import select_in
     from cruxible_core.service.claims.claims import service_explain_playbill_claim
@@ -3067,7 +3068,7 @@ def _claim_evidence(
         captures.append(
             GetCaptureEvidence(
                 capture=capture_handle(account.capture_digest),
-                citation_id=account.citation_id,
+                citation_id=account.citation_id if include_citation_id else None,
                 contract=account.capture_contract_identity,
                 version=names.version_number(
                     account.capture_contract_identity, account.capture_contract_digest
@@ -4360,6 +4361,7 @@ def service_playbill_get_with_path(
     access: BodyAccessContext,
     viewer: OperationalViewer | None = None,
     subject_suggestions: bool = True,
+    extended: bool = True,
 ) -> tuple[GetResult, str | None]:
     """Resolve one reference, answer it at ``detail``, and return its ledger consumption path."""
 
@@ -4535,6 +4537,7 @@ def service_playbill_get_with_path(
                 render=render,
                 viewer=viewer,
                 access=access,
+                compact=extended,
             )
         elif resolved.kind == "principal":
             card = _principal_card(instance, coordinate, resolved, surface=surface)
@@ -4562,7 +4565,12 @@ def service_playbill_get_with_path(
             fields["live"] = live_view(instance, ("measurement_reviews",))
     elif request.detail == "evidence":
         fields["evidence"] = _claim_evidence(
-            instance, coordinate, target, evaluation_time=evaluation_time, access=access
+            instance,
+            coordinate,
+            target,
+            evaluation_time=evaluation_time,
+            access=access,
+            include_citation_id=extended,
         )
     elif request.detail == "why":
         fields["why"] = _why(
@@ -4669,6 +4677,7 @@ def service_playbill_get(
     access: BodyAccessContext,
     viewer: OperationalViewer | None = None,
     subject_suggestions: bool = True,
+    extended: bool = True,
 ) -> GetResult:
     """Resolve one reference and answer it at one ``detail`` level.
 
@@ -4687,6 +4696,7 @@ def service_playbill_get(
         access=access,
         viewer=viewer,
         subject_suggestions=subject_suggestions,
+        extended=extended,
     )
     return result
 

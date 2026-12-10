@@ -123,6 +123,17 @@ def test_procedure_mandate_retire_lowers_by_cloning_previous_and_tx_methods(
             with cx.tx(because="Refuse missing expires on tx.renew_mandate") as bad_tx:
                 bad_tx.renew_mandate("sec.ingest.mandate")
 
+        # tx.renew_mandate resolves line_name cleanly when cx.tx(at=<git_oid str>, dry_run=True).
+        oid_str = cx.coordinate.git_oid
+        with cx.tx(
+            because="Dry-run renew mandate at string Git OID",
+            at=oid_str,
+            dry_run=True,
+        ) as oid_tx:
+            oid_tx.renew_mandate("sec.ingest.mandate", expires="P14D")
+        assert oid_tx.receipt is not None
+        assert oid_tx.receipt.status == "would_await_approval"
+
         # tx.renew_mandate resolves line_name automatically and accepts allow_create=False + schema.
         class AdvisoryV2(Subject):
             kind: ClassVar[str] = "sec.advisory"
@@ -229,7 +240,7 @@ def test_tx_stage_allow_create_controls_mandate_subject_creation(
                 path="feeds/advisories.json",
             )
         ],
-        outputs=Advisory.emit(cx),
+        outputs=Advisory.emit(cx, role="normative"),
     )
 
     _, defs_false = compile_pipeline_definitions(

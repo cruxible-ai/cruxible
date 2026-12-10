@@ -1857,6 +1857,7 @@ class CruxibleClient:
 
         response = self._client.post(
             f"/api/v1/{instance_id}/get",
+            params={"extended": "true"},
             json=request.model_dump(mode="json", exclude_none=True),
         )
         return self._parse_model(response, GetResult)
@@ -1872,6 +1873,7 @@ class CruxibleClient:
 
         response = self._client.post(
             f"/api/v1/{instance_id}/get-batch",
+            params={"extended": "true"},
             json=request.model_dump(mode="json", exclude_none=True),
         )
         return self._parse_model(response, GetBatchResult)

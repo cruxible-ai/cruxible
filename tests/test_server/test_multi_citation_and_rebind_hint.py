@@ -1185,3 +1185,58 @@ def test_rebind_two_named_citations_of_one_file(env: tuple[Cruxible, str, Path])
     after = _claim_artifact(cx, instance_id, claim)
     assert len(after.backing.citations) == 2
     assert set(after.backing.capture_digests).isdisjoint(original.backing.capture_digests)
+
+
+def test_rebind_mixed_held_consolidation_and_fresh_citation_refuses_with_split_hint(
+    env: tuple[Cruxible, str, Path],
+) -> None:
+    from cruxible_client import TxRefusalError
+    from cruxible_client.contracts.get_reads import GetEvidence
+
+    cx, instance_id, workspace = env
+    file_a = workspace / "alpha.md"
+    file_b = workspace / "beta.md"
+    file_a.write_text("Alpha kept.\nAlpha dropped.\n", encoding="utf-8")
+    file_b.write_text("Beta original.\n", encoding="utf-8")
+    result = cx.set(
+        f"{KIND}/wi-1",
+        "status",
+        "ready",
+        evidence=[
+            FileEvidence.from_lines(file_a.name, 1, 1),
+            FileEvidence.from_lines(file_a.name, 2, 2),
+            FileEvidence.from_lines(file_b.name, 1, 1),
+        ],
+        because="Three citations across two files.",
+    )
+    claim = result.changes[0].claim
+    assert claim is not None
+    original = _claim_artifact(cx, instance_id, claim)
+    assert len(original.backing.citations) == 3
+    ev = cx.get(claim, detail="evidence").value
+    assert isinstance(ev, GetEvidence)
+    by_line = {
+        cap.passage.strip(): cap.citation_id
+        for cap in ev.captures
+        if cap.citation_id is not None and cap.passage is not None
+    }
+    cit_a_drop = by_line["Alpha dropped."]
+    cit_b_orig = by_line["Beta original."]
+
+    file_b.write_text("Beta refreshed.\n", encoding="utf-8")
+    with pytest.raises((TxRefusalError, WriteRefusalError)) as mixed:
+        with cx.tx(because="Mix held consolidation and fresh rebind.") as tx:
+            tx.rebind(claim, citation=cit_a_drop, cite=FileEvidence.from_lines(file_a.name, 1, 1))
+            tx.rebind(claim, citation=cit_b_orig, cite=FileEvidence.from_lines(file_b.name, 1, 1))
+    assert mixed.value.error_code == "cruxible.authoring.rebind_mixed_held_and_fresh"
+    assert "separate" in str(mixed.value).lower()
+
+    # Performing the consolidation and fresh rebind in separate transactions succeeds cleanly.
+    with cx.tx(because="Consolidate alpha onto surviving citation.") as tx1:
+        tx1.rebind(claim, citation=cit_a_drop, cite=FileEvidence.from_lines(file_a.name, 1, 1))
+    assert tx1.receipt and tx1.receipt.status == "accepted"
+    with cx.tx(because="Refresh beta citation.") as tx2:
+        tx2.rebind(claim, citation=cit_b_orig, cite=FileEvidence.from_lines(file_b.name, 1, 1))
+    assert tx2.receipt and tx2.receipt.status == "accepted"
+    final = _claim_artifact(cx, instance_id, claim)
+    assert len(final.backing.citations) == 2

@@ -704,12 +704,59 @@ def _resolve_raw_value(
     return value
 
 
+def _read_body_bytes(
+    client: Any,
+    instance_id: str,
+    body_request: Any,
+    *,
+    whole: bool,
+) -> tuple[Any, bytes]:
+    """Read a Document body's exact bytes using coordinate-pinned ranged reads."""
+
+    import base64
+
+    from cruxible_client.contracts.get_reads import GET_BODY_RANGE_MAX_BYTES, ByteRange
+
+    def read(window: Any, at: Any) -> Any:
+        ranged = body_request.model_copy(update={"detail": "body", "range": window, "at": at})
+        result = client.get(instance_id, request=ranged)
+        assert result.body is not None
+        return result
+
+    first = read(
+        ByteRange(start=0, end=GET_BODY_RANGE_MAX_BYTES) if whole else body_request.range,
+        body_request.at,
+    )
+    body = first.body
+    pinned = first.coordinate.git_oid
+    chunks: list[bytes] = []
+
+    def chunk(part: Any) -> bytes:
+        if part.text is not None:
+            return str(part.text).encode("utf-8")
+        return base64.b64decode(part.content_base64 or "", validate=True)
+
+    chunks.append(chunk(body))
+    end = body.size if body.range is None else body.range.end
+    while whole and end < body.size:
+        window = ByteRange(start=end, end=min(end + GET_BODY_RANGE_MAX_BYTES, body.size))
+        part = read(window, pinned).body
+        chunks.append(chunk(part))
+        next_end = body.size if part.range is None else part.range.end
+        if next_end <= end:
+            break
+        end = next_end
+    return body, b"".join(chunks)
+
+
 def _emit_get_raw(request: Any) -> None:
     """Fetch and print the un-truncated raw text for ``cruxible get --raw``."""
 
     from cruxible_client.contracts.get_reads import GetSubjectCard
 
     def _run(client: Any, instance_id: str) -> tuple[str, Any]:
+        if request.detail == "body" and request.range is None:
+            return ("body_bytes", _read_body_bytes(client, instance_id, request, whole=True))
         result = client.get(instance_id, request=request)
         if result.evidence is not None:
             return ("value", result.evidence.value)
@@ -735,9 +782,10 @@ def _emit_get_raw(request: Any) -> None:
                     "at": result.coordinate.git_oid,
                 }
             )
-            body_res = client.get(instance_id, request=body_req)
-            if body_res.body is not None:
-                return ("body", body_res)
+            return (
+                "body_bytes",
+                _read_body_bytes(client, instance_id, body_req, whole=request.range is None),
+            )
         if result.kind == "subject" and isinstance(result.card, GetSubjectCard):
             expanded: list[tuple[str, Any]] = []
             for row in result.card.claims:
@@ -760,6 +808,15 @@ def _emit_get_raw(request: Any) -> None:
         return
     if mode == "body":
         _emit_get_text(payload)
+        return
+    if mode == "body_bytes":
+        _body, raw_bytes = payload
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            click.get_binary_stream("stdout").write(raw_bytes)
+        else:
+            click.echo(text, nl=False)
         return
     if mode == "subject":
         if len(payload) == 1 and isinstance(payload[0][1], str):
@@ -815,44 +872,13 @@ def _write_body(request: Any, destination: Path, *, whole: bool) -> None:
     coordinate, so a body past the whole-body cap still lands in one file.
     """
 
-    import base64
-
-    from cruxible_client.contracts.get_reads import GET_BODY_RANGE_MAX_BYTES, ByteRange
-
-    def read(window: Any, at: Any) -> Any:
-        ranged = request.model_copy(update={"range": window, "at": at})
-        result = _server_call(
-            lambda client, instance_id: client.get(instance_id, request=ranged),
-            command_name="cruxible get",
-        )
-        assert result.body is not None
-        return result
-
-    first = read(
-        ByteRange(start=0, end=GET_BODY_RANGE_MAX_BYTES) if whole else request.range,
-        request.at,
+    body, raw_bytes = _server_call(
+        lambda client, instance_id: _read_body_bytes(client, instance_id, request, whole=whole),
+        command_name="cruxible get",
     )
-    body = first.body
-    pinned = first.coordinate.git_oid
-    chunks: list[bytes] = []
-
-    def chunk(part: Any) -> bytes:
-        if part.text is not None:
-            return str(part.text).encode("utf-8")
-        return base64.b64decode(part.content_base64 or "", validate=True)
-
-    chunks.append(chunk(body))
-    end = 0 if body.range is None else body.range.end
-    while whole and end < body.size:
-        window = ByteRange(start=end, end=min(end + GET_BODY_RANGE_MAX_BYTES, body.size))
-        part = read(window, pinned).body
-        chunks.append(chunk(part))
-        end = part.range.end
     with destination.open("xb") as handle:
-        handle.write(b"".join(chunks))
-    click.echo(
-        f"wrote {sum(len(item) for item in chunks)} bytes to {destination} ({body.body_digest})"
-    )
+        handle.write(raw_bytes)
+    click.echo(f"wrote {len(raw_bytes)} bytes to {destination} ({body.body_digest})")
 
 
 def _stale_claim_evidence_erased(request: Any, result: Any) -> bool:

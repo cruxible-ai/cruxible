@@ -3499,14 +3499,18 @@ def _operational_viewer(instance_id: str) -> OperationalViewer:
     )
 
 
-def playbill_get(instance_id: str, *, request: GetRequest) -> GetResult:
+def playbill_get(instance_id: str, *, request: GetRequest, extended: bool = True) -> GetResult:
     """One governed thing by reference; a Document body needs body-read permission."""
 
-    return _playbill_get(instance_id, request=request)
+    return _playbill_get(instance_id, request=request, extended=extended)
 
 
 def _playbill_get(
-    instance_id: str, *, request: GetRequest, subject_suggestions: bool = True
+    instance_id: str,
+    *,
+    request: GetRequest,
+    subject_suggestions: bool = True,
+    extended: bool = True,
 ) -> GetResult:
     """Shared get execution; only the internal batch may suppress Subject suggestions."""
 
@@ -3523,6 +3527,7 @@ def _playbill_get(
         access=_access(instance_id, include_body=True),
         viewer=_operational_viewer(instance_id),
         subject_suggestions=subject_suggestions,
+        extended=extended,
     )
     read_at = result.accepted_coordinate
     assert read_at is not None
@@ -3544,7 +3549,9 @@ def _playbill_get(
     return result
 
 
-def playbill_get_batch(instance_id: str, *, request: GetBatchRequest) -> GetBatchResult:
+def playbill_get_batch(
+    instance_id: str, *, request: GetBatchRequest, extended: bool = True
+) -> GetBatchResult:
     """Several references at one coordinate: each is one ``get``, pinned to the first's."""
 
     from contextlib import nullcontext
@@ -3575,6 +3582,7 @@ def playbill_get_batch(instance_id: str, *, request: GetBatchRequest) -> GetBatc
                         full_coordinate=True,
                     ),
                     subject_suggestions=request.subject_suggestions,
+                    extended=extended,
                 )
             except ReadRefusalError as exc:
                 if request.allow_missing and exc.error_code == "cruxible.get.ref_not_found":

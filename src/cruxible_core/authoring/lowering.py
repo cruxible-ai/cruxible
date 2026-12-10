@@ -2914,6 +2914,33 @@ def _lower_claim(
                         ),
                     )
         all_entries.append((entry, cit))
+    if rebound is not None and payload.additional_rebinds:
+        combined_citations = merge_claim_citations(
+            predecessor_citations,
+            tuple(cit for _entry, cit in all_entries),
+        )
+        if not _rebind_replaces(
+            rebound.dropped,
+            combined_citations,
+            original_predecessor_citations,
+            store=instance.body_store(),
+            capture_contracts={},
+            historical_capture_contract=_resolve_rebind_contract,
+            claim_id=identity.name,
+            allow_held=admits_revision_76(base.compiler),
+        ):
+            _refuse(
+                "cruxible.authoring.rebind_mixed_held_and_fresh",
+                "replaces_citations",
+                "Cannot combine a citation re-bind that consolidates onto an already-held "
+                "citation with a re-bind that adds a fresh citation on another source in one "
+                "Claim revision under the current Claim law.",
+                repair_kind="split_transactions",
+                repair_description=(
+                    "Submit the held-citation consolidation and the fresh citation re-bind "
+                    "in separate cx.tx() calls (or separate rebind commands)."
+                ),
+            )
     primary, citation = all_entries[0]
     capture_digest_value = primary.capture_digest
     capture_envelope = primary.envelope

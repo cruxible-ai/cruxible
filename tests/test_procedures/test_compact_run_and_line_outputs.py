@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -211,3 +212,175 @@ def test_cli_line_run_json_is_compact_by_default_and_full_prints_raw_receipt(
     assert full_payload["result"] == big_result
     assert len(full_payload["terminal_egress"][0]["children"]) == 25
     assert len(compact_res.stdout) < len(full_res.stdout) // 3
+
+
+def test_restricted_run_redacts_target_bearing_refusals_across_card_status_and_proof() -> None:
+    """Restricted runs strip subject keys from top_refusals while keeping aggregate counts."""
+
+    from cruxible_client.contracts.capture_reads import BodyRestricted
+    from cruxible_client.contracts.procedures.node_summary import RunCounts, RunRefusalCount
+    from cruxible_core.service.discovery.runs import (
+        _withheld_counts,
+        _withheld_dump,
+        withhold_run_values,
+    )
+
+    secret_key_a = "sec.restricted_subject/secret-alpha"
+    secret_key_b = "sec.restricted_subject/secret-beta"
+    raw_counts = RunCounts(
+        complete=True,
+        refused=2,
+        top_refusals=(
+            RunRefusalCount(
+                code="held_disagrees",
+                count=1,
+                target=secret_key_a,
+                held_role="normative",
+                incoming_role="observation",
+            ),
+            RunRefusalCount(
+                code="held_disagrees",
+                count=1,
+                target=secret_key_b,
+                held_role="normative",
+                incoming_role="observation",
+            ),
+        ),
+        needs_attention=True,
+    )
+    notice = BodyRestricted(
+        capture_digests=("sha256:" + "1" * 64,),
+        capture_kinds=("restricted.feed",),
+    )
+
+    redacted_counts = _withheld_counts(raw_counts)
+    assert redacted_counts is not None
+    assert redacted_counts.refused == 2
+    assert redacted_counts.top_refusals == (RunRefusalCount(code="held_disagrees", count=2),)
+    assert secret_key_a not in redacted_counts.model_dump_json()
+    assert secret_key_b not in redacted_counts.model_dump_json()
+
+    state = contracts.ProcedureRunState(
+        run_id="RUN-" + "a" * 32,
+        procedure_identity={"kind": "Procedure", "name": "sec.check"},
+        procedure_artifact_digest="sha256:" + "b" * 64,
+        bound_coordinate=_COORD,
+        head_at_admission=_COORD,
+        lane="current",
+        evaluation_time="2026-11-16T00:00:00Z",
+        status="succeeded",
+        pending_inputs=[],
+        outcomes=[],
+        next_operation={"kind": "terminal"},
+        result={"secret": secret_key_a},
+        counts=raw_counts,
+    )
+    redacted_state = withhold_run_values(state, notice)
+    assert redacted_state.counts is not None
+    assert redacted_state.counts.top_refusals == (RunRefusalCount(code="held_disagrees", count=2),)
+    dumped_state = redacted_state.model_dump_json()
+    assert secret_key_a not in dumped_state
+    assert secret_key_b not in dumped_state
+
+    redacted_proof = _withheld_dump(state.model_dump(mode="json"), notice)
+    dumped_proof = json.dumps(redacted_proof)
+    assert secret_key_a not in dumped_proof
+    assert secret_key_b not in dumped_proof
+    assert redacted_proof["counts"]["top_refusals"] == [{"code": "held_disagrees", "count": 2}]
+
+
+def test_http_get_extended_opt_in_preserves_v071_wire_compatibility(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POST /get omits 0.7.2-only fields unless ?extended=true (sent by CruxibleClient)."""
+
+    from fastapi.testclient import TestClient
+
+    from cruxible_client.contracts.get_reads import GetRequest
+    from cruxible_client.transport.http import CruxibleClient
+    from cruxible_core.server.app import create_app
+    from cruxible_core.service.procedures.procedure_runs import (
+        ProcedureRunRequest,
+        service_run_playbill_procedure,
+    )
+    from tests.core_support._write_support import KIND, seed_write_surface
+    from tests.test_floor.test_floor_current import _set, _write
+    from tests.test_procedures.test_procedure_run_surface import READ_TIME, _actor, _world
+
+    # 1. Claim evidence: without ?extended=true omits citation_id; with it includes citation_id.
+    claim_dir = tmp_path / "claim"
+    claim_dir.mkdir()
+    instance_c, _owner = seed_write_surface(claim_dir)
+    written = _write(instance_c, _set(f"{KIND}/wi-1", "status", "ready"))
+    claim_id = written.changes[0].claim
+    assert claim_id is not None
+
+    # 2. ProcedureRun summary: without ?extended=true returns legacy v0.7.1 shape; with it compact.
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    instance_r, _owner_r, procedure = _world(runs_dir)
+    finished = service_run_playbill_procedure(
+        instance_r,
+        name=procedure.identity.name,
+        request=ProcedureRunRequest(evaluation_time=READ_TIME, input={}),
+        actor_context=_actor(instance_r),
+    )
+
+    instances = {"inst_c": instance_c, "inst_r": instance_r}
+
+    class _FakeManager:
+        def get(self, instance_id: str) -> Any:
+            return instances[instance_id]
+
+    monkeypatch.setattr(
+        "cruxible_core.runtime.playbill_api.get_playbill_manager", lambda: _FakeManager()
+    )
+    monkeypatch.setattr(
+        "cruxible_core.server.routes.playbill.resolve_server_instance_id", lambda i: i
+    )
+    app = create_app()
+    http = TestClient(app)
+
+    legacy_ev = http.post(
+        "/api/v1/inst_c/get",
+        json={"ref": str(claim_id), "detail": "evidence"},
+    )
+    assert legacy_ev.status_code == 200, legacy_ev.text
+    assert "citation_id" not in legacy_ev.json()["evidence"]["captures"][0]
+
+    extended_ev = http.post(
+        "/api/v1/inst_c/get",
+        params={"extended": "true"},
+        json={"ref": str(claim_id), "detail": "evidence"},
+    )
+    assert extended_ev.status_code == 200, extended_ev.text
+    assert extended_ev.json()["evidence"]["captures"][0]["citation_id"].startswith("sha256:")
+
+    legacy_run = http.post(
+        "/api/v1/inst_r/get",
+        json={"ref": f"ProcedureRun:{finished.run_id}", "detail": "summary"},
+    )
+    assert legacy_run.status_code == 200, legacy_run.text
+    legacy_card = legacy_run.json()["card"]
+    for forbidden_in_071 in (
+        "counts",
+        "outcomes_count",
+        "outcomes_by_kind",
+        "result_truncated",
+        "terminal_egress_summary",
+    ):
+        assert forbidden_in_071 not in legacy_card
+
+    sdk_client = CruxibleClient(base_url="http://testserver")
+    sdk_client._client._client = http  # type: ignore[attr-defined]  # noqa: SLF001
+    sdk_ev = sdk_client.get("inst_c", request=GetRequest(ref=str(claim_id), detail="evidence"))
+    assert sdk_ev.evidence is not None
+    assert sdk_ev.evidence.captures[0].citation_id is not None
+
+    sdk_run = sdk_client.get(
+        "inst_r",
+        request=GetRequest(ref=f"ProcedureRun:{finished.run_id}", detail="summary"),
+    )
+    assert sdk_run.card is not None
+    assert getattr(sdk_run.card, "outcomes_count", None) == len(finished.outcomes)

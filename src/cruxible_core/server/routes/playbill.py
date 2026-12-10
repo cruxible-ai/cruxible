@@ -1123,9 +1123,11 @@ def read_claim_batch(instance_id: str, req: ClaimReadBatchRequest) -> ClaimReadB
 
 
 @router.post("/{instance_id}/get", response_model=GetResult)
-def get_by_ref(instance_id: str, req: GetRequest) -> GetResult:
+def get_by_ref(instance_id: str, req: GetRequest, extended: bool = False) -> GetResult:
     """One governed thing by reference, values first; ``detail`` chooses the depth."""
-    return playbill_api.playbill_get(resolve_server_instance_id(instance_id), request=req)
+    return playbill_api.playbill_get(
+        resolve_server_instance_id(instance_id), request=req, extended=extended
+    )
 
 
 @router.post("/{instance_id}/backlinks", response_model=BacklinksResult)
@@ -1135,9 +1137,11 @@ def backlinks(instance_id: str, req: BacklinksRequest) -> BacklinksResult:
 
 
 @router.post("/{instance_id}/get-batch", response_model=GetBatchResult)
-def get_batch(instance_id: str, req: GetBatchRequest) -> GetBatchResult:
+def get_batch(instance_id: str, req: GetBatchRequest, extended: bool = False) -> GetBatchResult:
     """SDK-internal: several references at one coordinate (agents call get per reference)."""
-    return playbill_api.playbill_get_batch(resolve_server_instance_id(instance_id), request=req)
+    return playbill_api.playbill_get_batch(
+        resolve_server_instance_id(instance_id), request=req, extended=extended
+    )
 
 
 @router.post("/{instance_id}/set", response_model=WriteOutcome)
