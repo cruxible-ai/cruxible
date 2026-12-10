@@ -368,11 +368,9 @@ def _starting_daemon_note_for_local_socket(exc: BaseException) -> str | None:
     except (OSError, RuntimeError):
         return None
 
-    from cruxible_core.cli.commands.server import _starting_daemon_note
     from cruxible_core.errors import CoreError
-    from cruxible_core.mcp.daemon import default_socket_path
     from cruxible_core.server.config import get_server_state_root
-    from cruxible_core.server.state_lock import read_state_lock
+    from cruxible_core.server.state_lock import read_state_lock, state_lock_holder_is_alive
 
     candidates: list[Path] = []
     if sock_path.parent.name == "run":
@@ -384,9 +382,9 @@ def _starting_daemon_note_for_local_socket(exc: BaseException) -> str | None:
     if default_root is not None and default_root not in candidates:
         matches_default = False
         try:
-            matches_default = (
-                default_socket_path(default_root).expanduser().resolve(strict=False) == sock_path
-            )
+            matches_default = (default_root / "run" / "daemon.sock").expanduser().resolve(
+                strict=False
+            ) == sock_path
         except (OSError, RuntimeError):
             matches_default = False
         if not matches_default:
@@ -400,7 +398,12 @@ def _starting_daemon_note_for_local_socket(exc: BaseException) -> str | None:
         if matches_default:
             candidates.append(default_root)
 
-    for candidate in candidates:
+    live_candidates = [c for c in candidates if state_lock_holder_is_alive(c)]
+    if not live_candidates:
+        return None
+    from cruxible_core.cli.commands.server import _starting_daemon_note
+
+    for candidate in live_candidates:
         note = _starting_daemon_note(candidate)
         if note is not None:
             return note

@@ -31,40 +31,11 @@ from cruxible_client.contracts.errors import FormatError
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.sources import SOURCE_ID_PATTERN
 from cruxible_client.contracts.workspace_layout import (
-    WORKSPACE_DIRECTORY,
-    WorkspaceError,
-    workspace_path,
+    FileCatalogRenameRequired as FileCatalogRenameRequired,
 )
-
-
-class FileCatalogRenameRequired(WorkspaceError):
-    """An unreleased catalog filename must be renamed before using this workspace."""
-
-    error_code = "cruxible.files.catalog_rename_required"
-
-    def __init__(self, paths: tuple[Path, ...]) -> None:
-        self.paths = paths
-        self.renames = tuple(
-            (path, path.with_name(path.name.replace("sources", "files", 1))) for path in paths
-        )
-        repair = "; ".join(f"rename {old} to {new}" for old, new in self.renames)
-        super().__init__(f"{self.error_code}: repair: {repair}; then retry")
-
-
-def refuse_legacy_file_catalogs(workspace: Path) -> None:
-    """Check four fixed paths, without reading or accepting an old catalog."""
-
-    directory = workspace / WORKSPACE_DIRECTORY
-    paths = tuple(
-        root / name
-        for root in (directory, workspace)
-        for name in ("sources.yaml", "sources.local.yaml")
-        if (root / name).exists()
-    )
-    if paths:
-        workspace_path(workspace)
-        raise FileCatalogRenameRequired(paths)
-
+from cruxible_client.contracts.workspace_layout import (
+    refuse_legacy_file_catalogs as refuse_legacy_file_catalogs,
+)
 
 FileCatalogKind = Literal["portable", "local", "merged"]
 FileAlignmentState = Literal[

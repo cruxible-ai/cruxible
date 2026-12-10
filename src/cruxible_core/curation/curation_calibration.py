@@ -7,6 +7,26 @@ episode evidence instead of being hidden inside a detector fold.
 
 from fractions import Fraction
 
+# Change budget defaults only from patrol payload-size and reviewer-throughput evidence.
+from cruxible_client.contracts._read_limits import (
+    AUDIT_BUDGET_DEFAULT_MAX_BYTES as AUDIT_BUDGET_DEFAULT_MAX_BYTES,
+)
+from cruxible_client.contracts._read_limits import (
+    AUDIT_BUDGET_DEFAULT_MAX_ROWS as AUDIT_BUDGET_DEFAULT_MAX_ROWS,
+)
+from cruxible_client.contracts._read_limits import (
+    AUDIT_BUDGET_MAX_MAX_BYTES as AUDIT_BUDGET_MAX_MAX_BYTES,
+)
+from cruxible_client.contracts._read_limits import (
+    AUDIT_BUDGET_MAX_MAX_ROWS as AUDIT_BUDGET_MAX_MAX_ROWS,
+)
+from cruxible_client.contracts._read_limits import (
+    AUDIT_BUDGET_MIN_MAX_BYTES as AUDIT_BUDGET_MIN_MAX_BYTES,
+)
+from cruxible_client.contracts._read_limits import (
+    AUDIT_BUDGET_MIN_MAX_ROWS as AUDIT_BUDGET_MIN_MAX_ROWS,
+)
+
 # Raise only if episode data shows a single unresolved slot is routine noise.
 RECURRING_CONFLICT_MINIMUM_UNRESOLVED_SLOTS = 1
 
@@ -44,14 +64,6 @@ DEAD_VOCABULARY_MINIMUM_ZERO_TOUCH_GENERATIONS = 10
 
 # Disable only if exact live-Subject ID equality proves noisy in reviewed episodes.
 LITERAL_SUBJECT_REFERENCE_DETECTOR_ENABLED = True
-
-# Change budget defaults only from patrol payload-size and reviewer-throughput evidence.
-AUDIT_BUDGET_DEFAULT_MAX_ROWS = 100
-AUDIT_BUDGET_MIN_MAX_ROWS = 1
-AUDIT_BUDGET_MAX_MAX_ROWS = 1_000
-AUDIT_BUDGET_DEFAULT_MAX_BYTES = 65_536
-AUDIT_BUDGET_MIN_MAX_BYTES = 1_024
-AUDIT_BUDGET_MAX_MAX_BYTES = 4_194_304
 
 # Change stake weights only if dependency or demand counts mis-rank reviewed patrols.
 AUDIT_STAKE_BASE = 1

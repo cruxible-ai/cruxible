@@ -11,11 +11,11 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
-from cruxible_client.contracts.file_catalog import refuse_legacy_file_catalogs
 from cruxible_client.contracts.workspace_layout import (
     WORKSPACE_DIRECTORY,
     WorkspaceDirectoryConflict,
     ensure_workspace_directory,
+    refuse_legacy_file_catalogs,
     same_directory,
     workspace_directory_conflict,
 )

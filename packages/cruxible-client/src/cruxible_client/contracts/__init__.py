@@ -209,46 +209,7 @@ if TYPE_CHECKING:
         LedgerMirrorCleared as LedgerMirrorCleared,
     )
     from cruxible_client.contracts._root import (
-        NextFinding as NextFinding,
-    )
-    from cruxible_client.contracts._root import (
-        NextHealth as NextHealth,
-    )
-    from cruxible_client.contracts._root import (
-        NextItem as NextItem,
-    )
-    from cruxible_client.contracts._root import (
-        NextReason as NextReason,
-    )
-    from cruxible_client.contracts._root import (
         NextRebuildResult as NextRebuildResult,
-    )
-    from cruxible_client.contracts._root import (
-        NextRefusalCode as NextRefusalCode,
-    )
-    from cruxible_client.contracts._root import (
-        NextRepair as NextRepair,
-    )
-    from cruxible_client.contracts._root import (
-        NextRepairGate as NextRepairGate,
-    )
-    from cruxible_client.contracts._root import (
-        NextRepairOperand as NextRepairOperand,
-    )
-    from cruxible_client.contracts._root import (
-        NextRepairOperation as NextRepairOperation,
-    )
-    from cruxible_client.contracts._root import (
-        NextRepairRequirement as NextRepairRequirement,
-    )
-    from cruxible_client.contracts._root import (
-        NextResult as NextResult,
-    )
-    from cruxible_client.contracts._root import (
-        NextSeverity as NextSeverity,
-    )
-    from cruxible_client.contracts._root import (
-        NextStatus as NextStatus,
     )
     from cruxible_client.contracts._root import (
         PolicyInForceList as PolicyInForceList,
@@ -273,12 +234,6 @@ if TYPE_CHECKING:
     )
     from cruxible_client.contracts._root import (
         ProposalInspection as ProposalInspection,
-    )
-    from cruxible_client.contracts._root import (
-        ProposalList as ProposalList,
-    )
-    from cruxible_client.contracts._root import (
-        ProposalListEntry as ProposalListEntry,
     )
     from cruxible_client.contracts._root import (
         ProposalReadmitResult as ProposalReadmitResult,
@@ -354,9 +309,6 @@ if TYPE_CHECKING:
     )
     from cruxible_client.contracts._root import (
         WorkspaceDetachResult as WorkspaceDetachResult,
-    )
-    from cruxible_client.contracts._root import (
-        WorkspaceFloorStatus as WorkspaceFloorStatus,
     )
     from cruxible_client.contracts._root import (
         WorkspaceFloorWriteResult as WorkspaceFloorWriteResult,
@@ -658,6 +610,26 @@ if TYPE_CHECKING:
     from cruxible_client.contracts.line_inbox import (
         InboxSighting as InboxSighting,
     )
+    from cruxible_client.contracts.next_reads import NextFinding as NextFinding
+    from cruxible_client.contracts.next_reads import NextHealth as NextHealth
+    from cruxible_client.contracts.next_reads import NextItem as NextItem
+    from cruxible_client.contracts.next_reads import NextReason as NextReason
+    from cruxible_client.contracts.next_reads import NextRefusalCode as NextRefusalCode
+    from cruxible_client.contracts.next_reads import NextRepair as NextRepair
+    from cruxible_client.contracts.next_reads import NextRepairGate as NextRepairGate
+    from cruxible_client.contracts.next_reads import NextRepairOperand as NextRepairOperand
+    from cruxible_client.contracts.next_reads import (
+        NextRepairOperation as NextRepairOperation,
+    )
+    from cruxible_client.contracts.next_reads import (
+        NextRepairRequirement as NextRepairRequirement,
+    )
+    from cruxible_client.contracts.next_reads import NextResult as NextResult
+    from cruxible_client.contracts.next_reads import NextSeverity as NextSeverity
+    from cruxible_client.contracts.next_reads import NextStatus as NextStatus
+    from cruxible_client.contracts.next_reads import (
+        PriorRefusalCoverage as PriorRefusalCoverage,
+    )
     from cruxible_client.contracts.operational_reads import (
         GetRunNode as GetRunNode,
     )
@@ -817,6 +789,13 @@ if TYPE_CHECKING:
     from cruxible_client.contracts.projection import (
         AcceptedCoordinate as AcceptedCoordinate,
     )
+    from cruxible_client.contracts.projection import (
+        WorkspaceFloorStatus as WorkspaceFloorStatus,
+    )
+    from cruxible_client.contracts.proposal_list import ProposalList as ProposalList
+    from cruxible_client.contracts.proposal_list import (
+        ProposalListEntry as ProposalListEntry,
+    )
     from cruxible_client.contracts.proposal_models import (
         OriginatingLine as OriginatingLine,
     )
@@ -891,9 +870,6 @@ if TYPE_CHECKING:
     )
     from cruxible_client.contracts.recompilation import (
         ProposalRecompiled as ProposalRecompiled,
-    )
-    from cruxible_client.contracts.refusal_receipts import (
-        PriorRefusalCoverage as PriorRefusalCoverage,
     )
     from cruxible_client.contracts.refusal_receipts import (
         PriorRefusalReceipt as PriorRefusalReceipt,
@@ -1113,7 +1089,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "GateOutcomeStatus": ("cruxible_client.contracts.gate_outcome", "GateOutcomeStatus"),
     "GetRunNode": ("cruxible_client.contracts.operational_reads", "GetRunNode"),
     "GitWorkspaceNote": ("cruxible_client.contracts._root", "GitWorkspaceNote"),
-    "Head": ("cruxible_client.contracts.orient", "Head"),
+    "Head": ("cruxible_client.contracts.projection", "Head"),
     "HostCompatibility": ("cruxible_client.contracts._root", "HostCompatibility"),
     "HostCompatibilityReason": ("cruxible_client.contracts._root", "HostCompatibilityReason"),
     "HostCompatibilityReasonCode": (
@@ -1202,20 +1178,20 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "NOT_ATTACHED_ADVERTISEMENT",
     ),
     "NamePair": ("cruxible_client.contracts.public_names", "NamePair"),
-    "NextFinding": ("cruxible_client.contracts._root", "NextFinding"),
-    "NextHealth": ("cruxible_client.contracts._root", "NextHealth"),
-    "NextItem": ("cruxible_client.contracts._root", "NextItem"),
-    "NextReason": ("cruxible_client.contracts._root", "NextReason"),
+    "NextFinding": ("cruxible_client.contracts.next_reads", "NextFinding"),
+    "NextHealth": ("cruxible_client.contracts.next_reads", "NextHealth"),
+    "NextItem": ("cruxible_client.contracts.next_reads", "NextItem"),
+    "NextReason": ("cruxible_client.contracts.next_reads", "NextReason"),
     "NextRebuildResult": ("cruxible_client.contracts._root", "NextRebuildResult"),
-    "NextRefusalCode": ("cruxible_client.contracts._root", "NextRefusalCode"),
-    "NextRepair": ("cruxible_client.contracts._root", "NextRepair"),
-    "NextRepairGate": ("cruxible_client.contracts._root", "NextRepairGate"),
-    "NextRepairOperand": ("cruxible_client.contracts._root", "NextRepairOperand"),
-    "NextRepairOperation": ("cruxible_client.contracts._root", "NextRepairOperation"),
-    "NextRepairRequirement": ("cruxible_client.contracts._root", "NextRepairRequirement"),
-    "NextResult": ("cruxible_client.contracts._root", "NextResult"),
-    "NextSeverity": ("cruxible_client.contracts._root", "NextSeverity"),
-    "NextStatus": ("cruxible_client.contracts._root", "NextStatus"),
+    "NextRefusalCode": ("cruxible_client.contracts.next_reads", "NextRefusalCode"),
+    "NextRepair": ("cruxible_client.contracts.next_reads", "NextRepair"),
+    "NextRepairGate": ("cruxible_client.contracts.next_reads", "NextRepairGate"),
+    "NextRepairOperand": ("cruxible_client.contracts.next_reads", "NextRepairOperand"),
+    "NextRepairOperation": ("cruxible_client.contracts.next_reads", "NextRepairOperation"),
+    "NextRepairRequirement": ("cruxible_client.contracts.next_reads", "NextRepairRequirement"),
+    "NextResult": ("cruxible_client.contracts.next_reads", "NextResult"),
+    "NextSeverity": ("cruxible_client.contracts.next_reads", "NextSeverity"),
+    "NextStatus": ("cruxible_client.contracts.next_reads", "NextStatus"),
     "ORIENT_DEFAULT_LIMIT": ("cruxible_client.contracts._read_limits", "ORIENT_DEFAULT_LIMIT"),
     "ORIENT_MAX_LIMIT": ("cruxible_client.contracts._read_limits", "ORIENT_MAX_LIMIT"),
     "ObservationSettlementEvidence": (
@@ -1242,7 +1218,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "PredictionPresenceRule": ("cruxible_client.contracts.predictions", "PredictionPresenceRule"),
     "PredictionThresholdRule": ("cruxible_client.contracts.predictions", "PredictionThresholdRule"),
     "PreflightCertificate": ("cruxible_client.contracts.authoring.models", "PreflightCertificate"),
-    "PriorRefusalCoverage": ("cruxible_client.contracts.refusal_receipts", "PriorRefusalCoverage"),
+    "PriorRefusalCoverage": ("cruxible_client.contracts.next_reads", "PriorRefusalCoverage"),
     "PriorRefusalReceipt": ("cruxible_client.contracts.refusal_receipts", "PriorRefusalReceipt"),
     "ProcedureChildInvocation": (
         "cruxible_client.contracts.procedures.results",
@@ -1343,8 +1319,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "ProposalApprovalResult": ("cruxible_client.contracts._root", "ProposalApprovalResult"),
     "ProposalInspection": ("cruxible_client.contracts._root", "ProposalInspection"),
     "ProposalItemReason": ("cruxible_client.contracts.proposal_models", "ProposalItemReason"),
-    "ProposalList": ("cruxible_client.contracts._root", "ProposalList"),
-    "ProposalListEntry": ("cruxible_client.contracts._root", "ProposalListEntry"),
+    "ProposalList": ("cruxible_client.contracts.proposal_list", "ProposalList"),
+    "ProposalListEntry": ("cruxible_client.contracts.proposal_list", "ProposalListEntry"),
     "ProposalReadmitResult": ("cruxible_client.contracts._root", "ProposalReadmitResult"),
     "ProposalRecompiled": ("cruxible_client.contracts.recompilation", "ProposalRecompiled"),
     "ProposalRejectResult": ("cruxible_client.contracts._root", "ProposalRejectResult"),
@@ -1438,7 +1414,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "ResolutionContract": ("cruxible_client.contracts.resolution_contracts", "ResolutionContract"),
     "ResolutionContractInput": ("cruxible_client.contracts.predictions", "ResolutionContractInput"),
     "ResolutionContractReference": (
-        "cruxible_client.contracts.resolution_contracts",
+        "cruxible_client.contracts.resolution_contract_ref",
         "ResolutionContractReference",
     ),
     "ResolutionContractsRequest": (
@@ -1520,7 +1496,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "cruxible_client.contracts.workspace_file",
         "WorkspaceFileSourceRequestV2",
     ),
-    "WorkspaceFloorStatus": ("cruxible_client.contracts._root", "WorkspaceFloorStatus"),
+    "WorkspaceFloorStatus": ("cruxible_client.contracts.projection", "WorkspaceFloorStatus"),
     "WorkspaceFloorWriteResult": ("cruxible_client.contracts._root", "WorkspaceFloorWriteResult"),
     "canonical_json": ("cruxible_client.contracts.primitives", "canonical_json"),
     "is_observation_only_claim_type": (

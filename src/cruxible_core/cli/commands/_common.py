@@ -158,6 +158,8 @@ def pop_probed_version(
         obj.pop("_probed_version", None)
         obj.pop("_probed_version_transport", None)
         return payload
+    if "cruxible_core.mcp.daemon" not in sys.modules:
+        return None
     from cruxible_core.mcp import daemon
 
     return daemon.consume_probed_version(server_url=server_url, server_socket=server_socket)
@@ -186,6 +188,17 @@ def ensure_cli_daemon() -> bool:
     if obj.get("_daemon_ensured"):
         return bool(socket)
     obj["_daemon_ensured"] = True
+    if autostart_disabled():
+        return bool(socket)
+    if socket:
+        from cruxible_client.contracts.workspace_layout import daemon_state_root
+
+        try:
+            default = daemon_state_root(os.environ) / "run" / "daemon.sock"
+        except (OSError, ValueError):
+            default = None
+        if default is not None and not _same_socket(str(socket), default):
+            return True
     from cruxible_core.errors import CoreError
     from cruxible_core.mcp import daemon
     from cruxible_core.server.config import get_server_state_root
@@ -197,8 +210,6 @@ def ensure_cli_daemon() -> bool:
     default = daemon.default_socket_path(state_root)
     if socket and not _same_socket(str(socket), default):
         return True
-    if autostart_disabled():
-        return bool(socket)
     if socket:
         if obj.get("target_transport_source") == "state_root":
             cached = daemon.consume_probed_version(server_socket=str(socket))
