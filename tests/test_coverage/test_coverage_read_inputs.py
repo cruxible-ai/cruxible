@@ -142,7 +142,17 @@ def test_service_reuses_captures_and_matches_projection_route(
     )
     with monkeypatch.context() as scoped:
         scoped.setattr(instance, "tree_at", forbidden)
-        actual = coverage.service_resolve_playbill_coverage(instance, **arguments)
+        scoped_actual = coverage.service_resolve_playbill_coverage(instance, **arguments)
+    # Default served resolve scopes to observed sources (O(observed), not all Captures).
+    assert parsed == 1
+    assert scoped_actual.spans
+
+    parsed = 0
+    with monkeypatch.context() as scoped:
+        scoped.setattr(instance, "tree_at", forbidden)
+        actual = coverage.service_resolve_playbill_coverage(
+            instance, **arguments, only_observed_sources=False
+        )
     assert parsed == capture_count
 
     def projected_inputs(instance, *, at, access=None):  # type: ignore[no-untyped-def]
@@ -150,7 +160,12 @@ def test_service_reuses_captures_and_matches_projection_route(
         return index, coverage._capture_envelopes(instance, index=index)
 
     monkeypatch.setattr(coverage, "_accepted_evidence_inputs_v2", projected_inputs)
-    assert coverage.service_resolve_playbill_coverage(instance, **arguments) == actual
+    assert (
+        coverage.service_resolve_playbill_coverage(
+            instance, **arguments, only_observed_sources=False
+        )
+        == actual
+    )
 
 
 def test_subsequent_reads_recheck_source_bytes_and_capture_cas(tmp_path: Path) -> None:
@@ -420,9 +435,9 @@ def test_scoped_coverage_rows_scales_linearly_across_many_digests_on_one_source(
     cap_q_10, tot_q_10, vm_10, count_10 = _measure_groups(10)
     cap_q_100, tot_q_100, vm_100, count_100 = _measure_groups(100)
     assert count_10 == 10 and count_100 == 100
-    # Captures table must be queried ONCE regardless of digest group count!
+    # Captures and citation_uses are each queried in one batched pass regardless of group count.
     assert cap_q_10 == 1 and cap_q_100 == 1
-    assert tot_q_10 == 11 and tot_q_100 == 101
+    assert tot_q_10 == 2 and tot_q_100 == 2
     # 10x more digest groups must scale linearly in SQLite VM steps (ratio < 15x,
     # never the ~59x quadratic blowup from per-group rescans).
     assert vm_10 > 0

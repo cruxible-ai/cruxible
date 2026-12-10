@@ -3316,7 +3316,7 @@ def playbill_resolve_coverage(
     at: AcceptedCoordinate | None = None,
     budget: CoverageCardBudget | None = None,
     scan_budget: CoverageScanBudget | None = None,
-    only_observed_sources: bool = False,
+    only_observed_sources: bool = True,
 ) -> contracts.CoverageResult:
     """Resolve one batch of working-set observations into the current coverage result.
 

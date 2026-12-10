@@ -371,9 +371,11 @@ def test_cli_delivers_coverage_for_a_governed_working_file_and_drops_it_on_edit(
     assert edited["spans"][0]["cards"] == []
     assert edited["spans"][0]["absence_is_factual"] is True
     assert edited["health"] == "complete"
-    # The manifest epoch advanced because the observation moved, not because a
-    # second call was made.
-    assert edited["epoch"] == payload["epoch"] + 1
+    # Default served resolve is scoped (only_observed_sources=True) and builds
+    # its freshness manifest in memory without advancing the full-instance
+    # on-disk manifest epoch; its manifest digest still reflects the moved bytes.
+    assert edited["epoch"] == 0
+    assert edited["manifest_digest"] != payload["manifest_digest"]
 
     # An ungoverned span is summarized once and never annotated per line.
     edited_lines = edited_human.strip().splitlines()

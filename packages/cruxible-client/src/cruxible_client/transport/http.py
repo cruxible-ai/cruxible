@@ -2461,7 +2461,7 @@ class CruxibleClient:
         at: contracts.AcceptedCoordinate | Mapping[str, Any] | None = None,
         budget: Mapping[str, Any] | None = None,
         scan_budget: Mapping[str, Any] | None = None,
-        only_observed_sources: bool = False,
+        only_observed_sources: bool = True,
     ) -> contracts.CoverageResult:
         """Resolve coverage for a batch of already-observed working sources.
 
@@ -2474,13 +2474,12 @@ class CruxibleClient:
         payload: dict[str, Any] = {
             "at": self._coordinate_body(at),
             "observations": [dict(item) for item in observations],
+            "only_observed_sources": bool(only_observed_sources),
         }
         if budget is not None:
             payload["budget"] = dict(budget)
         if scan_budget is not None:
             payload["scan_budget"] = dict(scan_budget)
-        if only_observed_sources:
-            payload["only_observed_sources"] = True
         response = self._client.post(
             f"/api/v1/{instance_id}/coverage/resolve",
             json=payload,

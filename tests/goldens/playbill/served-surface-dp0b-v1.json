@@ -2,8 +2,8 @@
   "format": "playbill-served-surface-v1",
   "succession": {
     "ratified_by": "maintainer",
-    "register_entry": "dd-073-b2-succession-symmetry-and-papercuts",
-    "surface_digest": "sha256:e6f3fe836070b81723e1bc9e0e28e04cea65010cc45099782dbcc1c39b1ed9e6"
+    "register_entry": "dd-073-b3-latency-storage-and-law-bounds",
+    "surface_digest": "sha256:0dc48f9e9546365ec06698d0d73300d5c892c7361988dd11f4b50a6f3a605cad"
   },
   "surface": {
     "cli_leaves": [
@@ -1360,7 +1360,7 @@
         "method": "POST",
         "path": "/api/v1/{instance_id}/coverage/resolve",
         "request_model": "cruxible_core.server.playbill_request_models.ResolveCoverageRequest",
-        "request_schema_digest": "sha256:1434a23d575608fc9ea866fdf42633b7d2f285bda683aec810bbbd56a7c8b3b0",
+        "request_schema_digest": "sha256:7a1a0cc99073a8a543e4653968039f6ee3b32f91b65dd8ff9968d7a360d02a03",
         "response_model": "cruxible_client.contracts.CoverageResult",
         "response_schema_digest": "sha256:6149ff65aa4ebe6ee11c0e12e8286d8238a0d9b463abf51b89207d382105e025"
       },
