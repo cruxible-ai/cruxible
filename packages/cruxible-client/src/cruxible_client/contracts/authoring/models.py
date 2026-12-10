@@ -1304,8 +1304,10 @@ class ProcedureMandateAuthoringPayload(_StrictAuthoringModel):
         "cruxible-procedure-mandate-authoring-payload-v3"
     )
     name: str
-    line_name: str
-    grants: Literal["propose", "settle"]
+    line_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    grants: Literal["propose", "settle"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     #: Omitted with ``scope: observations``: lowering reaches ``claims``.
     namespace: tuple[str, ...] = ()
     valid_from: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -1328,6 +1330,14 @@ class ProcedureMandateAuthoringPayload(_StrictAuthoringModel):
 
     @model_validator(mode="after")
     def _validity(self) -> ProcedureMandateAuthoringPayload:
+        if self.retire:
+            return self
+        if self.line_name is None:
+            raise ValueError("procedure_mandate requires line_name unless retire=True")
+        if self.grants is None:
+            raise ValueError(
+                "procedure_mandate requires grants ('propose' or 'settle') unless retire=True"
+            )
         problem = mandate_validity_problem(self.valid_from, self.expires_at, self.expires)
         if problem is not None:
             raise ValueError(problem)

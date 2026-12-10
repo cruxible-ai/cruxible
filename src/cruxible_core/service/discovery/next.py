@@ -6662,18 +6662,23 @@ def _mandate_items(
 ) -> tuple[PlaybillNextItemV1, ...]:
     """Live ProcedureMandates whose validity window closes within the lead time.
 
-    A mandate is the standing authority a Procedure's terminals run under, and
-    nothing renews it: once `expires_at` passes every run it covers refuses as
-    `procedure_mandate_expired`. A suspended mandate authorizes nothing already,
-    so its lapse changes nothing and is not reported. ``expiring`` names them
-    from the next worker's expiry index, at the head; without it the projection
-    is read.
+    A mandate is the standing authority a Procedure's terminals run under: once
+    `expires_at` passes every run it covers refuses as `procedure_mandate_expired`,
+    so an expiring mandate should be renewed in place or retired. Lead time is
+    clamped to `min(expiring_within, ttl / 4)` (matching `_expiring_lead` for
+    evidence) so short-lived grants do not warn right after creation. A suspended
+    mandate authorizes nothing already, so its lapse changes nothing and is not
+    reported. ``expiring`` names candidates from the next worker's expiry index,
+    at the head; without it the projection is read.
     """
+
+    from cruxible_core.service.discovery.operational import mandate_expiring_lead
 
     if not access_profile.permits("instance"):
         return ()
     start = utc_microseconds(evaluation_time)
     assert start is not None
+    within = timedelta(microseconds=expiring_within.microseconds)
     items: list[PlaybillNextItemV1] = []
     with instance.bind_accepted_projection(coordinate) as projection:
         if expiring is None:
@@ -6699,7 +6704,10 @@ def _mandate_items(
                     f"{NextAcceptedStateInvalid.code}: accepted ProcedureMandate "
                     f"{identity} has no valid source"
                 )
-            if isinstance(mandate, ProcedureMandate) and mandate.suspended:
+            if mandate.suspended:
+                continue
+            lead = mandate_expiring_lead(mandate, within=within)
+            if evaluation_time < mandate.expires_at - lead:
                 continue
             items.append(
                 _item(
@@ -6710,19 +6718,18 @@ def _mandate_items(
                     detail={
                         "mandate_digest": digest,
                         "line_identity": line_identity,
-                        "grants": (
-                            mandate.grants if isinstance(mandate, ProcedureMandate) else None
-                        ),
+                        "grants": mandate.grants,
                         "valid_from": format_datetime(mandate.valid_from),
                         "expires_at": format_datetime(mandate.expires_at),
                     },
                     repair=PlaybillNextRepairV1(
                         operation="cruxible.authoring.example",
                         target=identity,
-                        required_change="author_a_successor_mandate_or_retire_it",
+                        required_change="renew_or_retire_mandate",
                         arguments={
                             "example": "procedure-mandate",
                             "mandate_name": mandate.identity.name,
+                            "line": mandate.line.target.name,
                         },
                     ),
                 )

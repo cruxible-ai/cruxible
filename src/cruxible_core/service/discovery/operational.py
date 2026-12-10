@@ -1182,6 +1182,21 @@ def prediction_rows(
 # -- mandates ----------------------------------------------------------------------------
 
 
+def mandate_expiring_lead(
+    mandate: ProcedureMandate,
+    *,
+    within: timedelta = MANDATE_EXPIRING_WITHIN,
+) -> timedelta:
+    """Lead time before ``mandate.expires_at`` that warns ``expiring``: at most ttl / 4.
+
+    Clamps ``within`` (default 7 days) to a quarter of the mandate's validity
+    window so short-lived mandates (e.g. 1-hour or 1-day grants) do not warn
+    immediately after creation.
+    """
+
+    return min(within, (mandate.expires_at - mandate.valid_from) / 4)
+
+
 def mandate_state(mandate: ProcedureMandate, *, now: datetime) -> MandateState:
     if mandate.lifecycle.state == "retired":
         return "retired"
@@ -1191,7 +1206,7 @@ def mandate_state(mandate: ProcedureMandate, *, now: datetime) -> MandateState:
         return "not_yet_valid"
     if now >= mandate.expires_at:
         return "expired"
-    if mandate.expires_at <= now + MANDATE_EXPIRING_WITHIN:
+    if mandate.expires_at <= now + mandate_expiring_lead(mandate):
         return "expiring"
     return "active"
 
@@ -1313,6 +1328,7 @@ __all__ = [
     "live_view",
     "lines_with_digest",
     "mandate_card",
+    "mandate_expiring_lead",
     "mandate_rows",
     "mandate_state",
     "may_see_arming",

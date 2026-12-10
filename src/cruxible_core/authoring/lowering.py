@@ -4811,6 +4811,84 @@ def _render_procedure_mandate_member(
     intent_time: datetime,
     resolve: Callable[[str, str], str] | None = None,
 ) -> tuple[str, bytes, str]:
+    path = procedure_mandate_path(payload.name)
+    previous_content = tree.get(path)
+    predecessor_digest = None
+    previous = None
+    if previous_content is not None:
+        previous = parse_procedure_mandate_any(previous_content, path=path)
+        predecessor_digest = procedure_mandate_digest(previous).tagged
+    if payload.retire:
+        if previous is None:
+            _refuse(
+                "cruxible.authoring.procedure_mandate_missing",
+                "name",
+                "Retiring a ProcedureMandate requires its accepted or same-ChangeSet predecessor.",
+                repair_kind="replace_mandate_name",
+                repair_description="Name an existing ProcedureMandate to retire.",
+            )
+        if previous.lifecycle.state == "retired":
+            assert previous_content is not None
+            return path, previous_content, procedure_mandate_digest(previous).tagged
+        line_name = payload.line_name or previous.line.target.name
+        line_target_path = line_spec_path(line_name)
+        line_content = tree.get(line_target_path)
+        if line_content is not None:
+            granted_line = parse_line_spec(line_content, path=line_target_path)
+            line_pin = ArtifactPin(
+                role="line",
+                target=granted_line.identity,
+                artifact_digest=line_spec_digest(granted_line).tagged,
+            )
+        else:
+            line_pin = previous.line
+        retired_scope: list[MandateClaimScope] = []
+        for prev_scope_item in previous.scope:
+            ct_path = claim_type_path(prev_scope_item.claim_type.target.name)
+            ct_content = tree.get(ct_path)
+            if ct_content is not None:
+                ct = parse_claim_type(ct_content, path=ct_path)
+                retired_scope.append(
+                    prev_scope_item.model_copy(
+                        update={
+                            "claim_type": ArtifactPin(
+                                role="claim-type",
+                                target=ct.identity,
+                                artifact_digest=claim_type_digest(ct).tagged,
+                            )
+                        }
+                    )
+                )
+            else:
+                retired_scope.append(prev_scope_item)
+        retired_condition = previous.condition
+        if retired_condition is not None:
+            q_path = query_definition_path(retired_condition.query.target.name)
+            q_content = tree.get(q_path)
+            if q_content is not None:
+                q_def = parse_query_definition(q_content, path=q_path)
+                retired_condition = retired_condition.model_copy(
+                    update={
+                        "query": ArtifactPin(
+                            role="condition-query",
+                            target=q_def.identity,
+                            artifact_digest=query_definition_digest(q_def).tagged,
+                        )
+                    }
+                )
+        retired = previous.model_copy(
+            update={
+                "line": line_pin,
+                "scope": tuple(retired_scope),
+                "condition": retired_condition,
+                "lifecycle": ArtifactLifecycle(
+                    state="retired",
+                    predecessor_digest=predecessor_digest,
+                ),
+            }
+        )
+        return path, render_procedure_mandate(retired), procedure_mandate_digest(retired).tagged
+    assert payload.line_name is not None and payload.grants is not None
     if payload.grants == "propose":
         # A propose grant lets a run propose; review decides. Settle-only
         # fields are refused by name here rather than as a raw model dump.
@@ -4849,13 +4927,6 @@ def _render_procedure_mandate_member(
             repair_description="Use a Line name present at the authoring coordinate.",
         )
     granted_line = parse_line_spec(target_content, path=target_path)
-    path = procedure_mandate_path(payload.name)
-    previous_content = tree.get(path)
-    predecessor_digest = None
-    previous = None
-    if previous_content is not None:
-        previous = parse_procedure_mandate_any(previous_content, path=path)
-        predecessor_digest = procedure_mandate_digest(previous).tagged
     namespace = payload.namespace
     scope: list[MandateClaimScope] = []
     if payload.scope == "observations":

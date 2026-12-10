@@ -3973,6 +3973,39 @@ def _expected_pipeline_coordinate(pipe: PipelineDraft) -> AcceptedCoordinate:
     return pipe._coordinate
 
 
+def _resolve_allow_create(
+    pipe: PipelineDraft,
+    allow_create: bool | Sequence[str | type[Subject]],
+) -> tuple[str, ...]:
+    """Normalize ``allow_create=`` for ``tx.stage()`` / ``compile_pipeline_definitions()``."""
+    from cruxible_client.authoring.schema import Subject
+
+    if isinstance(allow_create, bool):
+        if not allow_create:
+            return ()
+        return tuple(
+            sorted(
+                {target.subject_kind for _rs, target in pipe.outputs if target.create != "never"}
+            )
+        )
+    if isinstance(allow_create, str):
+        return (allow_create,)
+    if isinstance(allow_create, type) and issubclass(allow_create, Subject):
+        return (allow_create.subject_kind(),)
+    kinds: list[str] = []
+    for entry in allow_create:
+        if isinstance(entry, type) and issubclass(entry, Subject):
+            kinds.append(entry.subject_kind())
+        elif isinstance(entry, str):
+            kinds.append(entry)
+        else:
+            raise TypeError(
+                "allow_create= expects bool, Subject subclass, kind string, or sequence thereof; "
+                f"got {type(entry).__name__}"
+            )
+    return tuple(sorted(set(kinds)))
+
+
 def compile_pipeline_definitions(
     cx: Cruxible,
     pipe: PipelineDraft,
@@ -3982,6 +4015,7 @@ def compile_pipeline_definitions(
     operation: str | None = None,
     parameters: Mapping[str, Any] | None = None,
     mandate: PipelineMandateMode | None = None,
+    allow_create: bool | Sequence[str | type[Subject]] | None = None,
     expires: str | timedelta | datetime | None = None,
     expires_at: datetime | None = None,
     schedule: AuthoringTriggerSchedule | None = None,
@@ -4014,15 +4048,22 @@ def compile_pipeline_definitions(
             "(pass a duration string or timedelta via expires= instead)."
         )
     if mandate == "none" and (
-        expires is not None or expires_at is not None or mandate_name is not None
+        allow_create is not None
+        or expires is not None
+        or expires_at is not None
+        or mandate_name is not None
     ):
         raise PipelineError(
-            "mandate='none' cannot be combined with expires=, expires_at=, or mandate_name=."
+            "mandate='none' cannot be combined with allow_create=, expires=, expires_at=, "
+            "or mandate_name=."
         )
 
     eff_mandate: PipelineMandateMode = "settle" if mandate is None else mandate
     explicit_expires: str | timedelta | datetime | None = (
         expires if expires is not None else expires_at
+    )
+    resolved_allow_create = (
+        None if allow_create is None else _resolve_allow_create(pipe, allow_create)
     )
     eff_line_name = line_name or pipe.name
     eff_mandate_name = mandate_name or f"{eff_line_name}.mandate"
@@ -4038,6 +4079,7 @@ def compile_pipeline_definitions(
         or line_name is not None
         or parameters is not None
         or mandate is not None
+        or resolved_allow_create is not None
         or explicit_expires is not None
         or mandate_name is not None
         or trigger_name is not None
@@ -4088,6 +4130,7 @@ def compile_pipeline_definitions(
                     or schedule is not None
                     or mandate_name is not None
                     or mandate is not None
+                    or resolved_allow_create is not None
                     or explicit_expires is not None
                     or bool(eff_bindings)
                     or findings is not None
@@ -4095,8 +4138,8 @@ def compile_pipeline_definitions(
                     raise PipelineError(
                         f"Pipeline {pipe.name!r} has multiple carried lines "
                         f"({', '.join(affected_names)}); pass line_name= to target one Line "
-                        "for bindings=, provider=, parameters=, mandate=, expires=, expires_at=, "
-                        "schedule=, mandate_name=, or findings=."
+                        "for bindings=, provider=, parameters=, mandate=, allow_create=, "
+                        "expires=, expires_at=, schedule=, mandate_name=, or findings=."
                     )
                 override_lines = set(affected_names)
 
@@ -4161,12 +4204,6 @@ def compile_pipeline_definitions(
                         ProcedureMandateInput(
                             kind="procedure_mandate",
                             name=m_summary.name,
-                            line_name=m_summary.line,
-                            grants="propose",
-                            namespace=_propose_namespace_for_demoted(m_spec),
-                            valid_from=m_spec.valid_from,
-                            expires_at=m_spec.expires_at,
-                            suspended=m_spec.suspended,
                             retire=True,
                         )
                     )
@@ -4180,6 +4217,10 @@ def compile_pipeline_definitions(
                         renewed = succ._renewed_settle_mandate_input(
                             m_summary.name, m_summary.line, m_spec
                         )
+                        if resolved_allow_create is not None:
+                            renewed = renewed.model_copy(
+                                update={"subject_creation": resolved_allow_create}
+                            )
                     else:
                         # Untargeted sibling Line: carry its existing non-extended window verbatim
                         # without silently inventing P30D or copying a fresh duration span.
@@ -4200,6 +4241,15 @@ def compile_pipeline_definitions(
                         )
                     members.append(renewed)
                 else:
+                    propose_ns = (
+                        tuple(
+                            dict.fromkeys(
+                                ["claims", *(f"subjects/{k}" for k in resolved_allow_create)]
+                            )
+                        )
+                        if is_target_mandate and resolved_allow_create is not None
+                        else _propose_namespace_for_demoted(m_spec)
+                    )
                     if is_target_mandate and explicit_expires is not None:
                         expires_str, expires_dt = _format_expires(explicit_expires)
                         members.append(
@@ -4208,7 +4258,7 @@ def compile_pipeline_definitions(
                                 name=m_summary.name,
                                 line_name=m_summary.line,
                                 grants="propose",
-                                namespace=_propose_namespace_for_demoted(m_spec),
+                                namespace=propose_ns,
                                 expires=expires_str,
                                 expires_at=expires_dt,
                                 valid_from=None,
@@ -4222,7 +4272,7 @@ def compile_pipeline_definitions(
                                 name=m_summary.name,
                                 line_name=m_summary.line,
                                 grants="propose",
-                                namespace=_propose_namespace_for_demoted(m_spec),
+                                namespace=propose_ns,
                                 valid_from=m_spec.valid_from,
                                 expires_at=m_spec.expires_at,
                                 suspended=m_spec.suspended,
@@ -4264,13 +4314,17 @@ def compile_pipeline_definitions(
         if eff_mandate != "none":
             create_expires = "P30D" if explicit_expires is None else explicit_expires
             expires_str, expires_dt = _format_expires(create_expires)
-            create_kinds = tuple(
-                sorted(
-                    {
-                        target.subject_kind
-                        for _rs, target in pipe.outputs
-                        if target.create == "if_absent"
-                    }
+            create_kinds = (
+                resolved_allow_create
+                if resolved_allow_create is not None
+                else tuple(
+                    sorted(
+                        {
+                            target.subject_kind
+                            for _rs, target in pipe.outputs
+                            if target.create == "if_absent"
+                        }
+                    )
                 )
             )
             if eff_mandate == "propose":

@@ -1273,13 +1273,29 @@ class MandateRenewalDraft:
             )
         return intent
 
-    def submit(self, *, accept: WriteAccept = "never") -> Intent:
-        """Submit the Mandate renewal candidate (defaults to ``accept='never'`` for review)."""
+    def submit(
+        self,
+        *,
+        accept: WriteAccept = "never",
+        raise_on_refusal: bool = True,
+    ) -> Intent:
+        """Submit the Mandate renewal candidate (defaults to ``accept='never'`` for review).
+
+        Fails closed by default (raises ``AuthoringRefusalError`` when preflight
+        refuses); pass ``raise_on_refusal=False`` to return the refused ``Intent``.
+        """
+
+        from cruxible_client.authoring.sdk_types import AuthoringRefusalError
 
         intent = self.prepare()
         if intent.refused:
+            if raise_on_refusal:
+                raise AuthoringRefusalError(intent)
             return intent
-        return intent.submit(accept=accept)
+        submitted = intent.submit(accept=accept)
+        if raise_on_refusal and submitted.refused:
+            raise AuthoringRefusalError(submitted)
+        return submitted
 
 
 __all__ = [

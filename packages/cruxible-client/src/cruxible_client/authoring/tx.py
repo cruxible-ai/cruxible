@@ -1678,6 +1678,7 @@ class Tx:
         operation: str | None = None,
         parameters: Mapping[str, Any] | None = None,
         mandate: Literal["settle", "propose", "none"] | None = None,
+        allow_create: bool | Sequence[str | type[Subject]] | None = None,
         expires: Any = None,
         expires_at: Any = None,
         schedule: Any = None,
@@ -1704,6 +1705,7 @@ class Tx:
             operation=operation,
             parameters=parameters,
             mandate=mandate,
+            allow_create=allow_create,
             expires=expires,
             expires_at=expires_at,
             schedule=schedule,
@@ -1724,6 +1726,111 @@ class Tx:
         if name not in self._pipelines:
             self._pipelines.append(name)
         self._staged_pipelines.append((pipeline, _expected_pipeline_coordinate(pipeline)))
+        return self
+
+    def retire_mandate(self, mandate_name: str) -> Tx:
+        """Retire an accepted ``ProcedureMandate`` inside this atomic transaction."""
+        self._ensure_open()
+        from cruxible_client.contracts.authoring.inputs import ProcedureMandateInput
+
+        clean_name = mandate_name.removeprefix("ProcedureMandate:").removeprefix("Mandate:")
+        self._definitions.append(
+            ProcedureMandateInput(
+                kind="procedure_mandate",
+                name=clean_name,
+                retire=True,
+            )
+        )
+        return self
+
+    def renew_mandate(
+        self,
+        mandate_name: str,
+        *,
+        line_name: str | None = None,
+        preserve_scope: bool = True,
+        expires: Any = None,
+        expires_at: Any = None,
+        valid_from: Any = None,
+        grants: Literal["propose", "settle"] | None = None,
+        subject_creation: Sequence[str] | None = None,
+        allow_create: bool | Sequence[str | type[Subject]] | None = None,
+        subjects: Literal["expected"] | None = None,
+        suspended: bool | None = None,
+    ) -> Tx:
+        """Renew an accepted ``ProcedureMandate`` in place inside this atomic transaction.
+
+        Requires explicit ``expires=`` or ``expires_at=`` (no silent default or span copy).
+        When ``line_name`` is omitted, resolves the Mandate's current Line automatically.
+        """
+        self._ensure_open()
+        from cruxible_client.authoring.automation import MandateRenewalDraft
+        from cruxible_client.authoring.pipeline import PipelineError
+        from cruxible_client.contracts.procedure_mandates import ProcedureMandate
+
+        if allow_create is not None and subject_creation is not None:
+            raise ValueError(
+                "tx.renew_mandate() accepts either allow_create= or subject_creation=, not both"
+            )
+        resolved_sc: Sequence[str] | None = subject_creation
+        if allow_create is not None:
+            if allow_create is True:
+                raise ValueError(
+                    "tx.renew_mandate(allow_create=...) expects False or Subject kind names/"
+                    "classes (not bare True)."
+                )
+            if allow_create is False:
+                resolved_sc = ()
+            elif isinstance(allow_create, str):
+                resolved_sc = (allow_create,)
+            elif isinstance(allow_create, type) and issubclass(allow_create, Subject):
+                resolved_sc = (allow_create.subject_kind(),)
+            else:
+                resolved_sc = tuple(
+                    item.subject_kind()
+                    if isinstance(item, type) and issubclass(item, Subject)
+                    else str(item)
+                    for item in allow_create
+                )
+
+        if expires is None and expires_at is None:
+            raise PipelineError(
+                "Mandate renewal requires an explicit expires= (duration such as 'P30D' or "
+                "timedelta) or expires_at= (UTC datetime); no default validity window or "
+                "previous-span copy is applied."
+            )
+
+        clean_mandate = mandate_name.removeprefix("ProcedureMandate:").removeprefix("Mandate:")
+        resolved_line = None if line_name is None else line_name.removeprefix("Line:")
+        if resolved_line is None:
+            reader = self._cx if self._at is None else self._cx.at(self._at)
+            proof_res = reader._get(f"ProcedureMandate:{clean_mandate}", "proof", None, None)
+            proof = proof_res.proof if isinstance(proof_res.proof, Mapping) else None
+            env = proof.get("envelope") if isinstance(proof, Mapping) else None
+            if not isinstance(env, Mapping):
+                raise PipelineError(
+                    f"ProcedureMandate {clean_mandate!r} is not accepted; pass an accepted "
+                    "Mandate name."
+                )
+            current = ProcedureMandate.model_validate(env)
+            resolved_line = current.line.target.name
+
+        draft = MandateRenewalDraft(
+            self._cx,
+            line_name=resolved_line,
+            mandate_name=clean_mandate,
+            preserve_scope=preserve_scope,
+            expires=expires,
+            expires_at=expires_at,
+            valid_from=valid_from,
+            grants=grants,
+            subject_creation=resolved_sc,
+            subjects=subjects,
+            suspended=suspended,
+            rationale=self._because,
+        )
+        plan = draft._plan()
+        self._definitions.append(plan["mandate_input"])
         return self
 
     def note(

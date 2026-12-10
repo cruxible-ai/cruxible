@@ -407,8 +407,10 @@ class ProcedureMandateInput(_StrictInputModel):
     tag: Literal["cruxible-procedure-mandate-input-v3"] = "cruxible-procedure-mandate-input-v3"
     kind: Literal["procedure_mandate"]
     name: str
-    line_name: str
-    grants: Literal["propose", "settle"]
+    line_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    grants: Literal["propose", "settle"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     namespace: tuple[str, ...] = ()
     valid_from: datetime | None = Field(
         default=None,
@@ -450,6 +452,14 @@ class ProcedureMandateInput(_StrictInputModel):
 
     @model_validator(mode="after")
     def _validity(self) -> ProcedureMandateInput:
+        if self.retire:
+            return self
+        if self.line_name is None:
+            raise ValueError("procedure_mandate requires line_name unless retire=True")
+        if self.grants is None:
+            raise ValueError(
+                "procedure_mandate requires grants ('propose' or 'settle') unless retire=True"
+            )
         problem = mandate_validity_problem(self.valid_from, self.expires_at, self.expires)
         if problem is not None:
             raise ValueError(problem)

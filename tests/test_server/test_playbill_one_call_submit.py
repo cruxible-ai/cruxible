@@ -118,6 +118,8 @@ def test_a_refused_one_call_submit_reports_what_prepare_would(
     playbill_http: tuple[TestClient, str, Path],
     tmp_path: Path,
 ) -> None:
+    from cruxible_client.authoring.sdk_types import AuthoringRefusalError
+
     http, instance_id, _key = playbill_http
     pb, _requests = _playbill(http, instance_id, tmp_path / "world")
     # A Claim whose Subject and ClaimType exist nowhere refuses at preflight.
@@ -126,7 +128,13 @@ def test_a_refused_one_call_submit_reports_what_prepare_would(
     prepared = lone.prepare()
     assert prepared.refused
 
-    refused = lone.submit()
+    with pytest.raises(AuthoringRefusalError) as exc_info:
+        lone.submit()
+    assert exc_info.value.intent.refused
+    assert exc_info.value.diagnostics == prepared.diagnostics
+    assert exc_info.value.error_code == prepared.diagnostics[0].code
+
+    refused = lone.submit(raise_on_refusal=False)
 
     assert refused.refused
     assert refused.diagnostics == prepared.diagnostics

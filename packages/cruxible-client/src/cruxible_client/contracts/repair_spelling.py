@@ -356,6 +356,25 @@ def _sdk_example(example: object, **keywords: object) -> str:
     return _AUTHORING_EXAMPLE_IMPORT + _sdk_call("authoring_example", example, **keywords)
 
 
+def _sdk_authoring_example(values: Mapping[str, object]) -> str:
+    example = values.get("example")
+    line = values.get("line")
+    mandate_name = values.get("mandate_name")
+    if (
+        example == "procedure-mandate"
+        and isinstance(line, str)
+        and line
+        and isinstance(mandate_name, str)
+        and mandate_name
+    ):
+        return (
+            _sdk_call("cx.line", line)
+            + _sdk_call(".renew_mandate", mandate_name, expires=placeholder("EXPIRES"))
+            + ".submit()"
+        )
+    return _sdk_example(_operand(values, "example"), **_given(values, "claim_id", "capture_digest"))
+
+
 def _sdk_call(target: str, *positional: object, **keywords: object) -> str:
     rendered = [_python_literal(value) for value in positional]
     rendered.extend(f"{key}={_python_literal(value)}" for key, value in keywords.items())
@@ -408,7 +427,19 @@ def _sdk_repair_call(
         return _sdk_call("cx.settle", prediction, observation=_OBSERVATION_PLACEHOLDER)
     if operation == "cruxible.authoring.example":
         example = text("example")
-        return None if example is None else _sdk_example(example)
+        if example is None:
+            return None
+        if (
+            example == "procedure-mandate"
+            and (line := text("line"))
+            and (mandate_name := text("mandate_name"))
+        ):
+            return (
+                _sdk_call("cx.line", line)
+                + _sdk_call(".renew_mandate", mandate_name, expires=placeholder("EXPIRES"))
+                + ".submit()"
+            )
+        return _sdk_example(example)
     if operation == "cruxible.authoring.submit":
         # The facade authors a Line as a changeset member; other kinds have
         # their own builders, which no repair names yet.
@@ -927,11 +958,9 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         cli_flags={"claim_id": "--attestation-claim-id", "capture_digest": "--capture-digest"},
         mcp="cruxible_authoring_example",
         mcp_args={"example": "name", "claim_id": "claim_id", "capture_digest": "capture_digest"},
-        sdk=lambda values: _sdk_example(
-            _operand(values, "example"), **_given(values, "claim_id", "capture_digest")
-        ),
+        sdk=_sdk_authoring_example,
         required=("example",),
-        context=frozenset({"mandate_name"}),
+        context=frozenset({"mandate_name", "line"}),
     ),
     "cruxible.authoring.compile": RepairSpelling(
         cli="authoring compile",

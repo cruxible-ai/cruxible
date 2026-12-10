@@ -363,7 +363,7 @@ RUNNABLE_REFUSAL_REPAIRS: Mapping[str, RepairOperation] = {
         operation="cruxible.authoring.example",
         arguments={"example": "subject-kind"},
     ),
-    # Nothing renews a mandate: its successor, or its retirement, is authored.
+    # An expiring mandate must be renewed in place or retired before it lapses.
     "mandate_expiring": RepairOperation(
         operation="cruxible.authoring.example",
         arguments={"example": "procedure-mandate"},

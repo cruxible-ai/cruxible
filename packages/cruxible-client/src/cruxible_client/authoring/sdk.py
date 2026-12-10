@@ -81,6 +81,7 @@ from cruxible_client.authoring.procedures import Sequence as ProcedureSequence
 from cruxible_client.authoring.procedures import procedure_record_constructor
 from cruxible_client.authoring.sdk_types import (
     AccessProfile,
+    AuthoringRefusalError,
     CallSite,
     CapabilityNotServed,
     CaptureRef,
@@ -2536,14 +2537,24 @@ class ChangeSetDraft:
             coordinate=coord,
         )
 
-    def submit(self, *, accept: WriteAccept = "if_allowed") -> Intent:
+    def submit(
+        self,
+        *,
+        accept: WriteAccept = "if_allowed",
+        raise_on_refusal: bool = True,
+    ) -> Intent:
         """Compile and submit the whole changeset as one intent in one request.
 
-        Lands when policy and caller allow; ``accept="never"`` keeps the proposal.
-        Next: ``intent.outcome`` for its coordinate or stop reason.
+        Fails closed by default (raises ``AuthoringRefusalError`` when preflight
+        refuses); pass ``raise_on_refusal=False`` to return the refused ``Intent``
+        instead. Lands when policy and caller allow; ``accept="never"`` keeps the
+        proposal. Next: ``intent.outcome`` for its coordinate or stop reason.
         """
 
-        return self._compiled().submit(accept=accept)
+        intent = self._compiled().submit(accept=accept)
+        if raise_on_refusal and intent.refused:
+            raise AuthoringRefusalError(intent)
+        return intent
 
     def _compiled(self) -> _IntentDraft:
         """Fold every member into exactly one intent draft."""

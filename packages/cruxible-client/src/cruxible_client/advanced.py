@@ -32,6 +32,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "ArtifactIdentity": ("cruxible_client.contracts.artifacts", "ArtifactIdentity"),
     "ArtifactLifecycle": ("cruxible_client.contracts.artifacts", "ArtifactLifecycle"),
     "ArtifactPin": ("cruxible_client.contracts.artifacts", "ArtifactPin"),
+    "AuthoringRefusalError": ("cruxible_client.authoring.sdk_types", "AuthoringRefusalError"),
     "Automation": ("cruxible_client.authoring.automation", "Automation"),
     "AutomationSuccessionDraft": (
         "cruxible_client.authoring.automation",

@@ -4220,11 +4220,12 @@ still waiting on an install that was rejected or withdrawn is shown by `kit
 status` only.
 
 A `mandate_expiring` row is a live, unsuspended ProcedureMandate whose
-`expires_at` falls after the evaluation time and within `--expiring-within`.
-Nothing renews a mandate, so its repair starts a successor from
-`cruxible authoring example procedure-mandate`; a successor
-whose window reaches past the lead time, or the mandate's retirement, closes
-the row.
+`expires_at` falls after the evaluation time and within the clamped lead time
+`min(--expiring-within, ttl / 4)` (so short-lived mandates do not warn right
+after creation). Renew the mandate in place (e.g.
+`cx.line(...).renew_mandate(..., expires=...).submit()`, `tx.renew_mandate(...)`,
+or a successor from `cruxible authoring example procedure-mandate`) so its window
+reaches past the lead time, or retire it, to close the row.
 
 ## duplicates
 

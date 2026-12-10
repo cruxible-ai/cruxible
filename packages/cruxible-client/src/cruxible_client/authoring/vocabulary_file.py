@@ -1544,7 +1544,7 @@ def apply_vocabulary(
     draft = pinned.changes(rationale=planned.change_set.rationale)
     for member in lowered.members:
         draft._member(member, {"kind": "vocabulary_file", "member": member.model_dump(mode="json")})
-    intent = draft.submit(accept=write_accept(accept))
+    intent = draft.submit(accept=write_accept(accept), raise_on_refusal=False)
     preflight = intent._preflight
     plan = planned.plan.model_copy(
         update={
