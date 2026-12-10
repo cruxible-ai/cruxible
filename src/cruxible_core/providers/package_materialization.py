@@ -12,6 +12,7 @@ import json
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -108,6 +109,68 @@ def package_preparation_errors() -> Iterator[None]:
         raise ConfigError("Provider dependency download failed") from exc
     except OSError as exc:
         raise ConfigError("Provider installation files could not be read or written") from exc
+
+
+def _precompile_sealed_venv_bytecode(
+    target: Path,
+    *,
+    interpreter: Path,
+    backend: Any,
+    resolved: Any,
+    root_pin: Any,
+    shared_runtime_dir: Path | None,
+) -> None:
+    """Compile read-only checked-hash ``.pyc`` bytecode inside the staged ``.venv`` and reseal.
+
+    Runs inside private staging before publication and before ``share_provider_files`` so
+    every generated ``.pyc`` is hashed into ``execution-seal.json``, marked read-only, and
+    deduplicated across environments while child processes keep ``PYTHONDONTWRITEBYTECODE=1``.
+    """
+
+    site_packages = backend.find_site_packages(target)
+    compile_script = (
+        "import compileall, py_compile, sys; "
+        "compileall.compile_dir("
+        "sys.argv[1], quiet=1, "
+        "invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH"
+        ")"
+    )
+    subprocess.run(
+        [str(interpreter), "-c", compile_script, str(site_packages)],
+        check=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "PYTHONNOUSERSITE": "1",
+        },
+    )
+    for pyc in site_packages.rglob("*.pyc"):
+        try:
+            st = pyc.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            os.chmod(pyc, stat.S_IMODE(st.st_mode) & ~0o222)
+    existing_seal = backend.parse_execution_seal(target / "execution-seal.json")
+    runtime_pin = getattr(existing_seal, "runtime", None)
+    allow_readonly_hardlinks = any(
+        (entry := target / item.path).exists()
+        and not entry.is_symlink()
+        and entry.lstat().st_nlink > 1
+        for item in existing_seal.files
+    )
+    backend.write_execution_seal(
+        target,
+        resolved,
+        root=root_pin,
+        runtime=runtime_pin,
+        shared_runtime_dir=shared_runtime_dir,
+        allow_readonly_hardlinks=allow_readonly_hardlinks,
+    )
 
 
 @dataclass(frozen=True)
@@ -789,7 +852,16 @@ def prepare_provider_package(
                             distribution=root_pin,
                         )
                     )
-                    # The builder has hashed the newly built files for its seal.
+                    _precompile_sealed_venv_bytecode(
+                        target,
+                        interpreter=builder.interpreter(target),
+                        backend=backend,
+                        resolved=resolved,
+                        root_pin=root_pin,
+                        shared_runtime_dir=shared_runtime_dir,
+                    )
+                    # The builder has hashed the newly built files (including
+                    # pre-compiled read-only .pyc files) for its seal.
                     # Only touch private staging; the cache verifies it before publication.
                     seal = json.loads((target / "execution-seal.json").read_bytes())
                     share_provider_files(

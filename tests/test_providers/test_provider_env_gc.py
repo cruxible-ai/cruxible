@@ -866,3 +866,348 @@ def test_recheck_under_use_lock_prevents_gc_deleting_newly_admitted_env(
     assert env_dir.is_dir()
     assert env_dir not in report.removed_environments
     assert operator is not None
+
+
+def _propose_line_pinning_build(
+    instance: PlaybillInstance,
+    build: NamedProviderBuild,
+    *,
+    line_name: str,
+    suffix: str,
+    activate: bool,
+) -> str:
+    """Create and optionally activate a live Line pinning *build*."""
+
+    from cruxible_client.contracts.artifacts import ArtifactPin
+    from cruxible_client.contracts.procedures.artifacts import procedure_artifact_digest
+    from cruxible_client.contracts.procedures.line_specs import (
+        line_spec_path,
+        render_line_spec,
+    )
+    from cruxible_client.contracts.provider_operations import LineBinding, binding_pin
+    from cruxible_client.contracts.providers import provider_digest
+    from tests.support.lines import line_budgets, line_spec
+    from tests.support.operation_world import contract_files
+    from tests.support.procedures import accepted_procedure, procedure_members
+    from tests.test_integration.test_graph_v4_provider_closure import _accepted_procedure
+
+    head = instance.accepted_coordinate()
+    tree = fork_tree(instance.immutable_tree_at(head.git_oid))
+    tree.update(contract_files())
+    base_proc = _accepted_procedure().procedure
+    proc_name = f"proc-{line_name}"
+    proc = accepted_procedure(
+        base_proc.definition.model_copy(update={"name": proc_name}),
+        activation_policy="drain",
+        bound=False,
+    ).procedure
+    tree.update(procedure_members(proc))
+    line = line_spec(
+        line_name,
+        procedure=ArtifactPin(
+            role="procedure",
+            target=proc.identity,
+            artifact_digest=procedure_artifact_digest(proc).tagged,
+        ),
+        bindings={
+            "compute": LineBinding(
+                build=binding_pin(build.identity, provider_digest(build).tagged),
+                operation=build.operations[0].name,
+            )
+        },
+        budgets=line_budgets(max_capture_bytes=1024, max_items=10, max_provider_calls=2),
+    )
+    tree[line_spec_path(line_name)] = render_line_spec(line)
+    submitted = instance.proposal_service().submit(
+        actor=AuthenticatedActor(actor_id="owner"),
+        request=ProposalAdmissionRequest(
+            target_ref=f"refs/proposals/owner/line-{suffix}",
+            proposed_base_oid=head.git_oid,
+        ),
+        candidate_tree=tree,
+        timestamp=TIMESTAMP,
+    )
+    assert submitted.evaluation.verdict == "candidate", submitted.evaluation.diagnostics
+    proposal_id = submitted.admission.proposal_id
+    if activate:
+        result = service_activate_playbill_proposal(
+            instance, proposal_id=proposal_id, activated_by="owner"
+        )
+        assert result.status == "accepted", result
+    return proposal_id
+
+
+def test_materialization_only_gc_bounds_storage_for_k1_vs_k5_live_builds(tmp_path: Path) -> None:
+    """B3 storage law (``dev.law/provider-raw-locks-storage-dedup``):
+    immutable superseded ``Provider`` ledger records stay ``lifecycle="live"``,
+    post-GC logical bytes stay O(active builds) across K=1 vs K=5 builds, the
+    newest build is retained before ``tx.stage``, and live Line + open Proposal
+    pins retain their pinned builds."""
+
+    from cruxible_core.providers.package_materialization import directory_size_bytes
+
+    def _run_k(sub: Path, k: int) -> tuple[PlaybillInstance, Path, list[tuple[Any, Path, Path]]]:
+        state_root = sub / "state"
+        instance = _init(sub / "inst")
+        operator = _fake_operator(state_root)
+        builds: list[tuple[Any, Path, Path]] = []
+        tags = ("1", "2", "3", "4", "5")
+        for idx in range(k):
+            build, lock_hex, mat_hex, dep = _distinct_build(
+                tag_char=tags[idx], version=f"1.{idx}.0", provider_id="gc-live-only"
+            )
+            _propose_build(instance, build, suffix=f"v{idx}", activate=True)
+            env_dir, inst_dir = _materialize_fake_custody(
+                instance,
+                state_root,
+                build=build,
+                lock_hex=lock_hex,
+                mat_hex=mat_hex,
+                deployment_digest=dep,
+                install_id=f"{idx:064x}",
+                env_payload_bytes=8192,
+                wheel_payload_bytes=4096,
+            )
+            builds.append((build, env_dir, inst_dir))
+        # No builds were retired: all K immutable Provider records stay lifecycle="live".
+        coord = instance.accepted_coordinate()
+        with instance.bind_accepted_projection(coord) as proj:
+            live_count = int(
+                proj.typed.connection.execute(
+                    "SELECT count(*) FROM main.providers "
+                    "WHERE provider_name='gc-live-only' AND lifecycle='live'"
+                ).fetchone()[0]
+            )
+        assert live_count == k
+        # Sweep via automatic settlement-delta GC (head generation just published build K-1).
+        locks, build_names = service._settlement_candidates_from_head_delta(instance)  # noqa: SLF001
+        if k > 1:
+            assert locks and build_names
+        report = service.service_gc_provider_custody(
+            instance,
+            operator=operator,
+            candidate_lock_hashes=locks if k > 1 else None,
+            candidate_build_names=build_names if k > 1 else None,
+        )
+        assert report.skipped_reason is None
+        return instance, state_root, builds
+
+    inst1, state1, builds1 = _run_k(tmp_path / "k1", 1)
+    inst5, state5, builds5 = _run_k(tmp_path / "k5", 5)
+
+    # Newest build (publish-before-stage, no Line yet) is preserved at both K=1 and K=5.
+    assert builds1[-1][1].is_dir() and builds1[-1][2].is_dir()
+    assert builds5[-1][1].is_dir() and builds5[-1][2].is_dir()
+    # All superseded unpinned live builds (0..3) had their materializations swept!
+    for _build, env_dir, inst_dir in builds5[:-1]:
+        assert not env_dir.exists()
+        assert not inst_dir.exists()
+    # Ledger still holds all 5 immutable builds as lifecycle="live" (zero ledger churn).
+    with inst5.bind_accepted_projection(inst5.accepted_coordinate()) as proj:
+        still_live = int(
+            proj.typed.connection.execute(
+                "SELECT count(*) FROM main.providers "
+                "WHERE provider_name='gc-live-only' AND lifecycle='live'"
+            ).fetchone()[0]
+        )
+    assert still_live == 5
+
+    # Post-GC logical bytes are identical for K=1 and K=5 (O(active builds), not O(K)).
+    def _custody_bytes(inst: PlaybillInstance, state_root: Path) -> int:
+        raw_locks = state_root / "provider-environments" / "raw-locks"
+        installs = inst.root / "exhaust" / "provider-installations"
+        return (directory_size_bytes(raw_locks) if raw_locks.exists() else 0) + (
+            directory_size_bytes(installs) if installs.exists() else 0
+        )
+
+    assert _custody_bytes(inst5, state5) == _custody_bytes(inst1, state1)
+
+    # Re-materialize build 0 and build 2 on inst5: pin build 0 with an active Line and
+    # pin build 2 with an open Proposal -> GC retains build 0, build 2, and newest build 4!
+    operator5 = _fake_operator(state5)
+    build0, lock0, mat0, dep0 = _distinct_build(
+        tag_char="1", version="1.0.0", provider_id="gc-live-only"
+    )
+    build2, lock2, mat2, dep2 = _distinct_build(
+        tag_char="3", version="1.2.0", provider_id="gc-live-only"
+    )
+    env0, dir0 = _materialize_fake_custody(
+        inst5,
+        state5,
+        build=build0,
+        lock_hex=lock0,
+        mat_hex=mat0,
+        deployment_digest=dep0,
+        install_id="a" * 64,
+    )
+    env2, dir2 = _materialize_fake_custody(
+        inst5,
+        state5,
+        build=build2,
+        lock_hex=lock2,
+        mat_hex=mat2,
+        deployment_digest=dep2,
+        install_id="b" * 64,
+    )
+    _propose_line_pinning_build(
+        inst5, build0, line_name="pinned-v0", suffix="live-v0", activate=True
+    )
+    open_pid = _propose_line_pinning_build(
+        inst5, build2, line_name="open-v2", suffix="open-v2", activate=False
+    )
+    report_pinned = service.service_gc_provider_custody(inst5, operator=operator5)
+    assert report_pinned.skipped_reason is None
+    assert env0.is_dir() and dir0.is_dir()  # live Line pin
+    assert env2.is_dir() and dir2.is_dir()  # open Proposal Line pin
+    assert builds5[-1][1].is_dir() and builds5[-1][2].is_dir()  # newest head
+
+    # Withdrawing the open Proposal frees build 2's materialization on the next GC pass.
+    service_withdraw_playbill_proposal(
+        inst5,
+        proposal_id=open_pid,
+        actor_id="owner",
+        reason="withdrawn",
+        withdrawn_at=TIMESTAMP,
+        dry_run=False,
+    )
+    report_after = service.service_gc_provider_custody(inst5, operator=operator5)
+    assert report_after.skipped_reason is None
+    assert env0.is_dir() and dir0.is_dir()
+    assert builds5[-1][1].is_dir() and builds5[-1][2].is_dir()
+    assert not env2.exists() and not dir2.exists()
+
+
+def test_precompiled_readonly_pyc_sealed_and_pythondontwritebytecode_preserved(
+    tmp_path: Path,
+) -> None:
+    """B3 startup/seal law: staged ``.venv`` site-packages are pre-compiled to read-only
+    checked-hash ``.pyc`` files included in ``execution-seal.json`` while the child runtime
+    preserves ``PYTHONDONTWRITEBYTECODE=1``."""
+
+    import hashlib
+    import inspect
+    import stat
+    import struct
+    import subprocess
+    import sys
+
+    from cruxible_core.providers import package_materialization as pm
+    from cruxible_core.providers import provider_local_runtime as plr
+
+    # Runtime child spawner MUST retain PYTHONDONTWRITEBYTECODE=1.
+    spawner_source = inspect.getsource(plr._run_child)  # noqa: SLF001
+    assert '"PYTHONDONTWRITEBYTECODE": "1"' in spawner_source
+
+    backends = pytest.importorskip("cruxible_provider_runtime.backends")
+    artifact_mod = pytest.importorskip("cruxible_provider_runtime.artifact")
+    cache_mod = pytest.importorskip("cruxible_provider_runtime.cache")
+    resolution_mod = pytest.importorskip("cruxible_provider_runtime.resolution")
+
+    # Stage a realistic minimal environment tree with a single pure-Python package.
+    cache_root = tmp_path / "cache"
+    cache = cache_mod.MaterializationCache(cache_root)
+    wheel_bytes = b"demo-wheel-bytes"
+    wheel_sha = "sha256:" + hashlib.sha256(wheel_bytes).hexdigest()
+    root_pin = artifact_mod.DistributionPin(
+        name="demo-pkg",
+        version="1.0.0",
+        filename="demo_pkg-1.0.0-py3-none-any.whl",
+        sha256=wheel_sha,
+        index_url="file:///unused",
+        url="file:///unused/demo_pkg-1.0.0-py3-none-any.whl",
+    )
+    import platform
+
+    from packaging.markers import default_environment
+    from packaging.tags import sys_tags
+
+    marker_env = resolution_mod.MarkerEnvironment(
+        id=f"{sys.platform}-{platform.machine().lower()}-cp{sys.version_info.major}{sys.version_info.minor}",
+        markers=default_environment(),
+        tags=tuple(str(tag) for tag in sys_tags()),
+    )
+    resolved = resolution_mod.ResolvedSet(
+        root_name="demo-pkg",
+        marker_environment=marker_env,
+        distributions=(
+            resolution_mod.ResolvedDistribution(
+                name="demo-pkg",
+                version="1.0.0",
+                kind="wheel",
+                filename="demo_pkg-1.0.0-py3-none-any.whl",
+                artifact_id=wheel_sha,
+                url=root_pin.url,
+            ),
+        ),
+    )
+    mat_digest = backends.materialization_digest(resolved, distribution_sha256=root_pin.sha256)
+
+    def _build(target: Path) -> None:
+        (target / "uv.lock").write_bytes(b"version = 1\n")
+        (target / "artifact").mkdir(parents=True)
+        (target / "artifact" / root_pin.filename).write_bytes(wheel_bytes)
+        py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        site_packages = target / ".venv" / "lib" / py_ver / "site-packages"
+        pkg_dir = site_packages / "demo_pkg"
+        pkg_dir.mkdir(parents=True)
+        (pkg_dir / "__init__.py").write_text("VALUE = 42\n", encoding="utf-8")
+        dist_info = site_packages / "demo_pkg-1.0.0.dist-info"
+        dist_info.mkdir(parents=True)
+        (dist_info / "METADATA").write_text(
+            "Metadata-Version: 2.1\nName: demo-pkg\nVersion: 1.0.0\n", encoding="utf-8"
+        )
+        # Write initial pre-compile execution-seal.json (as UvSyncBuilder.build does),
+        # then run B3's bytecode pre-compilation + read-only chmod + reseal helper.
+        backends.write_execution_seal(
+            target, resolved, root=root_pin, runtime=None, shared_runtime_dir=None
+        )
+        pm._precompile_sealed_venv_bytecode(  # noqa: SLF001
+            target,
+            interpreter=Path(sys.executable),
+            backend=backends,
+            resolved=resolved,
+            root_pin=root_pin,
+            shared_runtime_dir=None,
+        )
+
+    env_path = cache.get_or_materialize(mat_digest, _build)
+    # Cache verification succeeds over the sealed tree containing the .pyc files!
+    assert cache.verify(mat_digest) == env_path
+
+    pycs = list(env_path.rglob("*.pyc"))
+    assert len(pycs) >= 1
+    seal = json.loads((env_path / "execution-seal.json").read_bytes())
+    sealed_paths = {item["path"]: item["sha256"] for item in seal["files"]}
+    for pyc in pycs:
+        rel = pyc.relative_to(env_path).as_posix()
+        assert rel in sealed_paths, (rel, sealed_paths)
+        assert sealed_paths[rel] == "sha256:" + hashlib.sha256(pyc.read_bytes()).hexdigest()
+        # Every .pyc is read-only (no write bits set).
+        assert (stat.S_IMODE(pyc.lstat().st_mode) & 0o222) == 0, oct(pyc.lstat().st_mode)
+        # PEP 552 checked-hash header (bitfield bit 0 == 1).
+        bitfield = struct.unpack("<I", pyc.read_bytes()[4:8])[0]
+        assert (bitfield & 0x01) == 1, bitfield
+
+    # Importing with PYTHONDONTWRITEBYTECODE=1 loads the pre-compiled .pyc without writing.
+    site_packages = backends.find_site_packages(env_path)
+    before_files = sorted(p.relative_to(env_path).as_posix() for p in env_path.rglob("*"))
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import demo_pkg; print(demo_pkg.VALUE, demo_pkg.__cached__)",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONPATH": str(site_packages),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+    )
+    assert proc.stdout.startswith("42 "), proc.stdout
+    assert ".pyc" in proc.stdout
+    after_files = sorted(p.relative_to(env_path).as_posix() for p in env_path.rglob("*"))
+    assert after_files == before_files
+    assert cache.verify(mat_digest) == env_path

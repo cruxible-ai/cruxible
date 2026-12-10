@@ -1640,20 +1640,22 @@ def _has_active_provider_leases(operator: ProviderRuntimeOperator) -> bool:
 
 
 # Bounded per-process cache of immutable content-addressed CandidateRecord
-# provider member paths. Keyed by ``candidate_digest`` so repeated GC passes
-# skip re-reading or re-parsing non-provider open proposals.
+# provider and pinner (Line/Procedure) member paths. Keyed by ``candidate_digest``
+# so repeated GC passes skip re-reading or re-parsing unrelated open proposals.
 _CANDIDATE_PROVIDER_PATHS_MAX = 1024
 _CANDIDATE_PROVIDER_PATHS_LOCK = threading.Lock()
-_CANDIDATE_PROVIDER_PATHS: OrderedDict[str, tuple[str, ...]] = OrderedDict()
+_CANDIDATE_PROVIDER_PATHS: OrderedDict[str, tuple[tuple[str, ...], tuple[str, ...]]] = OrderedDict()
 
 
-def _open_proposal_provider_paths(evidence: Any, candidate_digest: str) -> tuple[str, ...]:
-    """Return non-delete ``providers/`` member paths for one immutable candidate.
+def _open_proposal_provider_and_pinner_paths(
+    evidence: Any, candidate_digest: str
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return non-delete ``providers/`` and ``lines/``/``procedures/`` paths for one candidate.
 
     Uses the content-addressed digest cache first, then the compact
     ``CandidateReviewSummary`` (which avoids parsing full ``CandidateRecord``
-    models for the common non-provider proposals), and only reads the full
-    candidate when ``providers/`` appears in its member roll.
+    models for unrelated open proposals), and only reads the full candidate
+    when ``providers/``, ``lines/``, or ``procedures/`` appears in its member roll.
     """
 
     with _CANDIDATE_PROVIDER_PATHS_LOCK:
@@ -1662,15 +1664,23 @@ def _open_proposal_provider_paths(evidence: Any, candidate_digest: str) -> tuple
             _CANDIDATE_PROVIDER_PATHS.move_to_end(candidate_digest)
             return cached
     summary = evidence.read_candidate_review_summary_if_present(candidate_digest)
-    if summary is not None and "providers/" not in summary.member_roll:
-        paths: tuple[str, ...] = ()
+    if summary is not None and not any(
+        prefix in summary.member_roll for prefix in ("providers/", "lines/", "procedures/")
+    ):
+        paths: tuple[tuple[str, ...], tuple[str, ...]] = ((), ())
     else:
         record = evidence.read_candidate(candidate_digest)
-        paths = tuple(
+        provider_paths = tuple(
             member.path
             for member in record.members
             if member.path.startswith("providers/") and member.disposition != "delete"
         )
+        pinner_paths = tuple(
+            member.path
+            for member in record.members
+            if member.path.startswith(("lines/", "procedures/")) and member.disposition != "delete"
+        )
+        paths = (provider_paths, pinner_paths)
     with _CANDIDATE_PROVIDER_PATHS_LOCK:
         _CANDIDATE_PROVIDER_PATHS[candidate_digest] = paths
         _CANDIDATE_PROVIDER_PATHS.move_to_end(candidate_digest)
@@ -1679,9 +1689,44 @@ def _open_proposal_provider_paths(evidence: Any, candidate_digest: str) -> tuple
     return paths
 
 
-def _collect_instance_provider_refs(instance: PlaybillInstance) -> _ProviderReferences | None:
-    """Collect provider refs pinned by head live builds, active Lines, or open proposals.
+def _open_proposal_pinned_provider_paths(pinner_blobs: Mapping[str, bytes | None]) -> set[str]:
+    """Extract ``providers/`` paths pinned by live Line/Procedure members in an open proposal."""
 
+    from cruxible_client.contracts.dependencies import dependency_pins
+    from cruxible_client.contracts.procedures.artifacts import parse_procedure
+    from cruxible_client.contracts.procedures.line_specs import parse_line_spec
+
+    pinned: set[str] = set()
+    for path, raw in pinner_blobs.items():
+        if raw is None:
+            continue
+        artifact: Any = (
+            parse_line_spec(raw, path=path)
+            if path.startswith("lines/")
+            else parse_procedure(raw, path=path)
+        )
+        if artifact.lifecycle.state != "live":
+            continue
+        for pin in dependency_pins(artifact):
+            target = pin.target.qualified
+            if target.startswith("Provider:"):
+                pinned.add(provider_path(target.removeprefix("Provider:")))
+    return pinned
+
+
+def _collect_instance_provider_refs(instance: PlaybillInstance) -> _ProviderReferences | None:
+    """Collect provider refs retained for materialization-only custody GC.
+
+    Retains local ``.venv`` and unpacked ``wheels/`` materializations for:
+    - every build pinned by a live Line or live Procedure (``main.provider_pinners``),
+    - the newest live build per provider name (``main.provider_heads``, failing
+      closed on ambiguous heads or unindexed live providers) so freshly
+      published builds before ``tx.stage`` are never evicted, and
+    - every build referenced by an open Proposal (either directly under
+      ``providers/`` or pinned by a live ``lines/``/``procedures/`` member).
+
+    Immutable superseded ``Provider`` ledger records remain ``lifecycle="live"``
+    without forcing their local materializations to stay on disk once unpinned.
     Returns None when an admission is mid-evaluation or inspection fails so the
     caller fails closed without deleting referenced files.
     """
@@ -1696,7 +1741,18 @@ def _collect_instance_provider_refs(instance: PlaybillInstance) -> _ProviderRefe
             paths = {
                 str(row[0])
                 for row in connection.execute(
-                    "SELECT path FROM main.providers WHERE lifecycle='live'"
+                    "SELECT p.path FROM main.provider_heads h "
+                    "JOIN main.providers p ON p.identity=h.identity "
+                    "WHERE h.ambiguous=0 AND h.identity IS NOT NULL AND p.lifecycle='live' "
+                    "UNION "
+                    "SELECT p.path FROM main.provider_heads h "
+                    "JOIN main.providers p ON p.provider_name=h.provider_name "
+                    "WHERE h.ambiguous=1 AND p.lifecycle='live' "
+                    "UNION "
+                    "SELECT p.path FROM main.providers p "
+                    "WHERE p.lifecycle='live' AND NOT EXISTS ("
+                    " SELECT 1 FROM main.provider_heads h WHERE h.provider_name=p.provider_name"
+                    ")"
                 )
             }
             paths.update(
@@ -1742,16 +1798,36 @@ def _collect_instance_provider_refs(instance: PlaybillInstance) -> _ProviderRefe
             if dedupe_key in seen_candidates:
                 continue
             seen_candidates.add(dedupe_key)
-            provider_paths = _open_proposal_provider_paths(evidence, digest_str)
-            if not provider_paths:
-                continue
-            proposal_blobs = instance.proposal_blobs(
-                tree_oid_str, provider_paths, proposal_id=str(proposal_id)
+            provider_paths, pinner_paths = _open_proposal_provider_and_pinner_paths(
+                evidence, digest_str
             )
+            if not provider_paths and not pinner_paths:
+                continue
+            needed_paths = tuple(dict.fromkeys((*provider_paths, *pinner_paths)))
+            proposal_blobs = instance.proposal_blobs(
+                tree_oid_str, needed_paths, proposal_id=str(proposal_id)
+            )
+            seen_provider_paths = set(provider_paths)
             for path in provider_paths:
                 raw_blob = proposal_blobs.get(path)
                 if raw_blob is not None:
                     _record_provider_refs(parse_provider(raw_blob, path=path), refs)
+            if pinner_paths:
+                pinned_paths = (
+                    _open_proposal_pinned_provider_paths(
+                        {path: proposal_blobs.get(path) for path in pinner_paths}
+                    )
+                    - seen_provider_paths
+                )
+                if pinned_paths:
+                    extra_blobs = instance.proposal_blobs(
+                        tree_oid_str,
+                        tuple(sorted(pinned_paths)),
+                        proposal_id=str(proposal_id),
+                    )
+                    for path, raw_blob in extra_blobs.items():
+                        if raw_blob is not None:
+                            _record_provider_refs(parse_provider(raw_blob, path=path), refs)
     except Exception:
         return None
     return refs
@@ -2325,7 +2401,7 @@ def _affected_retired_provider_keys(
     provider_name: str | None = None,
     moved_from_builds: Collection[str] = (),
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Find retired or moved-from builds for one settled install/move via indexed lookup."""
+    """Find retired, superseded non-head, or moved-from builds for one settled install/move."""
 
     coord = instance.accepted_coordinate()
     paths: set[str] = {
@@ -2335,7 +2411,10 @@ def _affected_retired_provider_keys(
         with instance.bind_accepted_projection(coord) as projection:
             connection = projection.typed.connection
             for row in connection.execute(
-                "SELECT path FROM main.providers WHERE provider_name=? AND lifecycle!='live'",
+                "SELECT p.path FROM main.providers p "
+                "LEFT JOIN main.provider_heads h ON h.provider_name=p.provider_name "
+                "WHERE p.provider_name=? "
+                "AND (p.lifecycle!='live' OR h.identity IS NULL OR p.identity!=h.identity)",
                 (provider_name,),
             ):
                 paths.add(str(row[0]))
@@ -2357,12 +2436,38 @@ def _settlement_candidates_from_head_delta(
         return (), ()
 
     candidate_paths: set[str] = set()
+    delta_provider_paths: list[str] = []
     pinner_paths: list[str] = []
     for member in record.members:
         if member.path.startswith("providers/"):
             candidate_paths.add(member.path)
+            delta_provider_paths.append(member.path)
         elif member.path.startswith(("lines/", "procedures/")):
             pinner_paths.append(member.path)
+
+    head_coord = instance.accepted_coordinate()
+    if delta_provider_paths:
+        placeholders = ",".join("?" for _ in delta_provider_paths)
+        with instance.bind_accepted_projection(head_coord) as projection:
+            connection = projection.typed.connection
+            affected_names = [
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT DISTINCT provider_name FROM main.providers "
+                    f"WHERE path IN ({placeholders})",
+                    tuple(delta_provider_paths),
+                )
+            ]
+            if affected_names:
+                name_marks = ",".join("?" for _ in affected_names)
+                for row in connection.execute(
+                    "SELECT p.path FROM main.providers p "
+                    "LEFT JOIN main.provider_heads h ON h.provider_name=p.provider_name "
+                    f"WHERE p.provider_name IN ({name_marks}) "
+                    "AND (p.lifecycle!='live' OR h.identity IS NULL OR p.identity!=h.identity)",
+                    tuple(affected_names),
+                ):
+                    candidate_paths.add(str(row[0]))
 
     if pinner_paths:
         prev_blobs = instance.blobs_at(prev_gen.oid, tuple(sorted(set(pinner_paths))))
@@ -2393,7 +2498,6 @@ def _settlement_candidates_from_head_delta(
 
     if not candidate_paths:
         return (), ()
-    head_coord = instance.accepted_coordinate()
     return _extract_build_gc_keys(instance, head_coord.git_oid, candidate_paths)
 
 

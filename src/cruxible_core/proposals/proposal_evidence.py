@@ -66,6 +66,8 @@ from cruxible_core.storage.preview_fence import is_previewing, refuse_write_whil
 
 _EvidenceModelT = TypeVar("_EvidenceModelT", bound=BaseModel)
 
+ITEM_REASONS_BUNDLE_TAG = "playbill-proposal-item-reasons-v1"
+
 
 def _exclusive_canonical_write(path: Path, payload: bytes, *, durable: bool = True) -> None:
     descriptor: int | None = None
@@ -323,12 +325,19 @@ class ProposalEvidenceStore:
     def _item_reason_directory(self, operation: str) -> Path:
         return self.item_reasons / hashlib.sha256(operation.encode("utf-8")).hexdigest()
 
+    def _item_reason_file(self, operation: str) -> Path:
+        return self.item_reasons / (hashlib.sha256(operation.encode("utf-8")).hexdigest() + ".json")
+
     @staticmethod
     def _item_reason_name(path: str) -> str:
         return hashlib.sha256(path.encode("utf-8")).hexdigest() + ".json"
 
+    @staticmethod
+    def _item_reason_key(path: str) -> str:
+        return hashlib.sha256(path.encode("utf-8")).hexdigest()
+
     def write_item_reasons(self, records: tuple[ProposalItemReason, ...]) -> None:
-        """Persist each item's reason under its Procedure operation, one file per member.
+        """Persist each operation's item reasons in one canonical JSON bundle per operation.
 
         Immutable like every record here and idempotent: a retry of the same
         operation writes the same bytes (an existing identical file is a
@@ -336,29 +345,91 @@ class ProposalEvidenceStore:
         submitted, so an admitted proposal never lacks its items' reasons.
         """
 
-        directories: set[Path] = set()
+        by_operation: dict[str, dict[str, dict[str, Any]]] = {}
         for record in records:
-            directory = self._item_reason_directory(record.operation)
-            if directory not in directories:
-                directory.mkdir(mode=0o700, exist_ok=True)
-                if directory.is_symlink() or not directory.is_dir():
-                    raise ProposalIntegrityError(
-                        "proposal item reason directory is not trustworthy"
-                    )
-                directories.add(directory)
+            reasons = by_operation.setdefault(record.operation, {})
+            key = self._item_reason_key(record.path)
+            encoded = record.model_dump(mode="json")
+            if key in reasons and reasons[key] != encoded:
+                raise ProposalIntegrityError("proposal item reason conflicts for same member path")
+            reasons[key] = encoded
+        wrote = False
+        for operation, reasons in sorted(by_operation.items()):
+            bundle = {
+                "tag": ITEM_REASONS_BUNDLE_TAG,
+                "operation": operation,
+                "reasons": reasons,
+            }
             _exclusive_canonical_write(
-                directory / self._item_reason_name(record.path),
-                canonical_bytes(record.model_dump(mode="json")) + b"\n",
+                self._item_reason_file(operation),
+                canonical_bytes(bundle) + b"\n",
                 durable=False,
             )
-        for directory in sorted(directories):
-            _fsync_directory(directory)
-        if directories:
+            wrote = True
+        if wrote:
             _fsync_directory(self.item_reasons)
 
-    def read_item_reason(self, operation: str, path: str) -> ProposalItemReason | None:
-        """The reason recorded for one member of one Procedure operation: one file read."""
+    def _read_item_reason_bundle(self, operation: str) -> dict[str, dict[str, Any]] | None:
+        """Read one coalesced per-operation item-reason bundle, or None when absent."""
 
+        path = self._item_reason_file(operation)
+        if not path.exists() and not path.is_symlink():
+            return None
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    raise ProposalIntegrityError("proposal item reason bundle is not trustworthy")
+                with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                    raw = stream.read()
+            finally:
+                os.close(descriptor)
+            decoded = json.loads(raw.decode("utf-8"))
+        except ProposalIntegrityError:
+            raise
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ProposalIntegrityError("proposal item reason bundle is invalid") from exc
+        if (
+            not isinstance(decoded, dict)
+            or decoded.get("tag") != ITEM_REASONS_BUNDLE_TAG
+            or decoded.get("operation") != operation
+        ):
+            raise ProposalIntegrityError("proposal item reason bundle has invalid structure")
+        reasons = decoded.get("reasons")
+        if not isinstance(reasons, dict) or not all(
+            isinstance(key, str) and isinstance(val, dict) for key, val in reasons.items()
+        ):
+            raise ProposalIntegrityError("proposal item reason bundle has invalid structure")
+        return {key: val for key, val in reasons.items()}
+
+    def _parse_bundled_item_reason(
+        self, operation: str, key: str, raw: object
+    ) -> ProposalItemReason:
+        try:
+            record = ProposalItemReason.model_validate(raw)
+        except ValidationError as exc:
+            raise ProposalIntegrityError("proposal item reason is invalid") from exc
+        if record.operation != operation or self._item_reason_key(record.path) != key:
+            raise ProposalIntegrityError("proposal item reason names another member")
+        return record
+
+    def read_item_reason(self, operation: str, path: str) -> ProposalItemReason | None:
+        """The reason recorded for one member of one Procedure operation.
+
+        Reads the coalesced per-operation JSON bundle when present and remains
+        backward-compatible with legacy per-member directories from older runs.
+        """
+
+        bundle = self._read_item_reason_bundle(operation)
+        if bundle is not None:
+            key = self._item_reason_key(path)
+            raw = bundle.get(key)
+            if raw is None:
+                return None
+            record = self._parse_bundled_item_reason(operation, key, raw)
+            if record.path != path:
+                raise ProposalIntegrityError("proposal item reason names another member")
+            return record
         file = self._item_reason_directory(operation) / self._item_reason_name(path)
         if not file.exists():
             return None
@@ -413,11 +484,21 @@ class ProposalEvidenceStore:
     ) -> tuple[tuple[ProposalItemReason, ...], int, str | None]:
         """One page of an operation's item reasons; the total; the next cursor.
 
-        Pages follow the records' stable file order (the digest of each
-        member's path), and the cursor is the last record's file stem. Only
-        the page's records are read beyond the directory listing.
+        Pages follow the records' stable key order (the SHA-256 digest of each
+        member's path), and the cursor is the last record's key. Supports both
+        coalesced per-operation bundles and legacy per-member directories.
         """
 
+        bundle = self._read_item_reason_bundle(operation)
+        if bundle is not None:
+            keys = sorted(bundle.keys())
+            remaining = keys if after is None else [key for key in keys if key > after]
+            page_keys = remaining[:limit]
+            page = tuple(
+                self._parse_bundled_item_reason(operation, key, bundle[key]) for key in page_keys
+            )
+            cursor = page_keys[-1] if len(remaining) > limit else None
+            return page, len(keys), cursor
         directory = self._item_reason_directory(operation)
         if not directory.is_dir():
             return (), 0, None
