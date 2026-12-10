@@ -44,6 +44,7 @@ from cruxible_core.cli.handles import (
     handles_shown,
     short_handles,
 )
+from cruxible_core.cli.inspect_export import inline_option
 from cruxible_core.cli.main import handle_errors
 from cruxible_core.cli.payloads import PayloadFile
 from cruxible_core.cli.payloads import model_field_errors as _model_field_errors
@@ -507,6 +508,13 @@ def _cursor_page_line(command: list[str], cursor: Mapping[str, Any]) -> str:
         "(for a Claim, kind/id#field slot, Document body, or Subject fields)."
     ),
 )
+@click.option(
+    "--inline",
+    "output_inline",
+    is_flag=True,
+    default=False,
+    help="Print full output inline instead of exporting heavy payloads to .cruxible/inspect/.",
+)
 @full_ids_option
 @json_option
 @handle_errors
@@ -521,6 +529,7 @@ def get_by_ref(
     field_name: str | None,
     output_path: str | None,
     output_raw: bool,
+    output_inline: bool,
     output_json: bool,
 ) -> None:
     """Read one governed thing by reference, values first.
@@ -627,7 +636,13 @@ def get_by_ref(
                     )
                 }
             )
-        _emit_json(result.model_dump(mode="json"))
+        _emit_json(
+            result.model_dump(mode="json"),
+            category=result.kind,
+            slug=f"{result.ref}.{result.detail}",
+            inline=output_inline,
+            allow_export=True,
+        )
         return
     if claim_summary and proof is not None:
         echo_human(f"{result.ref}  ({result.coordinate.git_oid})")
@@ -640,6 +655,7 @@ def get_by_ref(
         result,
         evidence_erased=_stale_claim_evidence_erased(request, result),
         file_paths=resolved_file_paths,
+        inline=output_inline,
     )
     if result.next_cursor is not None:
         narrowed = "" if field_name is None else f" --field {shlex.quote(field_name)}"
@@ -910,6 +926,7 @@ def _emit_get_text(
     *,
     evidence_erased: bool = False,
     file_paths: Mapping[str, str] | None = None,
+    inline: bool = False,
 ) -> None:
     """Print one ``get`` answer through the shared renderer; ``--json`` carries it whole.
 
@@ -940,7 +957,13 @@ def _emit_get_text(
         ),
     )
     if text is None:
-        _emit_json(result.proof)
+        _emit_json(
+            result.proof,
+            category=result.kind,
+            slug=f"{result.ref}.{result.detail}",
+            inline=inline,
+            allow_export=True,
+        )
         return
     body = getattr(result, "body", None)
     if body is None:
@@ -954,6 +977,30 @@ def _emit_get_text(
         proposal = getattr(result.card, "proposal", None) if result.kind == "proposal" else None
         echo_human(text, digests=(proposal,))
         return
+    from cruxible_core.cli.inspect_export import (
+        CLI_INLINE_MAX_BYTES,
+        export_text_payload,
+        inline_output_enabled,
+        inspect_workspace_root,
+    )
+
+    if not inline_output_enabled(flag=inline) and len(text.encode("utf-8")) > CLI_INLINE_MAX_BYTES:
+        workspace = inspect_workspace_root()
+        if workspace is not None:
+            ext = ".md" if "markdown" in str(getattr(body, "media_type", "")).lower() else ".txt"
+            receipt = export_text_payload(
+                text,
+                workspace=workspace,
+                category="documents",
+                slug=f"{result.ref}.body",
+                ext=ext,
+            )
+            click.echo(
+                f"Exported {receipt['bytes']} bytes ({receipt['lines']} lines) to "
+                f"{receipt['exported_to']}"
+            )
+            click.echo(receipt["hint"])
+            return
     click.echo(text, nl=False)
     if body.range is not None and body.range.end < body.size:
         following = min(body.size, 2 * body.range.end - body.range.start)
@@ -1159,6 +1206,7 @@ def _follow_entry(spec: str, option: str) -> dict[str, str]:
     help="Show every cell whole (by default a cell past 60 characters is cut; ids never are).",
 )
 @full_ids_option
+@inline_option
 @json_option
 @click.pass_context
 @handle_errors
@@ -1306,7 +1354,12 @@ def query_group(
         command_name="cruxible query",
     )
     if output_json:
-        _emit_json(result.model_dump(mode="json"))
+        _emit_json(
+            result.model_dump(mode="json"),
+            category="query",
+            slug=kind or "query",
+            allow_export=True,
+        )
         return
     from cruxible_client.authoring.compact_query import render_query_table
 
@@ -1445,6 +1498,7 @@ def _parse_next_delta(ctx: click.Context, param: click.Parameter, value: str | N
 )
 @brief_option
 @full_ids_option
+@inline_option
 @json_option
 @handle_errors
 def next_work(
@@ -1515,10 +1569,8 @@ def next_work(
     if output_json:
         payload = result.model_dump(mode="json")
         if verbose:
-            _emit_json(payload)
+            _emit_json(payload, category="next", slug="queue", pretty=True)
         else:
-            from cruxible_client.contracts.primitives import compact_json
-
             for item in payload.get("items", ()):
                 if not isinstance(item, dict):
                     continue
@@ -1529,7 +1581,7 @@ def next_work(
                 repair_obj = item.get("repair")
                 if isinstance(repair_obj, dict):
                     repair_obj.pop("alternatives", None)
-            click.echo(compact_json(payload, default=str))
+            _emit_json(payload, category="next", slug="queue")
         return
     rendered = "\n".join(
         next_lines(
@@ -1591,6 +1643,7 @@ def _next_proposal_ids(items: Sequence[contracts.NextItem]) -> set[str]:
     type=PayloadFile(),
     help="SinceCursor JSON/YAML returned by a prior page.",
 )
+@inline_option
 @json_option
 @handle_errors
 def since(
@@ -1624,7 +1677,11 @@ def since(
         command_name="cruxible since",
     )
     if output_json:
-        _emit_json(result.model_dump(mode="json"))
+        _emit_json(
+            result.model_dump(mode="json"),
+            category="since",
+            slug=f"gen-{generation}",
+        )
         return
     from cruxible_client.contracts.get_display import render_claim_line
     from cruxible_client.contracts.public_names import public_name as _public_name
@@ -1706,6 +1763,7 @@ class _OrientSectionChoice(_OrientChoiceBase):
 )
 @click.option("--evaluation-time", default=None, help="Explicit ISO-8601 evaluation time.")
 @full_ids_option
+@inline_option
 @json_option
 @handle_errors
 def orient(
@@ -1759,7 +1817,11 @@ def orient(
         )
     rendered = result.model_dump(mode="json")
     if output_json:
-        _emit_json(rendered)
+        _emit_json(
+            rendered,
+            category="orient",
+            slug=section or kind or "map",
+        )
         return
     click.echo(_render_orient_fn()(rendered))
     if workspace_root is not None:

@@ -1667,7 +1667,24 @@ def _print_version(ctx: click.Context, _param: click.Parameter, value: bool) -> 
     "--json-compact",
     is_flag=True,
     default=None,
-    help="Emit all CLI JSON as compact single-line output (also CRUXIBLE_JSON_COMPACT=1).",
+    help="Emit compact single-line CLI JSON (default in 0.7.3+; kept for compatibility).",
+)
+@click.option(
+    "--pretty",
+    "json_pretty",
+    is_flag=True,
+    default=False,
+    help="Pretty-print CLI JSON output with 2-space indentation (also CRUXIBLE_JSON_PRETTY=1).",
+)
+@click.option(
+    "--inline",
+    "cli_inline",
+    is_flag=True,
+    default=False,
+    help=(
+        "Print heavy CLI outputs inline instead of exporting to .cruxible/inspect/ "
+        "(also CRUXIBLE_CLI_INLINE=1)."
+    ),
 )
 @click.pass_context
 def cli(
@@ -1680,6 +1697,8 @@ def cli(
     no_autostart: bool,
     env_file: str | None,
     json_compact: bool | None,
+    json_pretty: bool,
+    cli_inline: bool,
 ) -> None:
     """Cruxible — hard state for AI agents: governed, queryable, durable, with receipts."""
     env_file_source = ctx.get_parameter_source("env_file")
@@ -1807,6 +1826,8 @@ def cli(
             "principal_id": (principal_id or "").strip() or None,
             "require_server": settings.require_server,
             "json_compact": json_compact,
+            "json_pretty": json_pretty,
+            "cli_inline": cli_inline,
             "target_transport_source": transport_source,
             "target_instance_source": resolved.instance_source,
             "instance_transport": (
