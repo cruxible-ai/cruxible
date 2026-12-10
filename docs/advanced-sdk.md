@@ -1635,6 +1635,26 @@ file_input(
 
 Declares one workspace file input acquired via the builtin workspace file operation for `Cruxible.pipeline`. Pass a static workspace-relative `path` or leave `path=None` to bind a runtime parameter named `path_param`.
 
+<a id="api-cruxible-files-input"></a>
+
+### `Cruxible.files_input`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
+
+```text
+files_input(
+    name: str,
+    *,
+    glob: str,
+    capture_contract: str | None = None,
+    logical_source: str | None = None,
+    max_files: int = 100,
+    workspace: str | None = None,
+) -> FilePipelineInput
+```
+
+Declares a bounded workspace glob input (`workspace.files@1`) for `Cruxible.pipeline`. Passes a path-ordered list of `CaptureView`s (empty list on complete zero-match enumerations); read each file's workspace path via `view.coordinate["relative_path"]`.
+
 <a id="api-cruxible-source-input"></a>
 
 ### `Cruxible.source_input`
@@ -1778,6 +1798,30 @@ disposition. Posting never changes accepted state. The same payload posted again
 by the same terminal, on any evidence, is one item seen again; if you already
 decided it, it is `unread` again with that decision still shown. Reads need read permission; dispositions need governed
 write.
+
+<a id="api-cruxible-inbox-ack"></a>
+
+### `Cruxible.inbox_ack`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
+
+```text
+inbox_ack(item_id: str) -> InboxDispositionResult
+```
+
+Acknowledge one Line inbox item (shorthand for `cx.inbox().acknowledge(item_id)`).
+
+<a id="api-cruxible-inbox-dismiss"></a>
+
+### `Cruxible.inbox_dismiss`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
+
+```text
+inbox_dismiss(item_id: str, *, reason: str) -> InboxDispositionResult
+```
+
+Dismiss one Line inbox item with its `reason` (shorthand for `cx.inbox().dismiss(item_id, reason=reason)`).
 
 | Method | Effect |
 |---|---|
@@ -3377,6 +3421,14 @@ Reads live `ClaimView` records for a Subject card at its exact coordinate via `r
 ### `Tx.stage`
 
 `stage(pipeline: Any, *, bindings=None, provider=None, operation=None, parameters=None, mandate=None, expires=None, schedule=None, carry_lines=True, renew_mandate=True, line_name=None, mandate_name=None, trigger_name=None, findings=None) -> Tx` - register or succeed a `PipelineDraft` (enforcing originating-instance binding and stale-preview checks at both `stage()` and `commit()`). On first registration, omitting Line options registers only the Procedure; passing Line/Mandate/Trigger options requires `provider=` or `bindings=`. On succession, `renew_mandate=True` renews `settle` Mandates in one proposal (`T-S4`), `mandate="none"` retires active Mandates, and `line_name=` scopes overrides to one carried Line.
+
+### `Tx.renew_mandate`
+
+`renew_mandate(mandate_name: str, *, line_name=None, preserve_scope=True, expires=None, expires_at=None, valid_from=None, grants=None, subject_creation=None, allow_create=None, subjects=None, suspended=None) -> Tx` - renew an accepted `ProcedureMandate` in place inside this atomic transaction (requires explicit `expires=` or `expires_at=`).
+
+### `Tx.retire_mandate`
+
+`retire_mandate(mandate_name: str) -> Tx` - retire an accepted `ProcedureMandate` inside this atomic transaction.
 
 ### `Tx.note`
 
