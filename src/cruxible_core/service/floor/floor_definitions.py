@@ -41,6 +41,7 @@ from cruxible_client.contracts.documents import parse_document
 from cruxible_client.contracts.errors import CruxibleError, ProjectionIntegrityError
 from cruxible_client.contracts.kits import KIT_RECEIPT_DOCUMENT_KIND, KitReceipt
 from cruxible_client.contracts.procedure_mandates import parse_procedure_mandate_any
+from cruxible_client.contracts.procedures.artifacts import parse_procedure
 from cruxible_client.contracts.procedures.line_specs import parse_line_spec
 from cruxible_client.contracts.query.definitions import parse_query_definition
 from cruxible_client.contracts.subject_kinds import SUBJECT_KIND_PREFIX, parse_subject_kind
@@ -54,6 +55,7 @@ CLAIM_TYPES_PREFIX = "claim-types/"
 SUBJECT_KINDS_PREFIX = SUBJECT_KIND_PREFIX
 CAPTURE_CONTRACTS_PREFIX = "capture-contracts/"
 MANDATES_PREFIX = "procedure-mandates/"
+PROCEDURES_PREFIX = "procedures/"
 LINES_PREFIX = "lines/"
 TRIGGERS_PREFIX = "triggers/"
 QUERIES_PREFIX = "query-definitions/"
@@ -66,6 +68,7 @@ TRACKED_PREFIXES: tuple[str, ...] = (
     SUBJECT_KINDS_PREFIX,
     CAPTURE_CONTRACTS_PREFIX,
     MANDATES_PREFIX,
+    PROCEDURES_PREFIX,
     LINES_PREFIX,
     TRIGGERS_PREFIX,
     QUERIES_PREFIX,
@@ -85,6 +88,7 @@ _PARSERS: dict[str, Callable[..., Any]] = {
     SUBJECT_KINDS_PREFIX: parse_subject_kind,
     CAPTURE_CONTRACTS_PREFIX: parse_capture_contract,
     MANDATES_PREFIX: parse_procedure_mandate_any,
+    PROCEDURES_PREFIX: parse_procedure,
     LINES_PREFIX: parse_line_spec,
     TRIGGERS_PREFIX: parse_trigger,
     QUERIES_PREFIX: parse_query_definition,
@@ -424,6 +428,7 @@ __all__ = [
     "KINDS_VIEW",
     "LINES_PREFIX",
     "MANDATES_PREFIX",
+    "PROCEDURES_PREFIX",
     "QUERIES_PREFIX",
     "RECEIPTS_PREFIX",
     "SUBJECT_KINDS_PREFIX",

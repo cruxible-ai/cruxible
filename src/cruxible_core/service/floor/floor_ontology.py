@@ -39,6 +39,8 @@ their rows' inputs moves, the format's accepted cost.
 from __future__ import annotations
 
 import json
+import re
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -48,6 +50,7 @@ from cruxible_client.contracts.captures import CaptureContract as CaptureContrac
 from cruxible_client.contracts.captures import CaptureContractAny as CaptureContract
 from cruxible_client.contracts.captures import (
     CaptureContractV1,
+    NamedCaptureContract,
     contract_materialization_modes,
     contract_source_kinds,
 )
@@ -62,7 +65,17 @@ from cruxible_client.contracts.errors import CruxibleError
 from cruxible_client.contracts.identity_normalizers import NoneNormalizer, normalizer_spelling
 from cruxible_client.contracts.kits import KitInstalledArtifact, KitReceipt, kit_content_digest
 from cruxible_client.contracts.procedure_mandates import ProcedureMandate
+from cruxible_client.contracts.procedures.artifacts import ProcedureArtifact
+from cruxible_client.contracts.procedures.claims import ClaimsNode
 from cruxible_client.contracts.procedures.line_specs import LineSpec
+from cruxible_client.contracts.procedures.nodes import (
+    CallNode,
+    CaptureEgressNode,
+    HaltNode,
+    InboxEgressNode,
+    InvokeNode,
+    ReadNode,
+)
 from cruxible_client.contracts.public_names import public_name, stored_contract_name
 from cruxible_client.contracts.query.definitions import QueryDefinition
 from cruxible_client.contracts.shapes import (
@@ -84,6 +97,7 @@ from cruxible_core.service.floor.floor_definitions import (
     KINDS_VIEW,
     LINES_PREFIX,
     MANDATES_PREFIX,
+    PROCEDURES_PREFIX,
     RECEIPTS_PREFIX,
     TRIGGERS_PREFIX,
     DefinitionRevision,
@@ -98,21 +112,44 @@ CLAIM_TYPES_INDEX = "ontology/claim-types/INDEX"
 CONTRACTS_INDEX = "ontology/contracts/INDEX"
 QUERIES_INDEX = "ontology/queries/INDEX"
 LINES_INDEX = "ontology/lines/INDEX"
+PROCEDURES_INDEX = "ontology/procedures/INDEX"
+MANDATES_INDEX = "ontology/mandates/INDEX"
 KITS_INDEX = "ontology/kits/INDEX"
 KINDS_DIRECTORY = "ontology/kinds/"
 CONTRACTS_DIRECTORY = "ontology/contracts/"
+LINES_DIRECTORY = "ontology/lines/"
+PROCEDURES_DIRECTORY = "ontology/procedures/"
+MANDATES_DIRECTORY = "ontology/mandates/"
 INDEX_FILES: tuple[str, ...] = (
     ONTOLOGY_INDEX,
     CLAIM_TYPES_INDEX,
     CONTRACTS_INDEX,
     QUERIES_INDEX,
     LINES_INDEX,
+    PROCEDURES_INDEX,
+    MANDATES_INDEX,
     KITS_INDEX,
 )
 _LOCAL = "local"
 #: Cards follow ``current/``: a ``#`` header line, then a strict subset of YAML.
 CARD_SUFFIX = ".yaml"
 _DESCRIPTION_CHARS = 160
+_SYNTHESIZED_CONTRACT_PREFIXES: tuple[str, ...] = (
+    "cruxible.snapshot-source.",
+    "playbill.snapshot-source.",
+    "cruxible.foreign-source.",
+    "playbill.foreign-source.",
+)
+_DERIVED_CONTRACT_RE = re.compile(r"\.derived(?:\.v\d+)?$")
+
+
+def is_synthesized_contract(contract_id: str) -> bool:
+    """Whether ``contract_id`` is an auto-synthesized snapshot/foreign/pipeline contract."""
+
+    shown = public_name(contract_id)
+    if shown.startswith(_SYNTHESIZED_CONTRACT_PREFIXES):
+        return True
+    return bool(_DERIVED_CONTRACT_RE.search(shown))
 
 
 def kind_card_path(kind: str) -> str:
@@ -123,6 +160,18 @@ def contract_card_path(contract_id: str) -> str:
     """A contract's card, named by its public name: grep for what the CLI displays finds it."""
 
     return f"{CONTRACTS_DIRECTORY}{public_name(contract_id)}{CARD_SUFFIX}"
+
+
+def line_card_path(name: str) -> str:
+    return f"{LINES_DIRECTORY}{name}{CARD_SUFFIX}"
+
+
+def procedure_card_path(name: str) -> str:
+    return f"{PROCEDURES_DIRECTORY}{name}{CARD_SUFFIX}"
+
+
+def mandate_card_path(name: str) -> str:
+    return f"{MANDATES_DIRECTORY}{name}{CARD_SUFFIX}"
 
 
 def _is_file(target: str) -> bool:
@@ -176,7 +225,7 @@ def ontology_reach(names: ContractNamer) -> Callable[[str, Any], frozenset[str]]
             contracts = [
                 name
                 for name in admitted_contracts(value, names)
-                if not name.startswith("unresolved:")
+                if not name.startswith("unresolved:") and not is_synthesized_contract(name)
             ]
             return frozenset(
                 (
@@ -189,6 +238,8 @@ def ontology_reach(names: ContractNamer) -> Callable[[str, Any], frozenset[str]]
         if isinstance(value, SubjectKind):
             return frozenset((ONTOLOGY_INDEX, kind_card_path(value.subject_kind)))
         if isinstance(value, CaptureContract):
+            if is_synthesized_contract(value.identity.name):
+                return frozenset()
             return frozenset((CONTRACTS_INDEX, contract_card_path(value.identity.name)))
         if isinstance(value, KitReceipt):
             return frozenset(
@@ -196,21 +247,40 @@ def ontology_reach(names: ContractNamer) -> Callable[[str, Any], frozenset[str]]
             )
         if isinstance(value, QueryDefinition):
             return frozenset((QUERIES_INDEX,))
+        if isinstance(value, ProcedureArtifact):
+            return frozenset((PROCEDURES_INDEX, procedure_card_path(value.identity.name)))
         if isinstance(value, LineSpec):
-            return frozenset((LINES_INDEX,))
+            return frozenset(
+                (
+                    LINES_INDEX,
+                    PROCEDURES_INDEX,
+                    line_card_path(value.identity.name),
+                    procedure_card_path(value.procedure.target.name),
+                )
+            )
         if isinstance(value, Trigger):
             return (
-                frozenset((LINES_INDEX,)) if isinstance(value.target, LineTarget) else frozenset()
+                frozenset((LINES_INDEX, line_card_path(value.target.line.target.name)))
+                if isinstance(value.target, LineTarget)
+                else frozenset()
             )
         if path.startswith(MANDATES_PREFIX):
             scoped: list[str] = []
+            extra_files: list[str] = [
+                LINES_INDEX,
+                MANDATES_INDEX,
+                mandate_card_path(value.identity.name),
+            ]
             if isinstance(value, ProcedureMandate):
+                extra_files.append(line_card_path(value.line.target.name))
                 for item in value.scope:
                     try:
                         scoped.append(claim_type_path(item.claim_type.target.name))
                     except ClaimTypeFormatError:
                         continue
-            return frozenset((LINES_INDEX, *scoped))
+            elif getattr(value, "procedure", None) is not None:
+                extra_files.append(procedure_card_path(value.procedure.target.name))
+            return frozenset((*extra_files, *scoped))
         return frozenset()
 
     return reach
@@ -819,12 +889,22 @@ class _Renderer:
             return self._queries_index(changed_at)
         if path == LINES_INDEX:
             return self._lines_index(changed_at)
+        if path == PROCEDURES_INDEX:
+            return self._procedures_index(changed_at)
+        if path == MANDATES_INDEX:
+            return self._mandates_index(changed_at)
         if path == KITS_INDEX:
             return self._kits_index(changed_at)
         if path.startswith(KINDS_DIRECTORY):
             return self._kind_card(path, changed_at)
         if path.startswith(CONTRACTS_DIRECTORY):
             return self._contract_card(path, changed_at)
+        if path.startswith(LINES_DIRECTORY):
+            return self._line_card(path, changed_at)
+        if path.startswith(PROCEDURES_DIRECTORY):
+            return self._procedure_card(path, changed_at)
+        if path.startswith(MANDATES_DIRECTORY):
+            return self._mandate_card(path, changed_at)
         return None
 
     def _kind_set(self) -> dict[str, tuple[str | None, SubjectKind | None, int]]:
@@ -979,6 +1059,8 @@ class _Renderer:
         contract_id = stored_contract_name(
             card.removeprefix(CONTRACTS_DIRECTORY).removesuffix(CARD_SUFFIX)
         )
+        if is_synthesized_contract(contract_id):
+            return None
         found = self._contract(contract_id)
         if found is None:
             return None
@@ -1005,8 +1087,10 @@ class _Renderer:
                 for item in self._sources(CONTRACTS_INDEX)
                 if item.startswith(CAPTURE_CONTRACTS_PREFIX)
             ),
-            (CaptureContractV1, CaptureContractV2),
+            (CaptureContractV1, CaptureContractV2, NamedCaptureContract),
         ):
+            if is_synthesized_contract(contract.identity.name):
+                continue
             admitted, required = self._admitters(contract.identity.name)
             rows.append(
                 "\t".join(
@@ -1146,6 +1230,261 @@ class _Renderer:
             )
         )
 
+    def _line_card(self, card: str, changed_at: int) -> bytes | None:
+        name = card.removeprefix(LINES_DIRECTORY).removesuffix(CARD_SUFFIX)
+        path = f"{LINES_PREFIX}{name}.json"
+        line = self.state.value(path)
+        if not isinstance(line, LineSpec) or not _live(line):
+            return None
+        sources = self._sources(card)
+        triggers: list[str] = []
+        for _tpath, trigger in _live_values(
+            self.state, (item for item in sources if item.startswith(TRIGGERS_PREFIX)), Trigger
+        ):
+            if isinstance(trigger.target, LineTarget) and trigger.target.line.target.name == name:
+                triggers.append(f"{trigger.identity.name} ({trigger.schedule.kind})")
+        mandates: list[str] = []
+        for mpath in sources:
+            if not mpath.startswith(MANDATES_PREFIX):
+                continue
+            mandate = self.state.value(mpath)
+            if not isinstance(mandate, ProcedureMandate) or not _live(mandate):
+                continue
+            if mandate.line.target.name != name:
+                continue
+            mandates.append(
+                f"{mandate.identity.name}  {mandate.grants}  "
+                f"valid {_time(mandate.valid_from)}..{_time(mandate.expires_at)}"
+                + ("  suspended" if mandate.suspended else "")
+            )
+        lines = [
+            f"# Line:{name}  ontology  owner={self.owners.label(path)}  {stamp_text(changed_at)}",
+            f"line: {yaml_scalar(name)}",
+            (
+                f"procedure: {yaml_scalar(line.procedure.target.name)}  "
+                f"# {line.procedure.artifact_digest}"
+            ),
+            f"max_authority: {yaml_scalar(line.max_authority)}",
+        ]
+        if line.trigger_input is not None:
+            lines.append(f"trigger_input: {yaml_scalar(line.trigger_input)}")
+        if line.trigger_event is not None:
+            lines.append(
+                f"trigger_event: {yaml_scalar(line.trigger_event.capture_contract_identity.name)}"
+            )
+        if line.findings.inbox:
+            lines.extend(_list_entry("findings_inbox", _byte_sorted(line.findings.inbox), ""))
+        if line.bindings:
+            binding_rows = [
+                f"{slot}: {binding.build.target.name} ({binding.operation})"
+                for slot, binding in sorted(line.bindings.items(), key=lambda kv: kv[0].encode())
+            ]
+            lines.extend(_list_entry("bindings", binding_rows, ""))
+        lines.extend(_list_entry("triggers", _byte_sorted(triggers), ""))
+        lines.extend(_list_entry("mandates", _byte_sorted(mandates), ""))
+        return _render(lines)
+
+    def _procedures_index(self, changed_at: int) -> bytes:
+        sources = self._sources(PROCEDURES_INDEX)
+        lines_by_proc: dict[str, list[str]] = {}
+        for _lpath, line in _live_values(
+            self.state, (item for item in sources if item.startswith(LINES_PREFIX)), LineSpec
+        ):
+            lines_by_proc.setdefault(line.procedure.target.name, []).append(line.identity.name)
+        rows = []
+        for path, proc in _live_values(
+            self.state,
+            (item for item in sources if item.startswith(PROCEDURES_PREFIX)),
+            ProcedureArtifact,
+        ):
+            name = proc.identity.name
+            inputs_n, outputs_n = _procedure_io_counts(proc)
+            rows.append(
+                "\t".join(
+                    (
+                        name,
+                        ", ".join(_byte_sorted(lines_by_proc.get(name, ()))) or "-",
+                        str(inputs_n),
+                        str(outputs_n),
+                        self.owners.label(path),
+                    )
+                )
+            )
+        rows.sort(key=lambda row: row.encode())
+        return _render(
+            (
+                _header(
+                    "procedures",
+                    len(rows),
+                    "procedures",
+                    "procedure, lines, inputs, output_claim_types, owner",
+                    changed_at,
+                ),
+                *rows,
+            )
+        )
+
+    def _procedure_card(self, card: str, changed_at: int) -> bytes | None:
+        name = card.removeprefix(PROCEDURES_DIRECTORY).removesuffix(CARD_SUFFIX)
+        path = f"{PROCEDURES_PREFIX}{name}.json"
+        proc = self.state.value(path)
+        if not isinstance(proc, ProcedureArtifact) or not _live(proc):
+            return None
+        sources = self._sources(card)
+        bound_lines = [
+            line.identity.name
+            for _lpath, line in _live_values(
+                self.state, (item for item in sources if item.startswith(LINES_PREFIX)), LineSpec
+            )
+            if line.procedure.target.name == name
+        ]
+        summary = _procedure_summary_lines(proc)
+        lines = [
+            (
+                f"# Procedure:{name}  ontology  "
+                f"owner={self.owners.label(path)}  {stamp_text(changed_at)}"
+            ),
+            f"procedure: {yaml_scalar(name)}",
+        ]
+        if proc.definition.description:
+            lines.extend(_text_entry("description", proc.definition.description, ""))
+        lines.extend(_list_entry("lines", _byte_sorted(bound_lines), ""))
+        lines.extend(_list_entry("inputs", summary["inputs"], ""))
+        if summary["calls"]:
+            lines.extend(_list_entry("calls", summary["calls"], ""))
+        if summary["subject_kinds"]:
+            lines.extend(_list_entry("output_kinds", summary["subject_kinds"], ""))
+        outputs = summary["outputs"]
+        if outputs:
+            lines.append(f"outputs:  # {len(outputs)} claim types")
+            lines.extend(f"  - {yaml_scalar(pred)}" for pred in outputs)
+        else:
+            lines.append("outputs: []")
+        if summary["terminals"]:
+            lines.extend(_list_entry("terminals", summary["terminals"], ""))
+        return _render(lines)
+
+    def _mandates_index(self, changed_at: int) -> bytes:
+        sources = self._sources(MANDATES_INDEX)
+        rows = []
+        for path in sources:
+            if not path.startswith(MANDATES_PREFIX):
+                continue
+            mandate = self.state.value(path)
+            if mandate is None or not _live(mandate):
+                continue
+            name = mandate.identity.name
+            if isinstance(mandate, ProcedureMandate):
+                target = mandate.line.target.name
+                grants = mandate.grants
+                scope_n = len(mandate.scope)
+                status = "suspended" if mandate.suspended else "live"
+            else:
+                target = mandate.procedure.target.name
+                grants = "settle" if mandate.rung == 3 else "propose"
+                scope_n = 0
+                status = "live"
+            rows.append(
+                "\t".join(
+                    (
+                        name,
+                        target,
+                        grants,
+                        _time(mandate.valid_from),
+                        _time(mandate.expires_at),
+                        str(scope_n),
+                        status,
+                        self.owners.label(path),
+                    )
+                )
+            )
+        rows.sort(key=lambda row: row.encode())
+        return _render(
+            (
+                _header(
+                    "mandates",
+                    len(rows),
+                    "mandates",
+                    "mandate, target, grants, valid_from, expires_at, scope_count, status, owner",
+                    changed_at,
+                ),
+                *rows,
+            )
+        )
+
+    def _mandate_card(self, card: str, changed_at: int) -> bytes | None:
+        name = card.removeprefix(MANDATES_DIRECTORY).removesuffix(CARD_SUFFIX)
+        path = f"{MANDATES_PREFIX}{name}.json"
+        mandate = self.state.value(path)
+        if mandate is None or not _live(mandate):
+            return None
+        lines = [
+            (
+                f"# ProcedureMandate:{name}  ontology  "
+                f"owner={self.owners.label(path)}  {stamp_text(changed_at)}"
+            ),
+            f"mandate: {yaml_scalar(name)}",
+        ]
+        if isinstance(mandate, ProcedureMandate):
+            lines.extend(
+                [
+                    (
+                        f"line: {yaml_scalar(mandate.line.target.name)}  "
+                        f"# {mandate.line.artifact_digest}"
+                    ),
+                    f"grants: {yaml_scalar(mandate.grants)}",
+                    f"valid_from: {yaml_scalar(_time(mandate.valid_from))}",
+                    f"expires_at: {yaml_scalar(_time(mandate.expires_at))}",
+                    f"suspended: {'true' if mandate.suspended else 'false'}",
+                ]
+            )
+            if mandate.namespace:
+                lines.extend(_list_entry("namespace", _byte_sorted(mandate.namespace), ""))
+            if mandate.subject_creation:
+                lines.extend(
+                    _list_entry("subject_creation", _byte_sorted(mandate.subject_creation), "")
+                )
+            if mandate.subject_scope is not None:
+                lines.extend(
+                    _list_entry(
+                        "subject_scope",
+                        _byte_sorted(item.artifact_path for item in mandate.subject_scope),
+                        "",
+                    )
+                )
+            if mandate.subjects is not None:
+                lines.append(f"subjects: {yaml_scalar(mandate.subjects)}")
+            if mandate.condition is not None:
+                cond = mandate.condition
+                cond_summary = (
+                    f"query:{cond.query.target.name} "
+                    f"bind={cond.binding_parameter} fallback={cond.fallback}"
+                )
+                lines.append(f"condition: {yaml_scalar(cond_summary)}")
+            default_rule, scoped_entries = _mandate_scope_lines(mandate)
+            if default_rule is not None:
+                lines.append(f"scope_defaults: {yaml_scalar(default_rule)}")
+            if scoped_entries:
+                lines.append(f"scope:  # {len(scoped_entries)} claim types")
+                for pred, override in scoped_entries:
+                    if override is None:
+                        lines.append(f"  - {yaml_scalar(pred)}")
+                    else:
+                        lines.append(f"  - {yaml_scalar(pred)}  # override: {override}")
+            else:
+                lines.append("scope: []")
+        else:
+            grants = "settle" if mandate.rung == 3 else "propose"
+            lines.extend(
+                [
+                    f"procedure: {yaml_scalar(mandate.procedure.target.name)}",
+                    f"grants: {yaml_scalar(grants)}",
+                    f"valid_from: {yaml_scalar(_time(mandate.valid_from))}",
+                    f"expires_at: {yaml_scalar(_time(mandate.expires_at))}",
+                ]
+            )
+        return _render(lines)
+
     def _kits_index(self, changed_at: int) -> bytes:
         rows = []
         for path in self._sources(KITS_INDEX):
@@ -1215,6 +1554,118 @@ class _Renderer:
         )
 
 
+def _mandate_value_text(value: Any) -> str:
+    if value is None:
+        return ""
+    parts: list[str] = []
+    from_vals = getattr(value, "from_", None)
+    to_vals = getattr(value, "to", None)
+    if from_vals is not None:
+        parts.append(f"from=[{','.join(str(v) for v in from_vals)}]")
+    if to_vals is not None:
+        parts.append(f"to=[{','.join(str(v) for v in to_vals)}]")
+    return f" value:{' '.join(parts)}" if parts else ""
+
+
+def _mandate_scope_rule(item: Any) -> str:
+    return (
+        f"{_changes_text(item)} binds={item.binding_subject_role}{_mandate_value_text(item.value)}"
+    )
+
+
+def _mandate_scope_lines(
+    mandate: ProcedureMandate,
+) -> tuple[str | None, list[tuple[str, str | None]]]:
+    """Option 1B flat grep-native scope: hoist most common rule, 1 full predicate per line."""
+
+    if not mandate.scope:
+        return None, []
+    entries = sorted(
+        ((item.claim_type.target.name, _mandate_scope_rule(item)) for item in mandate.scope),
+        key=lambda row: (row[0].encode(), row[1].encode()),
+    )
+    counts = Counter(rule for _pred, rule in entries)
+    default_rule = min(counts, key=lambda rule: (-counts[rule], rule.encode()))
+    rows = [(pred, None if rule == default_rule else rule) for pred, rule in entries]
+    return default_rule, rows
+
+
+def _call_input_hint(node: CallNode) -> str:
+    if not isinstance(node.input, Mapping):
+        return ""
+    parts: list[str] = []
+    for key in ("path", "glob", "max_files", "optional"):
+        val = node.input.get(key)
+        if val is not None and val is not False:
+            parts.append(f"{key}={val}")
+    return f" ({', '.join(parts)})" if parts else ""
+
+
+def _procedure_summary_lines(proc: ProcedureArtifact) -> dict[str, list[str]]:
+    inputs: list[str] = []
+    calls: list[str] = []
+    terminals: list[str] = []
+    subject_kinds: set[str] = set()
+    predicates: set[str] = set()
+
+    for node in proc.definition.nodes:
+        if isinstance(node, ReadNode):
+            if node.query is not None:
+                inputs.append(f"{node.node_id}: query {node.query.target.name}")
+            elif node.claim_type is not None:
+                inputs.append(
+                    f"{node.node_id}: read {node.claim_type.target.name} "
+                    f"({node.subject_kind}, {node.cardinality})"
+                )
+        elif isinstance(node, CallNode):
+            hint = _call_input_hint(node)
+            if node.captures:
+                caps = ",".join(
+                    public_name(ref.target.name)
+                    for _k, ref in sorted(node.captures.items(), key=lambda kv: kv[0].encode())
+                )
+                line = f"{node.node_id}: call slot={node.slot}{hint} captures=[{caps}]"
+                if hint or "file" in node.slot or "source" in node.slot or "fetch" in node.node_id:
+                    inputs.append(line)
+                else:
+                    calls.append(line)
+            else:
+                calls.append(f"{node.node_id}: call slot={node.slot}{hint}")
+        elif isinstance(node, InvokeNode):
+            calls.append(f"{node.node_id}: invoke {node.procedure.target.name}")
+        elif isinstance(node, ClaimsNode):
+            if node.groups:
+                for group in node.groups:
+                    subject_kinds.add(group.subject.kind)
+                    for tmpl in group.claims:
+                        predicates.add(tmpl.claim_type.target.name)
+            else:
+                if node.subject is not None:
+                    subject_kinds.add(node.subject.kind)
+                if node.claims is not None:
+                    for tmpl in node.claims:
+                        predicates.add(tmpl.claim_type.target.name)
+        elif isinstance(node, InboxEgressNode):
+            terminals.append(f"{node.node_id}: post_inbox")
+        elif isinstance(node, CaptureEgressNode):
+            terminals.append(f"{node.node_id}: capture_egress")
+        elif isinstance(node, HaltNode):
+            terminals.append(f"{node.node_id}: halt")
+
+    return {
+        "inputs": inputs,
+        "calls": calls,
+        "subject_kinds": _byte_sorted(subject_kinds),
+        "outputs": _byte_sorted(predicates),
+        "terminals": terminals,
+    }
+
+
+def _procedure_io_counts(proc: ProcedureArtifact) -> tuple[int, int]:
+    summary = _procedure_summary_lines(proc)
+    return len(summary["inputs"]), len(summary["outputs"])
+
+
 # -- rendering into the floor ---------------------------------------------------------------
 
 
@@ -1253,9 +1704,14 @@ __all__ = [
     "CONTRACTS_INDEX",
     "INDEX_FILES",
     "KITS_INDEX",
+    "LINES_DIRECTORY",
     "LINES_INDEX",
+    "MANDATES_DIRECTORY",
+    "MANDATES_INDEX",
     "ONTOLOGY_INDEX",
     "ONTOLOGY_PREFIX",
+    "PROCEDURES_DIRECTORY",
+    "PROCEDURES_INDEX",
     "QUERIES_INDEX",
     "OntologyIndex",
     "OntologyState",
@@ -1263,9 +1719,13 @@ __all__ = [
     "all_files",
     "build_ontology_index",
     "contract_card_path",
+    "is_synthesized_contract",
     "kind_card_path",
+    "line_card_path",
+    "mandate_card_path",
     "ontology_reach",
     "patch_ontology_index",
+    "procedure_card_path",
     "reached_files",
     "render_ontology",
 ]

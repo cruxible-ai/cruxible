@@ -68,13 +68,19 @@ verbs. The floor does no matching of its own: grep is the search.
     field), with its predicate, owner, evidence, who settles it
     (`settled_by:` a Mandate or `review`) and description;
     `pointed_at_by:` lists the fields of other kinds that point here.
+  - `ontology/lines/<name>.yaml`, `ontology/procedures/<name>.yaml`,
+    `ontology/mandates/<name>.yaml` (and their `INDEX` files): one compact
+    grep-friendly card per live Line, Procedure (inputs, calls, emitted
+    ClaimTypes -- no compiled AST), and ProcedureMandate (hoisted
+    `scope_defaults` plus one full predicate per line, overriding inline only
+    when non-default).
   - `ontology/claim-types/INDEX`, `ontology/contracts/INDEX`,
-    `ontology/queries/INDEX`, `ontology/lines/INDEX`, `ontology/kits/INDEX`:
-    one tab-separated line per ClaimType, CaptureContract, QueryDefinition,
-    Line (its Triggers and its Procedure's Mandates) and installed kit (its
-    edited and retired definitions); `ontology/contracts/<id>.yaml` names the
-    ClaimTypes that admit and require each contract. Whether a newer kit
-    release exists is not accepted state: `cruxible kit status`.
+    `ontology/queries/INDEX`, `ontology/kits/INDEX`: one tab-separated line per
+    ClaimType, authored/kit CaptureContract (auto-synthesized snapshot, foreign,
+    and pipeline derived contracts live in `sources/INDEX`), QueryDefinition,
+    and installed kit; `ontology/contracts/<id>.yaml` names the ClaimTypes that
+    admit and require each authored/kit contract. Whether a newer kit release
+    exists is not accepted state: `cruxible kit status`.
 - `changes/INDEX`: newest-first bounded index of the last 25 accepted
   generations, one tab-separated line each: generation, timestamp, actor,
   human-readable touched refs (`kind/id#field` and definition refs, bounded to
@@ -123,10 +129,12 @@ show (`notes_digest`).
 
 ## Not for grep
 
-- `.ignore` restricts default ripgrep (`rg`) searches inside `.cruxible/floor`
-  to `*.yaml`, `INDEX`, and `README.md`, skipping `*.txt` raw sidecars,
-  `checksums.json`, and `changes/*.json` (pass `rg --no-ignore` or read a file
-  directly when you need them).
+- `.cruxible/.ignore` (and `.git/info/exclude`) excludes `floor/` and
+  `inspect/` from repo-root `rg --files` scans, while `.cruxible/floor/.ignore`
+  lets explicit `rg <pattern> .cruxible/floor` search `*.yaml`, `INDEX`, and
+  `README.md` with zero flags, skipping `*.txt` raw sidecars, `checksums.json`,
+  and `changes/*.json` (pass `rg --no-ignore` or read a file directly when you
+  need them).
 - Counts: `ontology/` shows no Subject or Claim counts, which move with every
   write; `orient` has them.
 - `sources/LEDGER`: `sources/INDEX` as accepted state alone gives it, with

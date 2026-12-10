@@ -511,10 +511,16 @@ def test_every_delta_rebuilds_the_full_floor_byte_for_byte(
     assert b"- mandate onto-mandate  Line:onto-tick-line" in shown and b"  suspended\n" in shown
     assert b"onto-on-generation(generation_accepted)" in shown
     assert "ontology/kinds/project.note.yaml" in paths
-    # Contract cards are named and labelled by the public name the CLI shows.
-    assert "ontology/contracts/cruxible.foreign-source.repo.notes.yaml" in paths
+    # Automation cards live under ontology/{lines,procedures,mandates}/.
+    assert "ontology/lines/onto-tick-line.yaml" in paths
+    assert "ontology/procedures/onto-tick.yaml" in paths
+    assert "ontology/mandates/onto-mandate.yaml" in paths
+    # Contract cards are named and labelled by the public name the CLI shows;
+    # auto-synthesized foreign-source contracts stay off the default floor.
+    assert "ontology/contracts/cruxible.coordinator-self-source-v1.yaml" in paths
+    assert "ontology/contracts/cruxible.foreign-source.repo.notes.yaml" not in paths
     assert not any(path.startswith("ontology/contracts/playbill.") for path in paths)
-    assert b"CaptureContract:cruxible.foreign-source.repo.notes" in shown
+    assert b"CaptureContract:cruxible.coordinator-self-source-v1" in shown
     assert not [
         (generation, path)
         for generation, tree in fulls.items()

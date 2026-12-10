@@ -94,10 +94,15 @@ _EXCLUDE_RULES = (
     b"/.cruxible/identity.json\n",
     b"/.cruxible/world.pyi\n",
     b"/.cruxible/schema.py\n",
+    b"/.cruxible/schema_types.py\n",
     b"/.cruxible/files.local.yaml\n",
     b"/.cruxible/files.yaml.lock\n",
     b"/.cruxible/floor-index.cache.json\n",
+    b"/.cruxible/floor/\n",
+    b"/.cruxible/inspect/\n",
+    b"/.cruxible/.ignore\n",
 )
+_WORKSPACE_IGNORE_CONTENT = b"floor/\ninspect/\n"
 _FLOOR_INDEX_CACHE_PATH = ".cruxible/floor-index.cache.json"
 _FLOOR_DOMAIN = FLOOR_FORMAT
 # A workspace's floor_output profile names a format; live workspaces still hold
@@ -1079,6 +1084,12 @@ def write_projection_index(workspace: str | Path) -> int | None:
     floor = _relative_destination(root, FLOOR_PATH)
     if not floor.is_dir():
         return None
+    _write_workspace_local(
+        output_root,
+        ".cruxible/.ignore",
+        _WORKSPACE_IGNORE_CONTENT,
+        only_if_changed=True,
+    )
     _write_workspace_local(output_root, f"{FLOOR_PATH}/.gitignore", b"*\n", only_if_changed=True)
     _write_workspace_local(
         output_root,
@@ -1086,6 +1097,7 @@ def write_projection_index(workspace: str | Path) -> int | None:
         b"*\n!*/\n!*.yaml\n!INDEX\n!README.md\n",
         only_if_changed=True,
     )
+    _ensure_workspace_config_ignored(root)
     ledger = _sources_ledger(floor)
     if ledger is None:
         return None

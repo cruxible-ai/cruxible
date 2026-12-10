@@ -10,15 +10,11 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from cruxible_client.authoring.floor_apply import write_workspace_file
 from cruxible_client.authoring.schema_stub import (
     SCHEMA_HEADER_TAG,
     render_schema_stub,
     render_schema_stub_for,
-)
-from cruxible_client.contracts.workspace_layout import (
-    SCHEMA_PATH,
-    ensure_workspace_directory,
+    write_schema_stub,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -66,10 +62,9 @@ def render_vocabulary_stub(
 
 
 def write_world_stub(workspace: Path, rendered: str) -> bool:
-    """Write ``schema.py`` to ``.cruxible/schema.py``; return False when unchanged."""
+    """Write ``schema.py`` (and companion ``schema_types.py``); return False when unchanged."""
 
-    root = ensure_workspace_directory(Path(workspace).expanduser().resolve())
-    return write_workspace_file(root, SCHEMA_PATH, rendered.encode("utf-8"))
+    return write_schema_stub(workspace, rendered)
 
 
 __all__ = [

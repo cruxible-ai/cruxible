@@ -355,13 +355,13 @@ def test_pyright_checks_generated_schema_and_same_script_subject_models(tmp_path
             tree={},
         ).model_dump(mode="json"),
     ]
-    (tmp_path / "schema.py").write_text(
-        render_schema_stub(
-            envelopes,
-            subject_kinds=[OrientSubjectKind(kind="sec.mitigation", rule="minted", keys=())],
-        ),
-        encoding="utf-8",
+    rendered_stub = render_schema_stub(
+        envelopes,
+        subject_kinds=[OrientSubjectKind(kind="sec.mitigation", rule="minted", keys=())],
     )
+    (tmp_path / "schema.py").write_text(rendered_stub, encoding="utf-8")
+    if rendered_stub.types_text is not None:
+        (tmp_path / "schema_types.py").write_text(rendered_stub.types_text, encoding="utf-8")
     client_root = str(Path(str(cruxible_client.__file__)).resolve().parent.parent)
     config = tmp_path / "pyrightconfig.json"
     config.write_text(
