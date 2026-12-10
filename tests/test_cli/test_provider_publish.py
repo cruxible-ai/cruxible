@@ -1396,3 +1396,43 @@ source = { path = "wheels/pkg-1.0-py3-none-any.whl" }
     assert "--offline" not in seen_build_args[1]
     assert "--find-links" in seen_build_args[1]
     assert "--no-index" not in seen_build_args[1]
+
+
+def test_provision_wheelhouse_fetch_retries_transient_tls_errors(tmp_path: Path) -> None:
+    import httpx
+    from scripts.provision_provider_wheelhouse import _fetch_artifact
+
+    calls = 0
+    sleeps: list[float] = []
+
+    class _FlakyFetcher:
+        def fetch(self, _dist: object) -> bytes:
+            nonlocal calls
+            calls += 1
+            if calls < 3:
+                raise httpx.ConnectError(
+                    "[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol"
+                )
+            return b"wheel-bytes"
+
+    target = tmp_path / "pkg-1.0.0-py3-none-any.whl"
+    _fetch_artifact(_FlakyFetcher(), object(), target, sleep=sleeps.append)
+    assert target.read_bytes() == b"wheel-bytes"
+    assert calls == 3
+    assert sleeps == [0.5, 1.0]
+
+    # Non-transient errors (e.g. digest mismatch) fail immediately without sleeping.
+    non_transient_sleeps: list[float] = []
+
+    class _BadDigestFetcher:
+        def fetch(self, _dist: object) -> bytes:
+            raise ValueError("digest mismatch")
+
+    with pytest.raises(ValueError, match="digest mismatch"):
+        _fetch_artifact(
+            _BadDigestFetcher(),
+            object(),
+            tmp_path / "other.whl",
+            sleep=non_transient_sleeps.append,
+        )
+    assert non_transient_sleeps == []
