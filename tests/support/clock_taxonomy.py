@@ -404,6 +404,8 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     ("GetProcedureTrackRecord", "first_sequence"): "SETTLEMENT ORDER",
     ("GetProcedureTrackRecord", "last_sequence"): "SETTLEMENT ORDER",
     ("GetCaptureEvidence", "observed_at"): "ASSERTION TIME",
+    ("GetRunSourceCapture", "observed_at"): "ASSERTION TIME",
+    ("GetSubjectCaptureEvidence", "observed_at"): "ASSERTION TIME",
     ("GetAttestationEvidence", "at"): "ASSERTION TIME",
     ("GetRevision", "sequence"): "SETTLEMENT ORDER",
     # The candidate's timestamp: when the change set was proposed (S4).

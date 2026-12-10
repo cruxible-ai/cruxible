@@ -97,6 +97,7 @@ from cruxible_client.contracts.query.definitions import (
     QueryDefinition,
     QueryDefinitionSpec,
     QueryEvaluationPolicy,
+    query_definition_digest,
 )
 from cruxible_client.contracts.query.grammar import (
     QueryBudgets,
@@ -2880,21 +2881,39 @@ class PipelineDraft:
                         if isinstance(existing_q_proof, Mapping)
                         else None
                     )
+                    existing_q: QueryDefinition | None = (
+                        QueryDefinition.model_validate(existing_q_env)
+                        if isinstance(existing_q_env, Mapping)
+                        else None
+                    )
                     reuse_query = False
-                    if isinstance(existing_q_env, Mapping) and not state_row_author:
-                        existing_q = QueryDefinition.model_validate(existing_q_env)
-                        if existing_q.lifecycle.state == "live" and _query_definition_matches(
+                    if (
+                        existing_q is not None
+                        and not state_row_author
+                        and existing_q.lifecycle.state == "live"
+                        and _query_definition_matches(
                             existing_q,
                             q_spec,
                             row_contract_name=state_row_name,
                             row_contract_version=state_row_ver,
-                        ):
-                            reuse_query = True
+                        )
+                    ):
+                        reuse_query = True
                     if reuse_query:
                         reused.append(f"QueryDefinition:{q_name}")
                     else:
+                        if existing_q is not None and existing_q.lifecycle.state == "live":
+                            q_spec = q_spec.model_copy(
+                                update={
+                                    "lifecycle": ArtifactLifecycle(
+                                        predecessor_digest=query_definition_digest(
+                                            existing_q
+                                        ).tagged
+                                    )
+                                }
+                            )
                         query_definitions_to_author.append(q_spec)
-                        if isinstance(existing_q_env, Mapping):
+                        if existing_q is not None:
                             revised.append(f"QueryDefinition:{q_name}")
                         else:
                             created.append(f"QueryDefinition:{q_name}")

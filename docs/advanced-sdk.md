@@ -1159,6 +1159,20 @@ read_whole_many(previews: Iterable[TruncatedText]) -> dict[str, object]
 
 Many previews' whole values in few reads, keyed by each preview's `read_whole.ref`. Each value is exactly what `read_whole(preview)` returns, read where it was previewed: previews are grouped by the generation they name (`read_whole.at`) and each group is read through `claims/read-batch` pinned to that generation's git oid, at most 256 Claims and about 4 MiB of previewed text per read (400 long titles are two reads, not 400). Raises `WholeValueUnavailable` for a preview that names no read, for one Claim previewed at two generations (read each with `read_whole`; one is never re-pinned to the other), and when the daemon predates git-oid pinned batch reads.
 
+<a id="api-cruxible-run-source-captures"></a>
+
+### `Cruxible.run_source_captures`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
+
+```text
+run_source_captures(run_id: str, *, include_derived: bool = False) -> list[RunSourceCapture]
+```
+
+Returns the bounded consumed source Captures for one `ProcedureRun` via `get ProcedureRun:<id> detail="evidence"`, avoiding the full `detail="proof"` payload and respecting C14 `BodyRestricted` withholding fail-closed. By default omits derived output Captures (`grade="derived"`) so callers get primary observed inputs (plus any withheld entries); pass `include_derived=True` to include derived Captures as well.
+
+Next: read a Capture's bytes with `cx.capture(item.digest)` or inspect it via `cx.get(item.capture)`.
+
 <a id="api-cruxible-orient"></a>
 
 ### `Cruxible.orient`
