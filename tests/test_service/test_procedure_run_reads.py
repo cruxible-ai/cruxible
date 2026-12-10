@@ -109,12 +109,18 @@ def test_a_finished_run_card_carries_its_receipt_and_measured_elapsed(run_world)
     assert card.elapsed_basis == "measured_wall_clock" and card.elapsed_us is not None
     assert card.current_node is None and card.triggered_by is None
     assert card.actor == "owner" and card.started_at == READ_TIME
-    # The card is the one read: it carries the run's result, outcomes and terminal.
+    # Summary card trims verbose outcome/egress dumps to counts + bounded result preview;
+    # full outcomes and receipt live under detail="proof" (named in card.next).
     assert card.result == finished.result
-    assert [item.sequence for item in card.outcomes] == [
-        item.sequence for item in finished.outcomes
-    ]
+    assert not card.result_truncated
+    assert card.outcomes == ()
+    assert card.outcomes_count == len(finished.outcomes)
+    assert card.terminal_egress == ()
     assert card.terminal is None
+    assert card.next[-1].endswith('detail="proof")') or "--detail proof" in card.next[-1]
+    proof = _get(instance, f"ProcedureRun:{finished.run_id}", detail="proof").proof
+    assert proof is not None
+    assert len(proof["outcomes"]) == len(finished.outcomes)
 
 
 def test_a_running_run_names_its_current_node_and_elapsed_against_the_read(run_world) -> None:  # type: ignore[no-untyped-def]

@@ -29,10 +29,12 @@ from cruxible_client.contracts.operational_reads import (
     GetRunCurrentNode,
     GetRunListMember,
     GetRunNode,
-    GetRunOutcome,
+    GetRunTerminalSummary,
     GetRunTrigger,
     RunRow,
     RunStatus,
+    summarize_terminal_egress,
+    trim_run_result_preview,
 )
 from cruxible_client.contracts.procedures.results import (
     ProcedureOperationalFailureCode,
@@ -41,7 +43,6 @@ from cruxible_client.contracts.procedures.results import (
     ProcedureRunReceiptWithheld,
     ProcedureSourceObservation,
     ProcedureTerminal,
-    ProcedureTerminalEgress,
 )
 from cruxible_client.contracts.temporal import parse_datetime
 from cruxible_core.exhaust import LocalJournalBackend
@@ -411,8 +412,11 @@ def procedure_run_card(
     receipt_digest: str | None = None
     terminal: ProcedureTerminal | None = None
     result: object | None = None
-    outcomes: tuple[GetRunOutcome, ...] = ()
-    egress: tuple[ProcedureTerminalEgress, ...] = ()
+    result_truncated = False
+    counts = None
+    outcomes_count: int | None = None
+    outcomes_by_kind: dict[str, int] | None = None
+    egress_summary: tuple[GetRunTerminalSummary, ...] = ()
     elapsed: int | None = None
     basis: Literal["read_time", "measured_wall_clock"] | None = None
     completeness = None
@@ -426,6 +430,8 @@ def procedure_run_card(
             elapsed = int((evaluation_time - started) / timedelta(microseconds=1))
             basis = "read_time"
     else:
+        from collections import Counter
+
         from cruxible_core.service.procedures.procedure_runs import (
             service_get_playbill_procedure_run,
         )
@@ -434,12 +440,13 @@ def procedure_run_card(
         status = state.status
         receipt_digest = state.receipt_digest
         terminal = state.terminal
-        result = state.result
+        result, result_truncated = trim_run_result_preview(state.result)
+        counts = state.counts
         completeness = state.completeness
-        outcomes = tuple(
-            GetRunOutcome.model_validate(item.model_dump(mode="json")) for item in state.outcomes
-        )
-        egress = state.terminal_egress
+        outcomes_count = len(state.outcomes)
+        kind_counts = Counter(item.event_kind for item in state.outcomes)
+        outcomes_by_kind = dict(sorted(kind_counts.items())) if kind_counts else None
+        egress_summary = tuple(summarize_terminal_egress(item) for item in state.terminal_egress)
         withheld = run_values_withheld(
             instance, run_id, access, source_observations=state.source_observations
         )
@@ -454,6 +461,7 @@ def procedure_run_card(
         # C14: values extracted from restricted Captures stay withheld, while
         # it runs and after: node summaries, the result, refusal details.
         result = None
+        result_truncated = False
         nodes = [node.model_copy(update={"summary": None}) for node in nodes]
         if terminal is not None:
             terminal = _TERMINAL.validate_python(
@@ -487,10 +495,13 @@ def procedure_run_card(
         triggered_by=trigger,
         actor=actor,
         receipt_digest=receipt_digest,
+        counts=counts,
         result=result,
-        outcomes=outcomes,
+        result_truncated=result_truncated,
+        outcomes_count=outcomes_count,
+        outcomes_by_kind=outcomes_by_kind,
         terminal=terminal,
-        terminal_egress=egress,
+        terminal_egress_summary=egress_summary,
         completeness=completeness,
         withheld=withheld,
         next=tuple(next_steps),

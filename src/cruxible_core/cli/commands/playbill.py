@@ -12372,6 +12372,15 @@ def dispatch_line(
         "Line's mandate: it may propose, never settle."
     ),
 )
+@click.option(
+    "--full",
+    "output_full",
+    is_flag=True,
+    default=False,
+    help=(
+        "With --json, emit the full raw ProcedureRunState receipt instead of the compact summary."
+    ),
+)
 @json_option
 @handle_errors
 def run_line(
@@ -12382,6 +12391,7 @@ def run_line(
     occurrence_id: str | None,
     evaluation_time: str | None,
     parameters_file: str | None,
+    output_full: bool,
     output_json: bool,
 ) -> None:
     """Run LINE once now: one manual occurrence under the Line's inputs, budgets and authority.
@@ -12423,12 +12433,76 @@ def run_line(
         command_name="cruxible line run",
     )
     if output_json:
-        _emit_json(result.model_dump(mode="json"))
+        if output_full:
+            _emit_json(result.model_dump(mode="json"))
+        else:
+            from cruxible_client.contracts.primitives import compact_json
+
+            click.echo(compact_json(_compact_line_run_payload(result), default=str))
         _exit_for_run(result)
         return
     _echo_run_outcome(result, result.run_id or line)
     _echo_source_observations(result)
     _exit_for_run(result)
+
+
+def _compact_line_run_payload(result: contracts.ProcedureRunState) -> dict[str, Any]:
+    """Compact summary JSON for ``cruxible line run --json``; ``--full`` prints the raw receipt."""
+
+    from collections import Counter
+
+    from cruxible_client.contracts.operational_reads import (
+        summarize_terminal_egress,
+        trim_run_result_preview,
+    )
+
+    proc_id = result.procedure_identity
+    procedure = (
+        f"{proc_id.get('kind')}:{proc_id.get('name')}"
+        if isinstance(proc_id, Mapping) and proc_id.get("kind") and proc_id.get("name")
+        else str(proc_id)
+    )
+    payload: dict[str, Any] = {
+        "status": result.status,
+        "procedure": procedure,
+        "coordinate": result.bound_coordinate.git_oid[:12],
+        "evaluation_time": result.evaluation_time,
+    }
+    if result.run_id is not None:
+        payload["run_id"] = result.run_id
+    if result.receipt_digest is not None:
+        payload["receipt_digest"] = result.receipt_digest
+    if result.counts is not None:
+        payload["counts"] = result.counts.model_dump(mode="json")
+    if result.gate_outcome is not None:
+        payload["gate_outcome"] = result.gate_outcome.model_dump(mode="json")
+    if result.completeness is not None:
+        payload["completeness"] = result.completeness.model_dump(mode="json")
+    if result.outcomes:
+        counts = Counter(str(item.get("event_kind", "unknown")) for item in result.outcomes)
+        payload["outcomes_count"] = len(result.outcomes)
+        payload["outcomes_by_kind"] = dict(sorted(counts.items()))
+    if result.findings_count:
+        payload["findings_count"] = result.findings_count
+    if result.terminal_egress:
+        payload["terminal_egress"] = [
+            summarize_terminal_egress(item).model_dump(mode="json")
+            for item in result.terminal_egress
+        ]
+    if result.result is not None:
+        preview, truncated = trim_run_result_preview(result.result)
+        payload["result"] = preview
+        if truncated:
+            payload["result_truncated"] = True
+    if result.terminal is not None:
+        payload["terminal"] = result.terminal.model_dump(mode="json")
+    if result.withheld is not None:
+        payload["withheld"] = result.withheld.model_dump(mode="json")
+    if result.next_operation:
+        payload["next_operation"] = result.next_operation
+    if result.run_id is not None:
+        payload["proof"] = f"cruxible get ProcedureRun:{result.run_id} --detail proof"
+    return payload
 
 
 @playbill_group.group("runbook")

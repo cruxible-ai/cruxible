@@ -211,8 +211,9 @@ def run_egress_line(egress: Mapping[str, Any]) -> str:
     if egress.get("refusal_code"):
         parts.append(str(egress["refusal_code"]))
     children = egress.get("children") or ()
-    if children:
-        parts.append(f"children {len(children)}")
+    children_count = egress.get("children_count") or len(children)
+    if children_count:
+        parts.append(f"children {children_count}")
     if egress.get("claims_same_count"):
         parts.append(f"{egress['claims_same_count']} unchanged")
     if egress.get("claims_diagnostics_count"):
@@ -696,10 +697,25 @@ def render_get(
                 if key == "outcomes" and result.kind == "procedure_run" and value:
                     lines.append(f"outcomes: {run_outcomes_text(value)}")
                     continue
-                if key == "terminal_egress" and result.kind == "procedure_run" and value:
+                if key == "outcomes_by_kind" and result.kind == "procedure_run" and value:
+                    total = card.get("outcomes_count") or sum(value.values())
+                    breakdown = ", ".join(f"{k} {n}" for k, n in sorted(value.items()))
+                    lines.append(f"outcomes: {total} ({breakdown})")
+                    continue
+                if key == "outcomes_count" and result.kind == "procedure_run":
+                    if not card.get("outcomes_by_kind") and not card.get("outcomes") and value:
+                        lines.append(f"outcomes: {value}")
+                    continue
+                if (
+                    key in {"terminal_egress", "terminal_egress_summary"}
+                    and result.kind == "procedure_run"
+                    and value
+                ):
                     lines.append("terminals:")
                     for egress in value:
                         lines.append("  " + run_egress_line(egress))
+                    continue
+                if key == "result_truncated" and result.kind == "procedure_run":
                     continue
                 if key == "result" and result.kind == "procedure_run" and value is not None:
                     lines.append(
