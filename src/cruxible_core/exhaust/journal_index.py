@@ -136,7 +136,7 @@ def proof_locators(event_kind: str, payload: object) -> tuple[str, ...]:
         if path := _text(payload.get("occurrence_path")):
             found.append("occurrence:" + path)
     elif event_kind == "source_read":
-        receipt = payload.get("receipt")
+        receipt = payload.get("receipt") or payload.get("manifest")
         if isinstance(receipt, dict) and (path := _text(receipt.get("occurrence_path"))):
             found.append("occurrence:" + path)
     elif event_kind == "produced_capture":
@@ -667,6 +667,8 @@ class JournalIndex:
         conn = sqlite3.connect(self.path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA foreign_keys=ON")
             if conn.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION:
                 _rebuild_schema(conn)
@@ -1382,6 +1384,33 @@ class JournalIndex:
             if row is None or row["event_kind"] not in PROOF_LOCATOR_KINDS:
                 raise JournalIntegrityError("noted proof record is not indexed")
             self._locate(conn, row, locators)
+
+    def note_proof_locators_batch(
+        self,
+        stream: JournalStreamIdentityV1,
+        *,
+        items: Iterable[tuple[str, int, tuple[str, ...]]],
+    ) -> None:
+        """Record locators for a batch of just-appended proof records in one transaction."""
+
+        batch = tuple(items)
+        if not batch:
+            return
+        key = _key(stream)
+        with self.connection() as conn:
+            synced: set[str] = set()
+            for partition_id, sequence, locators in batch:
+                if partition_id not in synced:
+                    self._sync(conn, stream, partition_id)
+                    synced.add(partition_id)
+                row = conn.execute(
+                    "SELECT id,event_kind,stream,run_id FROM records WHERE stream=? "
+                    "AND partition_id=? AND sequence=?",
+                    (key, partition_id, sequence),
+                ).fetchone()
+                if row is None or row["event_kind"] not in PROOF_LOCATOR_KINDS:
+                    raise JournalIntegrityError("noted proof record is not indexed")
+                self._locate(conn, row, locators)
 
     @staticmethod
     def _locate(conn: sqlite3.Connection, row: sqlite3.Row, locators: tuple[str, ...]) -> None:

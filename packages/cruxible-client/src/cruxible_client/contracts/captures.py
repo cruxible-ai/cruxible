@@ -108,8 +108,12 @@ from cruxible_client.contracts.source_references import (
     validate_source_commitment,
 )
 from cruxible_client.contracts.workspace_file import (
+    SourceReadManifest,
+    SourceReadManifestEntry,
     SourceReadReceipt,
     is_workspace_file_signature,
+    parse_source_read_manifest_entries,
+    source_read_manifest_digest,
     source_read_receipt_digest,
 )
 
@@ -2091,6 +2095,7 @@ class ProviderProducerReceiptResolution:
     receipt: ProviderInvocationReceipt
     occurrence: ProviderExternalOccurrencePlan
     source_read_receipt: SourceReadReceipt | None = None
+    source_read_manifest: SourceReadManifest | None = None
 
 
 def _procedure_producer_receipt_digest(
@@ -3361,6 +3366,7 @@ def validate_provider_external_capture_result(
     bound_generation: str,
     field: str = CAPTURE_FIELD,
     source_read_receipt: SourceReadReceipt | None = None,
+    source_read_manifest: SourceReadManifest | None = None,
 ) -> None:
     """Every Source-result validity check independent of the result's byte length.
 
@@ -3414,7 +3420,7 @@ def validate_provider_external_capture_result(
         # A CAS-sourced Capture records no logical source, coordinate, selector
         # or replayability: the wire's statements of them stay in the output the
         # invocation receipt digests, and the envelope names only the bytes.
-        if workspace_source or source_read_receipt is not None:
+        if workspace_source or source_read_receipt is not None or source_read_manifest is not None:
             raise CaptureFormatError("a workspace.file read is an external observation")
         return
     if (
@@ -3432,7 +3438,10 @@ def validate_provider_external_capture_result(
             f"{result.coordinate_type!r} and selector_type {result.selector_type!r} must be "
             "ones the CaptureContract pins"
         )
-    if workspace_source != (source_read_receipt is not None):
+    if source_read_receipt is not None and source_read_manifest is not None:
+        raise CaptureFormatError("workspace.file Capture takes either a receipt or a manifest")
+    has_source_read = source_read_receipt is not None or source_read_manifest is not None
+    if workspace_source != has_source_read:
         raise CaptureFormatError("workspace.file Capture requires exactly one source-read receipt")
     if source_read_receipt is not None and (
         source_read_receipt.run_id != receipt.run_id
@@ -3444,6 +3453,16 @@ def validate_provider_external_capture_result(
         or source_read_receipt.resolved_max_bytes != contract.selection_budget.max_bytes
     ):
         raise CaptureFormatError("workspace.file source-read receipt does not correspond")
+    if source_read_manifest is not None and (
+        source_read_manifest.run_id != receipt.run_id
+        or source_read_manifest.admission_binding_digest != receipt.admission_binding_digest
+        or source_read_manifest.occurrence_path != receipt.occurrence_path
+        or source_read_manifest.logical_source != result.source_identity
+        or source_read_manifest.provider_input_digest != receipt.input_digest
+        or source_read_manifest.policy_coordinate.generation_root != bound_generation
+        or source_read_manifest.resolved_max_bytes != contract.selection_budget.max_bytes
+    ):
+        raise CaptureFormatError("workspace.files source-read manifest does not correspond")
     if isinstance(contract, CaptureContract | NamedCaptureContract) and result.replayability != (
         "exact" if contract.replay == "exact" else "attested_only"
     ):
@@ -3479,6 +3498,8 @@ def build_provider_external_capture_v2(
     bound_generation: str,
     field: str = CAPTURE_FIELD,
     source_read_receipt: SourceReadReceipt | None = None,
+    source_read_manifest: SourceReadManifest | None = None,
+    source_read_manifest_entry: SourceReadManifestEntry | None = None,
     provider_output: object | None = None,
     derivation: CaptureDerivation | None = None,
 ) -> CaptureBuildResult:
@@ -3506,6 +3527,7 @@ def build_provider_external_capture_v2(
         bound_generation=bound_generation,
         field=field,
         source_read_receipt=source_read_receipt,
+        source_read_manifest=source_read_manifest,
     )
     contract_digest_value = capture_contract_digest(contract).tagged
     try:
@@ -3535,11 +3557,34 @@ def build_provider_external_capture_v2(
         raise CaptureFormatError("Provider Capture result differs from its invocation receipt")
     if workspace_source:
         # The invocation's input is this read's handoff (its digest is the read
-        # receipt's provider_input_digest, checked above), and the builtin's
-        # output names no field of its own: the bytes are the read's bytes.
-        assert source_read_receipt is not None
-        if result.bytes_digest != source_read_receipt.bytes_digest:
-            raise CaptureFormatError("workspace.file Capture bytes are not the bytes core read")
+        # receipt's or manifest's provider_input_digest, checked above), and the
+        # builtin's output names no field of its own: the bytes are the read's bytes.
+        if source_read_receipt is not None:
+            if result.bytes_digest != source_read_receipt.bytes_digest:
+                raise CaptureFormatError("workspace.file Capture bytes are not the bytes core read")
+        else:
+            assert source_read_manifest is not None
+            if source_read_manifest_entry is None:
+                raise CaptureFormatError(
+                    "workspace.files batched Capture requires its manifest entry"
+                )
+            coord_path = (
+                result.coordinate.get("relative_path")
+                if isinstance(result.coordinate, Mapping)
+                else None
+            )
+            entry_requested = (
+                source_read_manifest_entry.requested_path
+                or source_read_manifest_entry.relative_path
+            )
+            if (
+                coord_path not in {source_read_manifest_entry.relative_path, entry_requested}
+                or result.bytes_digest != source_read_manifest_entry.bytes_digest
+                or result.byte_length != source_read_manifest_entry.byte_length
+            ):
+                raise CaptureFormatError(
+                    "workspace.files Capture bytes do not match its manifest entry"
+                )
     stored = store.store(content)
     if stored.digest != result.bytes_digest:
         raise CasError("Provider Capture material CAS digest did not reproduce")
@@ -3554,7 +3599,11 @@ def build_provider_external_capture_v2(
         materialization_digest=receipt.materialization_digest,
         invocation_receipt_digest=receipt_digest,
         source_read_receipt_digest=(
-            None if source_read_receipt is None else source_read_receipt_digest(source_read_receipt)
+            source_read_receipt_digest(source_read_receipt)
+            if source_read_receipt is not None
+            else source_read_manifest_digest(source_read_manifest)
+            if source_read_manifest is not None
+            else None
         ),
         secret_references=occurrence.secret_plan.references,
         egress=receipt.egress,
@@ -4392,9 +4441,13 @@ def _verify_capture_once(
             ):
                 raise CaptureFormatError("provider Capture resolved receipt is not admissible")
             source_read = resolved_receipt.source_read_receipt
-            if is_workspace_file_signature(evidence.operation_signature_digest) != (
-                source_read is not None
-            ):
+            source_manifest = resolved_receipt.source_read_manifest
+            if source_read is not None and source_manifest is not None:
+                raise CaptureFormatError(
+                    "provider Capture cannot carry both source-read receipt and manifest"
+                )
+            has_source_read = source_read is not None or source_manifest is not None
+            if is_workspace_file_signature(evidence.operation_signature_digest) != has_source_read:
                 raise CaptureFormatError("provider Capture source-read receipt is unavailable")
             if source_read is not None and (
                 not isinstance(envelope.source, ExternalSourceReference)
@@ -4409,6 +4462,22 @@ def _verify_capture_once(
                 or source_read.resolved_max_bytes != contract.selection_budget.max_bytes
             ):
                 raise CaptureFormatError("provider Capture source-read receipt does not correspond")
+            if source_manifest is not None and (
+                not isinstance(envelope.source, ExternalSourceReference)
+                or evidence.source_read_receipt_digest
+                != source_read_manifest_digest(source_manifest)
+                or source_manifest.run_id != receipt.run_id
+                or source_manifest.admission_binding_digest != receipt.admission_binding_digest
+                or source_manifest.occurrence_path != receipt.occurrence_path
+                or source_manifest.logical_source != envelope.source.source_identity
+                or source_manifest.provider_input_digest != receipt.input_digest
+                or source_manifest.policy_coordinate.generation_root
+                != envelope.run_coordinate.bound_generation
+                or source_manifest.resolved_max_bytes != contract.selection_budget.max_bytes
+            ):
+                raise CaptureFormatError(
+                    "provider Capture source-read manifest does not correspond"
+                )
         elif (
             not isinstance(resolved_receipt, ProcedureProducerReceiptProtocol)
             or resolved_receipt.tag != "playbill-procedure-producer-receipt-v1"
@@ -4518,6 +4587,7 @@ def _verify_capture_once(
                 ):
                     if not isinstance(resolved_receipt, ProviderProducerReceiptResolution) or (
                         resolved_receipt.source_read_receipt is None
+                        and resolved_receipt.source_read_manifest is None
                     ):
                         raise CaptureFormatError(
                             "workspace.file source-read receipt is unavailable"
@@ -4525,15 +4595,78 @@ def _verify_capture_once(
                     # A workspace.file Capture commits the exact bytes core read; the
                     # structuring output digested by the invocation receipt is not
                     # the material. The bytes are the read's bytes, exactly.
-                    source_read = resolved_receipt.source_read_receipt
-                    if (
-                        "sha256:" + hashlib.sha256(material).hexdigest() != source_read.bytes_digest
-                        or len(material) != source_read.byte_length
-                        or envelope.commitment.digest != source_read.bytes_digest
-                    ):
-                        raise CaptureFormatError(
-                            "workspace.file material is not the bytes core read"
+                    material_digest = "sha256:" + hashlib.sha256(material).hexdigest()
+                    if resolved_receipt.source_read_receipt is not None:
+                        source_read = resolved_receipt.source_read_receipt
+                        if (
+                            material_digest != source_read.bytes_digest
+                            or len(material) != source_read.byte_length
+                            or envelope.commitment.digest != source_read.bytes_digest
+                        ):
+                            raise CaptureFormatError(
+                                "workspace.file material is not the bytes core read"
+                            )
+                    else:
+                        source_manifest = resolved_receipt.source_read_manifest
+                        assert source_manifest is not None
+                        if not store.verify(source_manifest.entries_digest):
+                            raise CaptureFormatError(
+                                "workspace.files source-read manifest entries are unavailable"
+                            )
+                        entries_raw = store.read(
+                            source_manifest.entries_digest,
+                            access=BodyAccessContext(
+                                principal_id="playbill-compiler",
+                                can_read_body=True,
+                            ),
                         )
+                        if (
+                            "sha256:" + hashlib.sha256(entries_raw).hexdigest()
+                            != source_manifest.entries_digest
+                        ):
+                            raise CaptureFormatError(
+                                "workspace.files source-read manifest entries digest mismatch"
+                            )
+                        try:
+                            parsed_entries = parse_source_read_manifest_entries(entries_raw)
+                        except (ValidationError, ValueError) as exc:
+                            raise CaptureFormatError(
+                                "workspace.files source-read manifest entries are malformed"
+                            ) from exc
+                        if (
+                            len(parsed_entries.entries) != source_manifest.entry_count
+                            or sum(item.byte_length for item in parsed_entries.entries)
+                            != source_manifest.total_bytes
+                        ):
+                            raise CaptureFormatError(
+                                "workspace.files source-read manifest summary disagrees "
+                                "with entries"
+                            )
+                        coord_path = (
+                            envelope.source.coordinate.get("relative_path")
+                            if isinstance(envelope.source.coordinate, Mapping)
+                            else None
+                        )
+                        matched_entries = [
+                            item
+                            for item in parsed_entries.entries
+                            if isinstance(coord_path, str)
+                            and coord_path
+                            in {item.relative_path, item.requested_path or item.relative_path}
+                        ]
+                        if len(matched_entries) != 1:
+                            raise CaptureFormatError(
+                                "workspace.files Capture path is not uniquely attested by manifest"
+                            )
+                        matched_entry = matched_entries[0]
+                        if (
+                            material_digest != matched_entry.bytes_digest
+                            or len(material) != matched_entry.byte_length
+                            or envelope.commitment.digest != matched_entry.bytes_digest
+                        ):
+                            raise CaptureFormatError(
+                                "workspace.files material is not the bytes attested by manifest"
+                            )
     if isinstance(envelope.source, CasSourceReference):
         if envelope.source.content_digest != envelope.commitment.digest:
             raise CaptureFormatError("Capture CAS source differs from its commitment")

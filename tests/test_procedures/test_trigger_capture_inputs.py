@@ -155,11 +155,13 @@ def admission(instance, run_id):
     journal, _ = _journal(instance)
     records = journal.select_records(_stream(instance), run_id=run_id, event_kind="admission_bound")
     assert len(records) == 1
-    raw = instance.body_store().read(
+    bodies = instance.body_store()
+    access = BodyAccessContext(principal_id="test", can_read_body=True)
+    raw = bodies.read(
         records[0].record.payload_digest,
-        access=BodyAccessContext(principal_id="test", can_read_body=True),
+        access=access,
     )
-    return parse_admission_payload(parse_journal_payload(raw))
+    return parse_admission_payload(parse_journal_payload(raw), bodies=bodies, access=access)
 
 
 @pytest.mark.parametrize("privacy", ["direct_allowed", "pseudonymous_required"])

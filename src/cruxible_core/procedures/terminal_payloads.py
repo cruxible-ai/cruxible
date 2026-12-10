@@ -429,8 +429,132 @@ def join_source_capture_associations(
     )
 
 
+#: Frozen v10 admission_bound tag (inline static commitments) and additive v11 tag (CAS-ref).
+ADMISSION_BOUND_PAYLOAD_V10_TAG = "playbill-procedure-admission-bound-payload-v10"
+ADMISSION_BOUND_PAYLOAD_V11_TAG = "playbill-procedure-admission-bound-payload-v11"
+ADMISSION_STATIC_COMMITMENTS_V1_TAG = "playbill-procedure-admission-static-commitments-v1"
+
+#: Large static admission fields factored into the run-free CAS body in v11.
+_ADMISSION_STATIC_FIELDS = (
+    "full_pins",
+    "node_pin_sets",
+    "accepted_state_inputs",
+    "landed_capture_inputs",
+    "exhaust_inputs",
+    "budget",
+    "hard_caps",
+    "resolved_provider_bindings",
+    "selection_decision",
+)
+#: Per-occurrence fields that stay on the admission record and are re-attached
+#: onto the static acquisition plan when reconstructing v10 from v11.
+_ACQUISITION_PLAN_OCCURRENCE_FIELDS = ("occurrence_id", "occurrence_evaluation_time")
+
+
+def split_admission_bound_payload(
+    payload: Mapping[str, Any], *, store: Callable[[bytes], str]
+) -> dict[str, Any]:
+    """Store static admission commitments and acquisition plan in a run-free CAS body (v11).
+
+    Nothing in the stored ``playbill-procedure-admission-static-commitments-v1``
+    body carries ``run_id``, ``admitted_at``, ``occurrence_id``, or
+    ``occurrence_evaluation_time``, so repeated runs of the same Line at the
+    same coordinate reproduce the exact same CAS digest.
+    """
+
+    if payload.get("tag") != ADMISSION_BOUND_PAYLOAD_V10_TAG:
+        return dict(payload)
+    admission = payload.get("admission")
+    if not isinstance(admission, Mapping):
+        return dict(payload)
+    admission_static = {key: admission[key] for key in _ADMISSION_STATIC_FIELDS if key in admission}
+    admission_inline = {
+        key: value for key, value in admission.items() if key not in _ADMISSION_STATIC_FIELDS
+    }
+    plan = payload.get("acquisition_plan")
+    plan_static: dict[str, Any] | None = None
+    if isinstance(plan, Mapping):
+        plan_static = {
+            key: value
+            for key, value in plan.items()
+            if key not in _ACQUISITION_PLAN_OCCURRENCE_FIELDS
+        }
+    static_body: dict[str, Any] = {
+        "tag": ADMISSION_STATIC_COMMITMENTS_V1_TAG,
+        "admission_static": admission_static,
+        "admission_material_manifest": payload["admission_material_manifest"],
+        "acquisition_plan_static": plan_static,
+    }
+    static_digest = store(canonical_bytes(static_body))
+    return {
+        "tag": ADMISSION_BOUND_PAYLOAD_V11_TAG,
+        "admission": admission_inline,
+        "admission_material_manifest_digest": payload["admission_material_manifest_digest"],
+        "acquisition_plan_digest": payload.get("acquisition_plan_digest"),
+        "required_reservation_ids": payload.get("required_reservation_ids", []),
+        "static_commitments_digest": static_digest,
+    }
+
+
+def join_admission_bound_payload(payload: object, read_body: Callable[[str], bytes]) -> object:
+    """Reconstruct a v10-shaped admission_bound payload from v11; leave v10 untouched."""
+
+    if not isinstance(payload, Mapping) or payload.get("tag") != ADMISSION_BOUND_PAYLOAD_V11_TAG:
+        return payload
+    static_digest = payload.get("static_commitments_digest")
+    if not isinstance(static_digest, str):
+        raise TerminalPayloadError("v11 admission_bound payload lacks static_commitments_digest")
+    admission_inline = payload.get("admission")
+    if not isinstance(admission_inline, Mapping):
+        raise TerminalPayloadError("v11 admission_bound payload lacks admission")
+    body = _body(read_body, static_digest, tag=ADMISSION_STATIC_COMMITMENTS_V1_TAG)
+    admission_static = body.get("admission_static")
+    if not isinstance(admission_static, Mapping):
+        raise TerminalPayloadError("admission static commitments body lacks admission_static")
+    overlap = set(admission_inline) & set(admission_static)
+    if overlap:
+        raise TerminalPayloadError("v11 admission_bound overlaps its static commitments body")
+    admission = {**admission_inline, **admission_static}
+    plan_static = body.get("acquisition_plan_static")
+    plan: dict[str, Any] | None = None
+    if plan_static is not None:
+        if not isinstance(plan_static, Mapping):
+            raise TerminalPayloadError("admission static commitments plan is malformed")
+        plan = {
+            **plan_static,
+            "occurrence_id": admission.get("occurrence_id"),
+            "occurrence_evaluation_time": admission.get("occurrence_evaluation_time"),
+        }
+    return {
+        "tag": ADMISSION_BOUND_PAYLOAD_V10_TAG,
+        "admission": admission,
+        "admission_material_manifest": body.get("admission_material_manifest"),
+        "admission_material_manifest_digest": payload.get("admission_material_manifest_digest"),
+        "acquisition_plan": plan,
+        "acquisition_plan_digest": payload.get("acquisition_plan_digest"),
+        "required_reservation_ids": payload.get("required_reservation_ids", []),
+    }
+
+
+def join_admission_bound_read(
+    payload: CanonicalValue | UnavailablePayload,
+    bodies: Any,
+    *,
+    access: BodyAccessContext,
+) -> CanonicalValue | UnavailablePayload:
+    """Join an ``admission_bound`` read; a lost static-commitments body is unavailable."""
+
+    return _join_read(join_admission_bound_payload, payload, bodies, access=access)
+
+
 __all__ = [
+    "ADMISSION_BOUND_PAYLOAD_V10_TAG",
+    "ADMISSION_BOUND_PAYLOAD_V11_TAG",
+    "ADMISSION_STATIC_COMMITMENTS_V1_TAG",
     "ASSOCIATION_MEMBERS_BODY_V1",
+    "join_admission_bound_payload",
+    "join_admission_bound_read",
+    "split_admission_bound_payload",
     "join_source_capture_associations",
     "split_source_capture_associations",
     "DERIVED_SOURCE_REQUEST_BODY_V1",

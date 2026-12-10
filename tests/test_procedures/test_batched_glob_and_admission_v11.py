@@ -1,0 +1,451 @@
+"""Verification tests for batched glob manifests (v1), admission_bound v11, and line_run_phases."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import sqlite3
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+import structlog
+
+from cruxible_client.contracts.captures import (
+    CaptureFormatError,
+    ProviderInvocationCaptureEvidence,
+    ProviderProducerReceiptResolution,
+    capture_contract_path,
+    parse_capture_contract,
+    parse_capture_envelope,
+    render_capture_envelope,
+    verify_capture,
+)
+from cruxible_client.contracts.cas_contracts import BodyAccessContext
+from cruxible_client.contracts.errors import ExecutionError
+from cruxible_client.contracts.workspace_file import (
+    SOURCE_READ_MANIFEST_TAG,
+    SourceReadManifestEntry,
+    parse_source_read_manifest_entries,
+    render_source_read_manifest_entries,
+    source_read_manifest_digest,
+)
+from cruxible_core.documents.workspace_file import WorkspaceFileReader
+from cruxible_core.exhaust.payloads import read_payload
+from cruxible_core.exhaust.producer_receipts import journal_producer_receipt_resolver
+from cruxible_core.procedures.execution import (
+    ProcedureAdmissionBoundPayload,
+    parse_admission_payload,
+)
+from cruxible_core.procedures.terminal_payloads import (
+    ADMISSION_BOUND_PAYLOAD_V10_TAG,
+    ADMISSION_BOUND_PAYLOAD_V11_TAG,
+    join_admission_bound_read,
+)
+from cruxible_core.runtime.provider_runtime import ProviderRuntimeOperator
+from cruxible_core.service.procedures.procedure_runs import (
+    LineRunRequest,
+    _journal,
+    _stream,
+    service_run_playbill_line,
+)
+from tests.support.operation_world import NOW, actor
+from tests.test_procedures.test_completeness_transfer import _Clock
+from tests.test_procedures.test_workspace_read_requests import KIND, _world
+
+
+def _glob_world(
+    tmp_path: Path,
+    *,
+    glob: str = "pkg/*.txt",
+    max_files: int = 100,
+    line_name: str = "test.read-line",
+) -> tuple[Any, Path]:
+    from cruxible_client.contracts.authoring.inputs import LineInput
+    from tests.support.operation_world import author, author_procedure
+    from tests.support.procedures import procedure_limits, procedure_spec
+
+    instance = _world(tmp_path)
+    root = tmp_path / "workspace"
+    root.mkdir(parents=True, exist_ok=True)
+    author_procedure(
+        instance,
+        procedure_spec(
+            reference_text=True,
+            procedure="test.read",
+            input={},
+            output={"documents": f"list<capture<{KIND}>>{{max_items: 1000}}"},
+            slots={"read": {"capability": "workspace.files@1"}},
+            steps=[
+                {
+                    "call": "doc",
+                    "captures": {"captures": KIND},
+                    "slot": "read",
+                    "input": {
+                        "logical_source": "commerce.production.orders",
+                        "glob": glob,
+                        "max_files": max_files,
+                    },
+                },
+            ],
+            returns={"fields": {"documents": "$steps.doc.captures"}},
+            hard_caps=procedure_limits(provider_calls=100, capture_bytes=262_144),
+        ),
+    )
+    author(
+        instance,
+        LineInput.model_validate(
+            {
+                "kind": "line",
+                "name": line_name,
+                "procedure_name": "test.read",
+                "bindings": {},
+                "acquisition": {},
+                "findings": {},
+                "parameters": {},
+            }
+        ),
+        name=f"line-{line_name}",
+    )
+    return instance, root
+
+
+def _run_glob_line(
+    instance: Any,
+    root: Path,
+    *,
+    line: str = "test.read-line",
+    minutes: int = 0,
+) -> Any:
+    return service_run_playbill_line(
+        instance,
+        path_identity_digest=line,
+        request=LineRunRequest(line=line),
+        actor_context=actor().model_copy(update={"timestamp": NOW + timedelta(minutes=minutes)}),
+        caller_rung=2,
+        daemon_clock=_Clock(NOW + timedelta(minutes=minutes)),
+        provider_runtime_operator=ProviderRuntimeOperator(root.parent / "state"),
+        workspace_file_reader=WorkspaceFileReader(
+            instance_id=instance.descriptor.instance_id,
+            operating_profile="local",
+            attached_roots=(root,),
+            managed_roots=(instance.root,),
+        ),
+    )
+
+
+def _accepted_contract(instance: Any) -> Any:
+    coord = instance.accepted_coordinate()
+    tree = instance.tree_at(coord.git_oid)
+    path = capture_contract_path(KIND)
+    return parse_capture_contract(tree[path], path=path)
+
+
+class _StaticResolver:
+    """Minimal resolver returning a fixed ProviderProducerReceiptResolution for tamper tests."""
+
+    def __init__(self, resolution: ProviderProducerReceiptResolution) -> None:
+        self._resolution = resolution
+
+    def producer_receipt(self, digest: str, *, run_id: str) -> ProviderProducerReceiptResolution:
+        return self._resolution
+
+    def produced_capture(self, capture_digest: str, *, run_id: str) -> tuple[Any, ...]:
+        return ()
+
+    def recall_verified(self, digest: str) -> Any:
+        return None
+
+    def remember_verified(self, digest: str, record: Any) -> None:
+        return None
+
+
+def test_batched_glob_manifest_verifies_granular_captures_and_rejects_tamper_and_replay(
+    tmp_path: Path,
+) -> None:
+    """Every matched file's Capture verifies against playbill-source-read-manifest-v1;
+    tampering with bytes, manifest entries, cross-file swaps, or replaying a manifest
+    against another run or occurrence fails closed."""
+
+    instance, root = _glob_world(tmp_path, glob="pkg/*.txt", max_files=20)
+    (root / "pkg").mkdir()
+    (root / "pkg" / "alpha.txt").write_bytes(b"alpha payload\n")
+    (root / "pkg" / "beta.txt").write_bytes(b"beta payload\n")
+    (root / "pkg" / "gamma.txt").write_bytes(b"gamma payload\n")
+
+    state = _run_glob_line(instance, root, minutes=0)
+    assert state.status == "succeeded", state.terminal
+    assert state.run_id is not None
+    assert state.receipt.budget.observed.provider_calls == 1
+
+    journal, _ = _journal(instance)
+    stream = _stream(instance)
+    records = journal.select_records(stream, run_id=state.run_id)
+    event_kinds = [row.record.event_kind for row in records]
+    assert event_kinds.count("source_request_derived") == 1
+    assert event_kinds.count("source_read") == 1
+    assert event_kinds.count("provider_invocation_started") == 1
+    assert event_kinds.count("provider_invocation_completed") == 1
+
+    bodies = instance.body_store()
+    access = BodyAccessContext(principal_id="test-verify", can_read_body=True)
+    resolver = journal_producer_receipt_resolver(
+        journal=journal,
+        instance_id=instance.descriptor.instance_id,
+        bodies=bodies,
+    )
+    contract = _accepted_contract(instance)
+    assert isinstance(state.result, dict)
+    digests = tuple(state.result["documents"])
+    assert len(digests) == 3
+
+    envelopes = [parse_capture_envelope(bodies.read(digest, access=access)) for digest in digests]
+    producer_digests = {
+        env.producer.qualified: env.run_coordinate.executable_digest for env in envelopes
+    }
+    for digest in digests:
+        verify_capture(
+            digest,
+            contract=contract,
+            store=bodies,
+            producer_artifact_digests=producer_digests,
+            producer_receipt_resolver=resolver,
+            require_production_proof=True,
+        )
+
+    alpha_digest = digests[0]
+    alpha_env = envelopes[0]
+    beta_env = envelopes[1]
+    assert isinstance(alpha_env.production_evidence, ProviderInvocationCaptureEvidence)
+    resolved = resolver.producer_receipt(
+        alpha_env.production_evidence.invocation_receipt_digest,
+        run_id=state.run_id,
+    )
+    assert isinstance(resolved, ProviderProducerReceiptResolution)
+    assert resolved.source_read_receipt is None
+    assert resolved.source_read_manifest is not None
+    assert resolved.source_read_manifest.tag == SOURCE_READ_MANIFEST_TAG
+    manifest = resolved.source_read_manifest
+
+    # 1. Tamper: replay manifest against a mismatched run_id.
+    tampered_run = manifest.model_copy(update={"run_id": "RUN-" + "f" * 64})
+    bad_resolution = ProviderProducerReceiptResolution(
+        receipt=resolved.receipt,
+        occurrence=resolved.occurrence,
+        source_read_manifest=tampered_run,
+    )
+    with pytest.raises(CaptureFormatError, match="source-read manifest does not correspond"):
+        verify_capture(
+            alpha_digest,
+            contract=contract,
+            store=bodies,
+            producer_artifact_digests=producer_digests,
+            producer_receipt_resolver=_StaticResolver(bad_resolution),
+            require_production_proof=False,
+        )
+
+    # 2. Tamper: swap beta's commitment onto alpha's path (cross-file swap within same glob).
+    swapped_alpha = alpha_env.model_copy(update={"commitment": beta_env.commitment})
+    swapped_digest = bodies.store(render_capture_envelope(swapped_alpha)).digest
+    with pytest.raises(CaptureFormatError, match="not the bytes attested by manifest"):
+        verify_capture(
+            swapped_digest,
+            contract=contract,
+            store=bodies,
+            producer_artifact_digests=producer_digests,
+            producer_receipt_resolver=_StaticResolver(resolved),
+            require_production_proof=False,
+        )
+
+    # 3. Tamper: corrupt entries summary (entry_count mismatch against entries CAS body).
+    bad_count_manifest = manifest.model_copy(update={"entry_count": 99})
+    bad_count_env = alpha_env.model_copy(
+        update={
+            "production_evidence": alpha_env.production_evidence.model_copy(
+                update={
+                    "source_read_receipt_digest": source_read_manifest_digest(bad_count_manifest)
+                }
+            )
+        }
+    )
+    bad_count_digest = bodies.store(render_capture_envelope(bad_count_env)).digest
+    with pytest.raises(CaptureFormatError, match="summary disagrees"):
+        verify_capture(
+            bad_count_digest,
+            contract=contract,
+            store=bodies,
+            producer_artifact_digests=producer_digests,
+            producer_receipt_resolver=_StaticResolver(
+                ProviderProducerReceiptResolution(
+                    receipt=resolved.receipt,
+                    occurrence=resolved.occurrence,
+                    source_read_manifest=bad_count_manifest,
+                )
+            ),
+            require_production_proof=False,
+        )
+
+    # 4. Tamper: point manifest entries_digest to forged entries omitting alpha.txt.
+    forged_entries = render_source_read_manifest_entries(
+        [
+            SourceReadManifestEntry(
+                relative_path="pkg/other.txt",
+                bytes_digest="sha256:" + hashlib.sha256(b"other").hexdigest(),
+                byte_length=5,
+            )
+        ]
+    )
+    forged_entries_digest = bodies.store(forged_entries, journal_payload=True).digest
+    forged_manifest = manifest.model_copy(
+        update={"entries_digest": forged_entries_digest, "entry_count": 1, "total_bytes": 5}
+    )
+    forged_env = alpha_env.model_copy(
+        update={
+            "production_evidence": alpha_env.production_evidence.model_copy(
+                update={"source_read_receipt_digest": source_read_manifest_digest(forged_manifest)}
+            )
+        }
+    )
+    forged_env_digest = bodies.store(render_capture_envelope(forged_env)).digest
+    with pytest.raises(CaptureFormatError, match="not uniquely attested by manifest"):
+        verify_capture(
+            forged_env_digest,
+            contract=contract,
+            store=bodies,
+            producer_artifact_digests=producer_digests,
+            producer_receipt_resolver=_StaticResolver(
+                ProviderProducerReceiptResolution(
+                    receipt=resolved.receipt,
+                    occurrence=resolved.occurrence,
+                    source_read_manifest=forged_manifest,
+                )
+            ),
+            require_production_proof=False,
+        )
+
+    # 5. Unchanged second run reuses the exact same run-free entries CAS body.
+    second = _run_glob_line(instance, root, minutes=5)
+    assert second.status == "succeeded", second.terminal
+    assert second.source_observations[0].source_read_manifest is not None
+    assert (
+        second.source_observations[0].source_read_manifest.entries_digest == manifest.entries_digest
+    )
+    parsed_entries = parse_source_read_manifest_entries(
+        bodies.read(manifest.entries_digest, access=access)
+    )
+    assert [e.relative_path for e in parsed_entries.entries] == [
+        "pkg/alpha.txt",
+        "pkg/beta.txt",
+        "pkg/gamma.txt",
+    ]
+
+
+def test_admission_bound_v11_dedups_static_commitments_and_preserves_frozen_v10(
+    tmp_path: Path,
+) -> None:
+    """New runs journal admission_bound v11 citing a run-free static commitments CAS body,
+    unchanged runs reuse that CAS digest, tampering fails closed, and frozen v10 payloads
+    continue to parse without a body store."""
+
+    instance, root = _glob_world(tmp_path, glob="pkg/*.txt", max_files=10)
+    (root / "pkg").mkdir()
+    (root / "pkg" / "one.txt").write_bytes(b"hello\n")
+
+    first = _run_glob_line(instance, root, minutes=0)
+    second = _run_glob_line(instance, root, minutes=5)
+    assert first.status == "succeeded" and second.status == "succeeded"
+    assert first.run_id is not None and second.run_id is not None
+
+    journal, _ = _journal(instance)
+    stream = _stream(instance)
+    bodies = instance.body_store()
+    access = BodyAccessContext(principal_id="test-v11", can_read_body=True)
+
+    rec1 = journal.select_records(stream, run_id=first.run_id, event_kind="admission_bound")[0]
+    rec2 = journal.select_records(stream, run_id=second.run_id, event_kind="admission_bound")[0]
+    raw1 = read_payload(bodies, rec1.record.payload_digest, access=access)
+    raw2 = read_payload(bodies, rec2.record.payload_digest, access=access)
+    assert isinstance(raw1, dict) and isinstance(raw2, dict)
+    assert raw1["tag"] == ADMISSION_BOUND_PAYLOAD_V11_TAG
+    assert raw2["tag"] == ADMISSION_BOUND_PAYLOAD_V11_TAG
+    # Static commitments CAS digest is 100% run-free and deduplicated across runs.
+    assert raw1["static_commitments_digest"] == raw2["static_commitments_digest"]
+
+    # Round-trip v11 through parse_admission_payload and verify frozen v10 still parses inline.
+    bound1 = parse_admission_payload(raw1, bodies=bodies, access=access)
+    assert isinstance(bound1, ProcedureAdmissionBoundPayload)
+    assert bound1.acquisition_plan is not None
+    assert bound1.admission.run_id == first.run_id
+    v10_dict = bound1.model_dump(mode="json")
+    assert v10_dict["tag"] == ADMISSION_BOUND_PAYLOAD_V10_TAG
+    assert parse_admission_payload(v10_dict) == bound1  # frozen v10 needs no body store
+
+    # v11 without a body store refuses explicitly.
+    with pytest.raises(ExecutionError, match="v11 requires a body store"):
+        parse_admission_payload(raw1)
+
+    # Tampering with static commitments (e.g. changing acquisition_plan_digest) fails closed.
+    tampered = copy.deepcopy(raw1)
+    tampered["acquisition_plan_digest"] = "sha256:" + "0" * 64
+    with pytest.raises((ExecutionError, ValueError)):
+        parse_admission_payload(tampered, bodies=bodies, access=access)
+
+    # Missing static commitments CAS body yields UnavailablePayload via join_admission_bound_read.
+    missing_ref = copy.deepcopy(raw1)
+    missing_ref["static_commitments_digest"] = "sha256:" + "a" * 64
+    joined_missing = join_admission_bound_read(missing_ref, bodies, access=access)
+    assert getattr(joined_missing, "state", None) == "unavailable"
+
+
+def test_exhaust_sqlite_indexes_use_wal_mode(tmp_path: Path) -> None:
+    """Derived exhaust SQLite indexes run in WAL mode with synchronous=NORMAL."""
+
+    instance, root = _glob_world(tmp_path, glob="pkg/*.txt", max_files=10)
+    (root / "pkg").mkdir()
+    (root / "pkg" / "one.txt").write_bytes(b"hello\n")
+
+    state = _run_glob_line(instance, root, minutes=0)
+    assert state.status == "succeeded"
+
+    exhaust_dir = instance.root / instance.descriptor.storage.exhaust / "procedure-runs"
+    for db_name in ("event-index.sqlite3", "procedure-run-index.sqlite"):
+        db_path = exhaust_dir / db_name
+        assert db_path.is_file(), db_path
+        conn = sqlite3.connect(db_path)
+        try:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        finally:
+            conn.close()
+        assert str(mode).lower() == "wal", (db_name, mode)
+
+
+def test_line_run_phases_structlog_emission(tmp_path: Path) -> None:
+    """Every Line run emits a compact structured line_run_phases log event with stage timings."""
+
+    instance, root = _glob_world(tmp_path, glob="pkg/*.txt", max_files=10)
+    (root / "pkg").mkdir()
+    (root / "pkg" / "one.txt").write_bytes(b"hello\n")
+
+    with structlog.testing.capture_logs() as captured:
+        state = _run_glob_line(instance, root, minutes=0)
+
+    assert state.status == "succeeded"
+    phase_events = [item for item in captured if item.get("event") == "line_run_phases"]
+    assert len(phase_events) == 1, captured
+    event = phase_events[0]
+    assert event["line"] == "test.read-line"
+    assert event["run_id"] == state.run_id
+    assert event["status"] == "ok"
+    assert event["run_status"] == "succeeded"
+    for key in (
+        "total_ms",
+        "admission_ms",
+        "acquire_ms",
+        "provider_ms",
+        "terminal_ms",
+        "journal_ms",
+        "other_ms",
+    ):
+        assert isinstance(event[key], (int, float)) and event[key] >= 0, (key, event)
+    assert event["total_ms"] >= 0

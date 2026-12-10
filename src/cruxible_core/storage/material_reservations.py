@@ -591,7 +591,9 @@ class ProcedureMaterialReservationStore:
                         raise ProcedureMaterialRecoveryRequired(
                             "run_recovery_required: admission reference cannot be authenticated"
                         ) from exc
-                    members = _validated_admission_material_members(payload)
+                    members = _validated_admission_material_members(
+                        payload, bodies=bodies, access=access
+                    )
                     if any(
                         member.input_name == reservation.input_name
                         and member.plane == reservation.plane
@@ -628,7 +630,9 @@ class ProcedureMaterialReservationStore:
         return tuple(item for item in released if item not in withheld)
 
 
-def _validated_admission_material_members(payload: object) -> tuple[Any, ...]:
+def _validated_admission_material_members(
+    payload: object, *, bodies: Any = None, access: BodyAccessContext | None = None
+) -> tuple[Any, ...]:
     """Parse a V3 admission manifest without creating a module import cycle."""
 
     if not isinstance(payload, dict):
@@ -638,7 +642,7 @@ def _validated_admission_material_members(payload: object) -> tuple[Any, ...]:
     try:
         from cruxible_core.procedures.execution import parse_admission_payload
 
-        bound = parse_admission_payload(payload)
+        bound = parse_admission_payload(payload, bodies=bodies, access=access)
     except Exception as exc:
         raise ProcedureMaterialRecoveryRequired(
             "run_recovery_required: admission material manifest is corrupt"

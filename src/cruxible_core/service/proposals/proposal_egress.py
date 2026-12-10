@@ -157,7 +157,9 @@ def _fold_partition(
             # direct Procedure can deliver a real proposal just as a
             # provider-planning run can, so eligibility never turns on
             # `plans_providers`.
-            fold.admission = parse_admission_payload(payload).admission
+            fold.admission = parse_admission_payload(
+                payload, bodies=bodies, access=access
+            ).admission
         elif kind == "provider_invocation_completed" and isinstance(payload, dict):
             fold.provider_calls += 1
             digest = payload.get("receipt_digest")

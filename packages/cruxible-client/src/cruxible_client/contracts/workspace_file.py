@@ -24,7 +24,12 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from cruxible_client.contracts.canonical import Sha256Value, normalize_canonical, typed_digest
+from cruxible_client.contracts.canonical import (
+    Sha256Value,
+    canonical_bytes,
+    normalize_canonical,
+    typed_digest,
+)
 from cruxible_client.contracts.projection import AcceptedCoordinate
 
 if TYPE_CHECKING:
@@ -891,6 +896,77 @@ def parse_executed_workspace_request(value: object) -> ExecutedWorkspaceFileSour
     return WorkspaceFileSourceRequest.model_validate(value)
 
 
+_EXECUTED_GLOB_V1_TAG: Final = "playbill-workspace-file-executed-glob-request-v1"
+
+
+class ExecutedWorkspaceFileGlobRequestV1(_StrictWorkspaceFileModel):
+    """What the daemon executed for one batched ``workspace.files`` glob read.
+
+    Names the resolved logical workspace and its binding digest once for the
+    whole glob, so the journal carries one derived request instead of one per
+    matched file.
+    """
+
+    tag: Literal["playbill-workspace-file-executed-glob-request-v1"] = _EXECUTED_GLOB_V1_TAG
+    logical_source: str
+    workspace: str
+    workspace_binding_digest: str
+    literal: bool = Field(default=False, exclude_if=lambda value: not value)
+    glob: str
+    max_files: int = Field(default=100, ge=1, le=MAX_WORKSPACE_GLOB_FILES)
+    coordinate_type: str
+    coordinate: object
+    selector_type: str
+    selector: object
+    replayability: Literal["exact", "attested_only"] = "exact"
+
+    _canonical = field_validator("coordinate", "selector", mode="before")(normalize_canonical)
+
+    @field_validator("logical_source", "coordinate_type", "selector_type")
+    @classmethod
+    def _nonempty(cls, value: str) -> str:
+        return WorkspaceFileSourceRequest._nonempty(value)
+
+    @field_validator("glob")
+    @classmethod
+    def _glob(cls, value: str) -> str:
+        return _relative_path_value(value)
+
+    @field_validator("workspace")
+    @classmethod
+    def _workspace(cls, value: str) -> str:
+        return _workspace_name(value)
+
+    @field_validator("workspace_binding_digest")
+    @classmethod
+    def _binding_digest(cls, value: str) -> str:
+        return WorkspaceFileSourceRequest._binding_digest(value)
+
+    @classmethod
+    def executing(
+        cls, authored: WorkspaceFileGlobRequestV1, *, workspace: str, binding_digest: str
+    ) -> "ExecutedWorkspaceFileGlobRequestV1":
+        return cls(
+            logical_source=authored.logical_source,
+            workspace=workspace,
+            workspace_binding_digest=binding_digest,
+            literal=authored.literal,
+            glob=authored.glob,
+            max_files=authored.max_files,
+            coordinate_type=authored.coordinate_type,
+            coordinate=authored.coordinate,
+            selector_type=authored.selector_type,
+            selector=authored.selector,
+            replayability=authored.replayability,
+        )
+
+
+def parse_executed_workspace_glob_request(value: object) -> ExecutedWorkspaceFileGlobRequestV1:
+    """Read a retained derived glob request."""
+
+    return ExecutedWorkspaceFileGlobRequestV1.model_validate(value)
+
+
 def parse_authored_workspace_request(
     value: object, shape: WorkspaceReadShape
 ) -> WorkspaceFileSourceRequestV2:
@@ -979,10 +1055,150 @@ def source_read_receipt_digest(receipt: SourceReadReceipt) -> str:
     ).tagged
 
 
+SOURCE_READ_MANIFEST_TAG: Final = "playbill-source-read-manifest-v1"
+SOURCE_READ_MANIFEST_ENTRIES_TAG: Final = "playbill-source-read-manifest-entries-v1"
+
+
+class SourceReadManifestEntry(_StrictWorkspaceFileModel):
+    """One kernel-confirmed matched file entry in a batched glob manifest body."""
+
+    relative_path: str = Field(
+        description="The REAL on-disk component names the daemon read, kernel-confirmed."
+    )
+    requested_path: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The matched spelling when distinct from relative_path.",
+    )
+    bytes_digest: str
+    byte_length: int = Field(ge=0)
+
+    @field_validator("bytes_digest")
+    @classmethod
+    def _digest(cls, value: str) -> str:
+        Sha256Value.from_tagged(value)
+        return value
+
+    @field_validator("relative_path")
+    @classmethod
+    def _relative_path(cls, value: str) -> str:
+        return WorkspaceFileSourceRequest._relative_path(value)
+
+    @field_validator("requested_path")
+    @classmethod
+    def _requested_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return WorkspaceFileSourceRequest._relative_path(value)
+
+    @property
+    def sort_key(self) -> tuple[bytes, bytes]:
+        return (
+            self.relative_path.encode("utf-8"),
+            (self.requested_path or self.relative_path).encode("utf-8"),
+        )
+
+
+class SourceReadManifestEntries(_StrictWorkspaceFileModel):
+    """Run-free canonical CAS body listing every file read by one batched glob."""
+
+    tag: Literal["playbill-source-read-manifest-entries-v1"] = SOURCE_READ_MANIFEST_ENTRIES_TAG
+    entries: tuple[SourceReadManifestEntry, ...]
+
+    @field_validator("entries")
+    @classmethod
+    def _sorted_unique(
+        cls, value: tuple[SourceReadManifestEntry, ...]
+    ) -> tuple[SourceReadManifestEntry, ...]:
+        keys = [item.sort_key for item in value]
+        if keys != sorted(keys) or len(set(keys)) != len(keys):
+            raise ValueError("source-read manifest entries must be sorted and path-unique")
+        return value
+
+
+def render_source_read_manifest_entries(
+    entries: tuple[SourceReadManifestEntry, ...] | list[SourceReadManifestEntry],
+) -> bytes:
+    """Serialize run-free manifest entries in canonical sorted byte order."""
+
+    ordered = tuple(sorted(entries, key=lambda item: item.sort_key))
+    model = SourceReadManifestEntries(entries=ordered)
+    return canonical_bytes(model.model_dump(mode="json"))
+
+
+def parse_source_read_manifest_entries(raw: bytes) -> SourceReadManifestEntries:
+    """Parse and validate a run-free batched glob manifest entries CAS body."""
+
+    import json
+
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict) or parsed.get("tag") != SOURCE_READ_MANIFEST_ENTRIES_TAG:
+        raise ValueError("source-read manifest entries body has unsupported tag")
+    return SourceReadManifestEntries.model_validate(parsed)
+
+
+class SourceReadManifest(_StrictWorkspaceFileModel):
+    """Daemon receipt independently attesting one batched authorized glob read."""
+
+    tag: Literal["playbill-source-read-manifest-v1"] = SOURCE_READ_MANIFEST_TAG
+    run_id: str
+    admission_binding_digest: str
+    occurrence_path: str
+    logical_source: str
+    workspace_binding_digest: str
+    glob: str
+    entries_digest: str
+    entry_count: int = Field(ge=0)
+    total_bytes: int = Field(ge=0)
+    policy_coordinate: AcceptedCoordinate
+    resolved_max_bytes: int = Field(ge=1)
+    derived_request_digest: str
+    provider_input_digest: str
+    read_at: datetime = Field(description="Reads EVALUATION INSTANT.")
+
+    @field_validator(
+        "admission_binding_digest",
+        "workspace_binding_digest",
+        "entries_digest",
+        "derived_request_digest",
+        "provider_input_digest",
+    )
+    @classmethod
+    def _digest(cls, value: str) -> str:
+        Sha256Value.from_tagged(value)
+        return value
+
+    @field_validator("read_at")
+    @classmethod
+    def _read_at(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("workspace file read instant must be timezone-aware")
+        return value
+
+    @field_validator("glob")
+    @classmethod
+    def _glob(cls, value: str) -> str:
+        return _relative_path_value(value)
+
+
+def source_read_manifest_digest(manifest: SourceReadManifest) -> str:
+    return typed_digest(
+        Sha256Value,
+        SOURCE_READ_MANIFEST_TAG,
+        {"manifest": manifest.model_dump(mode="json")},
+    ).tagged
+
+
 __all__ = [
+    "ExecutedWorkspaceFileGlobRequestV1",
     "ExecutedWorkspaceFileSourceRequest",
     "ExecutedWorkspaceFileSourceRequestV2",
     "MAX_WORKSPACE_GLOB_FILES",
+    "SOURCE_READ_MANIFEST_ENTRIES_TAG",
+    "SOURCE_READ_MANIFEST_TAG",
+    "SourceReadManifest",
+    "SourceReadManifestEntries",
+    "SourceReadManifestEntry",
     "SourceReadReceipt",
     "WORKSPACE_FILES_OPERATION",
     "WORKSPACE_FILES_RESULT_CONTRACT",
@@ -1013,7 +1229,11 @@ __all__ = [
     "is_workspace_glob",
     "parse_authored_workspace_glob",
     "parse_authored_workspace_request",
+    "parse_executed_workspace_glob_request",
     "parse_executed_workspace_request",
+    "parse_source_read_manifest_entries",
+    "render_source_read_manifest_entries",
+    "source_read_manifest_digest",
     "source_read_receipt_digest",
     "workspace_file_contracts",
     "workspace_file_refusal_contracts",

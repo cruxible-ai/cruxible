@@ -53,12 +53,14 @@ def _admission(instance: Any, run_id: str) -> Any:
     journal, stream = _journal(instance)
     for stored in journal.select_records(stream, event_kind="admission_bound"):
         if stored.record.run_id == run_id:
+            bodies = instance.body_store()
+            access = BodyAccessContext(principal_id="test", can_read_body=True)
             payload = read_payload(
-                instance.body_store(),
+                bodies,
                 stored.record.payload_digest,
-                access=BodyAccessContext(principal_id="test", can_read_body=True),
+                access=access,
             )
-            return parse_admission_payload(payload).admission
+            return parse_admission_payload(payload, bodies=bodies, access=access).admission
     raise AssertionError(f"no admission for run {run_id!r}")
 
 

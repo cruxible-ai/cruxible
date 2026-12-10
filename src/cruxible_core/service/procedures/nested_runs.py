@@ -80,14 +80,15 @@ def retained_delegation(
         raise ProcedureRunRecoveryRequired("Nested recovery requires a delegation binding")
     records = _records_for_run(instance, binding.parent_run_id)
     access = BodyAccessContext(principal_id="nested-recovery", can_read_body=True)
+    bodies = instance.body_store()
     payloads = []
     for row in records:
-        payload = read_payload(instance.body_store(), row.record.payload_digest, access=access)
+        payload = read_payload(bodies, row.record.payload_digest, access=access)
         if isinstance(payload, UnavailablePayload):
             return payload
         payloads.append((row.record.event_kind, payload))
     admissions = [
-        parse_admission_payload(value).admission
+        parse_admission_payload(value, bodies=bodies, access=access).admission
         for kind, value in payloads
         if kind == "admission_bound"
     ]

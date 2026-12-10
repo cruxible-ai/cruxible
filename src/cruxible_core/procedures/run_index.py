@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -92,6 +93,8 @@ class ProcedureRunIndex:
         self.path = path
         self._conn = sqlite3.connect(path)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute(_INDEX_SCHEMA)
         self._conn.execute(_PROVIDER_INVOCATION_SCHEMA)
         self._conn.commit()
@@ -122,6 +125,31 @@ class ProcedureRunIndex:
         )
 
     def apply_record(
+        self,
+        stored: StoredProcedureJournalRecordV1,
+        *,
+        payload: CanonicalValue,
+    ) -> None:
+        self._apply_record_no_commit(stored, payload=payload)
+        self._conn.commit()
+
+    def apply_records(
+        self,
+        items: Sequence[tuple[StoredProcedureJournalRecordV1, CanonicalValue]],
+    ) -> None:
+        """Apply a batch of appended records in one SQLite transaction."""
+
+        if not items:
+            return
+        try:
+            for stored, payload in items:
+                self._apply_record_no_commit(stored, payload=payload)
+        except BaseException:
+            self._conn.rollback()
+            raise
+        self._conn.commit()
+
+    def _apply_record_no_commit(
         self,
         stored: StoredProcedureJournalRecordV1,
         *,
@@ -264,7 +292,6 @@ class ProcedureRunIndex:
                 "WHERE run_id = ?",
                 (payload["status"], record.payload_digest, record.run_id),
             )
-        self._conn.commit()
 
     def rebuild_run(
         self,
@@ -281,7 +308,6 @@ class ProcedureRunIndex:
         self._conn.execute(
             "DELETE FROM procedure_provider_invocation_index WHERE run_id=?", (run_id,)
         )
-        self._conn.commit()
         for stored in records:
             payload = read_payload(bodies, stored.record.payload_digest, access=access)
             if isinstance(payload, UnavailablePayload):
@@ -297,7 +323,8 @@ class ProcedureRunIndex:
                 )
                 self._conn.commit()
                 return
-            self.apply_record(stored, payload=payload)
+            self._apply_record_no_commit(stored, payload=payload)
+        self._conn.commit()
 
 
 __all__ = [

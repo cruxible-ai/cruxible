@@ -81,7 +81,7 @@ def _retained_run(
             # A Procedure proposal recompiles from its run's one current
             # admission, provider-planning or not: a provider-free direct
             # Procedure recompiles the same way as one that planned occurrences.
-            admission = parse_admission_payload(payload).admission
+            admission = parse_admission_payload(payload, bodies=bodies, access=access).admission
     for stored in journal.select_records(
         stream, run_id=reason.run_id, event_kind="terminal_egress"
     ):

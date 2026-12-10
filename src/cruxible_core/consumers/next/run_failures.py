@@ -118,12 +118,11 @@ def _line_of(instance: Any, journal: Any, stream: Any, run_id: str) -> tuple[str
     )
     if not admissions:
         return None
-    payload = read_payload(
-        instance.body_store(), admissions[0].record.payload_digest, access=_ACCESS
-    )
+    bodies = instance.body_store()
+    payload = read_payload(bodies, admissions[0].record.payload_digest, access=_ACCESS)
     if isinstance(payload, UnavailablePayload):
         return None
-    admission = parse_admission_payload(payload).admission
+    admission = parse_admission_payload(payload, bodies=bodies, access=_ACCESS).admission
     line = admission.line_identity
     if line is None or admission.parent_binding is not None:
         return None

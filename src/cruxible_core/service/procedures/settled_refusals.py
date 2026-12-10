@@ -125,7 +125,7 @@ def _settled_delivery(journal, stream, stored, bodies) -> SettledDelivery | None
     payload = read_payload(bodies, admissions[0].record.payload_digest, access=_ACCESS)
     if isinstance(payload, UnavailablePayload):
         return None
-    admission = parse_admission_payload(payload).admission
+    admission = parse_admission_payload(payload, bodies=bodies, access=_ACCESS).admission
     line_identity = admission.line_identity
     line_spec_digest = admission.line_spec_digest
     if line_identity is None or line_spec_digest is None:

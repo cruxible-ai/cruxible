@@ -126,10 +126,11 @@ def run_identity(
 ) -> tuple[str, str | None] | None:
     """A run's (Procedure, Line) from its ``admission_bound`` payload; ``None`` when it is lost."""
 
-    payload = read_payload(instance.body_store(), admission_digest, access=_ACCESS)
+    bodies = instance.body_store()
+    payload = read_payload(bodies, admission_digest, access=_ACCESS)
     if isinstance(payload, UnavailablePayload):
         return None
-    admission = parse_admission_payload(payload).admission
+    admission = parse_admission_payload(payload, bodies=bodies, access=_ACCESS).admission
     line = admission.line_identity
     return admission.procedure_identity.qualified, None if line is None else line.qualified
 
@@ -265,7 +266,9 @@ def _admission(instance: PlaybillInstance, run_id: str) -> ProcedureRunAdmission
     return (
         None
         if isinstance(payload, UnavailablePayload)
-        else parse_admission_payload(payload).admission
+        else parse_admission_payload(
+            payload, bodies=instance.body_store(), access=_ACCESS
+        ).admission
     )
 
 
@@ -395,7 +398,9 @@ def procedure_run_card(
             started_at=started,
             terminal=state.terminal,
         )
-    admission = parse_admission_payload(admission_payload)
+    admission = parse_admission_payload(
+        admission_payload, bodies=instance.body_store(), access=_ACCESS
+    )
     bound = admission.admission
     started = parse_datetime(locator.admitted_at)
     assert started is not None
@@ -577,7 +582,9 @@ def procedure_run_evidence(
     if isinstance(admission_payload, UnavailablePayload):
         procedure_id = "unavailable"
     else:
-        admission = parse_admission_payload(admission_payload)
+        admission = parse_admission_payload(
+            admission_payload, bodies=instance.body_store(), access=_ACCESS
+        )
         procedure_id = admission.admission.procedure_identity.qualified
 
     consumed_digests, known = run_consumed_captures(instance, run_id)
@@ -635,18 +642,36 @@ def procedure_run_evidence(
         if not isinstance(sr_payload, Mapping):
             continue
         receipt = sr_payload.get("receipt")
-        if not isinstance(receipt, Mapping):
+        if isinstance(receipt, Mapping):
+            sr_source = receipt.get("logical_source")
+            sr_bytes = receipt.get("bytes_digest")
+            sr_path = receipt.get("relative_path")
+            if (
+                isinstance(sr_source, str)
+                and isinstance(sr_bytes, str)
+                and isinstance(sr_path, str)
+                and sr_path
+            ):
+                source_read_paths.setdefault((sr_source, sr_bytes), sr_path)
             continue
-        sr_source = receipt.get("logical_source")
-        sr_bytes = receipt.get("bytes_digest")
-        sr_path = receipt.get("relative_path")
-        if (
-            isinstance(sr_source, str)
-            and isinstance(sr_bytes, str)
-            and isinstance(sr_path, str)
-            and sr_path
-        ):
-            source_read_paths.setdefault((sr_source, sr_bytes), sr_path)
+        manifest = sr_payload.get("manifest")
+        if isinstance(manifest, Mapping):
+            sr_source = manifest.get("logical_source")
+            entries_digest = manifest.get("entries_digest")
+            if isinstance(sr_source, str) and isinstance(entries_digest, str):
+                try:
+                    from cruxible_client.contracts.workspace_file import (
+                        parse_source_read_manifest_entries,
+                    )
+
+                    entries_raw = bodies.read(entries_digest, access=service_access)
+                    parsed = parse_source_read_manifest_entries(entries_raw)
+                except (CasError, OSError, ValueError):
+                    continue
+                for entry in parsed.entries:
+                    source_read_paths.setdefault(
+                        (sr_source, entry.bytes_digest), entry.relative_path
+                    )
 
     names = CaptureContractNames(instance, coordinate)
     rows: list[GetRunSourceCapture] = []

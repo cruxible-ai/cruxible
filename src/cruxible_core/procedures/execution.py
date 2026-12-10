@@ -217,7 +217,10 @@ from cruxible_client.contracts.source_references import (
 )
 from cruxible_client.contracts.temporal import ensure_utc, format_datetime, utc_now
 from cruxible_client.contracts.workspace_file import (
+    ExecutedWorkspaceFileGlobRequestV1,
     ExecutedWorkspaceFileSourceRequestV2,
+    SourceReadManifest,
+    SourceReadManifestEntry,
     SourceReadReceipt,
     WorkspaceBindingDigestAuthored,
     WorkspaceFileGlobRequestV1,
@@ -225,6 +228,8 @@ from cruxible_client.contracts.workspace_file import (
     WorkspaceReadShapeRefused,
     parse_authored_workspace_glob,
     parse_authored_workspace_request,
+    render_source_read_manifest_entries,
+    source_read_manifest_digest,
     source_read_receipt_digest,
     workspace_read_shape,
 )
@@ -248,7 +253,11 @@ from cruxible_core.exhaust import (
 )
 from cruxible_core.exhaust.journal_index import PROOF_LOCATOR_KINDS
 from cruxible_core.exhaust.payloads import UnavailablePayload, read_payload
-from cruxible_core.exhaust.writer import note_invocation_start, note_proof_record
+from cruxible_core.exhaust.writer import (
+    note_invocation_start,
+    note_proof_record,
+    note_proof_records,
+)
 from cruxible_core.governance.actor_context import GovernedActorContext
 from cruxible_core.indexes.projection import AcceptedCoordinate
 from cruxible_core.procedures.acquisition import (
@@ -372,6 +381,10 @@ from cruxible_core.procedures.terminal_dependencies import (
     witnessed_list_capture,
 )
 from cruxible_core.procedures.terminal_payloads import (
+    ADMISSION_BOUND_PAYLOAD_V10_TAG,
+    ADMISSION_BOUND_PAYLOAD_V11_TAG,
+    join_admission_bound_read,
+    split_admission_bound_payload,
     split_derived_source_request,
     split_source_capture_associations,
     split_terminal_egress_payload,
@@ -400,6 +413,7 @@ from cruxible_core.providers.provider_runtime_contract import (
     ProviderRuntimeRunContext,
     ProviderRuntimeWireError,
 )
+from cruxible_core.runtime.phase_timing import line_run_phase
 from cruxible_core.storage.cas import BodyAccessContext, ContentAddressedBodyStore
 from cruxible_core.storage.material_reservations import (
     PendingAdmissionMaterialReservationV1,
@@ -1829,12 +1843,33 @@ def procedure_line_run_id(
     return "RUN-" + digest.removeprefix("sha256:")
 
 
-def parse_admission_payload(payload: object) -> ProcedureAdmissionBoundPayload:
-    """Read the one current ``admission_bound`` record; any other envelope is refused."""
+def parse_admission_payload(
+    payload: object,
+    *,
+    bodies: Any = None,
+    access: BodyAccessContext | None = None,
+) -> ProcedureAdmissionBoundPayload:
+    """Read an ``admission_bound`` record (v10 inline or v11 CAS-ref); any other is refused."""
 
     if not isinstance(payload, dict):
         raise ExecutionError("admission payload is not an object")
-    if payload.get("tag") != ProcedureAdmissionBoundPayload.model_fields["tag"].default:
+    tag = payload.get("tag")
+    if tag == ADMISSION_BOUND_PAYLOAD_V11_TAG:
+        if bodies is None:
+            raise ExecutionError("admission payload v11 requires a body store")
+        joined = join_admission_bound_read(
+            cast(CanonicalValue, payload),
+            bodies,
+            access=access
+            or BodyAccessContext(principal_id="procedure-admission", can_read_body=True),
+        )
+        if isinstance(joined, UnavailablePayload):
+            raise ExecutionError(
+                f"admission static commitments body is unavailable ({joined.digest})"
+            )
+        payload = joined
+        tag = payload.get("tag") if isinstance(payload, dict) else None
+    if tag != ADMISSION_BOUND_PAYLOAD_V10_TAG:
         raise ExecutionError("admission payload version is unsupported")
     return ProcedureAdmissionBoundPayload.model_validate(payload)
 
@@ -2881,7 +2916,7 @@ class _RunState:
     #: verifier resolves a Capture's producer receipt from (review 2e #5).
     invocation_proofs: dict[str, tuple[str, ...]] = dataclass_field(default_factory=dict)
     pending_source_proofs: list[str] = dataclass_field(default_factory=list)
-    admission_proof: str | None = None
+    admission_proof: tuple[str, ...] | None = None
     #: Each fetched Capture's logical source: part of its rows' identity.
     capture_sources: dict[str, str] = dataclass_field(default_factory=dict)
     #: Each extracted Capture's rows by locator, per (Capture, extract spec):
@@ -2978,6 +3013,8 @@ class _GlobMembers:
     results: dict[str, ProcedureSourceAcquisitionResultV1]
     receipts: dict[str, tuple[ProviderInvocationReceipt, str]]
     source_reads: dict[str, SourceReadReceipt | None]
+    source_manifests: dict[str, SourceReadManifest | None]
+    manifest_entries: dict[str, SourceReadManifestEntry]
     outputs: dict[str, object]
 
 
@@ -3193,17 +3230,13 @@ class ProcedureExecutor:
             }
             if self.ephemeral_spec_digest is not None:
                 attempt_started_payload["ephemeral_spec_digest"] = self.ephemeral_spec_digest
-            self._append_event(
+            _start_stored, admission_stored = self._append_events(
                 admission,
                 records,
-                "attempt_started",
-                attempt_started_payload,
-            )
-            self._append_event(
-                admission,
-                records,
-                "admission_bound",
-                prepared.bound_payload().model_dump(mode="json"),
+                (
+                    ("attempt_started", attempt_started_payload),
+                    ("admission_bound", prepared.bound_payload().model_dump(mode="json")),
+                ),
             )
 
         state = _RunState(
@@ -4605,14 +4638,15 @@ class ProcedureExecutor:
         dict[str, ArtifactPin],
         dict[str, CaptureContract],
     ]:
-        """Read every file a glob matches as one list member each (D-R41).
+        """Read every file a glob matches via one batched built-in invocation (D-R41).
 
-        Each match is an ordinary ``workspace.file`` read: its own derived
-        request, read receipt and built-in invocation, and one Capture of the
-        call's one capture field, ``<field>/<i>`` in sorted match order. A
-        member that fails to read (gone, refused, declined) is dropped, so the
-        list is incomplete: it is never read as absent. Past the glob's
-        ``max_files`` the read refuses before any file is read.
+        Expands the glob and reads each matched file under the daemon's no-follow
+        security checks and aggregate Capture byte budget, dropping unreadable
+        members so the list is marked incomplete. When at least one match is
+        readable, emits one derived glob request, one ``playbill-source-read-manifest-v1``
+        ``source_read`` citing a run-free CAS entries blob, and one batched built-in
+        invocation (O(1) journal records and CAS writes on unchanged runs) while
+        keeping every matched file's per-file Capture envelope granular.
         """
 
         reader = self.workspace_file_reader
@@ -4620,6 +4654,7 @@ class ProcedureExecutor:
         (field,) = fields  # the core-served read has exactly one capture field
         rule, pin, contract = rules[field], pins[field], contracts[field]
         try:
+            executed_glob: ExecutedWorkspaceFileGlobRequestV1 = reader.resolve_glob(request)
             matches = reader.expand(request)
         except WorkspaceFileReadRefused as exc:
             raise _workspace_refusal(exc, node_id=node.node_id) from exc
@@ -4639,6 +4674,17 @@ class ProcedureExecutor:
         # The run's Capture bytes left before this call: every member read is
         # charged against it as it lands, so no read, buffer or store passes it.
         remaining = admission.budget.max_capture_bytes - state.capture_bytes
+        derived_glob = build_procedure_derived_source_request(
+            run_id=admission.run_id,
+            admission_binding_digest=admission.admission_binding_digest,
+            occurrence_path=occurrence.occurrence_path,
+            node_id=node.node_id,
+            input_name=node.as_,
+            request=executed_glob.model_dump(mode="json"),
+        )
+        readable: list[
+            tuple[str, ExecutedWorkspaceFileSourceRequestV2, Any, SourceReadManifestEntry]
+        ] = []
         for key, relative_path in zip(keys, matches, strict=True):
             into.members[key] = field
 
@@ -4657,16 +4703,9 @@ class ProcedureExecutor:
             except (ValidationError, WorkspaceFileReadRefused) as exc:
                 drop(f"{relative_path!r} cannot be read: {exc}")
                 continue
-            derived = build_procedure_derived_source_request(
-                run_id=admission.run_id,
-                admission_binding_digest=admission.admission_binding_digest,
-                occurrence_path=occurrence.occurrence_path,
-                node_id=node.node_id,
-                input_name=node.as_,
-                request=executed.model_dump(mode="json"),
+            into.member_requests[key] = run_value_digest(
+                "source-request", executed.model_dump(mode="json")
             )
-            into.member_requests[key] = derived.request_digest
-            self._append_source_request(admission, records, state, derived.model_dump(mode="json"))
             try:
                 read = reader.read(
                     executed,
@@ -4675,7 +4714,7 @@ class ProcedureExecutor:
                     occurrence_path=occurrence.occurrence_path,
                     policy_coordinate=admission.accepted_coordinate,
                     resolved_max_bytes=contract.selection_budget.max_bytes,
-                    derived_request_digest=derived.request_digest,
+                    derived_request_digest=derived_glob.request_digest,
                     read_at=self.clock.now(),
                     directory_cache=directory_cache,
                     run_budget_bytes=remaining,
@@ -4688,50 +4727,120 @@ class ProcedureExecutor:
                 drop(f"{relative_path!r} cannot be read: {exc}")
                 continue
             remaining -= read.receipt.byte_length
-            state.pending_source_proofs.append(
-                self._append_event(
-                    admission,
-                    records,
-                    "source_read",
-                    {
-                        "receipt": read.receipt.model_dump(mode="json"),
-                        "receipt_digest": source_read_receipt_digest(read.receipt),
-                    },
-                ).record.payload_digest
+            entry = SourceReadManifestEntry(
+                relative_path=read.receipt.relative_path,
+                requested_path=(
+                    None
+                    if read.receipt.relative_path == executed.relative_path
+                    else executed.relative_path
+                ),
+                bytes_digest=read.receipt.bytes_digest,
+                byte_length=read.receipt.byte_length,
             )
+            readable.append((key, executed, read, entry))
+
+        if readable:
+            entries_bytes = render_source_read_manifest_entries(
+                [entry for _k, _ex, _rd, entry in readable]
+            )
+            entries_digest = self.bodies.store(entries_bytes, journal_payload=True).digest
+            provider_input = normalize_canonical(
+                {
+                    "logical_source": executed_glob.logical_source,
+                    "commitment_digest": derived_glob.request_digest,
+                    "content_encoding": "base64",
+                    "bytes": base64.b64encode(entries_bytes).decode("ascii"),
+                    "byte_length": len(entries_bytes),
+                    "bytes_digest": entries_digest,
+                }
+            )
+            provider_input_digest = run_value_digest("provider-input", provider_input)
+            manifest_read_at = max(read.receipt.read_at for _k, _ex, read, _e in readable)
+            manifest = SourceReadManifest(
+                run_id=admission.run_id,
+                admission_binding_digest=admission.admission_binding_digest,
+                occurrence_path=occurrence.occurrence_path,
+                logical_source=executed_glob.logical_source,
+                workspace_binding_digest=executed_glob.workspace_binding_digest,
+                glob=executed_glob.glob,
+                entries_digest=entries_digest,
+                entry_count=len(readable),
+                total_bytes=sum(entry.byte_length for _k, _ex, _rd, entry in readable),
+                policy_coordinate=admission.accepted_coordinate,
+                resolved_max_bytes=contract.selection_budget.max_bytes,
+                derived_request_digest=derived_glob.request_digest,
+                provider_input_digest=provider_input_digest,
+                read_at=manifest_read_at,
+            )
+            split_derived = split_derived_source_request(
+                derived_glob.model_dump(mode="json"),
+                store=lambda content: self.bodies.store(content, journal_payload=True).digest,
+            )
+            derived_stored, manifest_stored = self._append_events(
+                admission,
+                records,
+                (
+                    ("source_request_derived", split_derived),
+                    (
+                        "source_read",
+                        {
+                            "manifest": manifest.model_dump(mode="json"),
+                            "manifest_digest": source_read_manifest_digest(manifest),
+                        },
+                    ),
+                ),
+            )
+            state.pending_source_proofs.append(derived_stored.record.payload_digest)
+            nested_req = split_derived.get("request_body_digest")
+            if isinstance(nested_req, str):
+                state.pending_source_proofs.append(nested_req)
+            state.pending_source_proofs.append(manifest_stored.record.payload_digest)
+            state.pending_source_proofs.append(entries_digest)
             try:
-                output, receipt, receipt_digest = self._invoke_provider_v4(
-                    node_id=node.node_id,
-                    slot=node.slot,
-                    repeat_node_id=None,
-                    effect_policy=None,
-                    payload=read.provider_input,
-                    contract_out=None,
-                    admission=admission,
-                    state=state,
-                    records=records,
-                    occurrence=occurrence,
-                )
+                with line_run_phase("provider"):
+                    output, receipt, receipt_digest = self._invoke_provider_v4(
+                        node_id=node.node_id,
+                        slot=node.slot,
+                        repeat_node_id=None,
+                        effect_policy=None,
+                        payload=provider_input,
+                        contract_out=None,
+                        admission=admission,
+                        state=state,
+                        records=records,
+                        occurrence=occurrence,
+                    )
             except _ProviderNodeRefusal as exc:
-                drop(f"{relative_path!r} was declined: {exc.refusal.message}")
-                continue
-            payload = read.provider_input
-            assert isinstance(payload, dict)
-            into.receipts[key] = (receipt, receipt_digest)
-            into.source_reads[key] = read.receipt
-            into.outputs[key] = output
-            into.wires[key] = ProviderResultToExternalCapture(
-                source_identity=executed.logical_source,
-                coordinate_type=executed.coordinate_type,
-                coordinate=executed.coordinate,
-                selector_type=executed.selector_type,
-                selector=executed.selector,
-                replayability=executed.replayability,
-                content_base64=str(payload["bytes"]),
-                byte_length=int(cast(int, payload["byte_length"])),
-                bytes_digest=str(payload["bytes_digest"]),
-                observed_at=read.receipt.read_at,
-            )
+                for key, executed, _read, _entry in readable:
+                    into.dropped[key] = ACQUISITION_UNAVAILABLE
+                    into.results[key] = ProcedureSourceAcquisitionResultV1(
+                        node_id=node.node_id,
+                        input_name=rule.input_name,
+                        outcome="unavailable",
+                        reason_code=ACQUISITION_UNAVAILABLE,
+                        detail=f"{executed.relative_path!r} was declined: {exc.refusal.message}",
+                    )
+            else:
+                for key, executed, read, entry in readable:
+                    payload = read.provider_input
+                    assert isinstance(payload, dict)
+                    into.receipts[key] = (receipt, receipt_digest)
+                    into.source_reads[key] = None
+                    into.source_manifests[key] = manifest
+                    into.manifest_entries[key] = entry
+                    into.outputs[key] = output
+                    into.wires[key] = ProviderResultToExternalCapture(
+                        source_identity=executed.logical_source,
+                        coordinate_type=executed.coordinate_type,
+                        coordinate=executed.coordinate,
+                        selector_type=executed.selector_type,
+                        selector=executed.selector,
+                        replayability=executed.replayability,
+                        content_base64=str(payload["bytes"]),
+                        byte_length=int(cast(int, payload["byte_length"])),
+                        bytes_digest=str(payload["bytes_digest"]),
+                        observed_at=manifest.read_at,
+                    )
         into.member_keys[field] = keys
         return (
             keys,
@@ -4903,6 +5012,8 @@ class ProcedureExecutor:
 
         receipts: dict[str, tuple[ProviderInvocationReceipt, str]] = {}
         source_reads: dict[str, SourceReadReceipt | None] = {}
+        source_manifests: dict[str, SourceReadManifest | None] = {}
+        manifest_entries: dict[str, SourceReadManifestEntry] = {}
         outputs: dict[str, object] = {}
         results: dict[str, ProcedureSourceAcquisitionResultV1] = {}
         workspace_request: ExecutedWorkspaceFileSourceRequestV2 | None = None
@@ -4912,248 +5023,262 @@ class ProcedureExecutor:
         dropped: dict[str, str] = {}
         wires: dict[str, ProviderResultToExternalCapture] = {}
         output: object = {}
-        if glob_request is not None:
-            fields, rules, pins, contracts = self._acquire_workspace_glob(
-                node,
-                glob_request,
-                admission=admission,
-                state=state,
-                records=records,
-                occurrence=occurrence,
-                fields=fields,
-                rules=rules,
-                pins=pins,
-                contracts=contracts,
-                into=_GlobMembers(
-                    wires=wires,
-                    members=members,
-                    member_keys=member_keys,
-                    member_requests=member_requests,
-                    dropped=dropped,
-                    results=results,
-                    receipts=receipts,
-                    source_reads=source_reads,
-                    outputs=outputs,
-                ),
-            )
-        else:
-            if builtin == WORKSPACE_FILE_BUILTIN:
-                # The author names the workspace logically, or not at all; the daemon
-                # resolves its root and executes -- and journals -- the request with
-                # that root's binding digest, before anything is read.
-                assert workspace_shape is not None
-                workspace_request = self._executed_workspace_request(
-                    node, resolved_request, workspace_shape
-                )
-            derived_request = build_procedure_derived_source_request(
-                run_id=admission.run_id,
-                admission_binding_digest=admission.admission_binding_digest,
-                occurrence_path=occurrence.occurrence_path,
-                node_id=node.node_id,
-                input_name=node.as_,
-                request=(
-                    resolved_request
-                    if workspace_request is None
-                    else workspace_request.model_dump(mode="json")
-                ),
-            )
-            self._append_source_request(
-                admission, records, state, derived_request.model_dump(mode="json")
-            )
-            source_read_receipt: SourceReadReceipt | None = None
-            provider_payload = resolved_request
-            if workspace_request is not None:
-                assert self.workspace_file_reader is not None  # resolved by it above
-                try:
-                    workspace_read = self.workspace_file_reader.read(
-                        workspace_request,
-                        run_id=admission.run_id,
-                        admission_binding_digest=admission.admission_binding_digest,
-                        occurrence_path=occurrence.occurrence_path,
-                        policy_coordinate=admission.accepted_coordinate,
-                        resolved_max_bytes=workspace_contract.selection_budget.max_bytes,
-                        derived_request_digest=derived_request.request_digest,
-                        read_at=self.clock.now(),
-                        run_budget_bytes=admission.budget.max_capture_bytes - state.capture_bytes,
-                    )
-                except WorkspaceReadOverRunBudget as exc:
-                    raise _run_capture_budget_exceeded(
-                        admission, state, exc, node_id=node.node_id
-                    ) from exc
-                except (ValidationError, WorkspaceFileReadRefused) as exc:
-                    raise _workspace_refusal(
-                        exc,
-                        node_id=node.node_id,
-                        context=self._workspace_input_context(node, resolved_request),
-                    ) from exc
-                provider_payload = workspace_read.provider_input
-                source_read_receipt = workspace_read.receipt
-                state.pending_source_proofs.append(
-                    self._append_event(
-                        admission,
-                        records,
-                        "source_read",
-                        {
-                            "receipt": source_read_receipt.model_dump(mode="json"),
-                            "receipt_digest": source_read_receipt_digest(source_read_receipt),
-                        },
-                    ).record.payload_digest
-                )
-            try:
-                output, invocation_receipt, invocation_receipt_digest = self._invoke_provider_v4(
-                    node_id=node.node_id,
-                    slot=node.slot,
-                    repeat_node_id=None,
-                    effect_policy=None,
-                    payload=provider_payload,
-                    contract_out=None,
+        with line_run_phase("acquire"):
+            if glob_request is not None:
+                fields, rules, pins, contracts = self._acquire_workspace_glob(
+                    node,
+                    glob_request,
                     admission=admission,
                     state=state,
                     records=records,
                     occurrence=occurrence,
+                    fields=fields,
+                    rules=rules,
+                    pins=pins,
+                    contracts=contracts,
+                    into=_GlobMembers(
+                        wires=wires,
+                        members=members,
+                        member_keys=member_keys,
+                        member_requests=member_requests,
+                        dropped=dropped,
+                        results=results,
+                        receipts=receipts,
+                        source_reads=source_reads,
+                        source_manifests=source_manifests,
+                        manifest_entries=manifest_entries,
+                        outputs=outputs,
+                    ),
                 )
-            except _ProviderNodeRefusal as exc:
-                # Only a typed refusal the operation declares absorbable is absorbed,
-                # and only for a capture output whose rule omits an unavailable input.
-                absorbable = provider_refusal_is_absorbable(occurrence.operation, exc.outcome)
-                if not absorbable or any(rule.on_unavailable != "omit" for rule in rules.values()):
-                    raise
-                unavailable: dict[str, ProcedureSourceAcquisitionResultV1] = {}
-                unavailable_decisions: dict[str, AcquisitionInputDecision] = {}
-                refused_members: list[dict[str, object]] = []
-                for field, rule in rules.items():
-                    unavailable[field] = ProcedureSourceAcquisitionResultV1(
-                        node_id=node.node_id,
-                        input_name=rule.input_name,
-                        outcome="unavailable",
-                        reason_code="cruxible.acquisition.unavailable",
-                        detail=exc.refusal.message,
+            else:
+                if builtin == WORKSPACE_FILE_BUILTIN:
+                    # The author names the workspace logically, or not at all; the daemon
+                    # resolves its root and executes -- and journals -- the request with
+                    # that root's binding digest, before anything is read.
+                    assert workspace_shape is not None
+                    workspace_request = self._executed_workspace_request(
+                        node, resolved_request, workspace_shape
                     )
-                    unavailable_decisions[field] = apply_acquisition_result(
-                        rule,
-                        unavailable[field],
-                        default_authorized=rule.input_name in self.default_authorizations,
-                        evaluation_time=admission.occurrence_evaluation_time,
-                    )
-                    refused_members.append(
-                        _acquired_member(
-                            field=field,
-                            result=unavailable[field],
-                            decision=unavailable_decisions[field],
-                            provider_refusal=exc.outcome.model_dump(mode="json"),
+                derived_request = build_procedure_derived_source_request(
+                    run_id=admission.run_id,
+                    admission_binding_digest=admission.admission_binding_digest,
+                    occurrence_path=occurrence.occurrence_path,
+                    node_id=node.node_id,
+                    input_name=node.as_,
+                    request=(
+                        resolved_request
+                        if workspace_request is None
+                        else workspace_request.model_dump(mode="json")
+                    ),
+                )
+                self._append_source_request(
+                    admission, records, state, derived_request.model_dump(mode="json")
+                )
+                source_read_receipt: SourceReadReceipt | None = None
+                provider_payload = resolved_request
+                if workspace_request is not None:
+                    assert self.workspace_file_reader is not None  # resolved by it above
+                    try:
+                        workspace_read = self.workspace_file_reader.read(
+                            workspace_request,
+                            run_id=admission.run_id,
+                            admission_binding_digest=admission.admission_binding_digest,
+                            occurrence_path=occurrence.occurrence_path,
+                            policy_coordinate=admission.accepted_coordinate,
+                            resolved_max_bytes=workspace_contract.selection_budget.max_bytes,
+                            derived_request_digest=derived_request.request_digest,
+                            read_at=self.clock.now(),
+                            run_budget_bytes=admission.budget.max_capture_bytes
+                            - state.capture_bytes,
                         )
-                    )
-                self._journal_acquisition(
-                    admission, records, node=node, members=refused_members, observed=()
-                )
-                for field, rule in rules.items():
-                    self._bind_omission(
-                        admission=admission,
-                        state=state,
-                        rule=rule,
-                        decision=unavailable_decisions[field],
-                    )
-                return
-            out_contract = closure_lookup(occurrence.contracts)(occurrence.operation.out)
-            # Every Capture an operation returns is a named capture<K> field of
-            # its out record (or each member of a list<capture<K>> field).
-            list_caps = (
-                {}
-                if out_contract is None
-                else {name: cap for name, _kind, cap in capture_list_fields(out_contract)}
-            )
-            # A list<capture<K>> field is one capture output whose members are each a
-            # Capture (D-R37 a1): its member keys ``<field>/<i>`` (index for order
-            # only, a2) alias the field's rule, pin and CaptureContract, so every
-            # loop below runs over members exactly as over fields.
-            requests_seen: set[str] = set()
-            if workspace_request is None and isinstance(output, dict):
-                for field in fields:
-                    if field not in list_caps:
-                        continue
-                    listed = output.get(field)
-                    if not isinstance(listed, list):
-                        raise _InternalFailure(
-                            "provider_protocol_violation",
-                            details={
-                                "node_id": node.node_id,
-                                "reason": f"capture list field {field!r} is not a list",
+                    except WorkspaceReadOverRunBudget as exc:
+                        raise _run_capture_budget_exceeded(
+                            admission, state, exc, node_id=node.node_id
+                        ) from exc
+                    except (ValidationError, WorkspaceFileReadRefused) as exc:
+                        raise _workspace_refusal(
+                            exc,
+                            node_id=node.node_id,
+                            context=self._workspace_input_context(node, resolved_request),
+                        ) from exc
+                    provider_payload = workspace_read.provider_input
+                    source_read_receipt = workspace_read.receipt
+                    state.pending_source_proofs.append(
+                        self._append_event(
+                            admission,
+                            records,
+                            "source_read",
+                            {
+                                "receipt": source_read_receipt.model_dump(mode="json"),
+                                "receipt_digest": source_read_receipt_digest(source_read_receipt),
                             },
-                        )
-                    _check_capture_list_bound(
-                        node,
-                        field,
-                        len(listed),
-                        cap=list_caps[field],
-                        limit=_effective_max_items(admission),
-                        boundary=f"operation-out:{occurrence.operation.name}",
-                        state=state,
+                        ).record.payload_digest
                     )
-                    keys = tuple(f"{field}/{index}" for index in range(len(listed)))
-                    member_keys[field] = keys
-                    for key, member in zip(keys, listed, strict=True):
-                        members[key] = field
-                        try:
-                            wires[key] = ProviderResultToExternalCapture.model_validate(member)
-                        except ValidationError as exc:
+                try:
+                    with line_run_phase("provider"):
+                        output, invocation_receipt, invocation_receipt_digest = (
+                            self._invoke_provider_v4(
+                                node_id=node.node_id,
+                                slot=node.slot,
+                                repeat_node_id=None,
+                                effect_policy=None,
+                                payload=provider_payload,
+                                contract_out=None,
+                                admission=admission,
+                                state=state,
+                                records=records,
+                                occurrence=occurrence,
+                            )
+                        )
+                except _ProviderNodeRefusal as exc:
+                    # Only a typed refusal the operation declares absorbable is absorbed,
+                    # and only for a capture output whose rule omits an unavailable input.
+                    absorbable = provider_refusal_is_absorbable(occurrence.operation, exc.outcome)
+                    if not absorbable or any(
+                        rule.on_unavailable != "omit" for rule in rules.values()
+                    ):
+                        raise
+                    unavailable: dict[str, ProcedureSourceAcquisitionResultV1] = {}
+                    unavailable_decisions: dict[str, AcquisitionInputDecision] = {}
+                    refused_members: list[dict[str, object]] = []
+                    for field, rule in rules.items():
+                        unavailable[field] = ProcedureSourceAcquisitionResultV1(
+                            node_id=node.node_id,
+                            input_name=rule.input_name,
+                            outcome="unavailable",
+                            reason_code="cruxible.acquisition.unavailable",
+                            detail=exc.refusal.message,
+                        )
+                        unavailable_decisions[field] = apply_acquisition_result(
+                            rule,
+                            unavailable[field],
+                            default_authorized=rule.input_name in self.default_authorizations,
+                            evaluation_time=admission.occurrence_evaluation_time,
+                        )
+                        refused_members.append(
+                            _acquired_member(
+                                field=field,
+                                result=unavailable[field],
+                                decision=unavailable_decisions[field],
+                                provider_refusal=exc.outcome.model_dump(mode="json"),
+                            )
+                        )
+                    self._journal_acquisition(
+                        admission, records, node=node, members=refused_members, observed=()
+                    )
+                    for field, rule in rules.items():
+                        self._bind_omission(
+                            admission=admission,
+                            state=state,
+                            rule=rule,
+                            decision=unavailable_decisions[field],
+                        )
+                    return
+                out_contract = closure_lookup(occurrence.contracts)(occurrence.operation.out)
+                # Every Capture an operation returns is a named capture<K> field of
+                # its out record (or each member of a list<capture<K>> field).
+                list_caps = (
+                    {}
+                    if out_contract is None
+                    else {name: cap for name, _kind, cap in capture_list_fields(out_contract)}
+                )
+                # A list<capture<K>> field is one capture output whose members are each a
+                # Capture (D-R37 a1): its member keys ``<field>/<i>`` (index for order
+                # only, a2) alias the field's rule, pin and CaptureContract, so every
+                # loop below runs over members exactly as over fields.
+                requests_seen: set[str] = set()
+                if workspace_request is None and isinstance(output, dict):
+                    for field in fields:
+                        if field not in list_caps:
+                            continue
+                        listed = output.get(field)
+                        if not isinstance(listed, list):
                             raise _InternalFailure(
                                 "provider_protocol_violation",
                                 details={
                                     "node_id": node.node_id,
-                                    "reason": f"capture list member {key!r} is not Capture wire",
+                                    "reason": f"capture list field {field!r} is not a list",
                                 },
-                            ) from exc
-                        member_requests[key] = _member_request_digest(
-                            wires[key], key=key, node_id=node.node_id, seen=requests_seen
+                            )
+                        _check_capture_list_bound(
+                            node,
+                            field,
+                            len(listed),
+                            cap=list_caps[field],
+                            limit=_effective_max_items(admission),
+                            boundary=f"operation-out:{occurrence.operation.name}",
+                            state=state,
                         )
-                        requests_seen.add(member_requests[key])
-                fields = tuple(key for field in fields for key in member_keys.get(field, (field,)))
-                rules = {key: rules[members.get(key, key)] for key in fields}
-                pins = {key: pins[members.get(key, key)] for key in fields}
-                contracts = {key: contracts[members.get(key, key)] for key in fields}
-                derived_fields = frozenset(
-                    key for key in fields if members.get(key, key) in derived_fields
-                )
-            #: Members dropped for a typed failure: oversized or origin-ineligible (a4).
-            for field in fields:
-                if field in members:
-                    continue
-                try:
-                    if workspace_request is None or source_read_receipt is None:
-                        if not isinstance(output, dict):
-                            raise ValueError("an acquiring call's output is a record")
-                        wires[field] = ProviderResultToExternalCapture.model_validate(
-                            output.get(field)
-                        )
-                    else:
-                        # The core-served read commits the file's exact bytes, the
-                        # ones core read and handed the operation; its output
-                        # structures them.
-                        assert isinstance(provider_payload, dict)
-                        wires[field] = ProviderResultToExternalCapture(
-                            source_identity=workspace_request.logical_source,
-                            coordinate_type=workspace_request.coordinate_type,
-                            coordinate=workspace_request.coordinate,
-                            selector_type=workspace_request.selector_type,
-                            selector=workspace_request.selector,
-                            replayability=workspace_request.replayability,
-                            content_base64=str(provider_payload["bytes"]),
-                            byte_length=int(cast(int, provider_payload["byte_length"])),
-                            bytes_digest=str(provider_payload["bytes_digest"]),
-                            observed_at=source_read_receipt.read_at,
-                        )
-                except (ValidationError, ValueError) as exc:
-                    raise _InternalFailure(
-                        "provider_protocol_violation",
-                        details={
-                            "node_id": node.node_id,
-                            "reason": f"capture field {field!r} is not Capture wire",
-                        },
-                    ) from exc
-            for field in fields:
-                receipts[field] = (invocation_receipt, invocation_receipt_digest)
-                source_reads[field] = source_read_receipt
-                outputs[field] = output
+                        keys = tuple(f"{field}/{index}" for index in range(len(listed)))
+                        member_keys[field] = keys
+                        for key, member in zip(keys, listed, strict=True):
+                            members[key] = field
+                            try:
+                                wires[key] = ProviderResultToExternalCapture.model_validate(member)
+                            except ValidationError as exc:
+                                raise _InternalFailure(
+                                    "provider_protocol_violation",
+                                    details={
+                                        "node_id": node.node_id,
+                                        "reason": (
+                                            f"capture list member {key!r} is not Capture wire"
+                                        ),
+                                    },
+                                ) from exc
+                            member_requests[key] = _member_request_digest(
+                                wires[key], key=key, node_id=node.node_id, seen=requests_seen
+                            )
+                            requests_seen.add(member_requests[key])
+                    fields = tuple(
+                        key for field in fields for key in member_keys.get(field, (field,))
+                    )
+                    rules = {key: rules[members.get(key, key)] for key in fields}
+                    pins = {key: pins[members.get(key, key)] for key in fields}
+                    contracts = {key: contracts[members.get(key, key)] for key in fields}
+                    derived_fields = frozenset(
+                        key for key in fields if members.get(key, key) in derived_fields
+                    )
+                #: Members dropped for a typed failure: oversized or origin-ineligible (a4).
+                for field in fields:
+                    if field in members:
+                        continue
+                    try:
+                        if workspace_request is None or source_read_receipt is None:
+                            if not isinstance(output, dict):
+                                raise ValueError("an acquiring call's output is a record")
+                            wires[field] = ProviderResultToExternalCapture.model_validate(
+                                output.get(field)
+                            )
+                        else:
+                            # The core-served read commits the file's exact bytes, the
+                            # ones core read and handed the operation; its output
+                            # structures them.
+                            assert isinstance(provider_payload, dict)
+                            wires[field] = ProviderResultToExternalCapture(
+                                source_identity=workspace_request.logical_source,
+                                coordinate_type=workspace_request.coordinate_type,
+                                coordinate=workspace_request.coordinate,
+                                selector_type=workspace_request.selector_type,
+                                selector=workspace_request.selector,
+                                replayability=workspace_request.replayability,
+                                content_base64=str(provider_payload["bytes"]),
+                                byte_length=int(cast(int, provider_payload["byte_length"])),
+                                bytes_digest=str(provider_payload["bytes_digest"]),
+                                observed_at=source_read_receipt.read_at,
+                            )
+                    except (ValidationError, ValueError) as exc:
+                        raise _InternalFailure(
+                            "provider_protocol_violation",
+                            details={
+                                "node_id": node.node_id,
+                                "reason": f"capture field {field!r} is not Capture wire",
+                            },
+                        ) from exc
+                for field in fields:
+                    receipts[field] = (invocation_receipt, invocation_receipt_digest)
+                    source_reads[field] = source_read_receipt
+                    source_manifests[field] = None
+                    outputs[field] = output
         for field, rule in rules.items():
             if field in dropped:
                 continue  # a glob member that failed to read has no Capture wire
@@ -5201,6 +5326,7 @@ class ProcedureExecutor:
                     bound_generation=bound_generation,
                     field=members.get(field, field),
                     source_read_receipt=source_reads[field],
+                    source_read_manifest=source_manifests.get(field),
                 )
             except (CaptureFormatError, ValidationError, ValueError) as exc:
                 raise _capture_conversion_failure(node.node_id, field, exc) from exc
@@ -5257,6 +5383,8 @@ class ProcedureExecutor:
                     bound_generation=bound_generation,
                     field=members.get(field, field),
                     source_read_receipt=source_reads[field],
+                    source_read_manifest=source_manifests.get(field),
+                    source_read_manifest_entry=manifest_entries.get(field),
                     provider_output=outputs[field],
                     derivation=derivation if field in derived_fields else None,
                 )
@@ -5483,6 +5611,33 @@ class ProcedureExecutor:
 
         #: Each list's bound members, accumulated here and recorded once per list.
         bound_members: dict[str, list[str]] = {}
+        new_selected = [field for field in selected if field not in reused]
+        produced_proofs: dict[str, str] = {}
+        if new_selected:
+            produced_events: list[tuple[JournalEventKindV1, object]] = []
+            for field in new_selected:
+                acquisition = results[field].acquisition
+                assert acquisition is not None
+                produced_events.append(
+                    (
+                        "produced_capture",
+                        self._produced_capture_payload(
+                            admission,
+                            node=node,
+                            rule=rules[field],
+                            field=field,
+                            acquisition=acquisition,
+                            occurrence_path=occurrence.occurrence_path,
+                            invocation_receipt_digest=receipts[field][1],
+                            member_request_digest=member_requests.get(field),
+                        ),
+                    )
+                )
+            stored_produced = self._append_events(admission, records, produced_events)
+            produced_proofs = {
+                field: item.record.payload_digest
+                for field, item in zip(new_selected, stored_produced, strict=True)
+            }
         for field in selected:
             acquisition = results[field].acquisition
             assert acquisition is not None  # a selected result carries its Capture
@@ -5505,6 +5660,7 @@ class ProcedureExecutor:
                 invocation_receipt_digest=receipts[field][1],
                 member_request_digest=member_requests.get(field),
                 new=field not in reused,
+                produced_proof=produced_proofs.get(field),
             )
             if field in members:
                 bound_members.setdefault(rules[field].input_name, []).append(
@@ -6320,6 +6476,7 @@ class ProcedureExecutor:
         invocation_receipt_digest: str,
         member_request_digest: str | None = None,
         new: bool = True,
+        produced_proof: str | None = None,
     ) -> frozenset[DependencyToken]:
         """Bind one selected capture output: its Capture, budget, evidence and association.
 
@@ -6347,16 +6504,20 @@ class ProcedureExecutor:
                 input_name=rule.input_name, disposition="acquired", capture_digests=(digest,)
             )
         if new:
-            proof = self._produced_capture(
-                admission,
-                records,
-                node=node,
-                rule=rule,
-                field=field,
-                acquisition=acquisition,
-                occurrence_path=occurrence_path,
-                invocation_receipt_digest=invocation_receipt_digest,
-                member_request_digest=member_request_digest,
+            proof = (
+                produced_proof
+                if produced_proof is not None
+                else self._produced_capture(
+                    admission,
+                    records,
+                    node=node,
+                    rule=rule,
+                    field=field,
+                    acquisition=acquisition,
+                    occurrence_path=occurrence_path,
+                    invocation_receipt_digest=invocation_receipt_digest,
+                    member_request_digest=member_request_digest,
+                )
             )
             key = state.pending_reuse_keys.pop(digest, None)
             closure = self._reuse_proof(state, records, invocation_receipt_digest, proof)
@@ -6399,8 +6560,8 @@ class ProcedureExecutor:
         if isinstance(nested, str):
             state.pending_source_proofs.append(nested)
 
-    @staticmethod
     def _reuse_proof(
+        self,
         state: _RunState,
         records: list[StoredProcedureJournalRecordV1],
         invocation_receipt_digest: str,
@@ -6408,14 +6569,15 @@ class ProcedureExecutor:
     ) -> tuple[str, ...]:
         """Every journal payload a verifier resolves this Capture's production from.
 
-        The run's admission, the invocation's completion and its source request
-        and read records, and the production record (review 2e #5). Empty when
-        any is unknown to this run (a resumed run): the Capture is then not
-        named reusable, and an identical re-fetch stores and proves its own.
+        The run's admission (including any v11 static commitments CAS body),
+        the invocation's completion and its source request and read records,
+        and the production record (review 2e #5). Empty when any is unknown to
+        this run (a resumed run): the Capture is then not named reusable, and
+        an identical re-fetch stores and proves its own.
         """
 
         if state.admission_proof is None:
-            state.admission_proof = next(
+            admission_digest = next(
                 (
                     item.record.payload_digest
                     for item in records
@@ -6423,10 +6585,57 @@ class ProcedureExecutor:
                 ),
                 None,
             )
+            if admission_digest is not None:
+                proof_items = [admission_digest]
+                loaded = read_payload(
+                    self.bodies,
+                    admission_digest,
+                    access=BodyAccessContext(principal_id="procedure-reuse", can_read_body=True),
+                )
+                if isinstance(loaded, Mapping) and isinstance(
+                    loaded.get("static_commitments_digest"), str
+                ):
+                    proof_items.append(str(loaded["static_commitments_digest"]))
+                state.admission_proof = tuple(proof_items)
         invocation = state.invocation_proofs.get(invocation_receipt_digest)
         if state.admission_proof is None or invocation is None:
             return ()
-        return (state.admission_proof, *invocation, production)
+        return (*state.admission_proof, *invocation, production)
+
+    def _produced_capture_payload(
+        self,
+        admission: ProcedureRunAdmission,
+        *,
+        node: CallNode,
+        rule: AcquisitionRule,
+        field: str,
+        acquisition: ExternalCaptureAcquisitionV1,
+        occurrence_path: str,
+        invocation_receipt_digest: str,
+        member_request_digest: str | None,
+    ) -> dict[str, object]:
+        return {
+            "tag": "playbill-procedure-produced-capture-v1",
+            "node_id": node.node_id,
+            "input_name": rule.input_name,
+            "field": field,
+            **(
+                {}
+                if member_request_digest is None
+                else {"member_request_digest": member_request_digest}
+            ),
+            "capture_digest": acquisition.capture_digest,
+            "capture_contract_digest": acquisition.envelope.capture_contract_digest,
+            "acquisition_receipt_digest": acquisition.receipt.digest,
+            **_source_capture_association_fields(occurrence_path, invocation_receipt_digest),
+            "observed_at": format_datetime(acquisition.envelope.observed_at),
+            "epistemic_grade": acquisition.epistemic_grade,
+            "provenance_grade": acquisition.provenance_grade,
+            "audit": {
+                "deployment_digest": admission.deployment_snapshot_digest,
+                "recorded_at": format_datetime(self.clock.now()),
+            },
+        }
 
     def _produced_capture(
         self,
@@ -6443,33 +6652,20 @@ class ProcedureExecutor:
     ) -> str:
         """Journal the run's production of one Capture; return the record's payload digest."""
 
-        digest = acquisition.capture_digest
         return self._append_event(
             admission,
             records,
             "produced_capture",
-            {
-                "tag": "playbill-procedure-produced-capture-v1",
-                "node_id": node.node_id,
-                "input_name": rule.input_name,
-                "field": field,
-                **(
-                    {}
-                    if member_request_digest is None
-                    else {"member_request_digest": member_request_digest}
-                ),
-                "capture_digest": digest,
-                "capture_contract_digest": acquisition.envelope.capture_contract_digest,
-                "acquisition_receipt_digest": acquisition.receipt.digest,
-                **_source_capture_association_fields(occurrence_path, invocation_receipt_digest),
-                "observed_at": format_datetime(acquisition.envelope.observed_at),
-                "epistemic_grade": acquisition.epistemic_grade,
-                "provenance_grade": acquisition.provenance_grade,
-                "audit": {
-                    "deployment_digest": admission.deployment_snapshot_digest,
-                    "recorded_at": format_datetime(self.clock.now()),
-                },
-            },
+            self._produced_capture_payload(
+                admission,
+                node=node,
+                rule=rule,
+                field=field,
+                acquisition=acquisition,
+                occurrence_path=occurrence_path,
+                invocation_receipt_digest=invocation_receipt_digest,
+                member_request_digest=member_request_digest,
+            ),
         ).record.payload_digest
 
     def _run_child(
@@ -6578,7 +6774,7 @@ class ProcedureExecutor:
             raise _OperationalFailure(
                 "replay_material_unavailable", details={"payload_digest": payload.digest}
             )
-        admitted = parse_admission_payload(payload).admission
+        admitted = parse_admission_payload(payload, bodies=self.bodies, access=access).admission
         if admitted.parent_binding != context.binding:
             raise ExecutionError("nested receipt is not bound to this parent occurrence")
         if (
@@ -6829,6 +7025,17 @@ class ProcedureExecutor:
             state.inbox_items += len(items)
 
     def _run_terminal(
+        self,
+        node: CaptureEgressNode | InboxEgressNode | ClaimsNode,
+        *,
+        admission: ProcedureRunAdmission,
+        state: _RunState,
+        records: list[StoredProcedureJournalRecordV1],
+    ) -> None:
+        with line_run_phase("terminal"):
+            self._run_terminal_body(node, admission=admission, state=state, records=records)
+
+    def _run_terminal_body(
         self,
         node: CaptureEgressNode | InboxEgressNode | ClaimsNode,
         *,
@@ -8259,17 +8466,18 @@ class ProcedureExecutor:
                 outputs=state.outputs,
             )
         )
-        output, _receipt, _receipt_digest = self._invoke_provider_v4(
-            node_id=node.node_id,
-            slot=node.slot,
-            repeat_node_id=None,
-            effect_policy=node.effect_policy,
-            payload=resolved,
-            contract_out=None,
-            admission=admission,
-            state=state,
-            records=records,
-        )
+        with line_run_phase("provider"):
+            output, _receipt, _receipt_digest = self._invoke_provider_v4(
+                node_id=node.node_id,
+                slot=node.slot,
+                repeat_node_id=None,
+                effect_policy=node.effect_policy,
+                payload=resolved,
+                contract_out=None,
+                admission=admission,
+                state=state,
+                records=records,
+            )
         state.outputs[node.as_] = output
         state.provenance[node.as_] = AliasProvenanceV1(
             whole=_base_tokens(node, state, node.input, self.references)
@@ -8456,17 +8664,18 @@ class ProcedureExecutor:
             outputs=combined,
         )
         if body.operation == "call":
-            local_outputs[body.as_], _receipt, _receipt_digest = self._invoke_provider_v4(
-                node_id=body.node_id,
-                slot=body.slot,
-                repeat_node_id=repeat_node_id,
-                effect_policy=body.effect_policy,
-                payload=spec,
-                contract_out=None,
-                admission=admission,
-                state=state,
-                records=records,
-            )
+            with line_run_phase("provider"):
+                local_outputs[body.as_], _receipt, _receipt_digest = self._invoke_provider_v4(
+                    node_id=body.node_id,
+                    slot=body.slot,
+                    repeat_node_id=repeat_node_id,
+                    effect_policy=body.effect_policy,
+                    payload=spec,
+                    contract_out=None,
+                    admission=admission,
+                    state=state,
+                    records=records,
+                )
             local_provenance[body.as_] = AliasProvenanceV1(
                 whole=_base_tokens(body, local_state, body.spec, self.references)
             )
@@ -8509,121 +8718,190 @@ class ProcedureExecutor:
         event_kind: JournalEventKindV1,
         payload: object,
     ) -> StoredProcedureJournalRecordV1:
-        if event_kind == "source_request_derived" and isinstance(payload, Mapping):
-            # The request value is a run-free body: an unchanged request is one object.
-            payload = split_derived_source_request(
-                payload,
-                store=lambda content: self.bodies.store(content, journal_payload=True).digest,
-            )
-        if event_kind == "terminal_egress" and splits_terminal_egress(payload):
-            # A claims terminal's per-item parts are run-free bodies the record
-            # cites: an unchanged list is one object, shared across records.
-            payload = split_terminal_egress_payload(
-                cast(Mapping[str, Any], payload),
-                store=lambda content: self.bodies.store(content, journal_payload=True).digest,
-            )
-        payload_bytes = journal_payload_bytes(payload)
-        body_digest = self.bodies.digest_bytes(payload_bytes).tagged
-        reservation = make_run_reservation(
-            instance_id=admission.instance_id,
-            partition_id=admission.journal_partition_id,
-            event_kind=event_kind,
-            run_id=admission.run_id,
-            admission_binding_digest=admission.admission_binding_digest,
-            body_digest=body_digest,
-        )
-        with self.material_reservations.locked():
-            self.material_reservations.reserve_locked(reservation)
-            pending_to_release: list[PendingAdmissionMaterialReservationV1] = []
-            if event_kind == "admission_bound":
-                active = self.material_reservations.active_locked()
-                for member in (
-                    payload.get("admission_material_manifest", {}).get("members", [])
-                    if isinstance(payload, dict)
-                    and isinstance(payload.get("admission_material_manifest"), dict)
-                    else []
-                ):
-                    if not isinstance(member, dict) or member.get("body_digest") is None:
-                        continue
-                    matches = tuple(
-                        item
-                        for item in active
-                        if isinstance(item, PendingAdmissionMaterialReservationV1)
-                        and item.instance_id == admission.instance_id
-                        and item.run_id == admission.run_id
-                        and item.admission_binding_digest == admission.admission_binding_digest
-                        and item.input_name == member.get("input_name")
-                        and item.plane == member.get("plane")
-                        and item.body_digest == member.get("body_digest")
+        return self._append_events(admission, records, ((event_kind, payload),))[0]
+
+    def _append_events(
+        self,
+        admission: ProcedureRunAdmission,
+        records: list[StoredProcedureJournalRecordV1],
+        items: Sequence[tuple[JournalEventKindV1, object]],
+    ) -> tuple[StoredProcedureJournalRecordV1, ...]:
+        if not items:
+            return ()
+        with line_run_phase("journal"):
+            prepared_items: list[
+                tuple[JournalEventKindV1, object, bytes, Any, list[dict[str, object]]]
+            ] = []
+            for event_kind, raw_payload in items:
+                payload = raw_payload
+                admission_members: list[dict[str, object]] = []
+                if event_kind == "admission_bound" and isinstance(payload, Mapping):
+                    manifest_obj = payload.get("admission_material_manifest")
+                    if isinstance(manifest_obj, Mapping) and isinstance(
+                        manifest_obj.get("members"), list
+                    ):
+                        admission_members = [
+                            dict(member)
+                            for member in manifest_obj["members"]
+                            if isinstance(member, Mapping) and member.get("body_digest") is not None
+                        ]
+                    payload = split_admission_bound_payload(
+                        cast(Mapping[str, Any], payload),
+                        store=lambda content: (
+                            self.bodies.store(content, journal_payload=True).digest
+                        ),
                     )
-                    if len(matches) != 1:
-                        raise ExecutionError(
-                            "run_recovery_required: admission material reservation is absent"
-                        )
-                    if not self.bodies.verify(matches[0].body_digest):
-                        raise ExecutionError(
-                            "run_recovery_required: reserved admission material is unavailable"
-                        )
-                    pending_to_release.append(matches[0])
-            metadata = self.bodies.store(payload_bytes, journal_payload=True)
-            head = self.journal.read_head(
-                admission.journal_stream,
-                admission.journal_partition_id,
-            )
-            draft = ProcedureJournalRecordDraftV1(
-                stream=admission.journal_stream,
-                partition_id=admission.journal_partition_id,
-                event_kind=event_kind,
-                accepted_coordinate=admission.accepted_coordinate,
-                procedure_artifact_digest=admission.procedure_artifact_digest,
-                definition_digest=admission.definition_digest,
-                run_id=admission.run_id,
-                line_spec_digest=admission.line_spec_digest,
-                occurrence_id=admission.occurrence_id,
-                attempt=admission.attempt,
-                admission_binding_digest=admission.admission_binding_digest,
-                payload_digest=metadata.digest,
-                actor_context=admission.actor_context,
-                recorded_at=self.clock.now(),
-            )
-            try:
-                stored = self.journal.append(
-                    draft,
-                    expected_head=head,
-                    fencing_token=self.fencing_token,
+                elif event_kind == "source_request_derived" and isinstance(payload, Mapping):
+                    # The request value is a run-free body: an unchanged request is one object.
+                    payload = split_derived_source_request(
+                        payload,
+                        store=lambda content: (
+                            self.bodies.store(content, journal_payload=True).digest
+                        ),
+                    )
+                elif event_kind == "terminal_egress" and splits_terminal_egress(payload):
+                    # A claims terminal's per-item parts are run-free bodies the record
+                    # cites: an unchanged list is one object, shared across records.
+                    payload = split_terminal_egress_payload(
+                        cast(Mapping[str, Any], payload),
+                        store=lambda content: (
+                            self.bodies.store(content, journal_payload=True).digest
+                        ),
+                    )
+                payload_bytes = journal_payload_bytes(payload)
+                body_digest = self.bodies.digest_bytes(payload_bytes).tagged
+                reservation = make_run_reservation(
+                    instance_id=admission.instance_id,
+                    partition_id=admission.journal_partition_id,
+                    event_kind=event_kind,
+                    run_id=admission.run_id,
+                    admission_binding_digest=admission.admission_binding_digest,
+                    body_digest=body_digest,
                 )
-            except JournalError as exc:
-                # Classification is by exception class, never by grepping English
-                # out of the message: the backend's prose is a diagnostic, and a
-                # served refusal code derived from it misreads any wording the
-                # keyword list does not happen to contain.
-                raise ProcedureBoundaryRefused(
-                    _journal_refusal_code(exc),
-                    "Procedure journal append refused.",
-                ) from exc
-            # The reservation's invocation id is a function of exactly the six
-            # values it was minted from (the admission's instance and partition,
-            # the event kind, run, binding and body digest), so the stored record
-            # reproduces it iff it carries those same six values.
-            if (
-                stored.record.payload_digest != reservation.body_digest
-                or stored.record.event_kind != reservation.intended_event_kind
-                or stored.record.run_id != reservation.run_id
-                or stored.record.admission_binding_digest != reservation.admission_binding_digest
-                or stored.record.stream.instance_id != admission.instance_id
-                or stored.record.partition_id != admission.journal_partition_id
+                prepared_items.append(
+                    (event_kind, payload, payload_bytes, reservation, admission_members)
+                )
+
+            with self.material_reservations.locked():
+                pending_to_release: list[PendingAdmissionMaterialReservationV1] = []
+                drafts: list[ProcedureJournalRecordDraftV1] = []
+                active_cached: tuple[Any, ...] | None = None
+                for (
+                    event_kind,
+                    _payload,
+                    payload_bytes,
+                    reservation,
+                    admission_members,
+                ) in prepared_items:
+                    self.material_reservations.reserve_locked(reservation)
+                    if admission_members:
+                        if active_cached is None:
+                            active_cached = self.material_reservations.active_locked()
+                        for member in admission_members:
+                            matches = tuple(
+                                item
+                                for item in active_cached
+                                if isinstance(item, PendingAdmissionMaterialReservationV1)
+                                and item.instance_id == admission.instance_id
+                                and item.run_id == admission.run_id
+                                and item.admission_binding_digest
+                                == admission.admission_binding_digest
+                                and item.input_name == member.get("input_name")
+                                and item.plane == member.get("plane")
+                                and item.body_digest == member.get("body_digest")
+                            )
+                            if len(matches) != 1:
+                                raise ExecutionError(
+                                    "run_recovery_required: admission material reservation "
+                                    "is absent"
+                                )
+                            if not self.bodies.verify(matches[0].body_digest):
+                                raise ExecutionError(
+                                    "run_recovery_required: reserved admission material "
+                                    "is unavailable"
+                                )
+                            pending_to_release.append(matches[0])
+                    metadata = self.bodies.store(payload_bytes, journal_payload=True)
+                    drafts.append(
+                        ProcedureJournalRecordDraftV1(
+                            stream=admission.journal_stream,
+                            partition_id=admission.journal_partition_id,
+                            event_kind=event_kind,
+                            accepted_coordinate=admission.accepted_coordinate,
+                            procedure_artifact_digest=admission.procedure_artifact_digest,
+                            definition_digest=admission.definition_digest,
+                            run_id=admission.run_id,
+                            line_spec_digest=admission.line_spec_digest,
+                            occurrence_id=admission.occurrence_id,
+                            attempt=admission.attempt,
+                            admission_binding_digest=admission.admission_binding_digest,
+                            payload_digest=metadata.digest,
+                            actor_context=admission.actor_context,
+                            recorded_at=self.clock.now(),
+                        )
+                    )
+                head = self.journal.read_head(
+                    admission.journal_stream,
+                    admission.journal_partition_id,
+                )
+                try:
+                    stored_batch = self.journal.append_many(
+                        drafts,
+                        expected_head=head,
+                        fencing_token=self.fencing_token,
+                    )
+                except JournalError as exc:
+                    # Classification is by exception class, never by grepping English
+                    # out of the message: the backend's prose is a diagnostic, and a
+                    # served refusal code derived from it misreads any wording the
+                    # keyword list does not happen to contain.
+                    raise ProcedureBoundaryRefused(
+                        _journal_refusal_code(exc),
+                        "Procedure journal append refused.",
+                    ) from exc
+                for stored, (_kind, _payload, _bytes, reservation, _members) in zip(
+                    stored_batch, prepared_items, strict=True
+                ):
+                    if (
+                        stored.record.payload_digest != reservation.body_digest
+                        or stored.record.event_kind != reservation.intended_event_kind
+                        or stored.record.run_id != reservation.run_id
+                        or stored.record.admission_binding_digest
+                        != reservation.admission_binding_digest
+                        or stored.record.stream.instance_id != admission.instance_id
+                        or stored.record.partition_id != admission.journal_partition_id
+                    ):
+                        raise ExecutionError(
+                            "journal append did not reproduce its material reservation"
+                        )
+                for pending in pending_to_release:
+                    self.material_reservations.release_locked(pending.reservation_id)
+                for _kind, _payload, _bytes, reservation, _members in prepared_items:
+                    self.material_reservations.release_locked(reservation.reservation_id)
+
+            records.extend(stored_batch)
+            self.run_index.apply_records(
+                [
+                    (stored, normalize_canonical(payload))
+                    for stored, (_kind, payload, _bytes, _res, _members) in zip(
+                        stored_batch, prepared_items, strict=True
+                    )
+                ]
+            )
+            proof_batch: list[tuple[StoredProcedureJournalRecordV1, object]] = []
+            for stored, (event_kind, payload, _bytes, _res, _members) in zip(
+                stored_batch, prepared_items, strict=True
             ):
-                raise ExecutionError("journal append did not reproduce its material reservation")
-            for pending in pending_to_release:
-                self.material_reservations.release_locked(pending.reservation_id)
-            self.material_reservations.release_locked(reservation.reservation_id)
-        records.append(stored)
-        self.run_index.apply_record(stored, payload=normalize_canonical(payload))
-        if event_kind == "provider_invocation_started":
-            note_invocation_start(self.journal, stored, payload)
-        elif event_kind in PROOF_LOCATOR_KINDS:
-            note_proof_record(self.journal, stored, payload)
-        return stored
+                if event_kind == "provider_invocation_started":
+                    note_invocation_start(self.journal, stored, payload)
+                elif event_kind in PROOF_LOCATOR_KINDS:
+                    proof_batch.append((stored, payload))
+            if proof_batch:
+                if len(proof_batch) == 1:
+                    note_proof_record(self.journal, proof_batch[0][0], proof_batch[0][1])
+                else:
+                    note_proof_records(self.journal, proof_batch)
+            return stored_batch
 
     def _replay_completed(
         self,
