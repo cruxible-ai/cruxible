@@ -712,7 +712,7 @@ def test_installed_wheel_wave2_pipeline_publish_succeed_renew_gate(
         review_payload = json.loads(review_res.stdout)
         definitions = review_payload.get("definitions", [])
         def_kinds = {item["kind"] for item in definitions}
-        assert {"Contract", "CaptureContract", "Capability", "ClaimType", "Procedure"} <= def_kinds
+        assert {"Contract", "CaptureContract", "Capability", "Procedure"} == def_kinds
         proc_defs = [
             item
             for item in definitions
