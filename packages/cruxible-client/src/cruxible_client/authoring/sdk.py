@@ -174,6 +174,7 @@ from cruxible_client.contracts.authoring.models import (
     ContractAuthoringPayload,
     ExistingCaptureCitationSource,
     LineAuthoringPayload,
+    MandateScopeAuthoring,
     ProcedureAuthoringPayload,
     ProcedureMandateAuthoringPayload,
     QueryDefinitionAuthoringPayload,
@@ -8056,6 +8057,7 @@ class Line:
         expires_at: datetime | None = None,
         valid_from: datetime | None = None,
         grants: Literal["propose", "settle"] | None = None,
+        scope: Sequence[MandateScopeAuthoring] | None = None,
         subject_creation: Sequence[str] | None = None,
         subjects: Literal["expected"] | None = None,
         suspended: bool | None = None,
@@ -8063,6 +8065,8 @@ class Line:
     ) -> MandateRenewalDraft:
         """Build a scope-preserving same-name in-place Mandate renewal candidate for this Line.
 
+        Pass ``grants="settle", scope=...`` to authorize ClaimType changes on a
+        propose Mandate without a previous settle scope.
         Requires an explicit ``expires=`` (ISO/short duration or ``timedelta``) or
         ``expires_at=`` (UTC ``datetime``); no default duration or previous-span copy
         is applied. Previews changed duration, exact Line digest, settle -> propose
@@ -8083,6 +8087,7 @@ class Line:
             expires_at=expires_at,
             valid_from=valid_from,
             grants=grants,
+            scope=scope,
             subject_creation=subject_creation,
             subjects=subjects,
             suspended=suspended,

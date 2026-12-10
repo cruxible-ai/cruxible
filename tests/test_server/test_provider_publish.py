@@ -1197,13 +1197,13 @@ def test_offline_publish_and_daemon_report_complete_missing_closure_in_one_refus
     assert "non-target-os-only" not in mixed_msg
 
 
-@pytest.mark.parametrize("installer_http", [True], indirect=True)
-def test_pipeline_plain_reducer_publish_bind_line_and_run_end_to_end(
+@pytest.fixture
+def bound_triage_pipeline(
     publisher: tuple[Any, CruxibleClient, str, Any, Path],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Wave 2 F5.1 end-to-end: cx.pipeline + plain reducer --pipeline publish + bind_line + run."""
+):
+    """An accepted v1 reducer, Line and settle Mandate, after the first run."""
 
     import hashlib
     from datetime import UTC, datetime
@@ -1340,6 +1340,20 @@ def test_pipeline_plain_reducer_publish_bind_line_and_run_end_to_end(
     assert adv1_claims[0].verdict == "supported"
     assert [c.value for c in adv2_claims] == ["not_affected"]
 
+    return cx, pipe, plan_before, reducer, pub1
+
+
+@pytest.mark.parametrize("installer_http", [True], indirect=True)
+def test_pipeline_plain_reducer_publish_bind_line_and_run_end_to_end(
+    publisher,
+    bound_triage_pipeline,
+) -> None:
+    import hashlib
+
+    from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
+
+    http, client, instance_id, reviewer, runtime = publisher
+    cx, pipe, plan_before, reducer, pub1 = bound_triage_pipeline
     # 5. Edit plain reducer logic and republish --move: distinct build, unchanged schemas!
     v2_text = (
         "def reduce(source):\n"
@@ -1403,6 +1417,187 @@ def test_pipeline_plain_reducer_publish_bind_line_and_run_end_to_end(
     assert [c.value for c in cx.get("sec.advisory/ADV-2").claims("sec.advisory.status")] == [
         "affected"
     ]
+
+    # Both live builds fit either Capability. Move the Procedure slot to an
+    # equivalent new version, then stage the original pipeline from the head;
+    # the Line must keep build 2 in both directions without any explicit binding.
+    cap = (
+        cx.change_set(rationale="Add an equivalent reducer Capability")
+        .capability(
+            plan_after.capability_name,
+            version=2,
+            effect="pure",
+            description="Equivalent reducer contract.",
+            in_=plan_after.input_contract,
+            out=plan_after.output_contract,
+        )
+        .submit(accept="never")
+    )
+    _approve_and_activate(http, instance_id, reviewer, cap.proposal_id)
+    from cruxible_client.contracts.procedures.authored import ProcedureSpec
+
+    spec = (
+        pipe_recheck._synthesize().procedure_sequence.spec().model_dump(mode="json", by_alias=True)
+    )
+    spec["slots"]["reduce"]["capability"] = f"{plan_after.capability_name}@2"
+    change = cx.automation("sec.triage").succeed(procedure=ProcedureSpec.model_validate(spec))
+    _approve_and_activate(http, instance_id, reviewer, change.submit(accept="never").proposal_id)
+    new_pipe = cx.pipeline(
+        "sec.triage",
+        inputs=pipe.inputs,
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
+    )
+    with cx.tx(because="Carry the Line back to the original Capability", accept="never") as tx:
+        tx.stage(new_pipe, carry_lines=True)
+    _approve_and_activate(http, instance_id, reviewer, tx.receipt.proposal_id)
+    pin = cx._get("Line:sec.triage", "proof", None, None).proof["envelope"]["bindings"]["reduce"]
+    assert pin["build"]["target"]["name"] == pub2.install.build
+    assert pin["operation"] == "sec.triage.reduce"
+
+
+@pytest.mark.parametrize("installer_http", [True], indirect=True)
+def test_in_place_pipeline_provider_upgrade_and_settle_renewal(
+    publisher,
+    bound_triage_pipeline,
+    offline_wheelhouse,
+) -> None:
+    from cruxible_client.authoring.sdk import Intent
+    from cruxible_core.cli.provider_publish import _resolve_pipeline_binding
+    from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
+
+    http, client, instance_id, reviewer, _runtime = publisher
+    cx, _, v1, reducer, pub1 = bound_triage_pipeline
+    wheelhouse = offline_wheelhouse.runtime_wheel.parent.parent
+
+    def successor():
+        return cx.pipeline(
+            "sec.triage",
+            inputs=[
+                cx.file_input(
+                    "source",
+                    capture_contract="sec.raw_feed",
+                    logical_source="advisory.feed",
+                    path="feeds/advisories.json",
+                ),
+                cx.file_input(
+                    "override",
+                    capture_contract="sec.raw_feed",
+                    logical_source="override.feed",
+                    path="feeds/override.json",
+                    optional=True,
+                ),
+            ],
+            outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
+        )
+
+    def proof(ref):
+        return cx._get(ref, "proof", None, None).proof
+
+    def accept(pid):
+        assert pid
+        _approve_and_activate(http, instance_id, reviewer, pid)
+
+    original_line = proof("Line:sec.triage")["envelope"]
+    original_cap = proof(f"Capability:{v1.capability_ref}")
+    original_contract = proof(f"Contract:{v1.input_contract}")
+    original_proc = proof("Procedure:sec.triage")
+    reducer.write_text(
+        "def reduce(source, override):\n"
+        "    assert override is None\n"
+        '    rows = source.json()["items"]\n'
+        '    return [{"slug": row["id"], "status": "not_affected"} for row in rows]\n'
+    )
+    draft = successor()
+    assert draft.plan().capability_version == v1.capability_version + 1
+    preview = draft.publish_provider(
+        reducer, wheelhouse=wheelhouse, dry_run=True, at=draft.coordinate.git_oid
+    )
+    assert isinstance(preview, Intent) and not preview.refused and preview.proposal_id is None
+    assert proof("Procedure:sec.triage")["artifact_digest"] == original_proc["artifact_digest"]
+    definitions = draft.publish_provider(reducer, wheelhouse=wheelhouse)
+    assert isinstance(definitions, Intent)
+    accept(definitions.proposal_id)
+    assert proof("Procedure:sec.triage")["artifact_digest"] == original_proc["artifact_digest"]
+    assert proof("Line:sec.triage")["envelope"] == original_line
+    assert (
+        proof(f"Capability:{v1.capability_ref}")["artifact_digest"]
+        == original_cap["artifact_digest"]
+    )
+    assert (
+        proof(f"Contract:{v1.input_contract}")["artifact_digest"]
+        == original_contract["artifact_digest"]
+    )
+
+    candidate = successor()
+    binding = _resolve_pipeline_binding(
+        client, instance_id, candidate.name, capability=candidate.plan().capability_ref
+    )
+    assert binding.input_contract == candidate.plan().input_contract
+    with pytest.raises(ConfigError, match="must select a version"):
+        _resolve_pipeline_binding(
+            client, instance_id, candidate.name, capability="unrelated.reduce@2"
+        )
+    pub2 = candidate.publish_provider(reducer, wheelhouse=wheelhouse)
+    assert pub2.install.build != pub1.install.build
+    accept(pub2.install.proposal_id)
+
+    with cx.tx(because="Succeed the Procedure and carry the active Line", accept="never") as tx:
+        tx.stage(successor(), carry_lines=True, provider=pub2.install.build)
+    accept(tx.receipt.proposal_id)
+    line = proof("Line:sec.triage")["envelope"]
+    assert line["bindings"]["reduce"]["build"]["target"]["name"] == pub2.install.build
+    mandate = proof("ProcedureMandate:sec.triage.mandate")["envelope"]
+    assert mandate["grants"] == "propose"
+
+    # Renew propose on this same Line before explicitly restoring settle.
+    keep = cx.line("sec.triage").renew_mandate(
+        "Mandate:sec.triage.mandate", grants="propose", expires="P2D"
+    )
+    accept(keep.submit(accept="never").proposal_id)
+    with cx.tx(
+        at="head", because="Authorize this build to settle in the previous scope", accept="never"
+    ) as renew:
+        renew.renew_mandate("sec.triage.mandate", grants="settle", expires="P7D")
+    accept(renew.receipt.proposal_id)
+    restored = proof("ProcedureMandate:sec.triage.mandate")["envelope"]
+    assert restored["grants"] == "settle"
+    assert restored["line"] == mandate["line"]
+    run = cx.line("sec.triage").run()
+    assert run.succeeded, run
+    assert [c.value for c in cx.get("sec.advisory/ADV-1").claims("sec.advisory.status")] == [
+        "not_affected"
+    ]
+
+
+def test_publish_auto_accepts_additive_definitions_before_install(
+    offline_installer_http,
+    offline_wheelhouse,
+    tmp_path: Path,
+) -> None:
+    from tests.test_server.test_pipeline_f51 import _connect, _seed_advisory_world
+
+    http, instance_id, _ = offline_installer_http
+    cx = _connect(http, instance_id, tmp_path)
+    _seed_advisory_world(cx)
+    feed = cx.file_input("feed", capture_contract="sec.raw_source", logical_source="feed")
+    first = cx.pipeline(
+        "sec.triage", inputs=feed, outputs=cx.target("sec.advisory", fields=("status",))
+    )
+    assert first.submit().outcome.status == "landed"
+    old_proc = cx._get("Procedure:sec.triage", "proof", None, None).proof["artifact_digest"]
+    newer = cx.pipeline(
+        "sec.triage", inputs=feed, outputs=cx.target("sec.advisory", fields=("status", "summary"))
+    )
+    reducer = tmp_path / "triage.py"
+    reducer.write_text("def reduce(feed):\n    return []\n")
+    wheelhouse = tmp_path / "flat-wheels"
+    wheelhouse.mkdir()
+    for wheel in offline_wheelhouse.all_wheels:
+        (wheelhouse / wheel.name).symlink_to(wheel)
+    result = newer.publish_provider(reducer, wheelhouse=wheelhouse, at=newer.coordinate.git_oid)
+    assert result.install.status == "ready"
+    assert newer.plan().output_contract in result.package.carries
+    assert cx._get("Procedure:sec.triage", "proof", None, None).proof["artifact_digest"] == old_proc
 
 
 @pytest.mark.parametrize("installer_http", [True], indirect=True)

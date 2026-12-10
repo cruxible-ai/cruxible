@@ -1779,6 +1779,7 @@ def _validate_file_input_capture_contract(
 @dataclass
 class _SynthesizedMembers:
     plan: PipelinePlan
+    reducer_metadata: dict[str, object]
     contracts_to_author: tuple[tuple[str, int, dict[str, str], str | None], ...]
     capture_contract_to_author: CaptureContractInputRecord | None
     input_capture_contracts_to_author: tuple[CaptureContractInputRecord, ...]
@@ -2795,6 +2796,7 @@ class PipelineDraft:
         )
         synth = _SynthesizedMembers(
             plan=plan,
+            reducer_metadata=pipeline_binding_meta,
             contracts_to_author=tuple(contracts_to_author),
             capture_contract_to_author=cc_to_author,
             input_capture_contracts_to_author=tuple(input_ccs_to_author),
@@ -3029,8 +3031,8 @@ class PipelineDraft:
 
         return self._synthesize().plan
 
-    def change_set(self, *, rationale: str | None = None) -> ChangeSetDraft:
-        """Build the atomic ``ChangeSetDraft`` staging all synthesized pipeline artifacts."""
+    def _provider_definitions(self, rationale: str | None = None) -> ChangeSetDraft:
+        """Stage only additive shapes and the Capability needed to publish a reducer."""
 
         synth = self._synthesize()
         draft = self._pinned_reader().change_set(rationale=rationale or self.rationale)
@@ -3050,6 +3052,13 @@ class PipelineDraft:
                 in_=in_ref,
                 out=out_ref,
             )
+        return draft
+
+    def change_set(self, *, rationale: str | None = None) -> ChangeSetDraft:
+        """Build the atomic ``ChangeSetDraft`` staging all synthesized pipeline artifacts."""
+
+        synth = self._synthesize()
+        draft = self._provider_definitions(rationale)
         for successor_ct in synth.claim_type_successions:
             draft.succeed_claim_type(successor_ct, carry_all=True)
         draft.procedure(definition=synth.procedure_sequence)
@@ -3323,6 +3332,10 @@ class PipelineDraft:
     ) -> Any:
         """Build and install a plain reducer file against this pipeline via the installed publisher.
 
+        On a successor, submit its additive reducer definitions first. When approval
+        is pending, return that Intent. Rebuild the draft at the accepted head and
+        publish again. A dry run with pending definitions returns their preflight Intent.
+
         Discovers the ``cruxible.publisher`` ``provider_file`` entry point rather
         than duplicating wheel packaging inside ``cruxible-client`` or importing
         the daemon package directly.
@@ -3338,6 +3351,39 @@ class PipelineDraft:
                 f"run `cruxible provider publish {file} --pipeline {self.name}` instead"
             )
         publish_provider_file = publisher_ep.load()
+
+        synth = self._synthesize()
+        plan = synth.plan
+        # An initial pipeline is registered before its first publish. For a successor,
+        # establish only its new immutable vocabulary before building the new reducer.
+        # The Procedure, evidence rules, Lines and Mandates move together in tx.stage.
+        if plan.created_artifacts and f"Procedure:{self.name}" in plan.revised_artifacts:
+            self._assert_coordinate_current()
+            if not Path(file).is_file() or Path(file).suffix != ".py":
+                raise PipelineError(f"{file} is not a Python file")
+            if wheelhouse is not None and not Path(wheelhouse).is_dir():
+                raise PipelineError(f"--wheelhouse {wheelhouse} is not a directory")
+            if at is not None:
+                selected = self._pinned_reader()._get(
+                    f"Procedure:{self.name}", "proof", None, None, at_text=at
+                )
+                if (
+                    selected.accepted_coordinate is None
+                    or selected.accepted_coordinate.git_oid != self.coordinate.git_oid
+                ):
+                    raise PipelineError(
+                        "Staging reducer definitions requires the draft’s publish coordinate."
+                    )
+            definitions = self._provider_definitions(
+                f"Define reducer shapes for {plan.capability_ref}."
+            )
+            if dry_run:
+                return definitions.prepare()
+            intent = definitions.submit()
+            if intent.outcome is None or intent.outcome.status != "landed":
+                # Keep the existing Intent handle for approval policies requiring review.
+                return intent
+            at = intent.outcome.accepted_coordinate.git_oid
 
         return publish_provider_file(
             self._cx._client,
@@ -3357,6 +3403,8 @@ class PipelineDraft:
             dry_run=dry_run,
             at=at,
             pipeline=self.name,
+            capability=plan.capability_ref,
+            pipeline_meta=synth.reducer_metadata,
             fn=fn,
         )
 
@@ -3424,11 +3472,12 @@ def _is_subject_type(obj: object) -> bool:
 
 
 def _head_coord(cx: Cruxible) -> AcceptedCoordinate:
-    pinned = getattr(cx, "_pinned_coordinate", None)
-    if isinstance(pinned, AcceptedCoordinate):
-        return pinned
+    if cx._pinned:
+        return cx.coordinate
     head = cx._client.head(cx._instance_id).coordinate
-    return AcceptedCoordinate.model_validate(head.model_dump(mode="json"))
+    coordinate = AcceptedCoordinate.model_validate(head.model_dump(mode="json"))
+    cx._observe_read(coordinate, expected=None)
+    return coordinate
 
 
 def _role_str(raw: object) -> ClaimRoleName:
@@ -4022,7 +4071,7 @@ def compile_pipeline_definitions(
     expires_at: datetime | None = None,
     schedule: AuthoringTriggerSchedule | None = None,
     carry_lines: bool = True,
-    renew_mandate: bool = True,
+    renew_mandate: bool = False,
     line_name: str | None = None,
     mandate_name: str | None = None,
     trigger_name: str | None = None,
@@ -4097,8 +4146,6 @@ def compile_pipeline_definitions(
             _line_bindings_for_carry,
             _line_budgets_for_carry,
             _line_secrets_for_carry,
-            _mandate_condition_to_authoring,
-            _mandate_scope_to_authoring,
             _propose_namespace_for_demoted,
         )
 
@@ -4210,36 +4257,18 @@ def compile_pipeline_definitions(
                         )
                     )
                 elif (
-                    renew_mandate
+                    is_target_mandate
+                    and renew_mandate
                     and m_spec.grants == "settle"
                     and m_spec.scope
-                    and (eff_mandate == "settle" if is_target_mandate else True)
+                    and eff_mandate == "settle"
                 ):
-                    if is_target_mandate:
-                        renewed = succ._renewed_settle_mandate_input(
-                            m_summary.name, m_summary.line, m_spec
-                        )
-                        if resolved_allow_create is not None:
-                            renewed = renewed.model_copy(
-                                update={"subject_creation": resolved_allow_create}
-                            )
-                    else:
-                        # Untargeted sibling Line: carry its existing non-extended window verbatim
-                        # without silently inventing P30D or copying a fresh duration span.
-                        renewed = ProcedureMandateInput(
-                            kind="procedure_mandate",
-                            name=m_summary.name,
-                            line_name=m_summary.line,
-                            grants="settle",
-                            namespace=m_spec.namespace or ("claims",),
-                            valid_from=m_spec.valid_from,
-                            expires_at=m_spec.expires_at,
-                            scope=tuple(_mandate_scope_to_authoring(m_spec.scope)),
-                            subject_scope=m_spec.subject_scope,
-                            subjects=m_spec.subjects,
-                            condition=_mandate_condition_to_authoring(m_spec.condition),
-                            subject_creation=tuple(sorted(set(m_spec.subject_creation))),
-                            suspended=m_spec.suspended,
+                    renewed = succ._renewed_settle_mandate_input(
+                        m_summary.name, m_summary.line, m_spec
+                    )
+                    if resolved_allow_create is not None:
+                        renewed = renewed.model_copy(
+                            update={"subject_creation": resolved_allow_create}
                         )
                     members.append(renewed)
                 else:

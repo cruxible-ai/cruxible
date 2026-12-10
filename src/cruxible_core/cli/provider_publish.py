@@ -539,11 +539,17 @@ def _resolve_pipeline_binding(
     pipeline: str,
     *,
     at: str | None = None,
+    capability: str | None = None,
+    pipeline_meta: Mapping[str, Any] | None = None,
 ) -> _PipelineBinding:
     """Resolve one accepted pipeline Procedure and its pure derive slot at one coordinate."""
 
     from cruxible_client.contracts._root import ProcedureReadiness
-    from cruxible_client.contracts.capabilities import Capability, is_reserved_capability_name
+    from cruxible_client.contracts.capabilities import (
+        Capability,
+        is_reserved_capability_name,
+        parse_capability_ref,
+    )
     from cruxible_client.contracts.get_reads import GetRequest
     from cruxible_client.contracts.shapes import CaptureType, Contract, EnumType, ListType
 
@@ -591,6 +597,26 @@ def _resolve_pipeline_binding(
             "pipeline binding requires a single pure reducer slot"
         )
     slot_name, cap = pure_slots[0]
+    if capability is not None:
+        try:
+            requested = parse_capability_ref(capability.removeprefix("Capability:"))
+        except ValueError as exc:
+            raise ConfigError(f"--capability requires NAME@N: {exc}") from exc
+        if requested.name != cap.name:
+            raise ConfigError(
+                f"--capability must select a version of the reducer slot {cap.name!r}"
+            )
+        if requested.spelling != cap.ref.spelling:
+            env = _accepted_envelope(
+                client, instance_id, f"Capability:{requested.spelling}", at=coord
+            )
+            if env is None:
+                raise ConfigError(
+                    f"--capability {requested.spelling} is not accepted at the selected coordinate"
+                )
+            cap = Capability.model_validate(env)
+            if cap.effect != "pure":
+                raise ConfigError(f"--capability {requested.spelling} must be pure")
 
     in_env = _accepted_envelope(client, instance_id, f"Contract:{cap.in_.spelling}", at=coord)
     out_env = _accepted_envelope(client, instance_id, f"Contract:{cap.out.spelling}", at=coord)
@@ -639,11 +665,8 @@ def _resolve_pipeline_binding(
     refusals: dict[str, dict[str, Any]] = {}
     observed_at_field: str | None = None
     optional_files: tuple[str, ...] = ()
-    pipeline_meta = (
-        defn.annotations.get("cruxible_pipeline_v1")
-        if isinstance(defn.annotations, Mapping)
-        else None
-    )
+    if pipeline_meta is None and isinstance(defn.annotations, Mapping):
+        pipeline_meta = defn.annotations.get("cruxible_pipeline_v1")
     if isinstance(pipeline_meta, Mapping):
         optional_files = tuple(pipeline_meta.get("optional_files", ()))
         raw_obs = pipeline_meta.get("observed_at_field")
@@ -1451,6 +1474,8 @@ def publish_provider_file(  # noqa: PLR0913
     dry_run: bool | None = None,
     at: str | None = None,
     pipeline: str | None = None,
+    capability: str | None = None,
+    pipeline_meta: Mapping[str, Any] | None = None,
     fn: str | None = None,
 ) -> PublishResult:
     """Build ``file`` into a provider wheel and install it on ``instance_id``.
@@ -1462,6 +1487,8 @@ def publish_provider_file(  # noqa: PLR0913
     ``build``, and wheel packaging while preserving the authored file's digest.
     """
 
+    if capability is not None and pipeline is None:
+        raise ConfigError("--capability requires --pipeline")
     if fn is not None and pipeline is None:
         raise ConfigError("--fn requires --pipeline")
     file = file.resolve()
@@ -1502,7 +1529,9 @@ def publish_provider_file(  # noqa: PLR0913
     source_digest = "sha256:" + hashlib.sha256(authored_source).hexdigest()
     pipeline_binding: _PipelineBinding | None = None
     if pipeline is not None:
-        pipeline_binding = _resolve_pipeline_binding(client, instance_id, pipeline, at=at)
+        pipeline_binding = _resolve_pipeline_binding(
+            client, instance_id, pipeline, at=at, capability=capability, pipeline_meta=pipeline_meta
+        )
         source, _chosen_fn = _stage_pipeline_source(
             authored_source, file=file, fn=fn, binding=pipeline_binding
         )

@@ -372,6 +372,7 @@ def test_single_tx_pipeline_succession_renews_settle_mandate_without_demotion(
                 cx,
                 pipe_v3,
                 bindings={"reduce": "triage_prov/2.0.0#reduce"},
+                renew_mandate=True,
                 schedule=sched,
                 trigger_name="sec.ingest.hourly",
             )
@@ -394,6 +395,7 @@ def test_single_tx_pipeline_succession_renews_settle_mandate_without_demotion(
             cx,
             pipe_v3,
             bindings={"reduce": "triage_prov/2.0.0#reduce"},
+            renew_mandate=True,
             expires_at=fixed_expiry,
         )
         m_exp_at = [m for m in members_exp_at if isinstance(m, ProcedureMandateInput)]
@@ -497,9 +499,9 @@ def test_single_tx_pipeline_succession_renews_settle_mandate_without_demotion(
         mandates_v5 = {m.name: m for m in members_v5 if isinstance(m, ProcedureMandateInput)}
         # Existing propose mandate on targeted test line is retired (P1#4 propose -> none).
         assert mandates_v5["sec.ingest.test.mandate"].retire is True
-        # Existing settle mandate on untargeted prod line stays renewed settle.
+        # An untargeted sibling carries its mandate as propose until explicitly renewed.
         assert mandates_v5["sec.ingest.mandate"].retire is False
-        assert mandates_v5["sec.ingest.mandate"].grants == "settle"
+        assert mandates_v5["sec.ingest.mandate"].grants == "propose"
 
         # Verify live retirement using the exact ProcedureMandateInput emitted for BOTH
         # propose -> none and settle -> none transitions.

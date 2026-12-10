@@ -887,9 +887,14 @@ def test_publish_renders_the_build_the_move_and_the_proposal(
             "--offline",
             "--wheelhouse",
             str(tmp_path),
+            "--pipeline",
+            "inc",
+            "--capability",
+            "inc.reduce@2",
         ],
     )
     assert result.exit_code == 0, result.output
+    assert seen["capability"] == "inc.reduce@2"
     assert seen["wheelhouse"] == tmp_path
     assert seen["move"] is True and seen["only"] == ("Line:inc",) and seen["offline"] is True
     assert "Built local-inc 0.0.0.dev7 (local_inc.py): local.increment" in result.output

@@ -2761,6 +2761,11 @@ def _echo_provider_install(result: ProviderInstallResult) -> None:
     ),
 )
 @click.option(
+    "--capability",
+    metavar="NAME@N",
+    help="Publish for this accepted version of the pipeline reducer Capability.",
+)
+@click.option(
     "--fn",
     default=None,
     help=(
@@ -2784,6 +2789,7 @@ def publish_provider(  # noqa: PLR0913
     declares: Path | None,
     offline: bool,
     pipeline: str | None,
+    capability: str | None,
     fn: str | None,
     dry_run: bool | None,
     at: str | None,
@@ -2805,6 +2811,8 @@ def publish_provider(  # noqa: PLR0913
 
     if only and not move:
         raise click.UsageError("--only names Lines to move; it requires --move")
+    if capability is not None and pipeline is None:
+        raise click.UsageError("--capability requires --pipeline")
     if fn is not None and pipeline is None:
         raise click.UsageError("--fn selects a reducer function; it requires --pipeline")
     result = _server_call(
@@ -2826,6 +2834,7 @@ def publish_provider(  # noqa: PLR0913
             dry_run=dry_run,
             at=at,
             pipeline=pipeline,
+            capability=capability,
             fn=fn,
         ),
         command_name="cruxible provider publish",

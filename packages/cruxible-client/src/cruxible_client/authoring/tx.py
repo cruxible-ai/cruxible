@@ -70,6 +70,7 @@ from cruxible_client.contracts.write import (
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.sdk import ClaimView, Cruxible
+    from cruxible_client.contracts.authoring.models import MandateScopeAuthoring
 
 S = TypeVar("S", bound=Subject)
 TxStatus = Literal["accepted", "proposed", "would_accept", "would_await_approval", "unchanged"]
@@ -1683,7 +1684,7 @@ class Tx:
         expires_at: Any = None,
         schedule: Any = None,
         carry_lines: bool = True,
-        renew_mandate: bool = True,
+        renew_mandate: bool = False,
         line_name: str | None = None,
         mandate_name: str | None = None,
         trigger_name: str | None = None,
@@ -1753,6 +1754,7 @@ class Tx:
         expires_at: Any = None,
         valid_from: Any = None,
         grants: Literal["propose", "settle"] | None = None,
+        scope: Sequence[MandateScopeAuthoring] | None = None,
         subject_creation: Sequence[str] | None = None,
         allow_create: bool | Sequence[str | type[Subject]] | None = None,
         subjects: Literal["expected"] | None = None,
@@ -1766,6 +1768,7 @@ class Tx:
         self._ensure_open()
         from cruxible_client.authoring.automation import MandateRenewalDraft
         from cruxible_client.authoring.pipeline import PipelineError
+        from cruxible_client.authoring.sdk import _get_coordinate
         from cruxible_client.contracts.procedure_mandates import ProcedureMandate
 
         if allow_create is not None and subject_creation is not None:
@@ -1802,53 +1805,43 @@ class Tx:
 
         clean_mandate = mandate_name.removeprefix("ProcedureMandate:").removeprefix("Mandate:")
         resolved_line = None if line_name is None else line_name.removeprefix("Line:")
-        draft_cx: Cruxible = self._cx
-        if resolved_line is None or self._at is not None:
-            if isinstance(self._at, str):
-                proof_res = self._cx._get(
-                    f"ProcedureMandate:{clean_mandate}",
-                    "proof",
-                    None,
-                    None,
-                    at_text=self._at,
-                )
-            else:
-                proof_res = self._cx._get(
-                    f"ProcedureMandate:{clean_mandate}",
-                    "proof",
-                    None,
-                    self._at,
-                )
-            if proof_res.accepted_coordinate is not None:
-                draft_cx = self._cx.at(proof_res.accepted_coordinate)
-            elif self._at is not None and not isinstance(self._at, str):
-                draft_cx = self._cx.at(self._at)
-            if resolved_line is None:
-                proof = proof_res.proof if isinstance(proof_res.proof, Mapping) else None
-                env = proof.get("envelope") if isinstance(proof, Mapping) else None
-                if not isinstance(env, Mapping):
-                    raise PipelineError(
-                        f"ProcedureMandate {clean_mandate!r} is not accepted; pass an accepted "
-                        "Mandate name."
-                    )
-                current = ProcedureMandate.model_validate(env)
-                resolved_line = current.line.target.name
-
+        # Read the grant and its Line at the transaction's selected coordinate.
+        # Pin unguarded renewals to that read so a concurrent grant change must
+        # pass the normal optimistic definition check at commit.
+        proof_res = self._cx._get(
+            f"ProcedureMandate:{clean_mandate}",
+            "proof",
+            None,
+            self._at if isinstance(self._at, AcceptedCoordinate) else None,
+            at_text=self._at if isinstance(self._at, str) and self._at != "head" else None,
+        )
+        coord = _get_coordinate(proof_res)
+        proof = proof_res.proof if isinstance(proof_res.proof, Mapping) else None
+        env = proof.get("envelope") if isinstance(proof, Mapping) else None
+        if not isinstance(env, Mapping):
+            raise PipelineError(
+                f"ProcedureMandate {clean_mandate!r} is not accepted; pass an accepted "
+                "Mandate name."
+            )
+        current = ProcedureMandate.model_validate(env)
         draft = MandateRenewalDraft(
-            draft_cx,
-            line_name=resolved_line,
+            self._cx.at(coord),
+            line_name=resolved_line or current.line.target.name,
             mandate_name=clean_mandate,
             preserve_scope=preserve_scope,
             expires=expires,
             expires_at=expires_at,
             valid_from=valid_from,
             grants=grants,
+            scope=scope,
             subject_creation=resolved_sc,
             subjects=subjects,
             suspended=suspended,
             rationale=self._because,
         )
         plan = draft._plan()
+        if self._at is None or self._at == "head":
+            self._at = coord
         self._definitions.append(plan["mandate_input"])
         return self
 

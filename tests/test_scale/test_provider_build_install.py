@@ -615,6 +615,10 @@ def test_exact_authoring_read_does_not_enumerate_sibling_builds(tmp_path, monkey
         slots = {"compute": _compute_need()}
         requested = {"compute": target.identity.qualified}
 
+        bound = resolve_slot_bindings(
+            instance.connection, slots, requested, **_binding_readers(instance)
+        )
+
         def read():
             _clear_binding_memos()
             resolved = resolve_slot_bindings(
@@ -622,6 +626,10 @@ def test_exact_authoring_read_does_not_enumerate_sibling_builds(tmp_path, monkey
             )
             assert resolved["compute"].build.target == target.identity
             assert resolved["compute"].operation == "compute"
+            carried = resolve_slot_bindings(
+                instance.connection, slots, {}, previous=bound, **_binding_readers(instance)
+            )
+            assert carried == bound
 
         work.append(_work(instance, monkeypatch, read))
         instance.connection.close()

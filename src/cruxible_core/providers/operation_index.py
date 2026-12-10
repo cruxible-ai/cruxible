@@ -517,10 +517,23 @@ def _bind_unnamed(
     *,
     fitter: SlotFitter,
     builds: BuildReader,
+    previous: LineBinding | None = None,
 ) -> tuple[LineBinding, DeclaredOperation]:
     """Fit a slot across every live build: seek the capability's name, keep equal effects
     and fitting operations; exactly one must remain."""
 
+    if previous is not None:
+        # A carried slot usually still fits. Seek its exact build before looking
+        # at siblings, just as if the caller had named the operation explicitly.
+        try:
+            binding, bound_op = _bind_named(
+                connection, slot, need, _build_spelling(previous), fitter=fitter, builds=builds
+            )
+        except RequestRefusedError:
+            pass  # Its previous operation is unavailable or unfit for the new slot.
+        else:
+            if binding.build == previous.build:
+                return binding, bound_op
     candidates: list[_Candidate] = []
     unfit: list[tuple[str, BindingUnfitReason]] = []
     for row in serving_operations(connection, need.pin.name):
@@ -653,14 +666,16 @@ def resolve_slot_bindings(
     *,
     fitter: SlotFitter,
     builds: BuildReader,
+    previous: Mapping[str, LineBinding] | None = None,
     requested_secrets: Mapping[str, Mapping[str, LineSecretRef]] | None = None,
 ) -> dict[str, LineBinding]:
     """Every slot's exact ``{build, operation, secrets}``: as named, or fitted (note §2.4).
 
     A requested ``provider[/build][#operation]`` names the build (a bare provider
     name is its most recently registered live build) and, optionally, the
-    operation. A slot left out is fitted across every live build: exactly one
-    operation must serve its capability with an equal effect and fit.
+    operation. A slot left out keeps its previous build and operation when
+    supplied by a succeeding Line and still fitting. Otherwise exactly one
+    live operation must serve its capability with an equal effect and fit.
     ``fitter`` judges fit (its capability side resolves where the Line is
     authored); ``builds`` reads a build's operations and carried copies.
     """
@@ -684,7 +699,14 @@ def resolve_slot_bindings(
     for key, need in sorted(slots.items()):
         reference = requested.get(key)
         binding, operation = (
-            _bind_unnamed(connection, key, need, fitter=fitter, builds=builds)
+            _bind_unnamed(
+                connection,
+                key,
+                need,
+                fitter=fitter,
+                builds=builds,
+                previous=None if previous is None else previous.get(key),
+            )
             if reference is None
             else _bind_named(connection, key, need, reference, fitter=fitter, builds=builds)
         )

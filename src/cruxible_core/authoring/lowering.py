@@ -4024,7 +4024,11 @@ def _render_non_procedure_member(
 
 
 def _line_provider_resolver(
-    instance: PlaybillInstance, base: AcceptedProjectionCoordinate, tree: Mapping[str, bytes]
+    instance: PlaybillInstance,
+    base: AcceptedProjectionCoordinate,
+    tree: Mapping[str, bytes],
+    *,
+    previous_line: LineSpec | None = None,
 ) -> Callable[[Mapping[str, Any], Mapping[str, str], Mapping[str, Any]], dict[str, Any]]:
     """Resolve a Line's slot bindings through the base's capability index.
 
@@ -4055,6 +4059,7 @@ def _line_provider_resolver(
                 requested,
                 fitter=fitter,
                 builds=projection_build_reader(projection.typed),
+                previous=None if previous_line is None else previous_line.bindings,
                 requested_secrets=requested_secrets,
             )
 
@@ -7539,10 +7544,25 @@ def _stage_change_set_member(
         candidate_tree[mandate_path] = content
         return candidate_tree, {"artifact_digest": digest}, set(), {}
     if isinstance(member, LineAuthoringPayload):
+        # If the Procedure is changing here, an omitted binding on its carried
+        # Line prefers the previous operation when it fits the successor slot.
+        previous_line = None
+        proc_path = procedure_path(member.procedure_name)
+        if base_tree.get(proc_path) != staged_tree.get(proc_path):
+            previous_content = base_tree.get(line_spec_path(member.name))
+            if previous_content is not None:
+                prior = parse_line_spec(previous_content, path=line_spec_path(member.name))
+                if (
+                    prior.procedure.target.name == member.procedure_name
+                    and prior.lifecycle.state == "live"
+                ):
+                    previous_line = prior
         line_path, content, digest = _render_line_member(
             member,
             tree=staged_tree,
-            resolve_provider=_line_provider_resolver(instance, base, staged_tree),
+            resolve_provider=_line_provider_resolver(
+                instance, base, staged_tree, previous_line=previous_line
+            ),
             admits_v9=admits_revision_75(base.compiler),
         )
         candidate_tree = fork_tree(staged_tree)
