@@ -1230,15 +1230,15 @@ body.
 
 ~~~text
 cruxible provider list [--json]
-cruxible provider move NAME --to newest|BUILD [--only Line:NAME]...
+cruxible provider move NAME --to newest|BUILD [--only NAME]...
   [--dry-run|--commit] [--at OID] [--json]
 cruxible provider retire NAME/BUILD [--dry-run|--commit] [--at OID] [--json]
 cruxible provider install NAME[==VERSION] | WHEEL [--lock FILE]
   [--dependency WHEEL]... [--extra NAME]... [--control-domain NAME] [--reverify]
-  [--move [--only Line:NAME]...] [--dry-run|--commit] [--at OID] [--json]
+  [--move [--only NAME]...] [--dry-run|--commit] [--at OID] [--json]
 cruxible provider publish FILE [--name NAME] [--version VERSION]
-  [--move [--only Line:NAME]...] [--control-domain NAME] [--runtime-wheel WHEEL]
-  [--dependency WHEEL]... [--declares FILE] [--offline]
+  [--move [--only NAME]...] [--control-domain NAME] [--runtime-wheel WHEEL]
+  [--dependency WHEEL]... [--build-dependency WHEEL]... [--wheelhouse DIR] [--declares FILE] [--offline]
   [--dry-run|--commit] [--at OID] [--json]
 ~~~
 
@@ -1324,7 +1324,7 @@ pool give one wheel and one build. Without `--version` the version is
 `0.0.0.devN`, `N` taken from the digest of the file, its names and its shape
 pool. `--runtime-wheel` locks against that runtime wheel and transfers it;
 `--dependency` wheels are lock sources (`--find-links`) and are transferred;
-`--offline` locks and builds from the uv cache and those wheels. A file the
+`--wheelhouse DIR` locks, builds, and installs offline using the wheels in DIR (flat or provisioned in `runtime/`, `deps/`, and `build/`). `--offline` locks and builds from the uv cache and those wheels. A file the
 packager refuses (it fails to import, a `@derive` is invalid, or it defines no
 operation) is reported as that typed error before anything reaches the daemon.
 
@@ -1604,7 +1604,7 @@ Other Lines stay as they are. Old builds remain installed; kit add neither
 reports nor retires them.
 
 `provider move NAME --to newest|BUILD` previews by default and moves Lines
-and their dependents as one governed change. `--only Line:NAME` narrows the Lines moved.
+and their dependents as one governed change. Both `--only NAME` and `--only Line:NAME` select an individual Line for move, install, or publish.
 Its preview names re-pins, disabled Line carries, propose-only Mandates and retirements; `--commit --at OID` submits it,
 and like `kit add` it activates only when the request's tier may (`graph_write`).
 It requires **GOVERNED_WRITE**. `provider retire NAME/BUILD` requires **ADMIN**,

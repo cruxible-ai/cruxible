@@ -724,9 +724,8 @@ def test_offline_publish_cold_wheelhouse_installs_and_runs_without_network(
         client,
         instance_id,
         source,
-        runtime_wheel=offline_wheelhouse.runtime_wheel,
-        dependency_wheels=offline_wheelhouse.all_wheels,
-        offline=True,
+        wheelhouse=offline_wheelhouse.runtime_wheel.parent.parent,
+        dependency_wheels=(offline_wheelhouse.runtime_wheel, offline_wheelhouse.unrelated_wheel),
     )
     assert published.install.status == "awaiting_approval", published.install
     assert len(captured_requests) == 1

@@ -114,14 +114,23 @@ def test_the_configured_runtime_interpreter_comes_first(
     monkeypatch.delenv(publish.RUNTIME_PYTHON_ENV)
     wheel = tmp_path / "cruxible_provider_runtime-0.6.0-py3-none-any.whl"
     command = publish.packager_command(runtime_wheel=wheel, offline=True)
-    assert command[1:5] == ("run", "--no-project", "--offline", "--with")
-    assert command[5] == str(wheel.resolve())
+    assert command[1:7] == (
+        "run",
+        "--python",
+        sys.executable,
+        "--no-project",
+        "--offline",
+        "--with",
+    )
+    assert command[7] == str(wheel.resolve())
     assert "--no-index" not in command
     links_dir = tmp_path / "wheels"
     links_dir.mkdir()
     with_links = publish.packager_command(runtime_wheel=wheel, offline=True, find_links=links_dir)
-    assert with_links[1:9] == (
+    assert with_links[1:11] == (
         "run",
+        "--python",
+        sys.executable,
         "--no-project",
         "--offline",
         "--with",
@@ -133,8 +142,10 @@ def test_the_configured_runtime_interpreter_comes_first(
     online_with_links = publish.packager_command(
         runtime_wheel=wheel, offline=False, find_links=links_dir
     )
-    assert online_with_links[1:7] == (
+    assert online_with_links[1:9] == (
         "run",
+        "--python",
+        sys.executable,
         "--no-project",
         "--with",
         str(wheel.resolve()),
@@ -148,6 +159,17 @@ def test_the_configured_runtime_interpreter_comes_first(
     assert "--find-links" in offline_req and "--no-index" in offline_req
     online_req = publish.packager_command(runtime_wheel=None, offline=False, find_links=links_dir)
     assert "--find-links" in online_req and "--no-index" not in online_req
+
+
+@pytest.mark.parametrize("name", ["missing", "reducer.py"])
+def test_publish_rejects_invalid_wheelhouse(tmp_path: Path, name: str) -> None:
+    from cruxible_client import CruxibleClient
+
+    file = tmp_path / "reducer.py"
+    file.touch()
+    with CruxibleClient(base_url="http://unused") as client:
+        with pytest.raises(ConfigError, match="wheelhouse .* is not a directory"):
+            publish.publish_provider_file(client, "inst", file, wheelhouse=tmp_path / name)
 
 
 def test_pyproject_keeps_project_dependencies_clean_and_emits_local_constraints() -> None:
@@ -852,9 +874,23 @@ def test_publish_renders_the_build_the_move_and_the_proposal(
     monkeypatch.setattr(playbill, "_server_call", lambda call, command_name: call(object(), "inst"))
     runner = CliRunner()
     result = runner.invoke(
-        cli, ["provider", "publish", str(file), "--move", "--only", "Line:inc", "--offline"]
+        cli,
+        [
+            "provider",
+            "publish",
+            str(file),
+            "--move",
+            "--only",
+            "inc",
+            "--only",
+            "Line:inc",
+            "--offline",
+            "--wheelhouse",
+            str(tmp_path),
+        ],
     )
     assert result.exit_code == 0, result.output
+    assert seen["wheelhouse"] == tmp_path
     assert seen["move"] is True and seen["only"] == ("Line:inc",) and seen["offline"] is True
     assert "Built local-inc 0.0.0.dev7 (local_inc.py): local.increment" in result.output
     assert "local-inc/abc: awaiting_approval" in result.output
@@ -878,6 +914,11 @@ def test_publish_renders_the_build_the_move_and_the_proposal(
     )
     assert dry_yes_json.exit_code == 2
     assert "drop --dry-run" in dry_yes_json.output
+
+    bad_prefix = runner.invoke(
+        cli, ["provider", "move", "pkg", "--to", "newest", "--only", "Procedure:inc"]
+    )
+    assert bad_prefix.exit_code == 2 and "names Lines" in bad_prefix.output
 
     only_alone = runner.invoke(cli, ["provider", "publish", str(file), "--only", "Line:inc"])
     assert only_alone.exit_code != 0 and "requires --move" in only_alone.output

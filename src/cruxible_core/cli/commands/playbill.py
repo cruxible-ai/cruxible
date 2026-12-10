@@ -2532,14 +2532,23 @@ def list_provider_packages(output_json: bool) -> None:
         click.echo(result.detail)
 
 
+def _only_line_ref(value: str) -> str:
+    if ":" not in value and value:
+        return f"Line:{value}"
+    if not value.startswith("Line:") or not value.removeprefix("Line:"):
+        raise click.BadParameter("--only names Lines as NAME or Line:NAME")
+    return value
+
+
 def _provider_move_options(fn: Callable[..., Any]) -> Callable[..., Any]:
     """``--move`` and ``--only LINE``: move Lines to the installed build, in one proposal."""
 
     command = click.option(
         "--only",
         "only",
+        type=_only_line_ref,
         multiple=True,
-        help="With --move, move only this Line (Line:NAME, repeatable).",
+        help="With --move, move only this Line (NAME or Line:NAME, repeatable).",
     )(fn)
     return click.option(
         "--move",
@@ -2701,6 +2710,12 @@ def _echo_provider_install(result: ProviderInstallResult) -> None:
     help="The control domain the Provider definition records for this package.",
 )
 @click.option(
+    "--wheelhouse",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    metavar="DIR",
+    help="Lock, build, and install offline from this directory of wheels.",
+)
+@click.option(
     "--runtime-wheel",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     default=None,
@@ -2763,6 +2778,7 @@ def publish_provider(  # noqa: PLR0913
     only: tuple[str, ...],
     control_domain: str,
     runtime_wheel: Path | None,
+    wheelhouse: Path | None,
     dependencies: tuple[Path, ...],
     build_dependencies: tuple[Path, ...],
     declares: Path | None,
@@ -2802,6 +2818,7 @@ def publish_provider(  # noqa: PLR0913
             only=tuple(sorted(set(only))),
             control_domain=control_domain,
             runtime_wheel=runtime_wheel,
+            wheelhouse=wheelhouse,
             dependency_wheels=dependencies,
             build_dependency_wheels=build_dependencies,
             declares=declares,
@@ -2857,7 +2874,12 @@ def retire_provider(build: str, dry_run: bool | None, at: str | None, output_jso
 @click.option(
     "--to", required=True, help="newest (most recently registered) or an exact build key."
 )
-@click.option("--only", multiple=True, help="Move only this Line (Line:NAME, repeatable).")
+@click.option(
+    "--only",
+    type=_only_line_ref,
+    multiple=True,
+    help="Move only this Line (NAME or Line:NAME, repeatable).",
+)
 @change_control_options
 @json_option
 @handle_errors

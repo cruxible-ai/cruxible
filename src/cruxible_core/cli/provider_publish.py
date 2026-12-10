@@ -219,7 +219,15 @@ def packager_command(
                 f"install {RUNTIME_REQUIREMENT} there"
             )
         return (configured, "-m", SINGLE_FILE_MODULE)
-    uv_run = (_uv(), "run", "--no-project", *(("--offline",) if offline else ()), "--with")
+    uv_run = (
+        _uv(),
+        "run",
+        "--python",
+        sys.executable,
+        "--no-project",
+        *(("--offline",) if offline else ()),
+        "--with",
+    )
     links = (
         ("--find-links", str(find_links.resolve()), *(("--no-index",) if offline else ()))
         if find_links is not None
@@ -1435,6 +1443,7 @@ def publish_provider_file(  # noqa: PLR0913
     only: tuple[str, ...] = (),
     control_domain: str = "operator",
     runtime_wheel: Path | None = None,
+    wheelhouse: str | Path | None = None,
     dependency_wheels: tuple[Path, ...] = (),
     build_dependency_wheels: tuple[Path, ...] = (),
     declares: Path | None = None,
@@ -1460,6 +1469,23 @@ def publish_provider_file(  # noqa: PLR0913
         raise ConfigError(f"{file} is not a Python file")
     distribution = canonical_distribution_name(name) if name else default_distribution_name(file)
     module_name = file.stem
+    if wheelhouse is not None:
+        directory = Path(wheelhouse)
+        if not directory.is_dir():
+            raise ConfigError(f"--wheelhouse {directory} is not a directory")
+        # Accept both a flat wheelhouse and the runtime/deps/build layout produced
+        # by scripts/provision_provider_wheelhouse.py. Build pins have their own scope.
+        dependency_wheels = (
+            *dependency_wheels,
+            *sorted(directory.glob("*.whl")),
+            *sorted((directory / "runtime").glob("*.whl")),
+            *sorted((directory / "deps").glob("*.whl")),
+        )
+        build_dependency_wheels = (
+            *build_dependency_wheels,
+            *sorted((directory / "build").glob("*.whl")),
+        )
+        offline = True
     effective_runtime, local_by_name, build_local_by_name = _collect_scoped_local_wheels(
         distribution=distribution,
         runtime_wheel=runtime_wheel,
@@ -1593,7 +1619,14 @@ def publish_provider_file(  # noqa: PLR0913
 
         def _lock_project() -> None:
             try:
-                _uv_step(("lock", *offline_flag), cwd=project, what="uv lock")
+                lock_links = (
+                    ("--no-index", "--find-links", str(wheels)) if wheelhouse is not None else ()
+                )
+                _uv_step(
+                    ("lock", "--python", sys.executable, *offline_flag, *lock_links),
+                    cwd=project,
+                    what="uv lock",
+                )
             except ConfigError as exc:
                 if offline:
                     missing = _knowable_offline_missing_distributions(
