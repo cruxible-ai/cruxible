@@ -644,6 +644,7 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
 NON_CLOCK_DECLARED_FIELDS: frozenset[tuple[str, str]] = frozenset(
     {
         # A retained source selection locating own words in a file, not a time.
+        ("AdditionalRebind", "located_at"),
         ("ClaimAuthoringPayload", "located_at"),
         ("SubjectCreationAuthoringPayload", "located_at"),
         ("AuthoringIntentCoordinator", "clock"),
