@@ -27,6 +27,7 @@ from cruxible_client.contracts.claim_types import (
     ClaimAttestationConsequenceRule,
     ClaimEvidenceFreshness,
     ClaimFreshnessDuration,
+    ClaimPrecedence,
     ClaimType,
     ClaimTypeFormatError,
     ClaimTypeFreshnessHorizonInvalid,
@@ -63,8 +64,17 @@ def test_claim_type_parse_render_digest_and_path_match_the_golden() -> None:
     fixture_path = Path(__file__).parents[1] / "goldens" / "playbill" / "claim-type-v1.json"
     fixture = json.loads(fixture_path.read_bytes())
     claim_type = ClaimType.model_validate(fixture["claim_type"])
+    # The frozen historical golden explicitly carries the pre-0.7.2 precedence list;
+    # parsing and re-rendering it must preserve both its wire bytes and digest.
+    historical_golden = literal_claim_type().model_copy(
+        update={
+            "precedence": ClaimPrecedence(
+                revisable_by_procedures=("environment_binding", "observation", "derivation")
+            )
+        }
+    )
 
-    assert claim_type == literal_claim_type()
+    assert claim_type == historical_golden
     assert claim_type_path(claim_type.predicate) == "claim-types/project.work_item/status.json"
     rendered = render_claim_type(claim_type)
     assert rendered.decode() == fixture["canonical_wire"]
@@ -195,7 +205,14 @@ def test_a_freshness_horizon_is_an_optional_positive_digested_member() -> None:
 
 
 def test_the_one_format_pins_its_exact_wire_and_digest() -> None:
-    original = literal_claim_type()
+    # Frozen historical precedence wire/digest remains byte- and digest-identical.
+    original = literal_claim_type().model_copy(
+        update={
+            "precedence": ClaimPrecedence(
+                revisable_by_procedures=("environment_binding", "observation", "derivation")
+            )
+        }
+    )
     successor = ClaimType.model_validate(
         {
             **original.model_dump(mode="json"),
@@ -216,6 +233,14 @@ def test_the_one_format_pins_its_exact_wire_and_digest() -> None:
     )
     assert claim_type_digest(successor).tagged == (
         "sha256:770c549c4db2670164fa4ebc8e732a7a62ea685f1df91239c0d2f0b945c54c1a"
+    )
+    # 0.7.2 default precedence (dd-roles-and-mandates-over-normative-gate) pins its own wire/digest.
+    current_default = literal_claim_type()
+    assert hashlib.sha256(render_claim_type(current_default)).hexdigest() == (
+        "1f2ec429742a96277edbb62f0550876c1680d5f8591f3e91103261935edbc88a"
+    )
+    assert claim_type_digest(current_default).tagged == (
+        "sha256:fb95665d944a9a0bc082dfb6399462e5db5710245db2da57aa3e4510a4ce6826"
     )
     # Absent optional members are omitted, never written as null placeholders.
     for rendered in (render_claim_type(original), render_claim_type(successor)):

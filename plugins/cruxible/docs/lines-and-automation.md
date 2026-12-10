@@ -229,7 +229,7 @@ cruxible line dispatch catalog.supplier_sync --resolve OCC_ID --because "Reviewe
 ~~~
 
 When the pipeline or its Mandate needs to evolve later, re-stage `pipe` with
-`tx.stage(next_pipe, carry_lines=True, renew_mandate=True)` for single-proposal
+`tx.stage(next_pipe, carry_lines=True, renew_mandate=True, expires="P30D")` for single-proposal
 succession, or use `cx.automation("catalog.supplier_sync").succeed(...)` and
 `cx.line("catalog.supplier_sync").renew_mandate(mandate_name, preserve_scope=True, expires="P30D").preview()`.
 Low-level `pipe.preview()`, `pipe.submit()`, `pipe.bind_line(...)`, and
