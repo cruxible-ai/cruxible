@@ -1781,6 +1781,38 @@ def _sanitize_rule_id(text: str) -> str:
     return cleaned[:64]
 
 
+def _parse_iso_datetime(value: str | datetime, *, label: str) -> datetime:
+    """Parse a UTC ``datetime`` or ISO-8601 timestamp string for mandate bounds."""
+
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise PipelineError(
+                f"{label} must be a datetime or ISO-8601 timestamp string (got empty string)."
+            )
+        if raw[0] in ("P", "p"):
+            raise PipelineError(
+                f"{label} expects a datetime or ISO-8601 timestamp string, not duration "
+                f"{value!r} (pass a duration via expires= instead)."
+            )
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise PipelineError(
+                f"{label} is not a valid ISO-8601 timestamp: {value!r} "
+                "(expected e.g. '2027-01-01T00:00:00Z' or a datetime)."
+            ) from exc
+        dt = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
+    raise PipelineError(
+        f"{label} must be a datetime or ISO-8601 timestamp string "
+        "(pass a duration string or timedelta via expires= instead)."
+    )
+
+
 def _format_expires(
     expires: str | timedelta | datetime | None,
 ) -> tuple[str | None, datetime | None]:
@@ -1797,6 +1829,128 @@ def _format_expires(
             raise PipelineError("mandate expires timedelta must be positive")
         return f"PT{total}S", None
     raise PipelineError(f"unsupported expires value: {type(expires).__name__}")
+
+
+def _pipeline_scope_items(pipe: PipelineDraft) -> tuple[MandateScopeAuthoring, ...]:
+    """Compile the explicit settle Mandate scope from a pipeline's emitted ClaimTypes."""
+
+    predicates = sorted({f.predicate for _rs, target in pipe.outputs for f in target.fields})
+    return tuple(
+        MandateScopeAuthoring.model_validate(
+            {
+                "claim_type": pred,
+                "changes": {
+                    "create": {"basis": ["extracted", "derived"]},
+                    "revise": {"basis": ["extracted", "derived"]},
+                },
+            }
+        )
+        for pred in predicates
+    )
+
+
+def _validate_preserved_scope_covers_pipeline(
+    pipe: PipelineDraft,
+    scope_items: Sequence[MandateScopeAuthoring],
+    *,
+    mandate_name: str,
+) -> None:
+    """Fail fast client-side when preserved Mandate scope misses any pipeline output ClaimType."""
+
+    covered = {item.claim_type.removeprefix("ClaimType:") for item in scope_items}
+    emitted = sorted({f.predicate for _rs, target in pipe.outputs for f in target.fields})
+    missing = [pred for pred in emitted if pred not in covered]
+    if missing:
+        missing_list = ", ".join(missing)
+        raise PipelineError(
+            f"Preserved scope of Mandate {mandate_name!r} does not cover pipeline "
+            f"{pipe.name!r} output ClaimType(s): {missing_list}. "
+            "Pass scope='from_pipeline' or an explicit scope=[...] (or mint a replacement "
+            "Mandate via replace_mandate=... and a fresh mandate_name=) so approval covers "
+            "every emitted ClaimType."
+        )
+
+
+def _ast_contains_yield(node: ast.FunctionDef) -> bool:
+    stack: list[ast.AST] = list(node.body)
+    while stack:
+        current = stack.pop()
+        if isinstance(current, (ast.Yield, ast.YieldFrom)):
+            return True
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        stack.extend(ast.iter_child_nodes(current))
+    return False
+
+
+def _ast_has_derive_decorator(tree: ast.Module) -> bool:
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for dec in node.decorator_list:
+            target = dec.func if isinstance(dec, ast.Call) else dec
+            if isinstance(target, ast.Name) and target.id == "derive":
+                return True
+            if isinstance(target, ast.Attribute) and target.attr == "derive":
+                return True
+    return False
+
+
+def _validate_pipeline_reducer_source(file: Path, *, fn: str | None) -> str:
+    """Validate reducer Python file and target function via AST before touching daemon state."""
+
+    if not file.is_file() or file.suffix != ".py":
+        raise PipelineError(f"{file} is not a Python file")
+    try:
+        text = file.read_bytes().decode("utf-8")
+        tree = ast.parse(text, filename=str(file))
+    except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+        raise PipelineError(f"{file.name}: cannot parse Python source ({exc})") from exc
+
+    if _ast_has_derive_decorator(tree):
+        raise PipelineError(
+            f"{file.name} already defines an explicit @derive operation; omit --pipeline to "
+            "publish it directly, or remove @derive to bind it to a pipeline"
+        )
+
+    top_defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    if fn is not None:
+        chosen = top_defs.get(fn)
+        if chosen is None:
+            available = ", ".join(sorted(top_defs)) or "none"
+            raise PipelineError(
+                f"{file.name}: --fn {fn!r} not found as a top-level function (found: {available})"
+            )
+    else:
+        public_defs = [node for name, node in top_defs.items() if not name.startswith("_")]
+        if len(public_defs) == 0:
+            raise PipelineError(
+                f"{file.name}: defines no top-level reducer function; define one function "
+                "or pass fn='FUNC'"
+            )
+        if len(public_defs) > 1:
+            names = ", ".join(sorted(node.name for node in public_defs))
+            raise PipelineError(
+                f"{file.name}: defines multiple top-level functions ({names}); pass fn='FUNC' "
+                "to select the reducer"
+            )
+        chosen = public_defs[0]
+
+    if isinstance(chosen, ast.AsyncFunctionDef):
+        raise PipelineError(
+            f"{file.name}: reducer {chosen.name!r} is async; pipeline reducers must be plain "
+            "synchronous functions"
+        )
+    if _ast_contains_yield(chosen):
+        raise PipelineError(
+            f"{file.name}: reducer {chosen.name!r} is a generator; pipeline reducers must return "
+            "their output directly"
+        )
+    return chosen.name
 
 
 def _validate_file_input_capture_contract(
@@ -3623,7 +3777,7 @@ class PipelineDraft:
         line_overrides: Mapping[str, Mapping[str, Any]] | None = None,
         renew_mandate: bool = False,
         mandate_expires: str | timedelta | datetime | None = None,
-        mandate_expires_at: datetime | None = None,
+        mandate_expires_at: str | datetime | None = None,
         rationale: str | None = None,
     ) -> AutomationSuccessionDraft:
         """Build an atomic succession draft carrying affected Lines and Mandates cleanly."""
@@ -3660,7 +3814,8 @@ class PipelineDraft:
         mandate_name: str | None = None,
         allow_create: bool | Sequence[str] = False,
         expires: str | timedelta | datetime | None = "P30D",
-        valid_from: datetime | None = None,
+        expires_at: str | datetime | None = None,
+        valid_from: str | datetime | None = None,
         subjects: Literal["expected"] | None = None,
         trigger: tuple[str, AuthoringTriggerSchedule] | None = None,
         rationale: str | None = None,
@@ -3727,7 +3882,14 @@ class PipelineDraft:
                     f"bind_line({line_name!r}): mandate='settle' requires max_authority='settle'"
                 )
             m_name = mandate_name or f"{line_name}.mandate"
-            expires_str, expires_dt = _format_expires(expires)
+            parsed_valid_from = (
+                None if valid_from is None else _parse_iso_datetime(valid_from, label="valid_from=")
+            )
+            if expires_at is not None:
+                expires_str: str | None = None
+                expires_dt: datetime | None = _parse_iso_datetime(expires_at, label="expires_at=")
+            else:
+                expires_str, expires_dt = _format_expires(expires)
             if isinstance(allow_create, bool):
                 create_kinds: tuple[str, ...] = (
                     tuple(
@@ -3757,33 +3919,19 @@ class PipelineDraft:
                     line_name=line_name,
                     grants="propose",
                     namespace=tuple(namespaces),
-                    valid_from=valid_from,
+                    valid_from=parsed_valid_from,
                     expires=expires_str,
                     expires_at=expires_dt,
                 )
             else:
-                predicates = sorted(
-                    {f.predicate for _, target in self.outputs for f in target.fields}
-                )
-                scope_items = tuple(
-                    MandateScopeAuthoring.model_validate(
-                        {
-                            "claim_type": pred,
-                            "changes": {
-                                "create": {"basis": ["extracted", "derived"]},
-                                "revise": {"basis": ["extracted", "derived"]},
-                            },
-                        }
-                    )
-                    for pred in predicates
-                )
+                scope_items = _pipeline_scope_items(self)
                 mandate_input = ProcedureMandateInput(
                     kind="procedure_mandate",
                     name=m_name,
                     line_name=line_name,
                     grants="settle",
                     namespace=("claims",),
-                    valid_from=valid_from,
+                    valid_from=parsed_valid_from,
                     expires=expires_str,
                     expires_at=expires_dt,
                     scope=scope_items,
@@ -3839,6 +3987,18 @@ class PipelineDraft:
             )
         publish_provider_file = publisher_ep.load()
 
+        # Default fn from the bound Python function on this PipelineDraft when omitted.
+        effective_fn = fn
+        if effective_fn is None and self._fn is not None:
+            bound_name = getattr(self._fn, "__name__", None)
+            if isinstance(bound_name, str) and bound_name and bound_name != "<lambda>":
+                effective_fn = bound_name
+
+        # Validate the reducer file and target function via AST BEFORE touching daemon
+        # state (so an invalid fn= never commits an additive shape-definition half-generation).
+        reducer_path = Path(file)
+        _validate_pipeline_reducer_source(reducer_path, fn=effective_fn)
+
         synth = self._synthesize()
         plan = synth.plan
         # An initial pipeline is registered before its first publish. For a successor,
@@ -3846,8 +4006,6 @@ class PipelineDraft:
         # The Procedure, evidence rules, Lines and Mandates move together in tx.stage.
         if plan.created_artifacts and f"Procedure:{self.name}" in plan.revised_artifacts:
             self._assert_coordinate_current()
-            if not Path(file).is_file() or Path(file).suffix != ".py":
-                raise PipelineError(f"{file} is not a Python file")
             if wheelhouse is not None and not Path(wheelhouse).is_dir():
                 raise PipelineError(f"--wheelhouse {wheelhouse} is not a directory")
             if at is not None:
@@ -3872,10 +4030,10 @@ class PipelineDraft:
                 return intent
             at = intent.outcome.accepted_coordinate.git_oid
 
-        return publish_provider_file(
+        published = publish_provider_file(
             self._cx._client,
             self._cx._instance_id,
-            Path(file),
+            reducer_path,
             name=name,
             version=version,
             move=move,
@@ -3892,8 +4050,18 @@ class PipelineDraft:
             pipeline=self.name,
             capability=plan.capability_ref,
             pipeline_meta=synth.reducer_metadata,
-            fn=fn,
+            fn=effective_fn,
         )
+        # Refresh this draft's coordinate after a non-dry-run publish so a subsequent
+        # tx.stage(pipe, ...) in the same script works without manual re-construction.
+        if not dry_run and not self._cx._pinned:
+            head = self._cx._client.head(self._cx._instance_id)
+            if head.coordinate is not None:
+                self._coordinate = AcceptedCoordinate.model_validate(
+                    head.coordinate.model_dump(mode="json")
+                )
+                self._last_preview = None
+        return published
 
 
 def build_pipeline_target(
@@ -4546,6 +4714,51 @@ def _resolve_allow_create(
     return tuple(sorted(set(kinds)))
 
 
+def _normalize_mandate_name(name: str) -> str:
+    return name.removeprefix("ProcedureMandate:").removeprefix("Mandate:")
+
+
+def _resolve_scope_option(
+    pipe: PipelineDraft,
+    scope: Literal["preserve", "from_pipeline"] | Sequence[Any] | None,
+    *,
+    default_mode: Literal["preserve", "from_pipeline"],
+    preserved_mandate: tuple[str, tuple[MandateScopeAuthoring, ...]] | None,
+) -> tuple[Literal["preserve", "from_pipeline", "explicit"], tuple[MandateScopeAuthoring, ...]]:
+    """Resolve ``scope=`` into its effective mode and validated ``MandateScopeAuthoring`` tuple."""
+
+    if scope is None:
+        mode: Literal["preserve", "from_pipeline"] = default_mode
+        if mode == "from_pipeline":
+            return "from_pipeline", _pipeline_scope_items(pipe)
+        if preserved_mandate is None:
+            raise PipelineError(
+                "scope='preserve' requires an existing Mandate to preserve scope from."
+            )
+        m_name, preserved_items = preserved_mandate
+        _validate_preserved_scope_covers_pipeline(pipe, preserved_items, mandate_name=m_name)
+        return "preserve", preserved_items
+    if isinstance(scope, str):
+        if scope == "from_pipeline":
+            return "from_pipeline", _pipeline_scope_items(pipe)
+        if scope == "preserve":
+            if preserved_mandate is None:
+                raise PipelineError(
+                    "scope='preserve' is only valid when renewing or replacing an existing Mandate."
+                )
+            m_name, preserved_items = preserved_mandate
+            _validate_preserved_scope_covers_pipeline(pipe, preserved_items, mandate_name=m_name)
+            return "preserve", preserved_items
+        raise PipelineError(
+            f"Unsupported scope={scope!r}; expected 'preserve', 'from_pipeline', or a sequence "
+            "of MandateScopeAuthoring entries."
+        )
+    explicit_items = tuple(MandateScopeAuthoring.model_validate(item) for item in scope)
+    if not explicit_items:
+        raise PipelineError("Explicit settle mandate scope requires at least one ClaimType.")
+    return "explicit", explicit_items
+
+
 def compile_pipeline_definitions(
     cx: Cruxible,
     pipe: PipelineDraft,
@@ -4557,14 +4770,18 @@ def compile_pipeline_definitions(
     mandate: PipelineMandateMode | None = None,
     allow_create: bool | Sequence[str | type[Subject]] | None = None,
     expires: str | timedelta | datetime | None = None,
-    expires_at: datetime | None = None,
+    expires_at: str | datetime | None = None,
+    valid_from: str | datetime | None = None,
     schedule: AuthoringTriggerSchedule | None = None,
     carry_lines: bool = True,
     renew_mandate: bool = False,
+    replace_mandate: str | None = None,
+    scope: Literal["preserve", "from_pipeline"] | Sequence[Any] | None = None,
     line_name: str | None = None,
     mandate_name: str | None = None,
     trigger_name: str | None = None,
     findings: LineFindings | None = None,
+    prior_retired_mandates: frozenset[str] = frozenset(),
 ) -> tuple[str, tuple[WriteDefinitionInput, ...]]:
     """Compile a new pipeline registration or atomic single-tx pipeline succession."""
     if not isinstance(pipe, PipelineDraft):
@@ -4582,31 +4799,44 @@ def compile_pipeline_definitions(
         raise PipelineError(
             "Pass either expires= or expires_at=, not both when staging a pipeline."
         )
-    if expires_at is not None and not isinstance(expires_at, datetime):
-        raise PipelineError(
-            "expires_at= must be a datetime "
-            "(pass a duration string or timedelta via expires= instead)."
-        )
+    parsed_expires_at: datetime | None = (
+        None if expires_at is None else _parse_iso_datetime(expires_at, label="expires_at=")
+    )
+    parsed_valid_from: datetime | None = (
+        None if valid_from is None else _parse_iso_datetime(valid_from, label="valid_from=")
+    )
     if mandate == "none" and (
         allow_create is not None
         or expires is not None
-        or expires_at is not None
+        or parsed_expires_at is not None
+        or parsed_valid_from is not None
         or mandate_name is not None
+        or replace_mandate is not None
+        or scope is not None
     ):
         raise PipelineError(
             "mandate='none' cannot be combined with allow_create=, expires=, expires_at=, "
-            "or mandate_name=."
+            "valid_from=, mandate_name=, replace_mandate=, or scope=."
+        )
+    if replace_mandate is not None and renew_mandate:
+        raise PipelineError(
+            "Pass either replace_mandate= (to retire an old Mandate and mint a fresh replacement) "
+            "or renew_mandate=True (same-identity renewal), not both."
         )
 
     eff_mandate: PipelineMandateMode = "settle" if mandate is None else mandate
     explicit_expires: str | timedelta | datetime | None = (
-        expires if expires is not None else expires_at
+        expires if expires is not None else parsed_expires_at
     )
     resolved_allow_create = (
         None if allow_create is None else _resolve_allow_create(pipe, allow_create)
     )
     eff_line_name = line_name or pipe.name
-    eff_mandate_name = mandate_name or f"{eff_line_name}.mandate"
+    clean_mandate_name = None if mandate_name is None else _normalize_mandate_name(mandate_name)
+    clean_replace_mandate = (
+        None if replace_mandate is None else _normalize_mandate_name(replace_mandate)
+    )
+    eff_mandate_name = clean_mandate_name or f"{eff_line_name}.mandate"
     eff_trigger_name = trigger_name or f"{eff_line_name}.trigger"
     eff_bindings = _merge_reduce_bindings(
         override_bindings=bindings,
@@ -4621,7 +4851,10 @@ def compile_pipeline_definitions(
         or mandate is not None
         or resolved_allow_create is not None
         or explicit_expires is not None
-        or mandate_name is not None
+        or parsed_valid_from is not None
+        or clean_mandate_name is not None
+        or clean_replace_mandate is not None
+        or scope is not None
         or trigger_name is not None
         or findings is not None
     )
@@ -4635,6 +4868,8 @@ def compile_pipeline_definitions(
             _line_bindings_for_carry,
             _line_budgets_for_carry,
             _line_secrets_for_carry,
+            _mandate_condition_to_authoring,
+            _mandate_scope_to_authoring,
             _propose_namespace_for_demoted,
         )
 
@@ -4666,10 +4901,13 @@ def compile_pipeline_definitions(
                 if len(affected_names) > 1 and (
                     parameters is not None
                     or schedule is not None
-                    or mandate_name is not None
+                    or clean_mandate_name is not None
+                    or clean_replace_mandate is not None
                     or mandate is not None
                     or resolved_allow_create is not None
                     or explicit_expires is not None
+                    or parsed_valid_from is not None
+                    or scope is not None
                     or bool(eff_bindings)
                     or findings is not None
                 ):
@@ -4677,21 +4915,64 @@ def compile_pipeline_definitions(
                         f"Pipeline {pipe.name!r} has multiple carried lines "
                         f"({', '.join(affected_names)}); pass line_name= to target one Line "
                         "for bindings=, provider=, parameters=, mandate=, allow_create=, "
-                        "expires=, expires_at=, schedule=, mandate_name=, or findings=."
+                        "expires=, expires_at=, valid_from=, schedule=, mandate_name=, "
+                        "replace_mandate=, scope=, or findings=."
                     )
                 override_lines = set(affected_names)
 
-            if mandate_name is not None:
-                matching_mandates = [
-                    m.name
-                    for m in closure.affected_mandates
-                    if m.line in override_lines and m.name == mandate_name
-                ]
-                if not matching_mandates:
+            active_on_override = [
+                m.name for m in closure.affected_mandates if m.line in override_lines
+            ]
+            effective_replace_mandate: str | None = None
+            if clean_replace_mandate is not None:
+                if clean_replace_mandate not in active_on_override:
                     raise PipelineError(
-                        f"mandate_name={mandate_name!r} does not match an active Mandate on "
+                        f"replace_mandate={replace_mandate!r} does not match an active Mandate on "
                         f"targeted line(s): {', '.join(sorted(override_lines))}."
                     )
+                if clean_mandate_name is None or clean_mandate_name == clean_replace_mandate:
+                    raise PipelineError(
+                        f"replace_mandate={clean_replace_mandate!r} requires a fresh mandate_name= "
+                        f"distinct from {clean_replace_mandate!r} (same-identity Mandate carries "
+                        "across a Line move remain governed by carried_grant_must_propose)."
+                    )
+                if explicit_expires is None:
+                    raise PipelineError(
+                        f"Replacing Mandate {clean_replace_mandate!r} with fresh Mandate "
+                        f"{clean_mandate_name!r} requires an explicit expires= (duration such as "
+                        "'P30D' or timedelta) or expires_at= (ISO-8601 timestamp or UTC datetime); "
+                        "no default validity window or previous-span copy is applied."
+                    )
+                effective_replace_mandate = clean_replace_mandate
+            elif clean_mandate_name is not None:
+                if clean_mandate_name not in active_on_override:
+                    retired_on_override = [
+                        name for name in active_on_override if name in prior_retired_mandates
+                    ]
+                    if len(retired_on_override) == 1:
+                        if explicit_expires is None:
+                            raise PipelineError(
+                                f"Replacing retired Mandate {retired_on_override[0]!r} with fresh "
+                                f"Mandate {clean_mandate_name!r} requires an explicit expires= "
+                                "(duration such as 'P30D' or timedelta) or expires_at= (ISO-8601 "
+                                "timestamp or UTC datetime); no default validity window or "
+                                "previous-span copy is applied."
+                            )
+                        effective_replace_mandate = retired_on_override[0]
+                    elif len(retired_on_override) > 1:
+                        raise PipelineError(
+                            f"Multiple active Mandates were retired in this tx "
+                            f"({', '.join(sorted(retired_on_override))}); pass replace_mandate= "
+                            f"explicitly alongside mandate_name={mandate_name!r}."
+                        )
+                    else:
+                        raise PipelineError(
+                            f"mandate_name={mandate_name!r} does not match an active Mandate on "
+                            f"targeted line(s): {', '.join(sorted(override_lines))}. "
+                            "To replace an existing Mandate with a fresh identity in one governed "
+                            "proposal, pass replace_mandate=<existing> or call "
+                            "tx.retire_mandate(<existing>) before tx.stage(...)."
+                        )
 
             for line_summary in closure.affected_lines:
                 spec = closure.line_specs[line_summary.name]
@@ -4714,6 +4995,15 @@ def compile_pipeline_definitions(
                     if is_target and parameters is not None
                     else dict(cast(Mapping[str, Any], spec.parameters))
                 )
+                line_max_authority = (
+                    "settle"
+                    if (
+                        is_target
+                        and effective_replace_mandate is not None
+                        and eff_mandate == "settle"
+                    )
+                    else spec.max_authority
+                )
                 members.append(
                     LineInput(
                         kind="line",
@@ -4725,7 +5015,7 @@ def compile_pipeline_definitions(
                             findings if is_target and findings is not None else spec.findings
                         ),
                         acquisition=cast(Any, carried_acq),
-                        max_authority=spec.max_authority,
+                        max_authority=line_max_authority,
                         trigger_input=spec.trigger_input,
                         parameters=line_params,
                         budgets=cast(Any, carried_budgets),
@@ -4734,8 +5024,102 @@ def compile_pipeline_definitions(
                 )
             for m_summary in closure.affected_mandates:
                 m_spec = closure.mandate_specs[m_summary.name]
+                if (
+                    effective_replace_mandate is not None
+                    and m_summary.name == effective_replace_mandate
+                ):
+                    assert clean_mandate_name is not None
+                    if m_summary.name not in prior_retired_mandates:
+                        members.append(
+                            ProcedureMandateInput(
+                                kind="procedure_mandate",
+                                name=m_summary.name,
+                                retire=True,
+                            )
+                        )
+                    expires_str, expires_dt = _format_expires(explicit_expires)
+                    if eff_mandate == "propose":
+                        create_kinds = (
+                            resolved_allow_create
+                            if resolved_allow_create is not None
+                            else tuple(
+                                sorted(
+                                    {
+                                        target.subject_kind
+                                        for _rs, target in pipe.outputs
+                                        if target.create == "if_absent"
+                                    }
+                                )
+                            )
+                        )
+                        namespaces = tuple(
+                            dict.fromkeys(["claims", *(f"subjects/{k}" for k in create_kinds)])
+                        )
+                        members.append(
+                            ProcedureMandateInput(
+                                kind="procedure_mandate",
+                                name=clean_mandate_name,
+                                line_name=m_summary.line,
+                                grants="propose",
+                                namespace=namespaces,
+                                valid_from=parsed_valid_from,
+                                expires=expires_str,
+                                expires_at=expires_dt,
+                            )
+                        )
+                    else:
+                        preserved_scope = _mandate_scope_to_authoring(m_spec.scope)
+                        eff_scope_mode, scope_items = _resolve_scope_option(
+                            pipe,
+                            scope,
+                            default_mode="from_pipeline",
+                            preserved_mandate=(m_summary.name, preserved_scope),
+                        )
+                        if resolved_allow_create is not None:
+                            create_kinds = resolved_allow_create
+                        elif eff_scope_mode == "preserve":
+                            create_kinds = tuple(sorted(set(m_spec.subject_creation)))
+                        else:
+                            create_kinds = tuple(
+                                sorted(
+                                    {
+                                        target.subject_kind
+                                        for _rs, target in pipe.outputs
+                                        if target.create == "if_absent"
+                                    }
+                                )
+                            )
+                        members.append(
+                            ProcedureMandateInput(
+                                kind="procedure_mandate",
+                                name=clean_mandate_name,
+                                line_name=m_summary.line,
+                                grants="settle",
+                                namespace=("claims",),
+                                valid_from=parsed_valid_from,
+                                expires=expires_str,
+                                expires_at=expires_dt,
+                                scope=scope_items,
+                                subject_scope=(
+                                    m_spec.subject_scope if eff_scope_mode == "preserve" else None
+                                ),
+                                subjects=(
+                                    m_spec.subjects if eff_scope_mode == "preserve" else None
+                                ),
+                                condition=(
+                                    _mandate_condition_to_authoring(m_spec.condition)
+                                    if eff_scope_mode == "preserve"
+                                    else None
+                                ),
+                                subject_creation=create_kinds,
+                            )
+                        )
+                    continue
+                if m_summary.name in prior_retired_mandates:
+                    # Caller already retired this Mandate explicitly earlier in the same tx.
+                    continue
                 is_target_mandate = m_summary.line in override_lines and (
-                    mandate_name is None or m_summary.name == mandate_name
+                    clean_mandate_name is None or m_summary.name == clean_mandate_name
                 )
                 if is_target_mandate and eff_mandate == "none":
                     members.append(
@@ -4752,8 +5136,19 @@ def compile_pipeline_definitions(
                     and m_spec.scope
                     and eff_mandate == "settle"
                 ):
+                    preserved_scope = _mandate_scope_to_authoring(m_spec.scope)
+                    _eff_scope_mode, scope_items = _resolve_scope_option(
+                        pipe,
+                        scope,
+                        default_mode="preserve",
+                        preserved_mandate=(m_summary.name, preserved_scope),
+                    )
                     renewed = succ._renewed_settle_mandate_input(
-                        m_summary.name, m_summary.line, m_spec
+                        m_summary.name,
+                        m_summary.line,
+                        m_spec,
+                        scope_override=scope_items,
+                        valid_from_override=parsed_valid_from,
                     )
                     if resolved_allow_create is not None:
                         renewed = renewed.model_copy(
@@ -4781,7 +5176,7 @@ def compile_pipeline_definitions(
                                 namespace=propose_ns,
                                 expires=expires_str,
                                 expires_at=expires_dt,
-                                valid_from=None,
+                                valid_from=parsed_valid_from,
                                 suspended=m_spec.suspended,
                             )
                         )
@@ -4809,6 +5204,12 @@ def compile_pipeline_definitions(
                     )
                 )
             return pipe.name, tuple(members)
+
+    if clean_replace_mandate is not None:
+        raise PipelineError(
+            f"replace_mandate={replace_mandate!r} is only valid when succeeding an existing "
+            f"pipeline with an active Mandate (pipeline {pipe.name!r} has no carried Lines)."
+        )
 
     if has_line_options:
         if not eff_bindings:
@@ -4848,33 +5249,27 @@ def compile_pipeline_definitions(
                 )
             )
             if eff_mandate == "propose":
-                namespaces = ["claims", *(f"subjects/{k}" for k in create_kinds)]
+                propose_namespaces = tuple(
+                    dict.fromkeys(["claims", *(f"subjects/{k}" for k in create_kinds)])
+                )
                 members.append(
                     ProcedureMandateInput(
                         kind="procedure_mandate",
                         name=eff_mandate_name,
                         line_name=eff_line_name,
                         grants="propose",
-                        namespace=tuple(dict.fromkeys(namespaces)),
+                        namespace=propose_namespaces,
+                        valid_from=parsed_valid_from,
                         expires=expires_str,
                         expires_at=expires_dt,
                     )
                 )
             else:
-                predicates = sorted(
-                    {f.predicate for _rs, target in pipe.outputs for f in target.fields}
-                )
-                scope_items = tuple(
-                    MandateScopeAuthoring.model_validate(
-                        {
-                            "claim_type": pred,
-                            "changes": {
-                                "create": {"basis": ["extracted", "derived"]},
-                                "revise": {"basis": ["extracted", "derived"]},
-                            },
-                        }
-                    )
-                    for pred in predicates
+                _eff_scope_mode, scope_items = _resolve_scope_option(
+                    pipe,
+                    scope,
+                    default_mode="from_pipeline",
+                    preserved_mandate=None,
                 )
                 members.append(
                     ProcedureMandateInput(
@@ -4883,6 +5278,7 @@ def compile_pipeline_definitions(
                         line_name=eff_line_name,
                         grants="settle",
                         namespace=("claims",),
+                        valid_from=parsed_valid_from,
                         expires=expires_str,
                         expires_at=expires_dt,
                         scope=scope_items,

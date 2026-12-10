@@ -337,16 +337,34 @@ def test_single_tx_pipeline_succession_renews_settle_mandate_without_demotion(
             description="Pipeline v4 adding an extra output.",
         )
 
+        # Renewing a settle Mandate on a successor pipeline that adds a new
+        # output kind/predicate must NOT silently widen scope or subject_creation:
+        # default scope="preserve" fails fast client-side naming the missing ClaimType,
+        # while explicit scope="from_pipeline" compiles the full predicate list for approval.
+        from cruxible_client.advanced import PipelineError
+
+        with pytest.raises(PipelineError, match=r"sec\.extra_finding\.note"):
+            compile_pipeline_definitions(
+                cx,
+                pipe_v4,
+                bindings={"reduce": "triage_prov/2.0.0#reduce"},
+                renew_mandate=True,
+                expires="P45D",
+            )
         _n4, members_v4 = compile_pipeline_definitions(
             cx,
             pipe_v4,
             bindings={"reduce": "triage_prov/2.0.0#reduce"},
             renew_mandate=True,
+            scope="from_pipeline",
             expires="P45D",
         )
         m_v4 = [m for m in members_v4 if isinstance(m, ProcedureMandateInput)]
         assert len(m_v4) == 1
-        assert [s.claim_type for s in (m_v4[0].scope or ())] == ["sec.advisory.status"]
+        assert [s.claim_type for s in (m_v4[0].scope or ())] == [
+            "sec.advisory.status",
+            "sec.extra_finding.note",
+        ]
         assert m_v4[0].subject_creation == ("sec.advisory",)
 
         # P1#4: mandate="none" on succession retires an existing settle Mandate (no propose leak).

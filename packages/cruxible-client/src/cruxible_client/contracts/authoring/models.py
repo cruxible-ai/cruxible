@@ -6,6 +6,7 @@ import base64
 import binascii
 import hashlib
 import re
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Annotated, Any, Literal, TypeAlias, cast
 
@@ -1241,6 +1242,9 @@ class MandateScopeAuthoring(_StrictAuthoringModel):
     ``changes`` lists, per change kind, the evidence bases that settle
     (``{create: {basis: [extracted]}, retire: {basis: [absence]}}``); ``value``
     limits an enum or bool ClaimType's moves (``{from: [...], to: [...]}``).
+    Accepts ``binds`` as an alias for ``binding_subject_role`` and strips an
+    optional ``ClaimType:`` prefix on ``claim_type`` so read-card ``MandateScope``
+    entries round-trip cleanly into authoring payloads.
     """
 
     tag: Literal["playbill-mandate-scope-authoring-v1"] = "playbill-mandate-scope-authoring-v1"
@@ -1248,6 +1252,30 @@ class MandateScopeAuthoring(_StrictAuthoringModel):
     changes: MandateChanges
     binding_subject_role: Literal["subject", "object"] = "subject"
     value: MandateValueCondition | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_read_card_shape(cls, value: object) -> object:
+        raw: object = value
+        if isinstance(raw, BaseModel) and not isinstance(raw, MandateScopeAuthoring):
+            raw = raw.model_dump(mode="python")
+        if isinstance(raw, Mapping):
+            data = dict(raw)
+            if "binds" in data:
+                binds_val = data.pop("binds")
+                if "binding_subject_role" in data and data["binding_subject_role"] != binds_val:
+                    raise ValueError(
+                        "MandateScopeAuthoring cannot pass both 'binds' and "
+                        "'binding_subject_role' with conflicting values"
+                    )
+                data.setdefault("binding_subject_role", binds_val)
+            return data
+        return raw
+
+    @field_validator("claim_type")
+    @classmethod
+    def _strip_claim_type_prefix(cls, value: str) -> str:
+        return value.removeprefix("ClaimType:")
 
 
 class MandateConditionAuthoring(_StrictAuthoringModel):
@@ -1264,6 +1292,30 @@ class MandateConditionAuthoring(_StrictAuthoringModel):
     fixed_parameters: dict[str, object] = Field(default_factory=dict)
     required_fields: tuple[str, ...] = Field(min_length=1)
     fallback: Literal["refuse", "propose"]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_read_card_shape(cls, value: object) -> object:
+        raw: object = value
+        if isinstance(raw, BaseModel) and not isinstance(raw, MandateConditionAuthoring):
+            raw = raw.model_dump(mode="python")
+        if isinstance(raw, Mapping):
+            data = dict(raw)
+            if "query" in data:
+                query_val = data.pop("query")
+                if "query_name" in data and data["query_name"] != query_val:
+                    raise ValueError(
+                        "MandateConditionAuthoring cannot pass both 'query' and "
+                        "'query_name' with conflicting values"
+                    )
+                data.setdefault("query_name", query_val)
+            return data
+        return raw
+
+    @field_validator("query_name")
+    @classmethod
+    def _strip_query_prefix(cls, value: str) -> str:
+        return value.removeprefix("QueryDefinition:")
 
 
 #: ``valid_from``, ``expires_at`` and ``expires`` on a Mandate's authoring input.

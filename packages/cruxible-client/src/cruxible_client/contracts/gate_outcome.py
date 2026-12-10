@@ -128,16 +128,29 @@ def _extract_repair(
     return _format_served_repair(served_repair)
 
 
+def _outside_scope_predicates(egresses: Sequence[Any]) -> tuple[str, ...]:
+    predicates: list[str] = []
+    for egress in egresses:
+        for gap in getattr(egress, "outside_scope", ()) or ():
+            ct = getattr(gap, "claim_type", None)
+            if isinstance(ct, str) and ct:
+                predicates.append(ct.removeprefix("ClaimType:"))
+    return tuple(sorted(set(predicates)))
+
+
 def _egress_affected_identities(egresses: Sequence[Any]) -> tuple[str, ...]:
     found: list[str] = []
+    # Surface ClaimType names first so outside-mandate-scope findings always identify
+    # the missing ClaimTypes alongside CLM-* target paths even under large batches.
     for egress in egresses:
-        for path in getattr(egress, "target_paths", ()) or ():
-            if isinstance(path, str):
-                found.append(path)
         for gap in getattr(egress, "outside_scope", ()) or ():
             ct = getattr(gap, "claim_type", None)
             if isinstance(ct, str):
                 found.append(ct)
+    for egress in egresses:
+        for path in getattr(egress, "target_paths", ()) or ():
+            if isinstance(path, str):
+                found.append(path)
     return _dedupe_strings(found, limit=64)
 
 
@@ -212,6 +225,8 @@ def gate_outcome_for_procedure_run(state: Any) -> GateOutcome | None:
         code = getattr(terminal, "code", None) or status
         if unique_proposals:
             primary_proposal = unique_proposals[0]
+            outside_preds = () if is_withheld else _outside_scope_predicates(egresses)
+            outside_hint = f" (ClaimTypes: {', '.join(outside_preds)})" if outside_preds else ""
             return GateOutcome(
                 status="review_required",
                 cause="outside_mandate_scope" if outside_scope_fallback else "proposal_pending",
@@ -220,8 +235,8 @@ def gate_outcome_for_procedure_run(state: Any) -> GateOutcome | None:
                     f"{code}: details withheld (body_restricted)"
                     if is_withheld
                     else (
-                        "Changes fell outside live settle Mandate scope and opened proposal "
-                        f"{primary_proposal}."
+                        f"Changes fell outside live settle Mandate scope{outside_hint} and opened "
+                        f"proposal {primary_proposal}."
                         if outside_scope_fallback
                         else f"Recovered or retained proposal {primary_proposal} awaits review."
                     )
@@ -374,13 +389,15 @@ def gate_outcome_for_procedure_run(state: Any) -> GateOutcome | None:
 
         if unique_proposals:
             primary_proposal = unique_proposals[0]
+            outside_preds = () if is_withheld else _outside_scope_predicates(egresses)
+            outside_hint = f" (ClaimTypes: {', '.join(outside_preds)})" if outside_preds else ""
             return GateOutcome(
                 status="review_required",
                 cause="outside_mandate_scope" if outside_scope_fallback else "proposal_pending",
                 code=fallback_reason,
                 message=(
-                    "Changes fell outside live settle Mandate scope and opened proposal "
-                    f"{primary_proposal}."
+                    f"Changes fell outside live settle Mandate scope{outside_hint} and opened "
+                    f"proposal {primary_proposal}."
                     if outside_scope_fallback
                     else f"Changes await review in proposal {primary_proposal}."
                 ),

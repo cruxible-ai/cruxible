@@ -525,6 +525,7 @@ class Tx:
         self._sources: list[WriteSourceRegistration] = []
         self._pipelines: list[str] = []
         self._staged_pipelines: list[tuple[Any, AcceptedCoordinate]] = []
+        self._lines_to_enable: list[str] = []
         self._tx_id = secrets.token_hex(8)
         self._label_counter = 0
         self._active_labels: set[str] = set()
@@ -1684,22 +1685,38 @@ class Tx:
         allow_create: bool | Sequence[str | type[Subject]] | None = None,
         expires: Any = None,
         expires_at: Any = None,
+        valid_from: Any = None,
         schedule: Any = None,
         carry_lines: bool = True,
         renew_mandate: bool = False,
+        replace_mandate: str | None = None,
+        scope: Literal["preserve", "from_pipeline"] | Sequence[Any] | None = None,
         line_name: str | None = None,
         mandate_name: str | None = None,
         trigger_name: str | None = None,
         findings: Any = None,
+        enable: bool = False,
     ) -> Tx:
-        """Stage a ``PipelineDraft`` for registration or single-tx succession inside this tx."""
+        """Stage a ``PipelineDraft`` for registration or single-tx succession inside this tx.
+
+        Pass ``replace_mandate="old_mandate", mandate_name="new_mandate", expires=...`` (or
+        call ``tx.retire_mandate("old_mandate")`` before ``tx.stage(..., mandate_name=...)``)
+        to retire an old Mandate and mint a fresh replacement pinned to the succeeded Line in one
+        governed proposal. Pass ``enable=True`` to call ``enable_line()`` post-commit only when
+        this transaction lands cleanly (never when ``awaiting_approval`` or ``dry_run``).
+        """
         self._ensure_open()
         from cruxible_client.authoring.pipeline import (
+            PipelineError,
             _expected_pipeline_coordinate,
             _merge_staged_pipeline_definitions,
             compile_pipeline_definitions,
         )
+        from cruxible_client.contracts.authoring.inputs import LineInput, ProcedureMandateInput
 
+        prior_retired_mandates = frozenset(
+            d.name for d in self._definitions if isinstance(d, ProcedureMandateInput) and d.retire
+        )
         name, defs = compile_pipeline_definitions(
             self._cx,
             pipeline,
@@ -1711,14 +1728,29 @@ class Tx:
             allow_create=allow_create,
             expires=expires,
             expires_at=expires_at,
+            valid_from=valid_from,
             schedule=schedule,
             carry_lines=carry_lines,
             renew_mandate=renew_mandate,
+            replace_mandate=replace_mandate,
+            scope=scope,
             line_name=line_name,
             mandate_name=mandate_name,
             trigger_name=trigger_name,
             findings=findings,
+            prior_retired_mandates=prior_retired_mandates,
         )
+        if enable:
+            staged_line_names = [d.name for d in defs if isinstance(d, LineInput)]
+            if not staged_line_names:
+                raise PipelineError(
+                    f"tx.stage({name!r}, enable=True) requires staging or carrying a Line "
+                    "(pass provider=/bindings= on initial registration, or carry_lines=True on "
+                    "succession)."
+                )
+            for lname in staged_line_names:
+                if lname not in self._lines_to_enable:
+                    self._lines_to_enable.append(lname)
         merged_defs = _merge_staged_pipeline_definitions(
             self._definitions,
             defs,
@@ -1756,7 +1788,7 @@ class Tx:
         expires_at: Any = None,
         valid_from: Any = None,
         grants: Literal["propose", "settle"] | None = None,
-        scope: Sequence[MandateScopeAuthoring] | None = None,
+        scope: Sequence[MandateScopeAuthoring | Mapping[str, Any]] | None = None,
         subject_creation: Sequence[str] | None = None,
         allow_create: bool | Sequence[str | type[Subject]] | None = None,
         subjects: Literal["expected"] | None = None,
@@ -1982,6 +2014,14 @@ class Tx:
 
         self._resolve_minted_refs(outcome)
         status = _map_status(outcome.status)
+        if self._lines_to_enable and status == "accepted":
+            landed_at = (
+                outcome.accepted_coordinate.git_oid
+                if outcome.accepted_coordinate is not None
+                else None
+            )
+            for lname in self._lines_to_enable:
+                self._cx._client.enable_line(self._cx._instance_id, lname, at=landed_at)
         claims_written = sum(
             1 for ch in outcome.changes if ch.op in ("set", "add") and not ch.already_live
         )

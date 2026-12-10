@@ -2664,7 +2664,7 @@ costs the ontology's size: it never reads the Claims, Subjects or Captures.
   whose evidence rules admit it) and `required_by` (those of them that require
   a Capture): `cruxible query CaptureContract --where 'required_by>=1'`.
 - `query ProcedureMandate` lists `name`, `procedure`, `grant` (`propose` or
-  `settle`), `state` at the evaluation time (`active`, `expiring`, `expired`,
+  `settle`), `state` at the evaluation time (`active`, `expired`,
   `not_yet_valid`, `suspended`, `retired`), `scope` (the ClaimTypes a settle
   grant covers), `change_kinds` (the change kinds its scope names, whatever their
   bases), `condition` (its condition QueryDefinition),

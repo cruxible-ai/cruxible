@@ -103,7 +103,7 @@ from cruxible_core.storage.read_positions import PositionedBodies
 
 _SERVICE_ACCESS = BodyAccessContext(principal_id="playbill-operational-reads", can_read_body=True)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-#: How far ahead a mandate's expiry reads as ``expiring``: next's default lead time.
+#: Default lead time for ``next`` ``mandate_expiring`` warnings.
 MANDATE_EXPIRING_WITHIN = timedelta(days=7)
 _CAPTURE_HANDLE = re.compile(rf"^CAP-(?P<hex>[0-9a-f]{{{CAPTURE_HANDLE_HEX},64}})$")
 _CAPTURE_DIGEST = re.compile(r"^(?:sha256:)?(?P<hex>[0-9a-f]{12,64})$")
@@ -1187,7 +1187,7 @@ def mandate_expiring_lead(
     *,
     within: timedelta = MANDATE_EXPIRING_WITHIN,
 ) -> timedelta:
-    """Lead time before ``mandate.expires_at`` that warns ``expiring``: at most ttl / 4.
+    """Lead time before ``mandate.expires_at`` that ``next`` warns ``mandate_expiring`` (<= ttl/4).
 
     Clamps ``within`` (default 7 days) to a quarter of the mandate's validity
     window so short-lived mandates (e.g. 1-hour or 1-day grants) do not warn
@@ -1206,8 +1206,6 @@ def mandate_state(mandate: ProcedureMandate, *, now: datetime) -> MandateState:
         return "not_yet_valid"
     if now >= mandate.expires_at:
         return "expired"
-    if mandate.expires_at <= now + mandate_expiring_lead(mandate):
-        return "expiring"
     return "active"
 
 

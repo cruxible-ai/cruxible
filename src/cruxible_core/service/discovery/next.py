@@ -4897,13 +4897,21 @@ def _consumer_healths(
     return consumer_health(instance, now=evaluation_time)
 
 
-def _consumer_stalled_items(healths: tuple[ConsumerHealth, ...]) -> tuple[PlaybillNextItemV1, ...]:
+def _consumer_stalled_items(
+    healths: tuple[ConsumerHealth, ...],
+    *,
+    exclude_stopped_lines: frozenset[str] = frozenset(),
+) -> tuple[PlaybillNextItemV1, ...]:
     """A daemon consumer that stopped by itself, or stopped keeping up with its work.
 
     Consumers are operational state, measured now, like mirror health: an arm
     that stopped, or a worker that stopped advancing, is invisible anywhere
     else, and automation that quietly stops is the failure it otherwise hides.
     A deliberate disarm is not a finding. Each kind names its own repair.
+
+    Lines already carrying a ``line_disabled_by_upgrade`` item are excluded when
+    their arm is merely ``stopped`` so an upgrade does not emit two competing
+    findings with the same ``line.enable`` repair.
     """
 
     return tuple(
@@ -4920,7 +4928,13 @@ def _consumer_stalled_items(healths: tuple[ConsumerHealth, ...]) -> tuple[Playbi
             ),
         )
         for health in healths
-        if health.state in {"stopped", "stalled"} and health.repair is not None
+        if health.state in {"stopped", "stalled"}
+        and health.repair is not None
+        and not (
+            health.kind == "lines"
+            and health.state == "stopped"
+            and health.consumer_id in exclude_stopped_lines
+        )
     )
 
 
@@ -7585,7 +7599,14 @@ def _queue_at(
         *_prediction_items(
             instance, evaluation_time=request.evaluation_time, access_profile=request.access_profile
         ),
-        *_consumer_stalled_items(consumer_healths),
+        *_consumer_stalled_items(
+            consumer_healths,
+            exclude_stopped_lines=frozenset(
+                item.subject_identity
+                for item in line_upgrade_items
+                if item.reason == "line_disabled_by_upgrade"
+            ),
+        ),
         *_line_attention_items(
             instance,
             evaluation_time=request.evaluation_time,

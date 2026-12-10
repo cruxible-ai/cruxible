@@ -95,7 +95,7 @@ _LISTING_DIGEST_DOMAIN = "playbill-compact-listing-v1"
 _LIFECYCLES = ("live", "retired")
 _SCHEDULES = ("cadence", "capture_landing", "cron", "generation_accepted", "window_close")
 _AUTHORITIES = ("observe", "propose", "settle")
-_MANDATE_STATES = ("active", "expired", "expiring", "not_yet_valid", "retired", "suspended")
+_MANDATE_STATES = ("active", "expired", "not_yet_valid", "retired", "suspended")
 _RUNG_OF: dict[str, int] = {authority: rung for rung, authority in RUNG_AUTHORITY.items()}
 #: Rows scanned per index chunk while matching.
 _CHUNK = 500

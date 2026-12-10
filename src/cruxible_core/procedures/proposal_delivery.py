@@ -1442,10 +1442,35 @@ def select_settle_mandate(
     if partial:
         _count, digest, gaps = min(partial, key=lambda item: (item[0], item[1]))
         return SettleMandateSelection(digest=digest, outside_scope=gaps)
+    claim_types: list[str] = []
+    seen_predicates: set[str] = set()
+    for path in target_paths:
+        if not (path.startswith("claims/") and path.endswith(".json")):
+            continue
+        blob = candidate_tree.get(path)
+        if blob is None:
+            blob = base_tree.get(path)
+        if blob is None:
+            continue
+        try:
+            pred = parse_claim(blob, path=path).statement.predicate
+        except Exception:
+            continue
+        if pred not in seen_predicates:
+            seen_predicates.add(pred)
+            claim_types.append(pred)
+    claim_types.sort()
+    pred_suffix = f" (ClaimTypes: {', '.join(claim_types)})" if claim_types else ""
+    details: dict[str, object] = {"target_paths": list(target_paths)}
+    if claim_types:
+        details["claim_types"] = claim_types
     raise ProposalDeliveryRefused(
         "settle_mandate_missing",
-        "No live settle ProcedureMandate for this Procedure covers every changed Claim.",
-        details={"target_paths": list(target_paths)},
+        (
+            "No live settle ProcedureMandate for this Procedure covers every changed "
+            f"Claim{pred_suffix}."
+        ),
+        details=details,
     )
 
 
