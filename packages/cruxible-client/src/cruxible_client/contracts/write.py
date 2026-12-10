@@ -1200,6 +1200,14 @@ class SetChange(_StrictWriteModel):
     contend: bool = False
     expect: ExpectedValue | None = Field(default=None, description=_EXPECT_DESCRIPTION)
     based_on: tuple[str, ...] | None = Field(default=None, exclude_if=_omit_none)
+    keep_citations: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "Carry forward the revised live Claim's current non-self Captures "
+            "(evidence/copy, excluding coordinator_self_source) alongside any new evidence."
+        ),
+    )
 
     _based_on = field_validator("based_on")(_based_on_ids)
 
@@ -1563,6 +1571,14 @@ class SetRequest(_WriteRequestBase):
     contend: bool = False
     expect: ExpectedValue | None = Field(default=None, description=_EXPECT_DESCRIPTION)
     based_on: tuple[str, ...] | None = Field(default=None, exclude_if=_omit_none)
+    keep_citations: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "Carry forward the revised live Claim's current non-self Captures "
+            "(evidence/copy, excluding coordinator_self_source) alongside any new evidence."
+        ),
+    )
     sources: tuple[WriteSourceRegistration, ...] = Field(
         default=(),
         max_length=500,
@@ -1587,6 +1603,7 @@ class SetRequest(_WriteRequestBase):
             contend=self.contend,
             expect=self.expect,
             based_on=self.based_on,
+            keep_citations=self.keep_citations,
         )
 
 

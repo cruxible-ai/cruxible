@@ -13,7 +13,7 @@ from __future__ import annotations
 import secrets
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 from cruxible_client.authoring.cite import CiteInput, resolve_evidence_arg
 from cruxible_client.authoring.schema import (
@@ -426,6 +426,68 @@ def read_subject(
     return _build_subject_instance(model, subject_id=sid, claim_views=views, coordinate=coord)
 
 
+LIST_MAX_LIMIT = 5000
+
+
+def _paginate_kind_subject_ids(
+    cx: Cruxible,
+    kind: str,
+    *,
+    filters: list[dict[str, Any]] | None,
+    limit: int,
+    at: AcceptedCoordinate | GetCoordinate | str | None,
+    include_retired: bool,
+) -> tuple[list[str], Any, Any]:
+    """Auto-paginate ``cx.query(kind)`` up to ``limit`` (capped at ``LIST_MAX_LIMIT``)."""
+    from cruxible_client.contracts.compact_query import QUERY_MAX_LIMIT
+
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > LIST_MAX_LIMIT:
+        raise ValueError(f"cx.list() limit must be between 1 and {LIST_MAX_LIMIT}, got {limit!r}")
+
+    query_kwargs: dict[str, Any] = {"limit": min(limit, QUERY_MAX_LIMIT)}
+    if filters:
+        query_kwargs["where"] = filters
+    if at is not None:
+        query_kwargs["at"] = at
+    if include_retired:
+        query_kwargs["include_retired"] = True
+
+    first_page = cx.query(kind, **query_kwargs)
+    subject_ids: list[str] = []
+    seen: set[str] = set()
+    for page in first_page.pages():
+        for row in page.rows:
+            raw_sid = row.get("subject_id") or row.get("subject") or row.get("id")
+            if not isinstance(raw_sid, str) or not raw_sid:
+                continue
+            sid = _bare_subject_id(kind, raw_sid) if "/" in raw_sid else raw_sid
+            if sid not in seen:
+                seen.add(sid)
+                subject_ids.append(sid)
+                if len(subject_ids) >= limit:
+                    break
+        if len(subject_ids) >= limit:
+            break
+
+    receipt = getattr(first_page, "receipt", None)
+    if receipt is None:
+        page_obj = getattr(first_page, "page", None)
+        receipt = getattr(page_obj, "receipt", None)
+    read_at: Any = (
+        getattr(receipt, "coordinate", None)
+        if receipt is not None
+        else getattr(first_page, "coordinate", None)
+    )
+    read_eval_time = getattr(receipt, "evaluation_time", None) if receipt is not None else None
+    if subject_ids and not isinstance(read_at, AcceptedCoordinate):
+        read_at = _resolve_read_at(cx, at)
+        if isinstance(read_at, str) and len(read_at) < 40:
+            read_at = _resolve_full_coordinate_for_prefix(
+                cx, read_at, sample_ref=f"{kind}/{subject_ids[0]}"
+            )
+    return subject_ids, read_at, read_eval_time
+
+
 def list_subjects(
     cx: Cruxible,
     model: type[S],
@@ -435,7 +497,7 @@ def list_subjects(
     at: AcceptedCoordinate | GetCoordinate | str | None = None,
     include_retired: bool = False,
 ) -> list[S]:
-    """List typed ``Subject`` instances with plain values via one query + batched claim read."""
+    """List typed ``Subject`` instances with auto-pagination up to 5000 + batched claim reads."""
     kind = model.subject_kind()
     filters: list[dict[str, Any]] | None = None
     if isinstance(where, Mapping):
@@ -448,42 +510,17 @@ def list_subjects(
     elif where is not None:
         filters = [dict(item) for item in where]
 
-    query_kwargs: dict[str, Any] = {"limit": limit}
-    if filters:
-        query_kwargs["where"] = filters
-    if at is not None:
-        query_kwargs["at"] = at
-    if include_retired:
-        query_kwargs["include_retired"] = True
-
-    result = cx.query(kind, **query_kwargs)
-    subject_ids: list[str] = []
-    seen: set[str] = set()
-    for row in result.rows:
-        raw_sid = row.get("subject_id") or row.get("subject") or row.get("id")
-        if not isinstance(raw_sid, str) or not raw_sid:
-            continue
-        sid = _bare_subject_id(kind, raw_sid) if "/" in raw_sid else raw_sid
-        if sid not in seen:
-            seen.add(sid)
-            subject_ids.append(sid)
-
+    subject_ids, read_at, read_eval_time = _paginate_kind_subject_ids(
+        cx,
+        kind,
+        filters=filters,
+        limit=limit,
+        at=at,
+        include_retired=include_retired,
+    )
     if not subject_ids:
         return []
     paths = [f"subjects/{kind}/{sid}.json" for sid in subject_ids]
-    receipt = getattr(result, "receipt", None)
-    read_at: Any = (
-        getattr(receipt, "coordinate", None)
-        if receipt is not None
-        else getattr(result, "coordinate", None)
-    )
-    read_eval_time = getattr(receipt, "evaluation_time", None) if receipt is not None else None
-    if not isinstance(read_at, AcceptedCoordinate):
-        read_at = _resolve_read_at(cx, at)
-        if isinstance(read_at, str) and len(read_at) < 40:
-            read_at = _resolve_full_coordinate_for_prefix(
-                cx, read_at, sample_ref=f"{kind}/{subject_ids[0]}"
-            )
     claims_map, coord = _fetch_live_claims_for_subjects(
         cx, paths, at=read_at, evaluation_time=read_eval_time
     )
@@ -496,6 +533,69 @@ def list_subjects(
         )
         for sid in subject_ids
     ]
+
+
+def list_kind_rows(
+    cx: Cruxible,
+    kind: str,
+    *,
+    where: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+    limit: int = 100,
+    at: AcceptedCoordinate | GetCoordinate | str | None = None,
+    include_retired: bool = False,
+) -> list[dict[str, Any]]:
+    """List hydrated ``dict[str, Any]`` rows for a string SubjectKind (auto-paginating to 5000)."""
+    clean_kind = kind.removeprefix("SubjectKind:").strip()
+    if not clean_kind:
+        raise ValueError("cx.list() requires a non-empty SubjectKind name")
+    filters: list[dict[str, Any]] | None = None
+    if isinstance(where, Mapping):
+        filters = []
+        for key, raw_val in where.items():
+            val = raw_val.canonical if isinstance(raw_val, Ref) else raw_val
+            filters.append({"field": key, "eq": val})
+    elif where is not None:
+        filters = [dict(item) for item in where]
+
+    subject_ids, read_at, read_eval_time = _paginate_kind_subject_ids(
+        cx,
+        clean_kind,
+        filters=filters,
+        limit=limit,
+        at=at,
+        include_retired=include_retired,
+    )
+    if not subject_ids:
+        return []
+    paths = [f"subjects/{clean_kind}/{sid}.json" for sid in subject_ids]
+    claims_map, _coord = _fetch_live_claims_for_subjects(
+        cx, paths, at=read_at, evaluation_time=read_eval_time
+    )
+    prefix = f"{clean_kind}."
+    rows: list[dict[str, Any]] = []
+    for sid in subject_ids:
+        views = claims_map.get(f"subjects/{clean_kind}/{sid}.json", ())
+        grouped: dict[str, list[ClaimView]] = {}
+        for view in views:
+            if view.lifecycle_state != "live":
+                continue
+            field_name = (
+                view.predicate.removeprefix(prefix)
+                if view.predicate.startswith(prefix)
+                else view.predicate
+            )
+            grouped.setdefault(field_name, []).append(view)
+        row: dict[str, Any] = {"subject_id": sid}
+        for field_name in sorted(grouped):
+            items = sorted(grouped[field_name], key=lambda v: v.claim_id)
+            non_null = [item.value for item in items if item.object_kind != "none"]
+            if len(items) == 1:
+                if non_null:
+                    row[field_name] = non_null[0]
+            elif non_null:
+                row[field_name] = non_null
+        rows.append(row)
+    return rows
 
 
 class Tx:
@@ -525,6 +625,7 @@ class Tx:
         self._sources: list[WriteSourceRegistration] = []
         self._pipelines: list[str] = []
         self._staged_pipelines: list[tuple[Any, AcceptedCoordinate]] = []
+        self._lines_to_enable: list[str] = []
         self._tx_id = secrets.token_hex(8)
         self._label_counter = 0
         self._active_labels: set[str] = set()
@@ -1126,6 +1227,7 @@ class Tx:
         cite: CiteInput | Sequence[CiteInput] | None = None,
         based_on: Any = None,
         role: WriteRole | None = None,
+        keep_citations: bool = False,
         **fields: Any,
     ) -> Ref[S]:
         """Partially patch only the supplied fields on an existing (or same-tx) Subject."""
@@ -1219,6 +1321,7 @@ class Tx:
                         evidence=evidence,
                         based_on=pins,
                         role=effective_role,
+                        keep_citations=keep_citations,
                     )
                 )
         self._ensure_claim_because_for_new_changes(
@@ -1228,19 +1331,109 @@ class Tx:
         )
         return out_ref
 
+    if TYPE_CHECKING:
+
+        @overload
+        def retire(
+            self,
+            model: str | ClaimRef | ClaimView | Ref[Any],
+            subject_id: None = None,
+            field: None = None,
+            *,
+            reason: WriteRetireReason = "was-rescinded",
+            cite: CiteInput | Sequence[CiteInput] | None = None,
+            with_claims: bool = True,
+        ) -> Tx: ...
+
+        @overload
+        def retire(
+            self,
+            model: type[Subject] | str,
+            subject_id: str | Ref[Any],
+            field: str | None = None,
+            *,
+            reason: WriteRetireReason = "was-rescinded",
+            cite: CiteInput | Sequence[CiteInput] | None = None,
+            with_claims: bool = True,
+        ) -> Tx: ...
+
     def retire(
         self,
-        model: type[Subject] | str,
-        subject_id: str | Ref[Any],
+        model: type[Subject] | str | ClaimRef | ClaimView | Ref[Any],
+        subject_id: str | Ref[Any] | None = None,
         field: str | None = None,
         *,
         reason: WriteRetireReason = "was-rescinded",
         cite: CiteInput | Sequence[CiteInput] | None = None,
         with_claims: bool = True,
     ) -> Tx:
-        """Retire a Subject (and its live claims by default) or one specific field slot."""
+        """Retire a single Claim (``CLM-...``), Subject (and live claims), or one field slot."""
         self._ensure_open()
         del cite  # Retirements carry rationale via tx(because=...); accepted for surface parity.
+        if subject_id is None:
+            if field is not None:
+                raise ValueError("tx.retire(..., field=...) requires subject_id=")
+            if isinstance(model, ClaimRef):
+                self._changes.append(
+                    RetireChange(
+                        target=model.address.removeprefix("Claim:"),
+                        reason=reason,
+                    )
+                )
+                return self
+            if isinstance(model, Ref):
+                _assert_ref_owned(model, owner_tx_id=self._tx_id)
+                self._changes.append(
+                    RetireChange(
+                        target=f"{model.kind}/{model.id}",
+                        reason=reason,
+                        with_claims=with_claims,
+                    )
+                )
+                return self
+            if not isinstance(model, str):
+                claim_attr = getattr(model, "claim", None) or getattr(model, "claim_id", None)
+                if isinstance(claim_attr, str):
+                    self._changes.append(
+                        RetireChange(
+                            target=claim_attr.removeprefix("Claim:"),
+                            reason=reason,
+                        )
+                    )
+                    return self
+            if isinstance(model, str):
+                clean = model.strip()
+                if clean.startswith("Claim:"):
+                    clean = clean.removeprefix("Claim:")
+                if clean.startswith("CLM-"):
+                    self._changes.append(RetireChange(target=clean, reason=reason))
+                    return self
+                if "#" in clean:
+                    subj_part, pred_part = clean.split("#", 1)
+                    kind_s, sid_s = normalize_subject_ref(subj_part)
+                    self._changes.append(
+                        RetireChange(target=f"{kind_s}/{sid_s}#{pred_part}", reason=reason)
+                    )
+                    return self
+                if "/" in clean:
+                    kind_s, sid_s = normalize_subject_ref(clean)
+                    self._changes.append(
+                        RetireChange(
+                            target=f"{kind_s}/{sid_s}",
+                            reason=reason,
+                            with_claims=with_claims,
+                        )
+                    )
+                    return self
+                raise ValueError(
+                    f"Single-argument tx.retire({model!r}) expects a Claim ID ('CLM-...'), "
+                    "Subject ref ('kind/id'), slot ref ('kind/id#field'), ClaimRef, or Ref; "
+                    "pass subject_id= when retiring by Subject kind."
+                )
+            raise TypeError(
+                f"tx.retire() expects a Claim ID, Subject ref, or (Subject/kind, subject_id); "
+                f"got {model!r}"
+            )
         if isinstance(model, str):
             kind = model
             schema_fields: dict[str, SubjectFieldInfo] = {}
@@ -1682,22 +1875,38 @@ class Tx:
         allow_create: bool | Sequence[str | type[Subject]] | None = None,
         expires: Any = None,
         expires_at: Any = None,
+        valid_from: Any = None,
         schedule: Any = None,
         carry_lines: bool = True,
         renew_mandate: bool = False,
+        replace_mandate: str | None = None,
+        scope: Literal["preserve", "from_pipeline"] | Sequence[Any] | None = None,
         line_name: str | None = None,
         mandate_name: str | None = None,
         trigger_name: str | None = None,
         findings: Any = None,
+        enable: bool = False,
     ) -> Tx:
-        """Stage a ``PipelineDraft`` for registration or single-tx succession inside this tx."""
+        """Stage a ``PipelineDraft`` for registration or single-tx succession inside this tx.
+
+        Pass ``replace_mandate="old_mandate", mandate_name="new_mandate", expires=...`` (or
+        call ``tx.retire_mandate("old_mandate")`` before ``tx.stage(..., mandate_name=...)``)
+        to retire an old Mandate and mint a fresh replacement pinned to the succeeded Line in one
+        governed proposal. Pass ``enable=True`` to call ``enable_line()`` post-commit only when
+        this transaction lands cleanly (never when ``awaiting_approval`` or ``dry_run``).
+        """
         self._ensure_open()
         from cruxible_client.authoring.pipeline import (
+            PipelineError,
             _expected_pipeline_coordinate,
             _merge_staged_pipeline_definitions,
             compile_pipeline_definitions,
         )
+        from cruxible_client.contracts.authoring.inputs import LineInput, ProcedureMandateInput
 
+        prior_retired_mandates = frozenset(
+            d.name for d in self._definitions if isinstance(d, ProcedureMandateInput) and d.retire
+        )
         name, defs = compile_pipeline_definitions(
             self._cx,
             pipeline,
@@ -1709,14 +1918,29 @@ class Tx:
             allow_create=allow_create,
             expires=expires,
             expires_at=expires_at,
+            valid_from=valid_from,
             schedule=schedule,
             carry_lines=carry_lines,
             renew_mandate=renew_mandate,
+            replace_mandate=replace_mandate,
+            scope=scope,
             line_name=line_name,
             mandate_name=mandate_name,
             trigger_name=trigger_name,
             findings=findings,
+            prior_retired_mandates=prior_retired_mandates,
         )
+        if enable:
+            staged_line_names = [d.name for d in defs if isinstance(d, LineInput)]
+            if not staged_line_names:
+                raise PipelineError(
+                    f"tx.stage({name!r}, enable=True) requires staging or carrying a Line "
+                    "(pass provider=/bindings= on initial registration, or carry_lines=True on "
+                    "succession)."
+                )
+            for lname in staged_line_names:
+                if lname not in self._lines_to_enable:
+                    self._lines_to_enable.append(lname)
         merged_defs = _merge_staged_pipeline_definitions(
             self._definitions,
             defs,
@@ -1754,7 +1978,7 @@ class Tx:
         expires_at: Any = None,
         valid_from: Any = None,
         grants: Literal["propose", "settle"] | None = None,
-        scope: Sequence[MandateScopeAuthoring] | None = None,
+        scope: Sequence[MandateScopeAuthoring | Mapping[str, Any]] | None = None,
         subject_creation: Sequence[str] | None = None,
         allow_create: bool | Sequence[str | type[Subject]] | None = None,
         subjects: Literal["expected"] | None = None,
@@ -1879,7 +2103,27 @@ class Tx:
                     pending = self._pending_refs.get(str(item))
                     targets.append(pending if pending is not None else str(item))
             else:
-                targets.append(str(item))
+                raw_target = str(item)
+                pending = self._pending_refs.get(raw_target)
+                if pending is not None:
+                    targets.append(pending)
+                    continue
+                if "/" in raw_target:
+                    try:
+                        t_kind, t_sid = normalize_subject_ref(raw_target)
+                    except ValueError:
+                        targets.append(raw_target)
+                        continue
+                    canonical = f"{t_kind}/{t_sid}"
+                    pending = self._pending_refs.get(canonical)
+                    if pending is not None:
+                        targets.append(pending)
+                        continue
+                    created_label = self._created_labels.get((t_kind, t_sid))
+                    if created_label is not None and created_label in self._active_labels:
+                        targets.append(CreatedSubject(created=created_label))
+                        continue
+                targets.append(raw_target)
         self._docs.append(doc_change)
         self._changes.append(AboutChange(ref=note_ref, subjects=tuple(targets)))
         return self
@@ -1980,6 +2224,14 @@ class Tx:
 
         self._resolve_minted_refs(outcome)
         status = _map_status(outcome.status)
+        if self._lines_to_enable and status == "accepted":
+            landed_at = (
+                outcome.accepted_coordinate.git_oid
+                if outcome.accepted_coordinate is not None
+                else None
+            )
+            for lname in self._lines_to_enable:
+                self._cx._client.enable_line(self._cx._instance_id, lname, at=landed_at)
         claims_written = sum(
             1 for ch in outcome.changes if ch.op in ("set", "add") and not ch.already_live
         )

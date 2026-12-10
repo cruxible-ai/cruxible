@@ -692,7 +692,7 @@ def _resolve_raw_value(
 ) -> Any:
     """Replace any ``TruncatedText`` previews with their whole values at ``at``."""
 
-    from cruxible_client.contracts.get_reads import GetRequest
+    from cruxible_client.contracts.get_reads import GetEvidence, GetRequest
     from cruxible_client.contracts.read_values import ShownObject, TruncatedText
 
     if isinstance(value, TruncatedText):
@@ -707,7 +707,7 @@ def _resolve_raw_value(
                     surface="cli",
                 ),
             )
-            if ev.evidence is not None:
+            if isinstance(ev.evidence, GetEvidence):
                 return ev.evidence.value
         return value.preview
     if isinstance(value, ShownObject):
@@ -768,13 +768,13 @@ def _read_body_bytes(
 def _emit_get_raw(request: Any) -> None:
     """Fetch and print the un-truncated raw text for ``cruxible get --raw``."""
 
-    from cruxible_client.contracts.get_reads import GetSubjectCard
+    from cruxible_client.contracts.get_reads import GetEvidence, GetSubjectCard
 
     def _run(client: Any, instance_id: str) -> tuple[str, Any]:
         if request.detail == "body" and request.range is None:
             return ("body_bytes", _read_body_bytes(client, instance_id, request, whole=True))
         result = client.get(instance_id, request=request)
-        if result.evidence is not None:
+        if isinstance(result.evidence, GetEvidence):
             return ("value", result.evidence.value)
         if result.body is not None:
             return ("body", result)
@@ -788,7 +788,7 @@ def _emit_get_raw(request: Any) -> None:
                 }
             )
             ev = client.get(instance_id, request=ev_req)
-            if ev.evidence is not None:
+            if isinstance(ev.evidence, GetEvidence):
                 return ("value", ev.evidence.value)
         if result.kind == "document":
             body_req = request.model_copy(
@@ -914,11 +914,15 @@ def _stale_claim_evidence_erased(request: Any, result: Any) -> bool:
             "evaluation_time": result.evaluation_time,
         }
     )
+    from cruxible_client.contracts.get_reads import GetEvidence
+
     evidence = _server_call(
         lambda client, instance_id: client.get(instance_id, request=evidence_request),
         command_name="cruxible get",
     ).evidence
-    return evidence is not None and any(item.erased is not None for item in evidence.captures)
+    return isinstance(evidence, GetEvidence) and any(
+        item.erased is not None for item in evidence.captures
+    )
 
 
 def _emit_get_text(

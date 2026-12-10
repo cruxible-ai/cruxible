@@ -1053,8 +1053,8 @@ Uses body-read permission and never refetches the external source. There is no
 text form yet: the retained bytes are base64 in `material.body_access.body_base64`
 (`cruxible capture read CAP-… | jq -r .material.body_access.body_base64 | base64 -d`
 prints them; see [Reading a Capture's bytes](evidence-and-admission.md#reading-a-captures-bytes)).
-The SDK equivalent is `cx.capture(digest)`, whose `.text()` and `.json()` decode the
-bytes; its `.ref` can be passed to Claim authoring as `supported_by`.
+The SDK equivalent is `cx.capture(digest)`, whose `.text` property (`.decode(...)`)
+and `.json()` decode the bytes; its `.ref` can be passed to Claim authoring as `supported_by`.
 
 `capture erase` destroys one Capture's retained body: its CAS commitment and
 CAS source, the bytes replay reads. The envelope, its digest, its contract, the
@@ -2664,7 +2664,7 @@ costs the ontology's size: it never reads the Claims, Subjects or Captures.
   whose evidence rules admit it) and `required_by` (those of them that require
   a Capture): `cruxible query CaptureContract --where 'required_by>=1'`.
 - `query ProcedureMandate` lists `name`, `procedure`, `grant` (`propose` or
-  `settle`), `state` at the evaluation time (`active`, `expiring`, `expired`,
+  `settle`), `state` at the evaluation time (`active`, `expired`,
   `not_yet_valid`, `suspended`, `retired`), `scope` (the ClaimTypes a settle
   grant covers), `change_kinds` (the change kinds its scope names, whatever their
   bases), `condition` (its condition QueryDefinition),

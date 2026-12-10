@@ -44,6 +44,7 @@ from cruxible_client.contracts.claim_type_structure import ClaimRole
 from cruxible_client.contracts.claim_types import (
     ClaimType,
     EvidenceRequirement,
+    RevisionEvidence,
     claim_type_path,
     render_claim_type,
 )
@@ -313,6 +314,7 @@ class FieldSpec:
     description: str | None = None
     predicate: str | None = None
     evidence: EvidenceRequirement | None = None
+    revision_evidence: RevisionEvidence | None = None
     contracts: tuple[str, ...] | None = None
     ordered: bool = False
     max_items: int | None = None
@@ -343,6 +345,11 @@ class FieldSpec:
             description=other.description if other.description is not None else self.description,
             predicate=other.predicate if other.predicate is not None else self.predicate,
             evidence=merged_evidence,
+            revision_evidence=(
+                other.revision_evidence
+                if other.revision_evidence is not None
+                else self.revision_evidence
+            ),
             contracts=merged_contracts,
             ordered=self.ordered or other.ordered,
             max_items=other.max_items if other.max_items is not None else self.max_items,
@@ -373,6 +380,7 @@ def Field(
     description: str | None = None,
     predicate: str | None = None,
     evidence: EvidenceRequirement | None = None,
+    revision_evidence: RevisionEvidence | None = None,
     contracts: Sequence[str] | str | None = None,
     ordered: bool = False,
     max_items: int | None = None,
@@ -385,6 +393,11 @@ def Field(
     Use either as metadata inside ``Annotated[str, Field(max_len=64)]`` or as a
     field default value ``owner: str = Field(max_len=64, role="observation")``.
     """
+    if revision_evidence is not None and revision_evidence not in ("replace", "accumulate"):
+        raise SchemaDefinitionError(
+            f"Field(..., revision_evidence=...) must be 'replace' or 'accumulate', "
+            f"got {revision_evidence!r}"
+        )
     norm_contracts = _normalize_field_contracts(contracts)
     _validate_evidence_contracts(evidence, norm_contracts)
     return FieldSpec(
@@ -401,6 +414,7 @@ def Field(
         description=description,
         predicate=predicate,
         evidence=evidence,
+        revision_evidence=revision_evidence,
         contracts=norm_contracts,
         ordered=ordered,
         max_items=max_items,
@@ -462,6 +476,8 @@ class SubjectFieldInfo:
             payload["permitted_roles"] = self.spec.permitted_roles
         if self.spec.evidence is not None:
             payload["evidence_requirement"] = self.spec.evidence
+        if self.spec.revision_evidence is not None:
+            payload["revision_evidence"] = self.spec.revision_evidence
         if self.spec.contracts is not None:
             payload["evidence"] = self.spec.contracts
         if self.spec.canonical_form is not None:
@@ -1215,6 +1231,11 @@ def _claim_type_matches(
         and existing.evidence_requirement != desired.evidence_requirement
     ):
         return False
+    if (
+        desired.revision_evidence is not None
+        and existing.revision_evidence != desired.revision_evidence
+    ):
+        return False
     if desired.evidence is not None:
         from cruxible_client.contracts.public_names import stored_contract_name
 
@@ -1263,6 +1284,7 @@ def _shared_predicate_signature(info: SubjectFieldInfo) -> tuple[Any, ...]:
         info.spec.role,
         permitted_roles,
         evidence,
+        info.spec.revision_evidence or "replace",
         contracts,
         canonical_form,
         info.spec.referent_sensitivity or "identity",

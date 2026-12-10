@@ -64,9 +64,7 @@ LineEnablementState: TypeAlias = Literal["running", "stalled", "stopped", "disab
 #: Why a Line's Triggers run nothing: a Trigger aimed at a Line that is not
 #: enabled does nothing.
 LineTriggersInactive: TypeAlias = Literal["not enabled"]
-MandateState: TypeAlias = Literal[
-    "active", "expiring", "expired", "not_yet_valid", "suspended", "retired"
-]
+MandateState: TypeAlias = Literal["active", "expired", "not_yet_valid", "suspended", "retired"]
 PredictionWindowStatus: TypeAlias = Literal["open", "settleable", "resolved"]
 
 

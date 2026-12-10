@@ -1534,21 +1534,15 @@ def next_lines(
     """
 
     lines = next_status_lines(status)
-    if not items:
+    removed_list = tuple(removed_item_ids)
+    if not items and not removed_list:
         lines.append(
             "No changes since the requested queue digest."
             if delta_since is not None
             else "No repair work in the observed domains."
         )
-    removed_ids = frozenset(removed_item_ids)
     for item in items:
-        change = (
-            "removed  "
-            if delta_since is not None and item.item_id in removed_ids
-            else "added  "
-            if delta_since is not None
-            else ""
-        )
+        change = "added  " if delta_since is not None else ""
         row = f"{change}{item.severity}  {item.reason}  {item.subject_identity}"
         about = next_claim_about(item)
         if about is not None:
@@ -1593,6 +1587,9 @@ def next_lines(
             lines.append(
                 f"  also: {finding.severity}  {finding.reason}  {finding.subject_identity}"
             )
+    if delta_since is not None:
+        for removed_id in removed_list:
+            lines.append(f"removed  {removed_id}")
     if unobserved and not brief:
         lines.append("Unobserved: " + "; ".join(unobserved))
     if next_cursor is not None:

@@ -933,8 +933,8 @@ class PlaybillNextResultV2(_StrictNextModel):
         if self.removed_item_ids and self.delta_since is None:
             raise ValueError("removed next item IDs are valid only on a delta")
         carried_ids = frozenset(item.item_id for item in self.items)
-        if not set(self.removed_item_ids).issubset(carried_ids):
-            raise ValueError("removed next item IDs must name carried delta rows")
+        if set(self.removed_item_ids) & carried_ids:
+            raise ValueError("removed next item IDs must not appear in carried delta items")
         return self
 
     @property
@@ -4897,13 +4897,21 @@ def _consumer_healths(
     return consumer_health(instance, now=evaluation_time)
 
 
-def _consumer_stalled_items(healths: tuple[ConsumerHealth, ...]) -> tuple[PlaybillNextItemV1, ...]:
+def _consumer_stalled_items(
+    healths: tuple[ConsumerHealth, ...],
+    *,
+    exclude_stopped_lines: frozenset[str] = frozenset(),
+) -> tuple[PlaybillNextItemV1, ...]:
     """A daemon consumer that stopped by itself, or stopped keeping up with its work.
 
     Consumers are operational state, measured now, like mirror health: an arm
     that stopped, or a worker that stopped advancing, is invisible anywhere
     else, and automation that quietly stops is the failure it otherwise hides.
     A deliberate disarm is not a finding. Each kind names its own repair.
+
+    Lines already carrying a ``line_disabled_by_upgrade`` item are excluded when
+    their arm is merely ``stopped`` so an upgrade does not emit two competing
+    findings with the same ``line.enable`` repair.
     """
 
     return tuple(
@@ -4920,7 +4928,13 @@ def _consumer_stalled_items(healths: tuple[ConsumerHealth, ...]) -> tuple[Playbi
             ),
         )
         for health in healths
-        if health.state in {"stopped", "stalled"} and health.repair is not None
+        if health.state in {"stopped", "stalled"}
+        and health.repair is not None
+        and not (
+            health.kind == "lines"
+            and health.state == "stopped"
+            and health.consumer_id in exclude_stopped_lines
+        )
     )
 
 
@@ -7585,7 +7599,14 @@ def _queue_at(
         *_prediction_items(
             instance, evaluation_time=request.evaluation_time, access_profile=request.access_profile
         ),
-        *_consumer_stalled_items(consumer_healths),
+        *_consumer_stalled_items(
+            consumer_healths,
+            exclude_stopped_lines=frozenset(
+                item.subject_identity
+                for item in line_upgrade_items
+                if item.reason == "line_disabled_by_upgrade"
+            ),
+        ),
         *_line_attention_items(
             instance,
             evaluation_time=request.evaluation_time,
@@ -8286,13 +8307,12 @@ def _delta_of(
                 # A new row, or a kept one whose ``since`` moved: ``since`` is
                 # outside ``item_id`` (the row is the same finding), so a delta
                 # compares it to carry the row's current age to its reader.
-                *(
-                    item
-                    for item in full.items
-                    if item.item_id not in previous_ids
-                    or previous_by_id[item.item_id].since != item.since
-                ),
-                *(previous_by_id[item_id] for item_id in previous_ids - current_ids),
+                # Removed rows are reported solely in ``removed_item_ids`` and
+                # never echoed back into ``items``.
+                item
+                for item in full.items
+                if item.item_id not in previous_ids
+                or previous_by_id[item.item_id].since != item.since
             ),
             key=_item_sort_key,
         )
@@ -8456,10 +8476,7 @@ def _page_of(
         ),
     }
     if answer.removed_item_ids:
-        carried = frozenset(item.item_id for item in rows)
-        update["removed_item_ids"] = tuple(
-            item_id for item_id in answer.removed_item_ids if item_id in carried
-        )
+        update["removed_item_ids"] = answer.removed_item_ids if offset == 0 else ()
     return answer.model_copy(update=update)
 
 

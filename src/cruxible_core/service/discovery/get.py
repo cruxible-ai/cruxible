@@ -71,6 +71,8 @@ from cruxible_client.contracts.get_reads import (
     GET_CARD_PAIRS,
     GET_DETAILS_BY_KIND,
     GET_HISTORY_DEFAULT_LIMIT,
+    GET_SUBJECT_EVIDENCE_MAX_CAPTURES,
+    GET_SUBJECT_EVIDENCE_MAX_FIELDS_PER_CAPTURE,
     ByteRange,
     GetApprovalPolicyCard,
     GetAttestationEvidence,
@@ -126,8 +128,10 @@ from cruxible_client.contracts.get_reads import (
     GetRequest,
     GetResult,
     GetRevision,
+    GetSubjectCaptureEvidence,
     GetSubjectCard,
     GetSubjectClaim,
+    GetSubjectEvidence,
     GetSubjectHistory,
     GetSubjectKindCard,
     GetTriggerCard,
@@ -216,6 +220,7 @@ from cruxible_core.service.discovery.read_flags import (
 )
 from cruxible_core.service.discovery.runs import (
     procedure_run_card,
+    procedure_run_evidence,
     procedure_run_proof,
     run_ids_with_prefix,
     run_rows,
@@ -1509,11 +1514,7 @@ def _sdk_context(at: ClientCoordinate | None) -> str:
 def _detail_unsupported(
     detail: str, surface: ReadSurface, resolved: ResolvedRef, allowed: Sequence[str]
 ) -> ReadRefusalError:
-    """``cruxible.get.detail_unsupported``: the details this kind takes, and the repair.
-
-    Evidence is read per Claim: on a Subject the refusal names the Claim form,
-    whose ids the Subject's summary card lists by field.
-    """
+    """``cruxible.get.detail_unsupported``: the details this kind takes, and the repair."""
 
     kind_label = (
         "Subject field" if resolved.slot_predicate is not None else resolved.kind.replace("_", " ")
@@ -1531,10 +1532,6 @@ def _detail_unsupported(
             f"Run {_render_get(surface, whole_subject, detail)} on the whole Subject, "
             f"or {_render_get(surface, resolved.display)}"
         )
-    elif resolved.kind == "subject" and resolved.slot_predicate is None and detail == "evidence":
-        claim_form = _render_get(surface, "CLM-...", "evidence")
-        message += f". Evidence is read per Claim: {claim_form}"
-        repair_line += f"; it names each field's Claim, then {claim_form}"
     return ReadRefusalError(
         "cruxible.get.detail_unsupported",
         message,
@@ -3028,6 +3025,155 @@ def _latest_generation(
     with instance.accepted_history_reader(at=AcceptedCoordinate.from_internal(coordinate)) as h:
         latest = h.latest_member(path)
         return None if latest is None else h.generation(latest.sequence)
+
+
+def _subject_evidence(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    resolved: ResolvedRef,
+    *,
+    access: BodyAccessContext | None = None,
+    full_ids: bool = False,
+) -> GetSubjectEvidence:
+    """Capture-grouped bounded evidence across a Subject's live Claims.
+
+    Reads only this Subject's live Claim rows and their ``citation_uses`` from the
+    accepted projection (O(citations on this Subject)), prioritizes independent
+    evidence Captures ahead of ``self_source``/``legacy``, caps output at
+    ``GET_SUBJECT_EVIDENCE_MAX_CAPTURES``, and enforces C14 ``BodyRestricted``
+    withholding fail-closed before reading any Capture envelope.
+    """
+    from cruxible_client.contracts.errors import CasError
+    from cruxible_core.service.evidence.body_access import (
+        NO_RESTRICTED_ACCESS,
+        capture_access_resolver,
+    )
+
+    subject = _name(resolved.identity)
+    kind = subject.split("/", 1)[0]
+    path = resolved.path or f"subjects/{subject}.json"
+
+    claim_ids: set[str] = set()
+    grouped: dict[str, dict[str, set[str]]] = {}
+    with instance.bind_accepted_projection(coordinate) as projection:
+        accepted_predicates = _live_predicates(projection)
+        rows = projection.typed.connection.execute(
+            "SELECT c.identity, c.predicate, u.capture_digest, u.origin "
+            "FROM claims c "
+            "LEFT JOIN citation_uses u "
+            "  ON u.owner_kind = 'Claim' AND u.owner_key = c.identity "
+            "WHERE c.subject_path = ? AND c.lifecycle = 'live' "
+            "ORDER BY c.predicate, c.identity",
+            (path,),
+        ).fetchall()
+        for identity, predicate, cap_digest, origin in rows:
+            claim_id = str(identity).removeprefix("Claim:")
+            claim_ids.add(claim_id)
+            if cap_digest is None:
+                continue
+            digest = str(cap_digest)
+            bucket = grouped.setdefault(
+                digest, {"fields": set(), "claims": set(), "origins": set()}
+            )
+            bucket["fields"].add(short_field_name(str(predicate), kind, accepted_predicates))
+            bucket["claims"].add(claim_id)
+            if isinstance(origin, str) and origin:
+                bucket["origins"].add(origin)
+
+        def _pick_origin(origins: set[str]) -> Literal["independent", "self_source", "legacy"]:
+            if "independent" in origins:
+                return "independent"
+            if "self_source" in origins:
+                return "self_source"
+            return "legacy"
+
+        origin_rank = {"independent": 0, "self_source": 1, "legacy": 2}
+        ordered_digests = sorted(
+            grouped,
+            key=lambda digest: (origin_rank[_pick_origin(grouped[digest]["origins"])], digest),
+        )
+        captures_total = len(ordered_digests)
+        truncated = captures_total > GET_SUBJECT_EVIDENCE_MAX_CAPTURES
+        shown_digests = ordered_digests[:GET_SUBJECT_EVIDENCE_MAX_CAPTURES]
+
+        reader = access or NO_RESTRICTED_ACCESS
+        withheld_set, notice = capture_access_resolver(instance, coordinate).withheld(
+            shown_digests, reader
+        )
+        names = CaptureContractNames(instance, coordinate, connection=projection.typed.connection)
+        bodies = instance.body_store()
+
+        entries: list[GetSubjectCaptureEvidence] = []
+        for digest in shown_digests:
+            bucket = grouped[digest]
+            handle = digest if full_ids else capture_handle(digest)
+            fields_tuple = tuple(sorted(bucket["fields"]))[
+                :GET_SUBJECT_EVIDENCE_MAX_FIELDS_PER_CAPTURE
+            ]
+            claims_tuple = tuple(sorted(bucket["claims"]))[
+                :GET_SUBJECT_EVIDENCE_MAX_FIELDS_PER_CAPTURE
+            ]
+            if digest in withheld_set:
+                entries.append(
+                    GetSubjectCaptureEvidence(
+                        capture=handle,
+                        digest=digest,
+                        fields=fields_tuple,
+                        claims=claims_tuple,
+                        withheld=True,
+                    )
+                )
+                continue
+            contract_id: str | None = None
+            source_id: str | None = None
+            observed_at: datetime | None = None
+            byte_length: int | None = None
+            path_val: str | None = None
+            try:
+                envelope = capture_envelope(bodies, digest, access=_SERVICE_ACCESS)
+            except (CasError, OSError, ValueError):
+                envelope = None
+            if envelope is not None:
+                contract_id = names.name(envelope.capture_contract_digest, qualified=True)
+                raw_source = getattr(envelope.source, "source_identity", None)
+                if isinstance(raw_source, str) and raw_source:
+                    source_id = raw_source
+                elif envelope.producer is not None:
+                    source_id = envelope.producer.qualified
+                observed_at = envelope.observed_at
+                byte_length = envelope.commitment.byte_length
+                raw_coord = getattr(envelope.source, "coordinate", None)
+                if isinstance(raw_coord, Mapping):
+                    rel = raw_coord.get("relative_path") or raw_coord.get("path")
+                    if isinstance(rel, str) and rel:
+                        path_val = rel
+                if path_val is None:
+                    addr = getattr(envelope.source, "address", None)
+                    art_path = getattr(addr, "artifact_path", None)
+                    if isinstance(art_path, str) and art_path:
+                        path_val = art_path
+            entries.append(
+                GetSubjectCaptureEvidence(
+                    capture=handle,
+                    digest=digest,
+                    origin=_pick_origin(bucket["origins"]),
+                    contract=contract_id,
+                    source=source_id,
+                    observed_at=observed_at,
+                    byte_length=byte_length,
+                    path=path_val,
+                    fields=fields_tuple,
+                    claims=claims_tuple,
+                )
+            )
+    return GetSubjectEvidence(
+        subject=subject,
+        captures=tuple(entries),
+        captures_total=captures_total,
+        claims_total=len(claim_ids),
+        truncated=truncated,
+        withheld=notice,
+    )
 
 
 def _claim_evidence(
@@ -4623,14 +4769,32 @@ def service_playbill_get_with_path(
         elif isinstance(card, GetProcedureCard) and card.measurement_reviews:
             fields["live"] = live_view(instance, ("measurement_reviews",))
     elif request.detail == "evidence":
-        fields["evidence"] = _claim_evidence(
-            instance,
-            coordinate,
-            target,
-            evaluation_time=evaluation_time,
-            access=access,
-            include_citation_id=extended,
-        )
+        if target.kind == "procedure_run":
+            fields["evidence"] = procedure_run_evidence(
+                instance,
+                coordinate,
+                target.identity,
+                access=access,
+                full_ids=request.full_ids,
+            )
+            fields["live"] = live_view(instance, ("evidence",))
+        elif target.kind == "subject" and target.slot_predicate is None:
+            fields["evidence"] = _subject_evidence(
+                instance,
+                coordinate,
+                target,
+                access=access,
+                full_ids=request.full_ids,
+            )
+        else:
+            fields["evidence"] = _claim_evidence(
+                instance,
+                coordinate,
+                target,
+                evaluation_time=evaluation_time,
+                access=access,
+                include_citation_id=extended,
+            )
     elif request.detail == "why":
         fields["why"] = _why(
             instance, coordinate, target, evaluation_time=evaluation_time, access=access

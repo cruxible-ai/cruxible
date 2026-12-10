@@ -27,6 +27,7 @@ if TYPE_CHECKING:
         ref,
     )
     from cruxible_client.authoring.sdk import Cruxible
+    from cruxible_client.authoring.sdk_types import RunSourceCapture
     from cruxible_client.authoring.tx import Tx, TxReceipt, TxRefusalError, TxStatus
     from cruxible_client.contracts.gate_outcome import GateOutcome
     from cruxible_client.contracts.write import SnapshotEvidence
@@ -40,6 +41,7 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
     "Field": ("cruxible_client.authoring.schema", "Field"),
     "GateOutcome": ("cruxible_client.contracts.gate_outcome", "GateOutcome"),
     "Ref": ("cruxible_client.authoring.schema", "Ref"),
+    "RunSourceCapture": ("cruxible_client.authoring.sdk_types", "RunSourceCapture"),
     "SchemaDefinitionError": ("cruxible_client.authoring.schema", "SchemaDefinitionError"),
     "SnapshotEvidence": ("cruxible_client.contracts.write", "SnapshotEvidence"),
     "Subject": ("cruxible_client.authoring.schema", "Subject"),
@@ -61,6 +63,7 @@ __all__ = [
     "Field",
     "GateOutcome",
     "Ref",
+    "RunSourceCapture",
     "SchemaDefinitionError",
     "SnapshotEvidence",
     "Subject",

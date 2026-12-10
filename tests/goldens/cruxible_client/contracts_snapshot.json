@@ -11261,7 +11261,7 @@
           },
           "MandateScopeAuthoring": {
             "additionalProperties": false,
-            "description": "One ClaimType a settle grant covers, named by predicate; lowering pins its digest.\n\n``changes`` lists, per change kind, the evidence bases that settle\n(``{create: {basis: [extracted]}, retire: {basis: [absence]}}``); ``value``\nlimits an enum or bool ClaimType's moves (``{from: [...], to: [...]}``).",
+            "description": "One ClaimType a settle grant covers, named by predicate; lowering pins its digest.\n\n``changes`` lists, per change kind, the evidence bases that settle\n(``{create: {basis: [extracted]}, retire: {basis: [absence]}}``); ``value``\nlimits an enum or bool ClaimType's moves (``{from: [...], to: [...]}``).\nAccepts ``binds`` as an alias for ``binding_subject_role`` and strips an\noptional ``ClaimType:`` prefix on ``claim_type`` so read-card ``MandateScope``\nentries round-trip cleanly into authoring payloads.",
             "properties": {
               "binding_subject_role": {
                 "default": "subject",
@@ -51605,7 +51605,6 @@
               "state": {
                 "enum": [
                   "active",
-                  "expiring",
                   "expired",
                   "not_yet_valid",
                   "suspended",

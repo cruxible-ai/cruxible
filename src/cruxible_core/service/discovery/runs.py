@@ -22,6 +22,7 @@ from cruxible_client.contracts import ProcedureRunState
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.capture_reads import BodyRestricted
 from cruxible_client.contracts.errors import CasError
+from cruxible_client.contracts.get_reads import GetRunEvidence, GetRunSourceCapture
 from cruxible_client.contracts.operational_reads import (
     OPERATIONAL_CARD_LIST_LIMIT,
     RUN_CARD_LIST_MEMBERS_MAX,
@@ -534,6 +535,178 @@ def procedure_run_card(
         completeness=completeness,
         withheld=withheld,
         next=tuple(next_steps),
+    )
+
+
+def procedure_run_evidence(
+    instance: PlaybillInstance,
+    coordinate: Any,
+    run_id: str,
+    *,
+    access: BodyAccessContext | None = None,
+    full_ids: bool = False,
+) -> GetRunEvidence:
+    """Bounded consumed-capture provenance for one ProcedureRun (``detail="evidence"``).
+
+    Reuses ``run_consumed_captures`` and ``source_capture_association_groups`` from
+    ``attempt_finalized`` without materializing the full run proof envelope, and enforces
+    C14 ``BodyRestricted`` withholding per Capture.
+    """
+    from cruxible_client.contracts.write import capture_handle
+    from cruxible_core.procedures.terminal_payloads import (
+        TerminalPayloadError,
+        join_source_capture_associations,
+    )
+    from cruxible_core.service.discovery.contract_names import CaptureContractNames
+    from cruxible_core.service.evidence.body_access import (
+        NO_RESTRICTED_ACCESS,
+        capture_access_resolver,
+    )
+    from cruxible_core.storage.capture_metadata import capture_envelope
+
+    journal = procedure_run_journal(instance)
+    locators = (
+        ()
+        if journal is None
+        else journal.index.run_locators(procedure_run_stream(instance), limit=1, run_id=run_id)[0]
+    )
+    if not locators:
+        raise ProcedureRunNotFoundForRead(run_id)
+    (locator,) = locators
+    admission_payload = run_payload(instance, locator.admission_payload_digest)
+    if isinstance(admission_payload, UnavailablePayload):
+        procedure_id = "unavailable"
+    else:
+        admission = parse_admission_payload(admission_payload)
+        procedure_id = admission.admission.procedure_identity.qualified
+
+    consumed_digests, known = run_consumed_captures(instance, run_id)
+    assoc_by_digest: dict[str, list[str]] = {}
+    bodies = instance.body_store()
+    if locator.final_payload_digest is not None:
+        final_payload = run_payload(instance, locator.final_payload_digest)
+        if isinstance(final_payload, UnavailablePayload):
+            known = False
+        else:
+            try:
+                joined = join_source_capture_associations(
+                    final_payload,
+                    lambda body: bytes(bodies.read(body, access=_ACCESS)),
+                )
+            except (CasError, OSError, ValueError, TerminalPayloadError):
+                known = False
+                joined = []
+            for item in joined:
+                cap_digest = str(item.get("capture_digest", ""))
+                if not cap_digest:
+                    continue
+                occ = str(item.get("occurrence_path", ""))
+                fld = str(item.get("field", ""))
+                label = f"{occ}:{fld}" if occ and fld else (fld or occ)
+                if label:
+                    assoc_by_digest.setdefault(cap_digest, []).append(label)
+
+    all_digests = tuple(sorted({*consumed_digests, *assoc_by_digest.keys()}))
+    reader = access or NO_RESTRICTED_ACCESS
+    withheld_set, notice = capture_access_resolver(instance, coordinate).withheld(
+        all_digests, reader
+    )
+    if not known and notice is None and not reader.can_read_restricted:
+        notice = BodyRestricted(provenance_unavailable=True)
+
+    service_access = BodyAccessContext(
+        principal_id="playbill-run-evidence",
+        can_read_body=True,
+        can_read_restricted=True,
+    )
+    # Single-file workspace.file reads record relative_path on source_read receipts rather
+    # than inside envelope.source.coordinate (glob reads populate coordinate["relative_path"]).
+    source_read_paths: dict[tuple[str, str], str] = {}
+    assert journal is not None
+    for stored in journal.index.select(
+        procedure_run_stream(instance), run_id=run_id, event_kind="source_read", limit=256
+    ):
+        sr_payload = run_payload(instance, stored.record.payload_digest)
+        if not isinstance(sr_payload, Mapping):
+            continue
+        receipt = sr_payload.get("receipt")
+        if not isinstance(receipt, Mapping):
+            continue
+        sr_source = receipt.get("logical_source")
+        sr_bytes = receipt.get("bytes_digest")
+        sr_path = receipt.get("relative_path")
+        if (
+            isinstance(sr_source, str)
+            and isinstance(sr_bytes, str)
+            and isinstance(sr_path, str)
+            and sr_path
+        ):
+            source_read_paths.setdefault((sr_source, sr_bytes), sr_path)
+
+    names = CaptureContractNames(instance, coordinate)
+    rows: list[GetRunSourceCapture] = []
+    for digest in all_digests:
+        handle = digest if full_ids else capture_handle(digest)
+        field_labels = tuple(sorted(set(assoc_by_digest.get(digest, ()))))
+        if digest in withheld_set:
+            rows.append(
+                GetRunSourceCapture(
+                    capture=handle,
+                    digest=digest,
+                    fields=field_labels,
+                    withheld=True,
+                )
+            )
+            continue
+        contract_id: str | None = None
+        grade: Literal["observed", "derived"] | None = None
+        source_id: str | None = None
+        observed_at: datetime | None = None
+        byte_length: int | None = None
+        path_val: str | None = None
+        try:
+            envelope = capture_envelope(bodies, digest, access=service_access)
+        except (CasError, OSError, ValueError):
+            envelope = None
+        if envelope is not None:
+            version = names.version_of(envelope.capture_contract_digest)
+            if version is not None:
+                contract_id = version.contract.identity.qualified
+                raw_grade = getattr(version.contract, "epistemic_grade", None)
+                if raw_grade in ("observed", "derived"):
+                    grade = raw_grade
+            raw_source = getattr(envelope.source, "source_identity", None)
+            if isinstance(raw_source, str) and raw_source:
+                source_id = raw_source
+            elif envelope.producer is not None:
+                source_id = envelope.producer.qualified
+            observed_at = envelope.observed_at
+            byte_length = envelope.commitment.byte_length
+            raw_coord = getattr(envelope.source, "coordinate", None)
+            if isinstance(raw_coord, Mapping):
+                rel = raw_coord.get("relative_path") or raw_coord.get("path")
+                if isinstance(rel, str) and rel:
+                    path_val = rel
+            if path_val is None and source_id is not None:
+                path_val = source_read_paths.get((source_id, envelope.commitment.digest))
+        rows.append(
+            GetRunSourceCapture(
+                capture=handle,
+                digest=digest,
+                contract=contract_id,
+                grade=grade,
+                source=source_id,
+                observed_at=observed_at,
+                byte_length=byte_length,
+                path=path_val,
+                fields=field_labels,
+            )
+        )
+    return GetRunEvidence(
+        run=run_id,
+        procedure=procedure_id,
+        captures=tuple(rows),
+        withheld=notice,
     )
 
 
@@ -1275,6 +1448,7 @@ __all__ = [
     "ProcedureRunNotFoundForRead",
     "final_status",
     "procedure_run_card",
+    "procedure_run_evidence",
     "procedure_run_journal",
     "procedure_run_proof",
     "procedure_run_status",
