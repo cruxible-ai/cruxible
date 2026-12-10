@@ -2170,3 +2170,191 @@ def test_pipeline_workspace_glob_and_optional_file_on_a_line(
     assert (
         cx.get("scan.report/summary").claims("scan.report.files")[0].value == "a.txt,b.txt:present"
     )
+
+
+@pytest.mark.parametrize("installer_http", [True], indirect=True)
+def test_pipeline_deduplicated_holds_settle_cleanly_while_new_and_unrouted_holds_wake(
+    publisher: tuple[Any, CruxibleClient, str, Any, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end 0.7.2 regression: routed ongoing holds settle after dedup; new/unrouted wake."""
+    from cruxible_client import Cruxible
+    from cruxible_client.advanced import CaptureContractInputRecord, LineFindings
+    from cruxible_core.runtime import host_api
+    from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
+
+    http, client, instance_id, reviewer, runtime = publisher
+    workspace = tmp_path / "inputs"
+    workspace.mkdir()
+    host_api.attach_workspace(instance_id, str(workspace))
+    operator = get_playbill_manager().provider_runtime_operator()
+    monkeypatch.setattr(
+        operator,
+        "config",
+        operator.config.model_copy(update={"workspace_allowed_roots": (str(workspace.resolve()),)}),
+    )
+    cx = Cruxible._from_client(client, instance_id=instance_id, workspace=workspace)
+    for pending in client.list_proposals(instance_id, status="open").entries:
+        _approve_and_activate(http, instance_id, reviewer, pending.proposal_id)
+
+    vocab = cx.change_set(rationale="Track routine ticks and holds")
+    vocab.field("scan.tick", "slug", "string", key=True)
+    vocab.capture_contract(
+        CaptureContractInputRecord(name="scan.tick_state", shape="http_response", grade="observed")
+    )
+    vocab.field(
+        "scan.tick",
+        "digest",
+        "string",
+        default_role="observation",
+        evidence=("scan.tick_state",),
+    )
+    vocab.subject_kind(name="scan.tick")
+    proposal = vocab.submit(accept="never").proposal_id
+    assert proposal
+    _approve_and_activate(http, instance_id, reviewer, proposal)
+
+    pipe = cx.pipeline(
+        "scan.routine",
+        inputs=[
+            cx.files_input("holds", glob="hold-*.txt"),
+            cx.file_input(
+                "state",
+                capture_contract="scan.tick_state",
+                logical_source="scan.tick_state",
+                path="state.txt",
+            ),
+        ],
+        outputs=cx.target("scan.tick", fields=["digest"]),
+    )
+    proposal = pipe.submit(accept="never").proposal_id
+    assert proposal
+    _approve_and_activate(http, instance_id, reviewer, proposal)
+
+    reducer = tmp_path / "routine.py"
+    reducer.write_text(
+        "def routine(holds, state):\n"
+        "    hold_rows = [\n"
+        "        {'target': view.coordinate['relative_path'], 'reason': view.text.strip()}\n"
+        "        for view in holds\n"
+        "    ]\n"
+        "    rows = [{'slug': 'current', 'digest': state.text.strip()}]\n"
+        "    return {'holds': hold_rows, 'tick': rows}\n"
+    )
+    # Local pipe.test dry-run always returns review_required when holds are present.
+    _, test_gate = pipe.test(
+        lambda holds, state: {
+            "holds": [{"target": "hold-1.txt", "reason": "expired"}],
+            "tick": [{"slug": "current", "digest": "t1"}],
+        },
+        holds=[],
+        state="t1",
+    )
+    assert (test_gate.status, test_gate.cause) == ("review_required", "attention_required")
+
+    installation = pipe.publish_provider(reducer, runtime_wheel=runtime).install
+    assert installation.proposal_id
+    _approve_and_activate(http, instance_id, reviewer, installation.proposal_id)
+
+    # Default pipeline Line routes item_held to the Line inbox.
+    proposal = (
+        pipe.bind_line(max_authority="settle", mandate="settle", allow_create=True)
+        .submit(accept="never")
+        .proposal_id
+    )
+    assert proposal
+    _approve_and_activate(http, instance_id, reviewer, proposal)
+
+    # Run 1: first sighting of hold-1 -> inbox_new == 1, needs_attention == True.
+    (workspace / "hold-1.txt").write_text("expired")
+    (workspace / "state.txt").write_text("tick-1")
+    run1 = cx.line("scan.routine").run()
+    assert run1.succeeded, str(run1.outcome.terminal)
+    assert run1.outcome.counts is not None
+    assert (
+        run1.outcome.counts.held,
+        run1.outcome.counts.inbox,
+        run1.outcome.counts.inbox_new,
+        run1.outcome.counts.needs_attention,
+    ) == (1, 1, 1, True)
+    assert run1.gate_outcome is not None
+    assert (run1.gate_outcome.status, run1.gate_outcome.cause) == (
+        "review_required",
+        "attention_required",
+    )
+    assert any(item.reason == "line_inbox_unread" for item in cx.next().items)
+
+    # Operator links the inbox item to the Subject, clearing unread attention.
+    (entry1,) = cx.inbox().list(status="unread").rows
+    assert cx.inbox().link(entry1.item_id, subject="scan.tick/current").recorded
+    assert not cx.inbox().list(status="unread").rows
+    assert not any(item.reason == "line_inbox_unread" for item in cx.next().items)
+
+    # Run 2: routine tick emits the same ongoing hold alongside a clean settled update ->
+    # held == 1, inbox_new == 0, needs_attention == False, gate_outcome.status == "settled".
+    (workspace / "state.txt").write_text("tick-2")
+    run2 = cx.line("scan.routine").run()
+    assert run2.succeeded, str(run2.outcome.terminal)
+    assert run2.outcome.counts is not None
+    assert (
+        run2.outcome.counts.held,
+        run2.outcome.counts.inbox,
+        run2.outcome.counts.inbox_new,
+        run2.outcome.counts.needs_attention,
+    ) == (1, 0, 0, False)
+    assert run2.gate_outcome is not None
+    assert (run2.gate_outcome.status, run2.gate_outcome.cause) == ("settled", "settled")
+    assert run2.gate_outcome.written_coordinate is not None
+    assert cx.get("scan.tick/current").claims("scan.tick.digest")[0].value == "tick-2"
+    assert cx.inbox().get(entry1.item_id).item.status == "linked"
+
+    # Run 3: brand-new hold-2 emitted alongside ongoing hold-1 -> inbox_new == 1, wakes operator.
+    (workspace / "hold-2.txt").write_text("drifted")
+    (workspace / "state.txt").write_text("tick-3")
+    run3 = cx.line("scan.routine").run()
+    assert run3.succeeded, str(run3.outcome.terminal)
+    assert run3.outcome.counts is not None
+    assert (
+        run3.outcome.counts.held,
+        run3.outcome.counts.inbox,
+        run3.outcome.counts.inbox_new,
+        run3.outcome.counts.needs_attention,
+    ) == (2, 1, 1, True)
+    assert run3.gate_outcome is not None
+    assert (run3.gate_outcome.status, run3.gate_outcome.cause) == (
+        "review_required",
+        "attention_required",
+    )
+    (entry2,) = cx.inbox().list(status="unread").rows
+    assert cx.inbox_ack(entry2.item_id).recorded
+
+    # Unrouted Line: explicit LineFindings(inbox=()) must fail closed on holds.
+    unrouted_proposal = (
+        pipe.bind_line(
+            "scan.routine_unrouted",
+            max_authority="settle",
+            mandate="settle",
+            allow_create=True,
+            findings=LineFindings(inbox=()),
+        )
+        .submit(accept="never")
+        .proposal_id
+    )
+    assert unrouted_proposal
+    _approve_and_activate(http, instance_id, reviewer, unrouted_proposal)
+    (workspace / "state.txt").write_text("tick-4")
+    run_unrouted = cx.line("scan.routine_unrouted").run()
+    assert run_unrouted.succeeded, str(run_unrouted.outcome.terminal)
+    assert run_unrouted.outcome.counts is not None
+    assert (
+        run_unrouted.outcome.counts.held,
+        run_unrouted.outcome.counts.inbox,
+        run_unrouted.outcome.counts.inbox_new,
+        run_unrouted.outcome.counts.needs_attention,
+    ) == (2, 0, 0, True)
+    assert run_unrouted.gate_outcome is not None
+    assert (run_unrouted.gate_outcome.status, run_unrouted.gate_outcome.cause) == (
+        "review_required",
+        "attention_required",
+    )

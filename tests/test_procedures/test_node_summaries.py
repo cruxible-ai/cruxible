@@ -29,6 +29,7 @@ from cruxible_client.contracts.procedures.node_summary import (
     ReadRunSummary,
     ReobservationRefusalReason,
     RepeatRunSummary,
+    RunCounts,
     TransformRunSummary,
     run_counts,
 )
@@ -568,3 +569,181 @@ def test_union_fan_in_is_matched_in_constant_time_per_input(
     assert (merged.rows_in, merged.rows_out) == (2 * fan_in, 2 * fan_in)
     # Each input is looked at once (to build the identity set), not once per resolution.
     assert _CountingInputs.seen == fan_in
+
+
+def test_run_counts_deduplicated_routed_holds_do_not_require_attention() -> None:
+    """Routed item_held findings deduped by the Line inbox do not force needs_attention."""
+    from pydantic import ValidationError
+
+    from cruxible_client.contracts.gate_outcome import gate_outcome_for_procedure_run
+
+    held_settled = ClaimsRunSummary(
+        written=1,
+        revised=0,
+        inverse_written=0,
+        subjects_created=0,
+        re_observed=0,
+        no_op=0,
+        retired=0,
+        surfaced=0,
+        downgraded=0,
+        skipped={"item_held": 2},
+        delivery="settled",
+    )
+
+    # First sighting of routed holds creates new inbox items -> needs attention.
+    first = run_counts([held_settled], inbox=2, inbox_new=2, holds_routed=True)
+    assert (first.held, first.inbox, first.inbox_new, first.inbox_seen_again) == (2, 2, 2, 0)
+    assert first.needs_attention is True
+
+    # Routine tick: routed holds deduplicated by only_if_new=True -> no new work.
+    deduped = run_counts([held_settled], inbox=0, inbox_new=0, holds_routed=True)
+    assert (deduped.held, deduped.inbox, deduped.inbox_new, deduped.inbox_seen_again) == (
+        2,
+        0,
+        0,
+        0,
+    )
+    assert deduped.needs_attention is False
+
+    # Mixed tick: one recurring hold and one brand-new hold -> wakes operator.
+    mixed = run_counts([held_settled], inbox=1, inbox_new=1, holds_routed=True)
+    assert (mixed.held, mixed.inbox, mixed.inbox_new, mixed.inbox_seen_again) == (2, 1, 1, 0)
+    assert mixed.needs_attention is True
+
+    # Unreadable inbox fails closed even when holds were routed.
+    unreadable = run_counts([held_settled], inbox=None, holds_routed=True)
+    assert (unreadable.held, unreadable.inbox, unreadable.inbox_new) == (2, None, None)
+    assert unreadable.needs_attention is True
+
+    # Unknown inbox split with posts fails closed.
+    unknown_split = run_counts([held_settled], inbox=1, inbox_new=None, holds_routed=True)
+    assert unknown_split.needs_attention is True
+
+    # Cap-truncated routed hold fails closed via inbox_unposted.
+    truncated = run_counts(
+        [held_settled], inbox=0, inbox_new=0, holds_routed=True, inbox_unposted=1
+    )
+    assert truncated.inbox_unposted == 1
+    assert truncated.needs_attention is True
+
+    # Unrouted holds (default holds_routed=False, e.g. LineFindings(inbox=()) or direct run)
+    # fail closed even when inbox=0 or when an unrelated post_inbox terminal only re-sighted items.
+    unrouted_default = run_counts([held_settled])
+    assert (unrouted_default.held, unrouted_default.inbox, unrouted_default.inbox_new) == (2, 0, 0)
+    assert unrouted_default.needs_attention is True
+
+    post_summary = EgressRunSummary(kind="post_inbox", emitted=3)
+    unrouted_with_post_inbox = run_counts(
+        [post_summary, held_settled], inbox=3, inbox_new=0, holds_routed=False
+    )
+    assert unrouted_with_post_inbox.needs_attention is True
+    routed_with_post_inbox = run_counts(
+        [post_summary, held_settled], inbox=3, inbox_new=0, holds_routed=True
+    )
+    assert routed_with_post_inbox.needs_attention is False
+
+    # RunCounts validation accepts both routed-deduped (False) and unrouted/legacy (True)
+    # when held > 0 and all other attention triggers are clear, while keeping every other
+    # invariant strict.
+    assert RunCounts.model_validate(deduped.model_dump(mode="json")).needs_attention is False
+    assert (
+        RunCounts.model_validate(unrouted_default.model_dump(mode="json")).needs_attention is True
+    )
+    for invalid in (
+        {"complete": True, "held": 2, "inbox": None, "needs_attention": False},
+        {
+            "complete": True,
+            "held": 2,
+            "inbox": 1,
+            "inbox_new": 1,
+            "inbox_seen_again": 0,
+            "needs_attention": False,
+        },
+        {
+            "complete": True,
+            "held": 2,
+            "inbox": 0,
+            "inbox_new": 0,
+            "inbox_seen_again": 0,
+            "inbox_unposted": 1,
+            "needs_attention": False,
+        },
+        {
+            "complete": True,
+            "held": 2,
+            "refused": 1,
+            "inbox": 0,
+            "inbox_new": 0,
+            "inbox_seen_again": 0,
+            "needs_attention": False,
+        },
+        {
+            "complete": False,
+            "held": 2,
+            "inbox": 0,
+            "inbox_new": 0,
+            "inbox_seen_again": 0,
+            "needs_attention": False,
+        },
+        {
+            "complete": True,
+            "held": 0,
+            "inbox": 0,
+            "inbox_new": 0,
+            "inbox_seen_again": 0,
+            "needs_attention": True,
+        },
+    ):
+        with pytest.raises(ValidationError):
+            RunCounts.model_validate(invalid)
+
+    # GateOutcome translates deduped routed holds cleanly into settled / no_changes,
+    # and new or unrouted holds into review_required (attention_required).
+    settled_egress = (
+        SimpleNamespace(
+            verdict="delivered",
+            settle_outcome="settled",
+            accepted_git_oid="a" * 40,
+            proposal_id=None,
+            line_open_proposal=None,
+            fallback_reason=None,
+            target_paths=(),
+            outside_scope=(),
+        ),
+    )
+    settled_gate = gate_outcome_for_procedure_run(
+        SimpleNamespace(
+            status="succeeded",
+            counts=deduped,
+            terminal_egress=settled_egress,
+            terminal=None,
+            withheld=None,
+        )
+    )
+    assert settled_gate is not None
+    assert (settled_gate.status, settled_gate.cause) == ("settled", "settled")
+
+    no_changes_gate = gate_outcome_for_procedure_run(
+        SimpleNamespace(
+            status="succeeded",
+            counts=deduped,
+            terminal_egress=(),
+            terminal=None,
+            withheld=None,
+        )
+    )
+    assert no_changes_gate is not None
+    assert (no_changes_gate.status, no_changes_gate.cause) == ("no_changes", "no_changes")
+
+    review_gate = gate_outcome_for_procedure_run(
+        SimpleNamespace(
+            status="succeeded",
+            counts=first,
+            terminal_egress=settled_egress,
+            terminal=None,
+            withheld=None,
+        )
+    )
+    assert review_gate is not None
+    assert (review_gate.status, review_gate.cause) == ("review_required", "attention_required")

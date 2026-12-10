@@ -86,6 +86,7 @@ from cruxible_client.contracts.procedures.line_specs import (
     line_identity_digest,
     line_requested_rung,
     line_spec_digest,
+    line_spec_path,
     parse_line_spec,
 )
 from cruxible_client.contracts.procedures.models import (
@@ -101,6 +102,7 @@ from cruxible_client.contracts.procedures.models import (
 )
 from cruxible_client.contracts.procedures.node_summary import (
     NODE_RUN_SUMMARY_ADAPTER,
+    ClaimsRunSummary,
     RunCounts,
     run_counts,
 )
@@ -2437,7 +2439,7 @@ def _fold_terminal_egress(
         claims_diagnostics_inbox_truncation=(
             InboxPostTruncation.model_validate(payload["claims_diagnostics_inbox_truncation"])
             if isinstance(payload.get("claims_diagnostics_inbox_truncation"), dict)
-            else None
+            else (None if current is None else current.claims_diagnostics_inbox_truncation)
         ),
     )
 
@@ -3247,6 +3249,22 @@ def _state_from_records(
         )
         else (0, 0)
     )
+    has_held = any(
+        isinstance(node.summary, ClaimsRunSummary) and node.summary.skipped.get("item_held", 0) > 0
+        for node in nodes
+    )
+    holds_routed = (
+        _line_routes_item_held(instance, admission) if status != "running" and has_held else False
+    )
+    diagnostics_unposted = sum(
+        max(
+            item.claims_diagnostics_inbox_truncation.selected
+            - item.claims_diagnostics_inbox_truncation.posted,
+            0,
+        )
+        for item in terminal_egress.values()
+        if item.claims_diagnostics_inbox_truncation is not None
+    )
     return ProcedureRunStateV2(
         counts=(
             None
@@ -3257,6 +3275,8 @@ def _state_from_records(
                 completeness=completeness,
                 inbox=inbox,
                 inbox_new=inbox_new,
+                holds_routed=holds_routed,
+                inbox_unposted=diagnostics_unposted,
             )
         ),
         run_id=run_id,
@@ -3450,6 +3470,67 @@ def _run_may_have_posted(
         or any(item.kind == "post_inbox" for item in terminal_egress)
         or getattr(terminal, "code", None) in _POST_WINDOW_TERMINAL_CODES
     )
+
+
+_LINE_HOLDS_ROUTED: OrderedDict[str, bool] = OrderedDict()
+_LINE_HOLDS_ROUTED_CAPACITY = 4096
+
+
+def _line_routes_item_held(
+    instance: PlaybillInstance,
+    admission: ProcedureRunAdmission,
+) -> bool:
+    """Whether this run's accepted LineSpec routes ``item_held`` to the Line inbox.
+
+    Direct runs (``invocation_origin != "line"``) and nested child runs
+    (``parent_binding is not None``, whose inbox sink uses empty default
+    ``LineFindings()``) never route ``item_held`` findings. Any missing,
+    unreadable, or mismatched LineSpec fails closed (returns ``False``).
+    Cached by the immutable ``line_spec_digest`` so repeated ticks pay O(1).
+    """
+
+    if (
+        admission.invocation_origin != "line"
+        or admission.parent_binding is not None
+        or admission.line_identity is None
+        or admission.line_spec_digest is None
+    ):
+        return False
+    digest = admission.line_spec_digest
+    cached = _LINE_HOLDS_ROUTED.get(digest)
+    if cached is not None:
+        _LINE_HOLDS_ROUTED.move_to_end(digest)
+        return cached
+    path = line_spec_path(admission.line_identity.name)
+    raw: bytes | None = None
+    try:
+        raw = instance.blob_at(admission.bound_coordinate.git_oid, path)
+    except Exception:
+        raw = None
+    if raw is None:
+        try:
+            with instance.accepted_history_reader(at=admission.bound_coordinate) as history:
+                location = history.artifact(digest, identity=admission.line_identity.qualified)
+                if location is not None:
+                    generation = history.generation(location.occurrence_sequence)
+                    path = location.path
+                    raw = instance.blob_at(generation.git_oid, path)
+        except Exception:
+            return False
+    if raw is None:
+        return False
+    try:
+        line = parse_line_spec(raw, path=path)
+    except Exception:
+        return False
+    if line.identity != admission.line_identity or line_spec_digest(line).tagged != digest:
+        return False
+    routed = "item_held" in line.findings.inbox
+    _LINE_HOLDS_ROUTED[digest] = routed
+    _LINE_HOLDS_ROUTED.move_to_end(digest)
+    while len(_LINE_HOLDS_ROUTED) > _LINE_HOLDS_ROUTED_CAPACITY:
+        _LINE_HOLDS_ROUTED.popitem(last=False)
+    return routed
 
 
 def _run_inbox_postings(instance: PlaybillInstance, run_id: str) -> tuple[int | None, int | None]:
