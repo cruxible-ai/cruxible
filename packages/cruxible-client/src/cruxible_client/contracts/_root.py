@@ -1991,8 +1991,8 @@ class NextResult(BaseModel):
         if self.next_cursor is not None and len(self.items) == self.total_items:
             raise ValueError("a next answer carried whole has no further page")
         carried_ids = {item.item_id for item in self.items}
-        if not set(self.removed_item_ids).issubset(carried_ids):
-            raise ValueError("removed next item IDs must name carried delta rows")
+        if set(self.removed_item_ids) & carried_ids:
+            raise ValueError("removed next item IDs must not appear in carried delta items")
         return self
 
 

@@ -75,8 +75,8 @@ in the same proposal; existing compatible `CaptureContract`s are reused intact.
 ### 1. Write a plain reducer, test locally, and stage the pipeline
 
 A pipeline reducer is a plain synchronous Python function (no `@derive`
-decorator). Each `CaptureView` parameter reads `.json()` / `.text()` /
-`.raw_bytes()`, each `state_input(model=..., field=...)` receives a Claim view
+decorator). Each `CaptureView` parameter reads `.json()` / `.text` /
+`.raw_bytes`, each `state_input(model=..., field=...)` receives a Claim view
 dict containing `"subject"` and `"value"` (or a list of rows for `query=`), and
 the return value is a list of plain wire dicts (single-target) or a dict keyed
 by the output `TypedDict` fields (multi-target). Keep `.cruxible/schema.py`

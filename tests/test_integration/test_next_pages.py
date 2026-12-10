@@ -209,15 +209,21 @@ def test_a_delta_pages_its_changed_rows_under_the_whole_queue_digest(
     )
     pages = _pages(instance, limit=2, since_result_digest=before.result_digest)
 
-    assert delta.delta_since == before.result_digest and delta.total_items == 5
+    # 3 newly added items in items[] (removed items are excluded from items[] and kept only in
+    # removed_item_ids on page 1).
+    assert delta.delta_since == before.result_digest and delta.total_items == 3
     assert len(delta.removed_item_ids) == 2
+    assert not (set(delta.removed_item_ids) & {item.item_id for item in delta.items})
     assert tuple(item for page in pages for item in page.items) == delta.items
     assert {page.result_digest for page in pages} == {delta.result_digest}
     assert {page.delta_since for page in pages} == {before.result_digest}
-    assert {page.total_items for page in pages} == {5}
-    # Each page names only the removals it carries; together they are all of them.
+    assert {page.total_items for page in pages} == {3}
+    # Removed item IDs are carried on the first page only and never overlap with items[].
+    assert pages[0].removed_item_ids == delta.removed_item_ids
+    for page in pages[1:]:
+        assert page.removed_item_ids == ()
     for page in pages:
-        assert set(page.removed_item_ids) <= {item.item_id for item in page.items}
+        assert not (set(page.removed_item_ids) & {item.item_id for item in page.items})
     removed = [item_id for page in pages for item_id in page.removed_item_ids]
     assert sorted(removed) == sorted(delta.removed_item_ids)
 

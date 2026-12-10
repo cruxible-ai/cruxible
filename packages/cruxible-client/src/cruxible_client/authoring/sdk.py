@@ -4256,7 +4256,7 @@ class Cruxible:
         """Open retained evidence at this SDK coordinate, without refetching it.
 
         ``capture`` is a digest, a ``CAP-<12+ hex>`` handle or a ``CaptureRef``. Next:
-        ``view.text()`` or ``view.json()`` for the material, or pass ``view.ref`` as
+        ``view.text`` or ``view.json()`` for the material, or pass ``view.ref`` as
         ``supported_by=``.
         """
         if isinstance(capture, CaptureRef):
@@ -6824,25 +6824,53 @@ class Cruxible:
 
         return self._client.kit_status(self._instance_id)
 
+    if TYPE_CHECKING:
+
+        @overload
+        def list(
+            self,
+            model: type[SubjectT],
+            *,
+            where: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+            limit: int = 100,
+            at: AcceptedCoordinate | GetCoordinate | str | None = None,
+            include_retired: bool = False,
+            **filters: Any,
+        ) -> builtins.list[SubjectT]: ...
+
+        @overload
+        def list(
+            self,
+            model: str,
+            *,
+            where: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+            limit: int = 100,
+            at: AcceptedCoordinate | GetCoordinate | str | None = None,
+            include_retired: bool = False,
+            **filters: Any,
+        ) -> builtins.list[dict[str, Any]]: ...
+
     def list(
         self,
-        model: type[SubjectT],
+        model: type[SubjectT] | str,
         *,
         where: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
         limit: int = 100,
         at: AcceptedCoordinate | GetCoordinate | str | None = None,
         include_retired: bool = False,
         **filters: Any,
-    ) -> list[SubjectT]:
-        """List typed ``Subject`` records with plain field values and opt-in provenance.
+    ) -> builtins.list[SubjectT] | builtins.list[dict[str, Any]]:
+        """List Subjects by ``Subject`` model class or string kind name with all live fields.
 
-        Pass equality filters directly as keyword arguments (for example
-        ``cx.list(Decision, status="active")``) or via ``where=``.
-        Next: access fields directly (for example ``item.status``) or call
-        ``item.proof(field)`` for claim provenance.
+        Pass a ``Subject`` subclass (``cx.list(Decision, status="active")``) to receive
+        typed model instances, or a string kind name (``cx.list("my.decision", limit=500)``)
+        to receive hydrated ``dict[str, Any]`` rows. Auto-paginates up to ``limit``
+        (capped at 5000) and hydrates all live fields via batched claim reads.
+
+        Next: inspect one Subject with ``cx.get(ref)`` or update it in ``cx.tx(...)``.
         """
 
-        from cruxible_client.authoring.tx import list_subjects
+        from cruxible_client.authoring.tx import list_kind_rows, list_subjects
 
         merged_where: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = where
         if filters:
@@ -6855,6 +6883,15 @@ class Cruxible:
                     *where,
                     *({"field": key, "eq": val} for key, val in filters.items()),
                 ]
+        if isinstance(model, str):
+            return list_kind_rows(
+                self,
+                model,
+                where=merged_where,
+                limit=limit,
+                at=at,
+                include_retired=include_retired,
+            )
         return list_subjects(
             self,
             model,
@@ -7152,6 +7189,9 @@ class Cruxible:
         By default omits derived output Captures (``grade="derived"``) so callers get
         primary observed inputs (plus any withheld entries); pass ``include_derived=True``
         to include derived Captures too.
+
+        Next: read a Capture's bytes with ``cx.capture(item.digest)`` or inspect it via
+        ``cx.get(item.capture)``.
         """
         from cruxible_client.contracts.get_reads import GetRunEvidence
 

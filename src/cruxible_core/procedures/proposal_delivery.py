@@ -572,6 +572,7 @@ def _claim_members(
             else "evidence",
             derivation=item.derivation,
             revises=item.predecessor,
+            based_on=() if item.predecessor is not None else None,
             dependency_drafts=dependency_drafts,
         )
         member = resolve(canonical_authored_claims(member, read))
@@ -2681,12 +2682,29 @@ class ProposalTerminalEgressSink:
             )
         assert digest is not None  # a delegated settlement always binds a real mandate
         if result.candidate is None:
+            diags = list(result.evaluation.diagnostics)
+            codes = [item.code for item in diags]
+            messages = [item.message for item in diags]
+            first_summary = f" ({diags[0].code}: {diags[0].message})" if diags else ""
             raise ProposalDeliveryRefused(
                 "settle_publication_refused",
-                "The delegated candidate was refused at submission.",
+                f"The delegated candidate was refused at submission{first_summary}.",
                 details={
                     "proposal_id": result.admission.proposal_id,
-                    "codes": [item.code for item in result.evaluation.diagnostics],
+                    "codes": codes,
+                    "messages": messages,
+                    "diagnostics": [
+                        {
+                            "code": item.code,
+                            "message": item.message,
+                            **(
+                                {"path": item.subject.artifact_path}
+                                if item.subject is not None and item.subject.artifact_path
+                                else {}
+                            ),
+                        }
+                        for item in diags[:10]
+                    ],
                 },
             )
         accepted_oid = self._accepted_oid(result.candidate.candidate_digest, digest=digest)

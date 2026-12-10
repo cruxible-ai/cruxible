@@ -111,6 +111,9 @@ SectionDrift = Literal["changed_since_cited", "unchanged", "unknown"]
 GET_BODY_DEFAULT_MAX_BYTES = 64 * 1024
 #: The widest byte range one ``get(detail="body")`` returns.
 GET_BODY_RANGE_MAX_BYTES = 256 * 1024
+#: Maximum Captures and per-Capture fields/claims returned by ``get <subject> --detail evidence``.
+GET_SUBJECT_EVIDENCE_MAX_CAPTURES = 64
+GET_SUBJECT_EVIDENCE_MAX_FIELDS_PER_CAPTURE = 64
 #: Rows per paged ``get`` detail (``history``: revisions or a Subject's field
 #: events; ``incoming``: the Claims pointing at a Subject; ``pairs``: the pairs
 #: a Subject is an end of; ``runs``: a Line's runs), by default and at most.
@@ -142,6 +145,7 @@ GET_DETAILS_BY_KIND: dict[str, tuple[str, ...]] = {
     "claim": ("summary", "evidence", "why", "history", "dependents", "proof"),
     "subject": (
         "summary",
+        "evidence",
         "why",
         "history",
         "incoming",
@@ -1073,6 +1077,72 @@ class GetRunEvidence(_StrictGetModel):
     withheld: BodyRestricted | None = Field(default=None, exclude_if=_omit_none)
 
 
+class GetSubjectCaptureEvidence(_StrictGetModel):
+    """One Capture cited by live Claims on a Subject, grouped with the fields it backs."""
+
+    capture: str = Field(
+        description="Capture handle (CAP-<12 hex>) or full sha256 digest when full_ids=True."
+    )
+    digest: str = Field(description="Full sha256:<64 hex> Capture digest.")
+    origin: Literal["independent", "self_source", "legacy"] | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Citation origin across live Claims on this Subject; omitted when withheld.",
+    )
+    contract: str | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="CaptureContract identity; omitted when withheld or unavailable.",
+    )
+    source: str | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Logical source identity; omitted when withheld or unavailable.",
+    )
+    observed_at: datetime | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="When the Capture was observed; omitted when withheld or unavailable.",
+    )
+    byte_length: int | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Committed byte length; omitted when withheld or unavailable.",
+    )
+    path: str | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Relative workspace or source path when recorded; omitted when withheld.",
+    )
+    fields: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=lambda value: not value,
+        description="Short field names on this Subject whose live Claims cite this Capture.",
+    )
+    claims: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=lambda value: not value,
+        description="Live Claim handles on this Subject citing this Capture.",
+    )
+    withheld: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="True when C14 BodyRestricted withheld this Capture's metadata and body.",
+    )
+
+
+class GetSubjectEvidence(_StrictGetModel):
+    """Capture-grouped bounded evidence across a Subject's live Claims (``detail="evidence"``)."""
+
+    kind: Literal["subject"] = "subject"
+    subject: str
+    captures: tuple[GetSubjectCaptureEvidence, ...] = ()
+    captures_total: int = Field(default=0, ge=0)
+    claims_total: int = Field(default=0, ge=0)
+    truncated: bool = Field(default=False, exclude_if=lambda value: not value)
+    withheld: BodyRestricted | None = Field(default=None, exclude_if=_omit_none)
+
+
 def _evidence_discriminator(value: object) -> str:
     if isinstance(value, Mapping):
         kind = value.get("kind")
@@ -1082,7 +1152,9 @@ def _evidence_discriminator(value: object) -> str:
 
 
 GetEvidenceAny = Annotated[
-    Annotated[GetEvidence, Tag("claim")] | Annotated[GetRunEvidence, Tag("procedure_run")],
+    Annotated[GetEvidence, Tag("claim")]
+    | Annotated[GetRunEvidence, Tag("procedure_run")]
+    | Annotated[GetSubjectEvidence, Tag("subject")],
     Discriminator(_evidence_discriminator),
 ]
 
@@ -1407,6 +1479,8 @@ __all__ = [
     "GET_BATCH_MAX_REFS",
     "GET_BODY_DEFAULT_MAX_BYTES",
     "GET_BODY_RANGE_MAX_BYTES",
+    "GET_SUBJECT_EVIDENCE_MAX_CAPTURES",
+    "GET_SUBJECT_EVIDENCE_MAX_FIELDS_PER_CAPTURE",
     "GET_REASON_MAX_CHARS",
     "GET_DETAILS_BY_KIND",
     "GetCapabilityCard",
@@ -1451,6 +1525,8 @@ __all__ = [
     "GetEvidenceAny",
     "GetRunEvidence",
     "GetRunSourceCapture",
+    "GetSubjectCaptureEvidence",
+    "GetSubjectEvidence",
     "GetFieldChanged",
     "GetFieldEvent",
     "GetFieldRebound",

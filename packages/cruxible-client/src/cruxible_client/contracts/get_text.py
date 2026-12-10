@@ -809,6 +809,44 @@ def render_get(
             if run_ev.withheld is not None:
                 lines.append("withheld: body_restricted")
             return "\n".join(lines)
+        if getattr(result.evidence, "kind", None) == "subject":
+            subj_ev = result.evidence
+            if not subj_ev.captures:
+                lines.append("(no cited captures on live Claims)")
+            for item in subj_ev.captures:
+                if item.withheld:
+                    parts = [f"capture {item.capture}", "withheld (body restricted)"]
+                    if item.fields:
+                        parts.append(f"fields={','.join(item.fields)}")
+                    if item.claims:
+                        parts.append(f"claims={','.join(str(_id(c)) for c in item.claims)}")
+                    lines.append("  ".join(parts))
+                    continue
+                parts = [f"capture {item.capture}"]
+                if item.origin:
+                    parts.append(item.origin)
+                if item.contract:
+                    parts.append(public_name(item.contract))
+                if item.source:
+                    parts.append(f"source={file_shown(item.source, file_paths, public=True)}")
+                if item.path:
+                    parts.append(f"path={printable(item.path)}")
+                if item.observed_at is not None:
+                    parts.append(f"observed={item.observed_at.isoformat()}")
+                if item.byte_length is not None:
+                    parts.append(f"bytes={item.byte_length}")
+                if item.fields:
+                    parts.append(f"fields={','.join(item.fields)}")
+                if item.claims:
+                    parts.append(f"claims={','.join(str(_id(c)) for c in item.claims)}")
+                lines.append("  ".join(parts))
+            if subj_ev.truncated:
+                lines.append(
+                    f"({len(subj_ev.captures)} of {subj_ev.captures_total} captures shown)"
+                )
+            if subj_ev.withheld is not None:
+                lines.append("withheld: body_restricted")
+            return "\n".join(lines)
         # Evidence carries the whole value; a summary card cuts a long one.
         whole = result.evidence.model_dump(mode="json")["value"]
         if isinstance(whole, str):

@@ -1053,8 +1053,8 @@ Uses body-read permission and never refetches the external source. There is no
 text form yet: the retained bytes are base64 in `material.body_access.body_base64`
 (`cruxible capture read CAP-… | jq -r .material.body_access.body_base64 | base64 -d`
 prints them; see [Reading a Capture's bytes](evidence-and-admission.md#reading-a-captures-bytes)).
-The SDK equivalent is `cx.capture(digest)`, whose `.text()` and `.json()` decode the
-bytes; its `.ref` can be passed to Claim authoring as `supported_by`.
+The SDK equivalent is `cx.capture(digest)`, whose `.text` property (`.decode(...)`)
+and `.json()` decode the bytes; its `.ref` can be passed to Claim authoring as `supported_by`.
 
 `capture erase` destroys one Capture's retained body: its CAS commitment and
 CAS source, the bytes replay reads. The envelope, its digest, its contract, the

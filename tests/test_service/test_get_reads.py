@@ -357,16 +357,29 @@ def test_a_detail_that_does_not_apply_refuses_naming_the_ones_that_do(
     assert refused.context["allowed"] == ["summary", "why", "history", "proof", "body"]
 
 
-def test_evidence_on_a_subject_refuses_naming_the_claim_form(world: dict[str, Any]) -> None:
-    """Survey cold run: `get SUBJECT --detail evidence` gave no route to a Claim's evidence."""
+def test_evidence_on_a_subject_groups_live_claim_citations_by_capture(
+    world: dict[str, Any],
+) -> None:
+    """`get SUBJECT --detail evidence` returns Capture-grouped bounded evidence."""
+    from cruxible_client.contracts.get_reads import GetSubjectEvidence
+    from cruxible_client.contracts.get_text import render_get
 
-    refused = _refusal(world["instance"], _SUBJECT, detail="evidence", surface="cli")
-
-    assert refused.error_code == "cruxible.get.detail_unsupported"
-    assert "Evidence is read per Claim: cruxible get CLM-... --detail evidence" in str(refused)
-    assert "cruxible get CLM-... --detail evidence" in refused.context["repair_line"]
-    # Other details keep the plain refusal.
+    result = _get(world["instance"], _SUBJECT, detail="evidence", surface="cli")
+    assert result.kind == "subject"
+    assert isinstance(result.evidence, GetSubjectEvidence)
+    assert result.evidence.subject == _SUBJECT
+    assert result.evidence.claims_total >= 2
+    assert result.evidence.captures_total >= 1
+    assert any(
+        item.origin == "independent" and item.contract == _CONTRACT_NAME and "status" in item.fields
+        for item in result.evidence.captures
+    )
+    rendered = render_get(result)
+    assert rendered is not None
+    assert "fields=" in rendered
+    # Other unsupported kinds keep the plain refusal.
     other = _refusal(world["instance"], "Document:design", detail="evidence")
+    assert other.error_code == "cruxible.get.detail_unsupported"
     assert "per Claim" not in str(other)
 
 

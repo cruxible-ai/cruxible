@@ -180,8 +180,7 @@ def test_a_capture_ref_reprs_as_its_handle() -> None:
 
     assert ref.handle == "CAP-" + "ab" * 6
     assert repr(ref) == (
-        f"CaptureRef(CAP-{'ab' * 6} evidence of 'capture-contracts/repo.reports.json'"
-        " @ 0123456789ab)"
+        f"CaptureRef(CAP-{'ab' * 6} evidence of 'capture-contracts/repo.reports.json')"
     )
 
 

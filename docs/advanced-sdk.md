@@ -3468,8 +3468,9 @@ Reference dataclasses are frozen data carrying address and coordinate, not
 authority. Pending refs are meaningful within the changeset that defines them.
 CaptureRef additionally preserves citation role; copied/legacy evidence cannot
 be upgraded by passing it as independent support. `CaptureView.ref` requires a
-verified capture; `.content` requires verified available body bytes. `.text()`
-can raise decoding errors; `.json()` can raise JSON decoding errors.
+verified capture; `.content` (aliased as `.raw_bytes`) requires verified available
+body bytes. `.text` (UTF-8 property) and `.decode(encoding)` can raise decoding
+errors; `.json()` can raise JSON decoding errors.
 
 `ExactContent` is retired and refuses with `ExactContentTypeError`. Prose lives
 in Documents; cite a Document section. `Duration` uses nonnegative integer microseconds and

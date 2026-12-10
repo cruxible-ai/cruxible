@@ -933,8 +933,8 @@ class PlaybillNextResultV2(_StrictNextModel):
         if self.removed_item_ids and self.delta_since is None:
             raise ValueError("removed next item IDs are valid only on a delta")
         carried_ids = frozenset(item.item_id for item in self.items)
-        if not set(self.removed_item_ids).issubset(carried_ids):
-            raise ValueError("removed next item IDs must name carried delta rows")
+        if set(self.removed_item_ids) & carried_ids:
+            raise ValueError("removed next item IDs must not appear in carried delta items")
         return self
 
     @property
@@ -8307,13 +8307,12 @@ def _delta_of(
                 # A new row, or a kept one whose ``since`` moved: ``since`` is
                 # outside ``item_id`` (the row is the same finding), so a delta
                 # compares it to carry the row's current age to its reader.
-                *(
-                    item
-                    for item in full.items
-                    if item.item_id not in previous_ids
-                    or previous_by_id[item.item_id].since != item.since
-                ),
-                *(previous_by_id[item_id] for item_id in previous_ids - current_ids),
+                # Removed rows are reported solely in ``removed_item_ids`` and
+                # never echoed back into ``items``.
+                item
+                for item in full.items
+                if item.item_id not in previous_ids
+                or previous_by_id[item.item_id].since != item.since
             ),
             key=_item_sort_key,
         )
@@ -8477,10 +8476,7 @@ def _page_of(
         ),
     }
     if answer.removed_item_ids:
-        carried = frozenset(item.item_id for item in rows)
-        update["removed_item_ids"] = tuple(
-            item_id for item_id in answer.removed_item_ids if item_id in carried
-        )
+        update["removed_item_ids"] = answer.removed_item_ids if offset == 0 else ()
     return answer.model_copy(update=update)
 
 
