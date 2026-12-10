@@ -11,11 +11,12 @@ import json
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import ClassVar, Literal, Protocol, runtime_checkable
+from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
 
 from cruxible_client._error_base import CoreError
 from cruxible_client.contracts.canonical import CanonicalValue
 from cruxible_client.contracts.capture_reads import CaptureRead
+from cruxible_client.contracts.errors import CruxibleError
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.shapes import FieldType
 from cruxible_client.contracts.temporal import ensure_utc
@@ -443,6 +444,51 @@ class SdkError(CoreError, ValueError):
         super().__init__(f"{self.code}: {message}")
 
 
+class AuthoringRefusalError(CruxibleError):
+    """Typed refusal raised when fail-closed ``.submit()`` preflights as refused.
+
+    Carries ``error_code`` / ``code``, ``diagnostics``, ``offending_element``,
+    ``repair_line``, and the underlying ``intent``; pass ``raise_on_refusal=False``
+    to return the refused ``Intent`` instead of raising.
+    """
+
+    def __init__(self, intent: Any) -> None:
+        self.intent = intent
+        diags: tuple[Diagnostic, ...] = tuple(getattr(intent, "diagnostics", ()))
+        self.diagnostics = diags
+        first = diags[0] if diags else None
+        self.error_code = first.code if first is not None else "cruxible.authoring.refused"
+        self.offending_element = first.offending_element if first is not None else None
+        self.field_path = self.offending_element
+        self.detail = first.message if first is not None else "authoring submission was refused"
+        repair_line: str | None = None
+        if first is not None and first.repair:
+            first_repair = first.repair[0]
+            if isinstance(first_repair, dict):
+                desc = first_repair.get("description")
+                if isinstance(desc, str) and desc:
+                    repair_line = desc
+        self.repair_line = repair_line
+        text = f"{self.error_code}: {self.detail}"
+        if self.offending_element is not None:
+            text += f" (at {self.offending_element})"
+        if len(diags) > 1:
+            text += f" (+{len(diags) - 1} more diagnostic(s))"
+        if repair_line is not None:
+            text += f" {repair_line}" if text.endswith(".") else f". {repair_line}"
+        super().__init__(text)
+
+    @property
+    def code(self) -> str:
+        """Canonical ``cruxible.<family>.<name>`` refusal code."""
+        return self.error_code
+
+    @property
+    def message(self) -> str:
+        """Primary refusal message."""
+        return self.detail
+
+
 class CapabilityNotServed(SdkError):
     def __init__(self, *, code: str, capability: str, repair: str) -> None:
         self.code = code
@@ -618,6 +664,7 @@ __all__ = [
     "AbsentSubject",
     "AccessProfile",
     "ActivationPolicy",
+    "AuthoringRefusalError",
     "CallSite",
     "CanonicalValue",
     "CapabilityNotServed",

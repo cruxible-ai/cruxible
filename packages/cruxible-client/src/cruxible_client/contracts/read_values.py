@@ -19,13 +19,13 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing_extensions import TypeAliasType
 
 from cruxible_client.contracts.claim_handles import CLAIM_HANDLE_OR_FULL_PATTERN
 
 #: A summary read shows at most this many characters of one string value.
-GET_SUMMARY_TEXT_MAX_CHARS = 500
+GET_SUMMARY_TEXT_MAX_CHARS = 2048
 
 
 class _StrictReadValueModel(BaseModel):
@@ -64,8 +64,17 @@ class TruncatedText(_StrictReadValueModel):
 
     truncated: Literal[True]
     preview: str
-    length: int = Field(gt=GET_SUMMARY_TEXT_MAX_CHARS)
+    length: int = Field(gt=0)
     read_whole: WholeValueRead | None = Field(default=None, exclude_if=_omit_none)
+
+    @model_validator(mode="after")
+    def _preview_shorter_than_length(self) -> TruncatedText:
+        if len(self.preview) >= self.length:
+            raise ValueError(
+                f"TruncatedText preview ({len(self.preview)} chars) must be shorter than "
+                f"length ({self.length})"
+            )
+        return self
 
 
 class ShownObject(_StrictReadValueModel):

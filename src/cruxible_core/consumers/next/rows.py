@@ -831,7 +831,8 @@ def snapshot_source_key(context: RowContext, source_id: str) -> KeyRows | None:
     found = context.connection.execute(
         "SELECT c.claim_id, c.citation_id, c.commitment_digest, c.byte_length, "
         "c.source_id, c.source_digest, c.original_start, c.original_end, "
-        "c.lineage_note, c.set_arguments, c.section, c.source_kind, c.selector_json, c.whole, "
+        "c.lineage_note, CASE WHEN c.restatable THEN f.set_args_json END, "
+        "c.section, c.source_kind, c.selector_json, c.whole, "
         "f.subject_path, f.predicate "
         "FROM citation_commitments c INDEXED BY citation_commitments_by_snapshot_source "
         "LEFT JOIN claim_facts f ON f.claim_id = c.claim_id "
@@ -884,9 +885,7 @@ def snapshot_source_key(context: RowContext, source_id: str) -> KeyRows | None:
                     original_end=end,
                     lineage_note=note,
                     set_arguments=(
-                        None
-                        if arguments is None
-                        else tuple((str(k), v) for k, v in json.loads(arguments))
+                        None if arguments is None else tuple(sorted(json.loads(arguments).items()))
                     ),
                     section=(
                         None

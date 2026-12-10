@@ -363,6 +363,7 @@ def test_misplaced_or_unpaired_absence_instructions_are_refused(feature: str) ->
 
 def test_replaces_is_one_role_policy() -> None:
     policy = ClaimPrecedence()
+    assert policy.replacements("normative") == policy.roles
     assert "normative" not in policy.replacements("observation")
     assert policy.replacements("observation", ("observation",)) == ("observation",)
     with pytest.raises(ValueError, match="claims_replaces_forbidden"):
@@ -451,6 +452,14 @@ def test_a_normative_holder_is_protected_before_proposal(tmp_path: Path) -> None
     egress = state.terminal_egress[0]
     assert egress.proposal_id is None
     (diagnostic,) = egress.claims_diagnostics
+    from cruxible_client.contracts.procedures.node_summary import run_counts
+
+    (refusal,) = run_counts((), findings=(diagnostic,)).top_refusals
+    assert (refusal.target, refusal.held_role, refusal.incoming_role) == (
+        diagnostic.target,
+        "normative",
+        "observation",
+    )
     assert diagnostic.kind == "held_disagrees"
     assert diagnostic.claim == held.identity.name and diagnostic.role == "normative"
 

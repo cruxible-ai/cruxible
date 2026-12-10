@@ -72,14 +72,29 @@ def test_write_outcome_lines_combines_server_omitted_retained_citations() -> Non
 @pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep is not installed")
 def test_floor_ignore_lets_ripgrep_search_while_git_ignores_floor(tmp_path: Path) -> None:
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
-    current = tmp_path / ".cruxible" / "floor" / "current" / "decision"
+    floor = tmp_path / ".cruxible" / "floor"
+    current = floor / "current" / "decision"
+    changes = floor / "changes"
     current.mkdir(parents=True)
-    (current / "d04.md").write_text("status: accepted_risk\n", encoding="utf-8")
+    changes.mkdir(parents=True)
+    (current / "d04.yaml").write_text("status: accepted_risk\n", encoding="utf-8")
+    (current / "d04.body.txt").write_text("accepted_risk raw sidecar\n", encoding="utf-8")
+    (current / "INDEX").write_text(
+        "decision/d04\tDecision\tstatus=accepted_risk\n", encoding="utf-8"
+    )
+    (floor / "README.md").write_text("# Floor README\n", encoding="utf-8")
+    (floor / "checksums.json").write_text('{"accepted_risk": true}\n', encoding="utf-8")
+    (changes / "00000000000000000001.json").write_text(
+        '{"rationale": "accepted_risk"}\n', encoding="utf-8"
+    )
+    (changes / "INDEX").write_text("1\t2026-01-01\towner\tdecision/d04\tinit\n", encoding="utf-8")
 
     write_projection_index(tmp_path)
 
-    assert (tmp_path / ".cruxible" / "floor" / ".gitignore").read_text(encoding="utf-8") == "*\n"
-    assert (tmp_path / ".cruxible" / "floor" / ".ignore").is_file()
+    assert (floor / ".gitignore").read_text(encoding="utf-8") == "*\n"
+    assert (floor / ".ignore").read_text(encoding="utf-8") == (
+        "*\n!*/\n!*.yaml\n!INDEX\n!README.md\n"
+    )
 
     listed = subprocess.run(
         ["rg", "--files", ".cruxible/floor"],
@@ -89,7 +104,14 @@ def test_floor_ignore_lets_ripgrep_search_while_git_ignores_floor(tmp_path: Path
         check=False,
     )
     assert listed.returncode == 0, listed.stderr
-    assert ".cruxible/floor/current/decision/d04.md" in listed.stdout.splitlines()
+    found = set(listed.stdout.splitlines())
+    assert ".cruxible/floor/current/decision/d04.yaml" in found
+    assert ".cruxible/floor/current/decision/INDEX" in found
+    assert ".cruxible/floor/changes/INDEX" in found
+    assert ".cruxible/floor/README.md" in found
+    assert ".cruxible/floor/current/decision/d04.body.txt" not in found
+    assert ".cruxible/floor/checksums.json" not in found
+    assert ".cruxible/floor/changes/00000000000000000001.json" not in found
 
     matched = subprocess.run(
         ["rg", "accepted_risk", ".cruxible/floor"],
@@ -99,7 +121,10 @@ def test_floor_ignore_lets_ripgrep_search_while_git_ignores_floor(tmp_path: Path
         check=False,
     )
     assert matched.returncode == 0, matched.stderr
-    assert "accepted_risk" in matched.stdout
+    assert "d04.yaml" in matched.stdout
+    assert "d04.body.txt" not in matched.stdout
+    assert "checksums.json" not in matched.stdout
+    assert "00000000000000000001.json" not in matched.stdout
 
     git_status = subprocess.run(
         ["git", "status", "--short"],

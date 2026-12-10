@@ -101,7 +101,7 @@ def test_pipeline_declared_domain_refusal_vs_settled_no_changes_and_operational_
             logical_source="sec.gate_feed",
             path="feeds/input.json",
         ),
-        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent", role="normative"),
         refusals={
             "ambiguous_waiver": "Multiple active waivers conflict for one or more advisories.",
             "unsupported_format": "Feed document cannot be interpreted.",
@@ -276,7 +276,7 @@ def test_runbook_gate_outcome_preserves_partial_progress_domain_refusal_and_pend
             logical_source="sec.rb_feed",
             path_param="feed_path",
         ),
-        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent", role="normative"),
         refusals={"ambiguous_waiver": "Conflicting waivers require human adjudication."},
         description="Parameterized step pipeline for Runbook gate tests.",
         rationale="Author sec.rb_step pipeline.",

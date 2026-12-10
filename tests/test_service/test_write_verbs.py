@@ -708,6 +708,7 @@ def test_a_file_quote_does_not_satisfy_a_shaped_only_captured_field() -> None:
                         rule_id="evidence",
                         claim_roles=("observation",),
                         capture_contracts=("acme.quotes",),
+                        capture_contract_families=("procedure_output",),
                         admission="direct",
                         subject_binding="exact_claim_subject",
                     ),
@@ -2799,6 +2800,19 @@ def test_rebind_collapses_a_revision_71_pair_into_one_located_citation(
 def test_a_rebind_names_one_claim_or_one_capture() -> None:
     capture = {"kind": "capture", "capture": "CAP-" + "a" * 12}
     claim = "CLM-" + "0" * 32
+    request = WriteRequest.model_validate(
+        {
+            "because": "New text.",
+            "changes": [
+                {
+                    "op": "rebind",
+                    "from_capture": "CAP-" + "b" * 12,
+                    "evidence": {"kind": "file", "file": "a.md#x"},
+                }
+            ],
+        }
+    )
+    assert request.changes[0].op == "rebind"
     for change, match in (
         ({"op": "rebind", "evidence": capture}, "target or from_capture"),
         (
@@ -2809,14 +2823,6 @@ def test_a_rebind_names_one_claim_or_one_capture() -> None:
                 "evidence": capture,
             },
             "target or from_capture",
-        ),
-        (
-            {
-                "op": "rebind",
-                "from_capture": "CAP-" + "b" * 12,
-                "evidence": {"kind": "file", "file": "a.md#x"},
-            },
-            "fresh Capture",
         ),
         (
             {

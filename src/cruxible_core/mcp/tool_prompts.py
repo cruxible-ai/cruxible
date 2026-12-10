@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from cruxible_client.contracts._read_limits import PROPOSAL_REASON_CODE_HELP
 from cruxible_core.errors import ConfigError
 
 TOOL_DESCRIPTIONS: dict[str, str] = {
@@ -98,11 +99,13 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "Use when a stale proposal should be re-admitted against the current coordinate."
     ),
     "cruxible_proposal_withdraw": (
-        "Use when an open proposal can never be activated and should leave the open inventory."
+        "Use when an open proposal can never be activated and should leave the open inventory. "
+        f"reason_code: {PROPOSAL_REASON_CODE_HELP}"
     ),
     "cruxible_proposal_reject": (
         "Use when you review another actor's open proposal and it should not be accepted; "
-        "the reason is recorded and the proposal leaves the open inventory."
+        "the reason is recorded and the proposal leaves the open inventory. "
+        f"reason_code: {PROPOSAL_REASON_CODE_HELP}"
     ),
     "cruxible_capture_read": (
         "Use when you need verified retained Capture evidence for inspection or Claim authoring. "

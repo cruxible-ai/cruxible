@@ -10,7 +10,6 @@ one SQLite snapshot with an explicit accepted-history cutoff.
 from __future__ import annotations
 
 import copy
-import functools
 import hashlib
 import json
 import os
@@ -48,7 +47,7 @@ from cruxible_core.indexes.acquisition import (
     WorkingDatabaseChangedError,
     open_working_snapshot,
 )
-from cruxible_core.indexes.sql_batch import insert_rows
+from cruxible_core.indexes.sql_batch import execute_values, insert_rows
 from cruxible_core.ledger.recovery import RecoveredInstanceState
 from cruxible_core.proposals.settlement import (
     ChangeSetRecord,
@@ -107,26 +106,73 @@ _GENERATION_ROOT_INDEX = """
 CREATE INDEX IF NOT EXISTS generations_by_semantic_root
  ON accepted_generations(semantic_root,sequence);
 """
-_SCHEMA = _HISTORY_SCHEMA + _MEMBER_SCHEMA + _GENERATION_ROOT_INDEX
+_REVISION_SCHEMA = """
+CREATE TABLE member_revision_counts (
+ sequence INTEGER NOT NULL, path TEXT NOT NULL, member_count INTEGER NOT NULL,
+ PRIMARY KEY(sequence,path)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX revision_counts_by_path ON member_revision_counts(path,sequence);
+CREATE INDEX members_by_path_digest
+ ON accepted_member_locations(member_path,artifact_digest,sequence);
+"""
+_BASE_SCHEMA = _HISTORY_SCHEMA + _MEMBER_SCHEMA + _GENERATION_ROOT_INDEX
+_SCHEMA = _BASE_SCHEMA + _REVISION_SCHEMA
 
 
-def _prior_member_sequences(
-    connection: sqlite3.Connection, paths: Sequence[str], *, before: int
-) -> dict[str, tuple[int, ...]]:
-    """Earlier sequences per path, from member rows this sync has already written."""
+def _index_revision_counts(
+    connection: sqlite3.Connection, sequence: int, members: Sequence[CandidateMemberLawEvidence]
+) -> Callable[[str, str], int]:
+    """Extend the cumulative count for each changed path, including deletes and re-evaluations."""
+    digests: dict[str, set[str | None]] = {}
 
-    found: dict[str, list[int]] = {path: [] for path in paths}
-    ordered = tuple(dict.fromkeys(paths))
-    for start in range(0, len(ordered), 500):
-        chunk = ordered[start : start + 500]
-        for path, sequence in connection.execute(
-            "SELECT member_path,sequence FROM accepted_member_locations "
-            f"WHERE member_path IN ({','.join('?' for _ in chunk)}) AND sequence<? "
-            "ORDER BY sequence",
-            (*chunk, before),
-        ):
-            found[path].append(int(sequence))
-    return {path: tuple(dict.fromkeys(sequences)) for path, sequences in found.items()}
+    def prior_count(path: str) -> int:
+        prior = connection.execute(
+            "SELECT member_count FROM member_revision_counts WHERE path=? AND sequence<? "
+            "ORDER BY sequence DESC LIMIT 1",
+            (path, sequence),
+        ).fetchone()
+        return int(prior[0]) if prior else 0
+
+    counts = dict(
+        execute_values(
+            connection,
+            "WITH changed(path,seq) AS (VALUES {}) SELECT changed.path,"
+            "COALESCE((SELECT member_count FROM member_revision_counts "
+            "WHERE path=changed.path AND sequence<changed.seq ORDER BY sequence DESC LIMIT 1),0) "
+            "FROM changed",
+            [(path, sequence) for path in dict.fromkeys(member.path for member in members)],
+        )
+    )
+    for member in members:
+        counts[member.path] += 1
+        digests.setdefault(member.path, set()).add(member.candidate_artifact_digest)
+    expected = sorted(counts.items())
+    if (
+        expected
+        != connection.execute(
+            "SELECT path,member_count FROM member_revision_counts WHERE sequence=? ORDER BY path",
+            (sequence,),
+        ).fetchall()
+    ):
+        connection.execute("DELETE FROM member_revision_counts WHERE sequence=?", (sequence,))
+        insert_rows(
+            connection,
+            "member_revision_counts",
+            [(sequence, path, count) for path, count in expected],
+        )
+
+    def revision(path: str, digest: str) -> int:
+        count = counts[path] if path in counts else prior_count(path)
+        if digest in digests.get(path, ()):
+            return count
+        found = connection.execute(
+            "SELECT 1 FROM accepted_member_locations WHERE member_path=? AND artifact_digest=? "
+            "AND sequence<? LIMIT 1",
+            (path, digest, sequence),
+        ).fetchone()
+        return count if found else count + 1
+
+    return revision
 
 
 def _member_identities(
@@ -186,6 +232,7 @@ def _expected_schema(schema: str) -> list[tuple[object, ...]]:
 
 
 _EXPECTED_SCHEMA = _expected_schema(_SCHEMA)
+_PRE_REVISION_SCHEMA = _expected_schema(_BASE_SCHEMA)
 _PRE_MEMBER_SCHEMA = _expected_schema(_HISTORY_SCHEMA)
 _PRE_ROOT_INDEX_SCHEMA = _expected_schema(_HISTORY_SCHEMA + _MEMBER_SCHEMA)
 
@@ -1154,9 +1201,7 @@ class HistoryReader:
         )
 
 
-# For each path, the earlier accepted sequences whose change set touched it.
-PriorMemberSequences = Callable[[Sequence[str]], dict[str, tuple[int, ...]]]
-EnvelopeLoader = Callable[[int, PriorMemberSequences], Sequence[ArtifactEnvelopeRow]]
+EnvelopeLoader = Callable[[int, Callable[[str, str], int]], Sequence[ArtifactEnvelopeRow]]
 
 
 _HISTORY_CHAIN_SEED = "sha256:" + "0" * 64
@@ -1167,6 +1212,7 @@ def _generation_rows_digest(connection: sqlite3.Connection, previous: str, seque
     """Extend the history chain by every row one generation contributed."""
     digest = hashlib.sha256(previous.encode("ascii"))
     for sql in (
+        "SELECT * FROM member_revision_counts WHERE sequence=? ORDER BY path",
         "SELECT * FROM accepted_generations WHERE sequence=?",
         "SELECT * FROM artifact_versions WHERE occurrence_sequence=? "
         "ORDER BY identity,artifact_digest",
@@ -1619,9 +1665,14 @@ class AcceptedHistoryIndex:
             elif schema == _PRE_MEMBER_SCHEMA:
                 connection.executescript(_MEMBER_SCHEMA)
                 connection.executescript(_GENERATION_ROOT_INDEX)
+                connection.executescript(_REVISION_SCHEMA)
                 self.invalidate()
             elif schema == _PRE_ROOT_INDEX_SCHEMA:
                 connection.executescript(_GENERATION_ROOT_INDEX)
+                connection.executescript(_REVISION_SCHEMA)
+                self.invalidate()
+            elif schema == _PRE_REVISION_SCHEMA:
+                connection.executescript(_REVISION_SCHEMA)
                 self.invalidate()
             stamp = self._file_stamp()
             self._writer_identity = None if stamp is None else stamp[:2]
@@ -1942,8 +1993,12 @@ class AcceptedHistoryIndex:
         elif schema == _PRE_MEMBER_SCHEMA:
             memory.executescript(_MEMBER_SCHEMA)
             memory.executescript(_GENERATION_ROOT_INDEX)
+            memory.executescript(_REVISION_SCHEMA)
         elif schema == _PRE_ROOT_INDEX_SCHEMA:
             memory.executescript(_GENERATION_ROOT_INDEX)
+            memory.executescript(_REVISION_SCHEMA)
+        elif schema == _PRE_REVISION_SCHEMA:
+            memory.executescript(_REVISION_SCHEMA)
         else:
             raise ProjectionIntegrityError("history index schema differs; rebuild required")
         return False
@@ -1973,6 +2028,9 @@ class AcceptedHistoryIndex:
             (recovered.head.sequence,),
         )
         connection.execute(
+            "DELETE FROM member_revision_counts WHERE sequence>?", (recovered.head.sequence,)
+        )
+        connection.execute(
             "DELETE FROM accepted_member_locations WHERE sequence>?", (recovered.head.sequence,)
         )
         connection.execute(
@@ -2000,7 +2058,10 @@ class AcceptedHistoryIndex:
                 record.changeset_digest if record else None,
             )
             envelopes = load_envelopes(
-                position, functools.partial(_prior_member_sequences, connection, before=position)
+                position,
+                _index_revision_counts(
+                    connection, position, () if record is None else record.members
+                ),
             )
             versions = sorted(
                 (

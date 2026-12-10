@@ -772,6 +772,7 @@ def expand_claims(
                                     target,
                                     claim=claim.identity.name,
                                     role=claim.statement.role,
+                                    incoming_role=role,
                                     held_value=claim.statement.object.model_dump(mode="json"),
                                     incoming_value=obj,
                                 )

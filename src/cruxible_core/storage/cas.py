@@ -815,14 +815,87 @@ class ContentAddressedBodyStore:
             raise CasError("CAS object is missing")
         return self._verified_bytes(digest)
 
-    def metadata(self, digest: str, *, access: BodyAccessContext) -> CasObjectMetadata:
+    def read_range(
+        self, digest: str, start: int, end: int, *, access: BodyAccessContext
+    ) -> tuple[bytes, int]:
+        """Read ``[start:end]`` of one verified body and return ``(chunk, total_size)``.
+
+        Once this process has verified the file's content digest for its current
+        inode/size/mtime identity, subsequent range reads serve only the requested
+        slice via ``pread`` instead of re-reading the entire body.
+        """
+
+        if not access.can_read_body:
+            raise CasError("body access is denied")
+        if start < 0 or end < start:
+            raise ValueError("byte range must satisfy 0 <= start <= end")
         if self._object_status(digest) is None:
+            self._damaged(digest, "missing")
+            raise CasError("CAS object is missing")
+        key = self._memo_key(digest)
+        with _VERIFIED_LOCK:
+            known = _VERIFIED.get(key)
+        if known is not None:
+            shard, name = self._names(digest)
+            directory = self._shard(shard)
+            if directory is not None:
+                descriptor: int | None = None
+                try:
+                    try:
+                        descriptor = os.open(
+                            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+                        )
+                    except OSError:
+                        descriptor = None
+                    if descriptor is not None:
+                        before = os.fstat(descriptor)
+                        if stat.S_ISREG(before.st_mode) and _file_identity(before) == known:
+                            size = before.st_size
+                            clamped_start = min(start, size)
+                            clamped_end = min(end, size)
+                            remaining = clamped_end - clamped_start
+                            parts: list[bytes] = []
+                            offset = clamped_start
+                            while remaining > 0:
+                                piece = os.pread(descriptor, remaining, offset)
+                                if not piece:
+                                    break
+                                parts.append(piece)
+                                offset += len(piece)
+                                remaining -= len(piece)
+                            after = os.fstat(descriptor)
+                            if _file_identity(after) == known and offset == clamped_end:
+                                self._whole(digest)
+                                return b"".join(parts), size
+                except OSError:
+                    pass
+                finally:
+                    if descriptor is not None:
+                        os.close(descriptor)
+                    os.close(directory)
+        content = self._verified_bytes(digest)
+        return content[start:end], len(content)
+
+    def metadata(self, digest: str, *, access: BodyAccessContext) -> CasObjectMetadata:
+        status = self._object_status(digest)
+        if status is None:
             return CasObjectMetadata(
                 digest=digest,
                 present=False,
                 byte_length=None,
                 redacted=not access.can_read_body,
             )
+        if stat.S_ISREG(status.st_mode):
+            with _VERIFIED_LOCK:
+                known = _VERIFIED.get(self._memo_key(digest))
+            if known == _file_identity(status):
+                self._whole(digest)
+                return CasObjectMetadata(
+                    digest=digest,
+                    present=True,
+                    byte_length=status.st_size if access.can_read_body else None,
+                    redacted=not access.can_read_body,
+                )
         content = self._verified_bytes(digest)
         return CasObjectMetadata(
             digest=digest,
@@ -983,6 +1056,21 @@ class DryRunBodyStore:
         if not access.can_read_body:
             raise CasError("body access is denied")
         return held
+
+    def read_range(
+        self, digest: str, start: int, end: int, *, access: BodyAccessContext
+    ) -> tuple[bytes, int]:
+        if start < 0 or end < start:
+            raise ValueError("byte range must satisfy 0 <= start <= end")
+        held = self._held.get(digest)
+        if held is None:
+            if digest in self._virtual_sizes:
+                content = self.read(digest, access=access)
+                return content[start:end], len(content)
+            return self._base.read_range(digest, start, end, access=access)
+        if not access.can_read_body:
+            raise CasError("body access is denied")
+        return held[start:end], len(held)
 
     def metadata(self, digest: str, *, access: BodyAccessContext) -> CasObjectMetadata:
         held = self._held.get(digest)

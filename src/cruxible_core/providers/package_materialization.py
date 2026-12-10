@@ -8,6 +8,7 @@ supervised child separately. Client-local paths never enter this module.
 import fcntl
 import importlib
 import inspect
+import json
 import os
 import platform
 import shutil
@@ -35,6 +36,7 @@ from cruxible_client.contracts.providers import (
 )
 from cruxible_client.contracts.repairs import HandEditInstruction, HandEditRepair
 from cruxible_core.errors import ConfigError, RequestRefusedError
+from cruxible_core.providers.file_reuse import forget_provider_files, share_provider_files
 from cruxible_core.providers.package_metadata import read_wheel_registration
 from cruxible_core.providers.package_registration import PackageRegistrationDocumentV1
 from cruxible_core.providers.provider_local_runtime import LocalProviderDeploymentV1
@@ -776,9 +778,9 @@ def prepare_provider_package(
                                 supplied_wheels=supplied_names,
                             )
                         transport.get(remote_items[0].url)
-                environment = cache.get_or_materialize(
-                    materialization,
-                    lambda target: builder.build(
+
+                def build(target: Path) -> None:
+                    builder.build(
                         backend.MaterializationRequest(
                             target=target,
                             resolved=resolved,
@@ -786,8 +788,21 @@ def prepare_provider_package(
                             lock_path=lock_path,
                             distribution=root_pin,
                         )
-                    ),
-                )
+                    )
+                    # The builder has hashed the newly built files for its seal.
+                    # Only touch private staging; the cache verifies it before publication.
+                    seal = json.loads((target / "execution-seal.json").read_bytes())
+                    share_provider_files(
+                        cache_root,
+                        staging=target,
+                        published=cache.path_for(materialization),
+                        files=(
+                            (Path(item["path"]), item["sha256"].removeprefix("sha256:"))
+                            for item in seal["files"]
+                        ),
+                    )
+
+                environment = cache.get_or_materialize(materialization, build)
     deployment_digest = "sha256:" + canonical_digest(
         "playbill-provider-package-deployment-v2",
         {
@@ -1086,6 +1101,7 @@ def sweep_unreferenced_provider_environments(
                     continue
                 size = directory_size_bytes(entry)
                 shutil.rmtree(entry)
+                forget_provider_files(cache_root, entry)
                 reclaimed += size
                 removed_envs.append(entry)
             except OSError:

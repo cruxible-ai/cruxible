@@ -44,18 +44,21 @@ def test_a_proposal_handle_rejects_and_withdraws_with_a_reason(tmp_path: Path) -
     cx, client = _cx(tmp_path)
     proposal = cx.proposal("sha256:" + "a" * 64)
 
-    assert proposal.reject("not this change") == "<reject_proposal>"
-    assert proposal.withdraw("changed my mind", dry_run=True) == "<withdraw_proposal>"
+    assert proposal.reject("not this change", reason_code="duplicate") == "<reject_proposal>"
+    assert (
+        proposal.withdraw("changed my mind", reason_code="superseded", dry_run=True)
+        == "<withdraw_proposal>"
+    )
     assert client.calls == [
         (
             "reject_proposal",
             ("inst", "sha256:" + "a" * 64),
-            {"reason": "not this change", "dry_run": None, "at": None},
+            {"reason": "not this change", "reason_code": "duplicate", "dry_run": None, "at": None},
         ),
         (
             "withdraw_proposal",
             ("inst", "sha256:" + "a" * 64),
-            {"reason": "changed my mind", "dry_run": True, "at": None},
+            {"reason": "changed my mind", "reason_code": "superseded", "dry_run": True, "at": None},
         ),
     ]
 

@@ -46,7 +46,11 @@ from cruxible_client.contracts.canonical import (
 )
 from cruxible_client.contracts.cron import CRON_UTC_HINT, CronExpressionError, parse_cron
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
-from cruxible_client.contracts.errors import FormatError
+from cruxible_client.contracts.errors import (
+    FormatError,
+    path_addressable_refusal,
+    path_addressable_value_error,
+)
 from cruxible_client.contracts.governance import PermissionTier
 from cruxible_client.contracts.procedures.windows import (
     CaptureEventNameSelector,
@@ -361,7 +365,13 @@ class Trigger(_StrictTriggerModel):
     @model_validator(mode="after")
     def _shape(self) -> Trigger:
         if self.identity.kind != "Trigger" or not _TRIGGER_NAME_RE.fullmatch(self.identity.name):
-            raise ValueError("Trigger identity must be path-addressable and kind Trigger")
+            raise path_addressable_value_error(
+                code="cruxible.trigger.identity_invalid",
+                kind="Trigger",
+                value=self.identity.qualified,
+                pattern=_TRIGGER_NAME_RE.pattern,
+                detail="must be kind Trigger" if self.identity.kind != "Trigger" else None,
+            )
         return self
 
     @property
@@ -379,7 +389,13 @@ class Trigger(_StrictTriggerModel):
 
 def trigger_path(name: str) -> str:
     if not _TRIGGER_NAME_RE.fullmatch(name):
-        raise TriggerFormatError("Trigger identity is not path-addressable")
+        raise path_addressable_refusal(
+            TriggerFormatError,
+            code="cruxible.trigger.identity_invalid",
+            kind="Trigger",
+            value=name,
+            pattern=_TRIGGER_NAME_RE.pattern,
+        )
     return f"triggers/{name}.json"
 
 

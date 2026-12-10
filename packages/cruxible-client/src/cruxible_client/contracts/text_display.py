@@ -993,6 +993,14 @@ def _why_lines(rationale: object) -> list[str]:
     ]
 
 
+def rejection_reason_lines(counts: Mapping[str, int], *, truncated: bool = False) -> list[str]:
+    if not counts:
+        return []
+    reasons = ", ".join(f"{code} ({count})" for code, count in counts.items())
+    more = " (more in --detail)" if truncated else ""
+    return [f"Instance rejections and withdrawals by reason: {reasons}{more}"]
+
+
 def render_review_summary(
     review: ProposalReviewSummary,
     *,
@@ -1027,6 +1035,11 @@ def render_review_summary(
             "Withheld: a proposed Claim cites a Capture this reader may not read; "
             "proposed values, definition fields and cited text are left out"
         )
+    lines.extend(
+        rejection_reason_lines(
+            review.rejection_reason_counts, truncated=review.rejection_reason_counts_truncated
+        )
+    )
     if review.prior_refusal_member_count:
         lines.append(
             f"Earlier refusals: {review.prior_refusal_member_count} member(s); --detail for all"
@@ -1341,6 +1354,32 @@ def next_stale_input_lines(item: NextItem) -> list[str]:
     return lines
 
 
+def next_citation_drift_lines(item: NextItem) -> list[str]:
+    """A drifted citation's source kind, source identity and drift state, when known."""
+
+    detail = item.detail if isinstance(item.detail, dict) else {}
+    if item.reason != "citation_drifted":
+        return []
+    source_kind = detail.get("source_kind")
+    if not isinstance(source_kind, str) or not source_kind:
+        return []
+    logical = detail.get("logical_source")
+    source_id: str | None = None
+    if isinstance(logical, Mapping) and isinstance(logical.get("identity"), str):
+        source_id = logical["identity"]
+    elif isinstance(logical, str) and logical:
+        source_id = logical
+    elif isinstance(detail.get("source_id"), str) and detail["source_id"]:
+        source_id = str(detail["source_id"])
+    drift_state = detail.get("drift_state")
+    line = f"source: {source_kind}"
+    if source_id:
+        line += f" {source_id}"
+    if isinstance(drift_state, str) and drift_state:
+        line += f" ({drift_state})"
+    return [line]
+
+
 def next_run_failure_lines(item: NextItem) -> list[str]:
     """A failed Line run's row: the run, its failure code and its cause, if recorded."""
 
@@ -1530,6 +1569,7 @@ def next_lines(
             *next_run_failure_lines(item),
             *next_input_lines(item),
             *next_stale_input_lines(item),
+            *next_citation_drift_lines(item),
         ):
             lines.append(f"  {line}")
         lines.append(f"  repair: {next_repair_hint(item.repair)}")
@@ -1840,9 +1880,19 @@ def run_counts_text(counts: Any) -> str:
     ]
     if counts.retired:
         parts.append(f"retired {counts.retired}")
+    if getattr(counts, "held", 0):
+        parts.append(f"held {counts.held}")
     refused = f"refused {counts.refused}"
     if counts.top_refusals:
-        refused += " (" + ", ".join(f"{i.code} {i.count}" for i in counts.top_refusals) + ")"
+        details = []
+        for item in counts.top_refusals:
+            detail = f"{item.code} {item.count}"
+            if item.code == "held_disagrees" and item.target:
+                held = item.held_role or "unknown"
+                incoming = item.incoming_role or "unknown"
+                detail += f" at {item.target} (held {held}, incoming {incoming})"
+            details.append(detail)
+        refused += " (" + ", ".join(details) + ")"
     parts.append(refused)
     parts.append(inbox_counts_text(counts))
     if not counts.complete:

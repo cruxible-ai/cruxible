@@ -117,7 +117,13 @@ if TYPE_CHECKING:
 #: 25: ``claim_citation_commitments`` keeps carried-over citations visible across
 #: ClaimType succession (ignoring ``claim_type_digest``-only statement changes), so
 #: states built at 24 must rebuild once to recover any masked commitments.
-FORMAT = 25
+#: 26: indexed ``non_workspace_sources``, ``cited_source_counts``, and
+#: ``eligible_workspace_sources`` tables so scoped omission probes stay
+#: O(len(scope)+1) regardless of unrelated remote or snapshot citations.
+#: 27: citations inherit repair arguments from their single claim_facts row.
+#: 28: ``citation_drifted`` rows carry ``source_kind`` (``"workspace"`` or
+#: ``"snapshot"``) in ``detail``.
+FORMAT = 28
 #: (<TEXT>, <CLAIM_ID>), and a due dispatch names its Line. A state built at 15 stores
 #: rows with the old commands and ids, so it must rebuild once. (15: subject-end entries
 #: per (end, pair) key; live key-object index.)
@@ -202,7 +208,8 @@ CREATE INDEX door_events_by_claim ON door_events(claim_identity,chain_pos);
 CREATE TABLE citation_commitments (
  claim_id TEXT NOT NULL, citation_id TEXT NOT NULL, commitment_digest TEXT NOT NULL,
  byte_length INTEGER NOT NULL, source_id TEXT, source_digest TEXT, original_start INTEGER,
- original_end INTEGER, lineage_note TEXT, set_arguments TEXT, section TEXT,
+ original_end INTEGER, lineage_note TEXT, restatable INTEGER CHECK(restatable IN (0,1)),
+ section TEXT,
  source_kind TEXT, selector_json TEXT, whole INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(claim_id,citation_id)
 ) STRICT;
@@ -217,6 +224,32 @@ CREATE TABLE citation_unavailable (
  PRIMARY KEY(claim_id,citation_id)
 ) STRICT;
 CREATE INDEX citation_unavailable_by_id ON citation_unavailable(citation_id);
+CREATE TABLE non_workspace_sources (source_id TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
+CREATE TABLE cited_source_counts (source_id TEXT PRIMARY KEY, live INTEGER NOT NULL) STRICT;
+CREATE TABLE eligible_workspace_sources (source_id TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
+CREATE TRIGGER citation_source_added AFTER INSERT ON citation_commitments
+ WHEN new.source_id IS NOT NULL AND new.source_digest IS NOT NULL
+  AND (new.source_kind IS NULL OR new.source_kind != 'snapshot') BEGIN
+ INSERT OR IGNORE INTO cited_source_counts VALUES (new.source_id,0);
+ UPDATE cited_source_counts SET live=live+1 WHERE source_id=new.source_id;
+ INSERT OR IGNORE INTO eligible_workspace_sources
+  SELECT new.source_id WHERE NOT EXISTS (
+   SELECT 1 FROM non_workspace_sources WHERE source_id=new.source_id
+  ); END;
+CREATE TRIGGER citation_source_removed AFTER DELETE ON citation_commitments
+ WHEN old.source_id IS NOT NULL AND old.source_digest IS NOT NULL
+  AND (old.source_kind IS NULL OR old.source_kind != 'snapshot') BEGIN
+ UPDATE cited_source_counts SET live=live-1 WHERE source_id=old.source_id;
+ DELETE FROM cited_source_counts WHERE source_id=old.source_id AND live<=0;
+ DELETE FROM eligible_workspace_sources
+  WHERE source_id=old.source_id AND NOT EXISTS (
+   SELECT 1 FROM cited_source_counts WHERE source_id=old.source_id
+  ); END;
+CREATE TRIGGER non_workspace_source_added AFTER INSERT ON non_workspace_sources BEGIN
+ DELETE FROM eligible_workspace_sources WHERE source_id=new.source_id; END;
+CREATE TRIGGER non_workspace_source_removed AFTER DELETE ON non_workspace_sources BEGIN
+ INSERT OR IGNORE INTO eligible_workspace_sources
+  SELECT source_id FROM cited_source_counts WHERE source_id=old.source_id; END;
 CREATE TABLE subject_shells (path TEXT PRIMARY KEY, kind TEXT NOT NULL) STRICT, WITHOUT ROWID;
 CREATE INDEX subject_shells_by_kind ON subject_shells(kind,path);
 CREATE TABLE subject_kind_counts (kind TEXT PRIMARY KEY, live INTEGER NOT NULL) STRICT;
@@ -254,6 +287,9 @@ LAYER1_TABLES = (
     "door_events",
     "citation_commitments",
     "citation_unavailable",
+    "cited_source_counts",
+    "non_workspace_sources",
+    "eligible_workspace_sources",
     "claim_inputs",
     "claim_lineage",
     "claim_pins",
@@ -524,9 +560,7 @@ def _citation_row(claim_id: str, commitment: Any) -> tuple[Any, ...]:
         commitment.original_start,
         commitment.original_end,
         commitment.lineage_note,
-        None
-        if commitment.set_arguments is None
-        else _json([list(item) for item in commitment.set_arguments]),
+        int(commitment.set_arguments is not None),
         None if commitment.section is None else _json(list(commitment.section)),
         commitment.source_kind,
         commitment.selector_json,
@@ -996,6 +1030,8 @@ class _Delta:
     referents: set[str] = field(default_factory=set)
     #: Governed SourceRegistration source_ids changed in the accepted generations.
     sources: set[str] = field(default_factory=set)
+    #: Governed SourceRegistration non-workspace status by source_id (True = live remote/snapshot).
+    non_workspace_sources: dict[str, bool] = field(default_factory=dict)
     #: Live Subjects by path (their kind), None for one no longer live (R9).
     subjects: dict[str, str | None] = field(default_factory=dict)
     #: Live ProcedureMandates by path (identity, expiry), None for one no longer live.
@@ -1160,6 +1196,36 @@ def _shells(
                 ).fetchone()
                 mandates[path] = None if row is None else (str(row[0]), int(row[1]))
     return subjects, mandates
+
+
+def _non_workspace_sources(
+    instance: Any,
+    coordinate: AcceptedProjectionCoordinate,
+    source_ids: Iterable[str] | None,
+) -> dict[str, bool]:
+    """Live remote/snapshot SourceRegistration membership for these source_ids (all on None).
+
+    One primary-key lookup per changed ``sources/<id>.json`` on incremental catch-up;
+    one covering scan of ``sources_by_class`` only on a full rebuild.
+    """
+
+    result: dict[str, bool] = {}
+    with instance.bind_accepted_projection(coordinate) as projection:
+        connection = projection.typed.connection
+        if source_ids is None:
+            for (identity,) in connection.execute(
+                "SELECT identity FROM sources "
+                "WHERE source_class IN ('remote','snapshot') AND lifecycle='live'"
+            ):
+                result[str(identity).removeprefix("Source:")] = True
+            return result
+        for source_id in sorted(set(source_ids), key=lambda item: item.encode("utf-8")):
+            row = connection.execute(
+                "SELECT source_class FROM sources WHERE identity=? AND lifecycle='live'",
+                (f"Source:{source_id}",),
+            ).fetchone()
+            result[source_id] = row is not None and str(row[0]) in ("remote", "snapshot")
+    return result
 
 
 @dataclass(frozen=True)
@@ -1604,6 +1670,7 @@ def _rebuild(instance: Any, heads: ReadHeads, *, at: datetime) -> _Delta:
     delta.door_root = door_root
     delta.reobs = heads.reobs
     delta.subjects, delta.mandates = _shells(instance, heads.coordinate, None)
+    delta.non_workspace_sources = _non_workspace_sources(instance, heads.coordinate, None)
     return delta
 
 
@@ -1656,6 +1723,13 @@ def _apply_facts(connection: sqlite3.Connection, delta: _Delta) -> set[str]:
             f"DELETE FROM {table} WHERE claim_id=?", ((identity,) for identity in replaced)
         )
     moved.update(identity for identity in delta.removed if identity in stored_statuses)
+    for source_id, is_non_workspace in sorted(delta.non_workspace_sources.items()):
+        if is_non_workspace:
+            connection.execute(
+                "INSERT OR IGNORE INTO non_workspace_sources VALUES (?)", (source_id,)
+            )
+        else:
+            connection.execute("DELETE FROM non_workspace_sources WHERE source_id=?", (source_id,))
     for identity, facts in sorted(delta.facts.items()):
         row = dict(facts.row)
         if row["lifecycle"] == "live":
@@ -2364,6 +2438,10 @@ def _changes(
     delta.sources = touched.sources
     if touched.shells:
         delta.subjects, delta.mandates = _shells(instance, heads.coordinate, touched.shells)
+    if touched.sources:
+        delta.non_workspace_sources = _non_workspace_sources(
+            instance, heads.coordinate, touched.sources
+        )
     return _Change(delta, touched.at)
 
 
@@ -2501,6 +2579,9 @@ class ServedRows:
     #: Whether some live visible Claim's citations failed for another reason
     #: entirely (the fold refuses, as this read does too).
     citation_error: bool = False
+    #: True when ``citations`` was a ``SourceCitationRequest`` and at least one
+    #: live visible cited workspace source exists outside ``source_ids``.
+    unobserved_sources_omitted: bool = False
     #: The projection-backed Claims the read asked for, by qualified identity:
     #: (resolution status, visible), or None for a Claim whose facts failed.
     backed: dict[str, tuple[str, bool] | None] | None = None
@@ -2508,9 +2589,17 @@ class ServedRows:
     heads: ReadHeads | None = None
 
 
-#: The citation commitments a workspace read asks for: those of these citation ids, or
-#: every one naming a workspace source ("sources"), or none.
-CitationRequest = Literal["sources"] | tuple[str, ...] | None
+@dataclass(frozen=True)
+class SourceCitationRequest:
+    """Commitments for an explicit UTF-8 sorted set of workspace ``source_id``s."""
+
+    source_ids: tuple[str, ...]
+
+
+#: The citation commitments a workspace read asks for: those of these citation ids,
+#: those of an explicit sorted set of workspace source ids, every one naming a
+#: workspace source ("sources"), or none.
+CitationRequest = Literal["sources"] | SourceCitationRequest | tuple[str, ...] | None
 
 #: Recent read settlements, by (instance, stored heads, read heads).
 _OVERLAYS: OrderedDict[tuple[str, str, str], "_Settlement"] = OrderedDict()
@@ -2929,6 +3018,11 @@ def _read_served(
         )
     )
     commitments, citation_error, citations_unavailable = _served_citations(connection, citations)
+    unobserved_sources_omitted = (
+        _has_other_cited_workspace_source(connection, citations.source_ids)
+        if isinstance(citations, SourceCitationRequest)
+        else False
+    )
     return ServedRows(
         rows=items,
         holds=holds,
@@ -2937,6 +3031,7 @@ def _read_served(
         citations=commitments,
         citations_unavailable=citations_unavailable,
         citation_error=citation_error,
+        unobserved_sources_omitted=unobserved_sources_omitted,
         backed=_served_backings(connection, backed) if backed else None,
     )
 
@@ -2993,25 +3088,39 @@ def _served_citations(
     columns = (
         "c.claim_id,c.citation_id,c.commitment_digest,c.byte_length,c.source_id,"
         "c.source_digest,c.original_start,c.original_end,c.lineage_note,"
-        "c.set_arguments,c.section,c.source_kind,c.selector_json,c.whole,"
+        "CASE WHEN c.restatable THEN f.set_args_json END,"
+        "c.section,c.source_kind,c.selector_json,c.whole,"
         "f.subject_path,f.predicate"
     )
-    found = (
-        connection.execute(
+    if citations == "sources":
+        found = connection.execute(
             f"SELECT {columns} FROM citation_commitments c "
             "INDEXED BY citation_commitments_by_source "
             "LEFT JOIN claim_facts f ON f.claim_id = c.claim_id "
             "WHERE c.source_id IS NOT NULL AND c.source_digest IS NOT NULL"
         ).fetchall()
-        if citations == "sources"
-        else _rows(
+    elif isinstance(citations, SourceCitationRequest):
+        found = (
+            _rows(
+                connection,
+                f"SELECT {columns} FROM citation_commitments c "
+                "INDEXED BY citation_commitments_by_source "
+                "LEFT JOIN claim_facts f ON f.claim_id = c.claim_id "
+                "WHERE c.source_id IS NOT NULL AND c.source_digest IS NOT NULL "
+                "AND c.source_id IN ({marks})",
+                citations.source_ids,
+            )
+            if citations.source_ids
+            else []
+        )
+    else:
+        found = _rows(
             connection,
             f"SELECT {columns} FROM citation_commitments c "
             "LEFT JOIN claim_facts f ON f.claim_id = c.claim_id "
             "WHERE c.citation_id IN ({marks})",
             tuple(sorted(set(citations))),
         )
-    )
     commitments: dict[str, Any] = {}
     for row in sorted(found, key=lambda item: (str(item[0]), str(item[1]))):
         (claim_id, citation_id, digest, length, source_id, source_digest) = row[:6]
@@ -3038,9 +3147,7 @@ def _served_citations(
             original_end=end,
             lineage_note=note,
             set_arguments=(
-                None
-                if arguments is None
-                else tuple((str(key), value) for key, value in json.loads(arguments))
+                None if arguments is None else tuple(sorted(json.loads(arguments).items()))
             ),
             section=None if section is None else tuple(str(item) for item in json.loads(section)),
             subject_path=None if subject_path is None else str(subject_path),
@@ -3053,7 +3160,7 @@ def _served_citations(
         connection.execute(
             "SELECT citation_id,capture_digest,claim_id FROM citation_unavailable"
         ).fetchall()
-        if citations == "sources"
+        if citations == "sources" or isinstance(citations, SourceCitationRequest)
         else _rows(
             connection,
             "SELECT citation_id,capture_digest,claim_id FROM citation_unavailable "
@@ -3068,6 +3175,48 @@ def _served_citations(
         )
     )
     return commitments, error, unavailable
+
+
+def _has_other_cited_workspace_source(
+    connection: sqlite3.Connection,
+    source_ids: tuple[str, ...],
+) -> bool:
+    """Whether any live visible cited workspace source lies outside ``source_ids``.
+
+    Probes the ``len(source_ids) + 1`` open intervals around the sorted scope
+    via ``LIMIT 1`` primary-key seeks on the maintained
+    ``eligible_workspace_sources`` set, so the check stays O(len(source_ids) + 1)
+    with zero registration lookups regardless of unrelated remote or snapshot
+    citations.
+    """
+
+    ordered = tuple(sorted(set(source_ids), key=lambda item: item.encode("utf-8")))
+    intervals: list[tuple[str | None, str | None]]
+    if not ordered:
+        intervals = [(None, None)]
+    else:
+        intervals = [
+            (None, ordered[0]),
+            *((ordered[i], ordered[i + 1]) for i in range(len(ordered) - 1)),
+            (ordered[-1], None),
+        ]
+    for lo, hi in intervals:
+        clauses: list[str] = []
+        params: list[str] = []
+        if lo is not None:
+            clauses.append("source_id > ?")
+            params.append(lo)
+        if hi is not None:
+            clauses.append("source_id < ?")
+            params.append(hi)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        row = connection.execute(
+            f"SELECT 1 FROM eligible_workspace_sources {where}LIMIT 1",
+            tuple(params),
+        ).fetchone()
+        if row is not None:
+            return True
+    return False
 
 
 def _recomposed(
@@ -3413,6 +3562,7 @@ __all__ = [
     "ClaimFactsPart",
     "ReadHeads",
     "ServedRows",
+    "SourceCitationRequest",
     "catch_up",
     "claim_status_tally",
     "Rebuilt",

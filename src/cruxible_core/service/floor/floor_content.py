@@ -50,7 +50,9 @@ verbs. The floor does no matching of its own: grep is the search.
   Subjects point here, one `<field> <- <ref>` line each, so either end of an
   edge greps. `notes:` lists the notes about it, one `<file>#<Heading/Path>`
   locator each (the file by its catalog name): `cruxible section` reads one.
-- `current/<kind>/<id>.<field>.txt`: a text value too long to inline, whole.
+- `current/<kind>/<id>.<field>.txt`: a text value too long to inline, written
+  as exact raw UTF-8 bytes with no `#` comment header (excluded from default
+  `rg` searches by `.ignore`; read the file directly or run `rg --no-ignore`).
 - `current/<kind>/INDEX`: one tab-separated line per Subject of that kind: its
   ref, a title-like value, and its state-like fields.
 - `ontology/`: the accepted definitions, live ones only. Each file's first
@@ -121,6 +123,10 @@ show (`notes_digest`).
 
 ## Not for grep
 
+- `.ignore` restricts default ripgrep (`rg`) searches inside `.cruxible/floor`
+  to `*.yaml`, `INDEX`, and `README.md`, skipping `*.txt` raw sidecars,
+  `checksums.json`, and `changes/*.json` (pass `rg --no-ignore` or read a file
+  directly when you need them).
 - Counts: `ontology/` shows no Subject or Claim counts, which move with every
   write; `orient` has them.
 - `sources/LEDGER`: `sources/INDEX` as accepted state alone gives it, with

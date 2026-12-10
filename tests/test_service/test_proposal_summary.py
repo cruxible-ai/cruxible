@@ -673,6 +673,7 @@ def test_proposal_wide_kinds_are_independent_of_group_page(tmp_path):
     instance = SimpleNamespace(
         proposal_evidence=lambda: evidence,
         proposal_review_projection_path=lambda: path,
+        refusal_index=lambda: SimpleNamespace(rejection_reason_counts=lambda *args, **kwargs: {}),
         coordinate_for_oid=lambda _: SimpleNamespace(
             git_oid=coordinate.git_oid,
             semantic_root=coordinate.semantic_root,

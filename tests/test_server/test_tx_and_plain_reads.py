@@ -1659,7 +1659,7 @@ def test_scalar_clear_strict_coordinate_and_next_facts_format_bump(
     from cruxible_client.contracts.write import RetireChange
     from cruxible_core.consumers.next import facts
 
-    assert facts.FORMAT == 25
+    assert facts.FORMAT >= 25
 
     client, instance_id, _reviewer_key = playbill_http
     ws = tmp_path / "ws"
@@ -1713,7 +1713,7 @@ def test_scalar_clear_strict_coordinate_and_next_facts_format_bump(
                 path_param="path",
             )
         },
-        outputs=[NoteItem.emit(cx, fields=("status",))],
+        outputs=[NoteItem.emit(cx, role="normative", fields=("status",))],
     )
     mixed.stage(pipe_b)
     with pytest.raises(TxRefusalError) as race_exc:

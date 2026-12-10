@@ -21,7 +21,11 @@ from cruxible_client.contracts.claims import (
     claim_artifact_digest,
     claim_statement_digest,
 )
-from cruxible_client.contracts.errors import FormatError
+from cruxible_client.contracts.errors import (
+    FormatError,
+    path_addressable_refusal,
+    path_addressable_value_error,
+)
 from cruxible_client.contracts.procedures.windows import (
     BoundObservationWindow,
     ObservationWindow,
@@ -109,7 +113,15 @@ class ResolutionContract(_ContractModel):
     @model_validator(mode="after")
     def _identity(self) -> ResolutionContract:
         if self.identity.kind != "ResolutionContract" or not _NAME.fullmatch(self.identity.name):
-            raise ValueError("ResolutionContract identity is not path-addressable")
+            raise path_addressable_value_error(
+                code="cruxible.resolution_contract.identity_invalid",
+                kind="ResolutionContract",
+                value=self.identity.qualified,
+                pattern=_NAME.pattern,
+                detail="kind must be ResolutionContract"
+                if self.identity.kind != "ResolutionContract"
+                else None,
+            )
         if not _NAME.fullmatch(self.outcome_class):
             raise ValueError("resolution outcome class must be canonical")
         return self
@@ -133,7 +145,13 @@ class ResolutionContract(_ContractModel):
 
 def resolution_contract_path(name: str) -> str:
     if not _NAME.fullmatch(name):
-        raise FormatError("ResolutionContract identity is not path-addressable")
+        raise path_addressable_refusal(
+            FormatError,
+            code="cruxible.resolution_contract.identity_invalid",
+            kind="ResolutionContract",
+            value=name,
+            pattern=_NAME.pattern,
+        )
     return f"resolution-contracts/{name}.json"
 
 

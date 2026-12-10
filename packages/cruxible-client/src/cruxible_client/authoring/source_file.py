@@ -432,6 +432,8 @@ def read_governed_sources(
     cited_only: bool = False,
     at: str | None = None,
     need_coordinate: bool = True,
+    unregistered_out: set[str] | None = None,
+    unregistered_supported_out: list[bool] | None = None,
 ) -> tuple[AcceptedCoordinate, dict[str, SourceRegistration]]:
     """Page all governed SourceRegistrations from the daemon at one consistent coordinate."""
 
@@ -443,6 +445,22 @@ def read_governed_sources(
         pinned_at = coordinate.git_oid
     sources: dict[str, SourceRegistration] = {}
     after: str | None = None
+    first_page = True
+    wants_unregistered = cited_only and (
+        unregistered_out is not None or unregistered_supported_out is not None
+    )
+    supports_unregistered_kw = False
+    if wants_unregistered:
+        import inspect
+
+        sig_params: Mapping[str, inspect.Parameter] = {}
+        try:
+            sig_params = inspect.signature(client.list_sources).parameters
+        except (TypeError, ValueError):
+            sig_params = {}
+        supports_unregistered_kw = "include_unregistered_cited" in sig_params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+        )
     while True:
         list_kwargs: dict[str, Any] = {
             "source_class": source_class,
@@ -453,15 +471,32 @@ def read_governed_sources(
         }
         if cited_only:
             list_kwargs["cited_only"] = True
+        if wants_unregistered and supports_unregistered_kw:
+            list_kwargs["include_unregistered_cited"] = True
         page = client.list_sources(instance_id, **list_kwargs)
+        page_oid = getattr(page, "git_oid", None)
         if pinned_at is None:
-            pinned_at = page.git_oid
+            if isinstance(page_oid, str) and page_oid:
+                pinned_at = page_oid
+        elif page_oid != pinned_at:
+            raise SourceFileError(
+                "cruxible.source_file.coordinate_skew",
+                f"Governed source listing shifted coordinate from {pinned_at} to {page_oid!r}.",
+            )
         if coordinate is None:
             coordinate = AcceptedCoordinate(
-                git_oid=page.git_oid,
+                git_oid=page_oid if isinstance(page_oid, str) and page_oid else "0" * 40,
                 semantic_root="sha256:" + "0" * 64,
                 generation_root="sha256:" + "0" * 64,
                 compiler_digest="sha256:" + "0" * 64,
+            )
+        extra_unregistered = getattr(page, "unregistered_cited_ids", None)
+        if first_page and unregistered_supported_out is not None:
+            unregistered_supported_out.append(extra_unregistered is not None)
+        first_page = False
+        if unregistered_out is not None and extra_unregistered:
+            unregistered_out.update(
+                str(item) for item in extra_unregistered if isinstance(item, str)
             )
         for item in page.items:
             reg = SourceRegistration.model_validate(item.source.model_dump(mode="json"))

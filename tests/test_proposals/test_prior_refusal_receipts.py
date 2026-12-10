@@ -816,3 +816,133 @@ def test_a_cold_incompatible_busy_index_skips_a_post_step_without_repair(
     with sqlite3.connect(f"file:{index.path}?mode=ro", uri=True) as connection:
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master")}
     assert "stray" not in tables
+
+
+def test_legacy_closing_record_bytes_and_reason_code_validation() -> None:
+    from pydantic import ValidationError
+
+    from cruxible_client.contracts.canonical import canonical_bytes
+    from cruxible_client.contracts.proposal_models import ProposalWithdrawalRecord
+    from cruxible_core.server.playbill_request_models import (
+        ProposalRejectRequest,
+        ProposalWithdrawRequest,
+    )
+
+    legacy = {
+        "tag": "playbill-proposal-withdrawal-v1",
+        "actor_id": "owner",
+        "proposal_id": "sha256:" + "a" * 64,
+        "reason": "Use the successor.",
+        "withdrawn_at": REJECTED_AT,
+    }
+    for fields in (legacy, {**legacy, "reason_code": None}, {**legacy, "kind": "rejected"}):
+        record = ProposalWithdrawalRecord.model_validate(fields)
+        expected = {k: v for k, v in fields.items() if k != "reason_code"}
+        assert canonical_bytes(record.model_dump(mode="json")) == canonical_bytes(expected)
+    for code in ("Stale-evidence", "9bad", "bad_code", "a" * 65):
+        with pytest.raises(ValidationError):
+            ProposalWithdrawalRecord.model_validate({**legacy, "reason_code": code})
+        for model in (ProposalRejectRequest, ProposalWithdrawRequest):
+            with pytest.raises(ValidationError):
+                model(reason="Bad code.", reason_code=code)
+
+
+def test_coded_closes_count_one_proposal_and_survive_index_loss(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    instance, _owner = seed_claims(tmp_path)
+    first = _propose(instance, "wi-44", "ready", body=b"report", rationale="Initial report.")
+    pid = _proposal_id(first)
+
+    def reject(code: str, *, preview: bool = False) -> Any:
+        return service_reject_playbill_proposal(
+            instance,
+            proposal_id=pid,
+            actor_id="reviewer",
+            reason="Old report.",
+            reason_code=code,
+            rejected_at=REJECTED_AT,
+            dry_run=preview,
+        )
+
+    index = instance.refusal_index()
+    assert reject("duplicate", preview=True).status == "would_reject"
+    assert index.rejection_reason_counts(instance) == {}
+    # Simulate a restart between publishing the immutable record and updating totals.
+    with monkeypatch.context() as patch:
+        patch.setattr(type(index), "settle_close", lambda *args: None)
+        assert reject("stale-evidence").reason_code == "stale-evidence"
+    index.close()
+    assert index.rejection_reason_counts(instance) == {"stale-evidence": 1}
+    assert reject("duplicate").reason_code == "stale-evidence"
+    again = _cite(
+        instance,
+        "wi-44",
+        "ready",
+        capture_digest=first.capture_digest,
+        rationale="Recheck report.",
+        with_subject=True,
+    )
+    (prior,) = _receipts(instance, again)
+    assert prior.reason_code == "stale-evidence"
+    for detail in (True, False):
+        review = service_review_playbill_proposal(
+            instance, proposal_id=_proposal_id(again), access=ACCESS, detail=detail
+        )
+        assert review.rejection_reason_counts == {"stale-evidence": 1}
+    withdrawn = service_withdraw_playbill_proposal(
+        instance,
+        proposal_id=_proposal_id(again),
+        actor_id="owner",
+        reason="Duplicate.",
+        reason_code="duplicate",
+        withdrawn_at=LATER,
+    )
+    assert withdrawn.reason_code == "duplicate"
+    counts = {"duplicate": 1, "stale-evidence": 1}
+    # A warm count reads the aggregate and never opens prior closing records.
+    with monkeypatch.context() as patch:
+
+        def no_record_read(*args: Any) -> None:
+            pytest.fail("warm counts read an old closing record")
+
+        patch.setattr(type(instance.proposal_evidence()), "read_withdrawal", no_record_read)
+        assert index.rejection_reason_counts(instance) == counts
+    index.close()
+    index.path.unlink()
+    assert index.rejection_reason_counts(instance) == counts
+
+
+def test_count_lookup_cost_at_two_rejection_populations(tmp_path: Path) -> None:
+    """Growing one code from 2 rejections to 12 does not add VM steps to its warm read."""
+    instance, _ = seed_claims(tmp_path)
+    index = instance.refusal_index()
+    reads = []
+    for n in range(1, 13):
+        proposed = _propose(instance, f"wi-{n}", "ready", body=b"report", rationale="Report.")
+        service_reject_playbill_proposal(
+            instance,
+            proposal_id=_proposal_id(proposed),
+            actor_id="reviewer",
+            reason="Duplicate report.",
+            reason_code="duplicate",
+            rejected_at=REJECTED_AT,
+        )
+        if n not in (2, 12):
+            continue
+        with index.current(instance) as connection:
+            steps = 0
+
+            def step() -> int:
+                nonlocal steps
+                steps += 1
+                return 0
+
+            connection.set_progress_handler(step, 1)
+            try:
+                assert index.rejection_reason_counts(instance) == {"duplicate": n}
+            finally:
+                connection.set_progress_handler(None, 0)
+            reads.append(steps)
+    assert reads[0] == reads[1]

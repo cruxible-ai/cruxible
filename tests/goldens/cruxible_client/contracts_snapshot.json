@@ -1642,7 +1642,7 @@
           },
           "PriorRefusalReceipt": {
             "additionalProperties": false,
-            "description": "An earlier refusal of the same statement on the same evidence, as recorded.\n\n``claim_retired``: ``claim_id`` was retired by ``decided_by`` at ``decided_at``\nwith ``reason_code`` (its retirement reason, when attributed) and the\nretiring change's ``rationale``; ``proposal_id`` is that change's proposal\nwhen known. ``proposal_rejected``: a reviewer, ``decided_by``, rejected\n``proposal_id`` (which proposed ``claim_id``) at ``decided_at``, giving\n``rationale``; a rejection records no reason code. ``producer`` is the\nProcedure the prior Claim named, when it named one. Nothing here is a\nverdict on the new Claim.",
+            "description": "An earlier refusal of the same statement on the same evidence, as recorded.\n\n``claim_retired``: ``claim_id`` was retired by ``decided_by`` at ``decided_at``\nwith ``reason_code`` (its retirement reason, when attributed) and the\nretiring change's ``rationale``; ``proposal_id`` is that change's proposal\nwhen known. ``proposal_rejected``: a reviewer, ``decided_by``, rejected\n``proposal_id`` (which proposed ``claim_id``) at ``decided_at``, giving\n``rationale`` and an optional ``reason_code``. ``producer`` is the\nProcedure the prior Claim named, when it named one. Nothing here is a\nverdict on the new Claim.",
             "properties": {
               "claim_id": {
                 "title": "Claim Id",
@@ -2063,6 +2063,13 @@
                 },
                 "title": "Redactions",
                 "type": "array"
+              },
+              "rejection_reason_counts": {
+                "additionalProperties": {
+                  "type": "integer"
+                },
+                "title": "Rejection Reason Counts",
+                "type": "object"
               },
               "settlement_base": {
                 "$ref": "#/$defs/AcceptedCoordinate"
@@ -4363,7 +4370,7 @@
             "description": "A preview of a string value too long to show whole -- never the value itself.\n\n``preview`` is the value's first ``GET_SUMMARY_TEXT_MAX_CHARS`` characters\nand ``length`` its whole length. ``read_whole`` is the exact read of the\nwhole value when one Claim at one generation backs the preview (get cards,\nhistory, query Claim cells and ``World.values``, a write's ``before``). A\nplain query row cell has none: ask the query with ``claims=True`` and use\neach Claim's preview; a write's ``after`` is the value the write sent.",
             "properties": {
               "length": {
-                "exclusiveMinimum": 500,
+                "exclusiveMinimum": 0,
                 "title": "Length",
                 "type": "integer"
               },
@@ -4893,7 +4900,7 @@
             "description": "A preview of a string value too long to show whole -- never the value itself.\n\n``preview`` is the value's first ``GET_SUMMARY_TEXT_MAX_CHARS`` characters\nand ``length`` its whole length. ``read_whole`` is the exact read of the\nwhole value when one Claim at one generation backs the preview (get cards,\nhistory, query Claim cells and ``World.values``, a write's ``before``). A\nplain query row cell has none: ask the query with ``claims=True`` and use\neach Claim's preview; a write's ``after`` is the value the write sent.",
             "properties": {
               "length": {
-                "exclusiveMinimum": 500,
+                "exclusiveMinimum": 0,
                 "title": "Length",
                 "type": "integer"
               },
@@ -7092,7 +7099,10 @@
               "capture_contract_families": {
                 "default": [],
                 "items": {
-                  "const": "workspace_file",
+                  "enum": [
+                    "workspace_file",
+                    "procedure_output"
+                  ],
                   "type": "string"
                 },
                 "title": "Capture Contract Families",
@@ -7487,6 +7497,7 @@
             "properties": {
               "revisable_by_procedures": {
                 "default": [
+                  "normative",
                   "environment_binding",
                   "observation",
                   "derivation"
@@ -8085,6 +8096,7 @@
                 "$ref": "#/$defs/ClaimPrecedence",
                 "default": {
                   "revisable_by_procedures": [
+                    "normative",
                     "environment_binding",
                     "observation",
                     "derivation"
@@ -10741,6 +10753,7 @@
                 "default": [],
                 "items": {
                   "enum": [
+                    "item_held",
                     "extract_refused",
                     "duplicate_key",
                     "incomplete_source",
@@ -11958,12 +11971,20 @@
                 "title": "Expires At"
               },
               "grants": {
-                "enum": [
-                  "propose",
-                  "settle"
+                "anyOf": [
+                  {
+                    "enum": [
+                      "propose",
+                      "settle"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ],
-                "title": "Grants",
-                "type": "string"
+                "default": null,
+                "title": "Grants"
               },
               "include_derived": {
                 "default": false,
@@ -11977,8 +11998,16 @@
                 "type": "string"
               },
               "line_name": {
-                "title": "Line Name",
-                "type": "string"
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Line Name"
               },
               "name": {
                 "title": "Name",
@@ -12078,9 +12107,7 @@
             },
             "required": [
               "kind",
-              "name",
-              "line_name",
-              "grants"
+              "name"
             ],
             "title": "ProcedureMandateInput",
             "type": "object"
@@ -24962,7 +24989,7 @@
             "description": "A preview of a string value too long to show whole -- never the value itself.\n\n``preview`` is the value's first ``GET_SUMMARY_TEXT_MAX_CHARS`` characters\nand ``length`` its whole length. ``read_whole`` is the exact read of the\nwhole value when one Claim at one generation backs the preview (get cards,\nhistory, query Claim cells and ``World.values``, a write's ``before``). A\nplain query row cell has none: ask the query with ``claims=True`` and use\neach Claim's preview; a write's ``after`` is the value the write sent.",
             "properties": {
               "length": {
-                "exclusiveMinimum": 500,
+                "exclusiveMinimum": 0,
                 "title": "Length",
                 "type": "integer"
               },
@@ -28391,6 +28418,26 @@
             "default": null
           }
         },
+        "incoming_role": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "incoming_role",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Incoming Role"
+          }
+        },
         "incoming_value": {
           "default": null,
           "default_json_serializable": true,
@@ -28470,6 +28517,7 @@
           "required": true,
           "schema": {
             "enum": [
+              "item_held",
               "extract_refused",
               "duplicate_key",
               "incomplete_source",
@@ -28784,6 +28832,18 @@
             "$ref": "#/$defs/JsonValue",
             "default": null
           },
+          "incoming_role": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Incoming Role"
+          },
           "incoming_value": {
             "$ref": "#/$defs/JsonValue",
             "default": null
@@ -28826,6 +28886,7 @@
           },
           "kind": {
             "enum": [
+              "item_held",
               "extract_refused",
               "duplicate_key",
               "incomplete_source",
@@ -29463,7 +29524,7 @@
             "description": "A preview of a string value too long to show whole -- never the value itself.\n\n``preview`` is the value's first ``GET_SUMMARY_TEXT_MAX_CHARS`` characters\nand ``length`` its whole length. ``read_whole`` is the exact read of the\nwhole value when one Claim at one generation backs the preview (get cards,\nhistory, query Claim cells and ``World.values``, a write's ``before``). A\nplain query row cell has none: ask the query with ``claims=True`` and use\neach Claim's preview; a write's ``after`` is the value the write sent.",
             "properties": {
               "length": {
-                "exclusiveMinimum": 500,
+                "exclusiveMinimum": 0,
                 "title": "Length",
                 "type": "integer"
               },
@@ -32467,6 +32528,7 @@
                 },
                 "propertyNames": {
                   "enum": [
+                    "item_held",
                     "extract_refused",
                     "duplicate_key",
                     "incomplete_source",
@@ -36987,7 +37049,7 @@
             "description": "A preview of a string value too long to show whole -- never the value itself.\n\n``preview`` is the value's first ``GET_SUMMARY_TEXT_MAX_CHARS`` characters\nand ``length`` its whole length. ``read_whole`` is the exact read of the\nwhole value when one Claim at one generation backs the preview (get cards,\nhistory, query Claim cells and ``World.values``, a write's ``before``). A\nplain query row cell has none: ask the query with ``claims=True`` and use\neach Claim's preview; a write's ``after`` is the value the write sent.",
             "properties": {
               "length": {
-                "exclusiveMinimum": 500,
+                "exclusiveMinimum": 0,
                 "title": "Length",
                 "type": "integer"
               },
@@ -37619,7 +37681,7 @@
             "description": "A preview of a string value too long to show whole -- never the value itself.\n\n``preview`` is the value's first ``GET_SUMMARY_TEXT_MAX_CHARS`` characters\nand ``length`` its whole length. ``read_whole`` is the exact read of the\nwhole value when one Claim at one generation backs the preview (get cards,\nhistory, query Claim cells and ``World.values``, a write's ``before``). A\nplain query row cell has none: ask the query with ``claims=True`` and use\neach Claim's preview; a write's ``after`` is the value the write sent.",
             "properties": {
               "length": {
-                "exclusiveMinimum": 500,
+                "exclusiveMinimum": 0,
                 "title": "Length",
                 "type": "integer"
               },
@@ -47160,6 +47222,21 @@
               "line_dispatch": {
                 "$ref": "#/$defs/NextHealth"
               },
+              "observed_source_ids": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed Source Ids"
+              },
               "prior_refusal_coverage": {
                 "anyOf": [
                   {
@@ -47192,6 +47269,11 @@
                 },
                 "title": "Unobserved Roots",
                 "type": "array"
+              },
+              "unobserved_sources_omitted": {
+                "default": false,
+                "title": "Unobserved Sources Omitted",
+                "type": "boolean"
               }
             },
             "required": [
@@ -47460,6 +47542,29 @@
             "$ref": "#/$defs/NextHealth"
           }
         },
+        "observed_source_ids": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "observed_source_ids",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Observed Source Ids"
+          }
+        },
         "prior_refusal_coverage": {
           "default": null,
           "default_json_serializable": true,
@@ -47531,6 +47636,19 @@
             },
             "title": "Unobserved Roots",
             "type": "array"
+          }
+        },
+        "unobserved_sources_omitted": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "unobserved_sources_omitted",
+          "required": false,
+          "schema": {
+            "default": false,
+            "title": "Unobserved Sources Omitted",
+            "type": "boolean"
           }
         }
       },
@@ -47937,6 +48055,21 @@
           "line_dispatch": {
             "$ref": "#/$defs/NextHealth"
           },
+          "observed_source_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Observed Source Ids"
+          },
           "prior_refusal_coverage": {
             "anyOf": [
               {
@@ -47969,6 +48102,11 @@
             },
             "title": "Unobserved Roots",
             "type": "array"
+          },
+          "unobserved_sources_omitted": {
+            "default": false,
+            "title": "Unobserved Sources Omitted",
+            "type": "boolean"
           }
         },
         "required": [
@@ -55770,7 +55908,7 @@
           }
         },
         "additionalProperties": false,
-        "description": "An earlier refusal of the same statement on the same evidence, as recorded.\n\n``claim_retired``: ``claim_id`` was retired by ``decided_by`` at ``decided_at``\nwith ``reason_code`` (its retirement reason, when attributed) and the\nretiring change's ``rationale``; ``proposal_id`` is that change's proposal\nwhen known. ``proposal_rejected``: a reviewer, ``decided_by``, rejected\n``proposal_id`` (which proposed ``claim_id``) at ``decided_at``, giving\n``rationale``; a rejection records no reason code. ``producer`` is the\nProcedure the prior Claim named, when it named one. Nothing here is a\nverdict on the new Claim.",
+        "description": "An earlier refusal of the same statement on the same evidence, as recorded.\n\n``claim_retired``: ``claim_id`` was retired by ``decided_by`` at ``decided_at``\nwith ``reason_code`` (its retirement reason, when attributed) and the\nretiring change's ``rationale``; ``proposal_id`` is that change's proposal\nwhen known. ``proposal_rejected``: a reviewer, ``decided_by``, rejected\n``proposal_id`` (which proposed ``claim_id``) at ``decided_at``, giving\n``rationale`` and an optional ``reason_code``. ``producer`` is the\nProcedure the prior Claim named, when it named one. Nothing here is a\nverdict on the new Claim.",
         "properties": {
           "claim_id": {
             "title": "Claim Id",
@@ -70419,6 +70557,18 @@
                 "$ref": "#/$defs/JsonValue",
                 "default": null
               },
+              "incoming_role": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Incoming Role"
+              },
               "incoming_value": {
                 "$ref": "#/$defs/JsonValue",
                 "default": null
@@ -70461,6 +70611,7 @@
               },
               "kind": {
                 "enum": [
+                  "item_held",
                   "extract_refused",
                   "duplicate_key",
                   "incomplete_source",
@@ -70672,6 +70823,7 @@
                 },
                 "propertyNames": {
                   "enum": [
+                    "item_held",
                     "extract_refused",
                     "duplicate_key",
                     "incomplete_source",
@@ -71628,7 +71780,7 @@
           },
           "PriorRefusalReceipt": {
             "additionalProperties": false,
-            "description": "An earlier refusal of the same statement on the same evidence, as recorded.\n\n``claim_retired``: ``claim_id`` was retired by ``decided_by`` at ``decided_at``\nwith ``reason_code`` (its retirement reason, when attributed) and the\nretiring change's ``rationale``; ``proposal_id`` is that change's proposal\nwhen known. ``proposal_rejected``: a reviewer, ``decided_by``, rejected\n``proposal_id`` (which proposed ``claim_id``) at ``decided_at``, giving\n``rationale``; a rejection records no reason code. ``producer`` is the\nProcedure the prior Claim named, when it named one. Nothing here is a\nverdict on the new Claim.",
+            "description": "An earlier refusal of the same statement on the same evidence, as recorded.\n\n``claim_retired``: ``claim_id`` was retired by ``decided_by`` at ``decided_at``\nwith ``reason_code`` (its retirement reason, when attributed) and the\nretiring change's ``rationale``; ``proposal_id`` is that change's proposal\nwhen known. ``proposal_rejected``: a reviewer, ``decided_by``, rejected\n``proposal_id`` (which proposed ``claim_id``) at ``decided_at``, giving\n``rationale`` and an optional ``reason_code``. ``producer`` is the\nProcedure the prior Claim named, when it named one. Nothing here is a\nverdict on the new Claim.",
             "properties": {
               "claim_id": {
                 "title": "Claim Id",
@@ -74385,11 +74537,18 @@
           },
           "RunCounts": {
             "additionalProperties": false,
-            "description": "What one Line run did, in counts: the line a reader checks before \"succeeded\".\n\n``status`` says the run finished; this says what it achieved. ``written``\ncounts new, revising and inverse Claims across the run's claims terminals;\n``settled`` and ``proposed`` split them by how each terminal delivered\n(``proposed`` includes a change still waiting on the Line's open proposal).\n``unchanged`` counts re-observed and no-op restatements (a re-observation\nwhose record was refused included), ``retired`` the\nretirements. ``refused`` counts the items not written (every finding but\nan incomplete source), with ``top_refusals`` naming the most frequent codes\namong the findings the run kept. ``inbox`` counts the items this run posted\nto its Line's inbox; when the inbox could not be read it is the count the\nrun's journaled ``post_inbox`` summaries prove, or ``None`` when they prove\nnone (findings routed to the inbox are not journaled). It splits into\n``inbox_new``, the postings that made a new item, and ``inbox_seen_again``,\nthe re-sightings of an item already there (which keep its status and\ndecision); both are ``None`` when the split is unknown (the inbox could\nnot be read, or the counts were recorded before the split existed).\n``inbox_unposted`` counts the items an inbox cap left out of this run's\nposts. ``complete`` is false when the run recorded incompleteness, with\n``incomplete_reasons`` naming each node and kind. ``needs_attention`` is\ntrue when the run was incomplete, refused an item, posted a new inbox item,\nleft items out under an inbox cap (they may be new: nothing posted them),\nor posted to the inbox without a known split: an unreadable count never\nreads as nothing new. A run whose posts were all re-sightings does not\nneed attention for them.",
+            "description": "What one Line run did, in counts: the line a reader checks before \"succeeded\".\n\n``status`` says the run finished; this says what it achieved. ``written``\ncounts new, revising and inverse Claims across the run's claims terminals;\n``settled`` and ``proposed`` split them by how each terminal delivered\n(``proposed`` includes a change still waiting on the Line's open proposal).\n``unchanged`` counts re-observed and no-op restatements (a re-observation\nwhose record was refused included), ``retired`` the\nretirements. ``held`` counts items the reducer set aside for review.\n``refused`` counts other skipped items except incomplete sources. ``top_refusals`` names\nthe most frequent codes the run kept. ``inbox`` counts the items this run posted\nto its Line's inbox; when the inbox could not be read it is the count the\nrun's journaled ``post_inbox`` summaries prove, or ``None`` when they prove\nnone (findings routed to the inbox are not journaled). It splits into\n``inbox_new``, the postings that made a new item, and ``inbox_seen_again``,\nthe re-sightings of an item already there (which keep its status and\ndecision); both are ``None`` when the split is unknown (the inbox could\nnot be read, or the counts were recorded before the split existed).\n``inbox_unposted`` counts the items an inbox cap left out of this run's\nposts. ``complete`` is false when the run recorded incompleteness, with\n``incomplete_reasons`` naming each node and kind. ``needs_attention`` is\ntrue when the run was incomplete, held or refused an item, posted a new inbox item,\nleft items out under an inbox cap (they may be new: nothing posted them),\nor posted to the inbox without a known split: an unreadable count never\nreads as nothing new. A run whose posts were all re-sightings does not\nneed attention for them.",
             "properties": {
               "complete": {
                 "title": "Complete",
                 "type": "boolean"
+              },
+              "held": {
+                "default": 0,
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "title": "Held",
+                "type": "integer"
               },
               "inbox": {
                 "anyOf": [
@@ -74531,6 +74690,42 @@
                 "minimum": 0,
                 "title": "Count",
                 "type": "integer"
+              },
+              "held_role": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Held Role"
+              },
+              "incoming_role": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Incoming Role"
+              },
+              "target": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Target"
               }
             },
             "required": [
@@ -76164,6 +76359,18 @@
                 "$ref": "#/$defs/JsonValue",
                 "default": null
               },
+              "incoming_role": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Incoming Role"
+              },
               "incoming_value": {
                 "$ref": "#/$defs/JsonValue",
                 "default": null
@@ -76206,6 +76413,7 @@
               },
               "kind": {
                 "enum": [
+                  "item_held",
                   "extract_refused",
                   "duplicate_key",
                   "incomplete_source",
@@ -76474,7 +76682,7 @@
           },
           "PriorRefusalReceipt": {
             "additionalProperties": false,
-            "description": "An earlier refusal of the same statement on the same evidence, as recorded.\n\n``claim_retired``: ``claim_id`` was retired by ``decided_by`` at ``decided_at``\nwith ``reason_code`` (its retirement reason, when attributed) and the\nretiring change's ``rationale``; ``proposal_id`` is that change's proposal\nwhen known. ``proposal_rejected``: a reviewer, ``decided_by``, rejected\n``proposal_id`` (which proposed ``claim_id``) at ``decided_at``, giving\n``rationale``; a rejection records no reason code. ``producer`` is the\nProcedure the prior Claim named, when it named one. Nothing here is a\nverdict on the new Claim.",
+            "description": "An earlier refusal of the same statement on the same evidence, as recorded.\n\n``claim_retired``: ``claim_id`` was retired by ``decided_by`` at ``decided_at``\nwith ``reason_code`` (its retirement reason, when attributed) and the\nretiring change's ``rationale``; ``proposal_id`` is that change's proposal\nwhen known. ``proposal_rejected``: a reviewer, ``decided_by``, rejected\n``proposal_id`` (which proposed ``claim_id``) at ``decided_at``, giving\n``rationale`` and an optional ``reason_code``. ``producer`` is the\nProcedure the prior Claim named, when it named one. Nothing here is a\nverdict on the new Claim.",
             "properties": {
               "claim_id": {
                 "title": "Claim Id",
@@ -81445,6 +81653,27 @@
             "type": "string"
           }
         },
+        "reason_code": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "reason_code",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z][a-z0-9-]{0,63}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason Code"
+          }
+        },
         "rejected_at": {
           "has_default": false,
           "has_default_factory": false,
@@ -81555,6 +81784,19 @@
           "reason": {
             "title": "Reason",
             "type": "string"
+          },
+          "reason_code": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z][a-z0-9-]{0,63}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason Code"
           },
           "rejected_at": {
             "title": "Rejected At",
@@ -81937,6 +82179,19 @@
             },
             "title": "Redactions",
             "type": "array"
+          }
+        },
+        "rejection_reason_counts": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "rejection_reason_counts",
+          "required": false,
+          "schema": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Rejection Reason Counts",
+            "type": "object"
           }
         },
         "settlement_base": {
@@ -82465,7 +82720,7 @@
           },
           "PriorRefusalReceipt": {
             "additionalProperties": false,
-            "description": "An earlier refusal of the same statement on the same evidence, as recorded.\n\n``claim_retired``: ``claim_id`` was retired by ``decided_by`` at ``decided_at``\nwith ``reason_code`` (its retirement reason, when attributed) and the\nretiring change's ``rationale``; ``proposal_id`` is that change's proposal\nwhen known. ``proposal_rejected``: a reviewer, ``decided_by``, rejected\n``proposal_id`` (which proposed ``claim_id``) at ``decided_at``, giving\n``rationale``; a rejection records no reason code. ``producer`` is the\nProcedure the prior Claim named, when it named one. Nothing here is a\nverdict on the new Claim.",
+            "description": "An earlier refusal of the same statement on the same evidence, as recorded.\n\n``claim_retired``: ``claim_id`` was retired by ``decided_by`` at ``decided_at``\nwith ``reason_code`` (its retirement reason, when attributed) and the\nretiring change's ``rationale``; ``proposal_id`` is that change's proposal\nwhen known. ``proposal_rejected``: a reviewer, ``decided_by``, rejected\n``proposal_id`` (which proposed ``claim_id``) at ``decided_at``, giving\n``rationale`` and an optional ``reason_code``. ``producer`` is the\nProcedure the prior Claim named, when it named one. Nothing here is a\nverdict on the new Claim.",
             "properties": {
               "claim_id": {
                 "title": "Claim Id",
@@ -83094,6 +83349,13 @@
             "title": "Redactions",
             "type": "array"
           },
+          "rejection_reason_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Rejection Reason Counts",
+            "type": "object"
+          },
           "settlement_base": {
             "$ref": "#/$defs/AcceptedCoordinate"
           },
@@ -83600,6 +83862,32 @@
               }
             ],
             "default": null
+          }
+        },
+        "rejection_reason_counts": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "rejection_reason_counts",
+          "required": false,
+          "schema": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Rejection Reason Counts",
+            "type": "object"
+          }
+        },
+        "rejection_reason_counts_truncated": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "rejection_reason_counts_truncated",
+          "required": false,
+          "schema": {
+            "default": false,
+            "title": "Rejection Reason Counts Truncated",
+            "type": "boolean"
           }
         },
         "required_tier": {
@@ -86035,7 +86323,7 @@
             "description": "A preview of a string value too long to show whole -- never the value itself.\n\n``preview`` is the value's first ``GET_SUMMARY_TEXT_MAX_CHARS`` characters\nand ``length`` its whole length. ``read_whole`` is the exact read of the\nwhole value when one Claim at one generation backs the preview (get cards,\nhistory, query Claim cells and ``World.values``, a write's ``before``). A\nplain query row cell has none: ask the query with ``claims=True`` and use\neach Claim's preview; a write's ``after`` is the value the write sent.",
             "properties": {
               "length": {
-                "exclusiveMinimum": 500,
+                "exclusiveMinimum": 0,
                 "title": "Length",
                 "type": "integer"
               },
@@ -86331,6 +86619,18 @@
             ],
             "default": null
           },
+          "rejection_reason_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Rejection Reason Counts",
+            "type": "object"
+          },
+          "rejection_reason_counts_truncated": {
+            "default": false,
+            "title": "Rejection Reason Counts Truncated",
+            "type": "boolean"
+          },
           "required_tier": {
             "enum": [
               "governed_write",
@@ -86543,6 +86843,27 @@
             "type": "string"
           }
         },
+        "reason_code": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "reason_code",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z][a-z0-9-]{0,63}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason Code"
+          }
+        },
         "status": {
           "default": "withdrawn",
           "default_json_serializable": true,
@@ -86653,6 +86974,19 @@
           "reason": {
             "title": "Reason",
             "type": "string"
+          },
+          "reason_code": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z][a-z0-9-]{0,63}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason Code"
           },
           "status": {
             "default": "withdrawn",
@@ -90584,7 +90918,7 @@
             "description": "A preview of a string value too long to show whole -- never the value itself.\n\n``preview`` is the value's first ``GET_SUMMARY_TEXT_MAX_CHARS`` characters\nand ``length`` its whole length. ``read_whole`` is the exact read of the\nwhole value when one Claim at one generation backs the preview (get cards,\nhistory, query Claim cells and ``World.values``, a write's ``before``). A\nplain query row cell has none: ask the query with ``claims=True`` and use\neach Claim's preview; a write's ``after`` is the value the write sent.",
             "properties": {
               "length": {
-                "exclusiveMinimum": 500,
+                "exclusiveMinimum": 0,
                 "title": "Length",
                 "type": "integer"
               },
@@ -92416,7 +92750,10 @@
               "capture_contract_families": {
                 "default": [],
                 "items": {
-                  "const": "workspace_file",
+                  "enum": [
+                    "workspace_file",
+                    "procedure_output"
+                  ],
                   "type": "string"
                 },
                 "title": "Capture Contract Families",
@@ -92641,6 +92978,7 @@
             "properties": {
               "revisable_by_procedures": {
                 "default": [
+                  "normative",
                   "environment_binding",
                   "observation",
                   "derivation"
@@ -93270,6 +93608,7 @@
                 "$ref": "#/$defs/ClaimPrecedence",
                 "default": {
                   "revisable_by_procedures": [
+                    "normative",
                     "environment_binding",
                     "observation",
                     "derivation"
@@ -101278,7 +101617,10 @@
               "capture_contract_families": {
                 "default": [],
                 "items": {
-                  "const": "workspace_file",
+                  "enum": [
+                    "workspace_file",
+                    "procedure_output"
+                  ],
                   "type": "string"
                 },
                 "title": "Capture Contract Families",
@@ -101503,6 +101845,7 @@
             "properties": {
               "revisable_by_procedures": {
                 "default": [
+                  "normative",
                   "environment_binding",
                   "observation",
                   "derivation"
@@ -102132,6 +102475,7 @@
                 "$ref": "#/$defs/ClaimPrecedence",
                 "default": {
                   "revisable_by_procedures": [
+                    "normative",
                     "environment_binding",
                     "observation",
                     "derivation"
@@ -106774,7 +107118,7 @@
             "description": "A preview of a string value too long to show whole -- never the value itself.\n\n``preview`` is the value's first ``GET_SUMMARY_TEXT_MAX_CHARS`` characters\nand ``length`` its whole length. ``read_whole`` is the exact read of the\nwhole value when one Claim at one generation backs the preview (get cards,\nhistory, query Claim cells and ``World.values``, a write's ``before``). A\nplain query row cell has none: ask the query with ``claims=True`` and use\neach Claim's preview; a write's ``after`` is the value the write sent.",
             "properties": {
               "length": {
-                "exclusiveMinimum": 500,
+                "exclusiveMinimum": 0,
                 "title": "Length",
                 "type": "integer"
               },
@@ -111714,7 +112058,7 @@
           },
           "PriorRefusalReceipt": {
             "additionalProperties": false,
-            "description": "An earlier refusal of the same statement on the same evidence, as recorded.\n\n``claim_retired``: ``claim_id`` was retired by ``decided_by`` at ``decided_at``\nwith ``reason_code`` (its retirement reason, when attributed) and the\nretiring change's ``rationale``; ``proposal_id`` is that change's proposal\nwhen known. ``proposal_rejected``: a reviewer, ``decided_by``, rejected\n``proposal_id`` (which proposed ``claim_id``) at ``decided_at``, giving\n``rationale``; a rejection records no reason code. ``producer`` is the\nProcedure the prior Claim named, when it named one. Nothing here is a\nverdict on the new Claim.",
+            "description": "An earlier refusal of the same statement on the same evidence, as recorded.\n\n``claim_retired``: ``claim_id`` was retired by ``decided_by`` at ``decided_at``\nwith ``reason_code`` (its retirement reason, when attributed) and the\nretiring change's ``rationale``; ``proposal_id`` is that change's proposal\nwhen known. ``proposal_rejected``: a reviewer, ``decided_by``, rejected\n``proposal_id`` (which proposed ``claim_id``) at ``decided_at``, giving\n``rationale`` and an optional ``reason_code``. ``producer`` is the\nProcedure the prior Claim named, when it named one. Nothing here is a\nverdict on the new Claim.",
             "properties": {
               "claim_id": {
                 "title": "Claim Id",
@@ -112162,6 +112506,21 @@
             "type": "boolean"
           }
         },
+        "held": {
+          "default": 0,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "held",
+          "required": false,
+          "schema": {
+            "default": 0,
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "title": "Held",
+            "type": "integer"
+          }
+        },
         "inbox": {
           "default": 0,
           "default_json_serializable": true,
@@ -112448,6 +112807,42 @@
                 "minimum": 0,
                 "title": "Count",
                 "type": "integer"
+              },
+              "held_role": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Held Role"
+              },
+              "incoming_role": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Incoming Role"
+              },
+              "target": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Target"
               }
             },
             "required": [
@@ -112459,11 +112854,18 @@
           }
         },
         "additionalProperties": false,
-        "description": "What one Line run did, in counts: the line a reader checks before \"succeeded\".\n\n``status`` says the run finished; this says what it achieved. ``written``\ncounts new, revising and inverse Claims across the run's claims terminals;\n``settled`` and ``proposed`` split them by how each terminal delivered\n(``proposed`` includes a change still waiting on the Line's open proposal).\n``unchanged`` counts re-observed and no-op restatements (a re-observation\nwhose record was refused included), ``retired`` the\nretirements. ``refused`` counts the items not written (every finding but\nan incomplete source), with ``top_refusals`` naming the most frequent codes\namong the findings the run kept. ``inbox`` counts the items this run posted\nto its Line's inbox; when the inbox could not be read it is the count the\nrun's journaled ``post_inbox`` summaries prove, or ``None`` when they prove\nnone (findings routed to the inbox are not journaled). It splits into\n``inbox_new``, the postings that made a new item, and ``inbox_seen_again``,\nthe re-sightings of an item already there (which keep its status and\ndecision); both are ``None`` when the split is unknown (the inbox could\nnot be read, or the counts were recorded before the split existed).\n``inbox_unposted`` counts the items an inbox cap left out of this run's\nposts. ``complete`` is false when the run recorded incompleteness, with\n``incomplete_reasons`` naming each node and kind. ``needs_attention`` is\ntrue when the run was incomplete, refused an item, posted a new inbox item,\nleft items out under an inbox cap (they may be new: nothing posted them),\nor posted to the inbox without a known split: an unreadable count never\nreads as nothing new. A run whose posts were all re-sightings does not\nneed attention for them.",
+        "description": "What one Line run did, in counts: the line a reader checks before \"succeeded\".\n\n``status`` says the run finished; this says what it achieved. ``written``\ncounts new, revising and inverse Claims across the run's claims terminals;\n``settled`` and ``proposed`` split them by how each terminal delivered\n(``proposed`` includes a change still waiting on the Line's open proposal).\n``unchanged`` counts re-observed and no-op restatements (a re-observation\nwhose record was refused included), ``retired`` the\nretirements. ``held`` counts items the reducer set aside for review.\n``refused`` counts other skipped items except incomplete sources. ``top_refusals`` names\nthe most frequent codes the run kept. ``inbox`` counts the items this run posted\nto its Line's inbox; when the inbox could not be read it is the count the\nrun's journaled ``post_inbox`` summaries prove, or ``None`` when they prove\nnone (findings routed to the inbox are not journaled). It splits into\n``inbox_new``, the postings that made a new item, and ``inbox_seen_again``,\nthe re-sightings of an item already there (which keep its status and\ndecision); both are ``None`` when the split is unknown (the inbox could\nnot be read, or the counts were recorded before the split existed).\n``inbox_unposted`` counts the items an inbox cap left out of this run's\nposts. ``complete`` is false when the run recorded incompleteness, with\n``incomplete_reasons`` naming each node and kind. ``needs_attention`` is\ntrue when the run was incomplete, held or refused an item, posted a new inbox item,\nleft items out under an inbox cap (they may be new: nothing posted them),\nor posted to the inbox without a known split: an unreadable count never\nreads as nothing new. A run whose posts were all re-sightings does not\nneed attention for them.",
         "properties": {
           "complete": {
             "title": "Complete",
             "type": "boolean"
+          },
+          "held": {
+            "default": 0,
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "title": "Held",
+            "type": "integer"
           },
           "inbox": {
             "anyOf": [
@@ -115632,7 +116034,7 @@
             "description": "A preview of a string value too long to show whole -- never the value itself.\n\n``preview`` is the value's first ``GET_SUMMARY_TEXT_MAX_CHARS`` characters\nand ``length`` its whole length. ``read_whole`` is the exact read of the\nwhole value when one Claim at one generation backs the preview (get cards,\nhistory, query Claim cells and ``World.values``, a write's ``before``). A\nplain query row cell has none: ask the query with ``claims=True`` and use\neach Claim's preview; a write's ``after`` is the value the write sent.",
             "properties": {
               "length": {
-                "exclusiveMinimum": 500,
+                "exclusiveMinimum": 0,
                 "title": "Length",
                 "type": "integer"
               },
@@ -115994,7 +116396,7 @@
             "description": "A preview of a string value too long to show whole -- never the value itself.\n\n``preview`` is the value's first ``GET_SUMMARY_TEXT_MAX_CHARS`` characters\nand ``length`` its whole length. ``read_whole`` is the exact read of the\nwhole value when one Claim at one generation backs the preview (get cards,\nhistory, query Claim cells and ``World.values``, a write's ``before``). A\nplain query row cell has none: ask the query with ``claims=True`` and use\neach Claim's preview; a write's ``after`` is the value the write sent.",
             "properties": {
               "length": {
-                "exclusiveMinimum": 500,
+                "exclusiveMinimum": 0,
                 "title": "Length",
                 "type": "integer"
               },
@@ -117450,7 +117852,7 @@
           "json_name": "length",
           "required": true,
           "schema": {
-            "exclusiveMinimum": 500,
+            "exclusiveMinimum": 0,
             "title": "Length",
             "type": "integer"
           }
@@ -117530,7 +117932,7 @@
         "description": "A preview of a string value too long to show whole -- never the value itself.\n\n``preview`` is the value's first ``GET_SUMMARY_TEXT_MAX_CHARS`` characters\nand ``length`` its whole length. ``read_whole`` is the exact read of the\nwhole value when one Claim at one generation backs the preview (get cards,\nhistory, query Claim cells and ``World.values``, a write's ``before``). A\nplain query row cell has none: ask the query with ``claims=True`` and use\neach Claim's preview; a write's ``after`` is the value the write sent.",
         "properties": {
           "length": {
-            "exclusiveMinimum": 500,
+            "exclusiveMinimum": 0,
             "title": "Length",
             "type": "integer"
           },

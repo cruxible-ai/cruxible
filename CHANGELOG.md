@@ -7,6 +7,60 @@ that lands it; entries move under a version heading when the release is
 tagged. Work items for these changes live on the active release line in
 the project's own state instance.
 
+## [0.7.2] - 2026-12-09
+
+### Added
+
+- **Roles, mandates, and declarative pipeline defaults:** newly created
+  `ClaimType`s default `ClaimPrecedence.revisable_by_procedures` to all four
+  roles (`normative`, `environment_binding`, `observation`, `derivation`) while
+  keeping existing stored `cruxible-claim-type-v11` envelopes and digests
+  unchanged (`dd-roles-and-mandates-over-normative-gate`); `cx.pipeline(...)`
+  defaults targets to `"observation"` and fails fast on normative-only targets
+  unless `role="normative"` is passed; `held_disagrees` summaries report both
+  held and incoming roles (redacted on restricted runs).
+- **`procedure_output` capture contract family & pipeline inputs/holds:** added
+  `"procedure_output"` to `CaptureContractFamily` and default evidence policies
+  so pipeline authoring no longer rewrites target `ClaimType`s; added bounded
+  glob `cx.files_input(...)` and `cx.file_input(..., optional=True)` inputs;
+  added per-item reducer `holds` routing to the Line inbox with `cx.inbox_ack`
+  and `cx.inbox_dismiss`.
+- **Mandate lifecycle, same-tx repin, and typed path-addressable refusals:**
+  allowed same-transaction `ClaimType` + `ProcedureMandate` repin, required
+  explicit `expires`/`expires_at` on Mandate renewals, simplified
+  `ProcedureMandateInput(retire=True)` lowering with `tx.renew_mandate(...)` /
+  `tx.retire_mandate(...)` / `allow_create=`, made `submit()` fail closed on
+  unknown status, clamped `mandate_expiring` lead times, and exposed structured
+  `cruxible.*` path-addressable refusals.
+- **In-place additive pipeline provider upgrades & offline wheelhouses:**
+  `cruxible provider publish` and `pipe.publish_provider(...)` now pin `uv`
+  interpreters with `--python sys.executable`, support `--wheelhouse`,
+  `--capability NAME@N`, and bare `--only NAME`, stage additive `@N+1`
+  contracts/capabilities under governance, preserve fitting provider builds on
+  `carry_lines=True`, and default carried Mandates to `propose`.
+- **Rebind, proposal rejection hooks, and compact read/floor UX:** extended
+  bulk `tx.rebind(from_capture=...)` across workspace, section, and snapshot
+  evidence and coalesced disjoint same-Claim rebinds; added optional rejection
+  and withdrawal `reason_code` with incrementally maintained counts on proposal
+  review; added `cruxible files propose` path resolution, `citation_id` on
+  `GetCaptureEvidence`, `proof-full` detail, compact `GetProcedureRunCard` and
+  `line run --json` (`--full`), restricted `floor/.ignore` and `.txt` sidecars,
+  `GET_SUMMARY_TEXT_MAX_CHARS = 2048`, streamed/ranged `get --raw`, and `--at`
+  on `GetSubjectCard.next` (with v0.7.1 wire compatibility preserved via opt-in
+  `?extended=true` and `?include_unregistered_cited=true`).
+
+### Performance & Reliability
+
+- **Bounded O(changed)/O(page) hot paths and storage dedup:** eliminated
+  quadratic scans in `coverage.resolve`, paginated unfiltered `query` and
+  unobserved `next` sources before binding/materialization, indexed accepted
+  history reads without `ChangeSet` rescans, deduplicated `next/facts` citation
+  values, copy-on-write provider raw locks, and live snapshot Capture envelopes,
+  and added six deterministic `dev.law` CI and AST checks (including `uv`
+  interpreter pinning and no hot-read `parse_change_set_record`).
+- **CI wheelhouse provisioning retry:** added transient TLS/network/5xx retry
+  with exponential backoff in `scripts/provision_provider_wheelhouse.py`.
+
 ## [0.7.1] - 2026-12-07
 
 ### Fixed

@@ -1882,6 +1882,7 @@ def _subject_card(
     evaluation_time: datetime,
     surface: ReadSurface,
     at_head: bool = False,
+    pinned: ClientCoordinate | None = None,
     access: BodyAccessContext | None = None,
 ) -> GetSubjectCard:
     """One Subject's fields, ends and pairs, and the reads that go further.
@@ -2107,7 +2108,7 @@ def _subject_card(
             if not (listed and surface == "cli") and _value_was_cut(
                 summary_value(value), surface=surface
             ):
-                evidence_steps.append(_render_get(surface, item.claim_id, "evidence"))
+                evidence_steps.append(_render_get(surface, item.claim_id, "evidence", at=pinned))
         for item in shown:
             marks.update(
                 verdict_flags(item.verdict, item.status, held=f"Claim:{item.claim_id}" in held)
@@ -2126,7 +2127,7 @@ def _subject_card(
         )
         if listed and surface == "cli" and _value_was_cut(displayed_value, surface=surface):
             # The whole list, with each value's Claim ID, is in the card's --json.
-            evidence_steps.append(f"{_render_get(surface, resolved.display)} --json")
+            evidence_steps.append(f"{_render_get(surface, resolved.display, at=pinned)} --json")
         entries.append(
             GetSubjectClaim(
                 predicate=predicate_label,
@@ -2143,29 +2144,33 @@ def _subject_card(
     next_steps = (
         (
             *dict.fromkeys(evidence_steps),
-            *((_render_get(surface, resolved.display, "why"),) if any_claim_flagged else ()),
-            _render_get(surface, resolved.display, "history"),
+            *(
+                (_render_get(surface, resolved.display, "why", at=pinned),)
+                if any_claim_flagged
+                else ()
+            ),
+            _render_get(surface, resolved.display, "history", at=pinned),
             *(_render_get(surface, item.proposal) for item in pending),
-            _render_get(surface, subject),
+            _render_get(surface, subject, at=pinned),
         )
         if slot_predicate is not None
         else (
             *dict.fromkeys(evidence_steps),
             # See the matching note in _claim_card: suggest ``why`` only when
             # some claim here is actually notable.
-            *((_render_get(surface, subject, "why"),) if any_claim_flagged else ()),
-            _render_get(surface, subject, "history"),
+            *((_render_get(surface, subject, "why", at=pinned),) if any_claim_flagged else ()),
+            _render_get(surface, subject, "history", at=pinned),
             # What points at it: the edges stored on other Subjects.
-            *((_render_get(surface, subject, "incoming"),) if incoming else ()),
+            *((_render_get(surface, subject, "incoming", at=pinned),) if incoming else ()),
             # Each note's section, and the read that names them all.
-            *((_render_get(surface, subject, "notes"),) if notes else ()),
+            *((_render_get(surface, subject, "notes", at=pinned),) if notes else ()),
             # The notes about it and the sections its Claims cite.
-            *((_render_backlinks(surface, subject, at=None),) if linked else ()),
+            *((_render_backlinks(surface, subject, at=pinned),) if linked else ()),
             # What a pending proposal would change, before anyone accepts it.
             *(_render_get(surface, item.proposal) for item in pending),
             # The rest of its pairs, when the card cut a group.
             *(
-                (_render_get(surface, subject, "pairs"),)
+                (_render_get(surface, subject, "pairs", at=pinned),)
                 if any(group.more for group in end_groups)
                 else ()
             ),
@@ -2979,6 +2984,7 @@ def _claim_evidence(
     *,
     evaluation_time: datetime,
     access: BodyAccessContext | None = None,
+    include_citation_id: bool = True,
 ) -> GetEvidence:
     from cruxible_core.indexes.sql_batch import select_in
     from cruxible_core.service.claims.claims import service_explain_playbill_claim
@@ -3062,6 +3068,7 @@ def _claim_evidence(
         captures.append(
             GetCaptureEvidence(
                 capture=capture_handle(account.capture_digest),
+                citation_id=account.citation_id if include_citation_id else None,
                 contract=account.capture_contract_identity,
                 version=names.version_number(
                     account.capture_contract_identity, account.capture_contract_digest
@@ -4058,17 +4065,21 @@ def _body(
     access: BodyAccessContext,
     surface: ReadSurface,
 ) -> GetBody:
-    from cruxible_core.service.authoring.documents import service_dereference_playbill_document
+    from cruxible_core.service.authoring.documents import (
+        service_playbill_document_body_descriptor,
+    )
 
-    read = service_dereference_playbill_document(
+    _coord, body_digest, media_type = service_playbill_document_body_descriptor(
         instance,
         identity=resolved.identity,
         access=access,
         at=AcceptedCoordinate.from_internal(coordinate),
     )
-    content = base64.b64decode(read.content_base64)
-    size = len(content)
+    bodies = instance.body_store()
     if requested is None:
+        chunk, size = bodies.read_range(
+            body_digest, 0, GET_BODY_DEFAULT_MAX_BYTES + 1, access=access
+        )
         if size > GET_BODY_DEFAULT_MAX_BYTES:
             window = f"0:{GET_BODY_DEFAULT_MAX_BYTES}"
             line = (
@@ -4087,7 +4098,9 @@ def _body(
                 context={"size": size, "cap": GET_BODY_DEFAULT_MAX_BYTES},
             )
         window_range: ByteRange | None = ByteRange(start=0, end=size) if size else None
+        chunk = b"" if window_range is None else chunk[:size]
     else:
+        chunk, size = bodies.read_range(body_digest, requested.start, requested.end, access=access)
         # An empty Document has no bytes to range over: a range from 0 reads
         # its empty body, and any later start is out of bounds.
         if requested.start > 0 and requested.start >= size:
@@ -4106,7 +4119,7 @@ def _body(
         window_range = (
             ByteRange(start=requested.start, end=min(requested.end, size)) if size else None
         )
-    chunk = b"" if window_range is None else content[window_range.start : window_range.end]
+        chunk = b"" if window_range is None else chunk
     text: str | None = None
     encoded: str | None = None
     try:
@@ -4115,9 +4128,9 @@ def _body(
         encoded = base64.b64encode(chunk).decode("ascii")
     return GetBody(
         document=_name(resolved.identity),
-        media_type=read.media_type,
+        media_type=media_type,
         size=size,
-        body_digest=read.body_digest,
+        body_digest=body_digest,
         range=window_range,
         text=text,
         content_base64=encoded,
@@ -4354,6 +4367,7 @@ def service_playbill_get_with_path(
     access: BodyAccessContext,
     viewer: OperationalViewer | None = None,
     subject_suggestions: bool = True,
+    extended: bool = True,
 ) -> tuple[GetResult, str | None]:
     """Resolve one reference, answer it at ``detail``, and return its ledger consumption path."""
 
@@ -4453,6 +4467,7 @@ def service_playbill_get_with_path(
                 # Only an unpinned read is a head read: a pin, even to the head's
                 # own OID, names accepted state, and proposals are not part of it.
                 at_head=request.at is None,
+                pinned=pinned,
                 access=access,
             )
         elif resolved.kind == "claim_type":
@@ -4528,6 +4543,7 @@ def service_playbill_get_with_path(
                 render=render,
                 viewer=viewer,
                 access=access,
+                compact=extended,
             )
         elif resolved.kind == "principal":
             card = _principal_card(instance, coordinate, resolved, surface=surface)
@@ -4555,7 +4571,12 @@ def service_playbill_get_with_path(
             fields["live"] = live_view(instance, ("measurement_reviews",))
     elif request.detail == "evidence":
         fields["evidence"] = _claim_evidence(
-            instance, coordinate, target, evaluation_time=evaluation_time, access=access
+            instance,
+            coordinate,
+            target,
+            evaluation_time=evaluation_time,
+            access=access,
+            include_citation_id=extended,
         )
     elif request.detail == "why":
         fields["why"] = _why(
@@ -4662,6 +4683,7 @@ def service_playbill_get(
     access: BodyAccessContext,
     viewer: OperationalViewer | None = None,
     subject_suggestions: bool = True,
+    extended: bool = True,
 ) -> GetResult:
     """Resolve one reference and answer it at one ``detail`` level.
 
@@ -4680,6 +4702,7 @@ def service_playbill_get(
         access=access,
         viewer=viewer,
         subject_suggestions=subject_suggestions,
+        extended=extended,
     )
     return result
 

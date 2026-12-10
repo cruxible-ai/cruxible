@@ -279,6 +279,9 @@ class RunRefusalCount(_NodeSummary):
 
     code: str
     count: SummaryCount
+    target: str | None = Field(default=None, exclude_if=_omit_none)
+    held_role: str | None = Field(default=None, exclude_if=_omit_none)
+    incoming_role: str | None = Field(default=None, exclude_if=_omit_none)
 
 
 class RunCounts(_NodeSummary):
@@ -290,9 +293,9 @@ class RunCounts(_NodeSummary):
     (``proposed`` includes a change still waiting on the Line's open proposal).
     ``unchanged`` counts re-observed and no-op restatements (a re-observation
     whose record was refused included), ``retired`` the
-    retirements. ``refused`` counts the items not written (every finding but
-    an incomplete source), with ``top_refusals`` naming the most frequent codes
-    among the findings the run kept. ``inbox`` counts the items this run posted
+    retirements. ``held`` counts items the reducer set aside for review.
+    ``refused`` counts other skipped items except incomplete sources. ``top_refusals`` names
+    the most frequent codes the run kept. ``inbox`` counts the items this run posted
     to its Line's inbox; when the inbox could not be read it is the count the
     run's journaled ``post_inbox`` summaries prove, or ``None`` when they prove
     none (findings routed to the inbox are not journaled). It splits into
@@ -303,7 +306,7 @@ class RunCounts(_NodeSummary):
     ``inbox_unposted`` counts the items an inbox cap left out of this run's
     posts. ``complete`` is false when the run recorded incompleteness, with
     ``incomplete_reasons`` naming each node and kind. ``needs_attention`` is
-    true when the run was incomplete, refused an item, posted a new inbox item,
+    true when the run was incomplete, held or refused an item, posted a new inbox item,
     left items out under an inbox cap (they may be new: nothing posted them),
     or posted to the inbox without a known split: an unreadable count never
     reads as nothing new. A run whose posts were all re-sightings does not
@@ -320,6 +323,7 @@ class RunCounts(_NodeSummary):
     proposed: SummaryCount = 0
     unchanged: SummaryCount = 0
     retired: SummaryCount = 0
+    held: SummaryCount = Field(default=0, exclude_if=lambda value: not value)
     refused: SummaryCount = 0
     top_refusals: tuple[RunRefusalCount, ...] = Field(
         default=(), max_length=RUN_COUNTS_TOP_REFUSALS_MAX, exclude_if=lambda value: not value
@@ -340,12 +344,13 @@ class RunCounts(_NodeSummary):
         if self.needs_attention != _needs_attention(
             complete=self.complete,
             refused=self.refused,
+            held=self.held,
             inbox=self.inbox,
             inbox_new=new,
             unposted=self.inbox_unposted,
         ):
             raise ValueError(
-                "needs_attention is true exactly when the run was incomplete, refused an "
+                "needs_attention is true exactly when the run was incomplete, held or refused an "
                 "item, posted a new inbox item, left items out under an inbox cap, or "
                 "posted to the inbox without a known split"
             )
@@ -353,9 +358,15 @@ class RunCounts(_NodeSummary):
 
 
 def _needs_attention(
-    *, complete: bool, refused: int, inbox: int | None, inbox_new: int | None, unposted: int
+    *,
+    complete: bool,
+    refused: int,
+    held: int,
+    inbox: int | None,
+    inbox_new: int | None,
+    unposted: int,
 ) -> bool:
-    if not complete or refused > 0 or unposted > 0:
+    if not complete or refused > 0 or held > 0 or unposted > 0:
         return True
     if inbox_new is None:
         # Unknown split: any post (or an unreadable count) may be new.
@@ -379,7 +390,9 @@ def run_counts(
     journaled, never a body.
     """
 
-    written = settled = proposed = unchanged = retired = refused = posted = unposted = 0
+    written = settled = proposed = unchanged = retired = held_items = refused = posted = (
+        unposted
+    ) = 0
     for summary in summaries:
         if isinstance(summary, EgressRunSummary) and summary.kind == "post_inbox":
             posted += summary.emitted
@@ -395,13 +408,18 @@ def run_counts(
                 summary.re_observed + summary.no_op + sum(summary.reobservations_refused.values())
             )
             retired += summary.retired
+            held_items += summary.skipped.get("item_held", 0)
             refused += sum(
-                count for kind, count in summary.skipped.items() if kind != "incomplete_source"
+                count
+                for kind, count in summary.skipped.items()
+                if kind not in {"incomplete_source", "item_held"}
             )
     codes = Counter(
-        item.kind if not item.problem else f"{item.kind}.{item.problem}"
+        (item.kind, item.target, item.role or "", item.incoming_role or "")
+        if item.kind == "held_disagrees"
+        else (item.kind if not item.problem else f"{item.kind}.{item.problem}", "", "", "")
         for item in findings
-        if item.kind != "incomplete_source"
+        if item.kind not in {"incomplete_source", "item_held"}
     )
     complete = completeness is None or completeness.complete
     if inbox is None:
@@ -419,11 +437,18 @@ def run_counts(
         unchanged=unchanged,
         retired=retired,
         refused=refused,
+        held=held_items,
         top_refusals=tuple(
-            RunRefusalCount(code=code, count=count)
-            for code, count in sorted(codes.items(), key=lambda item: (-item[1], item[0]))[
-                :RUN_COUNTS_TOP_REFUSALS_MAX
-            ]
+            RunRefusalCount(
+                code=code,
+                count=count,
+                target=target or None,
+                held_role=held or None,
+                incoming_role=incoming or None,
+            )
+            for (code, target, held, incoming), count in sorted(
+                codes.items(), key=lambda item: (-item[1], item[0])
+            )[:RUN_COUNTS_TOP_REFUSALS_MAX]
         ),
         inbox=inbox,
         inbox_new=inbox_new,
@@ -432,6 +457,7 @@ def run_counts(
         needs_attention=_needs_attention(
             complete=complete,
             refused=refused,
+            held=held_items,
             inbox=inbox,
             inbox_new=inbox_new,
             unposted=unposted,

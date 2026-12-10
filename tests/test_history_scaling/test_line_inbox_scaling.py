@@ -239,6 +239,7 @@ def test_a_page_of_large_payloads_decodes_only_bounded_previews(
     """Review F-003: a list page reads previews, never whole payloads, at any inbox size."""
 
     from cruxible_client.contracts.line_inbox import INBOX_ITEM_MAX_BYTES
+    from cruxible_client.contracts.read_values import GET_SUMMARY_TEXT_MAX_CHARS
 
     instance, _owner = initialize_local(tmp_path)
     store = LineInboxStore(instance)
@@ -272,4 +273,4 @@ def test_a_page_of_large_payloads_decodes_only_bounded_previews(
 
     assert rounds[0] == rounds[1], rounds
     # Ten previews, each bounded by the summary bound, not ten whole payloads.
-    assert rounds[0] < 10 * 1_000, rounds
+    assert rounds[0] < 10 * (GET_SUMMARY_TEXT_MAX_CHARS + 512), rounds

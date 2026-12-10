@@ -246,7 +246,7 @@ def _payload(
         "existing_claim_dispositions": _dispositions(instance, authoring),
     }
     if authoring.subject_shell is None and authoring.claim_type_artifact is None:
-        return ClaimAuthoringPayload(**base)
+        return ClaimAuthoringPayload.model_validate(base)
     claim_type = authoring.claim_type_artifact
     if claim_type is not None:
         # The drafted type names the contract the bound Claim installs in the
@@ -281,13 +281,8 @@ def _payload(
         # A Claim draft never creates its Subject (core names new Subjects): the
         # fixture's Subject lands first, under a minted declaration of its kind.
         create_subjects(instance, (shell,), timestamp=timestamp)
-    return ClaimAuthoringPayload(
-        **base,
-        dependency_drafts=ClaimDependencyDrafts(
-            subject=shell,
-            claim_type=claim_type,
-        ),
-    )
+    base["dependency_drafts"] = ClaimDependencyDrafts(subject=shell, claim_type=claim_type)
+    return ClaimAuthoringPayload.model_validate(base)
 
 
 def create_subjects(

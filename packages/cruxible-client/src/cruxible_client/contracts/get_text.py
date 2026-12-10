@@ -211,8 +211,9 @@ def run_egress_line(egress: Mapping[str, Any]) -> str:
     if egress.get("refusal_code"):
         parts.append(str(egress["refusal_code"]))
     children = egress.get("children") or ()
-    if children:
-        parts.append(f"children {len(children)}")
+    children_count = egress.get("children_count") or len(children)
+    if children_count:
+        parts.append(f"children {children_count}")
     if egress.get("claims_same_count"):
         parts.append(f"{egress['claims_same_count']} unchanged")
     if egress.get("claims_diagnostics_count"):
@@ -696,10 +697,25 @@ def render_get(
                 if key == "outcomes" and result.kind == "procedure_run" and value:
                     lines.append(f"outcomes: {run_outcomes_text(value)}")
                     continue
-                if key == "terminal_egress" and result.kind == "procedure_run" and value:
+                if key == "outcomes_by_kind" and result.kind == "procedure_run" and value:
+                    total = card.get("outcomes_count") or sum(value.values())
+                    breakdown = ", ".join(f"{k} {n}" for k, n in sorted(value.items()))
+                    lines.append(f"outcomes: {total} ({breakdown})")
+                    continue
+                if key == "outcomes_count" and result.kind == "procedure_run":
+                    if not card.get("outcomes_by_kind") and not card.get("outcomes") and value:
+                        lines.append(f"outcomes: {value}")
+                    continue
+                if (
+                    key in {"terminal_egress", "terminal_egress_summary"}
+                    and result.kind == "procedure_run"
+                    and value
+                ):
                     lines.append("terminals:")
                     for egress in value:
                         lines.append("  " + run_egress_line(egress))
+                    continue
+                if key == "result_truncated" and result.kind == "procedure_run":
                     continue
                 if key == "result" and result.kind == "procedure_run" and value is not None:
                     lines.append(
@@ -772,8 +788,13 @@ def render_get(
             lines.append(f"value: {printable(json.dumps(whole, ensure_ascii=False))}")
         for capture in result.evidence.captures:
             erased = capture.erased
+            citation_part = (
+                f"  citation={capture.citation_id.removeprefix('sha256:')[:12]}"
+                if capture.citation_id
+                else ""
+            )
             lines.append(
-                f"capture {capture.capture}  {public_name(capture.contract)} "
+                f"capture {capture.capture}{citation_part}  {public_name(capture.contract)} "
                 f"v{capture.version}  "
                 f"source={file_shown(capture.source, file_paths, public=True)}  "
                 f"observed={capture.observed_at.isoformat()}  "
@@ -982,7 +1003,7 @@ def claim_proof_summary(
     """A Claim's proof as a summary: its verdict, each cited Capture, and its based_on pins.
 
     ``get CLM --detail proof`` answers this by default (S1); ``--detail
-    proof-full`` (MCP ``proof_full``) answers the whole envelope and facts.
+    proof-full`` / ``proof_full`` answers the whole envelope and facts.
     Each Capture line is ``CAP-<12 hex>  <status>  <contract>  <role>``.
     ``based_on`` lists each pinned Claim, with its Subject and field when
     ``based_on_context`` (Claim id to (Subject, field)) knows them.

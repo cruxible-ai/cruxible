@@ -17,6 +17,7 @@ names that head and the fields read live. No answer mixes the two unannounced.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import Any, Literal, TypeAlias
 
@@ -26,7 +27,7 @@ from cruxible_client.contracts.capture_reads import BodyRestricted
 from cruxible_client.contracts.claim_evidence import RunCompleteness
 from cruxible_client.contracts.line_dispatch import LineTriggerVersion
 from cruxible_client.contracts.mandate_scope import MandateChanges, MandateValueCondition
-from cruxible_client.contracts.procedures.node_summary import NodeRunSummary
+from cruxible_client.contracts.procedures.node_summary import NodeRunSummary, RunCounts
 from cruxible_client.contracts.procedures.results import (
     ProcedureTerminal,
     ProcedureTerminalEgress,
@@ -44,6 +45,8 @@ LINE_CARD_ARMS = 5
 LINE_CARD_RUNS = 5
 #: Recent runs a Runbook card lists at most (newest first).
 RUNBOOK_CARD_RUNS = 5
+#: Serialized character budget for ``result`` previews on run summaries.
+RUN_SUMMARY_RESULT_MAX_CHARS = 512
 
 RunStatus: TypeAlias = Literal[
     "running",
@@ -481,6 +484,84 @@ class GetRunOutcome(_StrictOperationalModel):
     capture_event: TriggerEventReference | None = Field(default=None, exclude_if=_omit_none)
 
 
+class GetRunTerminalSummary(_StrictOperationalModel):
+    """Compact summary of one terminal node's egress; ``detail="proof"`` holds full children."""
+
+    node_id: str
+    kind: Literal["claims", "emit_capture", "post_inbox"]
+    verdict: str
+    required_authority: str
+    settle_outcome: Literal["settled", "proposed"] | None = Field(
+        default=None, exclude_if=_omit_none
+    )
+    accepted_git_oid: str | None = Field(default=None, exclude_if=_omit_none)
+    proposal_id: str | None = Field(default=None, exclude_if=_omit_none)
+    refusal_code: str | None = Field(default=None, exclude_if=_omit_none)
+    children_count: int = Field(default=0, ge=0, exclude_if=lambda value: not value)
+    target_paths_count: int = Field(default=0, ge=0, exclude_if=lambda value: not value)
+    claims_same_count: int = Field(default=0, ge=0, exclude_if=lambda value: not value)
+    claims_diagnostics_count: int = Field(default=0, ge=0, exclude_if=lambda value: not value)
+    claims_diagnostics_truncated: int = Field(default=0, ge=0, exclude_if=lambda value: not value)
+
+
+def summarize_terminal_egress(egress: ProcedureTerminalEgress) -> GetRunTerminalSummary:
+    """Collapse a verbose ``ProcedureTerminalEgress`` to counts and top-level handles."""
+
+    return GetRunTerminalSummary(
+        node_id=egress.node_id,
+        kind=egress.kind,
+        verdict=egress.verdict,
+        required_authority=egress.required_authority,
+        settle_outcome=egress.settle_outcome,
+        accepted_git_oid=egress.accepted_git_oid,
+        proposal_id=egress.proposal_id,
+        refusal_code=egress.refusal_code,
+        children_count=len(egress.children),
+        target_paths_count=len(egress.target_paths),
+        claims_same_count=egress.claims_same_count,
+        claims_diagnostics_count=egress.claims_diagnostics_count,
+        claims_diagnostics_truncated=egress.claims_diagnostics_truncated,
+    )
+
+
+def trim_run_result_preview(
+    value: object, *, max_chars: int = RUN_SUMMARY_RESULT_MAX_CHARS
+) -> tuple[object, bool]:
+    """Return ``(preview, truncated)`` keeping small values intact and bounding large payloads."""
+
+    if value is None:
+        return None, False
+    if isinstance(value, str):
+        if len(value) <= max_chars:
+            return value, False
+        return f"{value[:max_chars]}... ({len(value)} chars; full value in detail='proof')", True
+    raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    if len(raw) <= max_chars:
+        return value, False
+    if isinstance(value, list):
+        return (
+            {
+                "truncated": True,
+                "type": "list",
+                "length": len(value),
+                "preview": raw[:max_chars] + "...",
+            },
+            True,
+        )
+    if isinstance(value, dict):
+        return (
+            {
+                "truncated": True,
+                "type": "object",
+                "key_count": len(value),
+                "keys": [str(key) for key in list(value.keys())[:20]],
+                "preview": raw[:max_chars] + "...",
+            },
+            True,
+        )
+    return raw[:max_chars] + "...", True
+
+
 class GetProcedureRunCard(_StrictOperationalModel):
     run: str
     procedure: str
@@ -502,13 +583,24 @@ class GetProcedureRunCard(_StrictOperationalModel):
     triggered_by: GetRunTrigger | None = Field(default=None, exclude_if=_omit_none)
     actor: str | None = Field(default=None, exclude_if=_omit_none)
     receipt_digest: str | None = Field(default=None, exclude_if=_omit_none)
-    #: A finished run's typed result value.
+    #: Compact run-level counts (written, settled, proposed, refused, inbox).
+    counts: RunCounts | None = Field(default=None, exclude_if=_omit_none)
+    #: A finished run's typed result value (or a bounded preview when large; full value in proof).
     result: Any = Field(default=None, exclude_if=_omit_none)
-    outcomes: tuple[GetRunOutcome, ...] = ()
+    result_truncated: bool = Field(default=False, exclude_if=_omit_false)
+    outcomes_count: int | None = Field(default=None, ge=0, exclude_if=_omit_none)
+    outcomes_by_kind: dict[str, int] | None = Field(default=None, exclude_if=_omit_none)
+    outcomes: tuple[GetRunOutcome, ...] = Field(default=(), exclude_if=lambda value: not value)
     #: Why a run stopped short of a result: code, message, details and repair.
     terminal: ProcedureTerminal | None = Field(default=None, exclude_if=_omit_none)
-    #: What each terminal node did (the proposal it opened, the Capture it emitted).
-    terminal_egress: tuple[ProcedureTerminalEgress, ...] = ()
+    #: Compact summary of each terminal node (full children/diagnostics live in detail="proof").
+    terminal_egress_summary: tuple[GetRunTerminalSummary, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+    #: Full terminal egress (kept optional for legacy callers; omitted on compact summaries).
+    terminal_egress: tuple[ProcedureTerminalEgress, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
     #: C14: a finished run that read restricted Captures shows no result or
     #: node summaries to a reader without the key; this says which kinds.
     withheld: BodyRestricted | None = Field(default=None, exclude_if=_omit_none)
@@ -642,6 +734,7 @@ __all__ = [
     "LINE_CARD_RUNS",
     "OPERATIONAL_CARD_LIST_LIMIT",
     "RUNBOOK_CARD_RUNS",
+    "RUN_SUMMARY_RESULT_MAX_CHARS",
     "EnablementPrincipalKind",
     "GetCaptureCard",
     "GetCaptureDerivation",
@@ -659,6 +752,7 @@ __all__ = [
     "GetRunCurrentNode",
     "GetRunListMember",
     "GetRunNode",
+    "GetRunTerminalSummary",
     "GetRunbookCard",
     "GetRunbookStep",
     "RUN_CARD_LIST_MEMBERS_MAX",
@@ -684,4 +778,6 @@ __all__ = [
     "RunStatus",
     "RunbookStepAvailability",
     "capture_handle",
+    "summarize_terminal_egress",
+    "trim_run_result_preview",
 ]

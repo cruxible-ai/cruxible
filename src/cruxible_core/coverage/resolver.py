@@ -161,7 +161,8 @@ def _resolve_span_v3(
     manifest_floor: CoverageHealthV1,
     manifest_reasons: tuple[str, ...],
     manifest: CoverageManifestBodyV2 | None,
-    window_observations: tuple[CitationWindowObservation, ...],
+    visible_wanted: frozenset[tuple[str, int]],
+    source_windows: Sequence[CitationWindowObservation],
     additional_window_citation_ids: frozenset[str],
 ) -> CoverageSpanResultV3:
     """Resolve one source from its own proof boundary, never a global scan bit."""
@@ -177,17 +178,8 @@ def _resolve_span_v3(
     # every visible accepted selection.  The card fold below is citation-local,
     # so it cannot by itself notice a wanted selection omitted by the scanner's
     # global budget.
-    visible_wanted = {
-        (citation.commitment_digest, citation.byte_length or 0)
-        for citation in index.citations
-        if isinstance(citation, EvidenceCitationV2)
-        and citation.digest_kind == "exact_bytes"
-        and access.permits(citation.access_class)
-    }
-    if any(
-        not overlay.scanned(span.source, commitment_digest, byte_length)
-        for commitment_digest, byte_length in visible_wanted
-    ):
+    scanned_local = overlay.scanned_for(span.source)
+    if not visible_wanted.issubset(scanned_local):
         health = weakest_health(health, "partial")
         reasons.add("unscanned_selection")
 
@@ -222,7 +214,7 @@ def _resolve_span_v3(
                 withheld = True
                 continue
             byte_length = citation.byte_length or 0
-            locally_scanned = overlay.scanned(span.source, citation.commitment_digest, byte_length)
+            locally_scanned = (citation.commitment_digest, byte_length) in scanned_local
             if not _same_source(citation, span.source):
                 cards.append(
                     _card(
@@ -279,7 +271,7 @@ def _resolve_span_v3(
             if citation.commitment_digest in observed_digests:
                 continue
             byte_length = citation.byte_length or 0
-            if not overlay.scanned(span.source, citation.commitment_digest, byte_length):
+            if (citation.commitment_digest, byte_length) not in scanned_local:
                 health = weakest_health(health, "partial")
                 reasons.add("unscanned_selection")
                 continue
@@ -361,17 +353,11 @@ def _resolve_span_v3(
         ).add(identity)
     proofs = tuple(
         proof
-        for proof in overlay.source_scan_proofs
-        if proof.source == span.source
-        and (proof.commitment_digest, proof.byte_length) in visible_wanted
-        and overlay_occurrences.get((proof.commitment_digest, proof.byte_length), set())
-        == kept_occurrences.get((proof.commitment_digest, proof.byte_length), set())
+        for proof in overlay.proofs_for(span.source)
+        if (pair := (proof.commitment_digest, proof.byte_length)) in visible_wanted
+        and overlay_occurrences.get(pair) == kept_occurrences.get(pair)
     )
-    windows = tuple(
-        item
-        for item in window_observations
-        if item.source == span.source and item.citation_id in allowed_ids
-    )
+    windows = tuple(item for item in source_windows if item.citation_id in allowed_ids)
     match_state: CoverageMatchStateV1 = coverage_span_match_state(card.match_state for card in kept)
     return CoverageSpanResultV3(
         request=span,
@@ -473,25 +459,35 @@ def _manifest_floor_v3(
     return "complete", ()
 
 
-def resolve_coverage_v3(
+def _resolve_coverage_v3_with_digests(
     request: CoverageRequestV1,
     *,
     index: EvidenceCitationIndexV2,
     overlay: WorkingOccurrenceOverlayV2,
     access: CoverageAccessProfile,
+    index_digest: str,
+    overlay_digest: str,
     manifest: CoverageManifestBodyV2 | None = None,
     window_observations: tuple[CitationWindowObservation, ...] = (),
     additional_window_citation_ids: frozenset[str] = frozenset(),
 ) -> CoverageResultV3:
-    """Resolve association-native coverage with source-local proof health."""
+    """Internal resolver reusing digests already derived inside trusted service paths."""
 
-    index_digest = evidence_citation_index_digest(index)
-    overlay_digest = working_occurrence_overlay_digest(overlay)
     if index.at != request.at:
         raise ValueError("coverage resolves against one accepted coordinate at a time")
     manifest_floor, manifest_reasons = _manifest_floor_v3(
         manifest, request=request, index_digest=index_digest
     )
+    visible_wanted = frozenset(
+        (citation.commitment_digest, citation.byte_length or 0)
+        for citation in index.citations
+        if isinstance(citation, EvidenceCitationV2)
+        and citation.digest_kind == "exact_bytes"
+        and access.permits(citation.access_class)
+    )
+    windows_by_source: dict[bytes, list[CitationWindowObservation]] = {}
+    for item in window_observations:
+        windows_by_source.setdefault(item.source.sort_key, []).append(item)
     spans = tuple(
         _resolve_span_v3(
             span,
@@ -502,7 +498,8 @@ def resolve_coverage_v3(
             manifest_floor=manifest_floor,
             manifest_reasons=manifest_reasons,
             manifest=manifest,
-            window_observations=window_observations,
+            visible_wanted=visible_wanted,
+            source_windows=windows_by_source.get(span.source.sort_key, ()),
             additional_window_citation_ids=additional_window_citation_ids,
         )
         for span in request.spans
@@ -570,6 +567,31 @@ def resolve_coverage_v3(
             truncated_facets=(COVERAGE_FACET,) if truncated else (),
             reason_codes=byte_sorted(tuple(reason_codes)),
         ),
+    )
+
+
+def resolve_coverage_v3(
+    request: CoverageRequestV1,
+    *,
+    index: EvidenceCitationIndexV2,
+    overlay: WorkingOccurrenceOverlayV2,
+    access: CoverageAccessProfile,
+    manifest: CoverageManifestBodyV2 | None = None,
+    window_observations: tuple[CitationWindowObservation, ...] = (),
+    additional_window_citation_ids: frozenset[str] = frozenset(),
+) -> CoverageResultV3:
+    """Resolve association-native coverage with source-local proof health."""
+
+    return _resolve_coverage_v3_with_digests(
+        request,
+        index=index,
+        overlay=overlay,
+        access=access,
+        index_digest=evidence_citation_index_digest(index),
+        overlay_digest=working_occurrence_overlay_digest(overlay),
+        manifest=manifest,
+        window_observations=window_observations,
+        additional_window_citation_ids=additional_window_citation_ids,
     )
 
 

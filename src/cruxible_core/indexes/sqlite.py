@@ -12,7 +12,6 @@ import secrets
 import shutil
 import sqlite3
 import stat
-import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
@@ -59,6 +58,7 @@ from cruxible_core.indexes.projection import (
 )
 from cruxible_core.storage import fsync_directory as _fsync_directory
 from cruxible_core.storage.cas import BodyAccessContext
+from cruxible_core.storage.file_clone import clone_file
 
 # A bound piece is verified whole — a physical SHA-256 over the file, a
 # ``PRAGMA integrity_check`` page scan and a canonical logical re-export — and
@@ -439,35 +439,7 @@ def clone_verified_piece(parent: ProjectionHandle, destination: Path) -> bool:
     a swapped path cannot substitute other bytes. False selects a page copy.
     """
     source = parent._source_descriptor
-    if source is None or destination.exists():
-        return False
-    try:
-        if sys.platform == "darwin":
-            import ctypes
-
-            libc = ctypes.CDLL(None, use_errno=True)
-            at_fdcwd = -2
-            if libc.fclonefileat(source, at_fdcwd, os.fsencode(destination), 0) != 0:
-                return False
-        elif sys.platform.startswith("linux"):
-            import fcntl
-
-            ficlone = 0x40049409
-            target = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                fcntl.ioctl(target, ficlone, source)
-            except OSError:
-                os.close(target)
-                destination.unlink(missing_ok=True)
-                return False
-            os.close(target)
-        else:
-            return False
-        os.chmod(destination, 0o600)
-    except (OSError, AttributeError):
-        destination.unlink(missing_ok=True)
-        return False
-    return True
+    return source is not None and clone_file(source, destination, mode=0o600)
 
 
 def update_projection_database(

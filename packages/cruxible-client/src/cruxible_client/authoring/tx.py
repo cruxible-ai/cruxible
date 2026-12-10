@@ -40,6 +40,7 @@ from cruxible_client.contracts.get_reads import GetCoordinate
 from cruxible_client.contracts.orient import OrientSubjectKind
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.write import (
+    REBIND_TARGET_REPAIR,
     AboutChange,
     AddChange,
     CaptureEvidence,
@@ -69,6 +70,7 @@ from cruxible_client.contracts.write import (
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.sdk import ClaimView, Cruxible
+    from cruxible_client.contracts.authoring.models import MandateScopeAuthoring
 
 S = TypeVar("S", bound=Subject)
 TxStatus = Literal["accepted", "proposed", "would_accept", "would_await_approval", "unchanged"]
@@ -402,11 +404,25 @@ def read_subject(
     claims_map, coord = _fetch_live_claims_for_subjects(cx, (path,), at=read_at)
     views = claims_map.get(path, [])
     if not views:
-        # Confirm the Subject exists (raises crisp ref_not_found refusal when missing).
+        # Confirm the Subject exists (raises crisp ref_not_found refusal when missing)
+        # and re-fetch live claims if a short/alias ID resolved to a canonical ID.
         card = cx.get(f"{kind}/{sid}", at=at)
         canonical_ref = getattr(card, "ref", None)
+        resolved_sid: str | None = None
         if canonical_ref is not None and hasattr(canonical_ref, "id"):
-            sid = str(canonical_ref.id)
+            resolved_sid = _bare_subject_id(kind, str(canonical_ref.id))
+        elif canonical_ref is not None and hasattr(canonical_ref, "address"):
+            resolved_sid = _bare_subject_id(kind, str(canonical_ref.address))
+        elif isinstance(getattr(card, "identity", None), str) and card.identity:
+            resolved_sid = _bare_subject_id(kind, card.identity)
+        if resolved_sid is not None and resolved_sid != sid:
+            sid = resolved_sid
+            canonical_path = f"subjects/{kind}/{sid}.json"
+            refetch_at = getattr(card, "coordinate", None) or read_at
+            claims_map, coord = _fetch_live_claims_for_subjects(
+                cx, (canonical_path,), at=refetch_at
+            )
+            views = claims_map.get(canonical_path, [])
     return _build_subject_instance(model, subject_id=sid, claim_views=views, coordinate=coord)
 
 
@@ -1268,7 +1284,7 @@ class Tx:
         self._ensure_open()
         self._ensure_claim_because()
         if (target is None) == (from_capture is None):
-            raise ValueError("tx.rebind() takes target or from_capture, not both")
+            raise ValueError(REBIND_TARGET_REPAIR)
 
         resolved_target: str | SlotRef | None
         if target is None:
@@ -1663,10 +1679,12 @@ class Tx:
         operation: str | None = None,
         parameters: Mapping[str, Any] | None = None,
         mandate: Literal["settle", "propose", "none"] | None = None,
+        allow_create: bool | Sequence[str | type[Subject]] | None = None,
         expires: Any = None,
+        expires_at: Any = None,
         schedule: Any = None,
         carry_lines: bool = True,
-        renew_mandate: bool = True,
+        renew_mandate: bool = False,
         line_name: str | None = None,
         mandate_name: str | None = None,
         trigger_name: str | None = None,
@@ -1688,7 +1706,9 @@ class Tx:
             operation=operation,
             parameters=parameters,
             mandate=mandate,
+            allow_create=allow_create,
             expires=expires,
+            expires_at=expires_at,
             schedule=schedule,
             carry_lines=carry_lines,
             renew_mandate=renew_mandate,
@@ -1707,6 +1727,122 @@ class Tx:
         if name not in self._pipelines:
             self._pipelines.append(name)
         self._staged_pipelines.append((pipeline, _expected_pipeline_coordinate(pipeline)))
+        return self
+
+    def retire_mandate(self, mandate_name: str) -> Tx:
+        """Retire an accepted ``ProcedureMandate`` inside this atomic transaction."""
+        self._ensure_open()
+        from cruxible_client.contracts.authoring.inputs import ProcedureMandateInput
+
+        clean_name = mandate_name.removeprefix("ProcedureMandate:").removeprefix("Mandate:")
+        self._definitions.append(
+            ProcedureMandateInput(
+                kind="procedure_mandate",
+                name=clean_name,
+                retire=True,
+            )
+        )
+        return self
+
+    def renew_mandate(
+        self,
+        mandate_name: str,
+        *,
+        line_name: str | None = None,
+        preserve_scope: bool = True,
+        expires: Any = None,
+        expires_at: Any = None,
+        valid_from: Any = None,
+        grants: Literal["propose", "settle"] | None = None,
+        scope: Sequence[MandateScopeAuthoring] | None = None,
+        subject_creation: Sequence[str] | None = None,
+        allow_create: bool | Sequence[str | type[Subject]] | None = None,
+        subjects: Literal["expected"] | None = None,
+        suspended: bool | None = None,
+    ) -> Tx:
+        """Renew an accepted ``ProcedureMandate`` in place inside this atomic transaction.
+
+        Requires explicit ``expires=`` or ``expires_at=`` (no silent default or span copy).
+        When ``line_name`` is omitted, resolves the Mandate's current Line automatically.
+        """
+        self._ensure_open()
+        from cruxible_client.authoring.automation import MandateRenewalDraft
+        from cruxible_client.authoring.pipeline import PipelineError
+        from cruxible_client.authoring.sdk import _get_coordinate
+        from cruxible_client.contracts.procedure_mandates import ProcedureMandate
+
+        if allow_create is not None and subject_creation is not None:
+            raise ValueError(
+                "tx.renew_mandate() accepts either allow_create= or subject_creation=, not both"
+            )
+        resolved_sc: Sequence[str] | None = subject_creation
+        if allow_create is not None:
+            if allow_create is True:
+                raise ValueError(
+                    "tx.renew_mandate(allow_create=...) expects False or Subject kind names/"
+                    "classes (not bare True)."
+                )
+            if allow_create is False:
+                resolved_sc = ()
+            elif isinstance(allow_create, str):
+                resolved_sc = (allow_create,)
+            elif isinstance(allow_create, type) and issubclass(allow_create, Subject):
+                resolved_sc = (allow_create.subject_kind(),)
+            else:
+                resolved_sc = tuple(
+                    item.subject_kind()
+                    if isinstance(item, type) and issubclass(item, Subject)
+                    else str(item)
+                    for item in allow_create
+                )
+
+        if expires is None and expires_at is None:
+            raise PipelineError(
+                "Mandate renewal requires an explicit expires= (duration such as 'P30D' or "
+                "timedelta) or expires_at= (UTC datetime); no default validity window or "
+                "previous-span copy is applied."
+            )
+
+        clean_mandate = mandate_name.removeprefix("ProcedureMandate:").removeprefix("Mandate:")
+        resolved_line = None if line_name is None else line_name.removeprefix("Line:")
+        # Read the grant and its Line at the transaction's selected coordinate.
+        # Pin unguarded renewals to that read so a concurrent grant change must
+        # pass the normal optimistic definition check at commit.
+        proof_res = self._cx._get(
+            f"ProcedureMandate:{clean_mandate}",
+            "proof",
+            None,
+            self._at if isinstance(self._at, AcceptedCoordinate) else None,
+            at_text=self._at if isinstance(self._at, str) and self._at != "head" else None,
+        )
+        coord = _get_coordinate(proof_res)
+        proof = proof_res.proof if isinstance(proof_res.proof, Mapping) else None
+        env = proof.get("envelope") if isinstance(proof, Mapping) else None
+        if not isinstance(env, Mapping):
+            raise PipelineError(
+                f"ProcedureMandate {clean_mandate!r} is not accepted; pass an accepted "
+                "Mandate name."
+            )
+        current = ProcedureMandate.model_validate(env)
+        draft = MandateRenewalDraft(
+            self._cx.at(coord),
+            line_name=resolved_line or current.line.target.name,
+            mandate_name=clean_mandate,
+            preserve_scope=preserve_scope,
+            expires=expires,
+            expires_at=expires_at,
+            valid_from=valid_from,
+            grants=grants,
+            scope=scope,
+            subject_creation=resolved_sc,
+            subjects=subjects,
+            suspended=suspended,
+            rationale=self._because,
+        )
+        plan = draft._plan()
+        if self._at is None or self._at == "head":
+            self._at = coord
+        self._definitions.append(plan["mandate_input"])
         return self
 
     def note(
@@ -1848,8 +1984,8 @@ class Tx:
             1 for ch in outcome.changes if ch.op in ("set", "add") and not ch.already_live
         )
         claims_retired = sum(1 for ch in outcome.changes if ch.op == "retire")
-        claims_rebound = sum(
-            1 for ch in outcome.changes if ch.op == "rebind" and not ch.already_live
+        claims_rebound = len(
+            {ch.revises for ch in outcome.changes if ch.op == "rebind" and not ch.already_live}
         )
         claims_repinned = sum(
             1 for ch in outcome.changes if ch.op == "repin" and not ch.already_live

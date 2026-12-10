@@ -317,7 +317,29 @@ def test_automation_succeed_closure_and_scope_preserving_mandate_renewal(
         assert restored.subject_creation == ("sec.advisory",)
         assert restored.expires_at - restored.valid_from == timedelta(days=30)
 
-        # 4. Subsequent duration-only renewal on an active settle Mandate works cleanly too.
+        # 4. Subsequent duration-only same-name in-place renewal on an active settle Mandate
+        # requires explicit expires= or expires_at= (no silent P30D default or span copy).
+        from cruxible_client.advanced import PipelineError
+
+        with pytest.raises(PipelineError, match=r"expires=.*expires_at="):
+            cx.line("sec.ingest.line").renew_mandate("sec.ingest.mandate")
+        with pytest.raises(PipelineError, match=r"expires=.*expires_at="):
+            cx.line("sec.ingest.line").renew_mandate("sec.ingest.mandate", expires=None)
+        with pytest.raises(PipelineError, match=r"not both"):
+            cx.line("sec.ingest.line").renew_mandate(
+                "sec.ingest.mandate",
+                expires="P30D",
+                expires_at=datetime(2028, 1, 1, tzinfo=UTC),
+            )
+        # Succession with renew_mandate=True and no mandate_expires refuses (no span copy).
+        no_exp_succ = cx.automation("sec.ingest").succeed(
+            procedure=seq_v2,
+            carry_lines=True,
+            renew_mandate=True,
+        )
+        with pytest.raises(PipelineError, match=r"expires=.*expires_at="):
+            no_exp_succ.change_set()
+
         extend = cx.line("sec.ingest.line").renew_mandate(
             "sec.ingest.mandate",
             preserve_scope=True,
@@ -337,6 +359,25 @@ def test_automation_succeed_closure_and_scope_preserving_mandate_renewal(
         assert isinstance(extended_proof, dict)
         extended = ProcedureMandate.model_validate(extended_proof["envelope"])
         assert extended.expires_at - extended.valid_from == timedelta(days=90)
+
+        # 4b. Same-name in-place renewal with explicit expires_at= UTC datetime lands cleanly.
+        target_expires_at = datetime.now(UTC) + timedelta(days=120)
+        fixed_renewal = cx.line("sec.ingest.line").renew_mandate(
+            "sec.ingest.mandate",
+            preserve_scope=True,
+            expires_at=target_expires_at,
+        )
+        fixed_preview = fixed_renewal.preview()
+        assert fixed_preview.ready, fixed_preview.diagnostics
+        fixed_intent = fixed_renewal.submit(accept="never")
+        assert fixed_intent.proposal_id is not None
+        _approve_and_activate(cx, reviewer_key, fixed_intent.proposal_id)
+
+        fixed_proof = cx._get("ProcedureMandate:sec.ingest.mandate", "proof", None, None).proof
+        assert isinstance(fixed_proof, dict)
+        fixed_mandate = ProcedureMandate.model_validate(fixed_proof["envelope"])
+        assert fixed_mandate.expires_at == target_expires_at
+        assert fixed_mandate.lifecycle.predecessor_digest == str(extended_proof["artifact_digest"])
 
         # 5. Stale preview check on renew_mandate refuses if head moves before submit.
         stale = cx.line("sec.ingest.line").renew_mandate(

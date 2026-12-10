@@ -853,6 +853,10 @@ def _claim_surface_diagnostics(
         (f"{prefix}additional_sources[{index}]", extra)
         for index, extra in enumerate(payload.additional_sources)
     )
+    sources.extend(
+        (f"{prefix}additional_rebinds[{index}].source", binding.source)
+        for index, binding in enumerate(payload.additional_rebinds)
+    )
     for source_path_label, source_item in sources:
         if isinstance(source_item, WorkingSelectionObservation):
             count = source_item.selector.observed_occurrence_count

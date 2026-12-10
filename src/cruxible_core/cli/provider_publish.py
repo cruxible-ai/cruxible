@@ -219,7 +219,15 @@ def packager_command(
                 f"install {RUNTIME_REQUIREMENT} there"
             )
         return (configured, "-m", SINGLE_FILE_MODULE)
-    uv_run = (_uv(), "run", "--no-project", *(("--offline",) if offline else ()), "--with")
+    uv_run = (
+        _uv(),
+        "run",
+        "--python",
+        sys.executable,
+        "--no-project",
+        *(("--offline",) if offline else ()),
+        "--with",
+    )
     links = (
         ("--find-links", str(find_links.resolve()), *(("--no-index",) if offline else ()))
         if find_links is not None
@@ -521,6 +529,8 @@ class _PipelineBinding:
     record_sets: tuple[str, ...]
     refusals: dict[str, dict[str, Any]]
     observed_at_field: str | None = None
+    optional_files: tuple[str, ...] = ()
+    item_holds: bool = False
 
 
 def _resolve_pipeline_binding(
@@ -529,11 +539,17 @@ def _resolve_pipeline_binding(
     pipeline: str,
     *,
     at: str | None = None,
+    capability: str | None = None,
+    pipeline_meta: Mapping[str, Any] | None = None,
 ) -> _PipelineBinding:
     """Resolve one accepted pipeline Procedure and its pure derive slot at one coordinate."""
 
     from cruxible_client.contracts._root import ProcedureReadiness
-    from cruxible_client.contracts.capabilities import Capability, is_reserved_capability_name
+    from cruxible_client.contracts.capabilities import (
+        Capability,
+        is_reserved_capability_name,
+        parse_capability_ref,
+    )
     from cruxible_client.contracts.get_reads import GetRequest
     from cruxible_client.contracts.shapes import CaptureType, Contract, EnumType, ListType
 
@@ -581,6 +597,26 @@ def _resolve_pipeline_binding(
             "pipeline binding requires a single pure reducer slot"
         )
     slot_name, cap = pure_slots[0]
+    if capability is not None:
+        try:
+            requested = parse_capability_ref(capability.removeprefix("Capability:"))
+        except ValueError as exc:
+            raise ConfigError(f"--capability requires NAME@N: {exc}") from exc
+        if requested.name != cap.name:
+            raise ConfigError(
+                f"--capability must select a version of the reducer slot {cap.name!r}"
+            )
+        if requested.spelling != cap.ref.spelling:
+            env = _accepted_envelope(
+                client, instance_id, f"Capability:{requested.spelling}", at=coord
+            )
+            if env is None:
+                raise ConfigError(
+                    f"--capability {requested.spelling} is not accepted at the selected coordinate"
+                )
+            cap = Capability.model_validate(env)
+            if cap.effect != "pure":
+                raise ConfigError(f"--capability {requested.spelling} must be pure")
 
     in_env = _accepted_envelope(client, instance_id, f"Contract:{cap.in_.spelling}", at=coord)
     out_env = _accepted_envelope(client, instance_id, f"Contract:{cap.out.spelling}", at=coord)
@@ -628,12 +664,11 @@ def _resolve_pipeline_binding(
     # historical `<pipeline>.refusal@N` versions or hardcoding `absorbable`.
     refusals: dict[str, dict[str, Any]] = {}
     observed_at_field: str | None = None
-    pipeline_meta = (
-        defn.annotations.get("cruxible_pipeline_v1")
-        if isinstance(defn.annotations, Mapping)
-        else None
-    )
+    optional_files: tuple[str, ...] = ()
+    if pipeline_meta is None and isinstance(defn.annotations, Mapping):
+        pipeline_meta = defn.annotations.get("cruxible_pipeline_v1")
     if isinstance(pipeline_meta, Mapping):
+        optional_files = tuple(pipeline_meta.get("optional_files", ()))
         raw_obs = pipeline_meta.get("observed_at_field")
         if isinstance(raw_obs, str) and raw_obs:
             observed_at_field = raw_obs
@@ -693,6 +728,10 @@ def _resolve_pipeline_binding(
         record_sets=record_sets,
         refusals=refusals,
         observed_at_field=observed_at_field,
+        optional_files=optional_files,
+        item_holds="holds" in out_contract.fields
+        and isinstance(pipeline_meta, Mapping)
+        and pipeline_meta.get("item_holds") is True,
     )
 
 
@@ -812,6 +851,12 @@ def _stage_pipeline_source(
         "        if _obs_field is not None\n"
         "        else kwargs\n"
         "    )\n"
+        "    _user_kwargs = dict(_user_kwargs)\n"
+        f"    for _name in {binding.optional_files!r}:\n"
+        "        _files = _user_kwargs[_name]\n"
+        "        if len(_files) > 1:\n"
+        "            raise ValueError(f'optional file {_name!r} has multiple matches')\n"
+        "        _user_kwargs[_name] = _files[0] if _files else None\n"
         "    _sig = _cruxible_inspect.signature(_fn)\n"
         "    _has_var_kw = any(\n"
         "        _p.kind is _cruxible_inspect.Parameter.VAR_KEYWORD\n"
@@ -847,12 +892,14 @@ def _stage_pipeline_source(
         "            f'(or list of rows for a single-target pipeline), not '\n"
         "            f'{type(_returned).__name__}'\n"
         "        )\n"
+        f"    _extra = {{'holds': _doc.get('holds', [])}} if {binding.item_holds!r} else {{}}\n"
         "    _sources = []\n"
         f"    for _cap_name in {binding.capture_inputs!r}:\n"
         "        if _cap_name in kwargs:\n"
         "            _sources.extend(__cruxible_pipeline_collect_captures__(kwargs[_cap_name]))\n"
         "    if _sources:\n"
-        "        return {_out_field: _cruxible_derived_capture(_doc, derived_from=_sources)}\n"
+        "        _capture = _cruxible_derived_capture(_doc, derived_from=_sources)\n"
+        "        return {**_extra, _out_field: _capture}\n"
         "    _obs_raw = kwargs.get(_obs_field) if _obs_field is not None else None\n"
         "    if not isinstance(_obs_raw, str) or not _obs_raw:\n"
         "        raise ValueError(\n"
@@ -864,7 +911,8 @@ def _stage_pipeline_source(
         "            'state-only pipeline observation timestamp must be timezone-aware'\n"
         "        )\n"
         "    _obs_dt = _obs_dt.astimezone(_cruxible_timezone.utc)\n"
-        "    return {_out_field: _cruxible_derived_capture(_doc, observed_at=_obs_dt)}\n\n"
+        "    _capture = _cruxible_derived_capture(_doc, observed_at=_obs_dt)\n"
+        "    return {**_extra, _out_field: _capture}\n\n"
         "class __CruxiblePipelineDeriveOperation__(_cruxible_DeriveOperation):\n"
         "    def __call__(self, context):\n"
         "        _payload = dict(context.input)\n"
@@ -1418,6 +1466,7 @@ def publish_provider_file(  # noqa: PLR0913
     only: tuple[str, ...] = (),
     control_domain: str = "operator",
     runtime_wheel: Path | None = None,
+    wheelhouse: str | Path | None = None,
     dependency_wheels: tuple[Path, ...] = (),
     build_dependency_wheels: tuple[Path, ...] = (),
     declares: Path | None = None,
@@ -1425,6 +1474,8 @@ def publish_provider_file(  # noqa: PLR0913
     dry_run: bool | None = None,
     at: str | None = None,
     pipeline: str | None = None,
+    capability: str | None = None,
+    pipeline_meta: Mapping[str, Any] | None = None,
     fn: str | None = None,
 ) -> PublishResult:
     """Build ``file`` into a provider wheel and install it on ``instance_id``.
@@ -1436,6 +1487,8 @@ def publish_provider_file(  # noqa: PLR0913
     ``build``, and wheel packaging while preserving the authored file's digest.
     """
 
+    if capability is not None and pipeline is None:
+        raise ConfigError("--capability requires --pipeline")
     if fn is not None and pipeline is None:
         raise ConfigError("--fn requires --pipeline")
     file = file.resolve()
@@ -1443,6 +1496,23 @@ def publish_provider_file(  # noqa: PLR0913
         raise ConfigError(f"{file} is not a Python file")
     distribution = canonical_distribution_name(name) if name else default_distribution_name(file)
     module_name = file.stem
+    if wheelhouse is not None:
+        directory = Path(wheelhouse)
+        if not directory.is_dir():
+            raise ConfigError(f"--wheelhouse {directory} is not a directory")
+        # Accept both a flat wheelhouse and the runtime/deps/build layout produced
+        # by scripts/provision_provider_wheelhouse.py. Build pins have their own scope.
+        dependency_wheels = (
+            *dependency_wheels,
+            *sorted(directory.glob("*.whl")),
+            *sorted((directory / "runtime").glob("*.whl")),
+            *sorted((directory / "deps").glob("*.whl")),
+        )
+        build_dependency_wheels = (
+            *build_dependency_wheels,
+            *sorted((directory / "build").glob("*.whl")),
+        )
+        offline = True
     effective_runtime, local_by_name, build_local_by_name = _collect_scoped_local_wheels(
         distribution=distribution,
         runtime_wheel=runtime_wheel,
@@ -1459,7 +1529,9 @@ def publish_provider_file(  # noqa: PLR0913
     source_digest = "sha256:" + hashlib.sha256(authored_source).hexdigest()
     pipeline_binding: _PipelineBinding | None = None
     if pipeline is not None:
-        pipeline_binding = _resolve_pipeline_binding(client, instance_id, pipeline, at=at)
+        pipeline_binding = _resolve_pipeline_binding(
+            client, instance_id, pipeline, at=at, capability=capability, pipeline_meta=pipeline_meta
+        )
         source, _chosen_fn = _stage_pipeline_source(
             authored_source, file=file, fn=fn, binding=pipeline_binding
         )
@@ -1576,7 +1648,14 @@ def publish_provider_file(  # noqa: PLR0913
 
         def _lock_project() -> None:
             try:
-                _uv_step(("lock", *offline_flag), cwd=project, what="uv lock")
+                lock_links = (
+                    ("--no-index", "--find-links", str(wheels)) if wheelhouse is not None else ()
+                )
+                _uv_step(
+                    ("lock", "--python", sys.executable, *offline_flag, *lock_links),
+                    cwd=project,
+                    what="uv lock",
+                )
             except ConfigError as exc:
                 if offline:
                     missing = _knowable_offline_missing_distributions(

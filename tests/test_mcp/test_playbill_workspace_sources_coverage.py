@@ -128,6 +128,87 @@ def test_sources_propose_compiles_the_discovered_catalog_and_sends_no_caller_byt
         )
 
 
+def test_sources_propose_resolves_workspace_path_and_refuses_ambiguous_or_evidence_only(
+    monkeypatch,  # type: ignore[no-untyped-def]
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    (workspace / "docs").mkdir(parents=True)
+    (workspace / "docs/decision.md").write_text("status: ready\n", encoding="utf-8")
+    (workspace / "docs/notes.md").write_text("notes\n", encoding="utf-8")
+    (workspace / "docs/shared.md").write_text("shared\n", encoding="utf-8")
+    catalog = FileCatalog(
+        catalog_kind="portable",
+        entries=(
+            FileCatalogEntry(
+                name="decision",
+                locator="docs/decision.md",
+                document_id="decision",
+                document_kind="decision",
+                title="Decision",
+                media_type="text/markdown",
+                governance_scope=("project:playbill",),
+            ),
+            FileCatalogEntry(name="notes", locator="docs/notes.md"),
+            FileCatalogEntry(
+                name="shared-a",
+                locator="docs/shared.md",
+                document_id="shared-a",
+                document_kind="decision",
+                title="Shared A",
+                media_type="text/markdown",
+                governance_scope=("project:playbill",),
+            ),
+            FileCatalogEntry(
+                name="shared-b",
+                locator="docs/shared.md",
+                document_id="shared-b",
+                document_kind="decision",
+                title="Shared B",
+                media_type="text/markdown",
+                governance_scope=("project:playbill",),
+            ),
+        ),
+    )
+    catalog_file = workspace / ".cruxible/files.yaml"
+    catalog_file.parent.mkdir(parents=True, exist_ok=True)
+    catalog_file.write_text(catalog.model_dump_json(), encoding="utf-8")
+    monkeypatch.setenv("CRUXIBLE_MCP_WORKSPACE_ROOT", str(workspace))
+    proposed: dict[str, Any] = {}
+
+    class StubClient:
+        def file_context(self, instance_id: str) -> contracts.FileContext:
+            return contracts.FileContext(accepted_coordinate=_coordinate(), documents=[])
+
+        def propose_file_bundle(
+            self, instance_id: str, **arguments: Any
+        ) -> contracts.ProposalInspection:
+            proposed.clear()
+            proposed.update(arguments)
+            return contracts.ProposalInspection(proposal={}, accepted_coordinate=_coordinate())
+
+    monkeypatch.setattr(handlers, "_get_client", lambda: StubClient())
+
+    # Relative workspace path resolves to canonical source.name ("decision").
+    handlers.handle_playbill_files_propose(
+        "inst_test", file="docs/decision.md", proposal_name="revise-decision-path"
+    )
+    assert proposed["file"] == "decision"
+    assert "docs/decision.md" not in str(proposed["bundle"])
+
+    # Evidence-only path refuses clearly.
+    with pytest.raises(DataValidationError, match="evidence-only"):
+        handlers.handle_playbill_files_propose(
+            "inst_test", file="docs/notes.md", proposal_name="revise-notes-path"
+        )
+
+    # Ambiguous path refuses with candidate source names.
+    with pytest.raises(DataValidationError, match="shared-a, shared-b"):
+        handlers.handle_playbill_files_propose(
+            "inst_test", file="docs/shared.md", proposal_name="revise-shared-path"
+        )
+
+
 def test_workspace_coverage_derives_observations_from_decision_bearing_selection(
     monkeypatch,  # type: ignore[no-untyped-def]
     tmp_path: Path,

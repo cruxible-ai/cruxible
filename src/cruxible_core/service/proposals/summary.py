@@ -914,7 +914,15 @@ def service_review_summary(
                     truncated=blast_radius.truncated,
                     truncated_reason=blast_radius.truncated_reason,
                 )
+        reason_counts = instance.refusal_index().rejection_reason_counts(
+            instance, limit=MAX_GROUPS + 1
+        )
+        reasons_truncated = len(reason_counts) > MAX_GROUPS
+        if reasons_truncated:
+            reason_counts.popitem()
         summary = ProposalReviewSummary(
+            rejection_reason_counts=reason_counts,
+            rejection_reason_counts_truncated=reasons_truncated,
             proposal_id=admission.proposal_id,
             candidate_digest=digest,
             settlement_base=AcceptedCoordinate.from_internal(

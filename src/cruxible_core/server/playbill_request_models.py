@@ -31,6 +31,7 @@ from cruxible_client.contracts.proposal_summary import (
     REVIEW_CHANGES_PAGE,
     REVIEW_CHANGES_PAGE_MAX,
 )
+from cruxible_client.contracts.refusal_receipts import ProposalReasonCode
 from cruxible_client.contracts.types import (
     DECOMMISSION_REASON_MAX_LENGTH,
     CompilerCoordinate,
@@ -324,6 +325,9 @@ class ProposalReadmitRequest(_StrictPlaybillRequest):
 class ProposalWithdrawRequest(_StrictPlaybillRequest):
     tag: Literal["playbill-proposal-withdraw-request-v1"] = "playbill-proposal-withdraw-request-v1"
     reason: CallerText = Field(min_length=1, max_length=1_000)
+    reason_code: ProposalReasonCode | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     dry_run: DryRun = None
     at: PreviewAt = None
 
@@ -331,6 +335,9 @@ class ProposalWithdrawRequest(_StrictPlaybillRequest):
 class ProposalRejectRequest(_StrictPlaybillRequest):
     tag: Literal["playbill-proposal-reject-request-v1"] = "playbill-proposal-reject-request-v1"
     reason: CallerText = Field(min_length=1, max_length=1_000)
+    reason_code: ProposalReasonCode | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     dry_run: DryRun = None
     at: PreviewAt = None
 

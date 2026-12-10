@@ -93,6 +93,16 @@ def normalize_subject_ref(raw: str) -> tuple[str, str]:
     ref_match = _CANONICAL_REF_RE.fullmatch(text)
     if ref_match is not None:
         return ref_match.group(1), ref_match.group(2)
+    if text.count("/") > 1:
+        raise ValueError(
+            f"invalid subject reference {raw!r}; expected canonical 'kind/id' with a single '/' "
+            "(subject IDs cannot contain '/'; replace extra '/' in the slug, or pass Ref(kind, id))"
+        )
+    if "/" not in text:
+        raise ValueError(
+            f"invalid subject reference {raw!r}; expected canonical 'kind/id' separated by '/' "
+            "(for example 'decision/d04'), or two arguments Ref(kind, id)"
+        )
     raise ValueError(
         f"invalid subject reference {raw!r}; expected canonical 'kind/id' "
         "(for example 'decision/d04')"
@@ -149,7 +159,26 @@ class Ref(Generic[K_co]):
         else:
             kind = ref_or_kind.strip()
             sid = subject_id.strip()
-            if not _KIND_RE.fullmatch(kind) or not sid or "/" in sid:
+            if "/" in kind:
+                raise ValueError(
+                    f"invalid subject reference ({ref_or_kind!r}, {subject_id!r}): "
+                    f"first argument already contains '/' — pass either single-argument "
+                    f"Ref({kind!r}) or two-argument Ref(kind, id) with a bare kind"
+                )
+            if "/" in sid:
+                if sid.startswith(f"{kind}/"):
+                    bare = sid[len(kind) + 1 :]
+                    raise ValueError(
+                        f"invalid subject reference ({ref_or_kind!r}, {subject_id!r}): "
+                        f"subject_id must not contain '/' — pass bare id Ref({kind!r}, {bare!r}) "
+                        f"or single-argument Ref({sid!r})"
+                    )
+                raise ValueError(
+                    f"invalid subject reference ({ref_or_kind!r}, {subject_id!r}): "
+                    f"subject_id must not contain '/' — if passing a full 'kind/id' reference, "
+                    f"use single-argument Ref({sid!r}) instead of Ref(kind, subject_id)"
+                )
+            if not _KIND_RE.fullmatch(kind) or not sid:
                 raise ValueError(f"invalid subject reference ({ref_or_kind!r}, {subject_id!r})")
         self._kind = kind
         self._id = sid

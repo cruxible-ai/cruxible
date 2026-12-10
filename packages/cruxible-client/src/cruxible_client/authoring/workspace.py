@@ -1050,8 +1050,10 @@ def write_projection_index(workspace: str | Path) -> int | None:
 
     - ``.gitignore``: ``*`` to ignore every floor file in Git, including itself;
 
-    - ``.ignore``: un-ignore floor files for ripgrep so ``rg .cruxible/floor``
-      searches exported state out of the box without changing Git status;
+    - ``.ignore``: un-ignore ``*.yaml``, ``INDEX``, and ``README.md`` for
+      ripgrep so ``rg .cruxible/floor`` searches governed state out of the box
+      without changing Git status, while excluding ``*.txt`` raw sidecars,
+      ``checksums.json``, and ``changes/*.json``;
 
     - ``sources/INDEX``: ``sources/LEDGER`` with each source's locator replaced
       by the workspace path its catalog entry (by source name, or by the
@@ -1081,7 +1083,7 @@ def write_projection_index(workspace: str | Path) -> int | None:
     _write_workspace_local(
         output_root,
         f"{FLOOR_PATH}/.ignore",
-        b"!*\n!*/\n.gitignore\n.ignore\n",
+        b"*\n!*/\n!*.yaml\n!INDEX\n!README.md\n",
         only_if_changed=True,
     )
     ledger = _sources_ledger(floor)
@@ -1718,6 +1720,23 @@ def next_unobserved_reasons(domains: Sequence[str], workspace_root: Path) -> lis
     return reasons
 
 
+def _has_v1_sources_catalog(root: Path) -> bool:
+    candidates = (
+        workspace_path(root, "files.yaml"),
+        root / "files.yaml",
+    )
+    existing = tuple(path for path in candidates if path.is_file())
+    if len(existing) != 1 or not existing[0].resolve().is_relative_to(root):
+        return False
+    import yaml
+
+    try:
+        raw_cat = yaml.safe_load(read_regular_file(existing[0]))
+    except (OSError, ValueError, yaml.YAMLError):
+        return False
+    return isinstance(raw_cat, dict) and raw_cat.get("format") == "cruxible-sources-v1"
+
+
 def observe_next_workspace(
     workspace: str | Path,
     *,
@@ -1782,17 +1801,7 @@ def observe_next_workspace(
     except (OSError, ValueError, CruxibleError):
         _observe_presentation_policy(observation, root, known_source_ids=())
         return observation
-    is_v1_sources_file = False
-    if skip_uncited_v1_sources and len(existing) == 1:
-        import yaml
-
-        try:
-            raw_cat = yaml.safe_load(read_regular_file(existing[0]))
-            is_v1_sources_file = (
-                isinstance(raw_cat, dict) and raw_cat.get("format") == "cruxible-sources-v1"
-            )
-        except (OSError, ValueError, yaml.YAMLError):
-            is_v1_sources_file = False
+    is_v1_sources_file = skip_uncited_v1_sources and _has_v1_sources_catalog(root)
     _observe_presentation_policy(
         observation,
         root,
@@ -1803,11 +1812,6 @@ def observe_next_workspace(
     missing: list[dict[str, str | None]] = []
     for entry in sources.file_entries:
         if only_set is not None and entry.name not in only_set:
-            continue
-        if is_v1_sources_file and entry.document_id is None and only_set is None:
-            # Governed `cruxible-sources-v1` views list all workspace sources; when a
-            # live daemon is queried via `cited_only=True`, skip uncited evidence-only
-            # entries so idle `next` reads zero uncited workspace files.
             continue
         try:
             path = sources.path_for_file(entry.name)
@@ -1824,6 +1828,11 @@ def observe_next_workspace(
                     "locator": entry.locator,
                 }
             )
+            continue
+        if is_v1_sources_file and entry.document_id is None and only_set is None:
+            # Governed `cruxible-sources-v1` views list all workspace sources; when a
+            # live daemon is queried via `cited_only=True`, skip reading/hashing
+            # uncited evidence-only entries so idle `next` reads zero uncited files.
             continue
         try:
             content = read_projection_source(path)
@@ -2297,6 +2306,7 @@ def observe_next_workspace_with_coverage(
     """
 
     from cruxible_client.authoring.source_file import (
+        SourceFileError,
         load_local_root_aliases,
         local_observed_roots,
         read_governed_sources,
@@ -2337,77 +2347,174 @@ def observe_next_workspace_with_coverage(
     # Read ONLY cited / Document-linked / Note-linked governed workspace sources so
     # idle `next` reads never scale with uncited workspace registrations, or ONLY the
     # requested `only_source_ids` via keyed lookups for scoped repin/settlement checks.
+    # Bind source listing, coverage resolution, and the caller's subsequent `next` read
+    # to one verified coordinate so concurrent head advances never fabricate `gone`.
+    pinned_coordinate: contracts.AcceptedCoordinate | None = (
+        contracts.AcceptedCoordinate.model_validate(coordinate) if coordinate is not None else None
+    )
+    pinned_at: str | None = pinned_coordinate.git_oid if pinned_coordinate is not None else None
+    listed_git_oid: str | None = None
+    coordinate_skew = False
     governed_workspace_paths: dict[str, tuple[Path, str | None]] = {}
     governed_resolved_ids: set[str] = set()
+    non_workspace_live_ids: set[str] = set()
+    unregistered_cited_ids: set[str] = set()
+    unregistered_cited_supported = False
+    unreadable_existing_workspace_file = False
     has_governed_workspace = False
     client_supports_sources = False
+    source_listing_failed = False
     if valid_workspace and hasattr(client, "list_sources"):
         client_supports_sources = True
         governed: dict[str, SourceRegistration] = {}
         try:
+            if pinned_coordinate is None and hasattr(client, "head"):
+                head_res = cast(Any, client).head(instance_id)
+                head_coord = getattr(head_res, "coordinate", None)
+                if head_coord is not None:
+                    pinned_coordinate = contracts.AcceptedCoordinate.model_validate(
+                        head_coord.model_dump(mode="json")
+                        if hasattr(head_coord, "model_dump")
+                        else head_coord
+                    )
+                    pinned_at = pinned_coordinate.git_oid
             if only_set is not None:
                 ordered_ids = sorted(only_set, key=lambda item: item.encode("utf-8"))
                 list_fn = cast(Any, client).list_sources
-                supports_batch = False
-                if len(ordered_ids) > 1:
-                    import inspect
+                import inspect
 
-                    sig_params: Mapping[str, inspect.Parameter] = {}
-                    try:
-                        sig_params = inspect.signature(list_fn).parameters
-                    except (TypeError, ValueError):
-                        sig_params = {}
-                    supports_batch = "source_ids" in sig_params or any(
-                        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
-                    )
+                sig_params: Mapping[str, inspect.Parameter] = {}
+                try:
+                    sig_params = inspect.signature(list_fn).parameters
+                except (TypeError, ValueError):
+                    sig_params = {}
+                has_var_kw = any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                )
+                supports_batch = len(ordered_ids) > 1 and ("source_ids" in sig_params or has_var_kw)
+                supports_at = "at" in sig_params or has_var_kw
                 if supports_batch:
                     for start in range(0, len(ordered_ids), 500):
                         chunk = ordered_ids[start : start + 500]
-                        page = list_fn(
-                            instance_id,
-                            source_ids=chunk,
-                            include_retired=False,
-                            limit=len(chunk),
-                        )
+                        call_kwargs: dict[str, Any] = {
+                            "source_ids": chunk,
+                            "include_retired": False,
+                            "limit": len(chunk),
+                        }
+                        if supports_at and pinned_at is not None:
+                            call_kwargs["at"] = pinned_at
+                        page = list_fn(instance_id, **call_kwargs)
+                        page_oid = getattr(page, "git_oid", None)
+                        if isinstance(page_oid, str) and page_oid:
+                            if pinned_at is None:
+                                pinned_at = page_oid
+                            elif page_oid != pinned_at:
+                                coordinate_skew = True
+                                break
+                            if listed_git_oid is None:
+                                listed_git_oid = page_oid
+                            elif listed_git_oid != page_oid:
+                                coordinate_skew = True
+                                break
+                        elif pinned_at is not None and page_oid is not None:
+                            coordinate_skew = True
+                            break
                         for entry in page.items:
                             reg = SourceRegistration.model_validate(
                                 entry.source.model_dump(mode="json")
                             )
-                            if (
-                                reg.source_id in only_set
-                                and reg.lifecycle.state == "live"
-                                and isinstance(reg.spec, WorkspaceSourceSpec)
-                            ):
-                                governed[reg.source_id] = reg
+                            if reg.source_id in only_set and reg.lifecycle.state == "live":
+                                governed_resolved_ids.add(reg.source_id)
+                                if isinstance(reg.spec, WorkspaceSourceSpec):
+                                    governed[reg.source_id] = reg
+                                else:
+                                    non_workspace_live_ids.add(reg.source_id)
                 else:
                     for sid in ordered_ids:
-                        page = list_fn(
-                            instance_id,
-                            source_id=sid,
-                            include_retired=False,
-                            limit=1,
-                        )
+                        call_kwargs = {
+                            "source_id": sid,
+                            "include_retired": False,
+                            "limit": 1,
+                        }
+                        if supports_at and pinned_at is not None:
+                            call_kwargs["at"] = pinned_at
+                        page = list_fn(instance_id, **call_kwargs)
+                        page_oid = getattr(page, "git_oid", None)
+                        if isinstance(page_oid, str) and page_oid:
+                            if pinned_at is None:
+                                pinned_at = page_oid
+                            elif page_oid != pinned_at:
+                                coordinate_skew = True
+                                break
+                            if listed_git_oid is None:
+                                listed_git_oid = page_oid
+                            elif listed_git_oid != page_oid:
+                                coordinate_skew = True
+                                break
+                        elif pinned_at is not None and page_oid is not None:
+                            coordinate_skew = True
+                            break
                         if not page.items:
                             continue
                         reg = SourceRegistration.model_validate(
                             page.items[0].source.model_dump(mode="json")
                         )
-                        if reg.lifecycle.state == "live" and isinstance(
-                            reg.spec, WorkspaceSourceSpec
-                        ):
-                            governed[sid] = reg
+                        if reg.lifecycle.state == "live":
+                            governed_resolved_ids.add(sid)
+                            if isinstance(reg.spec, WorkspaceSourceSpec):
+                                governed[sid] = reg
+                            else:
+                                non_workspace_live_ids.add(sid)
             else:
+                unregistered_supported_flag: list[bool] = []
                 _coord, governed = read_governed_sources(
                     cast(Any, client),
                     instance_id,
                     source_class="workspace",
                     include_retired=False,
                     cited_only=True,
+                    at=pinned_at,
                     need_coordinate=False,
+                    unregistered_out=unregistered_cited_ids,
+                    unregistered_supported_out=unregistered_supported_flag,
                 )
-        except Exception:  # noqa: BLE001 - fake/offline coverage clients fall back gracefully
+                unregistered_cited_supported = bool(
+                    unregistered_supported_flag and unregistered_supported_flag[0]
+                )
+                if _coord.git_oid and _coord.git_oid != "0" * 40:
+                    listed_git_oid = _coord.git_oid
+            if pinned_at is not None and listed_git_oid is not None and listed_git_oid != pinned_at:
+                coordinate_skew = True
+        except SourceFileError as exc:
             governed = {}
+            governed_resolved_ids.clear()
+            non_workspace_live_ids.clear()
+            unregistered_cited_ids.clear()
+            unregistered_cited_supported = False
+            listed_git_oid = None
             client_supports_sources = False
+            source_listing_failed = True
+            if exc.error_code == "cruxible.source_file.coordinate_skew":
+                coordinate_skew = True
+        except Exception:  # noqa: BLE001 - fake/offline coverage clients fall back gracefully
+            if only_set is None:
+                governed = {}
+                governed_resolved_ids.clear()
+                non_workspace_live_ids.clear()
+            unregistered_cited_ids.clear()
+            unregistered_cited_supported = False
+            listed_git_oid = None
+            client_supports_sources = False
+            source_listing_failed = True
+        if coordinate_skew:
+            base.pop("source_observations", None)
+            base.pop("missing_bindings", None)
+            base.pop("observed_roots", None)
+            if only_set is not None:
+                base["observed_source_ids"] = sorted(
+                    only_set, key=lambda item: item.encode("utf-8")
+                )
+            return base, None
         if governed:
             has_governed_workspace = True
             governed_resolved_ids.update(governed)
@@ -2428,7 +2535,9 @@ def observe_next_workspace_with_coverage(
                 ):
                     existing_missing = base.get("missing_bindings")
                     missing_list: list[dict[str, Any]] = (
-                        list(existing_missing) if isinstance(existing_missing, list) else []
+                        [dict(item) for item in existing_missing if isinstance(item, Mapping)]
+                        if isinstance(existing_missing, (list, tuple))
+                        else []
                     )
                     if not any(item.get("source_id") == source_id for item in missing_list):
                         missing_list.append(
@@ -2445,44 +2554,182 @@ def observe_next_workspace_with_coverage(
                         base["missing_bindings"] = missing_list
 
     # For scoped queries with legacy local-only catalog entries not found via governed
-    # `list_sources`, lazily look up only those unresolved IDs without running
-    # presentation policy across unrelated catalog entries.
+    # `list_sources`, or for accepted legacy citations reported via `unregistered_cited_ids`,
+    # lazily look up only those unresolved IDs without reading unrelated catalog entries.
     prefetched_content: dict[str, bytes] = {}
-    if observation is None and only_set is not None and valid_workspace:
-        unresolved_ids = only_set - governed_resolved_ids
-        if unresolved_ids:
-            try:
-                local_fallback = WorkspaceFiles(root)
-            except (OSError, ValueError, CruxibleError):
-                local_fallback = None
-            if local_fallback is not None:
-                fallback_entries: list[dict[str, object]] = []
-                for entry_obj in local_fallback.file_entries:
-                    if entry_obj.name not in unresolved_ids:
-                        continue
-                    try:
-                        resolved_local = local_fallback.path_for_file(entry_obj.name)
-                        content = read_projection_source(resolved_local)
-                    except (OSError, ValueError, CruxibleError):
-                        continue
-                    prefetched_content[entry_obj.name] = content
-                    fallback_entries.append(
-                        {
-                            "source_id": entry_obj.name,
-                            **(
-                                {}
-                                if entry_obj.document_id is None
-                                else {"document_id": entry_obj.document_id}
-                            ),
-                            "observed_source_digest": (
-                                "sha256:" + hashlib.sha256(content).hexdigest()
-                            ),
-                        }
+    added_local_entries = False
+    local_needed_ids: set[str] = set()
+    if valid_workspace:
+        if observation is None and only_set is not None:
+            local_needed_ids.update(only_set - governed_resolved_ids)
+        elif only_set is None and unregistered_cited_ids:
+            already_present_ids: set[str] = set(governed_resolved_ids)
+            existing_obs_raw = base.get("source_observations")
+            if isinstance(existing_obs_raw, (list, tuple)):
+                for item in existing_obs_raw:
+                    if isinstance(item, Mapping) and isinstance(item.get("source_id"), str):
+                        already_present_ids.add(item["source_id"])
+            existing_miss_raw = base.get("missing_bindings")
+            if isinstance(existing_miss_raw, (list, tuple)):
+                for item in existing_miss_raw:
+                    if isinstance(item, Mapping) and isinstance(item.get("source_id"), str):
+                        already_present_ids.add(item["source_id"])
+            local_needed_ids.update(unregistered_cited_ids - already_present_ids)
+    if valid_workspace and local_needed_ids:
+        try:
+            local_fallback = WorkspaceFiles(root)
+        except (OSError, ValueError, CruxibleError):
+            local_fallback = None
+        if local_fallback is not None:
+            fallback_entries: list[dict[str, object]] = []
+            for entry_obj in local_fallback.file_entries:
+                if entry_obj.name not in local_needed_ids:
+                    continue
+                try:
+                    resolved_local = local_fallback.path_for_file(entry_obj.name)
+                except (OSError, ValueError, CruxibleError):
+                    continue
+                if not resolved_local.exists() and not resolved_local.is_symlink():
+                    existing_missing = base.get("missing_bindings")
+                    missing_list = (
+                        [dict(item) for item in existing_missing if isinstance(item, Mapping)]
+                        if isinstance(existing_missing, (list, tuple))
+                        else []
                     )
-                if fallback_entries:
-                    base["source_observations"] = fallback_entries
+                    if not any(item.get("source_id") == entry_obj.name for item in missing_list):
+                        missing_list.append(
+                            {
+                                "tag": "playbill-next-missing-binding-v1",
+                                "source_id": entry_obj.name,
+                                "document_id": entry_obj.document_id,
+                                "locator": entry_obj.locator,
+                            }
+                        )
+                        missing_list.sort(
+                            key=lambda item: str(item.get("source_id", "")).encode("utf-8")
+                        )
+                        base["missing_bindings"] = missing_list
+                    continue
+                try:
+                    content = read_projection_source(resolved_local)
+                except (OSError, ValueError, CruxibleError):
+                    unreadable_existing_workspace_file = True
+                    continue
+                prefetched_content[entry_obj.name] = content
+                fallback_entries.append(
+                    {
+                        "source_id": entry_obj.name,
+                        **(
+                            {}
+                            if entry_obj.document_id is None
+                            else {"document_id": entry_obj.document_id}
+                        ),
+                        "observed_source_digest": ("sha256:" + hashlib.sha256(content).hexdigest()),
+                    }
+                )
+            if fallback_entries:
+                existing_raw = base.get("source_observations")
+                merged_local: list[dict[str, object]] = (
+                    [dict(item) for item in existing_raw if isinstance(item, Mapping)]
+                    if isinstance(existing_raw, (list, tuple))
+                    else []
+                )
+                merged_local_ids = {
+                    str(item["source_id"])
+                    for item in merged_local
+                    if isinstance(item.get("source_id"), str)
+                }
+                for item in fallback_entries:
+                    sid = str(item["source_id"])
+                    if sid not in merged_local_ids:
+                        merged_local.append(item)
+                        merged_local_ids.add(sid)
+                merged_local.sort(key=lambda item: str(item.get("source_id", "")).encode("utf-8"))
+                base["source_observations"] = merged_local
+                added_local_entries = True
+
+    # If governed source enumeration failed, is unavailable, or came from an older
+    # daemon that did not report `unregistered_cited_ids` on an unscoped v1 catalog,
+    # recover local catalog entries that the first pass may have skipped.
+    if (
+        only_set is None
+        and valid_workspace
+        and (not client_supports_sources or not unregistered_cited_supported)
+        and _has_v1_sources_catalog(root)
+    ):
+        fallback_v1 = observe_next_workspace(workspace, skip_uncited_v1_sources=False)
+        fallback_sources = fallback_v1.get("source_observations")
+        if isinstance(fallback_sources, (list, tuple)) and fallback_sources:
+            existing_raw = base.get("source_observations")
+            merged_sources: list[dict[str, object]] = (
+                [dict(item) for item in existing_raw if isinstance(item, Mapping)]
+                if isinstance(existing_raw, (list, tuple))
+                else []
+            )
+            merged_ids = {
+                str(item["source_id"])
+                for item in merged_sources
+                if isinstance(item.get("source_id"), str)
+            }
+            for item in fallback_sources:
+                if (
+                    isinstance(item, Mapping)
+                    and isinstance(item.get("source_id"), str)
+                    and item["source_id"] not in merged_ids
+                ):
+                    merged_sources.append(dict(item))
+                    merged_ids.add(item["source_id"])
+            merged_sources.sort(key=lambda item: str(item.get("source_id", "")).encode("utf-8"))
+            base["source_observations"] = merged_sources
+        fallback_missing = fallback_v1.get("missing_bindings")
+        if isinstance(fallback_missing, (list, tuple)) and fallback_missing:
+            existing_missing = base.get("missing_bindings")
+            merged_missing: list[dict[str, Any]] = (
+                [dict(item) for item in existing_missing if isinstance(item, Mapping)]
+                if isinstance(existing_missing, (list, tuple))
+                else []
+            )
+            missing_ids = {
+                str(item["source_id"])
+                for item in merged_missing
+                if isinstance(item.get("source_id"), str)
+            }
+            for item in fallback_missing:
+                if (
+                    isinstance(item, Mapping)
+                    and isinstance(item.get("source_id"), str)
+                    and item["source_id"] not in missing_ids
+                ):
+                    merged_missing.append(dict(item))
+                    missing_ids.add(item["source_id"])
+            merged_missing.sort(key=lambda item: str(item.get("source_id", "")).encode("utf-8"))
+            base["missing_bindings"] = merged_missing
+
+    raw_missing = base.get("missing_bindings")
+    if isinstance(raw_missing, (list, tuple)):
+        if only_set is not None or non_workspace_live_ids:
+            filtered_missing = [
+                dict(item)
+                for item in raw_missing
+                if isinstance(item, Mapping)
+                and isinstance(item.get("source_id"), str)
+                and (only_set is None or item["source_id"] in only_set)
+                and item["source_id"] not in non_workspace_live_ids
+            ]
+            if filtered_missing:
+                filtered_missing.sort(
+                    key=lambda item: str(item.get("source_id", "")).encode("utf-8")
+                )
+                base["missing_bindings"] = filtered_missing
+            else:
+                base.pop("missing_bindings", None)
+        elif isinstance(raw_missing, tuple):
+            base["missing_bindings"] = [
+                dict(item) for item in raw_missing if isinstance(item, Mapping)
+            ]
 
     entries_raw = base.get("source_observations")
+    has_entries_raw = isinstance(entries_raw, (list, tuple))
     entries_list: list[dict[str, object]] = (
         [
             dict(item)
@@ -2492,8 +2739,12 @@ def observe_next_workspace_with_coverage(
                 only_set is None
                 or (isinstance(item.get("source_id"), str) and item["source_id"] in only_set)
             )
+            and (
+                not isinstance(item.get("source_id"), str)
+                or item["source_id"] not in non_workspace_live_ids
+            )
         ]
-        if isinstance(entries_raw, list)
+        if isinstance(entries_raw, (list, tuple))
         else []
     )
     if has_governed_workspace:
@@ -2508,6 +2759,7 @@ def observe_next_workspace_with_coverage(
             try:
                 content = read_projection_source(resolved_path)
             except (OSError, ValueError, CruxibleError):
+                unreadable_existing_workspace_file = True
                 continue
             prefetched_content[source_id] = content
             entries_list.append(
@@ -2518,35 +2770,48 @@ def observe_next_workspace_with_coverage(
                 }
             )
             seen_ids.add(source_id)
+    if (
+        has_governed_workspace
+        or added_local_entries
+        or (only_set is not None and has_entries_raw)
+        or (bool(non_workspace_live_ids) and has_entries_raw)
+        or isinstance(entries_raw, tuple)
+    ):
         entries_list.sort(key=lambda item: str(item.get("source_id", "")).encode("utf-8"))
         base["source_observations"] = entries_list
 
-    if valid_workspace and (
-        has_governed_workspace or client_supports_sources or isinstance(entries_raw, list)
-    ):
+    if source_listing_failed or coordinate_skew or unreadable_existing_workspace_file:
+        base.pop("observed_roots", None)
+    elif valid_workspace and (has_governed_workspace or client_supports_sources):
         base["observed_roots"] = list(observed_roots)
+    elif isinstance(base.get("observed_roots"), tuple):
+        base["observed_roots"] = list(cast(tuple[object, ...], base["observed_roots"]))
+    if only_set is not None:
+        base["observed_source_ids"] = sorted(only_set, key=lambda item: item.encode("utf-8"))
 
     entries = base.get("source_observations")
-    if not isinstance(entries, list) or not entries:
+    if not isinstance(entries, (list, tuple)) or not entries:
+        resolved_coordinate: contracts.AcceptedCoordinate | None = (
+            pinned_coordinate if (client_supports_sources and not coordinate_skew) else None
+        )
         if only_set is not None:
-            return base, None
-        resolved_coordinate: contracts.AcceptedCoordinate | None = None
+            return base, resolved_coordinate
         try:
             local_sources = WorkspaceFiles(root)
         except (OSError, ValueError, CruxibleError):
             local_sources = None
         if local_sources is not None and local_sources.procedure_projection_entries:
-            if coordinate is not None:
-                resolved_coordinate = contracts.AcceptedCoordinate.model_validate(coordinate)
-            else:
-                resolved_coordinate = (
-                    resolve_coordinate()
-                    if resolve_coordinate is not None
-                    else contracts.AcceptedCoordinate.model_validate(
-                        client.head(instance_id).coordinate.model_dump(mode="json")
+            if resolved_coordinate is None:
+                if pinned_coordinate is not None:
+                    resolved_coordinate = pinned_coordinate
+                else:
+                    resolved_coordinate = (
+                        resolve_coordinate()
+                        if resolve_coordinate is not None
+                        else contracts.AcceptedCoordinate.model_validate(
+                            client.head(instance_id).coordinate.model_dump(mode="json")
+                        )
                     )
-                )
-        if resolved_coordinate is not None:
             projection = observe_projection_coverage(
                 workspace,
                 coordinate=resolved_coordinate,
@@ -2568,8 +2833,9 @@ def observe_next_workspace_with_coverage(
             sources = WorkspaceFiles(root)
         except (OSError, ValueError, CruxibleError):
             sources = None
-    if sources is None and not governed_workspace_paths:
+    if sources is None and not governed_workspace_paths and not prefetched_content:
         base.pop("source_observations", None)
+        base.pop("observed_roots", None)
         return base, None
 
     material: dict[str, bytes] = {}
@@ -2590,6 +2856,7 @@ def observe_next_workspace_with_coverage(
             else:
                 continue
         except (OSError, ValueError, CruxibleError):
+            base.pop("observed_roots", None)
             continue
         material[source_id] = content
         document_id = entry.get("document_id")
@@ -2612,11 +2879,12 @@ def observe_next_workspace_with_coverage(
 
     if not payloads:
         base["source_observations"] = []
-        return base, None
+        return base, (None if coordinate_skew else pinned_coordinate)
 
+    resolve_at = pinned_coordinate if pinned_coordinate is not None else coordinate
     resolve_kwargs: dict[str, Any] = {
         "observations": payloads,
-        "at": coordinate,
+        "at": resolve_at,
         "budget": {
             "tag": "playbill-coverage-card-budget-v1",
             "max_cards_per_span": MAX_PROJECTION_CARDS_PER_SOURCE,
@@ -2645,15 +2913,16 @@ def observe_next_workspace_with_coverage(
     )
     returned_at = coverage.coordinate.model_dump(mode="json")
     expected_at = (
-        coordinate.model_dump(mode="json")
-        if isinstance(coordinate, contracts.AcceptedCoordinate)
-        else dict(coordinate)
-        if coordinate is not None
-        else None
+        pinned_coordinate.model_dump(mode="json") if pinned_coordinate is not None else None
     )
-    coordinate_matches = coverage.result.get("at") == returned_at and (
-        expected_at is None or expected_at == returned_at
+    coordinate_matches = (
+        not coordinate_skew
+        and coverage.result.get("at") == returned_at
+        and (expected_at is None or expected_at == returned_at)
+        and (listed_git_oid is None or returned_at.get("git_oid") == listed_git_oid)
     )
+    if not coordinate_matches:
+        base.pop("observed_roots", None)
     returned_profile = coverage.result.get("access_profile")
     profile_matches = isinstance(returned_profile, Mapping) and (
         access_profile is None

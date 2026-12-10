@@ -34,7 +34,11 @@ from cruxible_client.contracts.canonical import (
 )
 from cruxible_client.contracts.content_memo import ParseMemo, ValueMemo, sealed_memo
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
-from cruxible_client.contracts.errors import FormatError
+from cruxible_client.contracts.errors import (
+    FormatError,
+    path_addressable_refusal,
+    path_addressable_value_error,
+)
 from cruxible_client.contracts.governance import PermissionTier
 from cruxible_client.contracts.provider_execution import ProviderExternalOccurrencePlan
 from cruxible_client.contracts.provider_operations import validate_operations
@@ -199,7 +203,17 @@ class ProviderV1(_StrictProviderModel):
             or bool(slash) != built
             or (built and not _BUILD_KEY_RE.fullmatch(build))
         ):
-            raise ValueError("Provider identity must be path-addressable")
+            raise path_addressable_value_error(
+                code="cruxible.provider.identity_invalid",
+                kind="Provider",
+                value=self.identity.qualified,
+                pattern=(
+                    f"{_PROVIDER_NAME_RE.pattern} (build key {_BUILD_KEY_RE.pattern})"
+                    if built
+                    else _PROVIDER_NAME_RE.pattern
+                ),
+                detail="kind must be Provider" if self.identity.kind != "Provider" else None,
+            )
         if self.artifact_format == "playbill-provider-v1" and not self.signing_keys:
             raise ValueError("Provider v1 signing keys must be nonempty")
         return self
@@ -955,7 +969,17 @@ def _parse_provider_build_name(identity_name: str) -> ProviderBuildName:
     try:
         return ProviderBuildName(name=name, build=build if slash else None)
     except ValueError as exc:
-        raise ProviderFormatError("Provider identity is not path-addressable") from exc
+        raise path_addressable_refusal(
+            ProviderFormatError,
+            code="cruxible.provider.identity_invalid",
+            kind="Provider",
+            value=identity_name,
+            pattern=(
+                f"{_PROVIDER_NAME_RE.pattern} (optional /<build> matching {_BUILD_KEY_RE.pattern})"
+                if slash
+                else _PROVIDER_NAME_RE.pattern
+            ),
+        ) from exc
 
 
 def provider_path(name: str) -> str:

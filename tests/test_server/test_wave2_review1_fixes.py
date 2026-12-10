@@ -350,6 +350,26 @@ def test_p1_2_mandate_renewal_preserves_propose_after_explicit_downgrade(
     assert preview_after_move.proposed_grants == "propose"
     assert preview_after_move.demotions == ()
 
+    # With no restorable demotion, a reviewed promotion can name its scope explicitly.
+    scope = MandateScopeAuthoring.model_validate(
+        {
+            "claim_type": "sec.advisory.status",
+            "changes": {"revise": {"basis": ["extracted"]}},
+        }
+    )
+    promotion = cx.line("sec.downgrade.line").renew_mandate(
+        "sec.downgrade.mandate",
+        grants="settle",
+        scope=(scope,),
+        expires="P7D",
+    )
+    planned = promotion.preview()
+    assert planned.ready and planned.proposed_grants == "settle"
+    assert planned.restored_from_demotion is False
+    assert planned.scope_predicates == ("sec.advisory.status",)
+    renewed = promotion.submit(accept="if_allowed")
+    assert renewed.outcome is not None and renewed.outcome.status == "landed"
+
 
 def test_p1_3_and_4_closure_paginates_beyond_50_and_uses_triggers_by_target_index(
     playbill_http: tuple[TestClient, str, Path],

@@ -1194,25 +1194,44 @@ class _RepinPlanner:
                             self._required_workspace_sources.add(commitment.source_id)
                     self._unobserved_workspace_claims.add(cid)
                     reason = "workspace_citation_unobserved"
-                elif obs.source_observations is not None or obs.observed_roots is not None:
+                elif (
+                    obs.source_observations is not None
+                    or obs.observed_roots is not None
+                    or obs.observed_source_ids is not None
+                ):
                     observed_by_source = {
                         src.source_id: src for src in (obs.source_observations or ())
                     }
+                    scoped_sources = (
+                        None
+                        if obs.observed_source_ids is None
+                        else frozenset(obs.observed_source_ids)
+                    )
+                    missing_scope: list[str] = []
+                    in_scope_commitments: list[tuple[Any, Any]] = []
                     for commitment, reg in workspace_commitments:
+                        if (
+                            scoped_sources is not None
+                            and commitment.source_id is not None
+                            and commitment.source_id not in scoped_sources
+                        ):
+                            missing_scope.append(commitment.source_id)
+                        else:
+                            in_scope_commitments.append((commitment, reg))
+                    in_scope_unobserved = False
+                    for commitment, reg in in_scope_commitments:
                         if reg is not None and isinstance(reg.spec, WorkspaceSourceSpec):
-                            if (
-                                obs.observed_roots is not None
-                                and reg.spec.root not in obs.observed_roots
-                            ):
-                                reason = "workspace_citation_unobserved"
-                                break
-                            if observed_by_source.get(commitment.source_id) is None:
-                                reason = "workspace_citation_gone"
-                                break
+                            if obs.observed_roots is not None:
+                                if reg.spec.root not in obs.observed_roots:
+                                    in_scope_unobserved = True
+                                    continue
+                                if observed_by_source.get(commitment.source_id) is None:
+                                    reason = "workspace_citation_gone"
+                                    break
                         elif reg is None:
                             if obs.observed_roots is not None and not obs.observed_roots:
-                                reason = "workspace_citation_unobserved"
-                                break
+                                in_scope_unobserved = True
+                                continue
                         src_obs = observed_by_source.get(commitment.source_id)
                         if (
                             added_citation_ids is not None
@@ -1225,8 +1244,8 @@ class _RepinPlanner:
                             )
 
                             if _source_scan_defect_notes(src_obs) is not None:
-                                reason = "workspace_citation_unobserved"
-                                break
+                                in_scope_unobserved = True
+                                continue
                             continue
                         try:
                             item = _source_citation_item(
@@ -1239,12 +1258,18 @@ class _RepinPlanner:
                             reason = "workspace_citation_drifted"
                             break
                         if item is not None:
-                            reason = (
-                                "workspace_citation_unobserved"
-                                if item.reason == "citation_source_unobserved"
-                                else "workspace_citation_drifted"
-                            )
+                            if item.reason == "citation_source_unobserved":
+                                in_scope_unobserved = True
+                                continue
+                            reason = "workspace_citation_drifted"
                             break
+                    if reason is None:
+                        if missing_scope:
+                            self._required_workspace_sources.update(missing_scope)
+                            self._unobserved_workspace_claims.add(cid)
+                            reason = "workspace_citation_unobserved"
+                        elif in_scope_unobserved:
+                            reason = "workspace_citation_unobserved"
                     if reason is None:
                         from cruxible_core.service.discovery.next import _CITATION_READER
                         from cruxible_core.storage.read_positions import read_body

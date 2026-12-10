@@ -445,6 +445,7 @@ def _cursor_page_line(command: list[str], cursor: Mapping[str, Any]) -> str:
             "notes",
             "proof",
             "proof-full",
+            "proof_full",
             "full",
             "body",
         ]
@@ -453,7 +454,7 @@ def _cursor_page_line(command: list[str], cursor: Mapping[str, Any]) -> str:
     show_default=True,
     help=(
         "How deep to read the one thing REF names. On a Claim, proof is its verdict and "
-        "cited Captures; proof-full (alias: full) is the whole envelope and facts."
+        "cited Captures; proof-full (aliases: proof_full, full) is the whole envelope and facts."
     ),
 )
 @click.option(
@@ -496,6 +497,16 @@ def _cursor_page_line(command: list[str], cursor: Mapping[str, Any]) -> str:
     default=None,
     help="With --detail body: write the body's exact bytes to this new file (read in ranges).",
 )
+@click.option(
+    "--raw",
+    "output_raw",
+    is_flag=True,
+    default=False,
+    help=(
+        "Print un-truncated raw value text without card formatting or escaping "
+        "(for a Claim, kind/id#field slot, Document body, or Subject fields)."
+    ),
+)
 @full_ids_option
 @json_option
 @handle_errors
@@ -509,6 +520,7 @@ def get_by_ref(
     cursor: str | None,
     field_name: str | None,
     output_path: str | None,
+    output_raw: bool,
     output_json: bool,
 ) -> None:
     """Read one governed thing by reference, values first.
@@ -526,12 +538,28 @@ def get_by_ref(
     from cruxible_client.contracts.get_reads import ByteRange, GetRequest
     from cruxible_client.contracts.get_text import claim_proof_summary, claim_proof_summary_lines
 
-    proof_full = detail in {"proof-full", "full"}
+    if output_raw:
+        if output_json:
+            raise click.UsageError("pass --raw or --json, not both")
+        if output_path is not None:
+            raise click.UsageError("pass --raw or --output, not both")
+        if detail not in {"summary", "evidence", "body"}:
+            raise click.UsageError(
+                "--raw applies to summary, evidence, or body reads "
+                "(omit --detail or pass --detail evidence/body)"
+            )
+    proof_full = detail in {"proof-full", "proof_full", "full"}
+    effective_detail = detail
+    if output_raw and detail == "summary":
+        if ref.removeprefix("Claim:").startswith("CLM-") or "#" in ref:
+            effective_detail = "evidence"
+        elif ref.startswith("Document:"):
+            effective_detail = "body"
     try:
         request = GetRequest.model_validate(
             {
                 "ref": ref,
-                "detail": "proof" if proof_full else detail,
+                "detail": "proof" if proof_full else effective_detail,
                 "range": None if byte_range is None else ByteRange.parse(byte_range),
                 "at": at_oid,
                 "evaluation_time": evaluation_time,
@@ -552,6 +580,9 @@ def get_by_ref(
         if detail != "body":
             raise click.UsageError("--output writes a Document body; pass --detail body")
         _write_body(request, Path(output_path), whole=byte_range is None)
+        return
+    if output_raw:
+        _emit_get_raw(request)
         return
 
     def _get_with_context(client: Any, instance_id: str) -> tuple[Any, Mapping[str, str] | None]:
@@ -618,6 +649,188 @@ def get_by_ref(
         )
 
 
+def _emit_raw_value(value: Any) -> None:
+    """Emit one Claim or payload value verbatim without escaping or truncation."""
+
+    from cruxible_client.contracts.read_values import ShownObject
+
+    if isinstance(value, ShownObject):
+        value = value.object
+    if isinstance(value, str):
+        click.echo(value, nl=False)
+        return
+    if value is None:
+        click.echo("null")
+        return
+    if isinstance(value, bool):
+        click.echo("true" if value else "false")
+        return
+    if isinstance(value, dict | list):
+        click.echo(json.dumps(value, ensure_ascii=False, indent=2))
+        return
+    click.echo(str(value))
+
+
+def _resolve_raw_value(
+    client: Any, instance_id: str, value: Any, *, at: str, evaluation_time: Any
+) -> Any:
+    """Replace any ``TruncatedText`` previews with their whole values at ``at``."""
+
+    from cruxible_client.contracts.get_reads import GetRequest
+    from cruxible_client.contracts.read_values import ShownObject, TruncatedText
+
+    if isinstance(value, TruncatedText):
+        if value.read_whole is not None:
+            ev = client.get(
+                instance_id,
+                request=GetRequest(
+                    ref=value.read_whole.ref,
+                    detail="evidence",
+                    at=value.read_whole.at,
+                    evaluation_time=evaluation_time,
+                    surface="cli",
+                ),
+            )
+            if ev.evidence is not None:
+                return ev.evidence.value
+        return value.preview
+    if isinstance(value, ShownObject):
+        return value.object
+    if isinstance(value, list):
+        return [
+            _resolve_raw_value(client, instance_id, item, at=at, evaluation_time=evaluation_time)
+            for item in value
+        ]
+    return value
+
+
+def _read_body_bytes(
+    client: Any,
+    instance_id: str,
+    body_request: Any,
+    *,
+    whole: bool,
+) -> tuple[Any, bytes]:
+    """Read a Document body's exact bytes using coordinate-pinned ranged reads."""
+
+    import base64
+
+    from cruxible_client.contracts.get_reads import GET_BODY_RANGE_MAX_BYTES, ByteRange
+
+    def read(window: Any, at: Any) -> Any:
+        ranged = body_request.model_copy(update={"detail": "body", "range": window, "at": at})
+        result = client.get(instance_id, request=ranged)
+        assert result.body is not None
+        return result
+
+    first = read(
+        ByteRange(start=0, end=GET_BODY_RANGE_MAX_BYTES) if whole else body_request.range,
+        body_request.at,
+    )
+    body = first.body
+    pinned = first.coordinate.git_oid
+    chunks: list[bytes] = []
+
+    def chunk(part: Any) -> bytes:
+        if part.text is not None:
+            return str(part.text).encode("utf-8")
+        return base64.b64decode(part.content_base64 or "", validate=True)
+
+    chunks.append(chunk(body))
+    end = body.size if body.range is None else body.range.end
+    while whole and end < body.size:
+        window = ByteRange(start=end, end=min(end + GET_BODY_RANGE_MAX_BYTES, body.size))
+        part = read(window, pinned).body
+        chunks.append(chunk(part))
+        next_end = body.size if part.range is None else part.range.end
+        if next_end <= end:
+            break
+        end = next_end
+    return body, b"".join(chunks)
+
+
+def _emit_get_raw(request: Any) -> None:
+    """Fetch and print the un-truncated raw text for ``cruxible get --raw``."""
+
+    from cruxible_client.contracts.get_reads import GetSubjectCard
+
+    def _run(client: Any, instance_id: str) -> tuple[str, Any]:
+        if request.detail == "body" and request.range is None:
+            return ("body_bytes", _read_body_bytes(client, instance_id, request, whole=True))
+        result = client.get(instance_id, request=request)
+        if result.evidence is not None:
+            return ("value", result.evidence.value)
+        if result.body is not None:
+            return ("body", result)
+        if result.kind == "claim":
+            ev_req = request.model_copy(
+                update={
+                    "ref": result.ref,
+                    "detail": "evidence",
+                    "at": result.coordinate.git_oid,
+                    "evaluation_time": result.evaluation_time,
+                }
+            )
+            ev = client.get(instance_id, request=ev_req)
+            if ev.evidence is not None:
+                return ("value", ev.evidence.value)
+        if result.kind == "document":
+            body_req = request.model_copy(
+                update={
+                    "ref": result.ref,
+                    "detail": "body",
+                    "at": result.coordinate.git_oid,
+                }
+            )
+            return (
+                "body_bytes",
+                _read_body_bytes(client, instance_id, body_req, whole=request.range is None),
+            )
+        if result.kind == "subject" and isinstance(result.card, GetSubjectCard):
+            expanded: list[tuple[str, Any]] = []
+            for row in result.card.claims:
+                if not row.claim:
+                    continue
+                whole = _resolve_raw_value(
+                    client,
+                    instance_id,
+                    row.value,
+                    at=result.coordinate.git_oid,
+                    evaluation_time=result.evaluation_time,
+                )
+                expanded.append((row.predicate, whole))
+            return ("subject", expanded)
+        return ("result", result)
+
+    mode, payload = _server_call(_run, command_name="cruxible get --raw")
+    if mode == "value":
+        _emit_raw_value(payload)
+        return
+    if mode == "body":
+        _emit_get_text(payload)
+        return
+    if mode == "body_bytes":
+        _body, raw_bytes = payload
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            click.get_binary_stream("stdout").write(raw_bytes)
+        else:
+            click.echo(text, nl=False)
+        return
+    if mode == "subject":
+        if len(payload) == 1 and isinstance(payload[0][1], str):
+            _emit_raw_value(payload[0][1])
+            return
+        for predicate, whole in payload:
+            if isinstance(whole, str):
+                click.echo(f"{predicate}: {whole}")
+            else:
+                click.echo(f"{predicate}: {json.dumps(whole, ensure_ascii=False)}")
+        return
+    _emit_get_text(payload)
+
+
 def _based_on_context(
     proof: Mapping[str, Any], at: str
 ) -> dict[str, tuple[str | None, str | None]] | None:
@@ -659,44 +872,13 @@ def _write_body(request: Any, destination: Path, *, whole: bool) -> None:
     coordinate, so a body past the whole-body cap still lands in one file.
     """
 
-    import base64
-
-    from cruxible_client.contracts.get_reads import GET_BODY_RANGE_MAX_BYTES, ByteRange
-
-    def read(window: Any, at: Any) -> Any:
-        ranged = request.model_copy(update={"range": window, "at": at})
-        result = _server_call(
-            lambda client, instance_id: client.get(instance_id, request=ranged),
-            command_name="cruxible get",
-        )
-        assert result.body is not None
-        return result
-
-    first = read(
-        ByteRange(start=0, end=GET_BODY_RANGE_MAX_BYTES) if whole else request.range,
-        request.at,
+    body, raw_bytes = _server_call(
+        lambda client, instance_id: _read_body_bytes(client, instance_id, request, whole=whole),
+        command_name="cruxible get",
     )
-    body = first.body
-    pinned = first.coordinate.git_oid
-    chunks: list[bytes] = []
-
-    def chunk(part: Any) -> bytes:
-        if part.text is not None:
-            return str(part.text).encode("utf-8")
-        return base64.b64decode(part.content_base64 or "", validate=True)
-
-    chunks.append(chunk(body))
-    end = 0 if body.range is None else body.range.end
-    while whole and end < body.size:
-        window = ByteRange(start=end, end=min(end + GET_BODY_RANGE_MAX_BYTES, body.size))
-        part = read(window, pinned).body
-        chunks.append(chunk(part))
-        end = part.range.end
     with destination.open("xb") as handle:
-        handle.write(b"".join(chunks))
-    click.echo(
-        f"wrote {sum(len(item) for item in chunks)} bytes to {destination} ({body.body_digest})"
-    )
+        handle.write(raw_bytes)
+    click.echo(f"wrote {len(raw_bytes)} bytes to {destination} ({body.body_digest})")
 
 
 def _stale_claim_evidence_erased(request: Any, result: Any) -> bool:
@@ -1191,6 +1373,25 @@ def _query_rows(
 # -- next ---------------------------------------------------------------------
 
 
+def _parse_next_delta(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
+    if value is None:
+        return None
+    from cruxible_client.contracts.canonical import Sha256Value
+
+    cleaned = value.strip()
+    try:
+        Sha256Value.from_tagged(cleaned)
+    except ValueError as exc:
+        raise click.BadParameter(
+            f"expected a prior result_digest in 'sha256:<64 lowercase hex>' form "
+            f"(not {value!r}); obtain it from `cruxible next --json` -> `result_digest` "
+            "(for history since a generation or git OID, use `cruxible since <GEN_OR_OID>`).",
+            ctx=ctx,
+            param=param,
+        ) from exc
+    return cleaned
+
+
 @click.command("next")
 @click.option(
     "--evaluation-time",
@@ -1221,8 +1422,12 @@ def _query_rows(
 @click.option(
     "--delta",
     "since_result_digest",
+    callback=_parse_next_delta,
     default=None,
-    help="A prior result_digest; return only the rows new since that queue.",
+    help=(
+        "A prior result_digest (sha256:<64 hex> from `cruxible next --json`); "
+        "return only the rows new since that queue."
+    ),
 )
 @click.option(
     "--limit",
@@ -1271,7 +1476,14 @@ def next_work(
         if access_profile_path is None
         else _read_model(access_profile_path, CoverageAccessProfile).model_dump(mode="json")
     )
-    workspace_observation = _observe_next_workspace_fn()(Path(workspace_root))
+    from cruxible_client.authoring.workspace import (
+        observe_next_workspace as _default_observe_next_workspace,
+    )
+
+    observe_fn = _observe_next_workspace_fn()
+    workspace_observation = (
+        None if observe_fn is _default_observe_next_workspace else observe_fn(Path(workspace_root))
+    )
 
     def _next_at_scanned_coordinate(
         client: CruxibleClient, instance_id: str

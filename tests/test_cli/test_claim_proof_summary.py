@@ -106,3 +106,71 @@ def test_cli_detail_full_aliases_proof_full(sent: list[GetRequest]) -> None:
     assert full_alias.output == proof_full.output
     payload = json.loads(full_json.output[full_json.output.index("{") :])
     assert payload["proof"] == PROOF
+
+
+def test_proof_full_and_proof_hyphen_full_are_reconciled_across_cli_mcp_and_sdk(
+    sent: list[GetRequest],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cruxible_core.mcp import handlers
+
+    # CLI accepts both proof-full and proof_full identically.
+    hyphen = CliRunner().invoke(cli, [*BASE, "get", "CLM-0123456789ab", "--detail", "proof-full"])
+    underscore = CliRunner().invoke(
+        cli, [*BASE, "get", "CLM-0123456789ab", "--detail", "proof_full"]
+    )
+    assert hyphen.exit_code == underscore.exit_code == 0, underscore.output
+    assert hyphen.output == underscore.output
+    assert [request.detail for request in sent] == ["proof", "proof"]
+
+    # MCP accepts both proof_full and proof-full identically.
+    monkeypatch.setattr(handlers, "_daemon_call", lambda call, **_: _result("proof"))
+    mcp_underscore = handlers.handle_playbill_get(
+        "inst", ref="CLM-0123456789ab", detail="proof_full"
+    )
+    mcp_hyphen = handlers.handle_playbill_get("inst", ref="CLM-0123456789ab", detail="proof-full")
+    assert mcp_underscore.proof == PROOF
+    assert mcp_hyphen.proof == PROOF
+
+    # GetRequest wire model normalizes both spellings to "proof".
+    assert GetRequest(ref="CLM-0123456789ab", detail="proof-full").detail == "proof"  # type: ignore[arg-type]
+    assert GetRequest(ref="CLM-0123456789ab", detail="proof_full").detail == "proof"  # type: ignore[arg-type]
+
+    # SDK cx.get normalizes proof-full / proof_full to wire "proof".
+    from datetime import UTC, datetime
+
+    from cruxible_client.authoring.sdk import Cruxible
+
+    seen_sdk: list[GetRequest] = []
+
+    class _SdkClient:
+        def get(self, instance_id: str, *, request: GetRequest) -> GetResult:
+            seen_sdk.append(request)
+            return GetResult.model_validate(
+                {
+                    "ref": "Document:design",
+                    "kind": "document",
+                    "detail": request.detail,
+                    "coordinate": {"git_oid": "a" * 12, "generation": 3},
+                    "accepted_coordinate": {
+                        "git_oid": "a" * 40,
+                        "semantic_root": "sha256:" + "1" * 64,
+                        "generation_root": "sha256:" + "2" * 64,
+                        "compiler_digest": "sha256:" + "3" * 64,
+                    },
+                    "evaluation_time": "2026-11-16T00:00:00Z",
+                    "proof": {"envelope": {"document_id": "design"}},
+                }
+            )
+
+    cx = Cruxible(
+        client=_SdkClient(),  # type: ignore[arg-type]
+        instance_id="inst",
+        workspace=None,
+        access_profile=None,  # type: ignore[arg-type]
+        clock=lambda: datetime(2026, 11, 16, tzinfo=UTC),
+    )
+    card_hyphen = cx.get("Document:design", detail="proof-full")
+    card_underscore = cx.get("Document:design", detail="proof_full")
+    assert card_hyphen.value == card_underscore.value == {"envelope": {"document_id": "design"}}
+    assert [req.detail for req in seen_sdk] == ["proof", "proof"]

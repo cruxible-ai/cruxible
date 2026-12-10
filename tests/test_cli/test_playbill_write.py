@@ -74,6 +74,7 @@ class _ServiceClient:
         source_class: Any = None,
         include_retired: bool = False,
         cited_only: bool = False,
+        include_unregistered_cited: bool = False,
         source_id: str | None = None,
         root: str | None = None,
         path: str | None = None,
@@ -84,6 +85,7 @@ class _ServiceClient:
         from cruxible_client.contracts.sources import SourceListItem, SourceListResponse
         from cruxible_core.service.discovery.source_reads import (
             list_registered_sources,
+            list_unregistered_cited_source_ids,
             source_by_id,
             workspace_source_by_locator,
         )
@@ -127,10 +129,20 @@ class _ServiceClient:
             after=after,
             limit=limit,
         )
+        unregistered_cited_ids: tuple[str, ...] | None = None
+        if (
+            include_unregistered_cited
+            and cited_only
+            and after is None
+            and root is None
+            and (source_class is None or source_class == "workspace")
+        ):
+            unregistered_cited_ids = list_unregistered_cited_source_ids(self.instance, coordinate)
         return SourceListResponse(
             git_oid=coordinate.git_oid,
             items=tuple(SourceListItem(source=src, artifact_digest=digest) for src, digest in rows),
             next_cursor=next_cursor,
+            unregistered_cited_ids=unregistered_cited_ids,
         )
 
     def compile_authoring(
@@ -1001,7 +1013,6 @@ def test_rebind_from_capture_moves_every_citing_claim_in_one_change(
     for args, says in (
         (("rebind", "CLM-" + "1" * 32, "--from-capture", old), "not both"),
         (("rebind", "--capture", new), "not both"),
-        (("rebind", "--from-capture", old, "--file", "a.md#x"), "pass --capture NEW"),
         (("rebind", "--from-capture", old, "--capture", new, "--citation", "c" * 12), "--citation"),
     ):
         refused = _run(*args, "--because", "x")

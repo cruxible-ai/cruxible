@@ -43,7 +43,11 @@ from cruxible_client.contracts.canonical import (
     typed_digest,
 )
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
-from cruxible_client.contracts.errors import FormatError
+from cruxible_client.contracts.errors import (
+    FormatError,
+    path_addressable_refusal,
+    path_addressable_value_error,
+)
 from cruxible_client.contracts.gate_outcome import GateOutcome, gate_outcome_for_runbook_run
 from cruxible_client.contracts.governance import PermissionTier
 from cruxible_client.contracts.mandate_scope import MandateBasis, MandateChangeKind, SettleScopeGap
@@ -123,7 +127,13 @@ class Runbook(_StrictRunbookModel):
     @model_validator(mode="after")
     def _shape(self) -> Runbook:
         if self.identity.kind != "Runbook" or not _RUNBOOK_NAME_RE.fullmatch(self.identity.name):
-            raise ValueError("Runbook identity must be path-addressable and kind Runbook")
+            raise path_addressable_value_error(
+                code="cruxible.runbook.identity_invalid",
+                kind="Runbook",
+                value=self.identity.qualified,
+                pattern=_RUNBOOK_NAME_RE.pattern,
+                detail="must be kind Runbook" if self.identity.kind != "Runbook" else None,
+            )
         return self
 
     @property
@@ -147,7 +157,13 @@ class Runbook(_StrictRunbookModel):
 
 def runbook_path(name: str) -> str:
     if not _RUNBOOK_NAME_RE.fullmatch(name):
-        raise RunbookFormatError("Runbook identity is not path-addressable")
+        raise path_addressable_refusal(
+            RunbookFormatError,
+            code="cruxible.runbook.identity_invalid",
+            kind="Runbook",
+            value=name,
+            pattern=_RUNBOOK_NAME_RE.pattern,
+        )
     return f"runbooks/{name}.json"
 
 

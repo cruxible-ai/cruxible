@@ -1276,11 +1276,17 @@ class RetireChange(_StrictWriteModel):
 MAX_REBIND_FROM_CAPTURE = 500
 
 
+REBIND_TARGET_REPAIR = (
+    "Name target or from_capture. For one Claim, pass target and citation=<12+ hex> "
+    'from get(claim, detail="evidence"). For a bulk rebind, omit target and pass from_capture.'
+)
+
+
 class RebindChange(_StrictWriteModel):
     """Re-cite a Claim on its text now, or on a fresh Capture; the value stays."""
 
     # ``from_capture`` instead of ``target`` re-cites every live Claim citing that
-    # Capture on the fresh one (``evidence`` a capture), at most 500. The class
+    # Capture on the supplied evidence, at most 500. The class
     # docstring is the MCP tool text too, so this note stays out of it.
     op: Literal["rebind"] = "rebind"
     target: ClaimId | SlotRef | None = Field(default=None, exclude_if=_omit_none)
@@ -1304,15 +1310,12 @@ class RebindChange(_StrictWriteModel):
     @model_validator(mode="after")
     def _one_target(self) -> RebindChange:
         if (self.target is None) == (self.from_capture is None):
-            raise ValueError("a rebind names target or from_capture, not both")
-        if self.from_capture is not None:
-            if not isinstance(self.evidence, CaptureEvidence):
-                raise ValueError("a from_capture rebind cites a fresh Capture as its evidence")
-            if self.citation is not None:
-                raise ValueError(
-                    "a from_capture rebind replaces each Claim's citation of that Capture; "
-                    "leave citation out"
-                )
+            raise ValueError(REBIND_TARGET_REPAIR)
+        if self.from_capture is not None and self.citation is not None:
+            raise ValueError(
+                "a from_capture rebind replaces each Claim's citation of that Capture; "
+                "leave citation out"
+            )
         return self
 
 

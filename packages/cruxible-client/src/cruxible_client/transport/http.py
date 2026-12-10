@@ -692,6 +692,7 @@ class CruxibleClient:
         source_class: Literal["workspace", "remote", "snapshot"] | None = None,
         include_retired: bool = False,
         cited_only: bool = False,
+        include_unregistered_cited: bool = False,
         source_id: str | None = None,
         source_ids: tuple[str, ...] | list[str] | None = None,
         root: str | None = None,
@@ -711,6 +712,8 @@ class CruxibleClient:
             params["include_retired"] = "true"
         if cited_only:
             params["cited_only"] = "true"
+        if include_unregistered_cited:
+            params["include_unregistered_cited"] = "true"
         if source_id is not None:
             params["source_id"] = source_id
         if source_ids is not None:
@@ -1122,6 +1125,7 @@ class CruxibleClient:
         proposal_id: str,
         *,
         reason: str,
+        reason_code: str | None = None,
         dry_run: bool | None = None,
         at: str | None = None,
     ) -> contracts.ProposalWithdrawResult:
@@ -1130,6 +1134,7 @@ class CruxibleClient:
             json={
                 "tag": "playbill-proposal-withdraw-request-v1",
                 "reason": reason,
+                **({"reason_code": reason_code} if reason_code is not None else {}),
                 **_change_control(dry_run, at),
             },
         )
@@ -1141,6 +1146,7 @@ class CruxibleClient:
         proposal_id: str,
         *,
         reason: str,
+        reason_code: str | None = None,
         dry_run: bool | None = None,
         at: str | None = None,
     ) -> contracts.ProposalRejectResult:
@@ -1149,6 +1155,7 @@ class CruxibleClient:
             json={
                 "tag": "playbill-proposal-reject-request-v1",
                 "reason": reason,
+                **({"reason_code": reason_code} if reason_code is not None else {}),
                 **_change_control(dry_run, at),
             },
         )
@@ -1850,6 +1857,7 @@ class CruxibleClient:
 
         response = self._client.post(
             f"/api/v1/{instance_id}/get",
+            params={"extended": "true"},
             json=request.model_dump(mode="json", exclude_none=True),
         )
         return self._parse_model(response, GetResult)
@@ -1865,6 +1873,7 @@ class CruxibleClient:
 
         response = self._client.post(
             f"/api/v1/{instance_id}/get-batch",
+            params={"extended": "true"},
             json=request.model_dump(mode="json", exclude_none=True),
         )
         return self._parse_model(response, GetBatchResult)

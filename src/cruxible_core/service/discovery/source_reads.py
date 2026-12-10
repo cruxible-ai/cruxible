@@ -131,9 +131,7 @@ def list_registered_sources(
             "SELECT identity FROM sources INDEXED BY sources_by_document "
             "WHERE document_id IS NOT NULL "
             "UNION "
-            "SELECT 'Source:' || logical_source_id FROM captures "
-            "INDEXED BY captures_by_logical_source "
-            "WHERE logical_source_id IS NOT NULL "
+            "SELECT 'Source:' || logical_source_id FROM live_file_citations "
             "UNION "
             "SELECT 'Source:' || source_id FROM notes INDEXED BY notes_by_source_id "
             "WHERE lifecycle='live'"
@@ -165,6 +163,36 @@ def list_registered_sources(
             items.append((source, str(digest)))
     next_cursor = str(page_rows[-1][0]) if truncated and page_rows else None
     return tuple(items), next_cursor
+
+
+def list_unregistered_cited_source_ids(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+) -> tuple[str, ...]:
+    """Return sorted live-cited/noted external source IDs with no live SourceRegistration.
+
+    Drives strictly from indexed live citations (``live_file_citations``) and
+    live notes (``notes_by_source_id``) with PK lookups into ``sources``, so
+    retired citations, unrelated Captures, and uncited registrations are never
+    scanned (O(live citations + live notes)).
+    """
+
+    sql = (
+        "WITH relevant(source_id) AS MATERIALIZED ("
+        "SELECT logical_source_id FROM live_file_citations "
+        "UNION "
+        "SELECT source_id FROM notes INDEXED BY notes_by_source_id "
+        "WHERE lifecycle='live'"
+        ") "
+        "SELECT r.source_id FROM relevant r "
+        "LEFT JOIN sources s ON s.identity = 'Source:' || r.source_id "
+        "AND s.lifecycle='live' "
+        "WHERE s.identity IS NULL "
+        "ORDER BY r.source_id"
+    )
+    with instance.bind_accepted_projection(coordinate) as projection:
+        rows = projection.typed.connection.execute(sql).fetchall()
+    return tuple(sorted({str(row[0]) for row in rows}, key=lambda item: item.encode("utf-8")))
 
 
 def workspace_source_by_locator(
@@ -272,6 +300,7 @@ def sources_by_ids_with_digests(
 
 __all__ = [
     "list_registered_sources",
+    "list_unregistered_cited_source_ids",
     "source_by_id",
     "source_card",
     "sources_by_ids",

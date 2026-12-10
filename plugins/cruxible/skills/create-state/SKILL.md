@@ -5,7 +5,7 @@ description: Define or extend Cruxible vocabulary and evidence-backed values for
 
 # Create state
 
-> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. Write through `cruxible python` typed by `.cruxible/schema.py`. Open bundled `python-sdk.md` or `Docs:` only when you hit an unfamiliar parameter (filter with `rg ... | head -40`; skip `advanced-sdk.md` and `cli-reference.md` unless needed).
+> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. Write through `cruxible python` typed by `.cruxible/schema.py`. Open the `SDK doc:` path printed by orient only when you hit an unfamiliar parameter (filter with `rg ... | head -40`; skip `advanced-sdk.md` and `cli-reference.md` unless needed).
 
 ## 1. Read live state and keep sessions lean
 

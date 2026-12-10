@@ -61,7 +61,11 @@ from cruxible_client.contracts.captures import (
 )
 from cruxible_client.contracts.claim_evidence import FindingKind
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
-from cruxible_client.contracts.errors import FormatError
+from cruxible_client.contracts.errors import (
+    FormatError,
+    path_addressable_refusal,
+    path_addressable_value_error,
+)
 from cruxible_client.contracts.governance import PermissionTier
 from cruxible_client.contracts.procedures.acquisition_rules import (
     LineAcquisitionRule,
@@ -334,7 +338,13 @@ class LineSpec(_StrictLineModel):
     @model_validator(mode="after")
     def _shape(self) -> "LineSpec":
         if self.identity.kind != "Line" or not _LINE_NAME_RE.fullmatch(self.identity.name):
-            raise ValueError("Line identity must be path-addressable and kind Line")
+            raise path_addressable_value_error(
+                code="cruxible.line.identity_invalid",
+                kind="Line",
+                value=self.identity.qualified,
+                pattern=_LINE_NAME_RE.pattern,
+                detail="must be kind Line" if self.identity.kind != "Line" else None,
+            )
         if self.procedure.role != "procedure" or self.procedure.target.kind != "Procedure":
             raise ValueError("a Line pins one exact Procedure version with role procedure")
         if (self.trigger_input is None) != (self.trigger_event is None):
@@ -796,7 +806,13 @@ _LINE_SPEC_ADAPTER: TypeAdapter[LineSpec] = TypeAdapter(LineSpec)
 
 def line_spec_path(name: str) -> str:
     if not _LINE_NAME_RE.fullmatch(name):
-        raise LineSpecFormatError("Line identity is not path-addressable")
+        raise path_addressable_refusal(
+            LineSpecFormatError,
+            code="cruxible.line.identity_invalid",
+            kind="Line",
+            value=name,
+            pattern=_LINE_NAME_RE.pattern,
+        )
     return f"lines/{name}.json"
 
 

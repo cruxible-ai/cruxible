@@ -1117,6 +1117,7 @@ def playbill_list_sources(
     source_class: SourceClass | None = None,
     include_retired: bool = False,
     cited_only: bool = False,
+    include_unregistered_cited: bool = False,
     source_id: str | None = None,
     source_ids: Sequence[str] | None = None,
     root: str | None = None,
@@ -1130,6 +1131,7 @@ def playbill_list_sources(
     from cruxible_client.contracts.sources import SourceListItem, SourceListResponse
     from cruxible_core.service.discovery.source_reads import (
         list_registered_sources,
+        list_unregistered_cited_source_ids,
         source_by_id,
         sources_by_ids_with_digests,
         workspace_source_by_locator,
@@ -1189,10 +1191,20 @@ def playbill_list_sources(
         limit=max(1, min(limit, 500)),
         after=after,
     )
+    unregistered_cited_ids: tuple[str, ...] | None = None
+    if (
+        include_unregistered_cited
+        and cited_only
+        and after is None
+        and root is None
+        and (source_class is None or source_class == "workspace")
+    ):
+        unregistered_cited_ids = list_unregistered_cited_source_ids(instance, coordinate)
     return SourceListResponse(
         git_oid=coordinate.git_oid,
         items=tuple(SourceListItem(source=src, artifact_digest=digest) for src, digest in rows),
         next_cursor=next_cursor,
+        unregistered_cited_ids=unregistered_cited_ids,
     )
 
 
@@ -1414,6 +1426,7 @@ def playbill_withdraw_proposal(
     proposal_id: str,
     reason: str,
     *,
+    reason_code: str | None = None,
     dry_run: bool | None = None,
     at: str | None = None,
 ) -> contracts.ProposalWithdrawResult:
@@ -1424,6 +1437,7 @@ def playbill_withdraw_proposal(
             proposal_id=proposal_id,
             actor_id=_governed_actor_id(instance_id),
             reason=reason,
+            reason_code=reason_code,
             withdrawn_at=canonical_candidate_timestamp(utc_now()),
             dry_run=dry_run,
             at=at,
@@ -1436,6 +1450,7 @@ def playbill_reject_proposal(
     proposal_id: str,
     reason: str,
     *,
+    reason_code: str | None = None,
     dry_run: bool | None = None,
     at: str | None = None,
 ) -> contracts.ProposalRejectResult:
@@ -1446,6 +1461,7 @@ def playbill_reject_proposal(
             proposal_id=proposal_id,
             actor_id=_governed_actor_id(instance_id),
             reason=reason,
+            reason_code=reason_code,
             rejected_at=canonical_candidate_timestamp(utc_now()),
             dry_run=dry_run,
             at=at,
@@ -3483,14 +3499,18 @@ def _operational_viewer(instance_id: str) -> OperationalViewer:
     )
 
 
-def playbill_get(instance_id: str, *, request: GetRequest) -> GetResult:
+def playbill_get(instance_id: str, *, request: GetRequest, extended: bool = True) -> GetResult:
     """One governed thing by reference; a Document body needs body-read permission."""
 
-    return _playbill_get(instance_id, request=request)
+    return _playbill_get(instance_id, request=request, extended=extended)
 
 
 def _playbill_get(
-    instance_id: str, *, request: GetRequest, subject_suggestions: bool = True
+    instance_id: str,
+    *,
+    request: GetRequest,
+    subject_suggestions: bool = True,
+    extended: bool = True,
 ) -> GetResult:
     """Shared get execution; only the internal batch may suppress Subject suggestions."""
 
@@ -3507,6 +3527,7 @@ def _playbill_get(
         access=_access(instance_id, include_body=True),
         viewer=_operational_viewer(instance_id),
         subject_suggestions=subject_suggestions,
+        extended=extended,
     )
     read_at = result.accepted_coordinate
     assert read_at is not None
@@ -3528,7 +3549,9 @@ def _playbill_get(
     return result
 
 
-def playbill_get_batch(instance_id: str, *, request: GetBatchRequest) -> GetBatchResult:
+def playbill_get_batch(
+    instance_id: str, *, request: GetBatchRequest, extended: bool = True
+) -> GetBatchResult:
     """Several references at one coordinate: each is one ``get``, pinned to the first's."""
 
     from contextlib import nullcontext
@@ -3559,6 +3582,7 @@ def playbill_get_batch(instance_id: str, *, request: GetBatchRequest) -> GetBatc
                         full_coordinate=True,
                     ),
                     subject_suggestions=request.subject_suggestions,
+                    extended=extended,
                 )
             except ReadRefusalError as exc:
                 if request.allow_missing and exc.error_code == "cruxible.get.ref_not_found":

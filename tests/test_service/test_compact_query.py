@@ -1016,3 +1016,252 @@ def test_last_changed_refusals_name_the_repair(
     assert caught.value.context["field_path"] == path
     if nearest is not None:
         assert nearest in caught.value.candidates
+
+
+def test_unfiltered_kind_query_paginates_before_evaluator_with_oracle_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Plain ``QueryRequest(kind=...)`` slices from indexes in exact engine order."""
+    from cruxible_client.contracts.artifacts import ArtifactIdentity
+    from cruxible_client.contracts.query.definitions import QueryEvaluationPolicy
+    from cruxible_client.contracts.query.grammar import (
+        QueryBudgets,
+        QueryEntry,
+    )
+    from cruxible_client.contracts.write import WriteRequest
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.discovery.query import evaluate_accepted_query
+    from cruxible_core.service.list_pages import ListCursorStale
+    from tests.core_support._write_support import KIND, caller, seed_write_surface
+
+    seeded, _owner = seed_write_surface(tmp_path)
+    # Include punctuation where '-' (45) < '.' (46) so path byte order
+    # (item-a-1.json < item-a.b.json < item-a.json) is explicitly exercised.
+    subject_ids = ("item-a", "item-a-1", "item-a.b", "item-b", "item-c", "item-d")
+    written = service_playbill_write(
+        seeded,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed subjects for unfiltered pagination parity.",
+                "changes": [
+                    {"op": "set", "subject": f"{KIND}/{sid}", "field": "status", "value": "ready"}
+                    for sid in subject_ids
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert written.refusal is None, written.refusal
+
+    # Retire one subject to verify live vs retired lifecycle parity.
+    retired = service_playbill_write(
+        seeded,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Retire item-b for lifecycle parity.",
+                "changes": [{"op": "retire", "target": f"{KIND}/item-b", "with_claims": True}],
+            }
+        ),
+        caller=caller(),
+    )
+    assert retired.refusal is None, retired.refusal
+
+    coordinate = seeded.accepted_coordinate()
+    budgets = QueryBudgets(
+        max_results=compact_module.COMPACT_QUERY_MAX_RESULTS,
+        max_traversal_depth=0,
+    )
+    oracle_spec = QueryDefinitionSpec(
+        artifact_format="cruxible-query-definition-v3",
+        identity=ArtifactIdentity(
+            kind="QueryDefinition", name=compact_module.INLINE_DEFINITION_NAME
+        ),
+        entry=QueryEntry(binding=compact_module.ROOT, subject_kinds=(KIND,)),
+        traversal=(),
+        where=None,
+        result_binding=compact_module.ROOT,
+        result_shape="subject",
+        result_cardinality="many",
+        dedupe="subject",
+        orderings=(),
+        evaluation_policy=QueryEvaluationPolicy(
+            visible_verdicts=compact_module._ALL_VERDICTS,
+            visible_currency=compact_module._ALL_CURRENCY,
+            conflict_behavior="surface_conflicts",
+        ),
+        default_budgets=budgets,
+        maximum_budgets=budgets,
+    )
+    oracle_def = compact_module._accepted(oracle_spec)
+    oracle_live = evaluate_accepted_query(
+        seeded, oracle_def, coordinate=coordinate, evaluation_time=WHEN, live_subjects_only=True
+    )
+    oracle_all = evaluate_accepted_query(
+        seeded, oracle_def, coordinate=coordinate, evaluation_time=WHEN, live_subjects_only=False
+    )
+    expected_live_ids = [
+        row.bindings[0].subject_id for row in oracle_live.rows if row.bindings[0].subject_id
+    ]
+    expected_all_ids = [
+        row.bindings[0].subject_id for row in oracle_all.rows if row.bindings[0].subject_id
+    ]
+    assert "item-b" not in expected_live_ids and "item-b" in expected_all_ids
+    assert expected_live_ids[:3] == ["item-a-1", "item-a.b", "item-a"]
+
+    # Confirm covering index plans (no full table scan, no temp B-tree sort).
+    with seeded.bind_accepted_projection(coordinate) as projection:
+        conn = projection.typed.connection
+        live_plan = " ".join(
+            str(r[3])
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT path FROM subjects "
+                "INDEXED BY subjects_by_kind_lifecycle_path "
+                "WHERE subject_kind=? AND lifecycle='live' ORDER BY path LIMIT ? OFFSET ?",
+                (KIND, 2, 0),
+            )
+        )
+        all_prefix = f"subjects/{KIND}/"
+        all_upper = all_prefix[:-1] + chr(ord("/") + 1)
+        all_plan = " ".join(
+            str(r[3])
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT path FROM subjects "
+                "WHERE path>=? AND path<? ORDER BY path LIMIT ? OFFSET ?",
+                (all_prefix, all_upper, 2, 0),
+            )
+        )
+    assert "COVERING INDEX" in live_plan and "TEMP B-TREE" not in live_plan, live_plan
+    assert (
+        "SEARCH" in all_plan
+        and "INDEX" in all_plan
+        and "SCAN" not in all_plan
+        and "TEMP B-TREE" not in all_plan
+    ), all_plan
+
+    # Ensure the fast path never invokes the full evaluator / QueryRowBinding materializer.
+    def fail_evaluate(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError(
+            "unfiltered compact kind query must not invoke evaluate_accepted_query"
+        )
+
+    monkeypatch.setattr(compact_module, "evaluate_accepted_query", fail_evaluate)
+
+    for status, expected_ids in (
+        (("live",), expected_live_ids),
+        (("live", "retired"), expected_all_ids),
+        (("retired",), expected_all_ids),
+    ):
+        collected: list[dict[str, Any]] = []
+        served_paged: set[str] = set()
+        cursor: str | None = None
+        from itertools import cycle
+
+        page_limits = cycle((2, 3, 1, 4))
+        while True:
+            limit = next(page_limits)
+            req = QueryRequest(
+                kind=KIND,
+                status=status,
+                select=("status", "last_changed"),
+                limit=limit,
+                cursor=cursor,
+                evaluation_time=WHEN if cursor is None else None,
+            )
+            page = service_playbill_query(seeded, request=req, served_claims=served_paged)
+            assert page.receipt.spec_digest == oracle_def.artifact_digest
+            collected.extend(page.rows)
+            expected_remaining = len(expected_ids) - len(collected)
+            assert page.remaining == expected_remaining
+            assert page.truncated == (expected_remaining > 0)
+            if page.next_cursor is None:
+                assert expected_remaining == 0
+                break
+            cursor = page.next_cursor
+
+        assert [row["subject_id"] for row in collected] == expected_ids
+        served_whole: set[str] = set()
+        whole = service_playbill_query(
+            seeded,
+            request=QueryRequest(
+                kind=KIND,
+                status=status,
+                select=("status", "last_changed"),
+                limit=50,
+                evaluation_time=WHEN,
+            ),
+            served_claims=served_whole,
+        )
+        assert list(whole.rows) == collected
+        assert served_paged == served_whole
+        assert whole.receipt.spec_digest == oracle_def.artifact_digest
+
+    # Forged snapshot refuses as stale; offset past end refuses as mismatch;
+    # offset == total yields an empty tail page.
+    first = _query(seeded, kind=KIND, limit=2)
+    assert first.next_cursor is not None
+    parts = first.next_cursor.split(".")
+    bad_snap = list(parts)
+    bad_snap[4] = "0" * len(parts[4]) if parts[4] != "0" * len(parts[4]) else "f" * len(parts[4])
+    with pytest.raises(ListCursorStale):
+        _query(seeded, kind=KIND, limit=2, cursor=".".join(bad_snap))
+
+    past_end = list(parts)
+    past_end[5] = str(len(expected_live_ids) + 1)
+    with pytest.raises(ListCursorMismatch, match="past the end"):
+        _query(seeded, kind=KIND, limit=2, cursor=".".join(past_end))
+
+    at_end = list(parts)
+    at_end[5] = str(len(expected_live_ids))
+    empty_tail = _query(seeded, kind=KIND, limit=2, cursor=".".join(at_end))
+    assert empty_tail.rows == ()
+    assert empty_tail.remaining == 0
+    assert empty_tail.truncated is False
+    assert empty_tail.next_cursor is None
+
+    # Empty live kind (retiring all 3 seeded subjects leaves 0 live, 3 retired).
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    empty_seeded, _ = seed_write_surface(empty_dir)
+    clear = service_playbill_write(
+        empty_seeded,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Retire all seeded subjects to verify empty live page.",
+                "changes": [
+                    {"op": "retire", "target": f"{KIND}/wi-{n}", "with_claims": True}
+                    for n in (1, 2, 3)
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert clear.refusal is None, clear.refusal
+    empty_page = _query(empty_seeded, kind=KIND, limit=5)
+    assert empty_page.rows == ()
+    assert empty_page.remaining == 0
+    assert empty_page.truncated is False
+    assert empty_page.next_cursor is None
+    retired_only = _query(empty_seeded, kind=KIND, status=["live", "retired"], limit=2)
+    assert _ids(retired_only) == ["wi-1", "wi-2"]
+    assert retired_only.remaining == 1 and retired_only.truncated is True
+
+    # Server cap parity across pages and stale refusal when cap changes between pages.
+    monkeypatch.setattr(compact_module, "COMPACT_QUERY_MAX_RESULTS", 3)
+    cap_p1 = _query(seeded, kind=KIND, limit=2)
+    assert _ids(cap_p1) == expected_live_ids[:2]
+    assert cap_p1.capped == ("max_results=3",)
+    assert cap_p1.truncated is True
+    assert cap_p1.remaining == 1
+    assert cap_p1.next_cursor is not None
+    assert any("server cap max_results=3" in note for note in cap_p1.notes)
+
+    cap_p2 = _query(seeded, kind=KIND, limit=2, cursor=cap_p1.next_cursor)
+    assert _ids(cap_p2) == expected_live_ids[2:3]
+    assert cap_p2.capped == ("max_results=3",)
+    assert cap_p2.truncated is True
+    assert cap_p2.remaining == 0
+    assert cap_p2.next_cursor is None
+
+    monkeypatch.setattr(compact_module, "COMPACT_QUERY_MAX_RESULTS", 4)
+    with pytest.raises(ListCursorStale):
+        _query(seeded, kind=KIND, limit=2, cursor=cap_p1.next_cursor)

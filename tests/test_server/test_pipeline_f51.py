@@ -107,7 +107,7 @@ def test_emit_validation_pipeline_review_summary_and_stale_preview(
     assert plan.record_sets == (("advisory", "sec.triage.advisory.row@1"),)
     assert plan.refusal_contract == "sec.triage.refusal@1"
     assert plan.refusal_codes == ("missing_cve", "unknown_package")
-    assert plan.claim_type_evidence_updates == ("sec.advisory.status",)
+    assert plan.claim_type_evidence_updates == ()
 
     preview = pipe.preview()
     assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
@@ -162,7 +162,7 @@ def test_emit_validation_pipeline_review_summary_and_stale_preview(
 
     # Underlying ledger artifacts remain individually inspectable in proposal review.
     def_kinds = {d.kind for d in summary.definitions}
-    assert {"Contract", "CaptureContract", "Capability", "ClaimType", "Procedure"} <= def_kinds
+    assert {"Contract", "CaptureContract", "Capability", "Procedure"} == def_kinds
 
     # Human text rendering surfaces emitted fields, keys, evidence grade, and creation authority.
     rendered = str(summary)
@@ -223,7 +223,7 @@ def test_pipeline_idempotent_reuse_and_incompatible_capture_contract_succession(
 
     # Adding a second emitted field changes row Contract & CaptureContract layout:
     # allocates row@2, derived CaptureContract `sec.triage.derived.v2`, out@2, reduce@2,
-    # and updates ClaimType evidence admission cleanly in one atomic changeset.
+    # with the new CaptureContract admitted through the same family.
     pipe3 = cx.pipeline(
         "sec.triage",
         inputs=cx.file_input(
@@ -238,10 +238,7 @@ def test_pipeline_idempotent_reuse_and_incompatible_capture_contract_succession(
     assert plan3.derived_capture_contract == "sec.triage.derived.v2"
     assert plan3.output_contract == "sec.triage.out@2"
     assert plan3.capability_ref == "sec.triage.reduce@2"
-    assert set(plan3.claim_type_evidence_updates) == {
-        "sec.advisory.status",
-        "sec.advisory.summary",
-    }
+    assert plan3.claim_type_evidence_updates == ()
     assert pipe3.preview().ready
     res3 = pipe3.submit()
     assert res3.outcome is not None and getattr(res3.outcome, "status", None) == "landed", (
@@ -513,3 +510,46 @@ def test_state_input_rejects_non_canonical_subject_at_construction_and_preview(
             inputs=bypassed,
             outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         ).preview()
+
+
+def test_glob_and_optional_inputs_compile_and_run_locally(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    client, instance_id, _ = playbill_http
+    cx = _connect(client, instance_id, tmp_path)
+    _seed_advisory_world(cx)
+
+    def reduce(feeds: list[str], config: str | None) -> list[dict[str, str]]:
+        return [{"slug": name, "status": config or "affected"} for name in feeds]
+
+    pipe = cx.pipeline(
+        "sec.files",
+        inputs=[
+            cx.files_input("feeds", glob="feeds/**/*.json", max_files=2),
+            cx.file_input(
+                "config",
+                capture_contract="sec.raw_source",
+                logical_source="sec.config",
+                optional=True,
+            ),
+        ],
+        outputs=cx.target("sec.advisory", fields=("status",)),
+        fn=reduce,
+    )
+    rows, result = pipe.test(feeds=["one", "two"])
+    assert result.status == "settled"
+    assert rows and rows["advisory"][1] == {"slug": "two", "status": "affected"}
+    assert pipe.test(feeds=[], config=None)[0] == {"advisory": []}
+    with pytest.raises(PipelineError, match="at most 2"):
+        pipe.test(feeds=[1, 2, 3])
+    preview = pipe.preview()
+    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
+
+    def hold_only() -> dict[str, list[dict[str, str]]]:
+        return {"advisory": [], "holds": [{"target": "two", "reason": "No status"}]}
+
+    held_rows, held_gate = pipe.test(hold_only, feeds=[])
+    assert held_rows == hold_only()
+    assert (held_gate.status, held_gate.cause) == ("review_required", "attention_required")
+    with pytest.raises(PipelineError, match="invalid holds"):
+        pipe.test(lambda: {"advisory": [], "holds": [{"target": "two"}]}, feeds=[])

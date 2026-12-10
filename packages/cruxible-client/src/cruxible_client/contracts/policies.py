@@ -207,24 +207,18 @@ class _EvidenceRuleBase(_StrictPolicyModel):
 
 CAPTURE_CONTRACT_REF_ROLE = "capture-contract"
 
-CaptureContractFamily = Literal["workspace_file"]
-"""A named group of catalogued CaptureContracts, closed to one member today.
+CaptureContractFamily = Literal["workspace_file", "procedure_output"]
+"""Families admit catalogued CaptureContracts by their declared shape."""
 
-``workspace_file`` is every catalogued workspace file's own foreign-source
-CaptureContract (one per file, name ``playbill.foreign-source.<name>``, built
-by ``foreign_source_capture_contract``). Membership is the contract's own
-declared ``shape`` -- always ``"foreign_span"`` for that builder -- never a
-string match on its name, so a rule naming the family admits a file added to
-the workspace catalog later with no edit, and an uncatalogued file (which has
-no CaptureContract at all) is never admitted.
-"""
-
-#: Each family's declared-shape membership test. One entry today.
+#: Representative shape used by the authoring lint.
 CAPTURE_CONTRACT_FAMILY_SHAPES: Mapping[CaptureContractFamily, CaptureShape] = MappingProxyType(
-    {"workspace_file": "foreign_span"}
+    {"workspace_file": "foreign_span", "procedure_output": "procedure_output"}
 )
 _CAPTURE_CONTRACT_FAMILY_SHAPES: Mapping[CaptureContractFamily, frozenset[str]] = MappingProxyType(
-    {"workspace_file": frozenset({"foreign_span", "snapshot_source"})}
+    {
+        "workspace_file": frozenset({"foreign_span", "snapshot_source"}),
+        "procedure_output": frozenset({"procedure_output"}),
+    }
 )
 
 

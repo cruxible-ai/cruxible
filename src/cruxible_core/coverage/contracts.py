@@ -31,9 +31,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from typing import Literal, TypeAlias
+from typing import Any, Literal, Self, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.canonical import Sha256Value, normalize_ledger_path, typed_digest
@@ -165,6 +165,7 @@ class LogicalSourceIdentity(_StrictCoverageModel):
     tag: Literal["playbill-logical-source-identity-v1"] = "playbill-logical-source-identity-v1"
     plane: Literal["ledger", "external"]
     identity: str
+    _sort_key_cache: tuple[str, str, bytes] | None = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def _identity_grammar(self) -> "LogicalSourceIdentity":
@@ -182,7 +183,50 @@ class LogicalSourceIdentity(_StrictCoverageModel):
 
     @property
     def sort_key(self) -> bytes:
-        return f"{self.plane}\x00{self.identity}".encode()
+        cached = self._sort_key_cache
+        if cached is not None and cached[0] == self.plane and cached[1] == self.identity:
+            return cached[2]
+        key = f"{self.plane}\x00{self.identity}".encode()
+        self._sort_key_cache = (self.plane, self.identity, key)
+        return key
+
+    def _clear_caches(self) -> None:
+        self._sort_key_cache = None
+
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
+        copied = super().model_copy(update=update, deep=deep)
+        copied._clear_caches()
+        return copied
+
+    def copy(self, *args: Any, **kwargs: Any) -> Self:
+        copied = super().copy(*args, **kwargs)
+        copied._clear_caches()
+        return copied
+
+    def __replace__(self, **changes: Any) -> Self:
+        return self.model_copy(update=changes)
+
+    def __copy__(self) -> Self:
+        copied = super().__copy__()
+        copied._clear_caches()
+        return copied
+
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+        copied = super().__deepcopy__(memo)
+        copied._clear_caches()
+        return copied
+
+    def __setstate__(self, state: dict[Any, Any]) -> None:
+        super().__setstate__(state)
+        self._clear_caches()
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not type(self) or not isinstance(other, LogicalSourceIdentity):
+            return NotImplemented
+        return self.plane == other.plane and self.identity == other.identity
+
+    def __hash__(self) -> int:
+        return hash((self.tag, self.plane, self.identity))
 
 
 class CoverageCommitmentScanProof(_StrictCoverageModel):
@@ -612,10 +656,11 @@ class CoverageSpanResultV3(_StrictCoverageModel):
             sorted(card.sort_key for card in self.cards)
         ):
             raise ValueError("coverage cards must be in canonical order")
+        request_source_key = self.request.source.sort_key
         proof_keys = tuple(item.sort_key for item in self.commitment_scan_proofs)
         if proof_keys != tuple(sorted(set(proof_keys))):
             raise ValueError("coverage span scan proofs must be sorted and unique")
-        if any(item.source != self.request.source for item in self.commitment_scan_proofs):
+        if any(item.source.sort_key != request_source_key for item in self.commitment_scan_proofs):
             raise ValueError("coverage span scan proofs must name the requested source")
         window_keys = tuple(
             (
@@ -628,7 +673,9 @@ class CoverageSpanResultV3(_StrictCoverageModel):
         )
         if window_keys != tuple(sorted(set(window_keys))):
             raise ValueError("citation window observations must be sorted and unique")
-        if any(item.source != self.request.source for item in self.citation_window_observations):
+        if any(
+            item.source.sort_key != request_source_key for item in self.citation_window_observations
+        ):
             raise ValueError("citation window observations must name the requested source")
         return self
 

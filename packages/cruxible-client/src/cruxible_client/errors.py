@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from cruxible_client._error_base import CoreError as CoreError
 from cruxible_client.contracts.errors import (
+    FormatError,
     InstanceDecommissioned,
     ObjectFormatConflict,
     ProposalActivationRequestInvalid,
@@ -19,7 +20,7 @@ from cruxible_client.contracts.errors import (
     SinceRequestInvalid,
 )
 from cruxible_client.contracts.repair_spelling import render_repair
-from cruxible_client.contracts.repairs import RepairOperation, ServedRepair
+from cruxible_client.contracts.repairs import HandEditRepair, RepairOperation, ServedRepair
 
 _MAX_DISPLAY_ERRORS = 10
 
@@ -339,12 +340,35 @@ def response_to_error(status: int, body: ErrorResponse) -> CoreError:
             reason=context.get("reason", "unknown"),
             decommissioned_at=context.get("decommissioned_at", "unknown"),
         )
+    elif body.error_type in {
+        "FormatError",
+        "CapabilityFormatError",
+        "CaptureFormatError",
+        "ClaimTypeFormatError",
+        "ContractFormatError",
+        "ExhaustPromotionError",
+        "LineSpecFormatError",
+        "NoteFormatError",
+        "ProcedureFormatError",
+        "ProcedureMandateError",
+        "ProviderFormatError",
+        "QueryDefinitionFormatError",
+        "RunbookFormatError",
+        "SourceFormatError",
+        "SubjectKindFormatError",
+        "TriggerFormatError",
+    }:
+        exc = FormatError(body.message)
     else:
         exc = CoreError(body.message)
     if body.error_code is not None:
         setattr(exc, "error_code", body.error_code)
     setattr(exc, "http_status", status)
     setattr(exc, "repair", body.repair)
+    if body.context and not hasattr(exc, "context"):
+        setattr(exc, "context", dict(body.context))
+    if isinstance(body.repair, HandEditRepair) and not hasattr(exc, "repair_line"):
+        setattr(exc, "repair_line", body.repair.hand_edit.required_change)
     if isinstance(body.repair, RepairOperation) and "Repair:" not in body.message:
         # The SDK's spelling of the served repair, shown under the traceback.
         # The CLI and MCP render the same repair in their own spelling from

@@ -32,8 +32,9 @@ from cruxible_client.contracts.authoring.models import (
     MandateConditionAuthoring,
     MandateScopeAuthoring,
 )
-from cruxible_client.contracts.get_reads import GetHistory
+from cruxible_client.contracts.get_reads import GetHistory, GetRequest
 from cruxible_client.contracts.procedure_mandates import (
+    SETTLE_NAMESPACE_ROOT,
     MandateClaimScope,
     MandateCondition,
     ProcedureMandate,
@@ -471,6 +472,7 @@ class AutomationSuccessionDraft:
         line_overrides: Mapping[str, Mapping[str, Any]] | None = None,
         renew_mandate: bool = False,
         mandate_expires: str | timedelta | datetime | None = None,
+        mandate_expires_at: datetime | None = None,
         rationale: str | None = None,
     ) -> None:
         self._cx = cx
@@ -481,10 +483,19 @@ class AutomationSuccessionDraft:
                 f"automation succession handle {self.name!r} does not match replacement "
                 f"Procedure {replacement_name!r}; pass a replacement for {self.name!r}"
             )
+        if mandate_expires is not None and mandate_expires_at is not None:
+            raise PipelineError("Pass either mandate_expires= or mandate_expires_at=, not both.")
+        if mandate_expires_at is not None and not isinstance(mandate_expires_at, datetime):
+            raise PipelineError(
+                "mandate_expires_at= must be a datetime (pass a duration string or timedelta "
+                "via mandate_expires= instead)."
+            )
         self._procedure = procedure
         self.carry_lines = carry_lines
         self.renew_mandate = renew_mandate
-        self._mandate_expires = mandate_expires
+        self._mandate_expires = (
+            mandate_expires if mandate_expires is not None else mandate_expires_at
+        )
         self._bindings = None if bindings is None else dict(bindings)
         self._line_overrides = (
             {} if line_overrides is None else {str(k): dict(v) for k, v in line_overrides.items()}
@@ -750,9 +761,13 @@ class AutomationSuccessionDraft:
     ) -> ProcedureMandateInput:
         """Build a scope-preserving settle Mandate successor pinned to the carried Line."""
         expires_str, expires_dt = _format_expires(self._mandate_expires)
-        if expires_str is None and expires_dt is None:
-            prev_seconds = max(1, int((mandate.expires_at - mandate.valid_from).total_seconds()))
-            expires_str = f"PT{prev_seconds}S"
+        if (expires_str is None or not expires_str.strip()) and expires_dt is None:
+            raise PipelineError(
+                f"Renewing settle Mandate {mandate_name!r} requires an explicit expires= "
+                "(or expires_at= / mandate_expires=) validity window; no default duration or "
+                "previous-span copy is applied. Pass expires= / expires_at= (or "
+                "mandate_expires=), or set renew_mandate=False to demote it to propose."
+            )
         scope_items = list(_mandate_scope_to_authoring(mandate.scope))
         subject_creation = list(mandate.subject_creation)
         now = self._cx._clock()  # noqa: SLF001
@@ -863,6 +878,7 @@ class Automation:
         line_overrides: Mapping[str, Mapping[str, Any]] | None = None,
         renew_mandate: bool = False,
         mandate_expires: str | timedelta | datetime | None = None,
+        mandate_expires_at: datetime | None = None,
         rationale: str | None = None,
     ) -> AutomationSuccessionDraft:
         """Build an atomic succession draft carrying affected Lines and Mandates cleanly."""
@@ -876,6 +892,7 @@ class Automation:
             line_overrides=line_overrides,
             renew_mandate=renew_mandate,
             mandate_expires=mandate_expires,
+            mandate_expires_at=mandate_expires_at,
             rationale=rationale,
         )
 
@@ -893,20 +910,47 @@ class MandateRenewalDraft:
         line_name: str,
         mandate_name: str,
         preserve_scope: bool = True,
-        expires: str | timedelta | datetime | None = "P30D",
+        expires: str | timedelta | datetime | None = None,
+        expires_at: datetime | None = None,
         valid_from: datetime | None = None,
         grants: Literal["propose", "settle"] | None = None,
+        scope: Sequence[MandateScopeAuthoring] | None = None,
         subject_creation: Sequence[str] | None = None,
         subjects: Literal["expected"] | None = None,
         suspended: bool | None = None,
         rationale: str | None = None,
     ) -> None:
+        if expires is not None and expires_at is not None:
+            raise PipelineError("Mandate renewal takes either expires= or expires_at=, not both.")
+        if expires_at is not None and not isinstance(expires_at, datetime):
+            raise PipelineError(
+                "Mandate renewal expires_at= must be a datetime (pass a duration string or "
+                "timedelta via expires= instead)."
+            )
+        raw_expires = expires if expires is not None else expires_at
+        if raw_expires is None or (isinstance(raw_expires, str) and not raw_expires.strip()):
+            raise PipelineError(
+                "Mandate renewal requires an explicit expires= (duration such as 'P30D' or "
+                "timedelta) or expires_at= (UTC datetime); no default validity window or "
+                "previous-span copy is applied."
+            )
+        # Validate expires shape eagerly so invalid types/non-positive timedeltas fail immediately.
+        _format_expires(raw_expires)
         self._cx = cx
         self.line_name = line_name.removeprefix("Line:")
-        self.mandate_name = mandate_name.removeprefix("ProcedureMandate:")
+        self.mandate_name = mandate_name.removeprefix("ProcedureMandate:").removeprefix("Mandate:")
         self.preserve_scope = preserve_scope
-        self._expires_raw = expires
+        self._expires_raw = raw_expires
         self._valid_from = valid_from
+        if scope is not None and (not scope or grants != "settle"):
+            raise PipelineError(
+                "An explicit renewal scope requires grants='settle' and at least one ClaimType."
+            )
+        self._scope_override = (
+            tuple(MandateScopeAuthoring.model_validate(item) for item in scope)
+            if scope is not None
+            else None
+        )
         self._grants_override = grants
         self._subject_creation_override = (
             None if subject_creation is None else tuple(sorted(set(subject_creation)))
@@ -916,7 +960,7 @@ class MandateRenewalDraft:
         self.rationale = (
             rationale or f"Renew mandate {self.mandate_name} for line {self.line_name}."
         )
-        self._coordinate = _head_coordinate(cx)
+        self._coordinate = cx.coordinate if cx._pinned else _head_coordinate(cx)
         self._last_preview: MandateRenewalPreview | None = None
         self._cached_plan: dict[str, Any] | None = None
 
@@ -931,14 +975,22 @@ class MandateRenewalDraft:
     ) -> tuple[ProcedureMandate, str] | None:
         """Walk bounded revision history verifying an actual Line-move settle->propose demotion.
 
-        Only restores ``settle`` when every transition back to the settle
-        predecessor crossed a Line artifact-digest change (automatic Line-move
-        demotion). An explicit downgrade on an unchanged Line, or an unreadable
-        intermediate revision, preserves ``propose``.
+        An inferred renewal requires an uninterrupted chain of Line moves. An
+        explicit settle request may also cross propose renewals on the same Line.
+        The original demotion must always have occurred on a Line move.
         """
 
         try:
-            hist_res = reader._get(f"ProcedureMandate:{self.mandate_name}", "history", None, None)
+            hist_res = reader._client.get(
+                reader._instance_id,
+                request=GetRequest(
+                    ref=f"ProcedureMandate:{self.mandate_name}",
+                    detail="history",
+                    at=self._coordinate,
+                    surface="sdk",
+                    limit=9,
+                ),
+            )
         except Exception:
             return None
         history = hist_res.history
@@ -948,7 +1000,7 @@ class MandateRenewalDraft:
         # Bounded walk over this Mandate's own recent revisions (at most 8).
         for rev in history.revisions[1:9]:
             try:
-                rev_res = self._cx._get(
+                rev_res = reader._get(
                     f"ProcedureMandate:{self.mandate_name}",
                     "proof",
                     None,
@@ -968,9 +1020,10 @@ class MandateRenewalDraft:
             if prev.line.target != current.line.target:
                 return None
             if prev.line.artifact_digest == later.line.artifact_digest:
-                # Transition occurred on an unchanged Line (e.g., explicit operator
-                # downgrade or edit on the same Line): never treat as Line-move demotion.
-                return None
+                # An explicit settle request may cross a duration-only propose renewal
+                # to reach the actual Line move. Never infer settle across a same-Line edit.
+                if self._grants_override != "settle" or prev.grants != "propose":
+                    return None
             if prev.grants == "settle" and prev.scope:
                 prev_digest = str(
                     (rev_proof or {}).get("artifact_digest")
@@ -1047,10 +1100,12 @@ class MandateRenewalDraft:
             else (scope_source.grants if self.preserve_scope else current.grants)
         )
         expires_str, expires_dt = _format_expires(self._expires_raw)
-        if expires_str is None and expires_dt is None:
-            # Preserve the previous duration span when caller passed expires=None.
-            prev_seconds = max(1, int((current.expires_at - current.valid_from).total_seconds()))
-            expires_str = f"PT{prev_seconds}S"
+        if (expires_str is None or not expires_str.strip()) and expires_dt is None:
+            raise PipelineError(
+                "Mandate renewal requires an explicit expires= (duration such as 'P30D' or "
+                "timedelta) or expires_at= (UTC datetime); no default validity window or "
+                "previous-span copy is applied."
+            )
 
         prev_duration = (current.expires_at - current.valid_from).total_seconds()
         if expires_dt is not None and self._valid_from is not None:
@@ -1071,11 +1126,11 @@ class MandateRenewalDraft:
         # Build ProcedureMandateInput (valid_from defaults to None so daemon uses canonical
         # intent timestamp without manual microsecond JSON patching).
         if target_grants == "settle":
-            scope_items = _mandate_scope_to_authoring(scope_source.scope)
+            scope_items = self._scope_override or _mandate_scope_to_authoring(scope_source.scope)
             if not scope_items:
                 raise PipelineError(
                     f"Mandate {self.mandate_name!r} has no settle scope to preserve; "
-                    "pass grants='propose' or author a new settle scope explicitly"
+                    "pass scope= with explicit ClaimType changes for the new settle grant"
                 )
             subject_creation = (
                 self._subject_creation_override
@@ -1092,7 +1147,12 @@ class MandateRenewalDraft:
                 name=self.mandate_name,
                 line_name=self.line_name,
                 grants="settle",
-                namespace=scope_source.namespace or ("claims",),
+                namespace=tuple(
+                    ns
+                    for ns in scope_source.namespace
+                    if ns == SETTLE_NAMESPACE_ROOT or ns.startswith(SETTLE_NAMESPACE_ROOT + "/")
+                )
+                or (SETTLE_NAMESPACE_ROOT,),
                 valid_from=self._valid_from,
                 expires=expires_str,
                 expires_at=expires_dt,
@@ -1238,13 +1298,29 @@ class MandateRenewalDraft:
             )
         return intent
 
-    def submit(self, *, accept: WriteAccept = "never") -> Intent:
-        """Submit the Mandate renewal candidate (defaults to ``accept='never'`` for review)."""
+    def submit(
+        self,
+        *,
+        accept: WriteAccept = "never",
+        raise_on_refusal: bool = True,
+    ) -> Intent:
+        """Submit the Mandate renewal candidate (defaults to ``accept='never'`` for review).
+
+        Fails closed by default (raises ``AuthoringRefusalError`` when preflight
+        refuses); pass ``raise_on_refusal=False`` to return the refused ``Intent``.
+        """
+
+        from cruxible_client.authoring.sdk_types import AuthoringRefusalError
 
         intent = self.prepare()
         if intent.refused:
+            if raise_on_refusal:
+                raise AuthoringRefusalError(intent)
             return intent
-        return intent.submit(accept=accept)
+        submitted = intent.submit(accept=accept)
+        if raise_on_refusal and submitted.refused:
+            raise AuthoringRefusalError(submitted)
+        return submitted
 
 
 __all__ = [

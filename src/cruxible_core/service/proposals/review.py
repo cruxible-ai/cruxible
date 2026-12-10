@@ -59,6 +59,7 @@ from cruxible_client.contracts.refusal_receipts import (
 )
 from cruxible_client.contracts.semantic import SourceMapping, whole_body_mapping
 from cruxible_client.contracts.semantic_delta import semantic_field_delta
+from cruxible_client.contracts.text_display import rejection_reason_lines
 from cruxible_client.contracts.types import PrincipalRecord
 from cruxible_core.claims.closure import parse_dependency_artifact
 from cruxible_core.compiler.upgrades import upgrade_notice
@@ -198,6 +199,9 @@ class ProposalReview(_StrictReviewModel):
     projection_evidence: ProjectionEvidence | None = None
     # Present only while the earlier-refusal index is catching up: members'
     # receipts then reflect retirements accepted through the generation named.
+    rejection_reason_counts: dict[str, int] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
     prior_refusal_coverage: PriorRefusalCoverage | None = None
     # A compiler upgrade's one-way notice: what activating it means.
     compiler_upgrade: CompilerUpgradeNotice | None = Field(
@@ -715,6 +719,7 @@ def service_review_playbill_proposal(
         ),
         projection_evidence=projection_evidence,
         prior_refusal_coverage=prior_refusal_coverage,
+        rejection_reason_counts=instance.refusal_index().rejection_reason_counts(instance),
         compiler_upgrade=_compiler_upgrade_notice(candidate, candidate_tree),
     )
 
@@ -1158,6 +1163,7 @@ def render_playbill_proposal_review_pointer(review: ProposalReview) -> str:
                 *_compiler_upgrade_lines(review),
                 *_item_reason_lines(review),
                 *_prior_refusal_lines(review),
+                *rejection_reason_lines(review.rejection_reason_counts),
                 "",
                 "Review this proposal in the ledger, in the attached workspace:",
                 f"  git diff cruxible-ledger/accepted...cruxible-ledger/proposals/{key}",
@@ -1260,6 +1266,7 @@ def render_playbill_proposal_review(review: ProposalReview) -> str:
     lines.extend(_blast_radius_lines(review))
     lines.extend(_item_reason_lines(review))
     lines.extend(_prior_refusal_lines(review))
+    lines.extend(rejection_reason_lines(review.rejection_reason_counts))
     if review.projection_evidence is not None:
         evidence = review.projection_evidence
         evidence_note = (

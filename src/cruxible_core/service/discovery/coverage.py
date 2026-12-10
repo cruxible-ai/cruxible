@@ -57,16 +57,18 @@ from cruxible_core.coverage.indexes import (
     EvidenceCitationIndexV2,
     WorkingOccurrenceOverlayV1,
     WorkingOccurrenceOverlayV2,
+    evidence_citation_index_digest,
+    working_occurrence_overlay_digest,
 )
 from cruxible_core.coverage.manifest import (
     COVERAGE_DIRECTORY,
     CoverageManifestBodyV2,
-    coverage_manifest_body_v2,
+    _coverage_manifest_body_v2_with_digests,
     load_coverage_manifest_file_v2,
     write_coverage_manifest_v2,
 )
 from cruxible_core.coverage.resolver import (
-    resolve_coverage_v3,
+    _resolve_coverage_v3_with_digests,
 )
 from cruxible_core.indexes.evidence.citation_coverage import coverage_rows
 from cruxible_core.runtime.instance import PlaybillInstance
@@ -399,16 +401,20 @@ def _publish_manifest_v2(
     index: EvidenceCitationIndexV2,
     overlay: WorkingOccurrenceOverlayV1 | WorkingOccurrenceOverlayV2,
     access_profile: CoverageAccessProfile,
+    index_digest: str,
+    overlay_digest: str,
 ) -> CoverageManifestBodyV2:
     directory = instance.root / COVERAGE_DIRECTORY
     existing = load_coverage_manifest_file_v2(directory)
     epoch = 0 if existing is None else existing.body.epoch + 1
-    candidate = coverage_manifest_body_v2(
+    candidate = _coverage_manifest_body_v2_with_digests(
         instance_id=instance_id,
         index=index,
         overlay=overlay,
         access_profile=access_profile,
         epoch=epoch,
+        index_digest=index_digest,
+        overlay_digest=overlay_digest,
     )
     if existing is not None:
         previous = existing.body
@@ -485,13 +491,17 @@ def service_resolve_playbill_coverage(
         and access.can_read_restricted
         and any(item.access_class == "restricted" for item in index.citations)
     )
+    index_digest = evidence_citation_index_digest(index)
+    overlay_digest = working_occurrence_overlay_digest(overlay)
     if only_observed_sources:
-        manifest = coverage_manifest_body_v2(
+        manifest = _coverage_manifest_body_v2_with_digests(
             instance_id=instance_id,
             index=index,
             overlay=overlay,
             access_profile=access_profile,
             epoch=0,
+            index_digest=index_digest,
+            overlay_digest=overlay_digest,
         )
     else:
         manifest = _publish_manifest_v2(
@@ -500,6 +510,8 @@ def service_resolve_playbill_coverage(
             index=index,
             overlay=overlay,
             access_profile=access_profile,
+            index_digest=index_digest,
+            overlay_digest=overlay_digest,
         )
     request = CoverageRequestV1(
         instance_id=instance_id,
@@ -507,7 +519,7 @@ def service_resolve_playbill_coverage(
         spans=coverage_span_requests(observations),
         budget=budget or CoverageCardBudget(),
     )
-    return resolve_coverage_v3(
+    return _resolve_coverage_v3_with_digests(
         request,
         index=index,
         overlay=overlay,
@@ -522,6 +534,8 @@ def service_resolve_playbill_coverage(
         additional_window_citation_ids=frozenset(
             citation_id for _source, citation_id, _capture in retired_associations
         ),
+        index_digest=index_digest,
+        overlay_digest=overlay_digest,
     )
 
 

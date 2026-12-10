@@ -1636,13 +1636,15 @@ def _fact_value(document: PlaybillDocumentView, schema_id: str, fact_key: str) -
     return matches[0]
 
 
-def service_dereference_playbill_document(
+def service_playbill_document_body_descriptor(
     instance: PlaybillInstance,
     *,
     identity: str,
     access: BodyAccessContext,
     at: AcceptedCoordinate | None = None,
-) -> PlaybillBodyRead:
+) -> tuple[AcceptedCoordinate, str, str]:
+    """Return ``(coordinate, body_digest, media_type)`` without reading the Document body."""
+
     document = service_get_playbill_document(instance, identity=identity, access=access, at=at)
     subject = _fact_value(document, "cruxible.document.subject", "whole_document")
     metadata = _fact_value(document, "cruxible.document.metadata", "metadata")
@@ -1654,11 +1656,23 @@ def service_dereference_playbill_document(
     media_type = metadata.get("media_type")
     if not isinstance(media_type, str):
         raise ProposalIntegrityError("Document metadata fact is missing its media type")
-    body_digest = body_value["$digest"]
+    return document.coordinate, body_value["$digest"], media_type
+
+
+def service_dereference_playbill_document(
+    instance: PlaybillInstance,
+    *,
+    identity: str,
+    access: BodyAccessContext,
+    at: AcceptedCoordinate | None = None,
+) -> PlaybillBodyRead:
+    coordinate, body_digest, media_type = service_playbill_document_body_descriptor(
+        instance, identity=identity, access=access, at=at
+    )
     content = instance.body_store().read(body_digest, access=access)
     return PlaybillBodyRead(
         identity=identity,
-        coordinate=document.coordinate,
+        coordinate=coordinate,
         body_digest=body_digest,
         media_type=media_type,
         content_base64=base64.b64encode(content).decode("ascii"),

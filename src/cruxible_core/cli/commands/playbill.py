@@ -31,6 +31,7 @@ from cruxible_client.contracts._read_limits import (
     PRINCIPAL_KEY_ENV,
     PROPOSAL_LIST_DEFAULT_LIMIT,
     PROPOSAL_LIST_MAX_LIMIT,
+    PROPOSAL_REASON_CODE_HELP,
 )
 from cruxible_core.cli.commands._common import (
     _activate_server_instance,
@@ -2531,14 +2532,23 @@ def list_provider_packages(output_json: bool) -> None:
         click.echo(result.detail)
 
 
+def _only_line_ref(value: str) -> str:
+    if ":" not in value and value:
+        return f"Line:{value}"
+    if not value.startswith("Line:") or not value.removeprefix("Line:"):
+        raise click.BadParameter("--only names Lines as NAME or Line:NAME")
+    return value
+
+
 def _provider_move_options(fn: Callable[..., Any]) -> Callable[..., Any]:
     """``--move`` and ``--only LINE``: move Lines to the installed build, in one proposal."""
 
     command = click.option(
         "--only",
         "only",
+        type=_only_line_ref,
         multiple=True,
-        help="With --move, move only this Line (Line:NAME, repeatable).",
+        help="With --move, move only this Line (NAME or Line:NAME, repeatable).",
     )(fn)
     return click.option(
         "--move",
@@ -2700,6 +2710,12 @@ def _echo_provider_install(result: ProviderInstallResult) -> None:
     help="The control domain the Provider definition records for this package.",
 )
 @click.option(
+    "--wheelhouse",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    metavar="DIR",
+    help="Lock, build, and install offline from this directory of wheels.",
+)
+@click.option(
     "--runtime-wheel",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     default=None,
@@ -2745,6 +2761,11 @@ def _echo_provider_install(result: ProviderInstallResult) -> None:
     ),
 )
 @click.option(
+    "--capability",
+    metavar="NAME@N",
+    help="Publish for this accepted version of the pipeline reducer Capability.",
+)
+@click.option(
     "--fn",
     default=None,
     help=(
@@ -2762,11 +2783,13 @@ def publish_provider(  # noqa: PLR0913
     only: tuple[str, ...],
     control_domain: str,
     runtime_wheel: Path | None,
+    wheelhouse: Path | None,
     dependencies: tuple[Path, ...],
     build_dependencies: tuple[Path, ...],
     declares: Path | None,
     offline: bool,
     pipeline: str | None,
+    capability: str | None,
     fn: str | None,
     dry_run: bool | None,
     at: str | None,
@@ -2788,6 +2811,8 @@ def publish_provider(  # noqa: PLR0913
 
     if only and not move:
         raise click.UsageError("--only names Lines to move; it requires --move")
+    if capability is not None and pipeline is None:
+        raise click.UsageError("--capability requires --pipeline")
     if fn is not None and pipeline is None:
         raise click.UsageError("--fn selects a reducer function; it requires --pipeline")
     result = _server_call(
@@ -2801,6 +2826,7 @@ def publish_provider(  # noqa: PLR0913
             only=tuple(sorted(set(only))),
             control_domain=control_domain,
             runtime_wheel=runtime_wheel,
+            wheelhouse=wheelhouse,
             dependency_wheels=dependencies,
             build_dependency_wheels=build_dependencies,
             declares=declares,
@@ -2808,6 +2834,7 @@ def publish_provider(  # noqa: PLR0913
             dry_run=dry_run,
             at=at,
             pipeline=pipeline,
+            capability=capability,
             fn=fn,
         ),
         command_name="cruxible provider publish",
@@ -2856,7 +2883,12 @@ def retire_provider(build: str, dry_run: bool | None, at: str | None, output_jso
 @click.option(
     "--to", required=True, help="newest (most recently registered) or an exact build key."
 )
-@click.option("--only", multiple=True, help="Move only this Line (Line:NAME, repeatable).")
+@click.option(
+    "--only",
+    type=_only_line_ref,
+    multiple=True,
+    help="Move only this Line (NAME or Line:NAME, repeatable).",
+)
 @change_control_options
 @json_option
 @handle_errors
@@ -4576,12 +4608,18 @@ def readmit_proposal(
     required=True,
     help="Why this proposal will never be settled. Recorded verbatim.",
 )
+@click.option("--reason-code", help=PROPOSAL_REASON_CODE_HELP)
 @change_control_options
 @full_ids_option
 @json_option
 @handle_errors
 def withdraw_proposal(
-    proposal_id: str, reason: str, dry_run: bool | None, at: str | None, output_json: bool
+    proposal_id: str,
+    reason: str,
+    reason_code: str | None,
+    dry_run: bool | None,
+    at: str | None,
+    output_json: bool,
 ) -> None:
     """Retire an open proposal that will never be activated."""
 
@@ -4590,6 +4628,7 @@ def withdraw_proposal(
             instance_id,
             client.resolve_proposal_selector(instance_id, proposal_id).proposal_id,
             reason=reason,
+            reason_code=reason_code,
             dry_run=dry_run,
             at=at,
         ),
@@ -4604,6 +4643,8 @@ def withdraw_proposal(
         digests=(result.proposal_id,),
     )
     click.echo(f"Reason: {result.reason}")
+    if result.reason_code is not None:
+        click.echo(f"Reason code: {result.reason_code}")
     echo_preview_next(result.status, result.coordinate)
 
 
@@ -4614,12 +4655,18 @@ def withdraw_proposal(
     required=True,
     help="Why this proposal should not be accepted. Recorded verbatim.",
 )
+@click.option("--reason-code", help=PROPOSAL_REASON_CODE_HELP)
 @change_control_options
 @full_ids_option
 @json_option
 @handle_errors
 def reject_proposal(
-    proposal_id: str, reason: str, dry_run: bool | None, at: str | None, output_json: bool
+    proposal_id: str,
+    reason: str,
+    reason_code: str | None,
+    dry_run: bool | None,
+    at: str | None,
+    output_json: bool,
 ) -> None:
     """Reject another actor's open proposal as its reviewer."""
 
@@ -4628,6 +4675,7 @@ def reject_proposal(
             instance_id,
             client.resolve_proposal_selector(instance_id, proposal_id).proposal_id,
             reason=reason,
+            reason_code=reason_code,
             dry_run=dry_run,
             at=at,
         ),
@@ -4642,6 +4690,8 @@ def reject_proposal(
         digests=(result.proposal_id,),
     )
     click.echo(f"Reason: {result.reason}")
+    if result.reason_code is not None:
+        click.echo(f"Reason code: {result.reason_code}")
     echo_preview_next(result.status, result.coordinate)
 
 
@@ -6015,7 +6065,12 @@ def check_files(
     type=click.Path(exists=True, dir_okay=False),
     help="A bundle files compile wrote (default: compile the workspace catalog now).",
 )
-@click.option("--file", "file", required=True, help="The catalog file to propose.")
+@click.option(
+    "--file",
+    "file",
+    required=True,
+    help="The catalog file name or workspace path to propose.",
+)
 @click.option("--name", "proposal_name", required=True, help="The proposal's name.")
 @click.option("--no-accept", is_flag=True, help="Propose only; do not land the change.")
 @_file_options
@@ -6044,6 +6099,7 @@ def propose_files(
     them. The compilation it came from is recorded with it.
     """
     _ensure("FileCompilationBundle")
+    from cruxible_client.authoring.files import resolve_propose_file
 
     if bundle_path is not None and (
         portable_catalog or local_catalog or root_alias or repository_root
@@ -6055,29 +6111,38 @@ def propose_files(
         if frozen is not None
         else _file_catalog_and_root(portable_catalog, local_catalog, repository_root)
     )
+    resolved_target: list[str] = []
 
     def call(client: CruxibleClient, instance_id: str) -> contracts.ProposalInspection:
         bundle = frozen
+        catalog: FileCatalog | None = None
+        root: Path | None = None
+        aliases: dict[str, Path] = {}
         if bundle is None:
             assert catalog_and_root is not None
             catalog, root = catalog_and_root
+            aliases = _root_aliases(root_alias)
             bundle = _compile_remote_context(
                 client,
                 instance_id,
                 catalog=catalog,
                 repository_root=root,
-                aliases=_root_aliases(root_alias),
+                aliases=aliases,
             )
-        if file not in {item.source.name for item in bundle.documents}:
-            raise click.ClickException(
-                f"file {file!r} compiles to no Document: it is not catalogued, or its "
-                "entry is evidence-only (give it document_id, document_kind, title, "
-                "media_type and governance_scope to propose it)"
-            )
+        target = resolve_propose_file(
+            file,
+            bundle=bundle,
+            catalog=catalog,
+            repository_root=root,
+            aliases=aliases,
+            client=client,
+            instance_id=instance_id,
+        )
+        resolved_target.append(target)
         return client.propose_file_bundle(
             instance_id,
             bundle=bundle.model_dump(mode="json"),
-            file=file,
+            file=target,
             proposal_name=proposal_name,
             dry_run=dry_run,
             at=at,
@@ -6090,7 +6155,8 @@ def propose_files(
         return
     admission = result.proposal.get("admission")
     proposal_id = admission.get("proposal_id") if isinstance(admission, dict) else None
-    click.echo(f"{file}: {result.status}")
+    shown_file = resolved_target[0] if resolved_target else file
+    click.echo(f"{shown_file}: {result.status}")
     if proposal_id:
         click.echo(f"Proposal: {proposal_id}")
     _echo_landing(result.outcome)
@@ -9467,7 +9533,7 @@ def retire(
     "from_capture",
     default=None,
     help="CAP-... or digest, instead of CLAIM: re-bind every live Claim citing this Capture "
-    "onto --capture (at most 500).",
+    "onto the supplied evidence (at most 500).",
 )
 @click.option("--because", required=True, help="Why the new text backs it.")
 @click.option(
@@ -9552,17 +9618,17 @@ def rebind(
     observation. A value that changed is restated with set; a Claim that no
     longer holds is retired.
 
-    --from-capture CAP --capture NEW, instead of CLAIM, re-binds every live
-    Claim citing CAP onto NEW in one write, each replacing its citation of
+    --from-capture CAP, instead of CLAIM, re-binds every live Claim citing
+    CAP onto the supplied evidence in one write, each replacing its citation of
     CAP; it takes no --citation.
     """
     _ensure("WriteRequest", "rebind_evidence")
 
     if (claim is None) == (from_capture is None):
         raise click.UsageError("pass CLAIM or --from-capture CAP, not both")
-    if from_capture is not None and (capture_ref is None or citation is not None):
+    if from_capture is not None and citation is not None:
         raise click.UsageError(
-            "--from-capture moves Claims onto a fresh Capture: pass --capture NEW and no --citation"
+            "--from-capture selects each Claim’s citation of that Capture. Omit --citation."
         )
     if snapshot_ref is None and (
         snapshot_id is not None or snapshot_section is not None or snapshot_replace
@@ -12337,6 +12403,15 @@ def dispatch_line(
         "Line's mandate: it may propose, never settle."
     ),
 )
+@click.option(
+    "--full",
+    "output_full",
+    is_flag=True,
+    default=False,
+    help=(
+        "With --json, emit the full raw ProcedureRunState receipt instead of the compact summary."
+    ),
+)
 @json_option
 @handle_errors
 def run_line(
@@ -12347,6 +12422,7 @@ def run_line(
     occurrence_id: str | None,
     evaluation_time: str | None,
     parameters_file: str | None,
+    output_full: bool,
     output_json: bool,
 ) -> None:
     """Run LINE once now: one manual occurrence under the Line's inputs, budgets and authority.
@@ -12388,12 +12464,76 @@ def run_line(
         command_name="cruxible line run",
     )
     if output_json:
-        _emit_json(result.model_dump(mode="json"))
+        if output_full:
+            _emit_json(result.model_dump(mode="json"))
+        else:
+            from cruxible_client.contracts.primitives import compact_json
+
+            click.echo(compact_json(_compact_line_run_payload(result), default=str))
         _exit_for_run(result)
         return
     _echo_run_outcome(result, result.run_id or line)
     _echo_source_observations(result)
     _exit_for_run(result)
+
+
+def _compact_line_run_payload(result: contracts.ProcedureRunState) -> dict[str, Any]:
+    """Compact summary JSON for ``cruxible line run --json``; ``--full`` prints the raw receipt."""
+
+    from collections import Counter
+
+    from cruxible_client.contracts.operational_reads import (
+        summarize_terminal_egress,
+        trim_run_result_preview,
+    )
+
+    proc_id = result.procedure_identity
+    procedure = (
+        f"{proc_id.get('kind')}:{proc_id.get('name')}"
+        if isinstance(proc_id, Mapping) and proc_id.get("kind") and proc_id.get("name")
+        else str(proc_id)
+    )
+    payload: dict[str, Any] = {
+        "status": result.status,
+        "procedure": procedure,
+        "coordinate": result.bound_coordinate.git_oid[:12],
+        "evaluation_time": result.evaluation_time,
+    }
+    if result.run_id is not None:
+        payload["run_id"] = result.run_id
+    if result.receipt_digest is not None:
+        payload["receipt_digest"] = result.receipt_digest
+    if result.counts is not None:
+        payload["counts"] = result.counts.model_dump(mode="json")
+    if result.gate_outcome is not None:
+        payload["gate_outcome"] = result.gate_outcome.model_dump(mode="json")
+    if result.completeness is not None:
+        payload["completeness"] = result.completeness.model_dump(mode="json")
+    if result.outcomes:
+        counts = Counter(str(item.get("event_kind", "unknown")) for item in result.outcomes)
+        payload["outcomes_count"] = len(result.outcomes)
+        payload["outcomes_by_kind"] = dict(sorted(counts.items()))
+    if result.findings_count:
+        payload["findings_count"] = result.findings_count
+    if result.terminal_egress:
+        payload["terminal_egress"] = [
+            summarize_terminal_egress(item).model_dump(mode="json")
+            for item in result.terminal_egress
+        ]
+    if result.result is not None:
+        preview, truncated = trim_run_result_preview(result.result)
+        payload["result"] = preview
+        if truncated:
+            payload["result_truncated"] = True
+    if result.terminal is not None:
+        payload["terminal"] = result.terminal.model_dump(mode="json")
+    if result.withheld is not None:
+        payload["withheld"] = result.withheld.model_dump(mode="json")
+    if result.next_operation:
+        payload["next_operation"] = result.next_operation
+    if result.run_id is not None:
+        payload["proof"] = f"cruxible get ProcedureRun:{result.run_id} --detail proof"
+    return payload
 
 
 @playbill_group.group("runbook")

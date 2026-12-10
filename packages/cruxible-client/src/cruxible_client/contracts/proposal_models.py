@@ -29,7 +29,7 @@ from cruxible_client.contracts.diagnostics import CompilerDiagnostic
 from cruxible_client.contracts.mandate_scope import SettleScopeGap, settle_scope_gap_key
 from cruxible_client.contracts.policies import ClaimAdmissionEvaluationAccount
 from cruxible_client.contracts.projection import AcceptedCoordinate
-from cruxible_client.contracts.refusal_receipts import RefusedClaim
+from cruxible_client.contracts.refusal_receipts import ProposalReasonCode, RefusedClaim
 from cruxible_client.contracts.types import GitObjectFormat
 from cruxible_client.contracts.workspace_advertisement import (
     NOT_ATTACHED_ADVERTISEMENT,
@@ -365,6 +365,9 @@ class ProposalWithdrawalRecord(_StrictProposalModel):
     proposal_id: str
     actor_id: str
     reason: str = Field(min_length=1, max_length=1_000)
+    reason_code: ProposalReasonCode | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     withdrawn_at: str
     kind: Literal["withdrawn", "rejected", "superseded"] = Field(
         default="withdrawn", exclude_if=lambda value: value == "withdrawn"

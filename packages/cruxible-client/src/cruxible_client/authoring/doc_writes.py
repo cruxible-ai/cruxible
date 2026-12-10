@@ -497,7 +497,12 @@ def _observe_snapshot_evidence(
     raw_path, has_hash, inline_anchor = evidence.snapshot.partition("#")
     anchor = inline_anchor if has_hash else evidence.anchor
     candidate = Path(raw_path).expanduser()
-    resolved = candidate.resolve() if candidate.is_absolute() else (workspace / candidate).resolve()
+    try:
+        resolved = (
+            candidate.resolve() if candidate.is_absolute() else (workspace / candidate).resolve()
+        )
+    except OSError:
+        resolved = candidate if candidate.is_absolute() else workspace / candidate
     if resolved.is_relative_to(workspace) and any(
         part.casefold() in {".cruxible", ".git"} for part in resolved.relative_to(workspace).parts
     ):
@@ -506,10 +511,19 @@ def _observe_snapshot_evidence(
             f"Snapshot path {raw_path!r} targets a protected workspace directory.",
             repair_line="Choose a regular file outside .cruxible/ and .git/.",
         )
-    if not resolved.is_file():
+    try:
+        is_resolved_file = resolved.is_file()
+    except OSError:
+        is_resolved_file = False
+    if not is_resolved_file:
         # Check cwd fallback for relative CLI paths when workspace != cwd
-        cwd_candidate = candidate.resolve()
-        if cwd_candidate.is_file():
+        try:
+            cwd_candidate = candidate.resolve()
+            is_cwd_file = cwd_candidate.is_file()
+        except OSError:
+            cwd_candidate = candidate
+            is_cwd_file = False
+        if is_cwd_file:
             resolved = cwd_candidate
         else:
             # If it has no path separator and is a valid source_id (and caller did not

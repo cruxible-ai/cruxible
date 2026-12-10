@@ -222,6 +222,13 @@ class GetRequest(_StrictGetModel):
     # Keep full 32-hex Claim IDs in the answer instead of 12-hex short handles.
     full_ids: bool = Field(default=False, exclude_if=lambda value: not value)
 
+    @field_validator("detail", mode="before")
+    @classmethod
+    def _normalize_detail(cls, value: object) -> object:
+        if value in {"proof-full", "proof_full", "full"}:
+            return "proof"
+        return value
+
     @field_validator("at")
     @classmethod
     def _at(cls, value: AcceptedCoordinate | str | None) -> AcceptedCoordinate | str | None:
@@ -902,6 +909,12 @@ class GetCaptureEvidence(_StrictGetModel):
     capture: str = Field(
         description="Capture handle, CAP- plus the digest's first 12 hex; get and read_capture "
         "accept it."
+    )
+    citation_id: str | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Per-Claim citation identity (sha256:...) accepted by rebind --citation "
+        "(full digest or unique hex prefix).",
     )
     contract: str = Field(description="CaptureContract identity; never a digest.")
     version: int = Field(description="Accepted version of that contract the capture used.")

@@ -228,6 +228,7 @@ def test_evidence_names_each_capture_by_contract_identity_and_version(
     assert capture.status == "admitted"
     # The CAP- handle a card prints; get and read_capture both accept it.
     assert capture.capture.startswith("CAP-") and len(capture.capture) == len("CAP-") + 12
+    assert capture.citation_id is not None and capture.citation_id.startswith("sha256:")
     digest = capture_contract_digest(_CONTRACT).tagged
     assert digest not in json.dumps(evidence.model_dump(mode="json"))
     # The passage the Claim cites, as proposal review shows it, in JSON and text.
@@ -236,6 +237,8 @@ def test_evidence_names_each_capture_by_contract_identity_and_version(
 
     text = render_get(_get(instance, claim, detail="evidence"))
     assert text is not None and "\n  | status: ready" in text
+    expected_prefix = capture.citation_id.removeprefix("sha256:")[:12]
+    assert f"capture {capture.capture}  citation={expected_prefix}" in text
 
 
 def test_why_history_and_proof_reuse_todays_services(world: dict[str, Any]) -> None:
@@ -627,7 +630,7 @@ def test_a_contested_slot_shows_every_live_value_with_the_contested_flag(
     monkeypatch.setattr(
         get_module,
         "_claim_value",
-        lambda row: "long " * 200 if row.claim_id != first.identity.name else original(row),
+        lambda row: "long " * 500 if row.claim_id != first.identity.name else original(row),
     )
     subject = _get(instance, _SUBJECT, evaluation_time=LATER).card
     claim = _get(instance, first.identity.name, evaluation_time=LATER).card
@@ -896,7 +899,7 @@ def test_a_summary_card_cuts_a_long_value_and_evidence_reads_it_whole(
     )
 
     instance, _owner = seed_claims(tmp_path)
-    long_value = "note " * 300
+    long_value = "note " * 500
     # The fixture ClaimType is an enum, so stand a long note in for its value.
     monkeypatch.setattr(get_module, "_artifact_value", lambda _claim: long_value)
     monkeypatch.setattr(get_module, "_claim_value", lambda _row: long_value)
@@ -958,14 +961,17 @@ def test_a_cut_value_round_trips_as_truncated_text_and_short_values_stay_themsel
 
     from cruxible_client.contracts.compact_query import QueryClaimValue
     from cruxible_client.contracts.read_values import (
+        GET_SUMMARY_TEXT_MAX_CHARS,
         ShownObject,
         TruncatedText,
         summary_value,
     )
 
+    long_y = GET_SUMMARY_TEXT_MAX_CHARS + 400
+    long_z = GET_SUMMARY_TEXT_MAX_CHARS + 100
     item = QueryClaimValue(
         claim="CLM-1",
-        value=summary_value("y" * 900),
+        value=summary_value("y" * long_y),
         verdict="supported",
         status="accepted",
         role="observation",
@@ -974,7 +980,10 @@ def test_a_cut_value_round_trips_as_truncated_text_and_short_values_stay_themsel
     )
     again = QueryClaimValue.model_validate_json(item.model_dump_json())
     assert isinstance(again.value, TruncatedText)
-    assert (again.value.preview, again.value.length) == ("y" * 500, 900)
+    assert (again.value.preview, again.value.length) == (
+        "y" * GET_SUMMARY_TEXT_MAX_CHARS,
+        long_y,
+    )
 
     decimal = ShownObject(object={"$decimal": "0.1"})
     for shown in ("ready", 3, 1.5, True, None, ["a", 2], decimal):
@@ -982,10 +991,10 @@ def test_a_cut_value_round_trips_as_truncated_text_and_short_values_stay_themsel
         parsed = QueryClaimValue.model_validate_json(wire).value
         assert parsed == shown and type(parsed) is type(shown)
     listed = QueryClaimValue.model_validate_json(
-        item.model_copy(update={"value": summary_value(["short", "z" * 600])}).model_dump_json()
+        item.model_copy(update={"value": summary_value(["short", "z" * long_z])}).model_dump_json()
     ).value
     assert isinstance(listed, list) and listed[0] == "short"
-    assert isinstance(listed[1], TruncatedText) and listed[1].length == 600
+    assert isinstance(listed[1], TruncatedText) and listed[1].length == long_z
 
 
 def test_subject_rows_name_the_claim_behind_each_value(world: dict[str, Any]) -> None:

@@ -32,7 +32,7 @@ from cruxible_client.contracts.canonical import (
 )
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
 from cruxible_client.contracts.doc_sections import SectionPath
-from cruxible_client.contracts.errors import FormatError
+from cruxible_client.contracts.errors import FormatError, path_addressable_refusal
 from cruxible_client.contracts.governance import PermissionTier
 from cruxible_client.contracts.semantic import SemanticAddress
 
@@ -126,7 +126,13 @@ class Note(_StrictNoteModel):
 
 def note_path(name: str) -> str:
     if not _NOTE_NAME_RE.fullmatch(name):
-        raise NoteFormatError("note identity is not path-addressable")
+        raise path_addressable_refusal(
+            NoteFormatError,
+            code="cruxible.note.identity_invalid",
+            kind="Note",
+            value=name,
+            pattern=_NOTE_NAME_RE.pattern,
+        )
     return f"notes/{name}.json"
 
 

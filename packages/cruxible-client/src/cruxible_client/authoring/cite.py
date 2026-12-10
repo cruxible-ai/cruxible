@@ -7,6 +7,7 @@ sections), external local snapshots stored in CAS, and existing ``CAP-`` /
 
 from __future__ import annotations
 
+import errno
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import TypeAlias
 
 from cruxible_client.authoring.sdk_types import CaptureRef
+from cruxible_client.contracts.sources import SOURCE_ID_RE
 from cruxible_client.contracts.write import (
     CAPTURE_REF_PATTERN,
     CaptureEvidence,
@@ -27,7 +29,7 @@ from cruxible_client.contracts.write import (
 
 _CAPTURE_RE = re.compile(CAPTURE_REF_PATTERN)
 _LINE_SHORTHAND_RE = re.compile(r"^(?P<path>.+?):(?P<start>[1-9][0-9]*)(?:-(?P<end>[1-9][0-9]*))?$")
-_SOURCE_ID_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,127}$")
+_SOURCE_ID_RE = SOURCE_ID_RE
 
 LinesArg: TypeAlias = int | tuple[int, int] | list[int] | str
 SectionArg: TypeAlias = str | Sequence[str]
@@ -112,28 +114,54 @@ class CitationSpec:
             or self.source_id is not None
         )
 
+        name_too_long = False
+
+        def _safe_resolve(path: Path) -> Path | None:
+            nonlocal name_too_long
+            try:
+                return path.resolve()
+            except OSError as exc:
+                if exc.errno == errno.ENAMETOOLONG:
+                    name_too_long = True
+                return None
+
+        def _safe_is_file(path: Path) -> bool:
+            nonlocal name_too_long
+            try:
+                return path.is_file()
+            except OSError as exc:
+                if exc.errno == errno.ENAMETOOLONG:
+                    name_too_long = True
+                return False
+
         # Locate local file relative to workspace (first) or absolute/cwd.
         local_file: Path | None = None
         rel_workspace: str | None = None
         if raw_path.is_absolute():
-            resolved_abs = raw_path.resolve()
-            if ws_root is not None and resolved_abs.is_relative_to(ws_root):
-                rel_workspace = resolved_abs.relative_to(ws_root).as_posix()
-                if resolved_abs.is_file():
+            resolved_abs = _safe_resolve(raw_path)
+            if resolved_abs is not None:
+                if ws_root is not None and resolved_abs.is_relative_to(ws_root):
+                    rel_workspace = resolved_abs.relative_to(ws_root).as_posix()
+                    if _safe_is_file(resolved_abs):
+                        local_file = resolved_abs
+                elif _safe_is_file(resolved_abs):
                     local_file = resolved_abs
-            elif resolved_abs.is_file():
-                local_file = resolved_abs
         else:
             if ws_root is not None:
-                candidate = (ws_root / raw_path).resolve()
-                if candidate.is_relative_to(ws_root) and candidate.is_file():
+                candidate = _safe_resolve(ws_root / raw_path)
+                if (
+                    candidate is not None
+                    and candidate.is_relative_to(ws_root)
+                    and _safe_is_file(candidate)
+                ):
                     local_file = candidate
                     rel_workspace = candidate.relative_to(ws_root).as_posix()
-            if local_file is None and raw_path.is_file():
-                resolved_cwd = raw_path.resolve()
-                if ws_root is not None and resolved_cwd.is_relative_to(ws_root):
-                    rel_workspace = resolved_cwd.relative_to(ws_root).as_posix()
-                local_file = resolved_cwd
+            if local_file is None and _safe_is_file(raw_path):
+                resolved_cwd = _safe_resolve(raw_path)
+                if resolved_cwd is not None:
+                    if ws_root is not None and resolved_cwd.is_relative_to(ws_root):
+                        rel_workspace = resolved_cwd.relative_to(ws_root).as_posix()
+                    local_file = resolved_cwd
 
         if (
             explicit_snapshot
@@ -148,7 +176,7 @@ class CitationSpec:
                 and _SOURCE_ID_RE.fullmatch(self.target)
             ):
                 # Existing registered snapshot source id (no local file of that name).
-                if "/" not in self.target and not Path(self.target).suffix:
+                if "/" not in self.target and (name_too_long or not Path(self.target).suffix):
                     return SnapshotEvidence(
                         source_id=self.target,
                         anchor=self.anchor,

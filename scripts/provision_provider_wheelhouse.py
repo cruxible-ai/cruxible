@@ -23,10 +23,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
 from packaging.markers import default_environment
 from packaging.tags import sys_tags
 from packaging.utils import canonicalize_name, parse_wheel_filename
@@ -65,10 +68,36 @@ def current_marker_environment() -> Any:
     )
 
 
-def _fetch_artifact(fetcher: Any, dist: Any, target: Path) -> None:
+_FETCH_MAX_ATTEMPTS = 4
+_FETCH_BACKOFF_BASE_SECONDS = 0.5
+
+
+def _is_transient_fetch_error(exc: BaseException) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code == 429 or exc.response.status_code >= 500
+    return isinstance(exc, (httpx.TransportError, OSError))
+
+
+def _fetch_artifact(
+    fetcher: Any,
+    dist: Any,
+    target: Path,
+    *,
+    max_attempts: int = _FETCH_MAX_ATTEMPTS,
+    backoff_base_seconds: float = _FETCH_BACKOFF_BASE_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
     if target.is_file():
         return
-    target.write_bytes(fetcher.fetch(dist))
+    for attempt in range(1, max_attempts + 1):
+        try:
+            data = fetcher.fetch(dist)
+            break
+        except Exception as exc:
+            if attempt >= max_attempts or not _is_transient_fetch_error(exc):
+                raise
+            sleep(backoff_base_seconds * (2 ** (attempt - 1)))
+    target.write_bytes(data)
 
 
 def provision_wheelhouse(

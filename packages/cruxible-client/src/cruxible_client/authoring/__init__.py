@@ -40,6 +40,7 @@ if TYPE_CHECKING:
         Prediction,
         PredictionSettlement,
     )
+    from cruxible_client.authoring.sdk_types import AuthoringRefusalError
     from cruxible_client.authoring.signing import ApprovalSigner, LocalEd25519ApprovalSigner
 
 __all__ = [
@@ -47,6 +48,7 @@ __all__ = [
     "AffectedMandateSummary",
     "AffectedTriggerSummary",
     "ApprovalReviewMismatch",
+    "AuthoringRefusalError",
     "Automation",
     "AutomationSuccessionDraft",
     "AutomationSuccessionPreview",
@@ -118,7 +120,16 @@ def __getattr__(name: str) -> Any:
         from cruxible_client.authoring import pipeline
 
         return getattr(pipeline, name)
-    if name in {"Cruxible", "DraftPreview", "Prediction", "PredictionSettlement"}:
+    if name == "AuthoringRefusalError":
+        from cruxible_client.authoring.sdk_types import AuthoringRefusalError
+
+        return AuthoringRefusalError
+    if name in {
+        "Cruxible",
+        "DraftPreview",
+        "Prediction",
+        "PredictionSettlement",
+    }:
         from cruxible_client.authoring import sdk
 
         return getattr(sdk, name)

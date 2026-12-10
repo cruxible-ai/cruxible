@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from cruxible_client.authoring.sdk import Cruxible
     from cruxible_client.authoring.tx import Tx, TxReceipt, TxRefusalError, TxStatus
     from cruxible_client.contracts.gate_outcome import GateOutcome
+    from cruxible_client.contracts.write import SnapshotEvidence
     from cruxible_client.transport.http import CruxibleClient
 
 _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
@@ -40,6 +41,7 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
     "GateOutcome": ("cruxible_client.contracts.gate_outcome", "GateOutcome"),
     "Ref": ("cruxible_client.authoring.schema", "Ref"),
     "SchemaDefinitionError": ("cruxible_client.authoring.schema", "SchemaDefinitionError"),
+    "SnapshotEvidence": ("cruxible_client.contracts.write", "SnapshotEvidence"),
     "Subject": ("cruxible_client.authoring.schema", "Subject"),
     "Tx": ("cruxible_client.authoring.tx", "Tx"),
     "TxReceipt": ("cruxible_client.authoring.tx", "TxReceipt"),
@@ -60,6 +62,7 @@ __all__ = [
     "GateOutcome",
     "Ref",
     "SchemaDefinitionError",
+    "SnapshotEvidence",
     "Subject",
     "Tx",
     "TxReceipt",
@@ -72,7 +75,7 @@ __all__ = [
     "ref",
 ]
 
-__version__ = "0.7.1"
+__version__ = "0.7.2"
 
 
 def __dir__() -> list[str]:

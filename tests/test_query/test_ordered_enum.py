@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from cruxible_client.contracts.canonical import canonical_bytes
-from cruxible_client.contracts.claim_types import claim_type_digest
+from cruxible_client.contracts.claim_types import ClaimPrecedence, claim_type_digest
 from cruxible_client.contracts.compact_query import QueryRequest
 from cruxible_client.contracts.query.definitions import (
     QueryDefinitionSpec,
@@ -63,9 +63,15 @@ def test_an_unordered_enum_keeps_its_canonical_bytes_and_every_digest() -> None:
     assert EnumType.model_validate({"kind": "enum", "members": ["a", "b"], "ordered": False}) == (
         plain
     )
-    # Pinned from the release before ordered enums existed (45fa94dd7).
+    # Pinned from the release before ordered enums existed (45fa94dd7), which
+    # carried the historical pre-0.7.2 precedence list.
+    historical_precedence = ClaimPrecedence(
+        revisable_by_procedures=("environment_binding", "observation", "derivation")
+    )
     unordered = claim_type(
-        "test.ticket.priority", value_type={"kind": "enum", "members": list(PRIORITY)}
+        "test.ticket.priority",
+        value_type={"kind": "enum", "members": list(PRIORITY)},
+        precedence=historical_precedence,
     )
     assert claim_type_digest(unordered).tagged == (
         "sha256:9f9bf90b90a233cc8d2b7ecdc18edf868812de212f030b0a07f912182e494180"
@@ -79,6 +85,7 @@ def test_an_unordered_enum_keeps_its_canonical_bytes_and_every_digest() -> None:
     ordered = claim_type(
         "test.ticket.priority",
         value_type={"kind": "enum", "members": list(PRIORITY), "ordered": True},
+        precedence=historical_precedence,
     )
     assert claim_type_digest(ordered) != claim_type_digest(unordered)
     assert ordered.value.model_dump(mode="json")["ordered"] is True

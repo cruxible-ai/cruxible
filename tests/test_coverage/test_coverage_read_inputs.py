@@ -427,3 +427,43 @@ def test_scoped_coverage_rows_scales_linearly_across_many_digests_on_one_source(
     # never the ~59x quadratic blowup from per-group rescans).
     assert vm_10 > 0
     assert vm_100 / vm_10 < 15.0, f"quadratic VM blowup: vm_10={vm_10}, vm_100={vm_100}"
+
+
+@pytest.mark.parametrize("only_observed_sources", [False, True])
+def test_service_resolve_hashes_index_and_overlay_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    only_observed_sources: bool,
+) -> None:
+    from cruxible_core.coverage import manifest as manifest_module
+    from cruxible_core.coverage import resolver as resolver_module
+    from cruxible_core.coverage.indexes import (
+        evidence_citation_index_digest,
+        working_occurrence_overlay_digest,
+    )
+
+    instance, source, _workspace = _foreign_world(tmp_path)
+    logical = LogicalSourceIdentity(plane="external", identity="corpus.runbook")
+    observation = observe_working_source(logical, source.read_bytes())
+    calls = {"index": 0, "overlay": 0}
+
+    def counted_index(idx: object) -> str:
+        calls["index"] += 1
+        return evidence_citation_index_digest(idx)  # type: ignore[arg-type]
+
+    def counted_overlay(ovl: object) -> str:
+        calls["overlay"] += 1
+        return working_occurrence_overlay_digest(ovl)  # type: ignore[arg-type]
+
+    for mod in (coverage, manifest_module, resolver_module):
+        monkeypatch.setattr(mod, "evidence_citation_index_digest", counted_index)
+        monkeypatch.setattr(mod, "working_occurrence_overlay_digest", counted_overlay)
+
+    result = coverage.service_resolve_playbill_coverage(
+        instance,
+        instance_id=instance.descriptor.instance_id,
+        observations=(observation,),
+        only_observed_sources=only_observed_sources,
+    )
+    assert result.spans
+    assert calls == {"index": 1, "overlay": 1}

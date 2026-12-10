@@ -1230,15 +1230,16 @@ body.
 
 ~~~text
 cruxible provider list [--json]
-cruxible provider move NAME --to newest|BUILD [--only Line:NAME]...
+cruxible provider move NAME --to newest|BUILD [--only NAME]...
   [--dry-run|--commit] [--at OID] [--json]
 cruxible provider retire NAME/BUILD [--dry-run|--commit] [--at OID] [--json]
 cruxible provider install NAME[==VERSION] | WHEEL [--lock FILE]
   [--dependency WHEEL]... [--extra NAME]... [--control-domain NAME] [--reverify]
-  [--move [--only Line:NAME]...] [--dry-run|--commit] [--at OID] [--json]
+  [--move [--only NAME]...] [--dry-run|--commit] [--at OID] [--json]
 cruxible provider publish FILE [--name NAME] [--version VERSION]
-  [--move [--only Line:NAME]...] [--control-domain NAME] [--runtime-wheel WHEEL]
-  [--dependency WHEEL]... [--declares FILE] [--offline]
+  [--pipeline NAME [--capability NAME@N] [--fn FUNCTION]]
+  [--move [--only NAME]...] [--control-domain NAME] [--runtime-wheel WHEEL]
+  [--dependency WHEEL]... [--build-dependency WHEEL]... [--wheelhouse DIR] [--declares FILE] [--offline]
   [--dry-run|--commit] [--at OID] [--json]
 ~~~
 
@@ -1324,9 +1325,17 @@ pool give one wheel and one build. Without `--version` the version is
 `0.0.0.devN`, `N` taken from the digest of the file, its names and its shape
 pool. `--runtime-wheel` locks against that runtime wheel and transfers it;
 `--dependency` wheels are lock sources (`--find-links`) and are transferred;
-`--offline` locks and builds from the uv cache and those wheels. A file the
+`--wheelhouse DIR` locks, builds, and installs offline using the wheels in DIR (flat or provisioned in `runtime/`, `deps/`, and `build/`). Supply one target-compatible wheel per distribution in each scope. A separate `build/` can pin a different backend dependency version. `--offline` locks and builds from the uv cache and those wheels. A file the
 packager refuses (it fails to import, a `@derive` is invalid, or it defines no
 operation) is reported as that typed error before anything reaches the daemon.
+
+For a plain reducer, `--pipeline NAME` supplies the accepted Procedure’s wrapper metadata.
+Use `--capability NAME.reduce@N` to build against an accepted version of its pure reducer
+Capability before succeeding the Procedure. When changing wrapper metadata such as optional
+file inputs or refusal codes, `pipe.publish_provider(FILE)` takes that metadata from the
+successor draft. After the build is registered, stage the new Procedure and its Lines with
+`tx.stage(pipe, provider=build, carry_lines=True)`. Renew a demoted Mandate with
+`tx.renew_mandate(name, grants="settle", expires="P30D")` under the instance approval policy.
 
 Retries reuse the prepared installation and an open registration proposal.
 Package updates create a new environment and preserve earlier deployments.
@@ -1604,7 +1613,7 @@ Other Lines stay as they are. Old builds remain installed; kit add neither
 reports nor retires them.
 
 `provider move NAME --to newest|BUILD` previews by default and moves Lines
-and their dependents as one governed change. `--only Line:NAME` narrows the Lines moved.
+and their dependents as one governed change. Both `--only NAME` and `--only Line:NAME` select an individual Line for move, install, or publish.
 Its preview names re-pins, disabled Line carries, propose-only Mandates and retirements; `--commit --at OID` submits it,
 and like `kit add` it activates only when the request's tier may (`graph_write`).
 It requires **GOVERNED_WRITE**. `provider retire NAME/BUILD` requires **ADMIN**,
@@ -4220,11 +4229,12 @@ still waiting on an install that was rejected or withdrawn is shown by `kit
 status` only.
 
 A `mandate_expiring` row is a live, unsuspended ProcedureMandate whose
-`expires_at` falls after the evaluation time and within `--expiring-within`.
-Nothing renews a mandate, so its repair starts a successor from
-`cruxible authoring example procedure-mandate`; a successor
-whose window reaches past the lead time, or the mandate's retirement, closes
-the row.
+`expires_at` falls after the evaluation time and within the clamped lead time
+`min(--expiring-within, ttl / 4)` (so short-lived mandates do not warn right
+after creation). Renew the mandate in place (e.g.
+`cx.line(...).renew_mandate(..., expires=...).submit()`, `tx.renew_mandate(...)`,
+or a successor from `cruxible authoring example procedure-mandate`) so its window
+reaches past the lead time, or retire it, to close the row.
 
 ## duplicates
 
@@ -4660,8 +4670,8 @@ top-level headings; an uncatalogued file `cruxible.doc.file_not_catalogued`.
 ## get
 
 ~~~text
-cruxible get REF [--detail summary|evidence|why|history|incoming|dependents|pairs|runs|backlinks|notes|proof|proof-full|body]
-  [--range START:END] [--output FILE] [--limit N] [--cursor C] [--field FIELD]
+cruxible get REF [--detail summary|evidence|why|history|incoming|dependents|pairs|runs|backlinks|notes|proof|proof-full|proof_full|full|body]
+  [--range START:END] [--output FILE] [--raw] [--limit N] [--cursor C] [--field FIELD]
   [--at GIT_OID] [--evaluation-time TS] [--json]
 ~~~
 
@@ -4729,8 +4739,9 @@ single-value field); `--field FIELD` narrows them to that field's events, withou
 shell's revisions. Locating a page
 reads the Subject's own Claims and revisions; only the page's revisions are
 read. A body over 64 KiB needs `--range`. A summary cuts a string
-value over 500 characters, says how long it is, and names the read that shows
-it whole (`cruxible get CLM-… --detail evidence`, or `--json for all` when the
+value over 2048 characters, says how long it is, and names the read that shows
+it whole (`cruxible get CLM-… --detail evidence`, `--raw` for un-truncated verbatim
+text, or `--json for all` when the
 cut value has no single Claim). A Subject card that cuts a many-valued field
 adds one line, `cruxible get SUBJECT --json`, whose result carries every value
 with its Claim ID. Subject rows carry the Claim id behind each value. A
@@ -4740,7 +4751,7 @@ exact path is an accepted artifact. A
 summary's coordinate is the git oid's 12-hex prefix and the generation; the
 full accepted coordinate is under `--detail proof`. On a Claim, `--detail proof`
 is a summary (its verdict and each cited Capture on one line: `CAP-` handle,
-admission status, contract and role); `--detail proof-full` (MCP `proof_full`)
+admission status, contract and role); `--detail proof-full` (aliases: `proof_full`, `full`)
 is the whole envelope and facts. `--at` takes a git oid, a
 unique 12+ hex prefix of one, or a generation number, so either half of a
 printed coordinate reads back; each history row prints both (`seq N at

@@ -28,6 +28,8 @@ from cruxible_client.contracts.errors import (
     CasError,
     FormatError,
     JournalError,
+    path_addressable_refusal,
+    path_addressable_value_error,
 )
 from cruxible_client.contracts.governance import ActivationPolicy, PermissionTier
 from cruxible_client.contracts.projection_extensions import ProjectionFact
@@ -237,7 +239,15 @@ class ExhaustPromotionV1(_StrictPromotionModel):
         if self.identity.kind != "ExhaustPromotion" or not _PROMOTION_NAME_RE.fullmatch(
             self.identity.name
         ):
-            raise ValueError("ExhaustPromotion identity is not path-addressable")
+            raise path_addressable_value_error(
+                code="cruxible.exhaust_promotion.identity_invalid",
+                kind="ExhaustPromotion",
+                value=self.identity.qualified,
+                pattern=_PROMOTION_NAME_RE.pattern,
+                detail="kind must be ExhaustPromotion"
+                if self.identity.kind != "ExhaustPromotion"
+                else None,
+            )
         if self.first_sequence > self.last_sequence:
             raise ValueError("ExhaustPromotion first_sequence must not exceed last_sequence")
         if not any(
@@ -261,7 +271,13 @@ class ExhaustPromotionV1(_StrictPromotionModel):
 
 def exhaust_promotion_path(name: str) -> str:
     if not _PROMOTION_NAME_RE.fullmatch(name):
-        raise ExhaustPromotionError("ExhaustPromotion identity is not path-addressable")
+        raise path_addressable_refusal(
+            ExhaustPromotionError,
+            code="cruxible.exhaust_promotion.identity_invalid",
+            kind="ExhaustPromotion",
+            value=name,
+            pattern=_PROMOTION_NAME_RE.pattern,
+        )
     return f"exhaust-promotions/{name}.json"
 
 

@@ -52,6 +52,7 @@ from cruxible_client.contracts.artifacts import (
     parse_artifact_identity,
 )
 from cruxible_client.contracts.authoring.models import (
+    AdditionalRebind,
     AuthoringChangeSetMember,
     AuthoringClaimStatement,
     AuthoringExistingClaimDisposition,
@@ -64,6 +65,7 @@ from cruxible_client.contracts.authoring.models import (
     ClaimDependencyDrafts,
     ClaimRetirementMember,
     ExistingCaptureCitationSource,
+    InheritedBackingSource,
     NoteAuthoringPayload,
     PreflightResult,
     SelfSourceBody,
@@ -91,10 +93,14 @@ from cruxible_client.contracts.captures import (
     FOREIGN_SOURCE_COORDINATE_TYPE,
     SNAPSHOT_SOURCE_CONTRACT_PREFIX,
     SNAPSHOT_SOURCE_COORDINATE_TYPE,
+    SNAPSHOT_SOURCE_SELECTOR_TYPE,
+    capture_contract_digest,
+    capture_contract_path,
     classify_capture_reuse,
     coordinator_location_valid,
     foreign_source_capture_contract,
     observed_content,
+    parse_capture_contract,
     snapshot_source_capture_contract,
 )
 from cruxible_client.contracts.claim_handles import (
@@ -104,6 +110,7 @@ from cruxible_client.contracts.claim_handles import (
     parse_claim_slot_ref,
     short_claim_id,
 )
+from cruxible_client.contracts.claim_type_inputs import WORKSPACE_FILE_FAMILY
 from cruxible_client.contracts.claim_type_structure import ClaimRole
 from cruxible_client.contracts.claim_types import (
     ClaimInverseObjectKey,
@@ -155,6 +162,7 @@ from cruxible_client.contracts.shapes import (
 )
 from cruxible_client.contracts.snapshot_selectors import (
     SnapshotSelectionError,
+    retained_snapshot_selector,
     select_snapshot_observation,
 )
 from cruxible_client.contracts.source_references import ExternalSourceReference
@@ -434,7 +442,12 @@ _ANCHOR = placeholder("ANCHOR")
 def _render_rebind_citation(surface: ReadSurface, claim_id: str, capture: str | None) -> str:
     """One Claim's re-bind naming its citation onto ``capture``; the caller fills the rest."""
 
-    fresh = _CAP if capture is None else capture
+    if capture is None:
+        return (
+            f"Use {claim_id} as the target with the same evidence and "
+            f"{_option(surface, 'citation', _ID)}. Omit from_capture."
+        )
+    fresh = capture
     if surface == "cli":
         return (
             f"cruxible rebind {claim_id} --capture {shlex.quote(fresh)} "
@@ -2756,7 +2769,23 @@ class _Planner:
                 repair="Fix the invalid definition member in definitions",
             ) from exc
         assert isinstance(lowered_set, ChangeSetAuthoringPayload)
-        checked_paths = automation_definition_paths(lowered_set.members)
+        from cruxible_client.contracts.errors import FormatError
+
+        try:
+            checked_paths = automation_definition_paths(lowered_set.members)
+        except FormatError as exc:
+            code = getattr(exc, "error_code", None)
+            repair_line = getattr(exc, "repair_line", None)
+            raise _refuse(
+                code if isinstance(code, str) and code else "cruxible.write.invalid_definition",
+                str(exc),
+                field_path="$.definitions",
+                repair=(
+                    str(repair_line)
+                    if isinstance(repair_line, str) and repair_line
+                    else "Fix the invalid definition member in definitions"
+                ),
+            ) from exc
         if checked_paths:
             self.plan.automation_definition_paths.extend(checked_paths)
             from cruxible_client.contracts.authoring.models import ProcedureAuthoringPayload
@@ -3004,6 +3033,93 @@ class _Planner:
                 field_path=field_path,
             ) from exc
 
+    def _recite_named_snapshots(
+        self,
+        revises: str,
+        evidence_items: tuple[SnapshotEvidence, ...],
+        sources: tuple[Any, ...],
+    ) -> tuple[Any, ...]:
+        """A citation by registered name can point at a matching live Claim's original Capture.
+
+        An explicit observation still records its own receipt. Resolve every named selector
+        against the current registered body before trying reuse, and keep the normal existing-
+        Capture verification and Claim admission path for a hit.
+        """
+        path = claim_path(revises)
+        raw = self.instance.blob_at(self.head.git_oid, path)
+        if raw is None:
+            return sources
+        claim = parse_claim(raw, path=path)
+        if claim.lifecycle.state != "live":
+            return sources
+        store = self.instance.body_store()
+        held: dict[tuple[str, str, str, str, str], str] = {}
+        for citation in claim.backing.citations:
+            if citation.role != "evidence" or citation.origin != "independent":
+                continue
+            try:
+                envelope = capture_envelope(
+                    store, citation.capture_digest, access=_VALUE_READ_ACCESS
+                )
+            except (CruxibleError, ValueError):
+                continue
+            ref = envelope.source
+            if (
+                isinstance(ref, ExternalSourceReference)
+                and ref.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE
+                and ref.selector_type == SNAPSHOT_SOURCE_SELECTOR_TYPE
+                and isinstance(ref.selector, Mapping)
+                and ref.selector.get("claim_id") == revises
+            ):
+                key = (
+                    ref.source_identity,
+                    canonical_json(ref.coordinate),
+                    canonical_json(ref.selector),
+                    envelope.commitment.digest,
+                    envelope.capture_contract_digest,
+                )
+                held.setdefault(key, citation.capture_digest)
+
+        snapshots = iter(evidence_items)
+        result = list(sources)
+        for position, source in enumerate(sources):
+            if not isinstance(source, SnapshotSelectionObservation):
+                continue
+            if next(snapshots).observation is not None:
+                continue
+            builtin = snapshot_source_capture_contract(source.source_id)
+            contract_path = capture_contract_path(builtin.identity.name)
+            raw = self.instance.blob_at(self.head.git_oid, contract_path)
+            if raw is None:
+                continue
+            head = parse_capture_contract(raw, path=contract_path)
+            if head.lifecycle.state != "live" or head.artifact_format != builtin.artifact_format:
+                continue
+            key = (
+                source.source_id,
+                canonical_json(
+                    {
+                        "source_byte_length": source.source_byte_length,
+                        "source_content_digest": source.source_content_digest,
+                    }
+                ),
+                canonical_json(
+                    {
+                        "claim_id": revises,
+                        "snapshot_selection": retained_snapshot_selector(
+                            source.selector.model_dump(mode="json"),
+                            selected_bytes_digest=source.selected_bytes_digest,
+                        ),
+                    }
+                ),
+                source.selected_bytes_digest,
+                capture_contract_digest(head).tagged,
+            )
+            digest = held.get(key)
+            if digest is not None and store.verify(source.selected_bytes_digest):
+                result[position] = ExistingCaptureCitationSource(capture_digest=digest)
+        return tuple(result)
+
     def _observed(
         self, evidence: FileEvidence | SectionEvidence, *, index: int
     ) -> WorkingSelectionObservation:
@@ -3045,7 +3161,7 @@ class _Planner:
         if not requires_captured_evidence(info.claim_type):
             return
         rules = info.claim_type.evidence_admission_policy.rules
-        if any(rule.capture_contract_families for rule in rules) or any(
+        if any(WORKSPACE_FILE_FAMILY in rule.capture_contract_families for rule in rules) or any(
             item.target.name.startswith(
                 (FOREIGN_SOURCE_CONTRACT_PREFIX, SNAPSHOT_SOURCE_CONTRACT_PREFIX)
             )
@@ -3846,6 +3962,16 @@ class _Planner:
                     "already_live": True,
                 }
                 unchanged_digest = present.digest
+        snapshots = tuple(
+            item
+            for item in _iter_evidence_items(change.evidence)
+            if isinstance(item, SnapshotEvidence)
+        )
+        if revises is not None and any(item.observation is None for item in snapshots):
+            source, *extra = self._recite_named_snapshots(
+                revises, snapshots, (source, *additional_sources)
+            )
+            additional_sources = tuple(extra)
         statement = AuthoringClaimStatement(
             subject=SemanticAddress.whole_artifact(path) if pending is None else pending.address,
             predicate=info.predicate,
@@ -5246,6 +5372,34 @@ class _Planner:
                 and isinstance(planned.member, ClaimAuthoringPayload)
                 and bool(planned.member.replaces_citations)
             )
+            if is_pure_rebind and (previous := rebind_planned.get(planned.revises or "")):
+                first = previous.member
+                current = planned.member
+                assert isinstance(first, ClaimAuthoringPayload)
+                assert isinstance(current, ClaimAuthoringPayload)
+                if set(first.replaces_citations).isdisjoint(current.replaces_citations):
+                    assert not isinstance(current.source, InheritedBackingSource)
+                    binding = AdditionalRebind(
+                        source=current.source,
+                        located_at=current.located_at,
+                        replaces_citations=current.replaces_citations,
+                    )
+                    previous.member = first.model_copy(
+                        update={
+                            "replaces_citations": tuple(
+                                sorted((*first.replaces_citations, *current.replaces_citations))
+                            ),
+                            "additional_rebinds": (*first.additional_rebinds, binding),
+                        }
+                    )
+                    # Keep a result per requested change. The first member owns the
+                    # slot pin and its verdict, so no fallback slot read is needed.
+                    planned.member = None
+                    planned.slot = None
+                    planned.pin = None
+                    planned.outcome["claim"] = planned.revises
+                    self._add_planned(planned)
+                    continue
             for claim in (planned.retires, planned.revises, *planned.retires_also):
                 if claim is None:
                     continue

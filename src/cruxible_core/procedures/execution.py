@@ -2894,6 +2894,7 @@ class _RunState:
     #: Acquiring calls that read a workspace glob (D-R41): their lists name the
     #: files that exist now, so an extract straight over one never judges absence.
     glob_lists: set[str] = dataclass_field(default_factory=set)
+    empty_glob_receipts: set[str] = dataclass_field(default_factory=set)
     #: Whether the value this run returns is complete, data and control lineage
     #: both; a parent's invoke reads it from the child's completion record.
     return_complete: bool = True
@@ -4766,6 +4767,7 @@ class ProcedureExecutor:
                 state, node.as_, _node_policy_tokens(node, self.references) | state.control
             )
             return
+        meta = None
         if self.plan is not None:
             ann = getattr(self.plan.definition, "annotations", None)
             meta = ann.get("cruxible_pipeline_v1") if isinstance(ann, Mapping) else None
@@ -4849,7 +4851,9 @@ class ProcedureExecutor:
                 node_id=node.node_id,
             )
         derivation = (
-            _capture_derivation(node, input_lineage, state.read_identities)
+            _capture_derivation(
+                node, input_lineage, state.read_identities, state.empty_glob_receipts
+            )
             if derived_fields
             else None
         )
@@ -4889,6 +4893,14 @@ class ProcedureExecutor:
         if builtin == WORKSPACE_FILES_BUILTIN:
             assert workspace_shape is not None
             glob_request = self._authored_workspace_glob(node, resolved_request, workspace_shape)
+            if (
+                isinstance(meta, Mapping)
+                and isinstance(meta.get("optional_files"), (list, tuple))
+                and node.as_.startswith("fetch_")
+                and node.as_[6:] in meta.get("optional_files", ())
+            ):
+                glob_request = glob_request.model_copy(update={"literal": True})
+
         receipts: dict[str, tuple[ProviderInvocationReceipt, str]] = {}
         source_reads: dict[str, SourceReadReceipt | None] = {}
         outputs: dict[str, object] = {}
@@ -5360,7 +5372,7 @@ class ProcedureExecutor:
                 disposition="omitted",
                 reason_codes=(reason,),
             )
-        self._journal_acquisition(
+        acquisition_record = self._journal_acquisition(
             admission,
             records,
             node=node,
@@ -5373,6 +5385,7 @@ class ProcedureExecutor:
                 )
                 for field in fields
             ],
+            empty_glob=glob_request if not fields else None,
             # When the call's members were observed: their own fetch instants.
             observed=tuple(wires[field].observed_at for field in built),
         )
@@ -5463,6 +5476,11 @@ class ProcedureExecutor:
         if admission.acquisition_policy_digest is not None:
             base = base | {policy_token(admission.acquisition_policy_digest)}
         tokens: set[DependencyToken] = set()
+        if glob_request is not None and not fields:
+            # A completed zero-match enumeration is exact evidence of what this call read.
+            state.empty_glob_receipts.add(acquisition_record.record_digest)
+            tokens.add(receipt_token(acquisition_record.record_digest))
+
         #: Each list's bound members, accumulated here and recorded once per list.
         bound_members: dict[str, list[str]] = {}
         for field in selected:
@@ -6145,7 +6163,8 @@ class ProcedureExecutor:
         node: CallNode,
         members: list[dict[str, object]],
         observed: tuple[datetime, ...],
-    ) -> None:
+        empty_glob: WorkspaceFileGlobRequestV1 | None = None,
+    ) -> StoredProcedureJournalRecordV1:
         """Journal one call's acquisition: one record citing its run-free members body.
 
         Each member (a capture field, or a list member ``<field>/<i>`` naming
@@ -6189,7 +6208,7 @@ class ProcedureExecutor:
                 ),
                 journal_payload=True,
             ).digest
-        self._append_event(
+        return self._append_event(
             admission,
             records,
             "source_acquisition",
@@ -6197,6 +6216,15 @@ class ProcedureExecutor:
                 "tag": SOURCE_ACQUISITION_RECORD_V2,
                 "node_id": node.node_id,
                 "members_digest": root,
+                **(
+                    {
+                        "empty_glob_request_digest": run_value_digest(
+                            "workspace-glob-request", empty_glob.model_dump(mode="json")
+                        )
+                    }
+                    if empty_glob is not None
+                    else {}
+                ),
                 "count": len(members),
                 "listed": sum(1 for member in members if "/" in str(member["field"])),
                 "observed": None
@@ -6681,6 +6709,29 @@ class ProcedureExecutor:
         expanded = expand_claims(
             node, executor=self, admission=admission, state=state, context=self.claims_context
         )
+        # A synthesized pipeline has one (possibly grouped) claims terminal.
+        # The operation's typed sibling output reports items the reducer withheld.
+        annotations = self.plan.definition.annotations if self.plan is not None else {}
+        pipeline = (
+            annotations.get("cruxible_pipeline_v1") if isinstance(annotations, Mapping) else None
+        )
+        reduced = state.outputs.get("reduce")
+        if isinstance(pipeline, Mapping) and pipeline.get("item_holds") is True:
+            from cruxible_client.contracts.claim_evidence import PIPELINE_HOLDS
+
+            if isinstance(reduced, dict) and "holds" in reduced:
+                try:
+                    holds = PIPELINE_HOLDS.validate_python(reduced["holds"], strict=True)
+                except ValueError as exc:
+                    raise _RunRefusal(
+                        "runtime_reference_unresolved",
+                        "The pipeline's holds output has an invalid item.",
+                        node_id=node.node_id,
+                    ) from exc
+                for hold in holds:
+                    expanded.diagnostics.add(
+                        ClaimsDiagnostic(kind="item_held", target=hold.target, problem=hold.reason)
+                    )
         policy = _node_policy_tokens(node, self.references)
         state.claims_items[node.node_id] = (
             expanded.values,
@@ -9038,7 +9089,10 @@ def _capture_input_fields(contract: Contract) -> dict[str, tuple[str, bool]]:
 
 
 def _capture_derivation(
-    node: CallNode, lineage: frozenset[DependencyToken], read_identities: Mapping[str, str]
+    node: CallNode,
+    lineage: frozenset[DependencyToken],
+    read_identities: Mapping[str, str],
+    empty_glob_receipts: set[str],
 ) -> CaptureDerivation:
     """A derive call's recorded inputs: Captures, their receipts, and state reads (D-R37 c1).
 
@@ -9062,7 +9116,7 @@ def _capture_derivation(
             key=lambda item: item.encode("ascii"),
         )
     )
-    if not captures and not reads:
+    if not captures and not reads and empty_glob_receipts.isdisjoint(slot("receipt")):
         raise _RunRefusal(
             "contract_input_refused",
             f"call {node.node_id!r} produces a derived Capture but reads no Capture or "

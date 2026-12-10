@@ -127,7 +127,6 @@ from cruxible_core.indexes.history.history_index import (
     AcceptedHistoryIndex,
     GenerationRecordFacts,
     HistoryReader,
-    PriorMemberSequences,
     RetainedRecordReader,
     VerifiedRecord,
 )
@@ -2986,7 +2985,7 @@ class PlaybillInstance:
             raise ProjectionIntegrityError("history index storage binding changed")
 
         def envelopes(
-            sequence: int, prior_members: PriorMemberSequences
+            sequence: int, indexed_revision: Callable[[str, str], int]
         ) -> tuple[ArtifactEnvelopeRow, ...]:
             generation = recovered.history[sequence]
             coordinate = recovered.coordinate.model_copy(
@@ -3026,9 +3025,8 @@ class PlaybillInstance:
                 }
                 return parse_static_owners(sources, accepted=coordinate).envelopes
             # A successor needs envelopes only for its changed members, published
-            # or not. Their bytes come from this generation; the replay-verified
-            # record prefix supplies change-set context, so no whole historical
-            # tree is read, authenticated or re-parsed once per generation.
+            # or not. Read their bytes at this generation. The index supplies
+            # revision counts and exact digest membership through this sequence.
             changed = self._ledger.changed_tree_paths(
                 recovered.history[sequence - 1].oid, generation.oid
             )
@@ -3037,21 +3035,10 @@ class PlaybillInstance:
                 for path in changed
                 if is_candidate_card_path(path) or registered_path_kind(path) != "changeset"
             )
-            # Only the records that touched these members bear on their
-            # revisions and proofs: earlier ones from the rows this sync already
-            # wrote, plus this generation's own. Each is read back on demand.
-            sequences = {
-                prior for touched in prior_members(member_paths).values() for prior in touched
-            } | {sequence}
-            history = tuple(
-                (f"changesets/cs-{item.sequence:020d}.json", item.record)
-                for item in (recovered.history[prior] for prior in sorted(sequences))
-                if item.record is not None
-            )
             parsed = parse_static_owners(
                 self._ledger.blobs_at(generation.oid, member_paths),
                 accepted=coordinate,
-                selected_member_history=history,
+                indexed_revision=indexed_revision,
             )
             selected = frozenset(changed)
             return tuple(row for row in parsed.envelopes if row.path in selected)

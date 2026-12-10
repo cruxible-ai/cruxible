@@ -81,6 +81,7 @@ from cruxible_client.authoring.procedures import Sequence as ProcedureSequence
 from cruxible_client.authoring.procedures import procedure_record_constructor
 from cruxible_client.authoring.sdk_types import (
     AccessProfile,
+    AuthoringRefusalError,
     CallSite,
     CapabilityNotServed,
     CaptureRef,
@@ -173,6 +174,7 @@ from cruxible_client.contracts.authoring.models import (
     ContractAuthoringPayload,
     ExistingCaptureCitationSource,
     LineAuthoringPayload,
+    MandateScopeAuthoring,
     ProcedureAuthoringPayload,
     ProcedureMandateAuthoringPayload,
     QueryDefinitionAuthoringPayload,
@@ -741,6 +743,58 @@ class KnowledgeCard:
         if constructor is None:
             raise ReferenceKindError(f"{self.kind.value} cards do not mint references")
         return cast(TypedRef, constructor(address=self.identity, coordinate=self.coordinate))
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dict for this card.
+
+        Contains ``kind``, ``identity``, ``detail``, ``coordinate``, and ``value``.
+
+        Pydantic payloads and ``ClaimView`` instances are expanded into plain
+        dicts/lists so the return value can be inspected directly or passed to
+        ``json.dumps(...)``.
+        Next: pass ``card.ref`` to ``cx.get(..., detail=...)`` for another detail.
+        """
+
+        from pydantic import BaseModel
+
+        val: Any = self.value
+        if isinstance(val, BaseModel):
+            serialized_value: Any = val.model_dump(mode="json")
+        elif isinstance(val, ClaimView):
+            serialized_value = {
+                "claim_id": val.claim_id,
+                "claim": val.claim,
+                "revision": val.revision,
+                "subject": val.subject,
+                "predicate": val.predicate,
+                "qualifier": val.qualifier,
+                "role": val.role,
+                "object_kind": val.object_kind,
+                "value": val.value,
+                "lifecycle_state": val.lifecycle_state,
+                "verdict": val.verdict,
+                "captures": [
+                    {
+                        "handle": cap.handle,
+                        "capture_digest": cap.capture_digest,
+                        "contract_address": cap.contract_address,
+                        "citation_role": cap.citation_role,
+                    }
+                    for cap in val.captures
+                ],
+            }
+        elif isinstance(val, Mapping):
+            serialized_value = dict(val)
+        else:
+            serialized_value = val
+        detail = "summary" if self._result is None else self._result.detail
+        return {
+            "kind": self.kind.value,
+            "identity": self.identity,
+            "detail": detail,
+            "coordinate": self.coordinate.model_dump(mode="json"),
+            "value": serialized_value,
+        }
 
     def claims(self, predicate: str | None = None) -> tuple[ClaimView, ...]:
         """Return live ``ClaimView`` records for this Subject card at its coordinate.
@@ -2484,14 +2538,24 @@ class ChangeSetDraft:
             coordinate=coord,
         )
 
-    def submit(self, *, accept: WriteAccept = "if_allowed") -> Intent:
+    def submit(
+        self,
+        *,
+        accept: WriteAccept = "if_allowed",
+        raise_on_refusal: bool = True,
+    ) -> Intent:
         """Compile and submit the whole changeset as one intent in one request.
 
-        Lands when policy and caller allow; ``accept="never"`` keeps the proposal.
-        Next: ``intent.outcome`` for its coordinate or stop reason.
+        Fails closed by default (raises ``AuthoringRefusalError`` when preflight
+        refuses); pass ``raise_on_refusal=False`` to return the refused ``Intent``
+        instead. Lands when policy and caller allow; ``accept="never"`` keeps the
+        proposal. Next: ``intent.outcome`` for its coordinate or stop reason.
         """
 
-        return self._compiled().submit(accept=accept)
+        intent = self._compiled().submit(accept=accept)
+        if raise_on_refusal and intent.refused:
+            raise AuthoringRefusalError(intent)
+        return intent
 
     def _compiled(self) -> _IntentDraft:
         """Fold every member into exactly one intent draft."""
@@ -3686,7 +3750,12 @@ class Proposal:
         )
 
     def reject(
-        self, reason: str, *, dry_run: bool | None = None, at: str | None = None
+        self,
+        reason: str,
+        *,
+        reason_code: str | None = None,
+        dry_run: bool | None = None,
+        at: str | None = None,
     ) -> api.ProposalRejectResult:
         """Reject another actor's open or stale proposal, with the reason its author reads.
 
@@ -3699,11 +3768,21 @@ class Proposal:
         """
         cx = self._playbill
         return cx._client.reject_proposal(
-            cx._instance_id, self.proposal_id, reason=reason, dry_run=dry_run, at=at
+            cx._instance_id,
+            self.proposal_id,
+            reason=reason,
+            reason_code=reason_code,
+            dry_run=dry_run,
+            at=at,
         )
 
     def withdraw(
-        self, reason: str, *, dry_run: bool | None = None, at: str | None = None
+        self,
+        reason: str,
+        *,
+        reason_code: str | None = None,
+        dry_run: bool | None = None,
+        at: str | None = None,
     ) -> api.ProposalWithdrawResult:
         """Withdraw your own open or stale proposal: it will never be activated.
 
@@ -3715,7 +3794,12 @@ class Proposal:
         """
         cx = self._playbill
         return cx._client.withdraw_proposal(
-            cx._instance_id, self.proposal_id, reason=reason, dry_run=dry_run, at=at
+            cx._instance_id,
+            self.proposal_id,
+            reason=reason,
+            reason_code=reason_code,
+            dry_run=dry_run,
+            at=at,
         )
 
     def __repr__(self) -> str:
@@ -4902,6 +4986,7 @@ class Cruxible:
         path: str | None = None,
         workspace: str | None = None,
         description: str | None = None,
+        optional: bool = False,
     ) -> FilePipelineInput:
         """Declare one workspace file input acquired via ``workspace.file@1`` for a pipeline.
 
@@ -4914,8 +4999,34 @@ class Cruxible:
             logical_source=logical_source,
             path_param=path_param,
             path=path,
+            optional=optional,
             workspace=workspace,
             description=description,
+        )
+
+    @staticmethod
+    def files_input(
+        name: str,
+        *,
+        glob: str,
+        capture_contract: str | None = None,
+        logical_source: str | None = None,
+        max_files: int = 100,
+        workspace: str | None = None,
+    ) -> FilePipelineInput:
+        """Read a bounded workspace glob into a path-ordered list of CaptureViews.
+
+        A reducer reads a member's path with ``view.coordinate["relative_path"]``.
+
+        Next: pass the returned input to ``cx.pipeline(..., inputs=...)``.
+        """
+        return FilePipelineInput(
+            name=name,
+            glob=glob,
+            max_files=max_files,
+            workspace=workspace,
+            capture_contract=capture_contract or name,
+            logical_source=logical_source or name,
         )
 
     @staticmethod
@@ -5618,7 +5729,7 @@ class Cruxible:
         ``rebound`` revision. A refusal raises ``WriteRefusalError``.
 
         ``from_capture=`` instead of ``claim`` re-binds every live Claim citing
-        that Capture onto ``capture=`` in one write (at most 500): one outcome
+        that Capture onto the supplied evidence in one write (at most 500): one outcome
         per Claim.
 
         Next: ``outcome.next``; ``cx.get(claim, detail="history")`` shows the re-bind.
@@ -6704,6 +6815,20 @@ class Cruxible:
 
         return Inbox(self)
 
+    def inbox_ack(self, item_id: str) -> api.InboxDispositionResult:
+        """Acknowledge one Line inbox item.
+
+        Next: inspect remaining items with ``cx.inbox().list(status="unread")``.
+        """
+        return self.inbox().ack(item_id)
+
+    def inbox_dismiss(self, item_id: str, *, reason: str) -> api.InboxDispositionResult:
+        """Dismiss one Line inbox item with its reason.
+
+        Next: inspect remaining items with ``cx.inbox().list(status="unread")``.
+        """
+        return self.inbox().dismiss(item_id, reason=reason)
+
     if TYPE_CHECKING:
 
         @overload
@@ -6721,7 +6846,7 @@ class Cruxible:
             ref: str | TypedRef,
             subject_id: None = None,
             *,
-            detail: GetDetail = "summary",
+            detail: GetDetail | Literal["proof-full", "proof_full", "full"] = "summary",
             range: tuple[int, int] | str | None = None,
             field: str | ClaimTypeRef | None = None,
             at: AcceptedCoordinate | GetCoordinate | str | None = None,
@@ -6732,7 +6857,7 @@ class Cruxible:
         ref: str | TypedRef | type[Any],
         subject_id: str | Any | None = None,
         *,
-        detail: GetDetail = "summary",
+        detail: GetDetail | Literal["proof-full", "proof_full", "full"] = "summary",
         range: tuple[int, int] | str | None = None,
         field: str | ClaimTypeRef | None = None,
         at: AcceptedCoordinate | GetCoordinate | str | None = None,
@@ -6827,20 +6952,25 @@ class Cruxible:
             window = ByteRange.parse(range)
         elif range is not None:
             window = ByteRange(start=range[0], end=range[1])
-        claim_summary = detail == "summary" and (
+        wire_detail: GetDetail
+        if detail == "proof-full" or detail == "proof_full" or detail == "full":
+            wire_detail = "proof"
+        else:
+            wire_detail = detail
+        claim_summary = wire_detail == "summary" and (
             (not isinstance(ref, str) and ref.kind is RefKind.CLAIM)
             or (isinstance(ref, str) and ref.removeprefix("Claim:").startswith("CLM-"))
         )
         named = field.address if isinstance(field, ClaimTypeRef) else field
         result = self._get(
             text,
-            "proof" if claim_summary else detail,
+            "proof" if claim_summary else wire_detail,
             window,
             coordinate,
             field=named,
             at_text=at_text,
         )
-        if detail == "summary" and result.kind == "claim" and not claim_summary:
+        if wire_detail == "summary" and result.kind == "claim" and not claim_summary:
             # The reference resolved to a Claim only on the daemon; read its
             # envelope at the same coordinate for the typed view.
             result = self._get(result.ref, "proof", None, _get_coordinate(result))
@@ -7432,11 +7562,18 @@ class Cruxible:
             expiring_within = Duration.days(count=7)
         requested_coordinate = self._read_at()
         access_profile = self._access_profile.model_dump()
+        from cruxible_client.authoring import workspace as _ws_mod
+
+        workspace_observation = (
+            None
+            if observe_next_workspace is _ws_mod.observe_next_workspace
+            else observe_next_workspace(self._workspace_root)
+        )
         observation, scanned_coordinate = observe_next_workspace_with_coverage(
             self._client,
             self._instance_id,
             self._workspace_root,
-            observation=observe_next_workspace(self._workspace_root),
+            observation=workspace_observation,
             coordinate=requested_coordinate,
             access_profile=access_profile,
             # Only procedure-projection-only workspaces need a separate head
@@ -7924,18 +8061,24 @@ class Line:
         mandate_name: str,
         *,
         preserve_scope: bool = True,
-        expires: str | timedelta | datetime | None = "P30D",
+        expires: str | timedelta | datetime | None = None,
+        expires_at: datetime | None = None,
         valid_from: datetime | None = None,
         grants: Literal["propose", "settle"] | None = None,
+        scope: Sequence[MandateScopeAuthoring] | None = None,
         subject_creation: Sequence[str] | None = None,
         subjects: Literal["expected"] | None = None,
         suspended: bool | None = None,
         rationale: str | None = None,
     ) -> MandateRenewalDraft:
-        """Build a scope-preserving Mandate renewal candidate for this Line.
+        """Build a scope-preserving same-name in-place Mandate renewal candidate for this Line.
 
-        Previews changed duration, exact Line digest, settle -> propose demotions
-        (restoring settled scope from the immediately demoted predecessor when
+        Pass ``grants="settle", scope=...`` to authorize ClaimType changes on a
+        propose Mandate without a previous settle scope.
+        Requires an explicit ``expires=`` (ISO/short duration or ``timedelta``) or
+        ``expires_at=`` (UTC ``datetime``); no default duration or previous-span copy
+        is applied. Previews changed duration, exact Line digest, settle -> propose
+        demotions (restoring settled scope from the immediately demoted predecessor when
         ``preserve_scope=True``), and affected Triggers without manual microsecond
         ``valid_from`` JSON patching. Independent approval remains enforced by
         governance policy.
@@ -7949,8 +8092,10 @@ class Line:
             mandate_name=mandate_name,
             preserve_scope=preserve_scope,
             expires=expires,
+            expires_at=expires_at,
             valid_from=valid_from,
             grants=grants,
+            scope=scope,
             subject_creation=subject_creation,
             subjects=subjects,
             suspended=suspended,

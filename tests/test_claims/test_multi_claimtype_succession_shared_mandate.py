@@ -731,7 +731,7 @@ def test_eleven_carry_all_successions_sharing_two_mandates_land_atomically(
         } == {pred: claim_type_digest(successors[pred]).tagged for pred in expected_preds}
 
 
-def test_explicit_mandate_edit_colliding_with_succession_gives_executable_repair(
+def test_explicit_mandate_revision_coalesces_with_claimtype_succession_in_one_change_set(
     tmp_path: Path,
 ) -> None:
     pred_a = "project.work_item.alpha"
@@ -743,6 +743,13 @@ def test_explicit_mandate_edit_colliding_with_succession_gives_executable_repair
         claim_types=(ct_a, ct_b),
         mandates=(("shared", (pred_a, pred_b), None, None, False),),
     )
+    tree_before = instance.tree_at(instance.accepted_coordinate().git_oid)
+    mandate_before = parse_procedure_mandate_any(
+        tree_before[procedure_mandate_path("shared")], path=procedure_mandate_path("shared")
+    )
+    mandate_before_digest = procedure_mandate_digest(mandate_before).tagged
+    generations_before = len(instance.accepted_history())
+
     succ_a = ct_a.model_copy(
         update={
             "evidence_admission_policy": _evidence_policy(CONTRACT_A, CONTRACT_B),
@@ -784,45 +791,295 @@ def test_explicit_mandate_edit_colliding_with_succession_gives_executable_repair
         payload=payload,
         canonical_timestamp=TIMESTAMP,
     ).intent
-    with pytest.raises(AuthoringLoweringError) as raised:
-        lower_authoring(instance, intent=intent, actor_id="owner")
-    error = raised.value
-    assert error.code == "cruxible.authoring.change_set_member_path_collision"
-    repair = error.repairs[0]
-    assert repair.kind == "drop_member"
-    assert "ProcedureMandate" in repair.description
-    assert "follow-up" in repair.description
-    assert "through this dependent's disposition" not in repair.description
-    assert "re_author" not in repair.description
-    assert isinstance(repair.replacement, dict)
-    assert repair.replacement["path"] == procedure_mandate_path("shared")
-    assert len(repair.replacement["members"]) == 3
+    _accept(instance, owner, coordinator, intent.intent_id, actor)
 
-    # Execute the exact two-step repair advertised:
-    # 1. Drop the explicit ProcedureMandate member so the successions carry its pins.
-    step1 = coordinator.create(
+    assert len(instance.accepted_history()) == generations_before + 1
+    tree_after = instance.tree_at(instance.accepted_coordinate().git_oid)
+    mandate_after = parse_procedure_mandate_any(
+        tree_after[procedure_mandate_path("shared")], path=procedure_mandate_path("shared")
+    )
+    assert mandate_after.lifecycle.predecessor_digest == mandate_before_digest
+    assert mandate_after.expires_at == datetime(2028, 1, 1, tzinfo=UTC)
+    assert {
+        item.claim_type.target.name: item.claim_type.artifact_digest for item in mandate_after.scope
+    } == {
+        pred_a: claim_type_digest(succ_a).tagged,
+        pred_b: claim_type_digest(succ_b).tagged,
+    }
+
+
+def test_claimtype_enum_narrowing_with_explicit_mandate_update_succeeds_same_change_set(
+    tmp_path: Path,
+) -> None:
+    pred_a = "project.work_item.alpha"
+    ct_a = _make_claim_type(pred_a, value_type={"type": "string", "enum": ["a", "b", "c"]})
+    instance, owner, coordinator, line, _proc, _query = _seed_world(
+        tmp_path,
+        claim_types=(ct_a,),
+        mandates=(
+            (
+                "shared",
+                (pred_a,),
+                {pred_a: MandateValueCondition(to=("c",))},
+                None,
+                False,
+            ),
+        ),
+    )
+    tree_before = instance.tree_at(instance.accepted_coordinate().git_oid)
+    mandate_before_digest = procedure_mandate_digest(
+        parse_procedure_mandate_any(
+            tree_before[procedure_mandate_path("shared")], path=procedure_mandate_path("shared")
+        )
+    ).tagged
+    narrowed_a = ct_a.model_copy(
+        update=claim_type_changes(
+            value_type={"type": "string", "enum": ["a", "b"]},
+            lifecycle=ArtifactLifecycle(predecessor_digest=claim_type_digest(ct_a).tagged),
+        )
+    )
+    updated_mandate = ProcedureMandateAuthoringPayload(
+        name="shared",
+        line_name=line.identity.name,
+        grants="settle",
+        namespace=("claims",),
+        valid_from=datetime(2026, 1, 1, tzinfo=UTC),
+        expires_at=datetime(2028, 1, 1, tzinfo=UTC),
+        scope=(
+            MandateScopeAuthoring(
+                claim_type=pred_a,
+                changes=scope_changes("create", "revise"),
+                value=MandateValueCondition(to=("b",)),
+            ),
+        ),
+    )
+    actor = AuthenticatedActor(actor_id="owner")
+    intent = coordinator.create(
         actor=actor,
         payload=_change_set(
-            ClaimTypeSuccessionMember(successor=succ_a, carry_all=True),
-            ClaimTypeSuccessionMember(successor=succ_b, carry_all=True),
+            ClaimTypeSuccessionMember(successor=narrowed_a, carry_all=True),
+            updated_mandate,
         ),
         canonical_timestamp=TIMESTAMP,
     ).intent
-    _accept(instance, owner, coordinator, step1.intent_id, actor)
-
-    # 2. Revise Mandate terms in a follow-up change set.
-    step2 = coordinator.create(
-        actor=actor,
-        payload=_change_set(explicit_mandate),
-        canonical_timestamp="2026-08-22T12:05:00.000000Z",
-    ).intent
-    _accept(instance, owner, coordinator, step2.intent_id, actor)
+    _accept(instance, owner, coordinator, intent.intent_id, actor)
 
     tree_after = instance.tree_at(instance.accepted_coordinate().git_oid)
     mandate_after = parse_procedure_mandate_any(
         tree_after[procedure_mandate_path("shared")], path=procedure_mandate_path("shared")
     )
+    assert mandate_after.lifecycle.predecessor_digest == mandate_before_digest
+    assert mandate_after.scope[0].claim_type.artifact_digest == claim_type_digest(narrowed_a).tagged
+    assert mandate_after.scope[0].value == MandateValueCondition(to=("b",))
+
+
+def test_claimtype_retire_and_carry_with_explicit_mandate_scope_update_succeeds_same_change_set(
+    tmp_path: Path,
+) -> None:
+    pred_a = "project.work_item.alpha"
+    pred_b = "project.work_item.beta"
+    ct_a = _make_claim_type(pred_a)
+    ct_b = _make_claim_type(pred_b)
+    instance, owner, coordinator, line, _proc, _query = _seed_world(
+        tmp_path,
+        claim_types=(ct_a, ct_b),
+        mandates=(("shared", (pred_a, pred_b), None, None, False),),
+    )
+    retired_a = ct_a.model_copy(
+        update={
+            "lifecycle": ArtifactLifecycle(
+                state="retired", predecessor_digest=claim_type_digest(ct_a).tagged
+            )
+        }
+    )
+    succ_b = ct_b.model_copy(
+        update={
+            "description": "Updated beta.",
+            "lifecycle": ArtifactLifecycle(predecessor_digest=claim_type_digest(ct_b).tagged),
+        }
+    )
+    updated_mandate = ProcedureMandateAuthoringPayload(
+        name="shared",
+        line_name=line.identity.name,
+        grants="settle",
+        namespace=("claims",),
+        valid_from=datetime(2026, 1, 1, tzinfo=UTC),
+        expires_at=datetime(2028, 1, 1, tzinfo=UTC),
+        scope=(
+            MandateScopeAuthoring(
+                claim_type=pred_b,
+                changes=scope_changes("create", "revise"),
+            ),
+        ),
+    )
+    actor = AuthenticatedActor(actor_id="owner")
+    intent = coordinator.create(
+        actor=actor,
+        payload=_change_set(
+            ClaimTypeSuccessionMember(successor=retired_a, retire_dependents="superseded"),
+            ClaimTypeSuccessionMember(successor=succ_b, carry_all=True),
+            updated_mandate,
+        ),
+        canonical_timestamp=TIMESTAMP,
+    ).intent
+    _accept(instance, owner, coordinator, intent.intent_id, actor)
+
+    tree_after = instance.tree_at(instance.accepted_coordinate().git_oid)
+    mandate_after = parse_procedure_mandate_any(
+        tree_after[procedure_mandate_path("shared")], path=procedure_mandate_path("shared")
+    )
+    assert mandate_after.lifecycle.state == "live"
+    assert [s.claim_type.target.name for s in mandate_after.scope] == [pred_b]
+    assert mandate_after.scope[0].claim_type.artifact_digest == claim_type_digest(succ_b).tagged
+
+
+def test_claimtype_succession_with_explicit_line_and_mandate_revision_succeeds_same_change_set(
+    tmp_path: Path,
+) -> None:
+    from cruxible_client.contracts.procedures.line_specs import LineBudgetsInput, parse_line_spec
+
+    pred_a = "project.work_item.alpha"
+    ct_a = _make_claim_type(pred_a)
+    instance, owner, coordinator, line, proc, _query = _seed_world(
+        tmp_path,
+        claim_types=(ct_a,),
+        mandates=(("shared", (pred_a,), None, None, False),),
+    )
+    tree_before = instance.tree_at(instance.accepted_coordinate().git_oid)
+    mandate_before_digest = procedure_mandate_digest(
+        parse_procedure_mandate_any(
+            tree_before[procedure_mandate_path("shared")], path=procedure_mandate_path("shared")
+        )
+    ).tagged
+    succ_a = ct_a.model_copy(
+        update={
+            "description": "Updated alpha.",
+            "lifecycle": ArtifactLifecycle(predecessor_digest=claim_type_digest(ct_a).tagged),
+        }
+    )
+    edited_line = LineAuthoringPayload(
+        name=line.identity.name,
+        procedure_name=proc.procedure.identity.name,
+        max_authority="settle",
+        budgets=LineBudgetsInput(
+            max_wall_clock_microseconds=line.budgets.max_wall_clock_microseconds - 1,
+        ),
+    )
+    # Ruling C3: a Line edit carries its Mandate as propose-only in the same
+    # change set; ClaimType succession + Line edit + explicit propose Mandate
+    # all coalesce in one generation with predecessor anchored to base.
+    updated_mandate = ProcedureMandateAuthoringPayload(
+        name="shared",
+        line_name=line.identity.name,
+        grants="propose",
+        namespace=("claims",),
+        valid_from=datetime(2026, 1, 1, tzinfo=UTC),
+        expires_at=datetime(2028, 1, 1, tzinfo=UTC),
+    )
+    actor = AuthenticatedActor(actor_id="owner")
+    intent = coordinator.create(
+        actor=actor,
+        payload=_change_set(
+            ClaimTypeSuccessionMember(successor=succ_a, carry_all=True),
+            edited_line,
+            updated_mandate,
+        ),
+        canonical_timestamp=TIMESTAMP,
+    ).intent
+    _accept(instance, owner, coordinator, intent.intent_id, actor)
+
+    tree_after = instance.tree_at(instance.accepted_coordinate().git_oid)
+    line_after = parse_line_spec(
+        tree_after[line_spec_path(line.identity.name)], path=line_spec_path(line.identity.name)
+    )
+    mandate_after = parse_procedure_mandate_any(
+        tree_after[procedure_mandate_path("shared")], path=procedure_mandate_path("shared")
+    )
+    assert mandate_after.lifecycle.predecessor_digest == mandate_before_digest
+    assert mandate_after.grants == "propose"
+    assert mandate_after.line.artifact_digest == line_spec_digest(line_after).tagged
     assert mandate_after.expires_at == datetime(2028, 1, 1, tzinfo=UTC)
+
+
+def test_claimtype_succession_conflicting_disposition_and_duplicate_mandates_still_refuse(
+    tmp_path: Path,
+) -> None:
+    pred_a = "project.work_item.alpha"
+    ct_a = _make_claim_type(pred_a)
+    instance, _owner, coordinator, line, _proc, _query = _seed_world(
+        tmp_path,
+        claim_types=(ct_a,),
+        mandates=(("shared", (pred_a,), None, None, False),),
+    )
+    succ_a = ct_a.model_copy(
+        update={
+            "description": "Updated alpha.",
+            "lifecycle": ArtifactLifecycle(predecessor_digest=claim_type_digest(ct_a).tagged),
+        }
+    )
+    explicit_mandate = ProcedureMandateAuthoringPayload(
+        name="shared",
+        line_name=line.identity.name,
+        grants="settle",
+        namespace=("claims",),
+        valid_from=datetime(2026, 1, 1, tzinfo=UTC),
+        expires_at=datetime(2028, 1, 1, tzinfo=UTC),
+        scope=(
+            MandateScopeAuthoring(
+                claim_type=pred_a,
+                changes=scope_changes("create", "revise"),
+            ),
+        ),
+    )
+    actor = AuthenticatedActor(actor_id="owner")
+    # Conflicting explicit disposition on the Mandate dependent refuses cleanly.
+    conflict_intent = coordinator.create(
+        actor=actor,
+        payload=_change_set(
+            ClaimTypeSuccessionMember(
+                successor=succ_a,
+                dependents=(
+                    ClaimTypeSuccessionDependent(
+                        identity=ArtifactIdentity(kind="ProcedureMandate", name="shared"),
+                        disposition="retire",
+                    ),
+                ),
+            ),
+            explicit_mandate,
+        ),
+        canonical_timestamp=TIMESTAMP,
+    ).intent
+    with pytest.raises(AuthoringLoweringError) as conflict_err:
+        lower_authoring(instance, intent=conflict_intent, actor_id="owner")
+    assert conflict_err.value.code == "cruxible.authoring.claim_type_succession_dependent_invalid"
+
+    # Duplicate explicit Mandate members targeting the same identity still refuse.
+    second_mandate = explicit_mandate.model_copy(
+        update={"expires_at": datetime(2029, 1, 1, tzinfo=UTC)}
+    )
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="must be unique"):
+        _change_set(
+            ClaimTypeSuccessionMember(successor=succ_a, carry_all=True),
+            explicit_mandate,
+            second_mandate,
+        )
+
+    # Real path collision (defining and succeeding the same ClaimType in one set) still refuses.
+    from cruxible_client.contracts.authoring.models import ClaimTypeAuthoringPayload
+
+    dup_intent = coordinator.create(
+        actor=actor,
+        payload=_change_set(
+            ClaimTypeAuthoringPayload(claim_type=ct_a),
+            ClaimTypeSuccessionMember(successor=succ_a, carry_all=True),
+        ),
+        canonical_timestamp=TIMESTAMP,
+    ).intent
+    with pytest.raises(AuthoringLoweringError) as dup_err:
+        lower_authoring(instance, intent=dup_intent, actor_id="owner")
+    assert dup_err.value.code == "cruxible.authoring.change_set_member_path_collision"
 
 
 def test_carried_mandate_revalidation_refuses_removed_enum_value(tmp_path: Path) -> None:
