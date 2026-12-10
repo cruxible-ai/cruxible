@@ -249,6 +249,17 @@ class PositionedBodies:
     def read(self, digest: str, *, access: BodyAccessContext) -> bytes:
         return read_body(self._store, digest, access=access)
 
+    def read_range(
+        self, digest: str, start: int, end: int, *, access: BodyAccessContext
+    ) -> tuple[bytes, int]:
+        if body_present(self._store, digest) is False:
+            raise CasError("CAS object is missing")
+        fn = getattr(self._store, "read_range", None)
+        if callable(fn):
+            return cast(tuple[bytes, int], fn(digest, start, end, access=access))
+        content = bytes(self._store.read(digest, access=access))
+        return content[start:end], len(content)
+
     def metadata(self, digest: str, *, access: BodyAccessContext) -> CasObjectMetadata:
         present = body_present(self._store, digest)
         if present is None:

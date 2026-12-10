@@ -384,3 +384,186 @@ def test_http_get_extended_opt_in_preserves_v071_wire_compatibility(
     )
     assert sdk_run.card is not None
     assert getattr(sdk_run.card, "outcomes_count", None) == len(finished.outcomes)
+
+
+def test_restricted_egress_redacts_nested_diagnostics_and_counts_all_findings_before_cutoff() -> (
+    None
+):
+    """Restricted runs clear terminal_egress diagnostics and sum codes before top-3 truncation."""
+
+    from cruxible_client.contracts.capture_reads import BodyRestricted
+    from cruxible_client.contracts.claim_evidence import ClaimsDiagnostic
+    from cruxible_client.contracts.procedures.node_summary import (
+        RunCounts,
+        RunRefusalCount,
+        run_counts,
+    )
+    from cruxible_core.service.discovery.runs import (
+        _legacy_v071_terminal_egress,
+        _withheld_counts,
+        _withheld_dump,
+        _withheld_terminal_egress,
+        withhold_run_values,
+    )
+
+    findings = [
+        ClaimsDiagnostic(
+            kind="held_disagrees",
+            target=f"sec.secret/subject-{i}",
+            role="normative",
+            incoming_role="observation",
+            held_value=f"held-secret-{i}",
+            incoming_value=f"incoming-secret-{i}",
+        )
+        for i in range(8)
+    ] + [
+        ClaimsDiagnostic(
+            kind="slot_contested",
+            target=f"sec.secret/contested-{i}",
+        )
+        for i in range(2)
+    ]
+    counts = run_counts(summaries=(), findings=findings)
+    assert counts.refused == 0 or len(counts.top_refusals) == 3
+    counts = RunCounts(
+        complete=True,
+        refused=10,
+        top_refusals=counts.top_refusals,
+        needs_attention=True,
+    )
+    egress = ProcedureTerminalEgress(
+        node_id="write_claims",
+        kind="claims",
+        verdict="delivered",
+        required_authority="settle",
+        claims_diagnostics=tuple(findings),
+        claims_diagnostics_count=10,
+        claims_diagnostics_truncated=2,
+    )
+    notice = BodyRestricted(
+        capture_digests=("sha256:" + "1" * 64,),
+        capture_kinds=("restricted.feed",),
+    )
+
+    # 1. Restricted counts aggregate all 8 held_disagrees + 2 slot_contested BEFORE top-3 cutoff.
+    redacted_counts = _withheld_counts(counts, findings)
+    assert redacted_counts is not None
+    assert redacted_counts.top_refusals == (
+        RunRefusalCount(code="held_disagrees", count=8),
+        RunRefusalCount(code="slot_contested", count=2),
+    )
+
+    # 2. Restricted terminal egress clears nested claims_diagnostics completely.
+    redacted_egress = _withheld_terminal_egress((egress,))
+    assert redacted_egress[0].claims_diagnostics == ()
+    assert redacted_egress[0].claims_diagnostics_truncated == 0
+    assert redacted_egress[0].claims_diagnostics_count == 10
+    assert "sec.secret" not in redacted_egress[0].model_dump_json()
+
+    # 3. Full state and proof withholding redact both counts and nested terminal_egress.
+    state = contracts.ProcedureRunState(
+        run_id="RUN-" + "c" * 32,
+        procedure_identity={"kind": "Procedure", "name": "sec.check"},
+        procedure_artifact_digest="sha256:" + "b" * 64,
+        bound_coordinate=_COORD,
+        head_at_admission=_COORD,
+        lane="current",
+        evaluation_time="2026-11-16T00:00:00Z",
+        status="succeeded",
+        pending_inputs=[],
+        outcomes=[],
+        next_operation={"kind": "terminal"},
+        findings=tuple(findings),
+        counts=counts,
+        terminal_egress=(egress,),
+    )
+    redacted_state = withhold_run_values(state, notice)
+    assert redacted_state.counts is not None
+    assert redacted_state.counts.top_refusals == (
+        RunRefusalCount(code="held_disagrees", count=8),
+        RunRefusalCount(code="slot_contested", count=2),
+    )
+    assert redacted_state.terminal_egress[0].claims_diagnostics == ()
+    dumped_state = redacted_state.model_dump_json()
+    assert "sec.secret" not in dumped_state
+    assert "held-secret" not in dumped_state
+    assert "incoming-secret" not in dumped_state
+
+    redacted_proof = _withheld_dump(state.model_dump(mode="json"), notice)
+    dumped_proof = json.dumps(redacted_proof)
+    assert "sec.secret" not in dumped_proof
+    assert "held-secret" not in dumped_proof
+    assert "incoming-secret" not in dumped_proof
+    assert redacted_proof["counts"]["top_refusals"] == [
+        {"code": "held_disagrees", "count": 8},
+        {"code": "slot_contested", "count": 2},
+    ]
+
+    # 4. Legacy v0.7.1 terminal_egress projection strips incoming_role and drops item_held.
+    with_hold = egress.model_copy(
+        update={
+            "claims_diagnostics": (
+                findings[0],
+                ClaimsDiagnostic(
+                    kind="item_held",
+                    target="ADV-1",
+                ),
+            )
+        }
+    )
+    legacy = _legacy_v071_terminal_egress((with_hold,))
+    legacy_json = json.loads(legacy[0].model_dump_json())
+    assert len(legacy_json["claims_diagnostics"]) == 1
+    assert "incoming_role" not in legacy_json["claims_diagnostics"][0]
+    assert legacy_json["claims_diagnostics"][0]["kind"] == "held_disagrees"
+
+
+def test_cas_read_range_serves_large_body_linearly_without_rereading(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CasBodyStore.read_range avoids O(N^2) full-body reads across sequential 256 KiB slices."""
+
+    import os
+
+    from cruxible_core.storage.cas import BodyAccessContext, ContentAddressedBodyStore
+
+    cas_root = tmp_path / "cas"
+    cas_root.mkdir()
+    store = ContentAddressedBodyStore(cas_root)
+    size = 1024 * 1024  # 1 MiB (4 x 256 KiB ranges)
+    payload = bytes(i % 251 for i in range(size))
+    meta = store.store(payload)
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+
+    # First read verifies once; warm subsequent slices read strictly their 256 KiB range via pread.
+    full_reads = 0
+    orig_verified = store._verified_bytes
+
+    def counting_verified(digest: str) -> bytes:
+        nonlocal full_reads
+        full_reads += 1
+        return orig_verified(digest)
+
+    pread_bytes = 0
+    orig_pread = os.pread
+
+    def counting_pread(fd: int, n: int, offset: int) -> bytes:
+        nonlocal pread_bytes
+        chunk = orig_pread(fd, n, offset)
+        pread_bytes += len(chunk)
+        return chunk
+
+    monkeypatch.setattr(store, "_verified_bytes", counting_verified)
+    monkeypatch.setattr(os, "pread", counting_pread)
+
+    step = 262_144
+    reconstructed = bytearray()
+    for start in range(0, size, step):
+        piece, reported_size = store.read_range(meta.digest, start, start + step, access=access)
+        assert reported_size == size
+        reconstructed.extend(piece)
+
+    assert bytes(reconstructed) == payload
+    assert full_reads <= 1
+    assert pread_bytes <= size

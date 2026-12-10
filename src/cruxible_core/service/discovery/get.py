@@ -4065,17 +4065,21 @@ def _body(
     access: BodyAccessContext,
     surface: ReadSurface,
 ) -> GetBody:
-    from cruxible_core.service.authoring.documents import service_dereference_playbill_document
+    from cruxible_core.service.authoring.documents import (
+        service_playbill_document_body_descriptor,
+    )
 
-    read = service_dereference_playbill_document(
+    _coord, body_digest, media_type = service_playbill_document_body_descriptor(
         instance,
         identity=resolved.identity,
         access=access,
         at=AcceptedCoordinate.from_internal(coordinate),
     )
-    content = base64.b64decode(read.content_base64)
-    size = len(content)
+    bodies = instance.body_store()
     if requested is None:
+        chunk, size = bodies.read_range(
+            body_digest, 0, GET_BODY_DEFAULT_MAX_BYTES + 1, access=access
+        )
         if size > GET_BODY_DEFAULT_MAX_BYTES:
             window = f"0:{GET_BODY_DEFAULT_MAX_BYTES}"
             line = (
@@ -4094,7 +4098,9 @@ def _body(
                 context={"size": size, "cap": GET_BODY_DEFAULT_MAX_BYTES},
             )
         window_range: ByteRange | None = ByteRange(start=0, end=size) if size else None
+        chunk = b"" if window_range is None else chunk[:size]
     else:
+        chunk, size = bodies.read_range(body_digest, requested.start, requested.end, access=access)
         # An empty Document has no bytes to range over: a range from 0 reads
         # its empty body, and any later start is out of bounds.
         if requested.start > 0 and requested.start >= size:
@@ -4113,7 +4119,7 @@ def _body(
         window_range = (
             ByteRange(start=requested.start, end=min(requested.end, size)) if size else None
         )
-    chunk = b"" if window_range is None else content[window_range.start : window_range.end]
+        chunk = b"" if window_range is None else chunk
     text: str | None = None
     encoded: str | None = None
     try:
@@ -4122,9 +4128,9 @@ def _body(
         encoded = base64.b64encode(chunk).decode("ascii")
     return GetBody(
         document=_name(resolved.identity),
-        media_type=read.media_type,
+        media_type=media_type,
         size=size,
-        body_digest=read.body_digest,
+        body_digest=body_digest,
         range=window_range,
         text=text,
         content_base64=encoded,
