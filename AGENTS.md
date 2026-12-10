@@ -97,6 +97,27 @@ misread. Treat state as authoritative and keep it ahead of the work.
   with state, stop and reconcile: surface the discrepancy to the maintainer and
   correct whichever side is wrong. Do not proceed on the unrecorded version.
 
+## Enforceable laws (`dev.law`)
+
+Encode durable invariants in code rather than chasing recurring symptoms across
+runs or docs. Follow the enforcement tiers and anchor rules in
+`Document:pm-law-enforcement-guide` (guides `ClaimType:dev.law.enforcement`).
+
+- **Look for a law on every piece of work.** When fixing a bug, cutting agent
+  friction, or closing a perf/storage regression, ask whether the root cause
+  belongs in an enforceable `dev.law` (`type_system`, `runtime_gate`,
+  `ast_lint`, or `ci_test`). Prefer deterministic structural checks (import
+  boundaries, byte caps, round-trip invariants, O(1) vs O(N) work ratios,
+  storage density) over prose reminders or wall-clock assertions.
+- **Tighten before adding.** Check `.cruxible/floor/current/dev.law/INDEX`
+  first; extend an existing law when it covers the same family instead of
+  creating duplicates.
+- **Prune bureaucracy.** A law must earn its constraint cost. When an existing
+  law (especially `prose_only`) becomes pure ceremony, blocks valid work
+  without preventing a real failure mode, or can be promoted into a mechanical
+  check, surface it to the maintainer to update, promote, or retire in
+  `cruxible-pm` rather than working around it silently.
+
 ## Project-state completion requirement
 
 A meaningful implementation, merge, deployment, review outcome, or maintainer scope
