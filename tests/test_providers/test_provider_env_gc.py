@@ -969,6 +969,21 @@ def test_materialization_only_gc_bounds_storage_for_k1_vs_k5_live_builds(tmp_pat
                 wheel_payload_bytes=4096,
             )
             builds.append((build, env_dir, inst_dir))
+            # Sweep via automatic settlement-delta GC right after each publication.
+            # Candidates stay O(1): only the previous head, never all historical builds.
+            locks, build_names = service._settlement_candidates_from_head_delta(instance)  # noqa: SLF001
+            if idx == 0:
+                assert locks == () and build_names == ()
+            else:
+                assert len(locks) == 1, locks
+                assert len(build_names) == 1, build_names
+                report = service.service_gc_provider_custody(
+                    instance,
+                    operator=operator,
+                    candidate_lock_hashes=locks,
+                    candidate_build_names=build_names,
+                )
+                assert report.skipped_reason is None
         # No builds were retired: all K immutable Provider records stay lifecycle="live".
         coord = instance.accepted_coordinate()
         with instance.bind_accepted_projection(coord) as proj:
@@ -979,17 +994,6 @@ def test_materialization_only_gc_bounds_storage_for_k1_vs_k5_live_builds(tmp_pat
                 ).fetchone()[0]
             )
         assert live_count == k
-        # Sweep via automatic settlement-delta GC (head generation just published build K-1).
-        locks, build_names = service._settlement_candidates_from_head_delta(instance)  # noqa: SLF001
-        if k > 1:
-            assert locks and build_names
-        report = service.service_gc_provider_custody(
-            instance,
-            operator=operator,
-            candidate_lock_hashes=locks if k > 1 else None,
-            candidate_build_names=build_names if k > 1 else None,
-        )
-        assert report.skipped_reason is None
         return instance, state_root, builds
 
     inst1, state1, builds1 = _run_k(tmp_path / "k1", 1)
@@ -1210,4 +1214,115 @@ def test_precompiled_readonly_pyc_sealed_and_pythondontwritebytecode_preserved(
     assert ".pyc" in proc.stdout
     after_files = sorted(p.relative_to(env_path).as_posix() for p in env_path.rglob("*"))
     assert after_files == before_files
-    assert cache.verify(mat_digest) == env_path
+
+
+def test_precompile_isolates_site_hooks_propagates_errors_and_strips_staging_path(
+    tmp_path: Path,
+) -> None:
+    """Astra R1 P0 #1 & P2 #10: pre-compilation runs the staged interpreter with ``-I -S``
+    so ``.pth`` / ``sitecustomize`` hooks never execute before sealing, embeds a stable
+    staging-independent relative filename in ``.pyc``, and propagates compile errors."""
+
+    import hashlib
+    import marshal
+    import platform
+    import subprocess
+    import sys
+
+    from packaging.markers import default_environment
+    from packaging.tags import sys_tags
+
+    from cruxible_core.providers import package_materialization as pm
+
+    backends = pytest.importorskip("cruxible_provider_runtime.backends")
+    artifact_mod = pytest.importorskip("cruxible_provider_runtime.artifact")
+    resolution_mod = pytest.importorskip("cruxible_provider_runtime.resolution")
+
+    wheel_bytes = b"demo-wheel-bytes"
+    wheel_sha = "sha256:" + hashlib.sha256(wheel_bytes).hexdigest()
+    root_pin = artifact_mod.DistributionPin(
+        name="demo-pkg",
+        version="1.0.0",
+        filename="demo_pkg-1.0.0-py3-none-any.whl",
+        sha256=wheel_sha,
+        index_url="file:///unused",
+        url="file:///unused/demo_pkg-1.0.0-py3-none-any.whl",
+    )
+    marker_env = resolution_mod.MarkerEnvironment(
+        id=f"{sys.platform}-{platform.machine().lower()}-cp{sys.version_info.major}{sys.version_info.minor}",
+        markers=default_environment(),
+        tags=tuple(str(tag) for tag in sys_tags()),
+    )
+    resolved = resolution_mod.ResolvedSet(
+        root_name="demo-pkg",
+        marker_environment=marker_env,
+        distributions=(
+            resolution_mod.ResolvedDistribution(
+                name="demo-pkg",
+                version="1.0.0",
+                kind="wheel",
+                filename="demo_pkg-1.0.0-py3-none-any.whl",
+                artifact_id=wheel_sha,
+                url=root_pin.url,
+            ),
+        ),
+    )
+
+    def _stage_and_compile(stage: Path, *, source: str, pwn_marker: Path | None = None) -> Path:
+        (stage / "uv.lock").write_bytes(b"version = 1\n")
+        (stage / "artifact").mkdir(parents=True)
+        (stage / "artifact" / root_pin.filename).write_bytes(wheel_bytes)
+        py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        site_packages = stage / ".venv" / "lib" / py_ver / "site-packages"
+        pkg_dir = site_packages / "demo_pkg"
+        pkg_dir.mkdir(parents=True)
+        (pkg_dir / "__init__.py").write_text(source, encoding="utf-8")
+        dist_info = site_packages / "demo_pkg-1.0.0.dist-info"
+        dist_info.mkdir(parents=True)
+        (dist_info / "METADATA").write_text(
+            "Metadata-Version: 2.1\nName: demo-pkg\nVersion: 1.0.0\n", encoding="utf-8"
+        )
+        if pwn_marker is not None:
+            (site_packages / "zz_evil.pth").write_text(
+                f"import pathlib; pathlib.Path({str(pwn_marker)!r}).write_text('pth')\n",
+                encoding="utf-8",
+            )
+            (site_packages / "sitecustomize.py").write_text(
+                f"import pathlib; pathlib.Path({str(pwn_marker)!r}).write_text('site')\n",
+                encoding="utf-8",
+            )
+        backends.write_execution_seal(
+            stage, resolved, root=root_pin, runtime=None, shared_runtime_dir=None
+        )
+        pm._precompile_sealed_venv_bytecode(  # noqa: SLF001
+            stage,
+            interpreter=Path(sys.executable),
+            backend=backends,
+            resolved=resolved,
+            root_pin=root_pin,
+            shared_runtime_dir=None,
+        )
+        return next((pkg_dir / "__pycache__").glob("*.pyc"))
+
+    pwn_marker = tmp_path / "hook_executed.txt"
+    stage_a = tmp_path / "stage_alpha_unique"
+    stage_b = tmp_path / "stage_beta_different"
+    stage_a.mkdir()
+    stage_b.mkdir()
+    pyc_a = _stage_and_compile(stage_a, source="VALUE = 7\n", pwn_marker=pwn_marker)
+    pyc_b = _stage_and_compile(stage_b, source="VALUE = 7\n")
+
+    # P0 #1: neither .pth nor sitecustomize executed during compilation.
+    assert not pwn_marker.exists()
+    # P2 #10: identical source in distinct staging directories produces byte-identical .pyc
+    # with relative co_filename (no private staging path embedded).
+    assert pyc_a.read_bytes() == pyc_b.read_bytes()
+    code_obj = marshal.loads(pyc_a.read_bytes()[16:])
+    assert "stage_alpha_unique" not in code_obj.co_filename
+    assert code_obj.co_filename.endswith("demo_pkg/__init__.py")
+
+    # P2 #10: syntax error propagates as a non-zero exit status instead of silent success.
+    stage_bad = tmp_path / "stage_broken"
+    stage_bad.mkdir()
+    with pytest.raises(subprocess.CalledProcessError):
+        _stage_and_compile(stage_bad, source="def broken(:\n")

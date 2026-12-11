@@ -461,3 +461,75 @@ def test_exact_payload_retry_probe_uses_bounded_work_at_two_history_sizes(tmp_pa
         payload = next(plan for sql, plan in plans if "payload_digest=?" in sql)
         assert any("records_payload" in line and "payload_digest=?" in line for line in payload)
     assert work[1] <= work[0] + 20, work
+
+
+def test_newest_events_seeks_directly_without_scanning_partitions(tmp_path: Path) -> None:
+    """Astra R1 P1 #4: ``newest_events`` seeks directly on ``event_newest`` in
+    O(limit) SQLite VM steps across 10 vs 300 partitions even with reverse-lexical
+    insertion order and tied boundary timestamps."""
+
+    from datetime import UTC, datetime
+    from typing import Any
+
+    work_first: list[int] = []
+    work_paged: list[int] = []
+    tied_instant = datetime(2026, 7, 1, 12, 0, 0, tzinfo=UTC)
+    for count in (10, 300):
+        backend = _backend(tmp_path, f"parts-{count}")
+        stream = _stream()
+        # Insert partitions in reverse lexical order (non-monotonic part_id vs partition_id)
+        # with identical timestamps so tie-breaking exercises lexical partition_id ordering.
+        for idx in range(count - 1, -1, -1):
+            pid = f"p-{idx:04d}"
+            head = backend.read_head(stream, pid)
+            backend.activate_writer(stream, pid, fencing_token="w", expected_head=head)
+            draft = _draft(f"item-{idx}", stream=stream, recorded_at=tied_instant).model_copy(
+                update={
+                    "partition_id": pid,
+                    "event_kind": "attempt_finalized",
+                    "run_id": f"RUN-{idx:064x}",
+                }
+            )
+            backend.append(
+                draft,
+                fencing_token="w",
+                expected_head=head,
+            )
+
+        def _measure(fn: Any) -> tuple[Any, int]:
+            steps = 0
+
+            def tick() -> int:
+                nonlocal steps
+                steps += 1
+                return 0
+
+            with backend.index.connection() as connection:
+                connection.set_progress_handler(tick, 1)
+                try:
+                    result = fn()
+                finally:
+                    connection.set_progress_handler(None, 0)
+            return result, steps
+
+        top, steps1 = _measure(
+            lambda b=backend, s=stream: b.index.newest_events(
+                s, event_kind="attempt_finalized", limit=1
+            )
+        )
+        assert len(top) == 1
+        assert top[0].partition_id == f"p-{count - 1:04d}"
+        work_first.append(steps1)
+
+        cursor = (top[0].recorded_at, top[0].partition_id, top[0].position)
+        nxt, steps2 = _measure(
+            lambda b=backend, s=stream, c=cursor: b.index.newest_events(
+                s, event_kind="attempt_finalized", limit=1, before=c
+            )
+        )
+        assert len(nxt) == 1
+        assert nxt[0].partition_id == f"p-{count - 2:04d}"
+        work_paged.append(steps2)
+
+    assert work_first[1] <= work_first[0] + 40, work_first
+    assert work_paged[1] <= work_paged[0] + 40, work_paged

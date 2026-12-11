@@ -54,7 +54,7 @@ _R = TypeVar("_R")
 #: Bumped whenever a table or index changes shape: an index file written under
 #: another version is migrated or rebuilt from the retained journal, which is
 #: the authority (this file is a disposable cache).
-_SCHEMA_VERSION = 13
+_SCHEMA_VERSION = 14
 _TABLES = (
     "source_capture_landings",
     "capture_source_tallies",
@@ -249,8 +249,25 @@ CREATE TABLE IF NOT EXISTS records (
 CREATE INDEX IF NOT EXISTS records_payload ON records(stream_id, event_kind, payload_digest);
 CREATE INDEX IF NOT EXISTS records_run_kind
  ON records(stream_id, run_ref, event_kind, sequence) WHERE run_ref IS NOT NULL;
-CREATE INDEX IF NOT EXISTS records_event
- ON records(stream_id, event_kind, recorded_at, part_id, sequence);
+CREATE TABLE IF NOT EXISTS event_newest (
+ stream_id INTEGER NOT NULL, event_kind TEXT NOT NULL,
+ recorded_at TEXT NOT NULL, partition_id TEXT NOT NULL, sequence INTEGER NOT NULL,
+ record_id INTEGER NOT NULL,
+ PRIMARY KEY(stream_id, event_kind, recorded_at, partition_id, sequence)
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS event_newest_insert AFTER INSERT ON records BEGIN
+ INSERT INTO event_newest(stream_id, event_kind, recorded_at, partition_id, sequence, record_id)
+  VALUES(new.stream_id, new.event_kind, new.recorded_at,
+   (SELECT partition_id FROM partition_names WHERE id=new.part_id),
+   new.sequence, new.id);
+END;
+CREATE TRIGGER IF NOT EXISTS event_newest_delete AFTER DELETE ON records BEGIN
+ DELETE FROM event_newest
+  WHERE stream_id=old.stream_id AND event_kind=old.event_kind
+   AND recorded_at=old.recorded_at
+   AND partition_id=(SELECT partition_id FROM partition_names WHERE id=old.part_id)
+   AND sequence=old.sequence;
+END;
 CREATE INDEX IF NOT EXISTS records_occurrence
  ON records(stream_id, part_id, occurrence_id, event_kind, sequence)
  WHERE occurrence_id IS NOT NULL;
@@ -1297,11 +1314,10 @@ class JournalIndex:
     ) -> tuple[EventLocator, ...]:
         """One kind's records, newest record instant first: a locator read.
 
-        One range of ``records_event`` in its own order (instant, part_id,
-        sequence), starting strictly ``before`` that key when one is given, so a
-        page costs its rows and never the records newer or older than it.
-        Lexicographical ``partition_id`` order is preserved on ties across
-        different partitions even when interned ``part_id`` order differs.
+        One direct seek on ``event_newest`` in lexical
+        ``(recorded_at, partition_id, sequence)`` order, starting strictly
+        ``before`` that key when one is given, so a page costs O(limit) work
+        regardless of partition count or timestamp ties.
         """
 
         if limit <= 0:
@@ -1310,136 +1326,36 @@ class JournalIndex:
             stream_id = _lookup_stream(conn, _key(stream))
             if stream_id is None:
                 return ()
-            part_map = {
-                int(pid): str(pname)
-                for pid, pname in conn.execute("SELECT id, partition_id FROM partition_names")
-            }
-            if not part_map:
+            rows = rows_before(
+                conn,
+                select="record_id,recorded_at,partition_id,sequence",
+                source="event_newest",
+                where="stream_id=? AND event_kind=?",
+                args=(stream_id, event_kind),
+                columns=("recorded_at", "partition_id", "sequence"),
+                bound=before,
+                limit=limit,
+            )
+            if not rows:
                 return ()
-            # Check if interned part_id order matches lexicographical partition_id order.
-            ordered_by_id = [part_map[pid] for pid in sorted(part_map)]
-            monotonic = ordered_by_id == sorted(ordered_by_id)
-            name_to_id = {name: pid for pid, name in part_map.items()}
-            if monotonic and (
-                before is None
-                or before[1] in name_to_id
-                or before[1] > ordered_by_id[-1]
-                or before[1] < ordered_by_id[0]
-            ):
-                if before is None:
-                    int_bound = None
-                elif before[1] in name_to_id:
-                    int_bound = (before[0], name_to_id[before[1]], before[2])
-                elif before[1] > ordered_by_id[-1]:
-                    int_bound = (before[0], max(part_map) + 1, 0)
-                else:
-                    int_bound = (before[0], 0, 0)
-                rows = rows_before(
-                    conn,
-                    select="id,recorded_at,part_id,sequence,run_ref,payload_digest",
-                    source="records INDEXED BY records_event",
-                    where="stream_id=? AND event_kind=?",
-                    args=(stream_id, event_kind),
-                    columns=("recorded_at", "part_id", "sequence"),
-                    bound=int_bound,
-                    limit=limit,
+            rec_ids = [int(row[0]) for row in rows]
+            marks = ",".join("?" for _ in rec_ids)
+            rec_info = {
+                int(rec[0]): (rec[1], rec[2])
+                for rec in conn.execute(
+                    f"SELECT id, run_ref, payload_digest FROM records WHERE id IN ({marks})",
+                    rec_ids,
                 )
-                run_refs = sorted({int(row[4]) for row in rows if row[4] is not None})
-                marks = ",".join("?" for _ in run_refs)
-                run_map = (
-                    {
-                        int(rid): str(rname)
-                        for rid, rname in conn.execute(
-                            f"SELECT id, run_id FROM run_names WHERE id IN ({marks})",
-                            run_refs,
-                        )
-                    }
-                    if run_refs
-                    else {}
-                )
-                return tuple(
-                    EventLocator(
-                        record_id=int(row[0]),
-                        recorded_at=str(row[1]),
-                        partition_id=part_map[int(row[2])],
-                        position=int(row[3]),
-                        run_id=None if row[4] is None else run_map[int(row[4])],
-                        payload_digest=_unpack_digest(row[5]),
-                    )
-                    for row in rows
-                )
-            # General fallback when multiple partitions have non-monotonic ids or a
-            # synthetic mid-range partition bound: resolve ties at before[0] and the
-            # boundary instant in O(1) SQL statements, ordered by partition_id DESC.
-            collected: list[tuple[Any, ...]] = []
-            if before is not None:
-                b_at, b_part, b_seq = before
-                if b_part in name_to_id:
-                    same_part = conn.execute(
-                        "SELECT id,recorded_at,part_id,sequence,run_ref,payload_digest "
-                        "FROM records INDEXED BY records_event "
-                        "WHERE stream_id=? AND event_kind=? AND recorded_at=? "
-                        "AND part_id=? AND sequence<? "
-                        "ORDER BY sequence DESC LIMIT ?",
-                        (stream_id, event_kind, b_at, name_to_id[b_part], b_seq, limit),
-                    ).fetchall()
-                    collected.extend(same_part)
-                if len(collected) < limit:
-                    at_bound = conn.execute(
-                        "SELECT id,recorded_at,part_id,sequence,run_ref,payload_digest "
-                        "FROM records INDEXED BY records_event "
-                        "WHERE stream_id=? AND event_kind=? AND recorded_at=?",
-                        (stream_id, event_kind, b_at),
-                    ).fetchall()
-                    other_parts = [row for row in at_bound if part_map[int(row[2])] < b_part]
-                    other_parts.sort(
-                        key=lambda row: (part_map[int(row[2])], int(row[3])), reverse=True
-                    )
-                    collected.extend(other_parts[: limit - len(collected)])
-            remaining = limit - len(collected)
-            if remaining > 0:
-                if before is None:
-                    earlier = conn.execute(
-                        "SELECT id,recorded_at,part_id,sequence,run_ref,payload_digest "
-                        "FROM records INDEXED BY records_event "
-                        "WHERE stream_id=? AND event_kind=? "
-                        "ORDER BY recorded_at DESC, part_id DESC, sequence DESC LIMIT ?",
-                        (stream_id, event_kind, remaining),
-                    ).fetchall()
-                else:
-                    earlier = conn.execute(
-                        "SELECT id,recorded_at,part_id,sequence,run_ref,payload_digest "
-                        "FROM records INDEXED BY records_event "
-                        "WHERE stream_id=? AND event_kind=? AND recorded_at<? "
-                        "ORDER BY recorded_at DESC, part_id DESC, sequence DESC LIMIT ?",
-                        (stream_id, event_kind, before[0], remaining),
-                    ).fetchall()
-                if earlier and not monotonic:
-                    # Only re-sort the boundary instant if multiple records exist at it.
-                    cutoff_at = str(earlier[-1][1])
-                    strictly_newer = [row for row in earlier if str(row[1]) > cutoff_at]
-                    strictly_newer.sort(
-                        key=lambda r: (str(r[1]), part_map[int(r[2])], int(r[3])),
-                        reverse=True,
-                    )
-                    need_at_cutoff = remaining - len(strictly_newer)
-                    at_cutoff = conn.execute(
-                        "SELECT id,recorded_at,part_id,sequence,run_ref,payload_digest "
-                        "FROM records INDEXED BY records_event "
-                        "WHERE stream_id=? AND event_kind=? AND recorded_at=?",
-                        (stream_id, event_kind, cutoff_at),
-                    ).fetchall()
-                    at_cutoff.sort(key=lambda r: (part_map[int(r[2])], int(r[3])), reverse=True)
-                    earlier = strictly_newer + at_cutoff[:need_at_cutoff]
-                collected.extend(earlier)
-            selected = collected[:limit]
-            run_refs = sorted({int(row[4]) for row in selected if row[4] is not None})
-            marks = ",".join("?" for _ in run_refs)
+            }
+            run_refs = sorted(
+                {int(run_ref) for run_ref, _ in rec_info.values() if run_ref is not None}
+            )
+            run_marks = ",".join("?" for _ in run_refs)
             run_map = (
                 {
                     int(rid): str(rname)
                     for rid, rname in conn.execute(
-                        f"SELECT id, run_id FROM run_names WHERE id IN ({marks})",
+                        f"SELECT id, run_id FROM run_names WHERE id IN ({run_marks})",
                         run_refs,
                     )
                 }
@@ -1450,12 +1366,16 @@ class JournalIndex:
                 EventLocator(
                     record_id=int(row[0]),
                     recorded_at=str(row[1]),
-                    partition_id=part_map[int(row[2])],
+                    partition_id=str(row[2]),
                     position=int(row[3]),
-                    run_id=None if row[4] is None else run_map[int(row[4])],
-                    payload_digest=_unpack_digest(row[5]),
+                    run_id=(
+                        None
+                        if rec_info[int(row[0])][0] is None
+                        else run_map[int(rec_info[int(row[0])][0])]
+                    ),
+                    payload_digest=_unpack_digest(rec_info[int(row[0])][1]),
                 )
-                for row in selected
+                for row in rows
             )
 
     def run_admission_digest(self, stream: JournalStreamIdentityV1, run_id: str) -> str | None:

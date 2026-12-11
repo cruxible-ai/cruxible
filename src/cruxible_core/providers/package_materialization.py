@@ -119,25 +119,32 @@ def _precompile_sealed_venv_bytecode(
     resolved: Any,
     root_pin: Any,
     shared_runtime_dir: Path | None,
+    timeout_seconds: float = 60.0,
 ) -> None:
     """Compile read-only checked-hash ``.pyc`` bytecode inside the staged ``.venv`` and reseal.
 
     Runs inside private staging before publication and before ``share_provider_files`` so
     every generated ``.pyc`` is hashed into ``execution-seal.json``, marked read-only, and
     deduplicated across environments while child processes keep ``PYTHONDONTWRITEBYTECODE=1``.
+
+    The staged interpreter is invoked with ``-I -S`` so neither user site nor the virtual
+    environment's ``site`` / ``.pth`` / ``sitecustomize`` startup hooks can execute package
+    code before sealing.
     """
 
     site_packages = backend.find_site_packages(target)
     compile_script = (
         "import compileall, py_compile, sys; "
-        "compileall.compile_dir("
-        "sys.argv[1], quiet=1, "
+        "ok = compileall.compile_dir("
+        "sys.argv[1], force=True, quiet=1, stripdir=sys.argv[1], "
         "invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH"
-        ")"
+        "); "
+        "sys.exit(0 if ok else 1)"
     )
     subprocess.run(
-        [str(interpreter), "-c", compile_script, str(site_packages)],
+        [str(interpreter), "-I", "-S", "-c", compile_script, str(site_packages)],
         check=True,
+        timeout=timeout_seconds,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -145,16 +152,20 @@ def _precompile_sealed_venv_bytecode(
             "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
-            "PYTHONNOUSERSITE": "1",
         },
     )
-    for pyc in site_packages.rglob("*.pyc"):
-        try:
-            st = pyc.lstat()
-        except OSError:
-            continue
-        if stat.S_ISREG(st.st_mode):
-            os.chmod(pyc, stat.S_IMODE(st.st_mode) & ~0o222)
+    for current, _subdirs, files in os.walk(site_packages, followlinks=False):
+        current_path = Path(current)
+        for name in files:
+            if not name.endswith(".pyc"):
+                continue
+            pyc = current_path / name
+            try:
+                st = pyc.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                os.chmod(pyc, stat.S_IMODE(st.st_mode) & ~0o222)
     existing_seal = backend.parse_execution_seal(target / "execution-seal.json")
     runtime_pin = getattr(existing_seal, "runtime", None)
     allow_readonly_hardlinks = any(

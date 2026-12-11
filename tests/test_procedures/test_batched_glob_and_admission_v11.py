@@ -449,3 +449,256 @@ def test_line_run_phases_structlog_emission(tmp_path: Path) -> None:
     ):
         assert isinstance(event[key], (int, float)) and event[key] >= 0, (key, event)
     assert event["total_ms"] >= 0
+
+
+def test_batched_glob_manifest_verification_reads_entries_once_and_invalidates_on_loss(
+    tmp_path: Path,
+) -> None:
+    """Astra R1 P1 #5: verifying N Captures from one glob reads and parses the manifest
+    entries CAS body once (O(1) reads), rejects ambiguous requested_path entries, and
+    invalidates immediately when ``store.verify(entries_digest)`` returns False."""
+
+    from cruxible_client.contracts import captures as captures_mod
+    from cruxible_client.contracts.workspace_file import (
+        SourceReadManifestEntry,
+        render_source_read_manifest_entries,
+    )
+
+    instance, root = _glob_world(tmp_path, glob="pkg/*.txt", max_files=25)
+    (root / "pkg").mkdir()
+    for i in range(15):
+        (root / "pkg" / f"f{i:02d}.txt").write_bytes(f"payload-{i}\n".encode())
+
+    state = _run_glob_line(instance, root, minutes=0)
+    assert state.status == "succeeded", state.terminal
+    assert state.run_id is not None
+    assert isinstance(state.result, dict)
+    digests = tuple(state.result["documents"])
+    assert len(digests) == 15
+
+    journal, _ = _journal(instance)
+    bodies = instance.body_store()
+    access = BodyAccessContext(principal_id="test-verify-count", can_read_body=True)
+    resolver = journal_producer_receipt_resolver(
+        journal=journal,
+        instance_id=instance.descriptor.instance_id,
+        bodies=bodies,
+    )
+    contract = _accepted_contract(instance)
+    envelopes = [parse_capture_envelope(bodies.read(digest, access=access)) for digest in digests]
+    producer_digests = {
+        env.producer.qualified: env.run_coordinate.executable_digest for env in envelopes
+    }
+    first_ev = envelopes[0].production_evidence
+    assert isinstance(first_ev, ProviderInvocationCaptureEvidence)
+    resolved = resolver.producer_receipt(first_ev.invocation_receipt_digest, run_id=state.run_id)
+    assert isinstance(resolved, ProviderProducerReceiptResolution)
+    assert resolved.source_read_manifest is not None
+    entries_digest = resolved.source_read_manifest.entries_digest
+
+    with captures_mod._MANIFEST_INDEX_LOCK:  # noqa: SLF001
+        captures_mod._MANIFEST_INDEX_CACHE.pop(entries_digest, None)  # noqa: SLF001
+
+    manifest_reads = 0
+    force_missing = False
+
+    class _CountingStore:
+        def verify(self, digest: str) -> bool:
+            if force_missing and digest == entries_digest:
+                return False
+            return bodies.verify(digest)
+
+        def read(self, digest: str, *, access: BodyAccessContext) -> bytes:
+            nonlocal manifest_reads
+            if digest == entries_digest:
+                manifest_reads += 1
+            return bodies.read(digest, access=access)
+
+    counting_store = _CountingStore()
+    for digest in digests:
+        verify_capture(
+            digest,
+            contract=contract,
+            store=counting_store,
+            producer_artifact_digests=producer_digests,
+            producer_receipt_resolver=resolver,
+            require_production_proof=True,
+        )
+    assert manifest_reads == 1
+
+    # Body-loss invalidation still triggers on cold check even though entries_digest is cached.
+    cold_resolver = journal_producer_receipt_resolver(
+        journal=journal,
+        instance_id=instance.descriptor.instance_id,
+        bodies=bodies,
+    )
+    force_missing = True
+    with pytest.raises(CaptureFormatError, match="manifest entries are unavailable"):
+        verify_capture(
+            digests[0],
+            contract=contract,
+            store=counting_store,
+            producer_artifact_digests=producer_digests,
+            producer_receipt_resolver=cold_resolver,
+            require_production_proof=True,
+        )
+    force_missing = False
+
+    # Ambiguous requested_path across two entries is preserved and rejected by the index.
+    dup_bytes = render_source_read_manifest_entries(
+        (
+            SourceReadManifestEntry(
+                relative_path="pkg/real-a.txt",
+                requested_path="pkg/shared.txt",
+                bytes_digest="sha256:" + "1" * 64,
+                byte_length=5,
+            ),
+            SourceReadManifestEntry(
+                relative_path="pkg/real-b.txt",
+                requested_path="pkg/shared.txt",
+                bytes_digest="sha256:" + "2" * 64,
+                byte_length=5,
+            ),
+        )
+    )
+    dup_digest = bodies.store(dup_bytes).digest
+    indexed = captures_mod._verified_manifest_index(bodies, dup_digest)  # noqa: SLF001
+    assert "pkg/shared.txt" in indexed.ambiguous_paths
+    assert "pkg/shared.txt" not in indexed.by_path
+    assert "pkg/real-a.txt" in indexed.by_path
+
+
+def test_v11_missing_commitments_body_degrades_to_unavailable_in_reads_and_run_failures(
+    tmp_path: Path,
+) -> None:
+    """Astra R1 P1 #3: deleting a v11 static commitments CAS body while the admission header
+    survives returns unavailable in run_identity/run_rows/procedure_run_card/evidence and
+    lets run_failures.catch_up advance without raising ExecutionError."""
+
+    import json
+    from datetime import UTC, datetime
+
+    from cruxible_core.consumers.next import run_failures
+    from cruxible_core.service.discovery.runs import (
+        procedure_run_card,
+        procedure_run_evidence,
+        run_identity,
+        run_rows,
+    )
+
+    instance, root = _glob_world(tmp_path, glob="pkg/*.txt", max_files=10)
+    (root / "pkg").mkdir()
+    (root / "pkg" / "one.txt").write_bytes(b"hello\n")
+
+    state = _run_glob_line(instance, root, minutes=0)
+    assert state.status == "succeeded" and state.run_id is not None
+
+    journal, _ = _journal(instance)
+    stream = _stream(instance)
+    adm_rec = next(
+        row
+        for row in journal.select_records(stream, run_id=state.run_id)
+        if row.record.event_kind == "admission_bound"
+    )
+    bodies = instance.body_store()
+    access = BodyAccessContext(principal_id="test-v11-loss", can_read_body=True)
+    header = json.loads(bodies.read(adm_rec.record.payload_digest, access=access))["payload"]
+    assert header["tag"] == ADMISSION_BOUND_PAYLOAD_V11_TAG
+    commitments_digest = header["static_commitments_digest"]
+
+    # Remove the referenced v11 static commitments body on disk and clear CAS memoization.
+    commitments_path = bodies._path(commitments_digest)  # noqa: SLF001
+    commitments_path.unlink()
+    bodies._durable.discard(commitments_digest)  # noqa: SLF001
+    assert not bodies.verify(commitments_digest)
+
+    assert run_identity(instance, adm_rec.record.payload_digest) is None
+    rows, _more = run_rows(instance, limit=10)
+    row_by_id = {row.run: row for row in rows}
+    assert row_by_id[state.run_id].procedure == "unavailable"
+    assert row_by_id[state.run_id].status == "operational_failed"
+
+    card = procedure_run_card(
+        instance,
+        state.run_id,
+        evaluation_time=datetime(2026, 7, 1, 12, 1, tzinfo=UTC),
+        render=lambda v, _k=None: v,
+    )
+    assert card.procedure == "unavailable"
+    assert card.status == "operational_failed"
+
+    ev = procedure_run_evidence(
+        instance,
+        instance.accepted_coordinate(),
+        state.run_id,
+        access=BodyAccessContext(
+            principal_id="test-admin", can_read_body=True, can_read_restricted=True
+        ),
+    )
+    assert ev.procedure == "unavailable"
+
+    # run_failures catch_up advances cleanly without raising ExecutionError.
+    run_failures.catch_up(instance, steps=2)
+
+
+def test_run_evidence_never_leaks_restricted_glob_filename_onto_readable_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra R1 P1 #2 (C14): ``procedure_run_evidence`` never puts glob manifest member paths
+    into a run-wide ``(logical_source, bytes_digest)`` fallback that could leak a restricted
+    glob filename onto a readable Capture lacking ``coordinate['relative_path']``."""
+
+    from cruxible_client.contracts.captures import CaptureEnvelope
+    from cruxible_core.service.discovery import runs as runs_mod
+    from cruxible_core.storage import capture_metadata
+
+    instance, root = _glob_world(tmp_path, glob="pkg/*.txt", max_files=10)
+    (root / "pkg").mkdir()
+    secret_bytes = b"shared identical bytes\n"
+    (root / "pkg" / "secret_restricted_name.txt").write_bytes(secret_bytes)
+
+    state = _run_glob_line(instance, root, minutes=0)
+    assert state.status == "succeeded" and state.run_id is not None
+    assert isinstance(state.result, dict)
+    (glob_digest,) = state.result["documents"]
+
+    bodies = instance.body_store()
+    access = BodyAccessContext(principal_id="test-c14", can_read_body=True)
+    orig_env = parse_capture_envelope(bodies.read(glob_digest, access=access))
+    assert isinstance(orig_env, CaptureEnvelope)
+
+    # Simulate a readable Capture sharing the exact same (logical_source, bytes_digest)
+    # whose coordinate carries no relative_path and whose production_evidence has no
+    # single-file receipt digest (distinct from the restricted glob manifest).
+    fake_readable_digest = "sha256:" + "d" * 64
+    fake_source = orig_env.source.model_copy(update={"coordinate": {"workspace_root": "repo"}})
+    fake_env = orig_env.model_copy(update={"source": fake_source, "production_evidence": None})
+
+    real_capture_envelope = capture_metadata.capture_envelope
+
+    def _patched_envelope(store: Any, digest: str, *, access: Any) -> Any:
+        if digest == fake_readable_digest:
+            return fake_env
+        return real_capture_envelope(store, digest, access=access)
+
+    real_consumed = runs_mod.run_consumed_captures
+    monkeypatch.setattr(
+        runs_mod,
+        "run_consumed_captures",
+        lambda inst, rid: (
+            (*real_consumed(inst, rid)[0], fake_readable_digest),
+            True,
+        ),
+    )
+    monkeypatch.setattr(capture_metadata, "capture_envelope", _patched_envelope)
+
+    ev = runs_mod.procedure_run_evidence(
+        instance,
+        instance.accepted_coordinate(),
+        state.run_id,
+        access=BodyAccessContext(principal_id="reader", can_read_body=True),
+    )
+    by_digest = {row.digest: row for row in ev.captures}
+    assert fake_readable_digest in by_digest
+    assert by_digest[fake_readable_digest].path is None
+    assert "secret_restricted_name.txt" not in str(by_digest[fake_readable_digest].path)

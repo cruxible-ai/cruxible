@@ -2395,36 +2395,113 @@ def _extract_build_gc_keys(
     return tuple(dict.fromkeys(locks)), tuple(dict.fromkeys(builds))
 
 
+def _previous_head_provider_paths(
+    instance: PlaybillInstance,
+    prev_oid: str,
+    provider_names: Collection[str],
+) -> set[str]:
+    """Return the immediately preceding head build path(s) for ``provider_names`` at ``prev_oid``.
+
+    Bounded strictly to O(|provider_names|): reads ``main.provider_heads`` (at most one
+    head per name, or the tied top rows on the rare ``ambiguous=1`` case) instead of
+    enumerating historical builds.
+    """
+
+    ordered_names = tuple(sorted(set(provider_names)))
+    if not ordered_names:
+        return set()
+    prev_coord = instance.coordinate_for_oid(prev_oid)
+    placeholders = ",".join("?" for _ in ordered_names)
+    found: set[str] = set()
+    ambiguous_names: list[str] = []
+    with instance.bind_accepted_projection(prev_coord) as projection:
+        connection = projection.typed.connection
+        for name, path, ambiguous in connection.execute(
+            "SELECT h.provider_name, p.path, h.ambiguous "
+            "FROM main.provider_heads h "
+            "LEFT JOIN main.providers p ON p.identity=h.identity "
+            f"WHERE h.provider_name IN ({placeholders})",
+            ordered_names,
+        ):
+            if path is not None:
+                found.add(str(path))
+            if int(ambiguous or 0):
+                ambiguous_names.append(str(name))
+        for name in ambiguous_names:
+            top_seq_row = connection.execute(
+                "SELECT registration_sequence FROM main.providers "
+                "WHERE provider_name=? AND lifecycle='live' "
+                "ORDER BY registration_sequence DESC LIMIT 1",
+                (name,),
+            ).fetchone()
+            if top_seq_row is not None:
+                for (path,) in connection.execute(
+                    "SELECT path FROM main.providers "
+                    "WHERE provider_name=? AND lifecycle='live' "
+                    "AND registration_sequence=?",
+                    (name, int(top_seq_row[0])),
+                ):
+                    found.add(str(path))
+    return found
+
+
 def _affected_retired_provider_keys(
     instance: PlaybillInstance,
     *,
     provider_name: str | None = None,
     moved_from_builds: Collection[str] = (),
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Find retired, superseded non-head, or moved-from builds for one settled install/move."""
+    """Find the immediately superseded or moved-from build(s) for one settled install/move.
+
+    Strictly O(1) per install: derives candidates from ``moved_from_builds`` and the
+    immediately preceding head from the parent generation (or at most one indexed
+    retired build when no prior live head existed). Full historical enumeration is
+    reserved for explicit repair via ``service_gc_provider_custody``.
+    """
 
     coord = instance.accepted_coordinate()
     paths: set[str] = {
         provider_path(build.removeprefix("Provider:")) for build in moved_from_builds if build
     }
     if provider_name:
-        with instance.bind_accepted_projection(coord) as projection:
-            connection = projection.typed.connection
-            for row in connection.execute(
-                "SELECT p.path FROM main.providers p "
-                "LEFT JOIN main.provider_heads h ON h.provider_name=p.provider_name "
-                "WHERE p.provider_name=? "
-                "AND (p.lifecycle!='live' OR h.identity IS NULL OR p.identity!=h.identity)",
-                (provider_name,),
-            ):
-                paths.add(str(row[0]))
+        prev_paths: set[str] = set()
+        history = instance.accepted_history()
+        if len(history) >= 2:
+            prev_paths = _previous_head_provider_paths(instance, history[-2].oid, (provider_name,))
+        if prev_paths:
+            with instance.bind_accepted_projection(coord) as projection:
+                head_row = projection.typed.connection.execute(
+                    "SELECT p.path FROM main.provider_heads h "
+                    "JOIN main.providers p ON p.identity=h.identity "
+                    "WHERE h.provider_name=? AND h.identity IS NOT NULL",
+                    (provider_name,),
+                ).fetchone()
+            current_head_path = None if head_row is None else str(head_row[0])
+            paths.update(p for p in prev_paths if p != current_head_path)
+        else:
+            with instance.bind_accepted_projection(coord) as projection:
+                retired_row = projection.typed.connection.execute(
+                    "SELECT path FROM main.providers "
+                    "WHERE provider_name=? AND lifecycle!='live' "
+                    "ORDER BY identity DESC LIMIT 1",
+                    (provider_name,),
+                ).fetchone()
+            if retired_row is not None:
+                paths.add(str(retired_row[0]))
     return _extract_build_gc_keys(instance, coord.git_oid, paths)
 
 
 def _settlement_candidates_from_head_delta(
     instance: PlaybillInstance,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Derive bounded GC keys solely from the just-settled head generation's delta."""
+    """Derive O(|delta|) GC keys solely from the just-settled head generation's delta.
+
+    Candidates come only from:
+    - changed ``providers/`` members in the head generation (e.g., retired builds),
+    - the immediately preceding head of each affected ``provider_name`` at the parent
+      generation (never all historical builds of that name), and
+    - provider builds previously pinned by changed ``lines/`` or ``procedures/`` members.
+    """
 
     history = instance.accepted_history()
     if len(history) < 2:
@@ -2436,11 +2513,11 @@ def _settlement_candidates_from_head_delta(
         return (), ()
 
     candidate_paths: set[str] = set()
+    deleted_provider_paths: set[str] = set()
     delta_provider_paths: list[str] = []
     pinner_paths: list[str] = []
     for member in record.members:
         if member.path.startswith("providers/"):
-            candidate_paths.add(member.path)
             delta_provider_paths.append(member.path)
         elif member.path.startswith(("lines/", "procedures/")):
             pinner_paths.append(member.path)
@@ -2448,26 +2525,36 @@ def _settlement_candidates_from_head_delta(
     head_coord = instance.accepted_coordinate()
     if delta_provider_paths:
         placeholders = ",".join("?" for _ in delta_provider_paths)
+        affected_names: list[str] = []
+        current_head_paths: set[str] = set()
         with instance.bind_accepted_projection(head_coord) as projection:
             connection = projection.typed.connection
-            affected_names = [
-                str(row[0])
-                for row in connection.execute(
-                    "SELECT DISTINCT provider_name FROM main.providers "
-                    f"WHERE path IN ({placeholders})",
-                    tuple(delta_provider_paths),
-                )
-            ]
-            if affected_names:
-                name_marks = ",".join("?" for _ in affected_names)
-                for row in connection.execute(
-                    "SELECT p.path FROM main.providers p "
-                    "LEFT JOIN main.provider_heads h ON h.provider_name=p.provider_name "
-                    f"WHERE p.provider_name IN ({name_marks}) "
-                    "AND (p.lifecycle!='live' OR h.identity IS NULL OR p.identity!=h.identity)",
-                    tuple(affected_names),
+            seen_delta_rows: set[str] = set()
+            for path, name, lifecycle, head_identity, identity in connection.execute(
+                "SELECT p.path, p.provider_name, p.lifecycle, h.identity, p.identity "
+                "FROM main.providers p "
+                "LEFT JOIN main.provider_heads h ON h.provider_name=p.provider_name "
+                f"WHERE p.path IN ({placeholders})",
+                tuple(delta_provider_paths),
+            ):
+                path_str = str(path)
+                seen_delta_rows.add(path_str)
+                affected_names.append(str(name))
+                if (
+                    str(lifecycle) == "live"
+                    and head_identity is not None
+                    and identity == head_identity
                 ):
-                    candidate_paths.add(str(row[0]))
+                    current_head_paths.add(path_str)
+                else:
+                    candidate_paths.add(path_str)
+            # Deleted provider paths no longer appear at head_coord; extract keys from prev_gen.
+            for path_str in delta_provider_paths:
+                if path_str not in seen_delta_rows:
+                    deleted_provider_paths.add(path_str)
+        if affected_names:
+            prev_heads = _previous_head_provider_paths(instance, prev_gen.oid, affected_names)
+            candidate_paths.update(p for p in prev_heads if p not in current_head_paths)
 
     if pinner_paths:
         prev_blobs = instance.blobs_at(prev_gen.oid, tuple(sorted(set(pinner_paths))))
@@ -2496,9 +2583,20 @@ def _settlement_candidates_from_head_delta(
                 ):
                     candidate_paths.add(str(row[0]))
 
-    if not candidate_paths:
+    if not candidate_paths and not deleted_provider_paths:
         return (), ()
-    return _extract_build_gc_keys(instance, head_coord.git_oid, candidate_paths)
+    locks, builds = (
+        _extract_build_gc_keys(instance, head_coord.git_oid, candidate_paths)
+        if candidate_paths
+        else ((), ())
+    )
+    if deleted_provider_paths:
+        prev_locks, prev_builds = _extract_build_gc_keys(
+            instance, prev_gen.oid, deleted_provider_paths
+        )
+        locks = tuple(dict.fromkeys((*locks, *prev_locks)))
+        builds = tuple(dict.fromkeys((*builds, *prev_builds)))
+    return locks, builds
 
 
 def _maybe_gc_after_install(

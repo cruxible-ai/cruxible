@@ -68,7 +68,7 @@ def retained_delegation(
     instance: PlaybillInstance, admission: ProcedureRunAdmission
 ) -> ProcedureDelegation | UnavailablePayload:
     """Rebuild delegation from the recorded parent call, never a caller's ancestry claim."""
-    from cruxible_core.procedures.execution import parse_admission_payload
+    from cruxible_core.procedures.execution import read_admission_payload
     from cruxible_core.service.procedures.procedure_runs import (
         ProcedureRunRecoveryRequired,
         _records_for_run,
@@ -81,25 +81,25 @@ def retained_delegation(
     records = _records_for_run(instance, binding.parent_run_id)
     access = BodyAccessContext(principal_id="nested-recovery", can_read_body=True)
     bodies = instance.body_store()
-    payloads = []
+    admissions = []
+    calls = []
     for row in records:
+        if row.record.event_kind == "admission_bound":
+            bound = read_admission_payload(bodies, row.record.payload_digest, access=access)
+            if isinstance(bound, UnavailablePayload):
+                return bound
+            admissions.append(bound.admission)
+            continue
         payload = read_payload(bodies, row.record.payload_digest, access=access)
         if isinstance(payload, UnavailablePayload):
             return payload
-        payloads.append((row.record.event_kind, payload))
-    admissions = [
-        parse_admission_payload(value, bodies=bodies, access=access).admission
-        for kind, value in payloads
-        if kind == "admission_bound"
-    ]
-    calls = [
-        value
-        for kind, value in payloads
-        if kind == "child_invocation"
-        and isinstance(value, dict)
-        and value.get("verdict") == "started"
-        and value.get("node_id") == binding.node_id
-    ]
+        if (
+            row.record.event_kind == "child_invocation"
+            and isinstance(payload, dict)
+            and payload.get("verdict") == "started"
+            and payload.get("node_id") == binding.node_id
+        ):
+            calls.append(payload)
     if len(admissions) != 1 or len(calls) != 1:
         raise ProcedureRunRecoveryRequired(
             "Nested recovery requires one retained parent invocation"

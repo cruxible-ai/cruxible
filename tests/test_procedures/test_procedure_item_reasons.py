@@ -555,3 +555,129 @@ def test_end_to_end_procedure_run_writes_one_item_reasons_file(tmp_path: Path) -
     review = _review(instance, egress.proposal_id)
     assert review.item_reason_count == 1
     assert review.item_reasons[0].reason == delivery.item_template()["rationale"]
+
+
+def test_item_reasons_atomic_publish_bulk_read_and_legacy_retry_preservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra R1 P1 #6, P1 #7 & P2 #9:
+    - A mid-write failure leaves no partial bundle at the final pathname and clean retry succeeds.
+    - Bulk reads and cached lookups decode a bundle once rather than P * N times.
+    - Retrying against an existing legacy per-member directory preserves all legacy members and
+      refuses conflicting overrides."""
+
+    import hashlib
+    import json
+    import os
+
+    from cruxible_client.contracts.canonical import canonical_bytes
+    from cruxible_client.contracts.errors import ProposalIntegrityError
+    from cruxible_client.contracts.proposal_models import ProposalItemReason
+    from cruxible_core.proposals import proposal_evidence as pe
+    from cruxible_core.proposals.proposal_evidence import ProposalEvidenceStore
+
+    exhaust_dir = tmp_path / "exhaust"
+    exhaust_dir.mkdir(parents=True, exist_ok=True)
+    store = ProposalEvidenceStore(exhaust_dir)
+
+    def _recs(op: str, count: int, *, suffix: str = "") -> tuple[ProposalItemReason, ...]:
+        return tuple(
+            ProposalItemReason(
+                operation=op,
+                path=f"claims/{i:02x}/CLM-{i:032x}.json",
+                item_key=f"item-{i}",
+                child_index=i,
+                run_id="RUN-" + "a" * 64,
+                procedure="Procedure:demo",
+                terminal="claims",
+                reason=f"reason-{i}{suffix}",
+            )
+            for i in range(count)
+        )
+
+    # P1 #6: mid-write crash leaves no partial final file; retry publishes cleanly.
+    crash_op = "AIT-" + "5" * 32
+    crash_recs = _recs(crash_op, 3)
+    real_write = os.write
+    calls = {"n": 0}
+
+    def _failing_write(fd: int, data: Any) -> int:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            real_write(fd, bytes(data)[:16])
+            raise OSError("simulated disk full")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", _failing_write)
+    with pytest.raises(ProposalIntegrityError):
+        store.write_item_reasons(crash_recs)
+    monkeypatch.undo()
+
+    final_bundle = store.item_reasons / (
+        hashlib.sha256(crash_op.encode("utf-8")).hexdigest() + ".json"
+    )
+    assert not final_bundle.exists()
+    assert [p for p in store.item_reasons.iterdir() if p.name.startswith(".tmp.")] == []
+    # Clean retry succeeds and serves all 3 records.
+    store.write_item_reasons(crash_recs)
+    assert final_bundle.is_file()
+    for rec in crash_recs:
+        assert store.read_item_reason(crash_op, rec.path) == rec
+
+    # P1 #7: bulk read_item_reasons decodes the bundle once even across 25 paths.
+    bulk_op = "AIT-" + "6" * 32
+    bulk_recs = _recs(bulk_op, 40)
+    store.write_item_reasons(bulk_recs)
+    with pe._ITEM_REASON_BUNDLE_LOCK:  # noqa: SLF001
+        pe._ITEM_REASON_BUNDLE_CACHE.clear()  # noqa: SLF001
+    decode_count = 0
+    real_loads = json.loads
+
+    def _counting_loads(s: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal decode_count
+        decode_count += 1
+        return real_loads(s, *args, **kwargs)
+
+    monkeypatch.setattr(pe.json, "loads", _counting_loads)
+    loaded = store.read_item_reasons(bulk_op, [rec.path for rec in bulk_recs[:25]])
+    assert len(loaded) == 25
+    assert decode_count == 1
+    # Subsequent single lookups and paging hit the stat-validated cache (0 extra decodes).
+    assert store.read_item_reason(bulk_op, bulk_recs[30].path) == bulk_recs[30]
+    page, total, _cur = store.item_reason_page(bulk_op, after=None, limit=10)
+    assert total == 40 and len(page) == 10
+    assert decode_count == 1
+    monkeypatch.undo()
+
+    # P2 #9: partial post-upgrade retry against an existing legacy dir preserves all legacy members.
+    legacy_op = "AIT-" + "7" * 32
+    legacy_recs = _recs(legacy_op, 4)
+    legacy_dir = store.item_reasons / hashlib.sha256(legacy_op.encode("utf-8")).hexdigest()
+    legacy_dir.mkdir(mode=0o700)
+    for rec in legacy_recs:
+        name = hashlib.sha256(rec.path.encode("utf-8")).hexdigest() + ".json"
+        (legacy_dir / name).write_bytes(canonical_bytes(rec.model_dump(mode="json")) + b"\n")
+
+    # Partial retry containing only rec[0] must NOT hide rec[1..3].
+    store.write_item_reasons((legacy_recs[0],))
+    for rec in legacy_recs:
+        assert store.read_item_reason(legacy_op, rec.path) == rec
+    all_page, total_legacy, _ = store.item_reason_page(legacy_op, after=None, limit=10)
+    assert total_legacy == 4 and len(all_page) == 4
+
+    # Conflicting retry against another legacy dir must refuse before publishing.
+    legacy_conflict_op = "AIT-" + "8" * 32
+    orig_recs = _recs(legacy_conflict_op, 2)
+    conflict_dir = (
+        store.item_reasons / hashlib.sha256(legacy_conflict_op.encode("utf-8")).hexdigest()
+    )
+    conflict_dir.mkdir(mode=0o700)
+    for rec in orig_recs:
+        name = hashlib.sha256(rec.path.encode("utf-8")).hexdigest() + ".json"
+        (conflict_dir / name).write_bytes(canonical_bytes(rec.model_dump(mode="json")) + b"\n")
+    tampered = (orig_recs[0].model_copy(update={"reason": "altered-reason"}),)
+    with pytest.raises(ProposalIntegrityError, match="conflicts with existing legacy"):
+        store.write_item_reasons(tampered)
+    # Original legacy records remain intact and unshadowed.
+    for rec in orig_recs:
+        assert store.read_item_reason(legacy_conflict_op, rec.path) == rec

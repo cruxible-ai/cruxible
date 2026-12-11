@@ -2590,6 +2590,7 @@ def observe_next_workspace_with_coverage(
                     )
                     pinned_at = pinned_coordinate.git_oid
             raw_empty_unscoped = False
+            raw_first_page: dict[str, Any] | None = None
             if only_set is None and hasattr(client, "_list_sources_raw_json"):
                 raw_page = cast(Any, client)._list_sources_raw_json(
                     instance_id,
@@ -2601,18 +2602,20 @@ def observe_next_workspace_with_coverage(
                     limit=200,
                 )
                 raw_items = raw_page.get("items") or []
-                if not raw_items and not raw_page.get("truncated"):
+                if not raw_items and raw_page.get("next_cursor") is None:
                     raw_empty_unscoped = True
                     raw_oid = raw_page.get("git_oid")
                     if isinstance(raw_oid, str) and raw_oid and raw_oid != "0" * 40:
                         listed_git_oid = raw_oid
-                    if "unregistered_cited_source_ids" in raw_page:
+                    raw_unreg = raw_page.get("unregistered_cited_ids")
+                    if raw_unreg is not None:
                         unregistered_cited_supported = True
-                        raw_unreg = raw_page.get("unregistered_cited_source_ids") or []
                         if isinstance(raw_unreg, list):
                             unregistered_cited_ids.update(
                                 str(item) for item in raw_unreg if isinstance(item, str)
                             )
+                else:
+                    raw_first_page = raw_page
             if raw_empty_unscoped:
                 pass
             elif only_set is not None:
@@ -2710,6 +2713,11 @@ def observe_next_workspace_with_coverage(
             else:
                 from cruxible_client.authoring.source_file import read_governed_sources
 
+                parsed_first_page: Any = None
+                if raw_first_page is not None:
+                    from cruxible_client.contracts.sources import SourceListResponse
+
+                    parsed_first_page = SourceListResponse.model_validate(raw_first_page)
                 unregistered_supported_flag: list[bool] = []
                 _coord, governed = read_governed_sources(
                     cast(Any, client),
@@ -2721,6 +2729,7 @@ def observe_next_workspace_with_coverage(
                     need_coordinate=False,
                     unregistered_out=unregistered_cited_ids,
                     unregistered_supported_out=unregistered_supported_flag,
+                    initial_page=parsed_first_page,
                 )
                 unregistered_cited_supported = bool(
                     unregistered_supported_flag and unregistered_supported_flag[0]

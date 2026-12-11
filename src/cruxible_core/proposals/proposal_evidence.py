@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import os
+import secrets
 import stat
-from collections.abc import Callable, Iterator
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,6 +71,75 @@ from cruxible_core.storage.preview_fence import is_previewing, refuse_write_whil
 _EvidenceModelT = TypeVar("_EvidenceModelT", bound=BaseModel)
 
 ITEM_REASONS_BUNDLE_TAG = "playbill-proposal-item-reasons-v1"
+
+
+@dataclass(frozen=True)
+class _CachedItemReasonBundle:
+    stat_key: tuple[int, int, int, int]
+    operation: str
+    reasons: Mapping[str, dict[str, Any]]
+    sorted_keys: tuple[str, ...]
+
+
+_ITEM_REASON_BUNDLE_CACHE_MAX = 32
+_ITEM_REASON_BUNDLE_LOCK = threading.Lock()
+_ITEM_REASON_BUNDLE_CACHE: OrderedDict[str, _CachedItemReasonBundle] = OrderedDict()
+
+
+def _atomic_exclusive_canonical_write(path: Path, payload: bytes) -> None:
+    """Write ``payload`` to a private temp file, fsync, and publish atomically via ``os.link``.
+
+    Never creates ``path`` with partial contents, never replaces an existing winner, and
+    verifies + fsyncs the winner on identical retry (refusing any conflict).
+    """
+
+    parent = path.parent
+    tmp_path = parent / f".tmp.{os.getpid()}.{secrets.token_hex(6)}.{path.name}"
+    fd: int | None = None
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:  # pragma: no cover - defensive OS contract
+                raise ProposalIntegrityError("proposal evidence write made no progress")
+            view = view[written:]
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        try:
+            os.link(tmp_path, path)
+        except FileExistsError:
+            verify_fd: int | None = None
+            try:
+                verify_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                if not stat.S_ISREG(os.fstat(verify_fd).st_mode):
+                    raise ProposalIntegrityError("immutable proposal evidence path is occupied")
+                with os.fdopen(verify_fd, "rb", closefd=False) as stream:
+                    if stream.read() != payload:
+                        raise ProposalIntegrityError("immutable proposal evidence path is occupied")
+                os.fsync(verify_fd)
+            except ProposalIntegrityError:
+                raise
+            except OSError as exc:
+                raise ProposalIntegrityError(
+                    "existing proposal evidence could not be persisted"
+                ) from exc
+            finally:
+                if verify_fd is not None:
+                    os.close(verify_fd)
+    except ProposalIntegrityError:
+        raise
+    except OSError as exc:
+        raise ProposalIntegrityError("proposal evidence could not be persisted") from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+    _fsync_directory(parent)
 
 
 def _exclusive_canonical_write(path: Path, payload: bytes, *, durable: bool = True) -> None:
@@ -336,13 +409,34 @@ class ProposalEvidenceStore:
     def _item_reason_key(path: str) -> str:
         return hashlib.sha256(path.encode("utf-8")).hexdigest()
 
+    def _read_legacy_item_reasons(self, operation: str) -> dict[str, dict[str, Any]] | None:
+        """Load all validated members from a legacy per-member directory, or None when absent."""
+
+        directory = self._item_reason_directory(operation)
+        if not directory.exists() and not directory.is_symlink():
+            return None
+        if directory.is_symlink() or not directory.is_dir():
+            raise ProposalIntegrityError("legacy proposal item reason directory is not trustworthy")
+        legacy: dict[str, dict[str, Any]] = {}
+        for entry in sorted(directory.iterdir(), key=lambda item: item.name):
+            if not entry.name.endswith(".json"):
+                continue
+            record = self._read_model(entry, ProposalItemReason, label="proposal item reason")
+            expected_name = self._item_reason_name(record.path)
+            if record.operation != operation or entry.name != expected_name:
+                raise ProposalIntegrityError("proposal item reason names another member")
+            legacy[self._item_reason_key(record.path)] = record.model_dump(mode="json")
+        return legacy
+
     def write_item_reasons(self, records: tuple[ProposalItemReason, ...]) -> None:
         """Persist each operation's item reasons in one canonical JSON bundle per operation.
 
-        Immutable like every record here and idempotent: a retry of the same
-        operation writes the same bytes (an existing identical file is a
-        no-op, a different one refuses). Written before the proposal is
-        submitted, so an admitted proposal never lacks its items' reasons.
+        Immutable like every record here and idempotent: written to a private temp file,
+        fsynced, and published atomically via ``os.link`` without replacing an existing
+        winner (identical retry verifies and succeeds, conflicting retry refuses). When a
+        legacy per-member directory exists for an operation from a pre-upgrade run, retried
+        members are verified against it and the complete legacy set is preserved before
+        publishing so legacy reasons are never shadowed or altered.
         """
 
         by_operation: dict[str, dict[str, dict[str, Any]]] = {}
@@ -353,33 +447,52 @@ class ProposalEvidenceStore:
             if key in reasons and reasons[key] != encoded:
                 raise ProposalIntegrityError("proposal item reason conflicts for same member path")
             reasons[key] = encoded
-        wrote = False
         for operation, reasons in sorted(by_operation.items()):
+            merged = dict(reasons)
+            legacy = self._read_legacy_item_reasons(operation)
+            if legacy is not None:
+                for key, encoded in merged.items():
+                    if key in legacy and legacy[key] != encoded:
+                        raise ProposalIntegrityError(
+                            "proposal item reason conflicts with existing legacy record"
+                        )
+                merged = {**legacy, **merged}
             bundle = {
                 "tag": ITEM_REASONS_BUNDLE_TAG,
                 "operation": operation,
-                "reasons": reasons,
+                "reasons": merged,
             }
-            _exclusive_canonical_write(
+            _atomic_exclusive_canonical_write(
                 self._item_reason_file(operation),
                 canonical_bytes(bundle) + b"\n",
-                durable=False,
             )
-            wrote = True
-        if wrote:
-            _fsync_directory(self.item_reasons)
 
-    def _read_item_reason_bundle(self, operation: str) -> dict[str, dict[str, Any]] | None:
+    def _read_item_reason_bundle(self, operation: str) -> _CachedItemReasonBundle | None:
         """Read one coalesced per-operation item-reason bundle, or None when absent."""
 
         path = self._item_reason_file(operation)
-        if not path.exists() and not path.is_symlink():
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
             return None
+        except OSError as exc:
+            raise ProposalIntegrityError("proposal item reason bundle is invalid") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise ProposalIntegrityError("proposal item reason bundle is not trustworthy")
+        stat_key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        cache_key = str(path)
+        with _ITEM_REASON_BUNDLE_LOCK:
+            cached = _ITEM_REASON_BUNDLE_CACHE.get(cache_key)
+            if cached is not None and cached.stat_key == stat_key and cached.operation == operation:
+                _ITEM_REASON_BUNDLE_CACHE.move_to_end(cache_key)
+                return cached
         try:
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             try:
-                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                fst = os.fstat(descriptor)
+                if not stat.S_ISREG(fst.st_mode):
                     raise ProposalIntegrityError("proposal item reason bundle is not trustworthy")
+                opened_stat_key = (fst.st_dev, fst.st_ino, fst.st_size, fst.st_mtime_ns)
                 with os.fdopen(descriptor, "rb", closefd=False) as stream:
                     raw = stream.read()
             finally:
@@ -400,7 +513,19 @@ class ProposalEvidenceStore:
             isinstance(key, str) and isinstance(val, dict) for key, val in reasons.items()
         ):
             raise ProposalIntegrityError("proposal item reason bundle has invalid structure")
-        return {key: val for key, val in reasons.items()}
+        normalized = {key: val for key, val in reasons.items()}
+        entry = _CachedItemReasonBundle(
+            stat_key=opened_stat_key,
+            operation=operation,
+            reasons=normalized,
+            sorted_keys=tuple(sorted(normalized.keys())),
+        )
+        with _ITEM_REASON_BUNDLE_LOCK:
+            _ITEM_REASON_BUNDLE_CACHE[cache_key] = entry
+            _ITEM_REASON_BUNDLE_CACHE.move_to_end(cache_key)
+            while len(_ITEM_REASON_BUNDLE_CACHE) > _ITEM_REASON_BUNDLE_CACHE_MAX:
+                _ITEM_REASON_BUNDLE_CACHE.popitem(last=False)
+        return entry
 
     def _parse_bundled_item_reason(
         self, operation: str, key: str, raw: object
@@ -423,7 +548,7 @@ class ProposalEvidenceStore:
         bundle = self._read_item_reason_bundle(operation)
         if bundle is not None:
             key = self._item_reason_key(path)
-            raw = bundle.get(key)
+            raw = bundle.reasons.get(key)
             if raw is None:
                 return None
             record = self._parse_bundled_item_reason(operation, key, raw)
@@ -437,6 +562,40 @@ class ProposalEvidenceStore:
         if record.operation != operation or record.path != path:
             raise ProposalIntegrityError("proposal item reason names another member")
         return record
+
+    def read_item_reasons(
+        self, operation: str, paths: Sequence[str]
+    ) -> dict[str, ProposalItemReason]:
+        """Bulk-load reasons for ``paths`` from one operation with a single bundle read."""
+
+        unique_paths = list(dict.fromkeys(paths))
+        if not unique_paths:
+            return {}
+        bundle = self._read_item_reason_bundle(operation)
+        found: dict[str, ProposalItemReason] = {}
+        if bundle is not None:
+            for path in unique_paths:
+                key = self._item_reason_key(path)
+                raw = bundle.reasons.get(key)
+                if raw is None:
+                    continue
+                record = self._parse_bundled_item_reason(operation, key, raw)
+                if record.path != path:
+                    raise ProposalIntegrityError("proposal item reason names another member")
+                found[path] = record
+            return found
+        directory = self._item_reason_directory(operation)
+        if not directory.is_dir():
+            return {}
+        for path in unique_paths:
+            file = directory / self._item_reason_name(path)
+            if not file.exists():
+                continue
+            record = self._read_model(file, ProposalItemReason, label="proposal item reason")
+            if record.operation != operation or record.path != path:
+                raise ProposalIntegrityError("proposal item reason names another member")
+            found[path] = record
+        return found
 
     def write_item_reason_link(self, proposal_id: str, operation: str) -> None:
         """Associate one admitted proposal with the operation whose reasons it carries.
@@ -491,13 +650,14 @@ class ProposalEvidenceStore:
 
         bundle = self._read_item_reason_bundle(operation)
         if bundle is not None:
-            keys = sorted(bundle.keys())
-            remaining = keys if after is None else [key for key in keys if key > after]
-            page_keys = remaining[:limit]
+            keys = bundle.sorted_keys
+            start = 0 if after is None else bisect.bisect_right(keys, after)
+            page_keys = keys[start : start + limit]
             page = tuple(
-                self._parse_bundled_item_reason(operation, key, bundle[key]) for key in page_keys
+                self._parse_bundled_item_reason(operation, key, bundle.reasons[key])
+                for key in page_keys
             )
-            cursor = page_keys[-1] if len(remaining) > limit else None
+            cursor = page_keys[-1] if start + limit < len(keys) else None
             return page, len(keys), cursor
         directory = self._item_reason_directory(operation)
         if not directory.is_dir():

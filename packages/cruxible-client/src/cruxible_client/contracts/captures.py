@@ -7,6 +7,8 @@ import binascii
 import hashlib
 import json
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -4221,6 +4223,81 @@ def verify_capture(
     return envelope
 
 
+@dataclass(frozen=True)
+class _IndexedManifestEntries:
+    entry_count: int
+    total_bytes: int
+    by_path: Mapping[str, tuple[str, int]]
+    ambiguous_paths: frozenset[str]
+
+
+_MANIFEST_INDEX_CACHE_MAX = 64
+_MANIFEST_INDEX_LOCK = threading.Lock()
+_MANIFEST_INDEX_CACHE: OrderedDict[str, _IndexedManifestEntries] = OrderedDict()
+
+
+def _verified_manifest_index(
+    store: CaptureObjectStoreProtocol,
+    entries_digest: str,
+) -> _IndexedManifestEntries:
+    """Verify and index a ``playbill-source-read-manifest-entries-v1`` CAS body once per digest.
+
+    Always re-checks ``store.verify(entries_digest)`` so body loss or damage invalidates
+    immediately, then serves an O(1) path lookup preserving exact ambiguity rejection for
+    both ``relative_path`` and ``requested_path`` across all Captures of one glob.
+    """
+
+    if not store.verify(entries_digest):
+        raise CaptureFormatError("workspace.files source-read manifest entries are unavailable")
+    with _MANIFEST_INDEX_LOCK:
+        cached = _MANIFEST_INDEX_CACHE.get(entries_digest)
+        if cached is not None:
+            _MANIFEST_INDEX_CACHE.move_to_end(entries_digest)
+            return cached
+    entries_raw = store.read(
+        entries_digest,
+        access=BodyAccessContext(
+            principal_id="playbill-compiler",
+            can_read_body=True,
+        ),
+    )
+    if "sha256:" + hashlib.sha256(entries_raw).hexdigest() != entries_digest:
+        raise CaptureFormatError("workspace.files source-read manifest entries digest mismatch")
+    try:
+        parsed_entries = parse_source_read_manifest_entries(entries_raw)
+    except (ValidationError, ValueError) as exc:
+        raise CaptureFormatError(
+            "workspace.files source-read manifest entries are malformed"
+        ) from exc
+    by_path: dict[str, tuple[str, int]] = {}
+    ambiguous: set[str] = set()
+    total_bytes = 0
+    for item in parsed_entries.entries:
+        total_bytes += item.byte_length
+        record = (item.bytes_digest, item.byte_length)
+        keys = {item.relative_path, item.requested_path or item.relative_path}
+        for key in keys:
+            if key in ambiguous:
+                continue
+            if key in by_path:
+                del by_path[key]
+                ambiguous.add(key)
+            else:
+                by_path[key] = record
+    indexed = _IndexedManifestEntries(
+        entry_count=len(parsed_entries.entries),
+        total_bytes=total_bytes,
+        by_path=by_path,
+        ambiguous_paths=frozenset(ambiguous),
+    )
+    with _MANIFEST_INDEX_LOCK:
+        _MANIFEST_INDEX_CACHE[entries_digest] = indexed
+        _MANIFEST_INDEX_CACHE.move_to_end(entries_digest)
+        while len(_MANIFEST_INDEX_CACHE) > _MANIFEST_INDEX_CACHE_MAX:
+            _MANIFEST_INDEX_CACHE.popitem(last=False)
+    return indexed
+
+
 def required_capture_bodies(
     envelope: CaptureEnvelopeV1 | CaptureEnvelope, capture_digest: str
 ) -> tuple[str, ...]:
@@ -4609,34 +4686,10 @@ def _verify_capture_once(
                     else:
                         source_manifest = resolved_receipt.source_read_manifest
                         assert source_manifest is not None
-                        if not store.verify(source_manifest.entries_digest):
-                            raise CaptureFormatError(
-                                "workspace.files source-read manifest entries are unavailable"
-                            )
-                        entries_raw = store.read(
-                            source_manifest.entries_digest,
-                            access=BodyAccessContext(
-                                principal_id="playbill-compiler",
-                                can_read_body=True,
-                            ),
-                        )
+                        indexed = _verified_manifest_index(store, source_manifest.entries_digest)
                         if (
-                            "sha256:" + hashlib.sha256(entries_raw).hexdigest()
-                            != source_manifest.entries_digest
-                        ):
-                            raise CaptureFormatError(
-                                "workspace.files source-read manifest entries digest mismatch"
-                            )
-                        try:
-                            parsed_entries = parse_source_read_manifest_entries(entries_raw)
-                        except (ValidationError, ValueError) as exc:
-                            raise CaptureFormatError(
-                                "workspace.files source-read manifest entries are malformed"
-                            ) from exc
-                        if (
-                            len(parsed_entries.entries) != source_manifest.entry_count
-                            or sum(item.byte_length for item in parsed_entries.entries)
-                            != source_manifest.total_bytes
+                            indexed.entry_count != source_manifest.entry_count
+                            or indexed.total_bytes != source_manifest.total_bytes
                         ):
                             raise CaptureFormatError(
                                 "workspace.files source-read manifest summary disagrees "
@@ -4647,22 +4700,21 @@ def _verify_capture_once(
                             if isinstance(envelope.source.coordinate, Mapping)
                             else None
                         )
-                        matched_entries = [
-                            item
-                            for item in parsed_entries.entries
+                        matched_entry = (
+                            indexed.by_path.get(coord_path)
                             if isinstance(coord_path, str)
-                            and coord_path
-                            in {item.relative_path, item.requested_path or item.relative_path}
-                        ]
-                        if len(matched_entries) != 1:
+                            and coord_path not in indexed.ambiguous_paths
+                            else None
+                        )
+                        if matched_entry is None:
                             raise CaptureFormatError(
                                 "workspace.files Capture path is not uniquely attested by manifest"
                             )
-                        matched_entry = matched_entries[0]
+                        matched_digest, matched_length = matched_entry
                         if (
-                            material_digest != matched_entry.bytes_digest
-                            or len(material) != matched_entry.byte_length
-                            or envelope.commitment.digest != matched_entry.bytes_digest
+                            material_digest != matched_digest
+                            or len(material) != matched_length
+                            or envelope.commitment.digest != matched_digest
                         ):
                             raise CaptureFormatError(
                                 "workspace.files material is not the bytes attested by manifest"

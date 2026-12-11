@@ -54,11 +54,10 @@ _LIVE_RESPONSES: dict[str, dict[str, object]] = {
         "generation": 1,
     },
     "/api/v1/inst_budget/sources": {
-        "tag": "playbill-source-list-v1",
+        "tag": "cruxible-source-list-v1",
         "git_oid": "a" * 40,
         "items": [],
-        "truncated": False,
-        "unregistered_cited_source_ids": [],
+        "unregistered_cited_ids": [],
     },
     "/api/v1/inst_budget/get": {
         "tag": "playbill-get-result-v1",
@@ -252,3 +251,86 @@ print(json.dumps(list(sys.modules)))
         cap=CLI_JSON_CRUXIBLE_MODULE_CAP,
         label=" ".join(subcommand_args),
     )
+
+
+def test_unscoped_next_workspace_observation_fetches_first_source_page_once(
+    tmp_path: Path,
+) -> None:
+    """Astra R1 P2 #11: unscoped ``observe_next_workspace_with_coverage`` reuses the already
+    fetched first source page instead of issuing a duplicate initial ``list_sources`` call."""
+
+    from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+    from cruxible_client.contracts.artifacts import ArtifactIdentity
+    from cruxible_client.contracts.sources import (
+        SourceListItem,
+        SourceListResponse,
+        SourceRegistration,
+        WorkspaceSourceSpec,
+        source_digest,
+    )
+
+    (tmp_path / "a.md").write_text("alpha\n", encoding="utf-8")
+    (tmp_path / "b.md").write_text("beta\n", encoding="utf-8")
+    oid = "a" * 40
+
+    def _item(src_id: str, rel: str) -> SourceListItem:
+        reg = SourceRegistration(
+            identity=ArtifactIdentity(kind="Source", name=src_id),
+            observation="live",
+            spec=WorkspaceSourceSpec(root="workspace", path=rel),
+            media_type="text/markdown",
+        )
+        return SourceListItem(source=reg, artifact_digest=source_digest(reg).tagged)
+
+    class _CountingClient:
+        def __init__(self, *, two_pages: bool) -> None:
+            self.two_pages = two_pages
+            self.raw_calls = 0
+            self.typed_calls: list[str | None] = []
+
+        def head(self, instance_id: str, at: str | None = None) -> object:
+            class _H:
+                coordinate = _COORD
+
+            return _H()
+
+        def _list_sources_raw_json(self, instance_id: str, **kwargs: object) -> dict[str, object]:
+            self.raw_calls += 1
+            page = SourceListResponse(
+                git_oid=oid,
+                items=(_item("src-a", "a.md"),),
+                next_cursor="src-a" if self.two_pages else None,
+                unregistered_cited_ids=(),
+            )
+            return page.model_dump(mode="json")
+
+        def list_sources(
+            self,
+            instance_id: str,
+            *,
+            after: str | None = None,
+            **kwargs: object,
+        ) -> SourceListResponse:
+            self.typed_calls.append(after)
+            assert after == "src-a", f"Expected continuation page only, got after={after!r}"
+            return SourceListResponse(
+                git_oid=oid,
+                items=(_item("src-b", "b.md"),),
+                next_cursor=None,
+                unregistered_cited_ids=(),
+            )
+
+        def resolve_coverage(self, instance_id: str, request: object) -> object:
+            return {"tag": "playbill-coverage-resolve-v1", "items": []}
+
+    single = _CountingClient(two_pages=False)
+    obs1, _coord1 = observe_next_workspace_with_coverage(single, "inst_budget", tmp_path)
+    assert single.raw_calls == 1
+    assert single.typed_calls == []
+    assert obs1 is not None
+
+    multi = _CountingClient(two_pages=True)
+    obs2, _coord2 = observe_next_workspace_with_coverage(multi, "inst_budget", tmp_path)
+    assert multi.raw_calls == 1
+    assert multi.typed_calls == ["src-a"]
+    assert obs2 is not None

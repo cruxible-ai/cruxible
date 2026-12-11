@@ -1843,6 +1843,25 @@ def procedure_line_run_id(
     return "RUN-" + digest.removeprefix("sha256:")
 
 
+def read_admission_payload(
+    bodies: Any,
+    digest: str,
+    *,
+    access: BodyAccessContext,
+) -> ProcedureAdmissionBoundPayload | UnavailablePayload:
+    """Read and join an ``admission_bound`` payload (v10 or v11), returning
+    ``UnavailablePayload`` if either the admission header or a v11 static commitments
+    CAS body is missing or damaged."""
+
+    payload = read_payload(bodies, digest, access=access)
+    if isinstance(payload, UnavailablePayload):
+        return payload
+    joined = join_admission_bound_read(payload, bodies, access=access)
+    if isinstance(joined, UnavailablePayload):
+        return joined
+    return parse_admission_payload(joined)
+
+
 def parse_admission_payload(
     payload: object,
     *,
@@ -6767,14 +6786,14 @@ class ProcedureExecutor:
         ]
         if len(admission_records) != 1:
             raise ExecutionError("nested receipt requires exactly one child admission")
-        payload = read_payload(
+        bound_child = read_admission_payload(
             self.bodies, admission_records[0].record.payload_digest, access=access
         )
-        if isinstance(payload, UnavailablePayload):
+        if isinstance(bound_child, UnavailablePayload):
             raise _OperationalFailure(
-                "replay_material_unavailable", details={"payload_digest": payload.digest}
+                "replay_material_unavailable", details={"payload_digest": bound_child.digest}
             )
-        admitted = parse_admission_payload(payload, bodies=self.bodies, access=access).admission
+        admitted = bound_child.admission
         if admitted.parent_binding != context.binding:
             raise ExecutionError("nested receipt is not bound to this parent occurrence")
         if (
@@ -10314,6 +10333,7 @@ __all__ = [
     "bind_prepared_investigation",
     "empty_admission_material_manifest",
     "parse_admission_payload",
+    "read_admission_payload",
     "procedure_direct_partition",
     "procedure_node_pin_sets",
     "procedure_semantic_run_id",

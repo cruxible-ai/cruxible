@@ -434,6 +434,7 @@ def read_governed_sources(
     need_coordinate: bool = True,
     unregistered_out: set[str] | None = None,
     unregistered_supported_out: list[bool] | None = None,
+    initial_page: Any = None,
 ) -> tuple[AcceptedCoordinate, dict[str, SourceRegistration]]:
     """Page all governed SourceRegistrations from the daemon at one consistent coordinate."""
 
@@ -461,19 +462,24 @@ def read_governed_sources(
         supports_unregistered_kw = "include_unregistered_cited" in sig_params or any(
             p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
         )
+    pending_first = initial_page
     while True:
-        list_kwargs: dict[str, Any] = {
-            "source_class": source_class,
-            "include_retired": include_retired,
-            "after": after,
-            "limit": 200,
-            "at": pinned_at,
-        }
-        if cited_only:
-            list_kwargs["cited_only"] = True
-        if wants_unregistered and supports_unregistered_kw:
-            list_kwargs["include_unregistered_cited"] = True
-        page = client.list_sources(instance_id, **list_kwargs)
+        if pending_first is not None:
+            page = pending_first
+            pending_first = None
+        else:
+            list_kwargs: dict[str, Any] = {
+                "source_class": source_class,
+                "include_retired": include_retired,
+                "after": after,
+                "limit": 200,
+                "at": pinned_at,
+            }
+            if cited_only:
+                list_kwargs["cited_only"] = True
+            if wants_unregistered and supports_unregistered_kw:
+                list_kwargs["include_unregistered_cited"] = True
+            page = client.list_sources(instance_id, **list_kwargs)
         page_oid = getattr(page, "git_oid", None)
         if pinned_at is None:
             if isinstance(page_oid, str) and page_oid:
