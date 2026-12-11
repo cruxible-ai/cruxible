@@ -342,3 +342,97 @@ def test_cold_provider_source_refuses_non_plain_historical_members(
     with pytest.raises(GitError, match="unsupported"):
         read(path, 0)
     assert old.read_calls == 0
+
+
+def test_deleting_last_provider_build_removes_head_row_matching_cold(
+    monkeypatch,
+):
+    """Astra R4 P1 #4: deleting every build of a provider removes its provider_heads row
+    to match cold reconstruction, whereas retiring all builds keeps (name, NULL, 0)."""
+
+    def _seed(conn: sqlite3.Connection, rows: list[tuple[object, ...]]) -> None:
+        conn.executescript(schema_sql())
+        insert_rows(conn, "providers", rows)
+
+    lock_p = "sha256:" + "a" * 64
+    lock_q = "sha256:" + "b" * 64
+    row_p = (
+        "Provider:p/b1",
+        "providers/p/b1.json",
+        "fixture",
+        "digest-p",
+        None,
+        1,
+        "live",
+        "operator",
+        "p",
+        "b1",
+        "1.0",
+        lock_p,
+        0,
+    )
+    row_q = (
+        "Provider:q/b1",
+        "providers/q/b1.json",
+        "fixture",
+        "digest-q",
+        None,
+        1,
+        "live",
+        "operator",
+        "q",
+        "b1",
+        "1.0",
+        lock_q,
+        0,
+    )
+
+    inc = sqlite3.connect(":memory:")
+    _seed(inc, [row_p, row_q])
+    init_sources = {row_p[1]: b"", row_q[1]: b"", "changesets/1.json": b"record"}
+    record = SimpleNamespace(
+        sequence=1,
+        members=(
+            SimpleNamespace(artifact_kind="provider", path=row_p[1]),
+            SimpleNamespace(artifact_kind="provider", path=row_q[1]),
+        ),
+    )
+    monkeypatch.setattr(provider_heads, "parse_change_set_record", lambda *a, **kw: record)
+    provider_heads.refresh_provider_heads(inc, init_sources)
+    assert inc.execute(
+        "SELECT provider_name,identity,ambiguous FROM provider_heads ORDER BY provider_name"
+    ).fetchall() == [("p", "Provider:p/b1", 0), ("q", "Provider:q/b1", 0)]
+
+    # Delete the final build of 'p', and retire the final build of 'q'.
+    inc.execute("DELETE FROM providers WHERE identity=?", ("Provider:p/b1",))
+    inc.execute("UPDATE providers SET lifecycle='retired' WHERE identity=?", ("Provider:q/b1",))
+    record2 = SimpleNamespace(
+        sequence=2,
+        members=(SimpleNamespace(artifact_kind="provider", path=row_q[1]),),
+    )
+    monkeypatch.setattr(provider_heads, "parse_change_set_record", lambda *a, **kw: record2)
+    provider_heads.refresh_provider_heads(
+        inc,
+        {row_q[1]: b"", "changesets/2.json": b"record"},
+        removed_provider_names=("p",),
+        removed_provider_identities=("Provider:p/b1",),
+        touched_pin_targets=(),
+    )
+
+    # Cold reconstruction with only retired 'q' remaining.
+    cold = sqlite3.connect(":memory:")
+    row_q_retired = (*row_q[:6], "retired", *row_q[7:])
+    _seed(cold, [row_q_retired])
+    provider_heads.refresh_provider_heads(cold, {row_q[1]: b"", "changesets/2.json": b"record"})
+
+    for table in ("provider_heads", "provider_retained_locks"):
+        assert (
+            inc.execute(f"SELECT * FROM {table} ORDER BY 1, 2").fetchall()
+            == cold.execute(f"SELECT * FROM {table} ORDER BY 1, 2").fetchall()
+        )
+    assert inc.execute(
+        "SELECT provider_name,identity,ambiguous FROM provider_heads ORDER BY provider_name"
+    ).fetchall() == [("q", None, 0)]
+    assert inc.execute("SELECT * FROM provider_retained_locks").fetchall() == []
+    inc.close()
+    cold.close()

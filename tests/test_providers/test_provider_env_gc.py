@@ -1527,3 +1527,159 @@ def test_provider_gc_retention_sql_is_constant_across_historical_live_builds(
     assert pin_b10 > 0 and pin_r10 > 0
     assert pin_b1000 <= pin_b10 * 2 + 50, (pin_b10, pin_b1000)
     assert pin_r1000 <= pin_r10 * 2 + 50, (pin_r10, pin_r1000)
+
+
+def test_installation_sweep_recheck_prevents_gc_deleting_newly_pinned_installation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra R4 P1 #1: admitting an open proposal pinning a superseded build between initial
+    ref collection and installation sweep revalidation preserves its installation custody."""
+
+    state_root = tmp_path / "state"
+    instance = _init(tmp_path / "inst-race")
+    operator = _fake_operator(state_root)
+    b1, lock1, mat1, dep1 = _distinct_build(tag_char="1", version="1.0.0", provider_id="raced")
+    b2, lock2, mat2, dep2 = _distinct_build(tag_char="2", version="2.0.0", provider_id="raced")
+    _propose_build(instance, b1, suffix="b1", activate=True)
+    _propose_build(instance, b2, suffix="b2", activate=True)
+
+    env1, inst1 = _materialize_fake_custody(
+        instance,
+        state_root,
+        build=b1,
+        lock_hex=lock1,
+        mat_hex=mat1,
+        deployment_digest=dep1,
+        install_id="1" * 64,
+    )
+    _materialize_fake_custody(
+        instance,
+        state_root,
+        build=b2,
+        lock_hex=lock2,
+        mat_hex=mat2,
+        deployment_digest=dep2,
+        install_id="2" * 64,
+    )
+
+    real_collect = service._collect_instance_provider_refs  # noqa: SLF001
+    admitted = False
+
+    def _race_after_initial_collect(*args: Any, **kwargs: Any) -> Any:
+        nonlocal admitted
+        result = real_collect(*args, **kwargs)
+        if not admitted:
+            admitted = True
+            # Admit an open Line proposal pinning superseded b1 AFTER initial collection
+            # returned stale refs lacking b1, right before _sweep_instance_installations runs.
+            _propose_line_pinning_build(
+                instance, b1, line_name="race.pin", suffix="race", activate=False
+            )
+        return result
+
+    monkeypatch.setattr(service, "_collect_instance_provider_refs", _race_after_initial_collect)
+
+    report = service.service_gc_provider_custody(
+        instance,
+        operator=operator,
+        candidate_build_names=(b1.identity.name,),
+        candidate_lock_hashes=(lock1,),
+    )
+    assert admitted is True
+    assert inst1.is_dir(), "revalidation under activation lock must preserve newly pinned custody"
+    assert inst1 not in report.removed_installations
+    assert env1.is_dir(), "env pinned by newly admitted open proposal must also survive"
+
+
+def test_bounded_gc_and_recheck_scale_independently_of_unrelated_open_proposals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra R4 P1 #5: bounded GC and under-lock recheck seek candidate-keyed open-proposal
+    provider references in O(1) without scanning unrelated open proposals or loading their blobs."""
+
+    from collections.abc import Sequence
+    from contextlib import contextmanager
+
+    def _measure_open_proposals(n_unrelated: int) -> tuple[int, int]:
+        instance = _init(tmp_path / f"inst-open-{n_unrelated}")
+        target_build, target_lock, _, _ = _distinct_build(
+            tag_char="a", version="1.0.0", provider_id="target"
+        )
+        # Seed unrelated open proposals touching providers and lines for other names.
+        for i in range(n_unrelated):
+            ch = f"{(i % 9) + 1}"
+            ub, _, _, _ = _distinct_build(
+                tag_char=ch,
+                version=f"1.0.{i}",
+                provider_id=f"unrelated{i}",
+            )
+            _propose_build(instance, ub, suffix=f"u{i}", activate=False)
+
+        # Warm the proposal index so we measure steady-state lookup cost.
+        with instance.proposal_evidence().index.read(instance.proposal_evidence()):  # type: ignore[union-attr]
+            pass
+
+        blob_reads: list[tuple[str, tuple[str, ...]]] = []
+        orig_proposal_blobs = instance.proposal_blobs
+
+        def _counting_proposal_blobs(
+            oid: str, paths: Sequence[str], *, proposal_id: str | None = None
+        ) -> dict[str, bytes]:
+            blob_reads.append((oid, tuple(paths)))
+            return orig_proposal_blobs(oid, paths, proposal_id=proposal_id)
+
+        monkeypatch.setattr(instance, "proposal_blobs", _counting_proposal_blobs)
+
+        from cruxible_core.service.proposals import proposals as proposals_mod
+
+        orig_bound = proposals_mod._bound_inventory  # noqa: SLF001
+        proposal_vm = 0
+
+        @contextmanager
+        def _traced_inventory(inst: Any, coord: Any) -> Any:
+            nonlocal proposal_vm
+            with orig_bound(inst, coord) as bound:
+                if bound is not None:
+                    pconn, seq = bound
+
+                    def _tick() -> int:
+                        nonlocal proposal_vm
+                        proposal_vm += 1
+                        return 0
+
+                    raw_conn = getattr(pconn, "_connection", pconn)
+                    raw_conn.set_progress_handler(_tick, 1)
+                    try:
+                        yield (pconn, seq)
+                    finally:
+                        raw_conn.set_progress_handler(None, 0)
+                else:
+                    yield None
+
+        monkeypatch.setattr(proposals_mod, "_bound_inventory", _traced_inventory)
+
+        refs = service._collect_instance_provider_refs(  # noqa: SLF001
+            instance,
+            candidate_build_names=(target_build.identity.name,),
+            candidate_lock_hashes=(target_lock,),
+        )
+        assert refs is not None
+        assert target_build.identity.name not in refs.build_names
+        assert target_lock not in refs.lock_hashes
+        # Zero unrelated proposal blobs loaded.
+        assert blob_reads == []
+
+        # Also verify a matching open proposal IS discovered and retained by bounded lookup.
+        _propose_build(instance, target_build, suffix="match", activate=False)
+        matched = service._collect_instance_provider_refs(  # noqa: SLF001
+            instance,
+            candidate_lock_hashes=(target_lock,),
+        )
+        assert matched is not None
+        assert target_build.identity.name in matched.build_names
+        return proposal_vm, len(blob_reads)
+
+    vm_5, _ = _measure_open_proposals(5)
+    vm_60, _ = _measure_open_proposals(60)
+    assert vm_5 > 0
+    assert vm_60 <= vm_5 * 2 + 50, (vm_5, vm_60)

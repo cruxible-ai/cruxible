@@ -636,26 +636,39 @@ def procedure_run_evidence(
 
     stream = procedure_run_stream(instance)
     assert journal is not None
-    paths_by_producing_run: dict[str, dict[str, str]] = {}
+    path_by_receipt: dict[tuple[str, str], str | None] = {}
 
     def _source_read_path(producing_run_id: str, receipt_digest: str) -> str | None:
-        cached = paths_by_producing_run.get(producing_run_id)
-        if cached is None:
-            cached = {}
-            for stored in journal.select_records(
-                stream, run_id=producing_run_id, event_kind="source_read"
+        cache_key = (producing_run_id, receipt_digest)
+        if cache_key in path_by_receipt:
+            return path_by_receipt[cache_key]
+        found: str | None = None
+        located, _held = journal.located_records(
+            stream,
+            run_id=producing_run_id,
+            locators=(f"source_read:{receipt_digest}",),
+            bodies=bodies,
+            access=service_access,
+            expand=False,
+        )
+        for stored in located:
+            if stored.record.event_kind != "source_read":
+                continue
+            sr_payload = run_payload(instance, stored.record.payload_digest)
+            if not isinstance(sr_payload, Mapping):
+                continue
+            receipt = sr_payload.get("receipt")
+            sr_digest = sr_payload.get("receipt_digest")
+            if (
+                isinstance(receipt, Mapping)
+                and sr_digest == receipt_digest
+                and isinstance(receipt.get("relative_path"), str)
+                and receipt["relative_path"]
             ):
-                sr_payload = run_payload(instance, stored.record.payload_digest)
-                if not isinstance(sr_payload, Mapping):
-                    continue
-                receipt = sr_payload.get("receipt")
-                sr_digest = sr_payload.get("receipt_digest")
-                if isinstance(receipt, Mapping) and isinstance(sr_digest, str) and sr_digest:
-                    sr_path = receipt.get("relative_path")
-                    if isinstance(sr_path, str) and sr_path:
-                        cached.setdefault(sr_digest, sr_path)
-            paths_by_producing_run[producing_run_id] = cached
-        return cached.get(receipt_digest)
+                found = str(receipt["relative_path"])
+                break
+        path_by_receipt[cache_key] = found
+        return found
 
     names = CaptureContractNames(instance, coordinate)
     rows: list[GetRunSourceCapture] = []

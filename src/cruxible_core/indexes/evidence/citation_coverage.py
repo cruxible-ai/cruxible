@@ -119,9 +119,9 @@ def coverage_rows(
             "p.evidence_commitment_digest,p.commitment_byte_length_decimal,"
             "p.commitment_digest_kind,s.kind AS source_kind,s.source_identity,"
             "s.ledger_path,p.logical_source_id "
-            "FROM captures p JOIN source_references s USING(source_ref_key) WHERE EXISTS "
-            "(SELECT 1 FROM citation_uses u WHERE u.capture_digest=p.capture_digest "
-            "AND u.owner_kind='Claim') "
+            "FROM claim_cited_captures cc "
+            "CROSS JOIN captures p ON p.capture_digest=cc.capture_digest "
+            "CROSS JOIN source_references s ON s.source_ref_key=p.source_ref_key "
             f"ORDER BY p.{group_column},s.kind,p.logical_source_id,p.capture_digest"
         )
         for row in all_rows:
@@ -134,9 +134,9 @@ def coverage_rows(
         )
         seen_digests: set[str] = set()
         seen_exact_bytes: set[str] = set()
-        # Fetch all cited captures for the observed sources in one indexed pass
-        # per chunk and group in memory, avoiding O(G^2) rescans of
-        # captures_by_logical_source when one source carries many content digests.
+        # Drive scoped lookups from the Claim-cited membership table so
+        # attestation-only Captures on the observed source or commitment are
+        # never visited, and retired MVCC rows are skipped via live-only indexes.
         for offset in range(0, len(source_ids), 500):
             chunk = source_ids[offset : offset + 500]
             placeholders = ",".join("?" for _ in chunk)
@@ -145,12 +145,11 @@ def coverage_rows(
                 "p.evidence_commitment_digest,p.commitment_byte_length_decimal,"
                 "p.commitment_digest_kind,s.kind AS source_kind,s.source_identity,"
                 "s.ledger_path,p.logical_source_id "
-                "FROM captures p INDEXED BY captures_by_logical_source "
-                "JOIN source_references s USING(source_ref_key) "
-                f"WHERE p.logical_source_id IN ({placeholders}) AND EXISTS "
-                "(SELECT 1 FROM citation_uses u WHERE u.capture_digest=p.capture_digest "
-                "AND u.owner_kind='Claim') "
-                "ORDER BY p.capture_digest",
+                "FROM claim_cited_captures cc INDEXED BY claim_cited_captures_by_logical_source "
+                "CROSS JOIN captures p ON p.capture_digest=cc.capture_digest "
+                "CROSS JOIN source_references s ON s.source_ref_key=p.source_ref_key "
+                f"WHERE cc.logical_source_id IN ({placeholders}) "
+                "ORDER BY cc.capture_digest",
                 tuple(chunk),
             )
             for row in chunk_rows:
@@ -176,12 +175,11 @@ def coverage_rows(
                     "p.evidence_commitment_digest,p.commitment_byte_length_decimal,"
                     "p.commitment_digest_kind,s.kind AS source_kind,s.source_identity,"
                     "s.ledger_path,p.logical_source_id "
-                    "FROM captures p INDEXED BY captures_by_commitment "
-                    "JOIN source_references s USING(source_ref_key) "
-                    f"WHERE p.evidence_commitment_digest IN ({placeholders}) AND EXISTS "
-                    "(SELECT 1 FROM citation_uses u WHERE u.capture_digest=p.capture_digest "
-                    "AND u.owner_kind='Claim') "
-                    "ORDER BY p.capture_digest",
+                    "FROM claim_cited_captures cc INDEXED BY claim_cited_captures_by_commitment "
+                    "CROSS JOIN captures p ON p.capture_digest=cc.capture_digest "
+                    "CROSS JOIN source_references s ON s.source_ref_key=p.source_ref_key "
+                    f"WHERE cc.evidence_commitment_digest IN ({placeholders}) "
+                    "ORDER BY cc.capture_digest",
                     tuple(chunk),
                 )
                 for row in chunk_rows:
@@ -194,11 +192,13 @@ def coverage_rows(
         # Bounded O(observed) omission probe: a scoped index cannot establish
         # factual absence across the whole instance if any accepted Claim-cited
         # exact_bytes Capture was excluded (for example, a self-source passage
-        # that might sit inside an observed file between other lines). Reads
-        # only the maintained Claim-cited exact_bytes membership table so
-        # unrelated attestation-only or canonical_value Captures are never scanned.
+        # that might sit inside an observed file between other lines). Uses the
+        # live-only partial index on claim_cited_captures so attestation-only,
+        # canonical_value, and retired MVCC rows are never scanned.
         probe_rows = reader._rows(
-            "SELECT capture_digest FROM claim_exact_bytes_captures LIMIT ?",
+            "SELECT capture_digest FROM claim_cited_captures "
+            "INDEXED BY claim_cited_captures_exact_bytes "
+            "WHERE commitment_digest_kind='exact_bytes' LIMIT ?",
             (len(seen_exact_bytes) + 1,),
         )
         truncated = any(str(row["capture_digest"]) not in seen_exact_bytes for row in probe_rows)

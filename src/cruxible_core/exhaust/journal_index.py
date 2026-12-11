@@ -54,7 +54,7 @@ _R = TypeVar("_R")
 #: Bumped whenever a table or index changes shape: an index file written under
 #: another version is migrated or rebuilt from the retained journal, which is
 #: the authority (this file is a disposable cache).
-_SCHEMA_VERSION = 14
+_SCHEMA_VERSION = 15
 _TABLES = (
     "source_capture_landings",
     "capture_source_tallies",
@@ -135,6 +135,8 @@ def proof_locators(event_kind: str, payload: object) -> tuple[str, ...]:
         receipt = payload.get("receipt") or payload.get("manifest")
         if isinstance(receipt, dict) and (path := _text(receipt.get("occurrence_path"))):
             found.append("occurrence:" + path)
+        if digest := _text(payload.get("receipt_digest")):
+            found.append("source_read:" + digest)
     elif event_kind == "produced_capture":
         if capture := _text(payload.get("capture_digest")):
             found.append("capture:" + capture)
@@ -476,6 +478,32 @@ def _resolve_stream_arg(conn: sqlite3.Connection, key: str | int) -> int | None:
     if isinstance(key, int):
         return key
     return _lookup_stream(conn, key)
+
+
+def _direct_located_rows(
+    conn: sqlite3.Connection, key: str | int, run_id: str, locators: tuple[str, ...]
+) -> list[sqlite3.Row]:
+    """Only the run's records directly naming one of ``locators``, in journal order."""
+
+    if not locators:
+        return []
+    stream_id = _resolve_stream_arg(conn, key)
+    run_ref = _lookup_run(conn, run_id)
+    if stream_id is None or run_ref is None:
+        return []
+    marks = ",".join("?" for _ in locators)
+    return conn.execute(
+        "SELECT r.*, s.stream AS stream, p.partition_id AS partition_id, rn.run_id AS run_id "
+        "FROM records r "
+        "JOIN streams s ON s.id=r.stream_id "
+        "JOIN partition_names p ON p.id=r.part_id "
+        "LEFT JOIN run_names rn ON rn.id=r.run_ref "
+        "WHERE r.id IN ("
+        "SELECT record_id FROM proof_locators INDEXED BY proof_by_locator "
+        f"WHERE stream_id=? AND run_ref=? AND locator IN ({marks})) "
+        "ORDER BY p.partition_id, r.sequence",
+        (stream_id, run_ref, *locators),
+    ).fetchall()
 
 
 def _cited_rows(
@@ -1712,9 +1740,12 @@ class JournalIndex:
         bodies: Any,
         access: Any,
         retry: bool = False,
+        expand: bool = True,
     ) -> tuple[tuple[StoredProcedureJournalRecordV1, ...], bool]:
         """The records of one run a citation of these locators reads, plus deferred status."""
 
+        if not locators:
+            return (), False
         head = _landing_head(bodies)
         with self.connection() as conn:
             stream_id = _lookup_stream(conn, _key(stream))
@@ -1743,7 +1774,11 @@ class JournalIndex:
                 ).fetchone()
                 is not None
             )
-            rows = _cited_rows(conn, stream_id, run_id, locators)
+            rows = (
+                _cited_rows(conn, stream_id, run_id, locators)
+                if expand
+                else _direct_located_rows(conn, stream_id, run_id, locators)
+            )
             return tuple(self.read_row(row) for row in rows), held
 
     def invocation_runs(

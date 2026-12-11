@@ -9,12 +9,10 @@ import os
 import shutil
 import subprocess
 import tempfile
-import threading
 import time
 import tomllib
 import weakref
-from collections import OrderedDict
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -1639,81 +1637,6 @@ def _has_active_provider_leases(operator: ProviderRuntimeOperator) -> bool:
     return False
 
 
-# Bounded per-process cache of immutable content-addressed CandidateRecord
-# provider and pinner (Line/Procedure) member paths. Keyed by ``candidate_digest``
-# so repeated GC passes skip re-reading or re-parsing unrelated open proposals.
-_CANDIDATE_PROVIDER_PATHS_MAX = 1024
-_CANDIDATE_PROVIDER_PATHS_LOCK = threading.Lock()
-_CANDIDATE_PROVIDER_PATHS: OrderedDict[str, tuple[tuple[str, ...], tuple[str, ...]]] = OrderedDict()
-
-
-def _open_proposal_provider_and_pinner_paths(
-    evidence: Any, candidate_digest: str
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Return non-delete ``providers/`` and ``lines/``/``procedures/`` paths for one candidate.
-
-    Uses the content-addressed digest cache first, then the compact
-    ``CandidateReviewSummary`` (which avoids parsing full ``CandidateRecord``
-    models for unrelated open proposals), and only reads the full candidate
-    when ``providers/``, ``lines/``, or ``procedures/`` appears in its member roll.
-    """
-
-    with _CANDIDATE_PROVIDER_PATHS_LOCK:
-        cached = _CANDIDATE_PROVIDER_PATHS.get(candidate_digest)
-        if cached is not None:
-            _CANDIDATE_PROVIDER_PATHS.move_to_end(candidate_digest)
-            return cached
-    summary = evidence.read_candidate_review_summary_if_present(candidate_digest)
-    if summary is not None and not any(
-        prefix in summary.member_roll for prefix in ("providers/", "lines/", "procedures/")
-    ):
-        paths: tuple[tuple[str, ...], tuple[str, ...]] = ((), ())
-    else:
-        record = evidence.read_candidate(candidate_digest)
-        provider_paths = tuple(
-            member.path
-            for member in record.members
-            if member.path.startswith("providers/") and member.disposition != "delete"
-        )
-        pinner_paths = tuple(
-            member.path
-            for member in record.members
-            if member.path.startswith(("lines/", "procedures/")) and member.disposition != "delete"
-        )
-        paths = (provider_paths, pinner_paths)
-    with _CANDIDATE_PROVIDER_PATHS_LOCK:
-        _CANDIDATE_PROVIDER_PATHS[candidate_digest] = paths
-        _CANDIDATE_PROVIDER_PATHS.move_to_end(candidate_digest)
-        while len(_CANDIDATE_PROVIDER_PATHS) > _CANDIDATE_PROVIDER_PATHS_MAX:
-            _CANDIDATE_PROVIDER_PATHS.popitem(last=False)
-    return paths
-
-
-def _open_proposal_pinned_provider_paths(pinner_blobs: Mapping[str, bytes | None]) -> set[str]:
-    """Extract ``providers/`` paths pinned by live Line/Procedure members in an open proposal."""
-
-    from cruxible_client.contracts.dependencies import dependency_pins
-    from cruxible_client.contracts.procedures.artifacts import parse_procedure
-    from cruxible_client.contracts.procedures.line_specs import parse_line_spec
-
-    pinned: set[str] = set()
-    for path, raw in pinner_blobs.items():
-        if raw is None:
-            continue
-        artifact: Any = (
-            parse_line_spec(raw, path=path)
-            if path.startswith("lines/")
-            else parse_procedure(raw, path=path)
-        )
-        if artifact.lifecycle.state != "live":
-            continue
-        for pin in dependency_pins(artifact):
-            target = pin.target.qualified
-            if target.startswith("Provider:"):
-                pinned.add(provider_path(target.removeprefix("Provider:")))
-    return pinned
-
-
 def _ambiguous_head_paths(
     connection: Any,
     provider_names: Sequence[str],
@@ -1886,67 +1809,73 @@ def _collect_instance_provider_refs(
             _record_provider_refs(parse_provider(raw, path=path), refs)
 
         coord_public = AcceptedCoordinate.from_internal(coord)
+        proposal_provider_paths: dict[tuple[str, str], set[str]] = {}
         with _bound_inventory(instance, coord_public) as bound:
-            if bound is None:
-                open_rows: tuple[tuple[Any, Any, Any], ...] = ()
-            else:
+            if bound is not None:
                 pconn, _sequence = bound
-                missing = pconn.execute(
-                    "SELECT 1 FROM proposals "
-                    "WHERE evaluation_status='missing' AND withdrawal_path IS NULL LIMIT 1"
+                incomplete_eval = pconn.execute(
+                    "SELECT 1 FROM proposals INDEXED BY proposals_by_incomplete_evaluation "
+                    "WHERE (evaluation_status='missing' "
+                    "OR (evaluation_status='candidate' AND admission_path IS NULL)) "
+                    "AND withdrawal_path IS NULL LIMIT 1"
                 ).fetchone()
-                if missing is not None:
+                if incomplete_eval is not None:
                     return None
-                open_rows = tuple(
-                    (row[0], row[1], row[2])
-                    for row in pconn.execute(
-                        "SELECT proposal_id, candidate_digest, evaluated_tree_oid "
-                        "FROM proposals "
-                        "WHERE evaluation_status='candidate' "
-                        "AND withdrawal_path IS NULL AND accepted_sequence IS NULL"
-                    ).fetchall()
-                )
-        evidence = instance.proposal_evidence()
-        seen_candidates: set[tuple[str, str]] = set()
-        for proposal_id, candidate_digest, evaluated_tree_oid in open_rows:
-            if candidate_digest is None or evaluated_tree_oid is None:
-                return None
-            digest_str = str(candidate_digest)
-            tree_oid_str = str(evaluated_tree_oid)
-            dedupe_key = (digest_str, tree_oid_str)
-            if dedupe_key in seen_candidates:
-                continue
-            seen_candidates.add(dedupe_key)
-            provider_paths, pinner_paths = _open_proposal_provider_and_pinner_paths(
-                evidence, digest_str
-            )
-            if not provider_paths and not pinner_paths:
-                continue
-            needed_paths = tuple(dict.fromkeys((*provider_paths, *pinner_paths)))
+                incomplete_refs = pconn.execute(
+                    "SELECT 1 FROM proposal_provider_refs WHERE ref_kind='incomplete' LIMIT 1"
+                ).fetchone()
+                if incomplete_refs is not None:
+                    return None
+                matched_rows: list[tuple[Any, Any, Any]] = []
+                if not bounded:
+                    matched_rows.extend(
+                        pconn.execute(
+                            "SELECT DISTINCT r.proposal_id, p.evaluated_tree_oid, r.provider_path "
+                            "FROM proposal_provider_refs r "
+                            "JOIN proposals p ON p.proposal_id=r.proposal_id "
+                            "WHERE r.ref_kind='build'"
+                        ).fetchall()
+                    )
+                else:
+                    if wanted_builds:
+                        build_marks = ",".join("?" for _ in wanted_builds)
+                        matched_rows.extend(
+                            pconn.execute(
+                                "SELECT r.proposal_id, p.evaluated_tree_oid, r.provider_path "
+                                "FROM proposal_provider_refs r "
+                                "JOIN proposals p ON p.proposal_id=r.proposal_id "
+                                f"WHERE r.ref_kind='build' AND r.ref_key IN ({build_marks})",
+                                wanted_builds,
+                            ).fetchall()
+                        )
+                    if wanted_locks:
+                        lock_marks = ",".join("?" for _ in wanted_locks)
+                        matched_rows.extend(
+                            pconn.execute(
+                                "SELECT r.proposal_id, p.evaluated_tree_oid, r.provider_path "
+                                "FROM proposal_provider_refs r "
+                                "JOIN proposals p ON p.proposal_id=r.proposal_id "
+                                f"WHERE r.ref_kind='lock' AND r.ref_key IN ({lock_marks})",
+                                wanted_locks,
+                            ).fetchall()
+                        )
+                for proposal_id, evaluated_tree_oid, provider_member_path in matched_rows:
+                    if evaluated_tree_oid is None:
+                        return None
+                    proposal_provider_paths.setdefault(
+                        (str(proposal_id), str(evaluated_tree_oid)), set()
+                    ).add(str(provider_member_path))
+        for (proposal_id_str, tree_oid_str), member_paths in proposal_provider_paths.items():
             proposal_blobs = instance.proposal_blobs(
-                tree_oid_str, needed_paths, proposal_id=str(proposal_id)
+                tree_oid_str,
+                tuple(sorted(member_paths)),
+                proposal_id=proposal_id_str,
             )
-            seen_provider_paths = set(provider_paths)
-            for path in provider_paths:
+            for path in sorted(member_paths):
                 raw_blob = proposal_blobs.get(path)
-                if raw_blob is not None:
-                    _record_provider_refs(parse_provider(raw_blob, path=path), refs)
-            if pinner_paths:
-                pinned_paths = (
-                    _open_proposal_pinned_provider_paths(
-                        {path: proposal_blobs.get(path) for path in pinner_paths}
-                    )
-                    - seen_provider_paths
-                )
-                if pinned_paths:
-                    extra_blobs = instance.proposal_blobs(
-                        tree_oid_str,
-                        tuple(sorted(pinned_paths)),
-                        proposal_id=str(proposal_id),
-                    )
-                    for path, raw_blob in extra_blobs.items():
-                        if raw_blob is not None:
-                            _record_provider_refs(parse_provider(raw_blob, path=path), refs)
+                if raw_blob is None:
+                    return None
+                _record_provider_refs(parse_provider(raw_blob, path=path), refs)
     except Exception:
         return None
     return refs
@@ -2208,6 +2137,8 @@ def _sweep_instance_installations(
     exclude_dirs: Collection[Path] = (),
     now: float | None = None,
     unprepared_grace_seconds: float = _UNPREPARED_INSTALLATION_GRACE_SECONDS,
+    recheck_referenced: Callable[[Mapping[str, Any]], bool] | None = None,
+    recheck_unprepared: Callable[[], bool] | None = None,
 ) -> tuple[tuple[Path, ...], int, int, tuple[str, ...]]:
     """Remove unreferenced ``exhaust/provider-installations/<id>`` directories."""
 
@@ -2314,6 +2245,9 @@ def _sweep_instance_installations(
                 if age < unprepared_grace_seconds:
                     kept += 1
                     continue
+                if recheck_unprepared is not None and recheck_unprepared():
+                    kept += 1
+                    continue
                 size = directory_size_bytes(entry)
                 shutil.rmtree(entry)
                 reclaimed += size
@@ -2341,10 +2275,20 @@ def _sweep_instance_installations(
             if _installation_is_referenced(saved, refs):
                 kept += 1
                 continue
-            entry_locks = _installation_lock_hashes(saved)
-            size = directory_size_bytes(entry)
-            shutil.rmtree(entry)
-            _remove_installation_index(install_root, entry.name, saved)
+            # Synchronize final revalidation and removal with pin publication and
+            # acceptance via the instance activation lock so a newly admitted or
+            # activated proposal pinning this build can never race rmtree.
+            with instance.accepted_head_held() as head_oid:
+                if instance.accepted_coordinate().git_oid != head_oid:
+                    kept += 1
+                    continue
+                if recheck_referenced is not None and recheck_referenced(saved):
+                    kept += 1
+                    continue
+                entry_locks = _installation_lock_hashes(saved)
+                size = directory_size_bytes(entry)
+                shutil.rmtree(entry)
+                _remove_installation_index(install_root, entry.name, saved)
             reclaimed += size
             removed.append(entry)
             removed_locks.extend(entry_locks)
@@ -2408,6 +2352,29 @@ def service_gc_provider_custody(
     if instance_refs is None:
         return ProviderCustodyGcReport(skipped_reason="instance_inspection_failed")
 
+    def _recheck_install_referenced(saved: Mapping[str, Any]) -> bool:
+        if _has_active_provider_leases(operator):
+            return True
+        entry_locks = _installation_lock_hashes(saved)
+        entry_builds: list[str] = []
+        provider_doc = saved.get("provider")
+        if isinstance(provider_doc, Mapping):
+            identity = provider_doc.get("identity")
+            if isinstance(identity, Mapping):
+                name = identity.get("name")
+                if isinstance(name, str) and name:
+                    entry_builds.append(name)
+        if not entry_builds and not entry_locks:
+            return True
+        fresh_refs = _collect_instance_provider_refs(
+            instance,
+            candidate_build_names=tuple(entry_builds) if entry_builds else None,
+            candidate_lock_hashes=entry_locks if entry_locks else None,
+        )
+        if fresh_refs is None:
+            return True
+        return _installation_is_referenced(saved, fresh_refs)
+
     removed_installs, kept_installs, install_bytes, removed_install_locks = (
         _sweep_instance_installations(
             instance,
@@ -2417,6 +2384,8 @@ def service_gc_provider_custody(
             candidate_build_names=candidate_build_names,
             exclude_dirs=exclude_installation_dirs,
             unprepared_grace_seconds=unprepared_grace_seconds,
+            recheck_referenced=_recheck_install_referenced,
+            recheck_unprepared=lambda: _has_active_provider_leases(operator),
         )
     )
 

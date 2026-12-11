@@ -430,10 +430,17 @@ class LocalJournalBackend:
         bodies: Any,
         access: Any,
         retry: bool = False,
+        expand: bool = True,
     ) -> tuple[tuple[StoredProcedureJournalRecordV1, ...], bool]:
         """Read only the run's records a citation of these locators reads (and whether any wait)."""
         return self.index.located_records(
-            stream, run_id=run_id, locators=locators, bodies=bodies, access=access, retry=retry
+            stream,
+            run_id=run_id,
+            locators=locators,
+            bodies=bodies,
+            access=access,
+            retry=retry,
+            expand=expand,
         )
 
     def _records(

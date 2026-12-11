@@ -481,6 +481,8 @@ class JournalProducerReceiptResolver:
         # request digest, and a read by its run, occurrence and the provider
         # input it handed the invocation.
         derived_requests: dict[tuple[str, str], ProcedureDerivedSourceRequest | None] = {}
+        unavailable_derived_requests: set[tuple[str, str]] = set()
+        unavailable_derived_runs: set[tuple[str, str]] = set()
         source_reads: dict[tuple[str, str, str], SourceReadReceipt | SourceReadManifest | None] = {}
         unavailable_source_reads: set[tuple[str, str, str]] = set()
         for stored in records:
@@ -504,14 +506,19 @@ class JournalProducerReceiptResolver:
                         used.append(cited_static)
                     payload = join_admission_bound_read(payload, self._bodies, access=self._access)
                 elif record.event_kind == "source_request_derived":
+                    derived_header = payload if isinstance(payload, dict) else None
                     cited = (
-                        payload.get("request_body_digest") if isinstance(payload, dict) else None
+                        derived_header.get("request_body_digest")
+                        if isinstance(derived_header, dict)
+                        else None
                     )
                     if isinstance(cited, str):
                         used.append(cited)
                     payload = join_derived_source_request_read(
                         payload, self._bodies, access=self._access
                     )
+                else:
+                    derived_header = None
                 if isinstance(payload, UnavailablePayload):
                     if (
                         record.event_kind == "admission_bound"
@@ -519,6 +526,38 @@ class JournalProducerReceiptResolver:
                         and record.admission_binding_digest is not None
                     ):
                         unavailable_admissions.add((record.run_id, record.admission_binding_digest))
+                    elif (
+                        record.event_kind == "source_request_derived" and record.run_id is not None
+                    ):
+                        req_run_id = (
+                            derived_header.get("run_id")
+                            if isinstance(derived_header, dict)
+                            else None
+                        )
+                        req_digest = (
+                            derived_header.get("request_digest")
+                            if isinstance(derived_header, dict)
+                            else None
+                        )
+                        req_binding = (
+                            derived_header.get("admission_binding_digest")
+                            if isinstance(derived_header, dict)
+                            else None
+                        )
+                        if (
+                            isinstance(req_run_id, str)
+                            and isinstance(req_digest, str)
+                            and req_run_id == record.run_id
+                            and (
+                                record.admission_binding_digest is None
+                                or req_binding == record.admission_binding_digest
+                            )
+                        ):
+                            unavailable_derived_requests.add((req_run_id, req_digest))
+                        elif record.admission_binding_digest is not None:
+                            unavailable_derived_runs.add(
+                                (record.run_id, record.admission_binding_digest)
+                            )
                     self._note(
                         record_digest=stored.record_digest,
                         event_kind=record.event_kind,
@@ -601,9 +640,28 @@ class JournalProducerReceiptResolver:
                             or record.admission_binding_digest != manifest.admission_binding_digest
                         ):
                             raise ValueError("Source-read journal coordinates do not correspond")
+                        read_key = (
+                            manifest.run_id,
+                            manifest.occurrence_path,
+                            manifest.provider_input_digest,
+                        )
                         resolved_derived = derived_requests.get(
                             (manifest.run_id, manifest.derived_request_digest)
                         )
+                        if resolved_derived is None and (
+                            (manifest.run_id, manifest.derived_request_digest)
+                            in unavailable_derived_requests
+                            or (manifest.run_id, manifest.admission_binding_digest)
+                            in unavailable_derived_runs
+                        ):
+                            unavailable_source_reads.add(read_key)
+                            self._note(
+                                record_digest=stored.record_digest,
+                                event_kind=record.event_kind,
+                                candidate_digest=None,
+                                message="derived source request unavailable",
+                            )
+                            continue
                         if (
                             resolved_derived is None
                             or resolved_derived.occurrence_path != manifest.occurrence_path
@@ -624,11 +682,6 @@ class JournalProducerReceiptResolver:
                             raise ValueError(
                                 "Source-read manifest differs from its derived Source request"
                             )
-                        read_key = (
-                            manifest.run_id,
-                            manifest.occurrence_path,
-                            manifest.provider_input_digest,
-                        )
                         if not self._bodies.verify(manifest.entries_digest):
                             unavailable_source_reads.add(read_key)
                             self._note(
@@ -664,9 +717,28 @@ class JournalProducerReceiptResolver:
                             or record.admission_binding_digest != receipt.admission_binding_digest
                         ):
                             raise ValueError("Source-read journal coordinates do not correspond")
+                        read_key = (
+                            receipt.run_id,
+                            receipt.occurrence_path,
+                            receipt.provider_input_digest,
+                        )
                         resolved_derived = derived_requests.get(
                             (receipt.run_id, receipt.derived_request_digest)
                         )
+                        if resolved_derived is None and (
+                            (receipt.run_id, receipt.derived_request_digest)
+                            in unavailable_derived_requests
+                            or (receipt.run_id, receipt.admission_binding_digest)
+                            in unavailable_derived_runs
+                        ):
+                            unavailable_source_reads.add(read_key)
+                            self._note(
+                                record_digest=stored.record_digest,
+                                event_kind=record.event_kind,
+                                candidate_digest=None,
+                                message="derived source request unavailable",
+                            )
+                            continue
                         if (
                             resolved_derived is None
                             or resolved_derived.occurrence_path != receipt.occurrence_path
@@ -691,11 +763,6 @@ class JournalProducerReceiptResolver:
                             raise ValueError(
                                 "Source-read receipt differs from its derived Source request"
                             )
-                        read_key = (
-                            receipt.run_id,
-                            receipt.occurrence_path,
-                            receipt.provider_input_digest,
-                        )
                         source_reads[read_key] = None if read_key in source_reads else receipt
                 except (
                     KeyError,
@@ -774,7 +841,7 @@ class JournalProducerReceiptResolver:
                             record_digest=stored.record_digest,
                             event_kind=record.event_kind,
                             candidate_digest=None,
-                            message="source-read manifest entries unavailable",
+                            message="source-read prerequisite unavailable",
                         )
                         continue
                     if is_workspace_file_signature(provider_receipt.operation_signature_digest) != (

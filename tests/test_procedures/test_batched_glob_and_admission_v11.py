@@ -963,3 +963,181 @@ def test_run_evidence_preserves_reused_single_file_capture_path_across_reruns(
         assert len(ev.captures) == 1
         assert ev.captures[0].digest == digests[0]
         assert ev.captures[0].path == "data/osv-advisory.json"
+
+
+def test_missing_derived_glob_request_body_degrades_producer_receipt_without_malformed(
+    tmp_path: Path,
+) -> None:
+    """Astra R4 P2 #1: deleting only a derived glob request's split ``request_body_digest``
+    leaves the intact completion unavailable (returns None) with zero
+    ``producer_receipt_malformed_candidate`` notes."""
+
+    import json
+
+    from cruxible_core.exhaust.producer_receipts import journal_producer_receipt_resolver
+
+    instance, root = _glob_world(tmp_path, glob="pkg/*.txt", max_files=10)
+    (root / "pkg").mkdir()
+    (root / "pkg" / "a.txt").write_bytes(b"alpha\n")
+
+    state = _run_glob_line(instance, root, minutes=0)
+    assert state.status == "succeeded" and state.run_id is not None
+    assert isinstance(state.result, dict)
+    (cap_digest,) = state.result["documents"]
+
+    bodies = instance.body_store()
+    access = BodyAccessContext(principal_id="test-derived-loss", can_read_body=True)
+    journal, _ = _journal(instance)
+    stream = _stream(instance)
+    derived_recs = journal.select_records(
+        stream, run_id=state.run_id, event_kind="source_request_derived"
+    )
+    assert len(derived_recs) == 1
+    derived_raw = json.loads(bodies.read(derived_recs[0].record.payload_digest, access=access))[
+        "payload"
+    ]
+    req_body_digest = derived_raw["request_body_digest"]
+    assert isinstance(req_body_digest, str) and req_body_digest.startswith("sha256:")
+
+    # Remove ONLY request_body_digest, leaving admission, source_read, manifest entries,
+    # and provider_invocation_completed completely intact.
+    body_path = bodies._path(req_body_digest)  # noqa: SLF001
+    assert body_path.is_file()
+    body_path.unlink()
+    bodies._durable.discard(req_body_digest)  # noqa: SLF001
+    assert not bodies.verify(req_body_digest)
+
+    env = parse_capture_envelope(bodies.read(cap_digest, access=access))
+    assert env.production_evidence is not None
+    receipt_digest = env.production_evidence.invocation_receipt_digest
+
+    resolver = journal_producer_receipt_resolver(
+        journal=journal,
+        instance_id=instance.descriptor.instance_id,
+        bodies=bodies,
+    )
+    assert resolver.producer_receipt(receipt_digest, run_id=state.run_id) is None
+    assert not any(note.code == "producer_receipt_malformed_candidate" for note in resolver.notes)
+
+
+def test_run_evidence_reused_single_file_capture_reads_only_matching_source_read_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra R4 P2 #2: resolving a reused single-file Capture's path uses the exact
+    ``source_read:<digest>`` locator and reads only that 1 source_read payload instead of
+    scanning every source_read record in the producing run."""
+
+    from cruxible_client.contracts.authoring.inputs import LineInput
+    from cruxible_core.service.discovery import runs as runs_mod
+    from tests.support.operation_world import author, author_procedure
+    from tests.support.procedures import procedure_limits, procedure_spec
+
+    instance = _world(tmp_path)
+    root = tmp_path / "workspace"
+    (root / "data").mkdir(parents=True)
+    n_files = 12
+    for i in range(n_files):
+        (root / "data" / f"item-{i:02d}.json").write_bytes(f'{{"id": {i}}}\n'.encode())
+
+    steps = [
+        {
+            "call": f"doc_{i}",
+            "captures": {"capture": KIND},
+            "slot": "read",
+            "input": {
+                "logical_source": "commerce.production.orders",
+                "relative_path": f"data/item-{i:02d}.json",
+            },
+        }
+        for i in range(n_files)
+    ]
+    author_procedure(
+        instance,
+        procedure_spec(
+            reference_text=True,
+            procedure="test.read.many.single",
+            input={},
+            output={"documents": f"list<capture<{KIND}>>{{max_items: {n_files}}}"},
+            slots={"read": {"capability": "workspace.file@1"}},
+            steps=steps,
+            returns={"fields": {"documents": [f"$steps.doc_{i}.capture" for i in range(n_files)]}},
+            hard_caps=procedure_limits(provider_calls=n_files + 5, capture_bytes=65_536),
+        ),
+    )
+    author(
+        instance,
+        LineInput.model_validate(
+            {
+                "kind": "line",
+                "name": "test.many-single",
+                "procedure_name": "test.read.many.single",
+                "bindings": {},
+                "acquisition": {},
+                "findings": {},
+                "parameters": {},
+            }
+        ),
+        name="line-test.many-single",
+    )
+    # Producing run writes 12 distinct single-file source_read records; unchanged rerun
+    # reuses all 12 Captures without writing any source_read records of its own.
+    prod_run = _run_glob_line(instance, root, line="test.many-single", minutes=0)
+    assert prod_run.status == "succeeded" and prod_run.run_id is not None
+    reuse_run = _run_glob_line(instance, root, line="test.many-single", minutes=5)
+    assert reuse_run.status == "succeeded" and reuse_run.run_id is not None
+    assert isinstance(prod_run.result, dict) and isinstance(reuse_run.result, dict)
+    reused_digests = prod_run.result["documents"]
+    assert reuse_run.result["documents"] == reused_digests
+
+    journal, _ = _journal(instance)
+    stream = _stream(instance)
+    prod_sr_digests = {
+        rec.record.payload_digest
+        for rec in journal.select_records(stream, run_id=prod_run.run_id, event_kind="source_read")
+    }
+    assert len(prod_sr_digests) == n_files
+
+    # Withhold 11 of the 12 Captures so procedure_run_evidence resolves ONLY item-05.json's
+    # reused Capture (whose producing run is prod_run); it must read strictly 1 source_read
+    # payload from prod_run (not all 12).
+    target_digest = reused_digests[5]
+    target_env = parse_capture_envelope(
+        instance.body_store().read(
+            target_digest,
+            access=BodyAccessContext(principal_id="test-check", can_read_body=True),
+        )
+    )
+    assert target_env.run_coordinate.run_id == prod_run.run_id
+    withheld_others = {d for d in reused_digests if d != target_digest}
+
+    class _SingleReadableResolver:
+        def withheld(self, digests: Any, _reader: Any) -> tuple[set[str], Any]:
+            return {d for d in digests if d in withheld_others}, None
+
+    from cruxible_core.service.evidence import body_access
+
+    monkeypatch.setattr(
+        body_access,
+        "capture_access_resolver",
+        lambda _inst, _coord: _SingleReadableResolver(),
+    )
+
+    read_sr_digests: list[str] = []
+    real_run_payload = runs_mod.run_payload
+
+    def _spy_run_payload(inst: Any, digest: str) -> Any:
+        if digest in prod_sr_digests:
+            read_sr_digests.append(digest)
+        return real_run_payload(inst, digest)
+
+    monkeypatch.setattr(runs_mod, "run_payload", _spy_run_payload)
+    ev = runs_mod.procedure_run_evidence(
+        instance,
+        instance.accepted_coordinate(),
+        reuse_run.run_id,
+        access=BodyAccessContext(principal_id="reader", can_read_body=True),
+    )
+    by_digest = {row.digest: row for row in ev.captures}
+    assert by_digest[target_digest].path == "data/item-05.json"
+    # Strictly 1 source_read payload from prod_run was read (not all 12!).
+    assert len(read_sr_digests) == 1

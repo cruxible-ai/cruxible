@@ -217,7 +217,13 @@ def _schema_rows(connection: sqlite3.Connection) -> list[tuple[object, ...]]:
         if not (
             row[0] in {"table", "index"}
             and row[2]
-            in {"proposals", "proposal_progress", "proposal_subjects", "proposal_readmissions"}
+            in {
+                "proposals",
+                "proposal_progress",
+                "proposal_subjects",
+                "proposal_provider_refs",
+                "proposal_readmissions",
+            }
         )
     ]
 

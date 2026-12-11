@@ -43,7 +43,7 @@ CREATE TABLE provider_retained_locks (
  reason TEXT NOT NULL CHECK(reason IN ('head','pin')),
  provider_name TEXT NOT NULL, path TEXT NOT NULL,
  PRIMARY KEY(lock_sha256,target_identity,reason)
-) STRICT, WITHOUT ROWID;
+) STRICT;
 CREATE INDEX provider_retained_locks_by_name ON provider_retained_locks(provider_name,reason,lock_sha256,target_identity);
 CREATE INDEX provider_retained_locks_by_target ON provider_retained_locks(target_identity,reason,lock_sha256);
 """
@@ -245,7 +245,30 @@ def refresh_provider_heads(
             [*(name for _path, name, _identity, _domain in providers), *removed_provider_names]
         )
     )
-    # Indexed top-two lookups per changed name, regardless of retained build count.
+    # Remove head rows for provider names with zero remaining provider records
+    # (matching cold reconstruction), while keeping (name, NULL, 0) when all
+    # surviving builds are retired. EXISTS stops at the first index entry per name.
+    surviving_names: list[str] = []
+    if names:
+        surviving = {
+            str(row[0])
+            for row in execute_values(
+                connection,
+                "WITH changed(provider_name) AS (VALUES {}) "
+                "SELECT provider_name FROM changed "
+                "WHERE EXISTS (SELECT 1 FROM providers p WHERE p.provider_name=changed.provider_name)",
+                [(name,) for name in names],
+            )
+        }
+        vanished = [name for name in names if name not in surviving]
+        if vanished:
+            execute_in(
+                connection,
+                "DELETE FROM provider_heads WHERE provider_name IN ({})",
+                vanished,
+            )
+        surviving_names = [name for name in names if name in surviving]
+    # Indexed top-two lookups per surviving changed name, regardless of retained build count.
     heads = execute_values(
         connection,
         "WITH changed(provider_name) AS (VALUES {}), selected AS ("
@@ -257,7 +280,7 @@ def refresh_provider_heads(
         "(SELECT registration_sequence FROM providers p WHERE p.provider_name=changed.provider_name "
         "AND lifecycle='live' ORDER BY registration_sequence DESC,identity LIMIT 1 OFFSET 1) AS second "
         "FROM changed) SELECT provider_name,identity,coalesce(first=second,0) FROM selected",
-        [(name,) for name in names],
+        [(name,) for name in surviving_names],
     )
     insert_rows(
         connection,

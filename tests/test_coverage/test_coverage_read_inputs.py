@@ -325,8 +325,8 @@ def test_scoped_coverage_rows_scales_linearly_across_many_digests_on_one_source(
                 ("Claim", claim_id, use_key, cap_digest, "independent", "evidence"),
             )
             conn.execute(
-                "INSERT OR IGNORE INTO claim_exact_bytes_captures VALUES (?)",
-                (cap_digest,),
+                "INSERT OR IGNORE INTO claim_cited_captures VALUES (?,?,?,?)",
+                (cap_digest, "src.hot", content_digest, "exact_bytes"),
             )
 
         # Also add unrelated sources to prove scoped query ignores them completely.
@@ -390,8 +390,8 @@ def test_scoped_coverage_rows_scales_linearly_across_many_digests_on_one_source(
                 ("Claim", u_clm, u_use_key, u_cap, "independent", "evidence"),
             )
             conn.execute(
-                "INSERT OR IGNORE INTO claim_exact_bytes_captures VALUES (?)",
-                (u_cap,),
+                "INSERT OR IGNORE INTO claim_cited_captures VALUES (?,?,?,?)",
+                (u_cap, f"src.unrelated.{u_idx}", u_dig, "exact_bytes"),
             )
 
         captures_queries = 0
@@ -404,7 +404,7 @@ def test_scoped_coverage_rows_scales_linearly_across_many_digests_on_one_source(
             ) -> tuple[dict[str, object], ...]:
                 nonlocal captures_queries, total_queries
                 total_queries += 1
-                if "FROM captures " in sql:
+                if "FROM claim_cited_captures cc " in sql:
                     captures_queries += 1
                 return super()._rows(sql, params)
 
@@ -444,7 +444,7 @@ def test_scoped_coverage_rows_scales_linearly_across_many_digests_on_one_source(
     cap_q_10, tot_q_10, vm_10, count_10 = _measure_groups(10)
     cap_q_100, tot_q_100, vm_100, count_100 = _measure_groups(100)
     assert count_10 == 10 and count_100 == 100
-    # Captures (one batched fetch), claim_exact_bytes_captures omission probe,
+    # Claim-cited captures (one batched fetch), claim_cited_captures omission probe,
     # and citation_uses stay O(1) in query count regardless of group count.
     assert cap_q_10 == 1 and cap_q_100 == 1
     assert tot_q_10 == 3 and tot_q_100 == 3
@@ -598,3 +598,209 @@ def test_service_resolve_hashes_index_and_overlay_once(
     )
     assert result.spans
     assert calls == {"index": 1, "overlay": 1}
+
+
+def test_scoped_coverage_ignores_attestation_only_captures_on_observed_source() -> None:
+    """Astra R4 P1 #3: attestation-only Captures on the observed source itself and matching
+    its commitment digest never inflate scoped coverage (driven by claim_cited_captures)."""
+
+    import sqlite3
+
+    from cruxible_core.indexes.evidence.citation_coverage import CitationAccess, coverage_rows
+    from cruxible_core.indexes.evidence.citation_sql import SCHEMA_SQL, CitationReader
+
+    obs_source = "src.observed"
+    obs_commitment = "sha256:" + "9" * 64
+
+    def _measure(n_attestations: int) -> int:
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(
+            "CREATE TABLE claims (identity TEXT PRIMARY KEY, path TEXT NOT NULL, "
+            "lifecycle TEXT NOT NULL) STRICT;\n" + SCHEMA_SQL
+        )
+        contract_digest = "sha256:" + "c" * 64
+        for i in range(n_attestations):
+            ref = f"sha256:{i + 5000:064x}"
+            cap = f"sha256:{i + 25000:064x}"
+            att = f"sha256:{i + 45000:064x}"
+            conn.execute(
+                "INSERT INTO source_references VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    ref,
+                    "external",
+                    obs_source,
+                    None,
+                    "content",
+                    None,
+                    "lines",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "replayable",
+                    None,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO captures VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    cap,
+                    contract_digest,
+                    obs_commitment,
+                    "16",
+                    obs_source,
+                    ref,
+                    "Principal:owner",
+                    1_700_000_000_000_000 + i,
+                    "exact_bytes",
+                    obs_commitment,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO citation_uses VALUES ('attestation',?,?,?,NULL,NULL)",
+                (att, cap, cap),
+            )
+
+        vm = 0
+
+        def _tick() -> int:
+            nonlocal vm
+            vm += 1
+            return 0
+
+        conn.set_progress_handler(_tick, 1)
+        reader = CitationReader(conn, exact_source=lambda _p: b"")
+        at = AcceptedCoordinate(
+            git_oid="a" * 40,
+            semantic_root="sha256:" + "1" * 64,
+            generation_root="sha256:" + "2" * 64,
+            compiler_digest="sha256:" + "3" * 64,
+        )
+        access = CitationAccess(
+            restricted=lambda _digests: set(),
+            self_asserted=lambda _cd: False,
+            withhold=False,
+        )
+        idx, _envs = coverage_rows(
+            reader,
+            bodies=None,  # type: ignore[arg-type]
+            at=at,
+            version=2,
+            access=access,
+            only_logical_sources=(LogicalSourceIdentity(plane="external", identity=obs_source),),
+            only_content_digests=(obs_commitment,),
+        )
+        conn.set_progress_handler(None, 0)
+        conn.close()
+        assert idx.citations == ()
+        assert idx.truncated is False
+        return vm
+
+    vm_10 = _measure(10)
+    vm_1000 = _measure(1_000)
+    assert vm_10 > 0
+    assert vm_1000 <= vm_10 * 2 + 50, (vm_10, vm_1000)
+
+
+def test_mvcc_head_views_skip_retired_rows_for_scoped_coverage_and_retained_locks() -> None:
+    """Astra R4 P1 #2: claim_cited_captures and provider_retained_locks use live-only MVCC
+    indexes so head-view lookups stay O(1) across 10 vs 1,000 retired MVCC rows."""
+
+    import sqlite3
+
+    from cruxible_core.indexes.evidence.citation_coverage import CitationAccess, coverage_rows
+    from cruxible_core.indexes.evidence.citation_sql import CitationReader
+    from cruxible_core.indexes.mvcc import (
+        _seed_stat1,
+        mvcc_complete_schema_sql,
+        mvcc_schema_specs,
+        rewrite_mvcc_read_sql,
+    )
+
+    obs_source = "src.mvcc.obs"
+    obs_commitment = "sha256:" + "7" * 64
+    target_lock = "sha256:" + "8" * 64
+
+    class _MvccReader(CitationReader):
+        def _rows(self, sql: str, values: tuple[object, ...] = ()) -> tuple[dict[str, object], ...]:
+            return super()._rows(rewrite_mvcc_read_sql(sql), values)
+
+    def _measure_mvcc(n_retired: int) -> tuple[int, int]:
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(mvcc_complete_schema_sql())
+        _seed_stat1(conn)
+        specs, _, _, _ = mvcc_schema_specs()
+        for spec in specs:
+            conn.execute(spec.head_view_sql())
+        for i in range(n_retired):
+            conn.execute(
+                "INSERT INTO _mvcc_claim_cited_captures("
+                "since_gen,until_gen,capture_digest,logical_source_id,"
+                "evidence_commitment_digest,commitment_digest_kind"
+                ") VALUES (0, 1, ?, ?, ?, ?)",
+                (f"sha256:{i:064x}", obs_source, obs_commitment, "exact_bytes"),
+            )
+            conn.execute(
+                "INSERT INTO _mvcc_provider_retained_locks("
+                "since_gen,until_gen,lock_sha256,target_identity,reason,provider_name,path"
+                ") VALUES (0, 1, ?, ?, 'head', 'p', ?)",
+                (target_lock, f"Provider:p/b{i}", f"providers/p/b{i}.json"),
+            )
+
+        vm = 0
+
+        def _tick() -> int:
+            nonlocal vm
+            vm += 1
+            return 0
+
+        reader = _MvccReader(conn, exact_source=lambda _p: b"")
+        at = AcceptedCoordinate(
+            git_oid="a" * 40,
+            semantic_root="sha256:" + "1" * 64,
+            generation_root="sha256:" + "2" * 64,
+            compiler_digest="sha256:" + "3" * 64,
+        )
+        access = CitationAccess(
+            restricted=lambda _digests: set(),
+            self_asserted=lambda _cd: False,
+            withhold=False,
+        )
+        conn.set_progress_handler(_tick, 1)
+        idx, _envs = coverage_rows(
+            reader,
+            bodies=None,  # type: ignore[arg-type]
+            at=at,
+            version=2,
+            access=access,
+            only_logical_sources=(LogicalSourceIdentity(plane="external", identity=obs_source),),
+            only_content_digests=(obs_commitment,),
+        )
+        cov_vm = vm
+        assert idx.citations == ()
+        assert idx.truncated is False
+
+        vm = 0
+        lock_rows = conn.execute(
+            rewrite_mvcc_read_sql(
+                "SELECT DISTINCT path FROM main.provider_retained_locks WHERE lock_sha256 IN (?)"
+            ),
+            (target_lock,),
+        ).fetchall()
+        lock_vm = vm
+        assert lock_rows == []
+        conn.set_progress_handler(None, 0)
+        conn.close()
+        return cov_vm, lock_vm
+
+    cov_10, lock_10 = _measure_mvcc(10)
+    cov_1000, lock_1000 = _measure_mvcc(1_000)
+    assert cov_10 > 0 and lock_10 > 0
+    assert cov_1000 <= cov_10 * 2 + 50, (cov_10, cov_1000)
+    assert lock_1000 <= lock_10 * 2 + 50, (lock_10, lock_1000)
