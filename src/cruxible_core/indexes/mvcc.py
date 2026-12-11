@@ -644,7 +644,7 @@ _SYNTHETIC_STAT1: tuple[tuple[str, str, str], ...] = (
     ("_mvcc_captures", "_mvcc_captures_by_commitment", "4000 4 1"),
     ("_mvcc_captures", "_mvcc_captures_by_observed_content", "4000 4 1"),
     ("_mvcc_captures", "_mvcc_captures_by_source_ref", "4000 4 1"),
-    ("_mvcc_captures", "_mvcc_captures_by_exact_bytes", "4000 1"),
+    ("_mvcc_claim_exact_bytes_captures", "_mvcc_claim_exact_bytes_captures", "4000 1"),
     ("_mvcc_source_references", "_mvcc_source_references_live", "1000 1"),
     ("_mvcc_source_references", "_mvcc_source_spans_by_version", "1000 4 1 1 1"),
     ("_mvcc_source_references", "_mvcc_source_references_by_cas_digest", "1000 2 1"),
@@ -695,6 +695,9 @@ _SYNTHETIC_STAT1: tuple[tuple[str, str, str], ...] = (
     ("_mvcc_provider_pinners", "_mvcc_provider_pinners_live", "200 2 1"),
     ("_mvcc_provider_pinners", "_mvcc_provider_pinners_by_name", "200 4 2 1"),
     ("_mvcc_provider_pinners", "_mvcc_provider_pinners_by_target", "200 2 1"),
+    ("_mvcc_provider_retained_locks", "_mvcc_provider_retained_locks", "200 2 1 1"),
+    ("_mvcc_provider_retained_locks", "_mvcc_provider_retained_locks_by_name", "200 4 2 1 1"),
+    ("_mvcc_provider_retained_locks", "_mvcc_provider_retained_locks_by_target", "200 2 1 1"),
     ("_mvcc_members", "_mvcc_members_live", "12000 1"),
     ("_mvcc_members", "_mvcc_members_retired", "500 20"),
 )

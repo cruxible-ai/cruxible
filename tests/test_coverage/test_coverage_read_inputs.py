@@ -324,6 +324,10 @@ def test_scoped_coverage_rows_scales_linearly_across_many_digests_on_one_source(
                 "INSERT INTO citation_uses VALUES (?,?,?,?,?,?)",
                 ("Claim", claim_id, use_key, cap_digest, "independent", "evidence"),
             )
+            conn.execute(
+                "INSERT OR IGNORE INTO claim_exact_bytes_captures VALUES (?)",
+                (cap_digest,),
+            )
 
         # Also add unrelated sources to prove scoped query ignores them completely.
         for u_idx in range(group_count * 2):
@@ -385,6 +389,10 @@ def test_scoped_coverage_rows_scales_linearly_across_many_digests_on_one_source(
                 "INSERT INTO citation_uses VALUES (?,?,?,?,?,?)",
                 ("Claim", u_clm, u_use_key, u_cap, "independent", "evidence"),
             )
+            conn.execute(
+                "INSERT OR IGNORE INTO claim_exact_bytes_captures VALUES (?)",
+                (u_cap,),
+            )
 
         captures_queries = 0
         total_queries = 0
@@ -436,14 +444,120 @@ def test_scoped_coverage_rows_scales_linearly_across_many_digests_on_one_source(
     cap_q_10, tot_q_10, vm_10, count_10 = _measure_groups(10)
     cap_q_100, tot_q_100, vm_100, count_100 = _measure_groups(100)
     assert count_10 == 10 and count_100 == 100
-    # Captures (one batched fetch + one bounded omission probe) and citation_uses
-    # stay O(1) in query count regardless of group count.
-    assert cap_q_10 == 2 and cap_q_100 == 2
+    # Captures (one batched fetch), claim_exact_bytes_captures omission probe,
+    # and citation_uses stay O(1) in query count regardless of group count.
+    assert cap_q_10 == 1 and cap_q_100 == 1
     assert tot_q_10 == 3 and tot_q_100 == 3
     # 10x more digest groups must scale linearly in SQLite VM steps (ratio < 15x,
     # never the ~59x quadratic blowup from per-group rescans).
     assert vm_10 > 0
     assert vm_100 / vm_10 < 15.0, f"quadratic VM blowup: vm_10={vm_10}, vm_100={vm_100}"
+
+
+def test_scoped_coverage_omission_probe_does_not_scan_attestation_only_captures() -> None:
+    """Astra R3 P1 #1: attestation-only exact_bytes Captures never inflate the scoped
+    coverage omission probe (VM steps stay O(1) across 10 vs 1,000 attestation-only
+    Captures and truncated remains False)."""
+
+    import sqlite3
+
+    from cruxible_core.indexes.evidence.citation_coverage import CitationAccess, coverage_rows
+    from cruxible_core.indexes.evidence.citation_sql import SCHEMA_SQL, CitationReader
+
+    def _measure_attestations(n_attestations: int) -> int:
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(
+            "CREATE TABLE claims (identity TEXT PRIMARY KEY, path TEXT NOT NULL, "
+            "lifecycle TEXT NOT NULL) STRICT;\n" + SCHEMA_SQL
+        )
+        contract_digest = "sha256:" + "c" * 64
+        for i in range(n_attestations):
+            ref = f"sha256:{i + 1:064x}"
+            cap = f"sha256:{i + 10_001:064x}"
+            dig = f"sha256:{i + 20_001:064x}"
+            att = f"sha256:{i + 30_001:064x}"
+            conn.execute(
+                "INSERT INTO source_references VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    ref,
+                    "external",
+                    f"src.att.{i}",
+                    None,
+                    "content",
+                    None,
+                    "lines",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "replayable",
+                    None,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO captures VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    cap,
+                    contract_digest,
+                    dig,
+                    "16",
+                    f"src.att.{i}",
+                    ref,
+                    "Principal:owner",
+                    1_700_000_000_000_000 + i,
+                    "exact_bytes",
+                    dig,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO citation_uses VALUES ('attestation',?,?,?,NULL,NULL)",
+                (att, cap, cap),
+            )
+
+        vm = 0
+
+        def _tick() -> int:
+            nonlocal vm
+            vm += 1
+            return 0
+
+        conn.set_progress_handler(_tick, 1)
+        reader = CitationReader(conn, exact_source=lambda _p: b"")
+        at = AcceptedCoordinate(
+            git_oid="a" * 40,
+            semantic_root="sha256:" + "1" * 64,
+            generation_root="sha256:" + "2" * 64,
+            compiler_digest="sha256:" + "3" * 64,
+        )
+        access = CitationAccess(
+            restricted=lambda _digests: set(),
+            self_asserted=lambda _cd: False,
+            withhold=False,
+        )
+        idx, _envs = coverage_rows(
+            reader,
+            bodies=None,  # type: ignore[arg-type]
+            at=at,
+            version=2,
+            access=access,
+            only_logical_sources=(LogicalSourceIdentity(plane="external", identity="src.obs"),),
+        )
+        conn.set_progress_handler(None, 0)
+        conn.close()
+        assert idx.citations == ()
+        assert idx.truncated is False
+        return vm
+
+    vm_10 = _measure_attestations(10)
+    vm_1000 = _measure_attestations(1_000)
+    assert vm_10 > 0
+    assert vm_1000 <= vm_10 * 2 + 50, (vm_10, vm_1000)
 
 
 @pytest.mark.parametrize("only_observed_sources", [False, True])

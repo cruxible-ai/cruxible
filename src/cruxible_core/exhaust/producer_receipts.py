@@ -475,12 +475,14 @@ class JournalProducerReceiptResolver:
         """Re-check the receipt links within one partition's records, in order."""
 
         admissions: dict[tuple[str, str], ProcedureAdmissionBoundPayload] = {}
+        unavailable_admissions: set[tuple[str, str]] = set()
         # One occurrence may derive and read several Source requests (a glob read,
         # D-R41, reads one file each): a derived request is named by its run and
         # request digest, and a read by its run, occurrence and the provider
         # input it handed the invocation.
         derived_requests: dict[tuple[str, str], ProcedureDerivedSourceRequest | None] = {}
         source_reads: dict[tuple[str, str, str], SourceReadReceipt | SourceReadManifest | None] = {}
+        unavailable_source_reads: set[tuple[str, str, str]] = set()
         for stored in records:
             record = stored.record
             if record.event_kind not in _PROOF_EVENT_KINDS:
@@ -511,6 +513,12 @@ class JournalProducerReceiptResolver:
                         payload, self._bodies, access=self._access
                     )
                 if isinstance(payload, UnavailablePayload):
+                    if (
+                        record.event_kind == "admission_bound"
+                        and record.run_id is not None
+                        and record.admission_binding_digest is not None
+                    ):
+                        unavailable_admissions.add((record.run_id, record.admission_binding_digest))
                     self._note(
                         record_digest=stored.record_digest,
                         event_kind=record.event_kind,
@@ -616,6 +624,20 @@ class JournalProducerReceiptResolver:
                             raise ValueError(
                                 "Source-read manifest differs from its derived Source request"
                             )
+                        read_key = (
+                            manifest.run_id,
+                            manifest.occurrence_path,
+                            manifest.provider_input_digest,
+                        )
+                        if not self._bodies.verify(manifest.entries_digest):
+                            unavailable_source_reads.add(read_key)
+                            self._note(
+                                record_digest=stored.record_digest,
+                                event_kind=record.event_kind,
+                                candidate_digest=None,
+                                message="source-read manifest entries unavailable",
+                            )
+                            continue
                         entries_raw = self._bodies.read(
                             manifest.entries_digest, access=self._access
                         )
@@ -631,11 +653,6 @@ class JournalProducerReceiptResolver:
                             raise ValueError(
                                 "Source-read manifest summary disagrees with its entries body"
                             )
-                        read_key = (
-                            manifest.run_id,
-                            manifest.occurrence_path,
-                            manifest.provider_input_digest,
-                        )
                         source_reads[read_key] = None if read_key in source_reads else manifest
                     else:
                         receipt = SourceReadReceipt.model_validate(payload.get("receipt"))
@@ -708,6 +725,18 @@ class JournalProducerReceiptResolver:
                         else admissions.get((record.run_id, binding_digest))
                     )
                     if admitted is None or binding_digest is None:
+                        if (
+                            binding_digest is not None
+                            and record.run_id is not None
+                            and (record.run_id, binding_digest) in unavailable_admissions
+                        ):
+                            self._note(
+                                record_digest=stored.record_digest,
+                                event_kind=record.event_kind,
+                                candidate_digest=None,
+                                message="admission payload unavailable",
+                            )
+                            continue
                         raise ValueError("Provider completion has no exact admission")
                     admission = admitted.admission
                     plan = admitted.acquisition_plan
@@ -730,13 +759,24 @@ class JournalProducerReceiptResolver:
                         raise ValueError(
                             "Provider completion differs from its exact admitted occurrence"
                         )
-                    source_read = source_reads.get(
-                        (
-                            provider_receipt.run_id,
-                            provider_receipt.occurrence_path,
-                            provider_receipt.input_digest,
-                        )
+                    read_key = (
+                        provider_receipt.run_id,
+                        provider_receipt.occurrence_path,
+                        provider_receipt.input_digest,
                     )
+                    source_read = source_reads.get(read_key)
+                    if (
+                        is_workspace_file_signature(provider_receipt.operation_signature_digest)
+                        and source_read is None
+                        and read_key in unavailable_source_reads
+                    ):
+                        self._note(
+                            record_digest=stored.record_digest,
+                            event_kind=record.event_kind,
+                            candidate_digest=None,
+                            message="source-read manifest entries unavailable",
+                        )
+                        continue
                     if is_workspace_file_signature(provider_receipt.operation_signature_digest) != (
                         source_read is not None
                     ):
@@ -789,6 +829,18 @@ class JournalProducerReceiptResolver:
                         else admissions.get((record.run_id, binding_digest))
                     )
                     if admitted is None or binding_digest is None:
+                        if (
+                            binding_digest is not None
+                            and record.run_id is not None
+                            and (record.run_id, binding_digest) in unavailable_admissions
+                        ):
+                            self._note(
+                                record_digest=stored.record_digest,
+                                event_kind=record.event_kind,
+                                candidate_digest=None,
+                                message="admission payload unavailable",
+                            )
+                            continue
                         raise ValueError("Capture terminal has no exact admission")
                     admission = admitted.admission
                     terminal = TerminalEgressReceiptV2.model_validate(payload.get("receipt"))

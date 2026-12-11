@@ -553,7 +553,86 @@ def test_batched_glob_manifest_verification_reads_entries_once_and_invalidates_o
             producer_receipt_resolver=cold_resolver,
             require_production_proof=True,
         )
+
+    # Astra R3 P1 #3: virtual-length commitments AND authorized erasures still
+    # verify the manifest entries body independently of file-byte reads and
+    # fail closed when entries_digest is missing (both cold and warm).
+    class _VirtualStore(_CountingStore):
+        def virtual_byte_length(self, digest: str) -> int | None:
+            if digest == envelopes[0].commitment.digest:
+                return envelopes[0].commitment.byte_length
+            return None
+
+    virtual_store = _VirtualStore()
     force_missing = False
+    virtual_resolver = journal_producer_receipt_resolver(
+        journal=journal,
+        instance_id=instance.descriptor.instance_id,
+        bodies=bodies,
+    )
+    verify_capture(
+        digests[0],
+        contract=contract,
+        store=virtual_store,
+        producer_artifact_digests=producer_digests,
+        producer_receipt_resolver=virtual_resolver,
+        require_production_proof=True,
+    )
+    # Warm virtual store fails closed once entries_digest goes missing.
+    force_missing = True
+    with pytest.raises(CaptureFormatError, match="manifest entries are unavailable"):
+        verify_capture(
+            digests[0],
+            contract=contract,
+            store=virtual_store,
+            producer_artifact_digests=producer_digests,
+            producer_receipt_resolver=virtual_resolver,
+            require_production_proof=True,
+        )
+    # Cold virtual store also fails closed when entries_digest is missing.
+    with pytest.raises(CaptureFormatError, match="manifest entries are unavailable"):
+        verify_capture(
+            digests[0],
+            contract=contract,
+            store=virtual_store,
+            producer_artifact_digests=producer_digests,
+            producer_receipt_resolver=journal_producer_receipt_resolver(
+                journal=journal,
+                instance_id=instance.descriptor.instance_id,
+                bodies=bodies,
+            ),
+            require_production_proof=True,
+        )
+    # Authorized erasure of the file material still requires manifest entries.
+    erased_set = frozenset({envelopes[0].commitment.digest})
+    with pytest.raises(CaptureFormatError, match="manifest entries are unavailable"):
+        verify_capture(
+            digests[0],
+            contract=contract,
+            store=counting_store,
+            producer_artifact_digests=producer_digests,
+            producer_receipt_resolver=journal_producer_receipt_resolver(
+                journal=journal,
+                instance_id=instance.descriptor.instance_id,
+                bodies=bodies,
+            ),
+            require_production_proof=True,
+            erased_bodies=erased_set,
+        )
+    force_missing = False
+    verify_capture(
+        digests[0],
+        contract=contract,
+        store=counting_store,
+        producer_artifact_digests=producer_digests,
+        producer_receipt_resolver=journal_producer_receipt_resolver(
+            journal=journal,
+            instance_id=instance.descriptor.instance_id,
+            bodies=bodies,
+        ),
+        require_production_proof=True,
+        erased_bodies=erased_set,
+    )
 
     # Ambiguous requested_path across two entries is preserved and rejected by the index.
     dup_bytes = render_source_read_manifest_entries(
@@ -727,6 +806,25 @@ def test_v11_missing_commitments_body_degrades_to_unavailable_in_reads_and_run_f
     assert released == ()
     assert len(res_store.unavailable) == 1
     assert res_store.unavailable[0].digest == commitments_digest
+
+    # Astra R3 P2 #1: producer-receipt resolution reports missing prerequisite
+    # (returns None, no producer_receipt_malformed_candidate note) instead of
+    # misclassifying the intact provider completion as journal corruption.
+    completed_rec = next(
+        row for row in run_records if row.record.event_kind == "provider_invocation_completed"
+    )
+    completed_payload = read_payload(bodies, completed_rec.record.payload_digest, access=access)
+    assert isinstance(completed_payload, dict)
+    receipt_digest = str(completed_payload["receipt_digest"])
+    pr_resolver = journal_producer_receipt_resolver(
+        journal=journal,
+        instance_id=instance.descriptor.instance_id,
+        bodies=bodies,
+    )
+    assert pr_resolver.producer_receipt(receipt_digest, run_id=state.run_id) is None
+    assert not any(
+        note.code == "producer_receipt_malformed_candidate" for note in pr_resolver.notes
+    )
 
 
 def test_run_evidence_never_leaks_restricted_glob_filename_onto_readable_capture(

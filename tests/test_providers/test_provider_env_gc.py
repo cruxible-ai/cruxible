@@ -1340,7 +1340,9 @@ def test_provider_gc_retention_sql_is_constant_across_historical_live_builds(
 
     from cruxible_core.indexes.provider_heads import SCHEMA_SQL as HEADS_SCHEMA
 
-    def _measure_vm_steps(n_builds: int) -> tuple[int, int, int]:
+    def _measure_vm_steps(
+        n_builds: int, *, unrelated_pins: int = 0, unrelated_names: int = 0
+    ) -> tuple[int, int, int]:
         conn = sqlite3.connect(":memory:")
         conn.executescript(
             """
@@ -1365,6 +1367,7 @@ def test_provider_gc_retention_sql_is_constant_across_historical_live_builds(
         head_bytes = render_provider(head_build)
         head_id = head_build.identity.qualified
         head_path = provider_path(head_build.identity.name)
+        head_lock = f"sha256:{n_builds:064x}"
         for i in range(1, n_builds + 1):
             ident = head_id if i == n_builds else f"Provider:acme.scan/0.{i}.0+b{i:04d}"
             path = head_path if i == n_builds else f"providers/acme.scan/0.{i}.0+b{i:04d}.json"
@@ -1377,6 +1380,60 @@ def test_provider_gc_retention_sql_is_constant_across_historical_live_builds(
         conn.execute(
             "INSERT INTO provider_control_domains VALUES ('acme.scan', 'local', ?)", (n_builds,)
         )
+        conn.execute(
+            "INSERT INTO provider_retained_locks VALUES (?,?,?,?,?)",
+            (head_lock, head_id, "head", "acme.scan", head_path),
+        )
+        if unrelated_pins:
+            other_id = "Provider:other.pinned/1.0.0+p0"
+            other_path = "providers/other.pinned/1.0.0+p0.json"
+            other_lock = "sha256:" + "e" * 64
+            conn.execute(
+                "INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    other_id,
+                    other_path,
+                    "live",
+                    "local",
+                    "other.pinned",
+                    None,
+                    "1.0.0",
+                    other_lock,
+                    1,
+                ),
+            )
+            conn.execute("INSERT INTO provider_heads VALUES ('other.pinned', ?, 0)", (other_id,))
+            conn.execute("INSERT INTO provider_control_domains VALUES ('other.pinned', 'local', 1)")
+            conn.execute(
+                "INSERT INTO provider_retained_locks VALUES (?,?,?,?,?)",
+                (other_lock, other_id, "head", "other.pinned", other_path),
+            )
+            conn.execute(
+                "INSERT INTO provider_retained_locks VALUES (?,?,?,?,?)",
+                (other_lock, other_id, "pin", "other.pinned", other_path),
+            )
+            conn.executemany(
+                "INSERT INTO provider_pinners VALUES (?,?,?,?)",
+                [
+                    (f"Line:unrel.{p:04d}", other_id, "sha256:" + "f" * 64, "other.pinned")
+                    for p in range(unrelated_pins)
+                ],
+            )
+        for u in range(unrelated_names):
+            uname = f"unrel.prov{u:04d}"
+            uid = f"Provider:{uname}/1.0.0+u0"
+            upath = f"providers/{uname}/1.0.0+u0.json"
+            ulock = f"sha256:{(u + 900_000):064x}"
+            conn.execute(
+                "INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)",
+                (uid, upath, "live", "local", uname, None, "1.0.0", ulock, 1),
+            )
+            conn.execute("INSERT INTO provider_heads VALUES (?, ?, 0)", (uname, uid))
+            conn.execute("INSERT INTO provider_control_domains VALUES (?, 'local', 1)", (uname,))
+            conn.execute(
+                "INSERT INTO provider_retained_locks VALUES (?,?,?,?,?)",
+                (ulock, uid, "head", uname, upath),
+            )
 
         old_build = "acme.scan/0.1.0+b0001"
         old_lock = f"{1:064x}"
@@ -1443,11 +1500,13 @@ def test_provider_gc_retention_sql_is_constant_across_historical_live_builds(
             assert recheck_refs is not None
             assert old_lock not in recheck_refs.lock_hashes
 
-            vm = 0
-            full_refs = service._collect_instance_provider_refs(fake)  # type: ignore[arg-type]  # noqa: SLF001
-            full_vm = vm
-            assert full_refs is not None
-            assert head_build.identity.name in full_refs.build_names
+            full_vm = 0
+            if not unrelated_pins and not unrelated_names:
+                vm = 0
+                full_refs = service._collect_instance_provider_refs(fake)  # type: ignore[arg-type]  # noqa: SLF001
+                full_vm = vm
+                assert full_refs is not None
+                assert head_build.identity.name in full_refs.build_names
             conn.set_progress_handler(None, 0)
         finally:
             proposals_mod._bound_inventory = orig_bound  # type: ignore[assignment]  # noqa: SLF001
@@ -1460,3 +1519,11 @@ def test_provider_gc_retention_sql_is_constant_across_historical_live_builds(
     assert bounded_1000 <= bounded_10 * 2 + 50, (bounded_10, bounded_1000)
     assert recheck_1000 <= recheck_10 * 2 + 50, (recheck_10, recheck_1000)
     assert full_1000 <= full_10 * 2 + 50, (full_10, full_1000)
+
+    # Astra R3 P1 #2: under-lock recheck and bounded GC also stay O(1) as
+    # unrelated pins on another build and unrelated provider names grow 10 -> 1,000.
+    pin_b10, pin_r10, _ = _measure_vm_steps(5, unrelated_pins=10, unrelated_names=10)
+    pin_b1000, pin_r1000, _ = _measure_vm_steps(5, unrelated_pins=1000, unrelated_names=1000)
+    assert pin_b10 > 0 and pin_r10 > 0
+    assert pin_b1000 <= pin_b10 * 2 + 50, (pin_b10, pin_b1000)
+    assert pin_r1000 <= pin_r10 * 2 + 50, (pin_r10, pin_r1000)

@@ -194,14 +194,11 @@ def coverage_rows(
         # Bounded O(observed) omission probe: a scoped index cannot establish
         # factual absence across the whole instance if any accepted Claim-cited
         # exact_bytes Capture was excluded (for example, a self-source passage
-        # that might sit inside an observed file between other lines).
+        # that might sit inside an observed file between other lines). Reads
+        # only the maintained Claim-cited exact_bytes membership table so
+        # unrelated attestation-only or canonical_value Captures are never scanned.
         probe_rows = reader._rows(
-            "SELECT p.capture_digest "
-            "FROM captures p INDEXED BY captures_by_exact_bytes "
-            "WHERE p.commitment_digest_kind='exact_bytes' AND EXISTS ("
-            "SELECT 1 FROM citation_uses u INDEXED BY citations_by_capture "
-            "WHERE u.capture_digest=p.capture_digest AND u.owner_kind='Claim'"
-            ") LIMIT ?",
+            "SELECT capture_digest FROM claim_exact_bytes_captures LIMIT ?",
             (len(seen_exact_bytes) + 1,),
         )
         truncated = any(str(row["capture_digest"]) not in seen_exact_bytes for row in probe_rows)

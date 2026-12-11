@@ -1796,27 +1796,16 @@ def _collect_instance_provider_refs(
         coord = instance.accepted_coordinate()
         with instance.bind_accepted_projection(coord) as projection:
             connection = projection.typed.connection
-            if bounded and not wanted_locks and wanted_provider_names:
-                name_marks = ",".join("?" for _ in wanted_provider_names)
-                unindexed = connection.execute(
-                    "SELECT d.provider_name FROM main.provider_control_domains d "
-                    f"WHERE d.provider_name IN ({name_marks}) AND NOT EXISTS ("
-                    " SELECT 1 FROM main.provider_heads h WHERE h.provider_name=d.provider_name"
-                    ") LIMIT 1",
-                    wanted_provider_names,
-                ).fetchone()
-            else:
+            paths: set[str] = set()
+            if not bounded:
                 unindexed = connection.execute(
                     "SELECT d.provider_name FROM main.provider_control_domains d "
                     "WHERE NOT EXISTS ("
                     " SELECT 1 FROM main.provider_heads h WHERE h.provider_name=d.provider_name"
                     ") LIMIT 1"
                 ).fetchone()
-            if unindexed is not None:
-                return None
-
-            paths: set[str] = set()
-            if not bounded:
+                if unindexed is not None:
+                    return None
                 paths.update(
                     str(row[0])
                     for row in connection.execute(
@@ -1843,6 +1832,16 @@ def _collect_instance_provider_refs(
             else:
                 if wanted_provider_names:
                     name_marks = ",".join("?" for _ in wanted_provider_names)
+                    unindexed = connection.execute(
+                        "SELECT d.provider_name FROM main.provider_control_domains d "
+                        f"WHERE d.provider_name IN ({name_marks}) AND NOT EXISTS ("
+                        " SELECT 1 FROM main.provider_heads h "
+                        " WHERE h.provider_name=d.provider_name"
+                        ") LIMIT 1",
+                        wanted_provider_names,
+                    ).fetchone()
+                    if unindexed is not None:
+                        return None
                     ambiguous_build_names: list[str] = []
                     for name, path, ambiguous in connection.execute(
                         "SELECT h.provider_name, p.path, h.ambiguous "
@@ -1871,34 +1870,14 @@ def _collect_instance_provider_refs(
                     )
                 if wanted_locks:
                     lock_marks = ",".join("?" for _ in wanted_locks)
+                    # Direct PK-prefix seek on provider_retained_locks(lock_sha256, ...):
+                    # O(|wanted_locks| + |matching retained builds|), independent of
+                    # unrelated provider names, unrelated pins, and build history.
                     paths.update(
                         str(row[0])
                         for row in connection.execute(
-                            "SELECT p.path FROM main.provider_heads h "
-                            "CROSS JOIN main.providers p ON p.identity=h.identity "
-                            "WHERE h.ambiguous=0 AND h.identity IS NOT NULL "
-                            f"AND p.lifecycle='live' AND p.lock_sha256 IN ({lock_marks})",
-                            wanted_locks,
-                        )
-                    )
-                    ambiguous_lock_names = [
-                        str(row[0])
-                        for row in connection.execute(
-                            "SELECT provider_name FROM main.provider_heads WHERE ambiguous=1"
-                        )
-                    ]
-                    if ambiguous_lock_names:
-                        paths.update(
-                            _ambiguous_head_paths(
-                                connection, ambiguous_lock_names, lock_hashes=wanted_locks
-                            )
-                        )
-                    paths.update(
-                        str(row[0])
-                        for row in connection.execute(
-                            "SELECT DISTINCT b.path FROM main.provider_pinners p "
-                            "CROSS JOIN main.providers b ON b.identity=p.target_identity "
-                            f"WHERE b.lock_sha256 IN ({lock_marks})",
+                            "SELECT DISTINCT path FROM main.provider_retained_locks "
+                            f"WHERE lock_sha256 IN ({lock_marks})",
                             wanted_locks,
                         )
                     )

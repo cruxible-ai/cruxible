@@ -79,8 +79,9 @@ CREATE INDEX captures_by_commitment ON captures(evidence_commitment_digest,captu
 CREATE INDEX captures_by_observed_content ON captures(observed_content_digest,capture_digest);
 CREATE INDEX captures_by_logical_source ON captures(logical_source_id,capture_digest);
 CREATE INDEX captures_by_source_ref ON captures(source_ref_key,capture_digest);
-CREATE INDEX captures_by_exact_bytes ON captures(capture_digest)
- WHERE commitment_digest_kind='exact_bytes';
+CREATE TABLE claim_exact_bytes_captures (
+ capture_digest TEXT PRIMARY KEY
+) STRICT, WITHOUT ROWID;
 CREATE TABLE capture_count (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), amount INTEGER NOT NULL CHECK(amount>0)
 ) STRICT;
@@ -190,6 +191,22 @@ def _insert_capture(
     return envelope
 
 
+def _prune_claim_exact_bytes(connection: sqlite3.Connection, captures: Iterable[str]) -> None:
+    """Drop Capture digests from ``claim_exact_bytes_captures`` once no Claim cites them."""
+
+    unique = sorted(set(captures))
+    if not unique:
+        return
+    execute_in(
+        connection,
+        "DELETE FROM claim_exact_bytes_captures WHERE capture_digest IN ({}) "
+        "AND NOT EXISTS (SELECT 1 FROM citation_uses u "
+        "WHERE u.capture_digest=claim_exact_bytes_captures.capture_digest "
+        "AND u.owner_kind='Claim')",
+        unique,
+    )
+
+
 def _cleanup_captures(connection: sqlite3.Connection, captures: Iterable[str]) -> None:
     # Only removed uses can orphan a Capture. Resolve the selected orphan set
     # before deleting it, then clean its source references once per source.
@@ -223,9 +240,10 @@ def remove_owner_citations(
     connection.execute("SAVEPOINT remove_citations")
     try:
         captures: list[str] = []
+        claim_captures: list[str] = []
         for kind, keys in selected.items():
-            captures.extend(
-                r[0]
+            found = [
+                str(r[0])
                 for r in select_in(
                     connection,
                     "SELECT capture_digest FROM citation_uses "
@@ -233,13 +251,17 @@ def remove_owner_citations(
                     keys,
                     prefix=(kind,),
                 )
-            )
+            ]
+            captures.extend(found)
+            if kind == "Claim":
+                claim_captures.extend(found)
             execute_in(
                 connection,
                 "DELETE FROM citation_uses WHERE owner_kind=? AND owner_key IN ({})",
                 keys,
                 prefix=(kind,),
             )
+        _prune_claim_exact_bytes(connection, claim_captures)
         execute_in(
             connection,
             "DELETE FROM citation_group_members WHERE claim_identity IN ({})",
@@ -313,10 +335,13 @@ def populate_citations(
         owned = [identity for identity, _claim in claims]
         uses: list[tuple[object, ...]] = []
         members: list[tuple[object, ...]] = []
+        added_claim_exact_bytes: set[str] = set()
         for identity, claim in claims:
             for reference in claim_citation_references(claim):
                 digest = reference.capture_digest
                 envelope = insert_capture(digest)
+                if envelope.commitment.digest_kind == "exact_bytes":
+                    added_claim_exact_bytes.add(digest)
                 uses.append(
                     (
                         "Claim",
@@ -358,7 +383,14 @@ def populate_citations(
             owners=owned,
             key_columns=("group_kind", "group_key", "claim_identity", "citation_id"),
         )
-        _cleanup_captures(connection, [row[3] for row in removed])
+        if added_claim_exact_bytes:
+            connection.executemany(
+                "INSERT OR IGNORE INTO claim_exact_bytes_captures VALUES (?)",
+                [(digest,) for digest in sorted(added_claim_exact_bytes)],
+            )
+        removed_digests = [str(row[3]) for row in removed]
+        _prune_claim_exact_bytes(connection, removed_digests)
+        _cleanup_captures(connection, removed_digests)
         connection.execute("RELEASE populate_citations")
     except BaseException:
         connection.execute("ROLLBACK TO populate_citations")

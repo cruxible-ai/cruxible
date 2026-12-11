@@ -37,6 +37,7 @@ def test_provider_maintenance_batches_every_changed_table(monkeypatch, size):
             f"p{i}",
             build,
             "1.0",
+            None,
             0,
         )
         for i in range(size)
@@ -120,6 +121,7 @@ def test_domain_removal_aggregates_across_parameter_chunks():
             "shared",
             str(i),
             "1.0",
+            None,
             0,
         )
         for i in range(1001)
@@ -136,6 +138,7 @@ def test_domain_removal_aggregates_across_parameter_chunks():
             f"p{i}",
             "a",
             "1.0",
+            None,
             0,
         )
         for i in range(1000)

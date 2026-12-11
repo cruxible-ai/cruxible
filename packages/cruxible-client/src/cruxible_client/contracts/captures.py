@@ -4635,6 +4635,8 @@ def _verify_capture_once(
                 pin.target.name for pin in capture_components(contract).selector_schema_pins
             }:
                 raise CaptureFormatError("external Capture source schemas are not exactly pinned")
+        material_digest: str | None = None
+        material_len: int | None = None
         if (
             envelope.commitment.materialization == "cas"
             and envelope.commitment.digest not in erased
@@ -4664,73 +4666,79 @@ def _verify_capture_once(
                 # the commitment's length must reproduce from them too.
                 if located_self_source and len(material) != envelope.commitment.byte_length:
                     raise CaptureFormatError("Capture source byte length does not reproduce")
-                material_evidence = (
-                    envelope.production_evidence if isinstance(envelope, CaptureEnvelope) else None
-                )
+                material_digest = "sha256:" + hashlib.sha256(material).hexdigest()
+                material_len = len(material)
+        material_evidence = (
+            envelope.production_evidence if isinstance(envelope, CaptureEnvelope) else None
+        )
+        if (
+            envelope.commitment.materialization == "cas"
+            and isinstance(envelope, CaptureEnvelope)
+            and isinstance(material_evidence, ProviderInvocationCaptureEvidence)
+            and is_workspace_file_signature(material_evidence.operation_signature_digest)
+        ):
+            if not isinstance(resolved_receipt, ProviderProducerReceiptResolution) or (
+                resolved_receipt.source_read_receipt is None
+                and resolved_receipt.source_read_manifest is None
+            ):
+                raise CaptureFormatError("workspace.file source-read receipt is unavailable")
+            # A workspace.file Capture commits the exact bytes core read; verify the
+            # commitment (and file bytes when retained/non-virtual) against the
+            # source-read receipt or batched glob manifest independently of whether
+            # file material bytes were read, virtualized, or erased.
+            if resolved_receipt.source_read_receipt is not None:
+                source_read = resolved_receipt.source_read_receipt
                 if (
-                    isinstance(envelope, CaptureEnvelope)
-                    and isinstance(material_evidence, ProviderInvocationCaptureEvidence)
-                    and is_workspace_file_signature(material_evidence.operation_signature_digest)
-                ):
-                    if not isinstance(resolved_receipt, ProviderProducerReceiptResolution) or (
-                        resolved_receipt.source_read_receipt is None
-                        and resolved_receipt.source_read_manifest is None
-                    ):
-                        raise CaptureFormatError(
-                            "workspace.file source-read receipt is unavailable"
-                        )
-                    # A workspace.file Capture commits the exact bytes core read; the
-                    # structuring output digested by the invocation receipt is not
-                    # the material. The bytes are the read's bytes, exactly.
-                    material_digest = "sha256:" + hashlib.sha256(material).hexdigest()
-                    if resolved_receipt.source_read_receipt is not None:
-                        source_read = resolved_receipt.source_read_receipt
-                        if (
+                    envelope.commitment.digest != source_read.bytes_digest
+                    or envelope.commitment.byte_length != source_read.byte_length
+                    or (
+                        material_digest is not None
+                        and (
                             material_digest != source_read.bytes_digest
-                            or len(material) != source_read.byte_length
-                            or envelope.commitment.digest != source_read.bytes_digest
-                        ):
-                            raise CaptureFormatError(
-                                "workspace.file material is not the bytes core read"
-                            )
-                    else:
-                        source_manifest = resolved_receipt.source_read_manifest
-                        assert source_manifest is not None
-                        indexed = _verified_manifest_index(store, source_manifest.entries_digest)
-                        if extra_required_bodies is not None:
-                            extra_required_bodies.append(source_manifest.entries_digest)
-                        if (
-                            indexed.entry_count != source_manifest.entry_count
-                            or indexed.total_bytes != source_manifest.total_bytes
-                        ):
-                            raise CaptureFormatError(
-                                "workspace.files source-read manifest summary disagrees "
-                                "with entries"
-                            )
-                        coord_path = (
-                            envelope.source.coordinate.get("relative_path")
-                            if isinstance(envelope.source.coordinate, Mapping)
-                            else None
+                            or material_len != source_read.byte_length
                         )
-                        matched_entry = (
-                            indexed.by_path.get(coord_path)
-                            if isinstance(coord_path, str)
-                            and coord_path not in indexed.ambiguous_paths
-                            else None
-                        )
-                        if matched_entry is None:
-                            raise CaptureFormatError(
-                                "workspace.files Capture path is not uniquely attested by manifest"
-                            )
-                        matched_digest, matched_length = matched_entry
-                        if (
-                            material_digest != matched_digest
-                            or len(material) != matched_length
-                            or envelope.commitment.digest != matched_digest
-                        ):
-                            raise CaptureFormatError(
-                                "workspace.files material is not the bytes attested by manifest"
-                            )
+                    )
+                ):
+                    raise CaptureFormatError("workspace.file material is not the bytes core read")
+            else:
+                source_manifest = resolved_receipt.source_read_manifest
+                assert source_manifest is not None
+                indexed = _verified_manifest_index(store, source_manifest.entries_digest)
+                if extra_required_bodies is not None:
+                    extra_required_bodies.append(source_manifest.entries_digest)
+                if (
+                    indexed.entry_count != source_manifest.entry_count
+                    or indexed.total_bytes != source_manifest.total_bytes
+                ):
+                    raise CaptureFormatError(
+                        "workspace.files source-read manifest summary disagrees with entries"
+                    )
+                coord_path = (
+                    envelope.source.coordinate.get("relative_path")
+                    if isinstance(envelope.source.coordinate, Mapping)
+                    else None
+                )
+                matched_entry = (
+                    indexed.by_path.get(coord_path)
+                    if isinstance(coord_path, str) and coord_path not in indexed.ambiguous_paths
+                    else None
+                )
+                if matched_entry is None:
+                    raise CaptureFormatError(
+                        "workspace.files Capture path is not uniquely attested by manifest"
+                    )
+                matched_digest, matched_length = matched_entry
+                if (
+                    envelope.commitment.digest != matched_digest
+                    or envelope.commitment.byte_length != matched_length
+                    or (
+                        material_digest is not None
+                        and (material_digest != matched_digest or material_len != matched_length)
+                    )
+                ):
+                    raise CaptureFormatError(
+                        "workspace.files material is not the bytes attested by manifest"
+                    )
     if isinstance(envelope.source, CasSourceReference):
         if envelope.source.content_digest != envelope.commitment.digest:
             raise CaptureFormatError("Capture CAS source differs from its commitment")
