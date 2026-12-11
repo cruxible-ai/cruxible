@@ -1956,3 +1956,298 @@ def test_bounded_gc_with_installation_ids_or_build_names_never_full_marks_or_swe
     assert proposal_blob_reads == []
     assert seen_env_candidates and seen_env_candidates[-1] is not None
     assert orphan_lock not in {h.removeprefix("sha256:") for h in seen_env_candidates[-1]}
+
+
+def test_shared_env_deletion_holds_instance_membership_lock_against_new_sibling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra R6 P1 #1: shared-env deletion and sibling instance creation share
+    ``instance_membership_lock(state_root)`` across discovery, head locks, and rmtree."""
+
+    from contextlib import contextmanager
+
+    from cruxible_core import storage as storage_mod
+    from cruxible_core.server.registry import InstanceRegistry
+
+    state_root = tmp_path / "state"
+    instance = _init(state_root / "instances" / "inst_primary")
+    operator = _fake_operator(state_root)
+    b1, lock1, mat1, dep1 = _distinct_build(tag_char="1", version="1.0.0", provider_id="shared")
+    b2, lock2, mat2, dep2 = _distinct_build(tag_char="2", version="2.0.0", provider_id="shared")
+    _propose_build(instance, b1, suffix="b1", activate=True)
+    _propose_build(instance, b2, suffix="b2", activate=True)
+    env1, _ = _materialize_fake_custody(
+        instance,
+        state_root,
+        build=b1,
+        lock_hex=lock1,
+        mat_hex=mat1,
+        deployment_digest=dep1,
+        install_id="1" * 64,
+    )
+    _materialize_fake_custody(
+        instance,
+        state_root,
+        build=b2,
+        lock_hex=lock2,
+        mat_hex=mat2,
+        deployment_digest=dep2,
+        install_id="2" * 64,
+    )
+
+    membership_depth = 0
+    membership_events: list[str] = []
+    orig_lock = storage_mod.instance_membership_lock
+
+    @contextmanager
+    def _traced_membership_lock(root: Path) -> Any:
+        nonlocal membership_depth
+        with orig_lock(root):
+            membership_depth += 1
+            membership_events.append(f"enter:{root.resolve()}")
+            try:
+                yield
+            finally:
+                membership_depth -= 1
+
+    monkeypatch.setattr(storage_mod, "instance_membership_lock", _traced_membership_lock)
+    import cruxible_core.server.registry as registry_mod
+
+    monkeypatch.setattr(registry_mod, "instance_membership_lock", _traced_membership_lock)
+
+    import shutil as shutil_mod
+
+    orig_rmtree = shutil_mod.rmtree
+    env_rmtree_membership_depth: list[int] = []
+
+    def _traced_rmtree(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if Path(path).resolve() == env1.resolve():
+            env_rmtree_membership_depth.append(membership_depth)
+        return orig_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil_mod, "rmtree", _traced_rmtree)
+
+    report = service.service_gc_provider_custody(
+        instance,
+        operator=operator,
+        candidate_build_names=(b1.identity.name,),
+        candidate_lock_hashes=(lock1,),
+    )
+    assert not env1.exists()
+    assert env1 in report.environments.removed_environments
+    assert env_rmtree_membership_depth == [1]
+
+    # Creating a governed sibling instance in InstanceRegistry acquires the same lock.
+    membership_events.clear()
+    registry = InstanceRegistry(state_root)
+    registry.create_governed_instance_with_id("inst_sibling_new")
+    assert any(ev == f"enter:{state_root.resolve()}" for ev in membership_events)
+
+
+def test_tied_parent_heads_without_locks_and_settled_oid_parent_stay_o1_and_exact(
+    tmp_path: Path,
+) -> None:
+    """Astra R6 P1 #2 & P2 #3: tied parent heads without local_env locks stay O(1) in
+    older live builds, and settled_git_oid preserves the superseded build across intervening
+    unrelated acceptances."""
+
+    import sqlite3
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from cruxible_core.indexes.mvcc import _seed_stat1, mvcc_complete_schema_sql
+
+    def _measure_tied_without_locks(n_older: int) -> tuple[int, set[str]]:
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(mvcc_complete_schema_sql())
+        _seed_stat1(conn)
+        head_gen = 5
+        prev_gen = 4
+        conn.execute(
+            "INSERT INTO mvcc_state VALUES (1, 1, 47, 'inst', 'sha256', ?, 0)",
+            (head_gen,),
+        )
+        conn.execute(
+            "INSERT INTO _mvcc_provider_heads(since_gen,until_gen,provider_name,identity,ambiguous)"
+            " VALUES (4, 5, 'p', 'Provider:p/t1', 1)"
+        )
+        conn.execute(
+            "INSERT INTO _mvcc_provider_heads(since_gen,until_gen,provider_name,identity,ambiguous)"
+            " VALUES (5, NULL, 'p', 'Provider:p/new', 0)"
+        )
+        for i in range(n_older):
+            conn.execute(
+                "INSERT INTO _mvcc_providers VALUES (0,NULL,?,?,?,?,NULL,1,?,?,?,?,?,NULL,?)",
+                (
+                    f"Provider:p/old{i}",
+                    f"providers/p/old{i}.json",
+                    "tag",
+                    f"sha256:{i:064x}",
+                    "live",
+                    "local",
+                    "p",
+                    f"old{i}",
+                    "1.0",
+                    1,
+                ),
+            )
+        for tag in ("t1", "t2"):
+            conn.execute(
+                "INSERT INTO _mvcc_providers VALUES (4,NULL,?,?,?,?,NULL,1,?,?,?,?,?,NULL,?)",
+                (
+                    f"Provider:p/{tag}",
+                    f"providers/p/{tag}.json",
+                    "tag",
+                    f"sha256:{10000 + ord(tag[1]):064x}",
+                    "live",
+                    "local",
+                    "p",
+                    tag,
+                    "1.0",
+                    4,
+                ),
+            )
+        conn.execute(
+            "INSERT INTO _mvcc_providers VALUES (5,NULL,?,?,?,?,NULL,1,?,?,?,?,?,NULL,?)",
+            (
+                "Provider:p/new",
+                "providers/p/new.json",
+                "tag",
+                "sha256:" + "f" * 64,
+                "live",
+                "local",
+                "p",
+                "new",
+                "1.0",
+                5,
+            ),
+        )
+
+        class _MvccProxy:
+            mvcc_gen = prev_gen
+
+            def execute(self, sql: str, params: Any = ()) -> sqlite3.Cursor:
+                return conn.execute(sql, params)
+
+        class _FakeInst:
+            def coordinate_for_oid(self, oid: str) -> Any:
+                return SimpleNamespace(git_oid=oid)
+
+            @contextmanager
+            def bind_accepted_projection(self, _coord: Any) -> Any:
+                yield SimpleNamespace(typed=SimpleNamespace(connection=_MvccProxy()))
+
+        vm = 0
+
+        def _tick() -> int:
+            nonlocal vm
+            vm += 1
+            return 0
+
+        conn.set_progress_handler(_tick, 1)
+        paths = service._previous_head_provider_paths(  # noqa: SLF001
+            _FakeInst(),  # type: ignore[arg-type]
+            "a" * 40,
+            ("p",),
+        )
+        conn.set_progress_handler(None, 0)
+        conn.close()
+        return vm, paths
+
+    vm_10, paths_10 = _measure_tied_without_locks(10)
+    vm_1000, paths_1000 = _measure_tied_without_locks(1_000)
+    assert paths_10 == {"providers/p/t1.json", "providers/p/t2.json"}
+    assert paths_1000 == {"providers/p/t1.json", "providers/p/t2.json"}
+    assert vm_10 > 0
+    assert vm_1000 <= vm_10 * 2 + 50, (vm_10, vm_1000)
+
+    # Verify settled_git_oid still finds b1 even after an unrelated acceptance advances head.
+    inst = _init(tmp_path / "inst-intervening")
+    b1, lock1, _, _ = _distinct_build(tag_char="1", version="1.0.0", provider_id="racep")
+    b2, _, _, _ = _distinct_build(tag_char="2", version="2.0.0", provider_id="racep")
+    other, _, _, _ = _distinct_build(tag_char="3", version="1.0.0", provider_id="otherp")
+    _propose_build(inst, b1, suffix="b1", activate=True)
+    _propose_build(inst, b2, suffix="b2", activate=True)
+    settled_oid = inst.accepted_coordinate().git_oid
+    # Intervening unrelated acceptance moves head forward.
+    _propose_build(inst, other, suffix="other", activate=True)
+    assert inst.accepted_coordinate().git_oid != settled_oid
+
+    locks, builds = service._affected_retired_provider_keys(  # noqa: SLF001
+        inst,
+        provider_name="racep",
+        settled_git_oid=settled_oid,
+    )
+    assert b1.identity.name in builds
+    assert f"sha256:{lock1}" in locks
+
+
+def test_settlement_candidates_from_head_delta_avoids_temporal_pinner_sql(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra R6 P1 #2: deriving previously pinned builds when a Line moves parses parent
+    blobs in memory with zero temporal provider_pinners SQL queries."""
+
+    inst = _init(tmp_path / "inst-pinner-delta")
+    b1, lock1, _, _ = _distinct_build(tag_char="1", version="1.0.0", provider_id="moveable")
+    b2, _, _, _ = _distinct_build(tag_char="2", version="2.0.0", provider_id="moveable")
+    _propose_build(inst, b1, suffix="b1", activate=True)
+    _propose_build(inst, b2, suffix="b2", activate=True)
+    _propose_line_pinning_build(inst, b1, line_name="demo.move", suffix="m1", activate=True)
+
+    # Publish a Line successor moving demo.move from b1 -> b2.
+    from cruxible_client.contracts.procedures.line_specs import (
+        line_spec_digest,
+        line_spec_path,
+        parse_line_spec,
+        render_line_spec,
+    )
+    from cruxible_client.contracts.provider_operations import LineBinding, binding_pin
+    from cruxible_client.contracts.providers import provider_digest
+
+    head = inst.accepted_coordinate()
+    tree = fork_tree(inst.immutable_tree_at(head.git_oid))
+    lpath = line_spec_path("demo.move")
+    prev_line = parse_line_spec(tree[lpath], path=lpath)
+    next_line = prev_line.model_copy(
+        update={
+            "lifecycle": prev_line.lifecycle.model_copy(
+                update={"predecessor_digest": line_spec_digest(prev_line).tagged}
+            ),
+            "bindings": {
+                "compute": LineBinding(
+                    build=binding_pin(b2.identity, provider_digest(b2).tagged),
+                    operation=b2.operations[0].name,
+                )
+            },
+        }
+    )
+    tree[lpath] = render_line_spec(next_line)
+    sub = inst.proposal_service().submit(
+        actor=AuthenticatedActor(actor_id="owner"),
+        request=ProposalAdmissionRequest(
+            target_ref="refs/proposals/owner/line-m2",
+            proposed_base_oid=head.git_oid,
+        ),
+        candidate_tree=tree,
+        timestamp=TIMESTAMP,
+    )
+    assert sub.evaluation.verdict == "candidate", sub.evaluation.diagnostics
+    act = service_activate_playbill_proposal(
+        inst, proposal_id=sub.admission.proposal_id, activated_by="owner"
+    )
+    assert act.status == "accepted"
+
+    bound_oids: list[str] = []
+    orig_bind = inst.bind_accepted_projection
+
+    def _spy_bind(coord: Any, *args: Any, **kwargs: Any) -> Any:
+        bound_oids.append(coord.git_oid)
+        return orig_bind(coord, *args, **kwargs)
+
+    monkeypatch.setattr(inst, "bind_accepted_projection", _spy_bind)
+    locks, builds = service._settlement_candidates_from_head_delta(inst)  # noqa: SLF001
+    assert b1.identity.name in builds
+    assert f"sha256:{lock1}" in locks
+    # Zero temporal projection binds on the parent generation for Line-only delta!
+    assert bound_oids == []

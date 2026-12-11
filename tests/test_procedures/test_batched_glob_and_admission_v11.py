@@ -1187,7 +1187,7 @@ def test_run_evidence_reused_single_file_capture_reads_only_matching_source_read
         ).fetchall()
         for row in pending_other:
             conn.execute(
-                "INSERT OR IGNORE INTO proof_pending VALUES (?,?,?,NULL)",
+                "INSERT OR IGNORE INTO proof_pending VALUES (?,?,?,'source_read',NULL)",
                 (row["id"], row["stream_id"], row["run_ref"]),
             )
     bodies_read_sr.clear()
@@ -1219,7 +1219,7 @@ def test_run_evidence_reused_single_file_capture_reads_only_matching_source_read
         ).fetchall()
         for row in all_sr_rows:
             conn.execute(
-                "INSERT OR IGNORE INTO proof_pending VALUES (?,?,?,NULL)",
+                "INSERT OR IGNORE INTO proof_pending VALUES (?,?,?,'source_read',NULL)",
                 (row["id"], row["stream_id"], row["run_ref"]),
             )
     bodies_read_sr.clear()

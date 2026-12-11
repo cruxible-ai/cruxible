@@ -112,13 +112,77 @@ def test_records_deferred_under_the_current_head_are_not_visited() -> None:
         for _ in range(deferred):
             record_id = _record(conn, "RUN-1", "produced_capture")
             conn.execute(
-                "INSERT INTO proof_pending VALUES (?,?,?,?)", (record_id, stream_id, run_ref, "h:4")
+                "INSERT INTO proof_pending VALUES (?,?,?,?,?)",
+                (record_id, stream_id, run_ref, "produced_capture", "h:4"),
             )
         fresh = _record(conn, "RUN-1", "produced_capture")
-        conn.execute("INSERT INTO proof_pending VALUES (?,?,?,NULL)", (fresh, stream_id, run_ref))
+        conn.execute(
+            "INSERT INTO proof_pending VALUES (?,?,?,?,NULL)",
+            (fresh, stream_id, run_ref, "produced_capture"),
+        )
         assert [row["id"] for row in _pending_rows(conn, STREAM, "RUN-1", head="h:4")] == [fresh]
         measured.append(_steps(conn, lambda: _pending_rows(conn, STREAM, "RUN-1", head="h:4")))
         # Once the head moves, or on a retry, every deferred record is tried again.
         assert len(_pending_rows(conn, STREAM, "RUN-1", head="h:5")) == deferred + 1
         assert len(_pending_rows(conn, STREAM, "RUN-1", head=None)) == deferred + 1
     assert measured[0] == measured[1], measured
+
+
+def test_deferred_proof_kinds_and_incremental_first_match_are_o1_in_pending_count() -> None:
+    """Astra R6 P2 #1 & #2: per-kind deferred checks and chunked first-match pending
+    iteration use ``proof_pending_run_kind`` in O(1) across 10 vs 1,000 pending rows."""
+
+    from cruxible_core.exhaust.journal_index import (
+        PROOF_LOCATOR_KINDS,
+        _iter_pending_rows_by_kinds,
+    )
+
+    def _measure(n_pending: int) -> tuple[int, int]:
+        conn = _index()
+        stream_id = _intern_stream(conn, STREAM)
+        run_ref = _intern_run(conn, "RUN-1")
+        for i in range(n_pending):
+            kind = "source_read" if i % 2 == 0 else "source_request_derived"
+            rec_id = _record(conn, "RUN-1", kind)
+            conn.execute(
+                "INSERT INTO proof_pending VALUES (?,?,?,?,NULL)",
+                (rec_id, stream_id, run_ref, kind),
+            )
+
+        def _probe_kinds() -> list[sqlite3.Row]:
+            found = [
+                k
+                for k in sorted(PROOF_LOCATOR_KINDS)
+                if conn.execute(
+                    "SELECT 1 FROM proof_pending INDEXED BY proof_pending_run_kind "
+                    "WHERE stream_id=? AND run_ref=? AND event_kind=? LIMIT 1",
+                    (stream_id, run_ref, k),
+                ).fetchone()
+                is not None
+            ]
+            assert found == ["source_read", "source_request_derived"]
+            return []
+
+        def _first_source_read() -> list[sqlite3.Row]:
+            row = next(
+                _iter_pending_rows_by_kinds(
+                    conn,
+                    stream_id,
+                    run_ref,
+                    head="h:1",
+                    event_kinds=frozenset({"source_read"}),
+                    chunk_size=1,
+                )
+            )
+            assert row["event_kind"] == "source_read"
+            return [row]
+
+        def_steps = _steps(conn, _probe_kinds)
+        first_steps = _steps(conn, _first_source_read)
+        conn.close()
+        return def_steps, first_steps
+
+    def_10, first_10 = _measure(10)
+    def_1000, first_1000 = _measure(1_000)
+    assert def_10 == def_1000, (def_10, def_1000)
+    assert first_10 == first_1000, (first_10, first_1000)

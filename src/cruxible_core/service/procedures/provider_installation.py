@@ -1403,6 +1403,7 @@ def _install_locked(
         # proposes (the build, and with ``move`` the Lines moved to it) is pending.
         landed = not changed
         activation_blocked = False
+        settled_git_oid: str | None = None
         if changed:
             suffix = _registration_suffix(base, candidate_tree, changed)
             target = f"refs/proposals/{actor_id}/provider-install-{suffix}"
@@ -1447,6 +1448,9 @@ def _install_locked(
                     instance, proposal_id=proposal_id, activated_by=actor_id
                 )
                 landed = activation.status == "accepted"
+                settled_coord = getattr(activation, "accepted_coordinate", None)
+                if landed and settled_coord is not None:
+                    settled_git_oid = settled_coord.git_oid
                 registered = registered or landed
                 activation_blocked = not landed
         if changed and landed:
@@ -1458,6 +1462,7 @@ def _install_locked(
                 moved_from_builds=tuple(
                     item.from_build for item in move.moved if item.action == "successor"
                 ),
+                settled_git_oid=settled_git_oid,
             )
         operations = _operation_readiness(document, provider, deployment, operator, request)
         return ProviderInstallResult(
@@ -2551,43 +2556,40 @@ def service_gc_provider_custody(
     def _delete_env_if_unreferenced(
         lock_hex: str, env_dirname: str, remove_fn: Callable[[], None]
     ) -> bool:
+        from cruxible_core.storage import instance_membership_lock
+
         if _has_active_provider_leases(operator):
             return False
-        fresh_shared = _resolve_shared_instances(instance, operator, extra_instances)
-        if fresh_shared is None:
-            return False
-        # Hold holding_accepted_head() (_state_lock -> activation_lock) across all
-        # shared instances in deterministic canonical-root order while performing
-        # the final retention check and rmtree atomically, closing any race with
-        # concurrent Line/Procedure/Provider proposal publication or activation.
-        ordered = sorted(fresh_shared, key=lambda inst: str(inst.root.resolve()))
-        ordered_roots = {inst.root.resolve() for inst in ordered}
-        with ExitStack() as stack:
-            for inst in ordered:
-                head_oid = stack.enter_context(inst.holding_accepted_head())
-                if inst.accepted_coordinate().git_oid != head_oid:
-                    return False
-            if _has_active_provider_leases(operator):
+        # Hold instance_membership_lock(state_root) continuously across sibling
+        # discovery, holding_accepted_head() on every discovered sibling (in
+        # deterministic canonical-root order), final bounded retention check,
+        # and rmtree so neither an existing sibling nor a newly registering
+        # sibling can race shared-environment deletion.
+        with instance_membership_lock(operator.state_root):
+            fresh_shared = _resolve_shared_instances(instance, operator, extra_instances)
+            if fresh_shared is None:
                 return False
-            rechecked_shared = _resolve_shared_instances(instance, operator, extra_instances)
-            if (
-                rechecked_shared is None
-                or {inst.root.resolve() for inst in rechecked_shared} != ordered_roots
-            ):
-                return False
-            for inst in ordered:
-                fresh_refs = _collect_instance_provider_refs(
-                    inst, candidate_lock_hashes=(lock_hex,)
-                )
-                if fresh_refs is None:
+            ordered = sorted(fresh_shared, key=lambda inst: str(inst.root.resolve()))
+            with ExitStack() as stack:
+                for inst in ordered:
+                    head_oid = stack.enter_context(inst.holding_accepted_head())
+                    if inst.accepted_coordinate().git_oid != head_oid:
+                        return False
+                if _has_active_provider_leases(operator):
                     return False
-                if (
-                    lock_hex in fresh_refs.lock_hashes
-                    or (lock_hex, env_dirname) in fresh_refs.env_keys
-                ):
-                    return False
-            remove_fn()
-            return True
+                for inst in ordered:
+                    fresh_refs = _collect_instance_provider_refs(
+                        inst, candidate_lock_hashes=(lock_hex,)
+                    )
+                    if fresh_refs is None:
+                        return False
+                    if (
+                        lock_hex in fresh_refs.lock_hashes
+                        or (lock_hex, env_dirname) in fresh_refs.env_keys
+                    ):
+                        return False
+                remove_fn()
+                return True
 
     env_report = sweep_unreferenced_provider_environments(
         operator.state_root / "provider-environments",
@@ -2707,6 +2709,46 @@ def _previous_head_provider_paths(
                         amb_found.add(str(path))
                 if amb_found:
                     found.update(amb_found)
+                elif head_gen is not None and mvcc_gen + 1 == head_gen:
+                    # O(1) live-head + single-generation-retired fallback for tied
+                    # parent heads that lack local_env locks: every build live at
+                    # mvcc_gen is either still live (indexed via
+                    # _mvcc_providers_by_registration) or retired at head_gen
+                    # (indexed via _mvcc_providers_retired). Never scans older builds.
+                    retired_live = [
+                        (int(r[0]), str(r[1]))
+                        for r in connection.execute(
+                            "SELECT registration_sequence, path FROM main._mvcc_providers "
+                            "WHERE until_gen=? AND provider_name=? AND lifecycle='live' "
+                            "AND since_gen<=?",
+                            (head_gen, name, mvcc_gen),
+                        )
+                    ]
+                    top_live_row = connection.execute(
+                        "SELECT registration_sequence FROM main._mvcc_providers "
+                        "WHERE provider_name=? AND lifecycle='live' AND until_gen IS NULL "
+                        "AND since_gen<=? "
+                        "ORDER BY registration_sequence DESC, identity LIMIT 1",
+                        (name, mvcc_gen),
+                    ).fetchone()
+                    top_live_seq = None if top_live_row is None else int(top_live_row[0])
+                    max_candidates = [seq for seq, _ in retired_live]
+                    if top_live_seq is not None:
+                        max_candidates.append(top_live_seq)
+                    if max_candidates:
+                        max_seq = max(max_candidates)
+                        for seq, path in retired_live:
+                            if seq == max_seq:
+                                found.add(path)
+                        if top_live_seq == max_seq:
+                            for (path,) in connection.execute(
+                                "SELECT path FROM main._mvcc_providers "
+                                "WHERE provider_name=? AND lifecycle='live' "
+                                "AND until_gen IS NULL AND registration_sequence=? "
+                                "AND since_gen<=?",
+                                (name, max_seq, mvcc_gen),
+                            ):
+                                found.add(str(path))
                 else:
                     top_seq_row = connection.execute(
                         "SELECT registration_sequence FROM main.providers "
@@ -2757,24 +2799,37 @@ def _affected_retired_provider_keys(
     *,
     provider_name: str | None = None,
     moved_from_builds: Collection[str] = (),
+    settled_git_oid: str | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Find the immediately superseded or moved-from build(s) for one settled install/move.
 
     Strictly O(1) per install: derives candidates from ``moved_from_builds`` and the
-    immediately preceding head from the parent generation (or at most one indexed
-    retired build when no prior live head existed). Full historical enumeration is
-    reserved for explicit repair via ``service_gc_provider_custody``.
+    immediately preceding head from the parent of ``settled_git_oid`` (or current head
+    when omitted), so an unrelated acceptance landing between install settlement and
+    GC never hides the superseded build. Full historical enumeration is reserved for
+    explicit repair via ``service_gc_provider_custody``.
     """
 
-    coord = instance.accepted_coordinate()
+    coord = (
+        instance.coordinate_for_oid(settled_git_oid)
+        if settled_git_oid is not None
+        else instance.accepted_coordinate()
+    )
     paths: set[str] = {
         provider_path(build.removeprefix("Provider:")) for build in moved_from_builds if build
     }
     if provider_name:
+        prev_oid: str | None = None
+        if settled_git_oid is not None:
+            with suppress(Exception):
+                prev_oid = instance._ledger.parent_of(settled_git_oid)  # noqa: SLF001
+        if prev_oid is None:
+            history = instance.accepted_history()
+            if len(history) >= 2:
+                prev_oid = history[-2].oid
         prev_paths: set[str] = set()
-        history = instance.accepted_history()
-        if len(history) >= 2:
-            prev_paths = _previous_head_provider_paths(instance, history[-2].oid, (provider_name,))
+        if prev_oid is not None:
+            prev_paths = _previous_head_provider_paths(instance, prev_oid, (provider_name,))
         if prev_paths:
             with instance.bind_accepted_projection(coord) as projection:
                 head_row = projection.typed.connection.execute(
@@ -2864,31 +2919,30 @@ def _settlement_candidates_from_head_delta(
             candidate_paths.update(p for p in prev_heads if p not in current_head_paths)
 
     if pinner_paths:
+        # Derive previously pinned Provider build paths directly from the parent
+        # generation's changed Line/Procedure blobs (already fetched in memory):
+        # O(|changed pinners|), zero temporal provider_pinners SQL scans.
+        from cruxible_client.contracts.dependencies import dependency_pins
+        from cruxible_client.contracts.errors import CruxibleError
+        from cruxible_client.contracts.procedures.artifacts import parse_procedure
+        from cruxible_client.contracts.procedures.line_specs import parse_line_spec
+
         prev_blobs = instance.blobs_at(prev_gen.oid, tuple(sorted(set(pinner_paths))))
-        source_identities: list[str] = []
-        for raw in prev_blobs.values():
+        for path, raw in prev_blobs.items():
             if raw is None:
                 continue
-            with suppress(ValueError):
-                decoded = json.loads(raw)
-                ident = decoded.get("identity") if isinstance(decoded, Mapping) else None
-                if isinstance(ident, Mapping):
-                    kind = ident.get("kind")
-                    name = ident.get("name")
-                    if isinstance(kind, str) and isinstance(name, str):
-                        source_identities.append(f"{kind}:{name}")
-        if source_identities:
-            prev_coord = instance.coordinate_for_oid(prev_gen.oid)
-            placeholders = ",".join("?" for _ in source_identities)
-            with instance.bind_accepted_projection(prev_coord) as projection:
-                connection = projection.typed.connection
-                for row in connection.execute(
-                    "SELECT DISTINCT b.path FROM main.provider_pinners p "
-                    "JOIN main.providers b ON b.identity=p.target_identity "
-                    f"WHERE p.source_identity IN ({placeholders})",
-                    tuple(source_identities),
-                ):
-                    candidate_paths.add(str(row[0]))
+            with suppress(CruxibleError, ValueError, KeyError):
+                artifact: Any = (
+                    parse_line_spec(raw, path=path)
+                    if path.startswith("lines/")
+                    else parse_procedure(raw, path=path)
+                )
+                if artifact.lifecycle.state != "live":
+                    continue
+                for pin in dependency_pins(artifact):
+                    target = pin.target.qualified
+                    if target.startswith("Provider:"):
+                        candidate_paths.add(provider_path(target.removeprefix("Provider:")))
 
     if not candidate_paths and not deleted_provider_paths:
         return (), ()
@@ -2913,6 +2967,7 @@ def _maybe_gc_after_install(
     current_dir: Path,
     provider_name: str | None = None,
     moved_from_builds: Collection[str] = (),
+    settled_git_oid: str | None = None,
 ) -> None:
     """Bounded custody sweep for only the builds superseded by this install or move."""
 
@@ -2920,6 +2975,7 @@ def _maybe_gc_after_install(
         instance,
         provider_name=provider_name,
         moved_from_builds=moved_from_builds,
+        settled_git_oid=settled_git_oid,
     )
     if not candidate_locks and not candidate_builds:
         return

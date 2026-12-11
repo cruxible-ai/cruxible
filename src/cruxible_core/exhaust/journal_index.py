@@ -54,7 +54,7 @@ _R = TypeVar("_R")
 #: Bumped whenever a table or index changes shape: an index file written under
 #: another version is migrated or rebuilt from the retained journal, which is
 #: the authority (this file is a disposable cache).
-_SCHEMA_VERSION = 15
+_SCHEMA_VERSION = 16
 _TABLES = (
     "source_capture_landings",
     "capture_source_tallies",
@@ -99,9 +99,12 @@ CREATE INDEX IF NOT EXISTS proof_by_locator
  ON proof_locators(stream_id, run_ref, locator, record_id);
 CREATE TABLE IF NOT EXISTS proof_pending (
  record_id INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
- stream_id INTEGER NOT NULL, run_ref INTEGER NOT NULL, deferred_at TEXT);
+ stream_id INTEGER NOT NULL, run_ref INTEGER NOT NULL,
+ event_kind TEXT NOT NULL, deferred_at TEXT);
 CREATE INDEX IF NOT EXISTS proof_pending_run
  ON proof_pending(stream_id, run_ref, deferred_at, record_id);
+CREATE INDEX IF NOT EXISTS proof_pending_run_kind
+ ON proof_pending(stream_id, run_ref, event_kind, deferred_at, record_id);
 """
 
 
@@ -342,7 +345,7 @@ CREATE TRIGGER IF NOT EXISTS records_inserted AFTER INSERT ON records
  BEGIN
  INSERT INTO invocation_pending SELECT new.id, new.stream_id
   WHERE new.event_kind='provider_invocation_started';
- INSERT INTO proof_pending SELECT new.id, new.stream_id, new.run_ref, NULL
+ INSERT INTO proof_pending SELECT new.id, new.stream_id, new.run_ref, new.event_kind, NULL
   WHERE new.run_ref IS NOT NULL AND new.event_kind IN ('provider_invocation_completed',
   'terminal_egress','produced_capture','source_request_derived','source_read');
  INSERT INTO run_tallies SELECT new.stream_id,new.part_id,1
@@ -574,6 +577,99 @@ def _cited_rows(
         "ORDER BY p.partition_id, r.sequence",
         (stream_id, run_ref, *locators, stream_id, run_ref, stream_id, run_ref),
     ).fetchall()
+
+
+def _iter_pending_rows_by_kinds(
+    conn: sqlite3.Connection,
+    stream_id: int,
+    run_ref: int,
+    *,
+    head: str | None,
+    event_kinds: frozenset[str],
+    chunk_size: int = 8,
+) -> Iterator[sqlite3.Row]:
+    """Yield due pending proof records for *event_kinds* via ``proof_pending_run_kind``.
+
+    Uses bounded keyset chunks (``chunk_size=1`` for ``first_match`` lookups) so
+    a match near the start never materializes unrelated pending records or
+    conflicts with ``DELETE FROM proof_pending`` inside the caller loop.
+    """
+
+    base = (
+        "SELECT r.*, s.stream AS stream, pn.partition_id AS partition_id, "
+        "rn.run_id AS run_id, p.deferred_at AS _pending_deferred_at "
+        "FROM proof_pending p INDEXED BY proof_pending_run_kind "
+        "JOIN records r ON r.id=p.record_id "
+        "JOIN streams s ON s.id=r.stream_id "
+        "JOIN partition_names pn ON pn.id=r.part_id "
+        "LEFT JOIN run_names rn ON rn.id=r.run_ref "
+    )
+    for kind in sorted(event_kinds):
+        if head is None:
+            last_id = -1
+            while True:
+                batch = conn.execute(
+                    base
+                    + "WHERE p.stream_id=? AND p.run_ref=? AND p.event_kind=? "
+                    + "AND p.record_id>? ORDER BY p.record_id LIMIT ?",
+                    (stream_id, run_ref, kind, last_id, chunk_size),
+                ).fetchall()
+                if not batch:
+                    break
+                for row in batch:
+                    last_id = int(row["id"])
+                    yield row
+            continue
+        # Partition 1: deferred_at IS NULL (never deferred yet).
+        last_id = -1
+        while True:
+            batch = conn.execute(
+                base
+                + "WHERE p.stream_id=? AND p.run_ref=? AND p.event_kind=? "
+                + "AND p.deferred_at IS NULL AND p.record_id>? "
+                + "ORDER BY p.record_id LIMIT ?",
+                (stream_id, run_ref, kind, last_id, chunk_size),
+            ).fetchall()
+            if not batch:
+                break
+            for row in batch:
+                last_id = int(row["id"])
+                yield row
+        # Partitions 2 & 3: deferred_at < head, then deferred_at > head.
+        for op in ("<", ">"):
+            last_key: tuple[str, int] | None = None
+            while True:
+                if last_key is None:
+                    batch = conn.execute(
+                        base
+                        + "WHERE p.stream_id=? AND p.run_ref=? AND p.event_kind=? "
+                        + f"AND p.deferred_at {op} ? "
+                        + "ORDER BY p.deferred_at, p.record_id LIMIT ?",
+                        (stream_id, run_ref, kind, head, chunk_size),
+                    ).fetchall()
+                else:
+                    batch = conn.execute(
+                        base
+                        + "WHERE p.stream_id=? AND p.run_ref=? AND p.event_kind=? "
+                        + f"AND p.deferred_at {op} ? "
+                        + "AND (p.deferred_at > ? OR (p.deferred_at = ? AND p.record_id > ?)) "
+                        + "ORDER BY p.deferred_at, p.record_id LIMIT ?",
+                        (
+                            stream_id,
+                            run_ref,
+                            kind,
+                            head,
+                            last_key[0],
+                            last_key[0],
+                            last_key[1],
+                            chunk_size,
+                        ),
+                    ).fetchall()
+                if not batch:
+                    break
+                for row in batch:
+                    last_key = (str(row["_pending_deferred_at"]), int(row["id"]))
+                    yield row
 
 
 def _pending_rows(
@@ -1774,23 +1870,25 @@ class JournalIndex:
         *,
         run_id: str,
     ) -> frozenset[str]:
-        """Event kinds of proof records still pending/deferred for *run_id* (no payload reads)."""
+        """Event kinds of proof records still pending/deferred for *run_id* (O(1) per kind)."""
 
         with self.connection() as conn:
             stream_id = _lookup_stream(conn, _key(stream))
             run_ref = _lookup_run(conn, run_id)
             if stream_id is None or run_ref is None:
                 return frozenset()
-            return frozenset(
-                str(row[0])
-                for row in conn.execute(
-                    "SELECT DISTINCT r.event_kind "
-                    "FROM proof_pending p INDEXED BY proof_pending_run "
-                    "JOIN records r ON r.id=p.record_id "
-                    "WHERE p.stream_id=? AND p.run_ref=?",
-                    (stream_id, run_ref),
-                )
-            )
+            present: set[str] = set()
+            for kind in sorted(PROOF_LOCATOR_KINDS):
+                if (
+                    conn.execute(
+                        "SELECT 1 FROM proof_pending INDEXED BY proof_pending_run_kind "
+                        "WHERE stream_id=? AND run_ref=? AND event_kind=? LIMIT 1",
+                        (stream_id, run_ref, kind),
+                    ).fetchone()
+                    is not None
+                ):
+                    present.add(kind)
+            return frozenset(present)
 
     def located_records(
         self,
@@ -1822,9 +1920,19 @@ class JournalIndex:
                 if missing:
                     allowed_kinds = _locator_event_kinds(missing)
             if expand or missing:
-                for row in _pending_rows(conn, stream_id, run_id, head=None if retry else head):
-                    if allowed_kinds is not None and row["event_kind"] not in allowed_kinds:
-                        continue
+                pending_iter: Iterable[sqlite3.Row] = (
+                    _iter_pending_rows_by_kinds(
+                        conn,
+                        stream_id,
+                        run_ref,
+                        head=None if retry else head,
+                        event_kinds=allowed_kinds,
+                        chunk_size=1 if first_match else 8,
+                    )
+                    if allowed_kinds is not None
+                    else _pending_rows(conn, stream_id, run_id, head=None if retry else head)
+                )
+                for row in pending_iter:
                     try:
                         stored = self.read_row(row)
                         payload = read_payload(bodies, stored.record.payload_digest, access=access)

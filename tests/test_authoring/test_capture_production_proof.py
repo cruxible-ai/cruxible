@@ -427,7 +427,8 @@ def test_records_indexed_without_their_locators_are_projected_for_the_cited_run_
             (run_ref,),
         )
         connection.execute(
-            "INSERT INTO proof_pending SELECT id, stream_id, run_ref, NULL FROM records "
+            "INSERT INTO proof_pending "
+            "SELECT id, stream_id, run_ref, event_kind, NULL FROM records "
             "WHERE run_ref=? AND event_kind IN ('provider_invocation_completed',"
             "'terminal_egress','produced_capture','source_request_derived','source_read')",
             (run_ref,),
@@ -505,7 +506,8 @@ def _requeue_run(world: ProducedCaptures) -> None:
             (run_ref, run_ref),
         )
         connection.execute(
-            "INSERT OR IGNORE INTO proof_pending SELECT id, stream_id, run_ref, NULL FROM records "
+            "INSERT OR IGNORE INTO proof_pending "
+            "SELECT id, stream_id, run_ref, event_kind, NULL FROM records "
             f"WHERE run_ref=? AND event_kind IN {_PROOF_KINDS_SQL}",
             (run_ref,),
         )
