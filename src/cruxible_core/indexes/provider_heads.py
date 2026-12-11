@@ -37,6 +37,7 @@ CREATE TABLE provider_pinners (
  PRIMARY KEY(source_identity,target_identity)
 ) STRICT;
 CREATE INDEX provider_pinners_by_name ON provider_pinners(provider_name,source_identity,target_identity);
+CREATE INDEX provider_pinners_by_target ON provider_pinners(target_identity,source_identity);
 """
 
 

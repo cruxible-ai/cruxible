@@ -24,7 +24,10 @@ from cruxible_core.procedures.execution import (
     parse_admission_payload,
 )
 from cruxible_core.procedures.proposal_delivery import ProposalTerminalEgressSink
-from cruxible_core.procedures.terminal_payloads import join_terminal_egress_read
+from cruxible_core.procedures.terminal_payloads import (
+    join_admission_bound_read,
+    join_terminal_egress_read,
+)
 from cruxible_core.procedures.terminal_services import ProposalDeliveryRefused
 from cruxible_core.proposals.proposals import ProposalResult
 from cruxible_core.runtime.instance import PlaybillInstance
@@ -76,7 +79,11 @@ def _retained_run(
     for stored in journal.select_records(
         stream, run_id=reason.run_id, event_kind="admission_bound"
     ):
-        payload = read_payload(bodies, stored.record.payload_digest, access=access)
+        payload = join_admission_bound_read(
+            read_payload(bodies, stored.record.payload_digest, access=access),
+            bodies,
+            access=access,
+        )
         if not isinstance(payload, UnavailablePayload):
             # A Procedure proposal recompiles from its run's one current
             # admission, provider-planning or not: a provider-free direct

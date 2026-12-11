@@ -526,13 +526,24 @@ def test_batched_glob_manifest_verification_reads_entries_once_and_invalidates_o
         )
     assert manifest_reads == 1
 
-    # Body-loss invalidation still triggers on cold check even though entries_digest is cached.
+    # Body-loss invalidation triggers on BOTH an already-warmed resolver (memo
+    # rechecks manifest entries_digest against the caller's store) and a cold
+    # resolver even though entries_digest is cached in _MANIFEST_INDEX_CACHE.
+    force_missing = True
+    with pytest.raises(CaptureFormatError, match="manifest entries are unavailable"):
+        verify_capture(
+            digests[0],
+            contract=contract,
+            store=counting_store,
+            producer_artifact_digests=producer_digests,
+            producer_receipt_resolver=resolver,
+            require_production_proof=True,
+        )
     cold_resolver = journal_producer_receipt_resolver(
         journal=journal,
         instance_id=instance.descriptor.instance_id,
         bodies=bodies,
     )
-    force_missing = True
     with pytest.raises(CaptureFormatError, match="manifest entries are unavailable"):
         verify_capture(
             digests[0],
@@ -640,6 +651,83 @@ def test_v11_missing_commitments_body_degrades_to_unavailable_in_reads_and_run_f
     # run_failures catch_up advances cleanly without raising ExecutionError.
     run_failures.catch_up(instance, steps=2)
 
+    # Astra R2 P1 #2: recovery, recompilation, grain, and reservation recovery
+    # also degrade a missing v11 static commitments body to unavailable instead
+    # of raising ExecutionError or misclassifying it as corruption.
+    from types import SimpleNamespace
+
+    from cruxible_client.contracts.errors import ProposalStale
+    from cruxible_core.service.procedures.procedure_runs import (
+        load_playbill_procedure_run_grain,
+        service_recover_provider_invocations,
+    )
+    from cruxible_core.service.proposals.procedure_recompile import _retained_run
+    from cruxible_core.service.proposals.proposal_egress import _fold_partition
+    from cruxible_core.storage.material_reservations import (
+        ProcedureMaterialReservationStore,
+        make_pending_reservation,
+    )
+
+    run_records = journal.select_records(stream, run_id=state.run_id)
+    folded = _fold_partition(run_records, bodies=bodies, access=access)
+    assert folded[state.run_id].unavailable is True
+
+    started_rec = next(
+        row for row in run_records if row.record.event_kind == "provider_invocation_started"
+    )
+    started_payload = read_payload(bodies, started_rec.record.payload_digest, access=access)
+    assert isinstance(started_payload, dict)
+    service_recover_provider_invocations(
+        instance,
+        invocation_ids=(str(started_payload["invocation_id"]),),
+        recorded_at=datetime(2026, 7, 1, 12, 2, tzinfo=UTC),
+    )
+
+    grain = load_playbill_procedure_run_grain(instance, run_id=state.run_id)
+    assert getattr(grain.state.terminal, "code", None) == "replay_material_unavailable"
+
+    from cruxible_client.contracts.proposal_models import ProposalItemReason
+
+    op_id = "AIT-" + "0" * 32
+    member_path = "claims/CLM-" + "0" * 32 + ".json"
+    instance.proposal_evidence().write_item_reasons(
+        (
+            ProposalItemReason(
+                operation=op_id,
+                path=member_path,
+                item_key="item-1",
+                child_index=0,
+                procedure="Procedure:test.read",
+                run_id=state.run_id,
+                terminal="egress",
+                reason="missing v11 test",
+            ),
+        )
+    )
+    fake_origin = SimpleNamespace(
+        admission=SimpleNamespace(proposal_id="PROP-missing-v11", procedure_operation=op_id),
+        candidate=SimpleNamespace(members=(SimpleNamespace(path=member_path),)),
+    )
+    with pytest.raises(ProposalStale) as stale_exc:
+        _retained_run(instance, fake_origin)  # type: ignore[arg-type]
+    assert stale_exc.value.reason == "input_unavailable"
+
+    res_store = ProcedureMaterialReservationStore(tmp_path / "reservations")
+    pending = make_pending_reservation(
+        instance_id=instance.descriptor.instance_id,
+        run_id=state.run_id,
+        admission_binding_digest=adm_rec.record.admission_binding_digest,
+        input_name="doc",
+        plane="exhaust",
+        body_digest="sha256:" + "2" * 64,
+    )
+    with res_store.locked():
+        res_store.reserve_locked(pending)
+    released = res_store.recover(run_records, bodies=bodies)
+    assert released == ()
+    assert len(res_store.unavailable) == 1
+    assert res_store.unavailable[0].digest == commitments_digest
+
 
 def test_run_evidence_never_leaks_restricted_glob_filename_onto_readable_capture(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -702,3 +790,78 @@ def test_run_evidence_never_leaks_restricted_glob_filename_onto_readable_capture
     assert fake_readable_digest in by_digest
     assert by_digest[fake_readable_digest].path is None
     assert "secret_restricted_name.txt" not in str(by_digest[fake_readable_digest].path)
+
+
+def test_run_evidence_preserves_reused_single_file_capture_path_across_reruns(
+    tmp_path: Path,
+) -> None:
+    """Astra R2 P2 #1: single-file workspace.file Captures reused across unchanged reruns
+    still display their relative_path in ``procedure_run_evidence`` by resolving their
+    producing run's exact source_read receipt."""
+
+    from cruxible_client.contracts.authoring.inputs import LineInput
+    from cruxible_core.service.discovery.runs import procedure_run_evidence
+    from tests.support.operation_world import author, author_procedure
+    from tests.support.procedures import procedure_limits, procedure_spec
+
+    instance = _world(tmp_path)
+    root = tmp_path / "workspace"
+    (root / "data").mkdir(parents=True)
+    (root / "data" / "osv-advisory.json").write_bytes(b'{"id": "GHSA-0001"}\n')
+
+    author_procedure(
+        instance,
+        procedure_spec(
+            reference_text=True,
+            procedure="test.read.single",
+            input={},
+            output={"document": f"capture<{KIND}>"},
+            slots={"read": {"capability": "workspace.file@1"}},
+            steps=[
+                {
+                    "call": "doc",
+                    "captures": {"capture": KIND},
+                    "slot": "read",
+                    "input": {
+                        "logical_source": "commerce.production.orders",
+                        "relative_path": "data/osv-advisory.json",
+                    },
+                },
+            ],
+            returns={"fields": {"document": "$steps.doc.capture"}},
+            hard_caps=procedure_limits(provider_calls=10, capture_bytes=65_536),
+        ),
+    )
+    author(
+        instance,
+        LineInput.model_validate(
+            {
+                "kind": "line",
+                "name": "test.single-line",
+                "procedure_name": "test.read.single",
+                "bindings": {},
+                "acquisition": {},
+                "findings": {},
+                "parameters": {},
+            }
+        ),
+        name="line-test.single-line",
+    )
+
+    runs = [_run_glob_line(instance, root, line="test.single-line", minutes=m) for m in (0, 5, 10)]
+    digests = []
+    for run in runs:
+        assert run.status == "succeeded" and run.run_id is not None
+        assert isinstance(run.result, dict)
+        digests.append(run.result["document"])
+    # Unchanged reruns reuse the exact same Capture digest produced by run 1.
+    assert digests[0] == digests[1] == digests[2]
+
+    coord = instance.accepted_coordinate()
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+    for run in runs:
+        assert run.run_id is not None
+        ev = procedure_run_evidence(instance, coord, run.run_id, access=access)
+        assert len(ev.captures) == 1
+        assert ev.captures[0].digest == digests[0]
+        assert ev.captures[0].path == "data/osv-advisory.json"

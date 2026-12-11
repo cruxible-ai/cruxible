@@ -1714,7 +1714,50 @@ def _open_proposal_pinned_provider_paths(pinner_blobs: Mapping[str, bytes | None
     return pinned
 
 
-def _collect_instance_provider_refs(instance: PlaybillInstance) -> _ProviderReferences | None:
+def _ambiguous_head_paths(
+    connection: Any,
+    provider_names: Sequence[str],
+    *,
+    lock_hashes: tuple[str, ...] | None = None,
+) -> set[str]:
+    """Return top-sequence live paths for rare ``ambiguous=1`` provider names."""
+
+    found: set[str] = set()
+    for name in provider_names:
+        top_row = connection.execute(
+            "SELECT registration_sequence FROM main.providers "
+            "WHERE provider_name=? AND lifecycle='live' "
+            "ORDER BY registration_sequence DESC LIMIT 1",
+            (name,),
+        ).fetchone()
+        if top_row is None:
+            continue
+        top_seq = int(top_row[0])
+        if lock_hashes is None:
+            rows = connection.execute(
+                "SELECT path FROM main.providers "
+                "WHERE provider_name=? AND lifecycle='live' AND registration_sequence=?",
+                (name, top_seq),
+            )
+        else:
+            marks = ",".join("?" for _ in lock_hashes)
+            rows = connection.execute(
+                "SELECT path FROM main.providers "
+                "WHERE provider_name=? AND lifecycle='live' AND registration_sequence=? "
+                f"AND lock_sha256 IN ({marks})",
+                (name, top_seq, *lock_hashes),
+            )
+        for (path,) in rows:
+            found.add(str(path))
+    return found
+
+
+def _collect_instance_provider_refs(
+    instance: PlaybillInstance,
+    *,
+    candidate_build_names: Collection[str] | None = None,
+    candidate_lock_hashes: Collection[str] | None = None,
+) -> _ProviderReferences | None:
     """Collect provider refs retained for materialization-only custody GC.
 
     Retains local ``.venv`` and unpacked ``wheels/`` materializations for:
@@ -1725,43 +1768,140 @@ def _collect_instance_provider_refs(instance: PlaybillInstance) -> _ProviderRefe
     - every build referenced by an open Proposal (either directly under
       ``providers/`` or pinned by a live ``lines/``/``procedures/`` member).
 
-    Immutable superseded ``Provider`` ledger records remain ``lifecycle="live"``
-    without forcing their local materializations to stay on disk once unpinned.
+    When ``candidate_build_names`` and/or ``candidate_lock_hashes`` are given,
+    retention checks stay bounded to those candidate keys via indexed head,
+    pinner-target, and ``lock_sha256`` lookups instead of running a full mark
+    pass. Full-instance enumeration is reserved for explicit repair (both
+    candidate arguments ``None``). Neither mode scans historical ``main.providers``
+    rows.
+
     Returns None when an admission is mid-evaluation or inspection fails so the
     caller fails closed without deleting referenced files.
     """
 
     from cruxible_core.service.proposals.proposals import _bound_inventory
 
+    bounded = candidate_build_names is not None or candidate_lock_hashes is not None
+    wanted_builds = tuple(
+        sorted({b.removeprefix("Provider:") for b in (candidate_build_names or ()) if b})
+    )
+    wanted_identities = tuple(f"Provider:{b}" for b in wanted_builds)
+    wanted_provider_names = tuple(sorted({b.split("/", 1)[0] for b in wanted_builds}))
+    wanted_locks = tuple(
+        sorted({f"sha256:{h.removeprefix('sha256:')}" for h in (candidate_lock_hashes or ()) if h})
+    )
+
     refs = _ProviderReferences()
     try:
         coord = instance.accepted_coordinate()
         with instance.bind_accepted_projection(coord) as projection:
             connection = projection.typed.connection
-            paths = {
-                str(row[0])
-                for row in connection.execute(
-                    "SELECT p.path FROM main.provider_heads h "
-                    "JOIN main.providers p ON p.identity=h.identity "
-                    "WHERE h.ambiguous=0 AND h.identity IS NOT NULL AND p.lifecycle='live' "
-                    "UNION "
-                    "SELECT p.path FROM main.provider_heads h "
-                    "JOIN main.providers p ON p.provider_name=h.provider_name "
-                    "WHERE h.ambiguous=1 AND p.lifecycle='live' "
-                    "UNION "
-                    "SELECT p.path FROM main.providers p "
-                    "WHERE p.lifecycle='live' AND NOT EXISTS ("
-                    " SELECT 1 FROM main.provider_heads h WHERE h.provider_name=p.provider_name"
-                    ")"
+            if bounded and not wanted_locks and wanted_provider_names:
+                name_marks = ",".join("?" for _ in wanted_provider_names)
+                unindexed = connection.execute(
+                    "SELECT d.provider_name FROM main.provider_control_domains d "
+                    f"WHERE d.provider_name IN ({name_marks}) AND NOT EXISTS ("
+                    " SELECT 1 FROM main.provider_heads h WHERE h.provider_name=d.provider_name"
+                    ") LIMIT 1",
+                    wanted_provider_names,
+                ).fetchone()
+            else:
+                unindexed = connection.execute(
+                    "SELECT d.provider_name FROM main.provider_control_domains d "
+                    "WHERE NOT EXISTS ("
+                    " SELECT 1 FROM main.provider_heads h WHERE h.provider_name=d.provider_name"
+                    ") LIMIT 1"
+                ).fetchone()
+            if unindexed is not None:
+                return None
+
+            paths: set[str] = set()
+            if not bounded:
+                paths.update(
+                    str(row[0])
+                    for row in connection.execute(
+                        "SELECT p.path FROM main.provider_heads h "
+                        "CROSS JOIN main.providers p ON p.identity=h.identity "
+                        "WHERE h.ambiguous=0 AND h.identity IS NOT NULL AND p.lifecycle='live'"
+                    )
                 )
-            }
-            paths.update(
-                str(row[0])
-                for row in connection.execute(
-                    "SELECT DISTINCT b.path FROM main.provider_pinners p "
-                    "JOIN main.providers b ON b.identity=p.target_identity"
+                ambiguous_names = [
+                    str(row[0])
+                    for row in connection.execute(
+                        "SELECT provider_name FROM main.provider_heads WHERE ambiguous=1"
+                    )
+                ]
+                if ambiguous_names:
+                    paths.update(_ambiguous_head_paths(connection, ambiguous_names))
+                paths.update(
+                    str(row[0])
+                    for row in connection.execute(
+                        "SELECT DISTINCT b.path FROM main.provider_pinners p "
+                        "CROSS JOIN main.providers b ON b.identity=p.target_identity"
+                    )
                 )
-            )
+            else:
+                if wanted_provider_names:
+                    name_marks = ",".join("?" for _ in wanted_provider_names)
+                    ambiguous_build_names: list[str] = []
+                    for name, path, ambiguous in connection.execute(
+                        "SELECT h.provider_name, p.path, h.ambiguous "
+                        "FROM main.provider_heads h "
+                        "LEFT JOIN main.providers p "
+                        "ON p.identity=h.identity AND p.lifecycle='live' "
+                        f"WHERE h.provider_name IN ({name_marks})",
+                        wanted_provider_names,
+                    ):
+                        if path is not None:
+                            paths.add(str(path))
+                        if int(ambiguous or 0):
+                            ambiguous_build_names.append(str(name))
+                    if ambiguous_build_names:
+                        paths.update(_ambiguous_head_paths(connection, ambiguous_build_names))
+                if wanted_identities:
+                    id_marks = ",".join("?" for _ in wanted_identities)
+                    paths.update(
+                        str(row[0])
+                        for row in connection.execute(
+                            "SELECT DISTINCT b.path FROM main.provider_pinners p "
+                            "CROSS JOIN main.providers b ON b.identity=p.target_identity "
+                            f"WHERE p.target_identity IN ({id_marks})",
+                            wanted_identities,
+                        )
+                    )
+                if wanted_locks:
+                    lock_marks = ",".join("?" for _ in wanted_locks)
+                    paths.update(
+                        str(row[0])
+                        for row in connection.execute(
+                            "SELECT p.path FROM main.provider_heads h "
+                            "CROSS JOIN main.providers p ON p.identity=h.identity "
+                            "WHERE h.ambiguous=0 AND h.identity IS NOT NULL "
+                            f"AND p.lifecycle='live' AND p.lock_sha256 IN ({lock_marks})",
+                            wanted_locks,
+                        )
+                    )
+                    ambiguous_lock_names = [
+                        str(row[0])
+                        for row in connection.execute(
+                            "SELECT provider_name FROM main.provider_heads WHERE ambiguous=1"
+                        )
+                    ]
+                    if ambiguous_lock_names:
+                        paths.update(
+                            _ambiguous_head_paths(
+                                connection, ambiguous_lock_names, lock_hashes=wanted_locks
+                            )
+                        )
+                    paths.update(
+                        str(row[0])
+                        for row in connection.execute(
+                            "SELECT DISTINCT b.path FROM main.provider_pinners p "
+                            "CROSS JOIN main.providers b ON b.identity=p.target_identity "
+                            f"WHERE b.lock_sha256 IN ({lock_marks})",
+                            wanted_locks,
+                        )
+                    )
             blobs = {path: projection.typed.member_bytes(path) for path in sorted(paths)}
         for path, raw in blobs.items():
             _record_provider_refs(parse_provider(raw, path=path), refs)
@@ -2274,7 +2414,18 @@ def service_gc_provider_custody(
             environments=ProviderEnvironmentGcReport(skipped_active_leases=True),
             skipped_reason="active_provider_leases",
         )
-    instance_refs = _collect_instance_provider_refs(instance)
+    bounded_by_keys = candidate_installation_ids is None and (
+        candidate_lock_hashes is not None or candidate_build_names is not None
+    )
+    instance_refs = (
+        _collect_instance_provider_refs(
+            instance,
+            candidate_build_names=candidate_build_names,
+            candidate_lock_hashes=candidate_lock_hashes,
+        )
+        if bounded_by_keys
+        else _collect_instance_provider_refs(instance)
+    )
     if instance_refs is None:
         return ProviderCustodyGcReport(skipped_reason="instance_inspection_failed")
 
@@ -2315,11 +2466,32 @@ def service_gc_provider_custody(
 
     shared_refs = _ProviderReferences()
     shared_refs.update(instance_refs)
+    if bounded_by_keys and env_candidates is not None:
+        checked_locks = {h.removeprefix("sha256:") for h in (candidate_lock_hashes or ())}
+        extra_locks = tuple(
+            h for h in env_candidates if h.removeprefix("sha256:") not in checked_locks
+        )
+        if extra_locks:
+            extra_refs = _collect_instance_provider_refs(
+                instance, candidate_lock_hashes=extra_locks
+            )
+            if extra_refs is None:
+                return ProviderCustodyGcReport(
+                    removed_installations=removed_installs,
+                    kept_installations=kept_installs,
+                    reclaimed_bytes=install_bytes,
+                    skipped_reason="instance_inspection_failed",
+                )
+            shared_refs.update(extra_refs)
     primary_root = instance.root.resolve()
     for sibling in shared_instances:
         if sibling.root.resolve() == primary_root:
             continue
-        sibling_refs = _collect_instance_provider_refs(sibling)
+        sibling_refs = (
+            _collect_instance_provider_refs(sibling, candidate_lock_hashes=env_candidates)
+            if env_candidates is not None
+            else _collect_instance_provider_refs(sibling)
+        )
         if sibling_refs is None:
             return ProviderCustodyGcReport(
                 removed_installations=removed_installs,
@@ -2346,7 +2518,7 @@ def service_gc_provider_custody(
         if fresh_shared is None:
             return True
         for inst in fresh_shared:
-            fresh_refs = _collect_instance_provider_refs(inst)
+            fresh_refs = _collect_instance_provider_refs(inst, candidate_lock_hashes=(lock_hex,))
             if fresh_refs is None:
                 return True
             if lock_hex in fresh_refs.lock_hashes or (lock_hex, env_dirname) in fresh_refs.env_keys:

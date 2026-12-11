@@ -4190,6 +4190,7 @@ def verify_capture(
             )
         ):
             return memo.envelope
+    extra_bodies: list[str] = []
     envelope = _verify_capture_once(
         digest,
         store=store,
@@ -4198,6 +4199,7 @@ def verify_capture(
         producer_artifact_digests=producer_artifact_digests,
         producer_receipt_resolver=producer_receipt_resolver,
         require_production_proof=require_production_proof,
+        extra_required_bodies=extra_bodies,
     )
     if producer_receipt_resolver is not None and not isinstance(
         envelope.source, LedgerSourceReference
@@ -4214,6 +4216,8 @@ def verify_capture(
             ),
             production_proven=require_production_proof,
         )
+        if extra_bodies:
+            verified.derived["extra_required_bodies"] = tuple(dict.fromkeys(extra_bodies))
         if isinstance(producer_receipt_resolver, _RequestCaptureProofEpoch):
             epoch = producer_receipt_resolver._capture_proof_epoch()
             if epoch is not None:
@@ -4380,6 +4384,11 @@ def _memo_answers(
         store.verify(item) for item in required_capture_bodies(memo.envelope, memo.capture_digest)
     ):
         return False
+    extra_required = memo.derived.get("extra_required_bodies")
+    if isinstance(extra_required, tuple) and not all(
+        store.verify(item) for item in extra_required if isinstance(item, str)
+    ):
+        return False
     if require_production_proof and not memo.production_proven:
         return False
     executable = memo.envelope.run_coordinate.executable_identity
@@ -4400,6 +4409,7 @@ def _verify_capture_once(
     producer_receipt_resolver: ProducerReceiptResolverProtocol | None,
     require_production_proof: bool,
     erased_bodies: frozenset[str] = frozenset(),
+    extra_required_bodies: list[str] | None = None,
 ) -> CaptureEnvelopeV1 | CaptureEnvelope:
     content = store.read(
         digest,
@@ -4687,6 +4697,8 @@ def _verify_capture_once(
                         source_manifest = resolved_receipt.source_read_manifest
                         assert source_manifest is not None
                         indexed = _verified_manifest_index(store, source_manifest.entries_digest)
+                        if extra_required_bodies is not None:
+                            extra_required_bodies.append(source_manifest.entries_digest)
                         if (
                             indexed.entry_count != source_manifest.entry_count
                             or indexed.total_bytes != source_manifest.total_bytes

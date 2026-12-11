@@ -354,3 +354,125 @@ def test_event_index_sqlite_density_at_100_and_1000_records(tmp_path: Path) -> N
     marginal_bytes_per_record = (sizes[1_000] - sizes[100]) / 900
     assert bytes_per_record_1000 <= 800.0, bytes_per_record_1000
     assert marginal_bytes_per_record <= 800.0, marginal_bytes_per_record
+
+
+def test_next_facts_reclaims_interned_entries_across_1000_fixed_population_revisions(
+    tmp_path: Path,
+) -> None:
+    """Astra R2 P1 #5: replacing a fixed Claim population across 1,000 revisions via
+    ``_apply_facts`` reclaims obsolete ``intern_digests``, ``intern_slots``, and
+    ``intern_read_keys`` entries so dictionary size stays O(live claims), never O(revisions)."""
+
+    conn = sqlite3.connect(tmp_path / "revisions.sqlite3")
+    conn.executescript(facts._SCHEMA)  # noqa: SLF001
+    try:
+        cid = f"Claim:CLM-{0:032x}"
+        path = f"claims/CLM-{0:032x}.json"
+        for rev in range(1_000):
+            art_digest = f"sha256:{(rev + 1):064x}"
+            ct_digest = f"sha256:{(rev + 10_001):064x}"
+            cap_digest = f"sha256:{(rev + 20_001):064x}"
+            body_digest = f"sha256:{(rev + 30_001):064x}"
+            src_digest = f"sha256:{(rev + 40_001):064x}"
+            res_slot = facts._json([f"subjects/finding/f-{rev}.json", "status"])  # noqa: SLF001
+            prev_slot = (
+                facts._json([f"subjects/finding/f-{rev - 1}.json", "status"])  # noqa: SLF001
+                if rev > 0
+                else None
+            )
+            claim_facts = facts._Facts(  # noqa: SLF001
+                claim=None,  # type: ignore[arg-type]
+                row={
+                    "claim_id": cid,
+                    "path": path,
+                    "artifact_digest": art_digest,
+                    "lifecycle": "live",
+                    "predicate": "status",
+                    "qualifier": None,
+                    "subject_path": f"subjects/finding/f-{rev}.json",
+                    "object_path": None,
+                    "res_slot": res_slot,
+                    "conflict_slot": facts._conflict_slot(res_slot, None),  # noqa: SLF001
+                    "claim_type_digest": ct_digest,
+                    "input_digests": facts._json([cap_digest]),  # noqa: SLF001
+                    "lineage_digests": facts._json([art_digest]),  # noqa: SLF001
+                    "lineage_complete": 1,
+                    "verdict_json": '{"v":"supported"}',
+                    "verdict": "supported",
+                    "currency": "fresh",
+                    "status": "accepted",
+                    "visible": 1,
+                    "max_support_expiry_us": 1000,
+                    "set_args_json": None,
+                    "lower_us": 0,
+                    "upper_us": 1000,
+                    "error_code": None,
+                    "error_detail": None,
+                    "citation_error": None,
+                    "account_captures": None,
+                    "pin_targets": facts._json([]),  # noqa: SLF001
+                    "is_key": 0,
+                },
+                reads=frozenset({f"path:subjects/finding/f-{rev}.json", f"rev:{rev}"}),
+                capture_bodies={cap_digest: {body_digest: (1, 2, 3, 4)}},
+                citations=(
+                    (
+                        cid,
+                        f"CIT-{rev:032x}",
+                        f"sha256:{(rev + 50_001):064x}",
+                        32,
+                        "src.items",
+                        src_digest,
+                        0,
+                        32,
+                        None,
+                        1,
+                        None,
+                        "workspace",
+                        '{"kind":"span"}',
+                        0,
+                    ),
+                ),
+                unavailable_citations=(),
+                verdict=None,
+            )
+            delta = facts._Delta(  # noqa: SLF001
+                facts={cid: claim_facts},
+                statuses={cid: "accepted"},
+                slots={
+                    res_slot: facts._SlotResult(  # noqa: SLF001
+                        members=(cid,),
+                        cardinality="single",
+                        claim_type_digest=ct_digest,
+                        statuses={cid: "accepted"},
+                        error=None,
+                    )
+                },
+                emptied_slots={prev_slot} if prev_slot is not None else set(),
+                interval_slots={res_slot},
+            )
+            facts._apply_facts(conn, delta)  # noqa: SLF001
+        conn.commit()
+        live_claims = int(conn.execute("SELECT count(*) FROM claim_facts").fetchone()[0])
+        digests_count = int(conn.execute("SELECT count(*) FROM intern_digests").fetchone()[0])
+        slots_count = int(conn.execute("SELECT count(*) FROM intern_slots").fetchone()[0])
+        read_keys_count = int(conn.execute("SELECT count(*) FROM intern_read_keys").fetchone()[0])
+        assert live_claims == 1
+        # Only the 1 live revision's 5 digests (artifact, claim_type, capture, body, source),
+        # 1 slot, and 2 read keys remain -- zero accumulation from the 999 superseded revisions.
+        assert digests_count == 5, digests_count
+        assert slots_count == 1, slots_count
+        assert read_keys_count == 2, read_keys_count
+
+        # Deleting the final Claim + emptying its slot reclaims every dictionary entry to 0.
+        final_slot = facts._json([f"subjects/finding/f-{999}.json", "status"])  # noqa: SLF001
+        facts._apply_facts(  # noqa: SLF001
+            conn,
+            facts._Delta(removed={cid}, emptied_slots={final_slot}),  # noqa: SLF001
+        )
+        conn.commit()
+        assert int(conn.execute("SELECT count(*) FROM intern_digests").fetchone()[0]) == 0
+        assert int(conn.execute("SELECT count(*) FROM intern_slots").fetchone()[0]) == 0
+        assert int(conn.execute("SELECT count(*) FROM intern_read_keys").fetchone()[0]) == 0
+    finally:
+        conn.close()

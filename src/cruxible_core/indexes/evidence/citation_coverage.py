@@ -112,6 +112,7 @@ def coverage_rows(
             return (str(row["group_digest"]), str(row["source_kind"]), 1, logical_id)
         return (str(row["group_digest"]), str(row["source_kind"]), 0, "")
 
+    truncated = False
     if only_logical_sources is None:
         all_rows = reader._rows(
             f"SELECT p.{group_column} AS group_digest,p.capture_digest,p.contract_digest,"
@@ -132,6 +133,7 @@ def coverage_rows(
             key=lambda item: item.encode("utf-8"),
         )
         seen_digests: set[str] = set()
+        seen_exact_bytes: set[str] = set()
         # Fetch all cited captures for the observed sources in one indexed pass
         # per chunk and group in memory, avoiding O(G^2) rescans of
         # captures_by_logical_source when one source carries many content digests.
@@ -161,6 +163,8 @@ def coverage_rows(
                     and digest not in seen_digests
                 ):
                     seen_digests.add(digest)
+                    if str(row["commitment_digest_kind"]) == "exact_bytes":
+                        seen_exact_bytes.add(digest)
                     grouped_captures.setdefault(_group_key(row), []).append(row)
         if only_content_digests:
             commitment_digests = sorted(set(only_content_digests))
@@ -184,7 +188,23 @@ def coverage_rows(
                     digest = str(row["capture_digest"])
                     if digest not in seen_digests:
                         seen_digests.add(digest)
+                        if str(row["commitment_digest_kind"]) == "exact_bytes":
+                            seen_exact_bytes.add(digest)
                         grouped_captures.setdefault(_group_key(row), []).append(row)
+        # Bounded O(observed) omission probe: a scoped index cannot establish
+        # factual absence across the whole instance if any accepted Claim-cited
+        # exact_bytes Capture was excluded (for example, a self-source passage
+        # that might sit inside an observed file between other lines).
+        probe_rows = reader._rows(
+            "SELECT p.capture_digest "
+            "FROM captures p INDEXED BY captures_by_exact_bytes "
+            "WHERE p.commitment_digest_kind='exact_bytes' AND EXISTS ("
+            "SELECT 1 FROM citation_uses u INDEXED BY citations_by_capture "
+            "WHERE u.capture_digest=p.capture_digest AND u.owner_kind='Claim'"
+            ") LIMIT ?",
+            (len(seen_exact_bytes) + 1,),
+        )
+        truncated = any(str(row["capture_digest"]) not in seen_exact_bytes for row in probe_rows)
         for bucket in grouped_captures.values():
             bucket.sort(key=lambda item: str(item["capture_digest"]))
 
@@ -343,8 +363,13 @@ def coverage_rows(
             citations.append(EvidenceCitationV1.model_validate(values))
     ordered = tuple(sorted(citations, key=lambda item: item.sort_key))
     if version == 2:
-        return EvidenceCitationIndexV2.model_validate({"at": at, "citations": ordered}), envelopes
-    return EvidenceCitationIndexV1(at=at, citations=ordered), envelopes
+        return (
+            EvidenceCitationIndexV2.model_validate(
+                {"at": at, "citations": ordered, "truncated": truncated}
+            ),
+            envelopes,
+        )
+    return EvidenceCitationIndexV1(at=at, citations=ordered, truncated=truncated), envelopes
 
 
 def _indexed_description(row: dict[str, object]) -> dict[str, object]:

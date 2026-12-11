@@ -5776,6 +5776,8 @@ def load_playbill_procedure_run_grain(
         if kind not in {"admission_bound", "node_fired", "branch_evaluated", "attempt_finalized"}:
             continue
         payload = read_payload(bodies, stored.record.payload_digest, access=access)
+        if kind == "admission_bound":
+            payload = join_admission_bound_read(payload, bodies, access=access)
         if not isinstance(payload, dict):
             continue
         if kind == "admission_bound":
@@ -5888,6 +5890,8 @@ def service_recover_provider_invocations(
         completed: dict[str, ProviderInvocationCompleted] = {}
         for stored in records:
             payload = read_payload(bodies, stored.record.payload_digest, access=access)
+            if stored.record.event_kind == "admission_bound":
+                payload = join_admission_bound_read(payload, bodies, access=access)
             if isinstance(payload, UnavailablePayload):
                 admission = None
                 break

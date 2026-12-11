@@ -1326,3 +1326,137 @@ def test_precompile_isolates_site_hooks_propagates_errors_and_strips_staging_pat
     stage_bad.mkdir()
     with pytest.raises(subprocess.CalledProcessError):
         _stage_and_compile(stage_bad, source="def broken(:\n")
+
+
+def test_provider_gc_retention_sql_is_constant_across_historical_live_builds(
+    tmp_path: Path,
+) -> None:
+    """Astra R2 P1 #4: provider GC retention queries (both full mark and bounded
+    candidate / under-lock recheck) stay O(1) in SQLite VM steps as historical
+    live builds grow from 10 to 1,000 under one provider name."""
+
+    import sqlite3
+    from contextlib import contextmanager
+
+    from cruxible_core.indexes.provider_heads import SCHEMA_SQL as HEADS_SCHEMA
+
+    def _measure_vm_steps(n_builds: int) -> tuple[int, int, int]:
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(
+            """
+            CREATE TABLE providers (
+                identity TEXT PRIMARY KEY,
+                path TEXT NOT NULL UNIQUE,
+                lifecycle TEXT NOT NULL,
+                control_domain TEXT NOT NULL,
+                provider_name TEXT NOT NULL,
+                build_key TEXT,
+                distribution_version TEXT,
+                lock_sha256 TEXT,
+                registration_sequence INTEGER NOT NULL
+            ) STRICT;
+            CREATE INDEX providers_by_name ON providers(provider_name,identity);
+            CREATE INDEX providers_by_lock ON providers(lock_sha256,identity)
+                WHERE lock_sha256 IS NOT NULL;
+            """
+            + HEADS_SCHEMA
+        )
+        head_build = _distinct_build(tag_char="a", version="1.0.0", provider_id="acme.scan")[0]
+        head_bytes = render_provider(head_build)
+        head_id = head_build.identity.qualified
+        head_path = provider_path(head_build.identity.name)
+        for i in range(1, n_builds + 1):
+            ident = head_id if i == n_builds else f"Provider:acme.scan/0.{i}.0+b{i:04d}"
+            path = head_path if i == n_builds else f"providers/acme.scan/0.{i}.0+b{i:04d}.json"
+            lock = f"sha256:{i:064x}"
+            conn.execute(
+                "INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)",
+                (ident, path, "live", "local", "acme.scan", None, f"0.{i}.0", lock, i),
+            )
+        conn.execute("INSERT INTO provider_heads VALUES ('acme.scan', ?, 0)", (head_id,))
+        conn.execute(
+            "INSERT INTO provider_control_domains VALUES ('acme.scan', 'local', ?)", (n_builds,)
+        )
+
+        old_build = "acme.scan/0.1.0+b0001"
+        old_lock = f"{1:064x}"
+
+        class _FakeTyped:
+            def __init__(self) -> None:
+                self.connection = conn
+
+            def member_bytes(self, _path: str) -> bytes:
+                return head_bytes
+
+        class _FakeInstance:
+            root = tmp_path
+
+            def accepted_coordinate(self) -> Any:
+                return SimpleNamespace(
+                    git_oid="a" * 40,
+                    semantic_root="sha256:" + "1" * 64,
+                    generation_root="sha256:" + "2" * 64,
+                    compiler=SimpleNamespace(rule_digest="sha256:" + "3" * 64),
+                )
+
+            @contextmanager
+            def bind_accepted_projection(self, _coord: Any) -> Any:
+                yield SimpleNamespace(typed=_FakeTyped())
+
+            def proposal_evidence(self) -> Any:
+                return SimpleNamespace()
+
+        fake = _FakeInstance()
+        # Patch _bound_inventory in proposals to return None (no open proposals).
+        from cruxible_core.service.proposals import proposals as proposals_mod
+
+        orig_bound = proposals_mod._bound_inventory  # noqa: SLF001
+
+        @contextmanager
+        def _empty_inventory(*_args: Any, **_kwargs: Any) -> Any:
+            yield None
+
+        proposals_mod._bound_inventory = _empty_inventory  # type: ignore[assignment]  # noqa: SLF001
+        try:
+            vm = 0
+
+            def _tick() -> int:
+                nonlocal vm
+                vm += 1
+                return 0
+
+            conn.set_progress_handler(_tick, 1)
+            bounded_refs = service._collect_instance_provider_refs(  # noqa: SLF001
+                fake,  # type: ignore[arg-type]
+                candidate_build_names=(old_build,),
+                candidate_lock_hashes=(old_lock,),
+            )
+            bounded_vm = vm
+            assert bounded_refs is not None
+
+            vm = 0
+            recheck_refs = service._collect_instance_provider_refs(  # noqa: SLF001
+                fake,  # type: ignore[arg-type]
+                candidate_lock_hashes=(old_lock,),
+            )
+            recheck_vm = vm
+            assert recheck_refs is not None
+            assert old_lock not in recheck_refs.lock_hashes
+
+            vm = 0
+            full_refs = service._collect_instance_provider_refs(fake)  # type: ignore[arg-type]  # noqa: SLF001
+            full_vm = vm
+            assert full_refs is not None
+            assert head_build.identity.name in full_refs.build_names
+            conn.set_progress_handler(None, 0)
+        finally:
+            proposals_mod._bound_inventory = orig_bound  # type: ignore[assignment]  # noqa: SLF001
+            conn.close()
+        return bounded_vm, recheck_vm, full_vm
+
+    bounded_10, recheck_10, full_10 = _measure_vm_steps(10)
+    bounded_1000, recheck_1000, full_1000 = _measure_vm_steps(1000)
+    assert bounded_10 > 0 and recheck_10 > 0 and full_10 > 0
+    assert bounded_1000 <= bounded_10 * 2 + 50, (bounded_10, bounded_1000)
+    assert recheck_1000 <= recheck_10 * 2 + 50, (recheck_10, recheck_1000)
+    assert full_1000 <= full_10 * 2 + 50, (full_10, full_1000)

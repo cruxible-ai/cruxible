@@ -430,14 +430,16 @@ def test_scoped_coverage_rows_scales_linearly_across_many_digests_on_one_source(
         conn.set_progress_handler(None, 0)
         conn.close()
         assert len(idx.citations) == group_count
+        assert idx.truncated is True
         return captures_queries, total_queries, vm_steps, len(idx.citations)
 
     cap_q_10, tot_q_10, vm_10, count_10 = _measure_groups(10)
     cap_q_100, tot_q_100, vm_100, count_100 = _measure_groups(100)
     assert count_10 == 10 and count_100 == 100
-    # Captures and citation_uses are each queried in one batched pass regardless of group count.
-    assert cap_q_10 == 1 and cap_q_100 == 1
-    assert tot_q_10 == 2 and tot_q_100 == 2
+    # Captures (one batched fetch + one bounded omission probe) and citation_uses
+    # stay O(1) in query count regardless of group count.
+    assert cap_q_10 == 2 and cap_q_100 == 2
+    assert tot_q_10 == 3 and tot_q_100 == 3
     # 10x more digest groups must scale linearly in SQLite VM steps (ratio < 15x,
     # never the ~59x quadratic blowup from per-group rescans).
     assert vm_10 > 0

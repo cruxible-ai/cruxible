@@ -127,7 +127,10 @@ if TYPE_CHECKING:
 #: ``res_slot``/``conflict_slot`` (``intern_slots``), ``read_key`` (``intern_read_keys``),
 #: and digests (``intern_digests``); drop redundant JSON columns (``input_digests``,
 #: ``lineage_digests``, ``pin_targets``); and store compact lossless ``verdict_json``.
-FORMAT = 29
+#: 30: reference-counted ``intern_slots``, ``intern_read_keys``, and ``intern_digests``
+#: with automatic zero-ref reclamation triggers so fixed-population revisions never
+#: accumulate obsolete dictionary entries between rebuilds.
+FORMAT = 30
 #: (<TEXT>, <CLAIM_ID>), and a due dispatch names its Line. A state built at 15 stores
 #: rows with the old commands and ids, so it must rebuild once. (15: subject-end entries
 #: per (end, pair) key; live key-object index.)
@@ -155,13 +158,13 @@ CREATE TABLE cursors (
  expire INTEGER NOT NULL, sweep INTEGER NOT NULL, evaluated_at TEXT NOT NULL
 ) STRICT;
 CREATE TABLE intern_slots (
- id INTEGER PRIMARY KEY, slot TEXT NOT NULL UNIQUE
+ id INTEGER PRIMARY KEY, slot TEXT NOT NULL UNIQUE, ref_count INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE TABLE intern_read_keys (
- id INTEGER PRIMARY KEY, read_key TEXT NOT NULL UNIQUE
+ id INTEGER PRIMARY KEY, read_key TEXT NOT NULL UNIQUE, ref_count INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE TABLE intern_digests (
- id INTEGER PRIMARY KEY, digest BLOB NOT NULL UNIQUE
+ id INTEGER PRIMARY KEY, digest BLOB NOT NULL UNIQUE, ref_count INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE TABLE claim_facts (
  id INTEGER PRIMARY KEY,
@@ -289,6 +292,60 @@ CREATE TRIGGER tally_removed AFTER DELETE ON claim_facts BEGIN
 CREATE TRIGGER tally_moved AFTER UPDATE OF status ON claim_facts BEGIN
  UPDATE tally SET count=count-1 WHERE status=coalesce(old.status,'error');
  UPDATE tally SET count=count+1 WHERE status=coalesce(new.status,'error'); END;
+CREATE TRIGGER claim_facts_intern_added AFTER INSERT ON claim_facts BEGIN
+ UPDATE intern_slots SET ref_count=ref_count+1 WHERE id=new.res_slot_id;
+ UPDATE intern_digests SET ref_count=ref_count+1 WHERE id=new.artifact_digest_id;
+ UPDATE intern_digests SET ref_count=ref_count+1 WHERE id=new.claim_type_id; END;
+CREATE TRIGGER claim_facts_intern_removed AFTER DELETE ON claim_facts BEGIN
+ UPDATE intern_slots SET ref_count=ref_count-1 WHERE id=old.res_slot_id;
+ DELETE FROM intern_slots WHERE id=old.res_slot_id AND ref_count<=0;
+ UPDATE intern_digests SET ref_count=ref_count-1 WHERE id=old.artifact_digest_id;
+ UPDATE intern_digests SET ref_count=ref_count-1 WHERE id=old.claim_type_id;
+ DELETE FROM intern_digests WHERE id=old.artifact_digest_id AND ref_count<=0;
+ DELETE FROM intern_digests WHERE id=old.claim_type_id AND ref_count<=0; END;
+CREATE TRIGGER slot_status_intern_added AFTER INSERT ON slot_status BEGIN
+ UPDATE intern_slots SET ref_count=ref_count+1 WHERE id=new.res_slot_id;
+ UPDATE intern_digests SET ref_count=ref_count+1 WHERE id=new.claim_type_id; END;
+CREATE TRIGGER slot_status_intern_removed AFTER DELETE ON slot_status BEGIN
+ UPDATE intern_slots SET ref_count=ref_count-1 WHERE id=old.res_slot_id;
+ DELETE FROM intern_slots WHERE id=old.res_slot_id AND ref_count<=0;
+ UPDATE intern_digests SET ref_count=ref_count-1 WHERE id=old.claim_type_id;
+ DELETE FROM intern_digests WHERE id=old.claim_type_id AND ref_count<=0; END;
+CREATE TRIGGER slot_status_intern_updated AFTER UPDATE OF claim_type_id ON slot_status
+ WHEN old.claim_type_id IS NOT new.claim_type_id BEGIN
+ UPDATE intern_digests SET ref_count=ref_count-1 WHERE id=old.claim_type_id;
+ UPDATE intern_digests SET ref_count=ref_count+1 WHERE id=new.claim_type_id;
+ DELETE FROM intern_digests WHERE id=old.claim_type_id AND ref_count<=0; END;
+CREATE TRIGGER fact_reads_intern_added AFTER INSERT ON fact_reads BEGIN
+ UPDATE intern_read_keys SET ref_count=ref_count+1 WHERE id=new.read_key_id; END;
+CREATE TRIGGER fact_reads_intern_removed AFTER DELETE ON fact_reads BEGIN
+ UPDATE intern_read_keys SET ref_count=ref_count-1 WHERE id=old.read_key_id;
+ DELETE FROM intern_read_keys WHERE id=old.read_key_id AND ref_count<=0; END;
+CREATE TRIGGER claim_inputs_intern_added AFTER INSERT ON claim_inputs BEGIN
+ UPDATE intern_digests SET ref_count=ref_count+1 WHERE id=new.digest_id; END;
+CREATE TRIGGER claim_inputs_intern_removed AFTER DELETE ON claim_inputs BEGIN
+ UPDATE intern_digests SET ref_count=ref_count-1 WHERE id=old.digest_id;
+ DELETE FROM intern_digests WHERE id=old.digest_id AND ref_count<=0; END;
+CREATE TRIGGER claim_lineage_intern_added AFTER INSERT ON claim_lineage BEGIN
+ UPDATE intern_digests SET ref_count=ref_count+1 WHERE id=new.digest_id; END;
+CREATE TRIGGER claim_lineage_intern_removed AFTER DELETE ON claim_lineage BEGIN
+ UPDATE intern_digests SET ref_count=ref_count-1 WHERE id=old.digest_id;
+ DELETE FROM intern_digests WHERE id=old.digest_id AND ref_count<=0; END;
+CREATE TRIGGER capture_bodies_intern_added AFTER INSERT ON capture_bodies BEGIN
+ UPDATE intern_digests SET ref_count=ref_count+1 WHERE id=new.body_id;
+ UPDATE intern_digests SET ref_count=ref_count+1 WHERE id=new.capture_id; END;
+CREATE TRIGGER capture_bodies_intern_removed AFTER DELETE ON capture_bodies BEGIN
+ UPDATE intern_digests SET ref_count=ref_count-1 WHERE id=old.body_id;
+ UPDATE intern_digests SET ref_count=ref_count-1 WHERE id=old.capture_id;
+ DELETE FROM intern_digests WHERE id=old.body_id AND ref_count<=0;
+ DELETE FROM intern_digests WHERE id=old.capture_id AND ref_count<=0; END;
+CREATE TRIGGER citation_commitments_intern_added AFTER INSERT ON citation_commitments
+ WHEN new.source_digest_id IS NOT NULL BEGIN
+ UPDATE intern_digests SET ref_count=ref_count+1 WHERE id=new.source_digest_id; END;
+CREATE TRIGGER citation_commitments_intern_removed AFTER DELETE ON citation_commitments
+ WHEN old.source_digest_id IS NOT NULL BEGIN
+ UPDATE intern_digests SET ref_count=ref_count-1 WHERE id=old.source_digest_id;
+ DELETE FROM intern_digests WHERE id=old.source_digest_id AND ref_count<=0; END;
 """
     + rows.SCHEMA
 )
@@ -2276,11 +2333,14 @@ def _apply_facts(connection: sqlite3.Connection, delta: _Delta) -> set[str]:
         if emptied_id is not None:
             connection.execute("DELETE FROM slot_status WHERE res_slot_id=?", (emptied_id,))
     for res_slot, result in sorted(delta.slots.items()):
-        res_slot_id = _intern(connection, "intern_slots", "slot", res_slot, slot_cache)
+        # Do not reuse per-delta intern caches here: emptied_slots or an
+        # earlier slot_status claim_type_id update may reclaim an unreferenced
+        # intern id mid-loop.
+        res_slot_id = _intern(connection, "intern_slots", "slot", res_slot)
         slot_type_id = (
             None
             if result.claim_type_digest is None
-            else _intern_digest(connection, result.claim_type_digest, digest_cache)
+            else _intern_digest(connection, result.claim_type_digest)
         )
         connection.execute(
             "INSERT INTO slot_status VALUES (?,?,?,?,?,NULL,NULL,?,?) ON CONFLICT(res_slot_id) "

@@ -79,6 +79,8 @@ CREATE INDEX captures_by_commitment ON captures(evidence_commitment_digest,captu
 CREATE INDEX captures_by_observed_content ON captures(observed_content_digest,capture_digest);
 CREATE INDEX captures_by_logical_source ON captures(logical_source_id,capture_digest);
 CREATE INDEX captures_by_source_ref ON captures(source_ref_key,capture_digest);
+CREATE INDEX captures_by_exact_bytes ON captures(capture_digest)
+ WHERE commitment_digest_kind='exact_bytes';
 CREATE TABLE capture_count (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), amount INTEGER NOT NULL CHECK(amount>0)
 ) STRICT;

@@ -2222,6 +2222,7 @@ def _coverage_v3_fields(
     *,
     source_id: str,
     content: bytes,
+    scoped_to_observed_sources: bool = False,
 ) -> tuple[
     list[dict[str, object]],
     list[dict[str, object]],
@@ -2232,7 +2233,19 @@ def _coverage_v3_fields(
     notes: set[str] = set()
     if span.get("tag") != "playbill-coverage-span-result-v3":
         return [], [], [], ("coverage_result_version_unsupported",)
-    if span.get("health") != "complete":
+    coverage_meta = span.get("coverage")
+    span_reasons = coverage_meta.get("reason_codes") if isinstance(coverage_meta, Mapping) else None
+    # When workspace observation explicitly scoped coverage to observed sources,
+    # a partial span whose sole reason is ``evidence_index_truncated`` means
+    # only foreign/unobserved citations were excluded -- every citation naming
+    # this observed source was loaded and scanned completely.
+    scoped_foreign_only = (
+        scoped_to_observed_sources
+        and span.get("health") == "partial"
+        and isinstance(span_reasons, list)
+        and span_reasons == ["evidence_index_truncated"]
+    )
+    if span.get("health") != "complete" and not scoped_foreign_only:
         notes.add("coverage_" + str(span.get("health", "unavailable")))
     if span.get("ambiguous_occurrence_count", 0):
         notes.add("coverage_occurrence_ambiguous")
@@ -3224,7 +3237,10 @@ def observe_next_workspace_with_coverage(
         windows: list[dict[str, object]] = []
         if not notes:
             occurrences, proofs, windows, scan_notes = _coverage_v3_fields(
-                candidates[0], source_id=source_id, content=content
+                candidates[0],
+                source_id=source_id,
+                content=content,
+                scoped_to_observed_sources=bool(resolve_kwargs.get("only_observed_sources")),
             )
             notes.extend(scan_notes)
         enriched[source_id] = {

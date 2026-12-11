@@ -582,7 +582,12 @@ class ProcedureMaterialReservationStore:
                             matches.append(stored)
                         continue
                     try:
+                        from cruxible_core.procedures.terminal_payloads import (
+                            join_admission_bound_read,
+                        )
+
                         payload = read_payload(bodies, record.payload_digest, access=access)
+                        payload = join_admission_bound_read(payload, bodies, access=access)
                         if isinstance(payload, UnavailablePayload):
                             self.unavailable.append(payload)
                             unavailable_reservations.add(reservation.reservation_id)

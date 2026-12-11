@@ -626,28 +626,36 @@ def procedure_run_evidence(
     )
     # Single-file workspace.file reads record relative_path on their own source_read receipt
     # rather than inside envelope.source.coordinate (glob Captures already carry coordinate
-    # relative_path). Index only single-file receipts by exact receipt_digest so a restricted
-    # glob or another acquisition sharing (source, bytes_digest) can never leak its path onto
-    # an unrelated readable Capture (C14).
+    # relative_path). Resolve paths lazily from each readable Capture's producing run by
+    # exact receipt_digest (after the C14 withholding check) so reused single-file Captures
+    # keep their path across unchanged reruns and restricted glob paths never leak.
     from cruxible_client.contracts.captures import (
         CaptureEnvelope,
         ProviderInvocationCaptureEvidence,
     )
 
-    source_read_paths_by_receipt: dict[str, str] = {}
+    stream = procedure_run_stream(instance)
     assert journal is not None
-    for stored in journal.index.select(
-        procedure_run_stream(instance), run_id=run_id, event_kind="source_read", limit=256
-    ):
-        sr_payload = run_payload(instance, stored.record.payload_digest)
-        if not isinstance(sr_payload, Mapping):
-            continue
-        receipt = sr_payload.get("receipt")
-        receipt_digest = sr_payload.get("receipt_digest")
-        if isinstance(receipt, Mapping) and isinstance(receipt_digest, str) and receipt_digest:
-            sr_path = receipt.get("relative_path")
-            if isinstance(sr_path, str) and sr_path:
-                source_read_paths_by_receipt.setdefault(receipt_digest, sr_path)
+    paths_by_producing_run: dict[str, dict[str, str]] = {}
+
+    def _source_read_path(producing_run_id: str, receipt_digest: str) -> str | None:
+        cached = paths_by_producing_run.get(producing_run_id)
+        if cached is None:
+            cached = {}
+            for stored in journal.select_records(
+                stream, run_id=producing_run_id, event_kind="source_read"
+            ):
+                sr_payload = run_payload(instance, stored.record.payload_digest)
+                if not isinstance(sr_payload, Mapping):
+                    continue
+                receipt = sr_payload.get("receipt")
+                sr_digest = sr_payload.get("receipt_digest")
+                if isinstance(receipt, Mapping) and isinstance(sr_digest, str) and sr_digest:
+                    sr_path = receipt.get("relative_path")
+                    if isinstance(sr_path, str) and sr_path:
+                        cached.setdefault(sr_digest, sr_path)
+            paths_by_producing_run[producing_run_id] = cached
+        return cached.get(receipt_digest)
 
     names = CaptureContractNames(instance, coordinate)
     rows: list[GetRunSourceCapture] = []
@@ -699,8 +707,9 @@ def procedure_run_evidence(
                 and isinstance(envelope.production_evidence, ProviderInvocationCaptureEvidence)
             ):
                 sr_digest = envelope.production_evidence.source_read_receipt_digest
-                if sr_digest is not None:
-                    path_val = source_read_paths_by_receipt.get(sr_digest)
+                producing_run_id = envelope.run_coordinate.run_id
+                if producing_run_id and sr_digest is not None:
+                    path_val = _source_read_path(producing_run_id, sr_digest)
         rows.append(
             GetRunSourceCapture(
                 capture=handle,
