@@ -1081,6 +1081,7 @@ def sweep_unreferenced_provider_environments(
     candidate_lock_hashes: Collection[str] | None = None,
     has_active_leases: bool = False,
     recheck_referenced: Callable[[str, str], bool] | None = None,
+    delete_if_unreferenced: Callable[[str, str, Callable[[], None]], bool] | None = None,
 ) -> ProviderEnvironmentGcReport:
     """Remove unreferenced environments under ``<cache_root>/raw-locks``.
 
@@ -1176,17 +1177,30 @@ def sweep_unreferenced_provider_environments(
                     kept += 1
                     has_remaining_dirs = True
                     continue
-                if recheck_referenced is not None and recheck_referenced(lock_dir.name, entry.name):
-                    kept += 1
-                    has_remaining_dirs = True
-                    continue
-                if entry.is_symlink() or not entry.is_dir():
-                    continue
-                size = directory_size_bytes(entry)
-                shutil.rmtree(entry)
-                forget_provider_files(cache_root, entry)
-                reclaimed += size
-                removed_envs.append(entry)
+
+                def _remove_entry() -> None:
+                    nonlocal reclaimed
+                    if entry.is_symlink() or not entry.is_dir():
+                        return
+                    size = directory_size_bytes(entry)
+                    shutil.rmtree(entry)
+                    forget_provider_files(cache_root, entry)
+                    reclaimed += size
+                    removed_envs.append(entry)
+
+                if delete_if_unreferenced is not None:
+                    if not delete_if_unreferenced(lock_dir.name, entry.name, _remove_entry):
+                        kept += 1
+                        has_remaining_dirs = True
+                        continue
+                else:
+                    if recheck_referenced is not None and recheck_referenced(
+                        lock_dir.name, entry.name
+                    ):
+                        kept += 1
+                        has_remaining_dirs = True
+                        continue
+                    _remove_entry()
             except OSError:
                 kept += 1
                 has_remaining_dirs = True

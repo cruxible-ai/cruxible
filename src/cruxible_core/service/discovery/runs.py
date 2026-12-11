@@ -650,6 +650,7 @@ def procedure_run_evidence(
             bodies=bodies,
             access=service_access,
             expand=False,
+            first_match=True,
         )
         for stored in located:
             if stored.record.event_kind != "source_read":

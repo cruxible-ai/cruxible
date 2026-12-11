@@ -480,6 +480,43 @@ def _resolve_stream_arg(conn: sqlite3.Connection, key: str | int) -> int | None:
     return _lookup_stream(conn, key)
 
 
+def _locator_event_kinds(locators: Iterable[str]) -> frozenset[str]:
+    """Return the subset of ``PROOF_LOCATOR_KINDS`` that can emit any locator in *locators*."""
+
+    kinds: set[str] = set()
+    for locator in locators:
+        if locator.startswith("source_read:"):
+            kinds.add("source_read")
+        elif locator.startswith("capture:"):
+            kinds.update(("produced_capture", "terminal_egress"))
+        elif locator.startswith("receipt:"):
+            kinds.update(("provider_invocation_completed", "terminal_egress"))
+        else:
+            return PROOF_LOCATOR_KINDS
+    return frozenset(kinds)
+
+
+def _present_locators(
+    conn: sqlite3.Connection,
+    stream_id: int,
+    run_ref: int,
+    locators: tuple[str, ...],
+) -> set[str]:
+    """Return the subset of *locators* already indexed in ``proof_locators``."""
+
+    if not locators:
+        return set()
+    marks = ",".join("?" for _ in locators)
+    return {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT DISTINCT locator FROM proof_locators INDEXED BY proof_by_locator "
+            f"WHERE stream_id=? AND run_ref=? AND locator IN ({marks})",
+            (stream_id, run_ref, *locators),
+        )
+    }
+
+
 def _direct_located_rows(
     conn: sqlite3.Connection, key: str | int, run_id: str, locators: tuple[str, ...]
 ) -> list[sqlite3.Row]:
@@ -1731,6 +1768,30 @@ class JournalIndex:
             )
         conn.execute("DELETE FROM proof_pending WHERE record_id=?", (row["id"],))
 
+    def deferred_proof_event_kinds(
+        self,
+        stream: JournalStreamIdentityV1,
+        *,
+        run_id: str,
+    ) -> frozenset[str]:
+        """Event kinds of proof records still pending/deferred for *run_id* (no payload reads)."""
+
+        with self.connection() as conn:
+            stream_id = _lookup_stream(conn, _key(stream))
+            run_ref = _lookup_run(conn, run_id)
+            if stream_id is None or run_ref is None:
+                return frozenset()
+            return frozenset(
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT DISTINCT r.event_kind "
+                    "FROM proof_pending p INDEXED BY proof_pending_run "
+                    "JOIN records r ON r.id=p.record_id "
+                    "WHERE p.stream_id=? AND p.run_ref=?",
+                    (stream_id, run_ref),
+                )
+            )
+
     def located_records(
         self,
         stream: JournalStreamIdentityV1,
@@ -1741,6 +1802,7 @@ class JournalIndex:
         access: Any,
         retry: bool = False,
         expand: bool = True,
+        first_match: bool = False,
     ) -> tuple[tuple[StoredProcedureJournalRecordV1, ...], bool]:
         """The records of one run a citation of these locators reads, plus deferred status."""
 
@@ -1752,20 +1814,34 @@ class JournalIndex:
             run_ref = _lookup_run(conn, run_id)
             if stream_id is None or run_ref is None:
                 return (), False
-            for row in _pending_rows(conn, stream_id, run_id, head=None if retry else head):
-                try:
-                    stored = self.read_row(row)
-                    payload = read_payload(bodies, stored.record.payload_digest, access=access)
-                    if isinstance(payload, UnavailablePayload):
-                        raise LookupError("proof payload unavailable")
-                    found = proof_locators(row["event_kind"], payload)
-                except (LookupError, OSError, TypeError, CruxibleError, ValueError):
-                    conn.execute(
-                        "UPDATE proof_pending SET deferred_at=? WHERE record_id=?",
-                        (head or "", row["id"]),
-                    )
-                    continue
-                self._locate(conn, row, found)
+            missing: set[str] | None = None
+            allowed_kinds: frozenset[str] | None = None
+            if not expand:
+                present = _present_locators(conn, stream_id, run_ref, locators)
+                missing = set(locators) - present
+                if missing:
+                    allowed_kinds = _locator_event_kinds(missing)
+            if expand or missing:
+                for row in _pending_rows(conn, stream_id, run_id, head=None if retry else head):
+                    if allowed_kinds is not None and row["event_kind"] not in allowed_kinds:
+                        continue
+                    try:
+                        stored = self.read_row(row)
+                        payload = read_payload(bodies, stored.record.payload_digest, access=access)
+                        if isinstance(payload, UnavailablePayload):
+                            raise LookupError("proof payload unavailable")
+                        found = proof_locators(row["event_kind"], payload)
+                    except (LookupError, OSError, TypeError, CruxibleError, ValueError):
+                        conn.execute(
+                            "UPDATE proof_pending SET deferred_at=? WHERE record_id=?",
+                            (head or "", row["id"]),
+                        )
+                        continue
+                    self._locate(conn, row, found)
+                    if missing is not None:
+                        missing.difference_update(found)
+                        if first_match and not missing:
+                            break
             held = (
                 conn.execute(
                     "SELECT 1 FROM proof_pending INDEXED BY proof_pending_run "

@@ -1683,3 +1683,276 @@ def test_bounded_gc_and_recheck_scale_independently_of_unrelated_open_proposals(
     vm_60, _ = _measure_open_proposals(60)
     assert vm_5 > 0
     assert vm_60 <= vm_5 * 2 + 50, (vm_5, vm_60)
+
+
+def test_installation_and_env_gc_hold_accepted_head_in_canonical_lock_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra R5 P1 #1 & #2: installation and shared-environment deletions both execute
+    under ``holding_accepted_head()`` (_state_lock -> activation_lock, never bare
+    ``accepted_head_held()``) so GC cannot deadlock with writers or race pin publication."""
+
+    from contextlib import contextmanager
+
+    state_root = tmp_path / "state"
+    instance = _init(tmp_path / "inst-lock-order")
+    operator = _fake_operator(state_root)
+    b1, lock1, mat1, dep1 = _distinct_build(tag_char="1", version="1.0.0", provider_id="locked")
+    b2, lock2, mat2, dep2 = _distinct_build(tag_char="2", version="2.0.0", provider_id="locked")
+    _propose_build(instance, b1, suffix="b1", activate=True)
+    _propose_build(instance, b2, suffix="b2", activate=True)
+
+    env1, inst1 = _materialize_fake_custody(
+        instance,
+        state_root,
+        build=b1,
+        lock_hex=lock1,
+        mat_hex=mat1,
+        deployment_digest=dep1,
+        install_id="1" * 64,
+    )
+    _materialize_fake_custody(
+        instance,
+        state_root,
+        build=b2,
+        lock_hex=lock2,
+        mat_hex=mat2,
+        deployment_digest=dep2,
+        install_id="2" * 64,
+    )
+
+    holding_depth = 0
+    rmtree_depths: list[tuple[Path, int]] = []
+
+    orig_holding = instance.holding_accepted_head
+
+    @contextmanager
+    def _traced_holding() -> Any:
+        nonlocal holding_depth
+        with orig_holding() as oid:
+            holding_depth += 1
+            try:
+                yield oid
+            finally:
+                holding_depth -= 1
+
+    def _forbid_bare_accepted_head_held() -> Any:
+        raise AssertionError("GC must use holding_accepted_head(), not bare accepted_head_held()")
+
+    monkeypatch.setattr(instance, "holding_accepted_head", _traced_holding)
+    monkeypatch.setattr(instance, "accepted_head_held", _forbid_bare_accepted_head_held)
+
+    import shutil as shutil_mod
+
+    orig_rmtree = shutil_mod.rmtree
+
+    def _traced_rmtree(path: Any, *args: Any, **kwargs: Any) -> Any:
+        rmtree_depths.append((Path(path), holding_depth))
+        return orig_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil_mod, "rmtree", _traced_rmtree)
+
+    report = service.service_gc_provider_custody(
+        instance,
+        operator=operator,
+        candidate_build_names=(b1.identity.name,),
+        candidate_lock_hashes=(lock1,),
+    )
+    assert not inst1.exists()
+    assert not env1.exists()
+    assert inst1 in report.removed_installations
+    assert env1 in report.environments.removed_environments
+    # Both the installation dir and the shared env dir were removed while holding_accepted_head().
+    seen = {p.resolve(): depth for p, depth in rmtree_depths}
+    assert seen[inst1.resolve()] >= 1
+    assert seen[env1.resolve()] >= 1
+
+
+def test_previous_head_provider_paths_is_o1_in_retained_head_history(
+    tmp_path: Path,
+) -> None:
+    """Astra R5 P1 #3: parent-generation head lookup seeks _mvcc_provider_heads in O(1)
+    regardless of retained head version history (10 vs 1,000 historical versions)."""
+
+    import sqlite3
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from cruxible_core.indexes.mvcc import _seed_stat1, mvcc_complete_schema_sql
+
+    def _measure(n_hist: int) -> tuple[int, set[str]]:
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(mvcc_complete_schema_sql())
+        _seed_stat1(conn)
+        conn.execute(
+            "INSERT INTO mvcc_state VALUES (1, 1, 47, 'inst', 'sha256', ?, 0)",
+            (n_hist - 1,),
+        )
+        for g in range(n_hist):
+            until = g + 1 if g < n_hist - 1 else None
+            conn.execute(
+                "INSERT INTO _mvcc_provider_heads("
+                "since_gen,until_gen,provider_name,identity,ambiguous"
+                ") VALUES (?,?,?,?,0)",
+                (g, until, "p", f"Provider:p/b{g}"),
+            )
+            conn.execute(
+                "INSERT INTO _mvcc_providers VALUES (?,NULL,?,?,?,?,NULL,1,?,?,?,?,?,?,?)",
+                (
+                    g,
+                    f"Provider:p/b{g}",
+                    f"providers/p/b{g}.json",
+                    "tag",
+                    f"sha256:{g:064x}",
+                    "live",
+                    "local",
+                    "p",
+                    f"b{g}",
+                    "1.0",
+                    f"sha256:{g:064x}",
+                    g,
+                ),
+            )
+        prev_gen = n_hist - 2
+
+        class _MvccConnProxy:
+            mvcc_gen = prev_gen
+
+            def execute(self, sql: str, params: Any = ()) -> sqlite3.Cursor:
+                return conn.execute(sql, params)
+
+        class _FakeInstance:
+            def coordinate_for_oid(self, oid: str) -> Any:
+                return SimpleNamespace(git_oid=oid)
+
+            @contextmanager
+            def bind_accepted_projection(self, _coord: Any) -> Any:
+                yield SimpleNamespace(typed=SimpleNamespace(connection=_MvccConnProxy()))
+
+        vm = 0
+
+        def _tick() -> int:
+            nonlocal vm
+            vm += 1
+            return 0
+
+        conn.set_progress_handler(_tick, 1)
+        paths = service._previous_head_provider_paths(  # noqa: SLF001
+            _FakeInstance(),  # type: ignore[arg-type]
+            "a" * 40,
+            ("p",),
+        )
+        conn.set_progress_handler(None, 0)
+        conn.close()
+        return vm, paths
+
+    vm_10, paths_10 = _measure(10)
+    vm_1000, paths_1000 = _measure(1_000)
+    assert paths_10 == {"providers/p/b8.json"}
+    assert paths_1000 == {"providers/p/b998.json"}
+    assert vm_10 > 0
+    assert vm_1000 <= vm_10 * 2 + 50, (vm_10, vm_1000)
+
+
+def test_bounded_gc_with_installation_ids_or_build_names_never_full_marks_or_sweeps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra R5 P2 #1: supplying candidate_installation_ids or candidate_build_names alone
+    derives candidate keys so neither proposal marking nor raw-locks env sweeping goes full."""
+
+    from collections.abc import Sequence
+
+    state_root = tmp_path / "state"
+    instance = _init(tmp_path / "inst-bounded-modes")
+    operator = _fake_operator(state_root)
+    b1, lock1, mat1, dep1 = _distinct_build(tag_char="1", version="1.0.0", provider_id="alpha")
+    b2, lock2, mat2, dep2 = _distinct_build(tag_char="2", version="2.0.0", provider_id="alpha")
+    unrel_b, unrel_lock, unrel_mat, unrel_dep = _distinct_build(
+        tag_char="9", version="1.0.0", provider_id="unrelated"
+    )
+    _propose_build(instance, b1, suffix="b1", activate=True)
+    _propose_build(instance, b2, suffix="b2", activate=True)
+    # Seed an unrelated open proposal so any full mark would load its proposal_blobs.
+    _propose_build(instance, unrel_b, suffix="unrel", activate=False)
+
+    # Also seed an unreferenced orphan env directory under a different lock hash.
+    orphan_b, orphan_lock, orphan_mat, orphan_dep = _distinct_build(
+        tag_char="7", version="1.0.0", provider_id="orphan"
+    )
+    orphan_env, _ = _materialize_fake_custody(
+        instance,
+        state_root,
+        build=orphan_b,
+        lock_hex=orphan_lock,
+        mat_hex=orphan_mat,
+        deployment_digest=orphan_dep,
+        install_id="7" * 64,
+    )
+    env1, inst1 = _materialize_fake_custody(
+        instance,
+        state_root,
+        build=b1,
+        lock_hex=lock1,
+        mat_hex=mat1,
+        deployment_digest=dep1,
+        install_id="1" * 64,
+    )
+
+    # Warm proposal index first.
+    with instance.proposal_evidence().index.read(instance.proposal_evidence()):  # type: ignore[union-attr]
+        pass
+
+    proposal_blob_reads: list[tuple[str, ...]] = []
+    orig_proposal_blobs = instance.proposal_blobs
+
+    def _count_blobs(oid: str, paths: Sequence[str], *, proposal_id: str | None = None) -> Any:
+        proposal_blob_reads.append(tuple(paths))
+        return orig_proposal_blobs(oid, paths, proposal_id=proposal_id)
+
+    monkeypatch.setattr(instance, "proposal_blobs", _count_blobs)
+
+    seen_env_candidates: list[Any] = []
+    orig_sweep = service.sweep_unreferenced_provider_environments
+
+    def _spy_sweep(*args: Any, **kwargs: Any) -> Any:
+        seen_env_candidates.append(kwargs.get("candidate_lock_hashes"))
+        return orig_sweep(*args, **kwargs)
+
+    monkeypatch.setattr(service, "sweep_unreferenced_provider_environments", _spy_sweep)
+
+    # Mode A: candidate_installation_ids only.
+    report_a = service.service_gc_provider_custody(
+        instance,
+        operator=operator,
+        candidate_installation_ids=("1" * 64,),
+    )
+    assert not inst1.exists() and not env1.exists()
+    assert inst1 in report_a.removed_installations
+    assert orphan_env.is_dir(), (
+        "unrelated orphan env must not be swept in bounded installation-id GC"
+    )
+    assert proposal_blob_reads == [], "unrelated open proposal blobs must not be loaded"
+    assert seen_env_candidates and seen_env_candidates[-1] is not None
+
+    # Mode B: candidate_build_names only (no candidate_lock_hashes).
+    env1_again, inst1_again = _materialize_fake_custody(
+        instance,
+        state_root,
+        build=b1,
+        lock_hex=lock1,
+        mat_hex=mat1,
+        deployment_digest=dep1,
+        install_id="3" * 64,
+    )
+    seen_env_candidates.clear()
+    report_b = service.service_gc_provider_custody(
+        instance,
+        operator=operator,
+        candidate_build_names=(b1.identity.name,),
+    )
+    assert not inst1_again.exists() and not env1_again.exists()
+    assert inst1_again in report_b.removed_installations
+    assert orphan_env.is_dir(), "unrelated orphan env must not be swept in build-name-only GC"
+    assert proposal_blob_reads == []
+    assert seen_env_candidates and seen_env_candidates[-1] is not None
+    assert orphan_lock not in {h.removeprefix("sha256:") for h in seen_env_candidates[-1]}

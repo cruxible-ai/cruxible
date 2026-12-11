@@ -464,14 +464,24 @@ class JournalProducerReceiptResolver:
             )
         except (OSError, CruxibleError, ValueError) as exc:
             raise CaptureFormatError("Capture producer receipt journal is unavailable") from exc
+        deferred_event_kinds: frozenset[str] = frozenset()
+        if held:
+            deferred_fn = getattr(self._journal, "deferred_proof_event_kinds", None)
+            if callable(deferred_fn):
+                deferred_event_kinds = deferred_fn(self._stream, run_id=run_id)
         partitions: dict[str, list[StoredProcedureJournalRecordV1]] = {}
         for stored in records:
             partitions.setdefault(stored.record.partition_id, []).append(stored)
         for partition in partitions.values():
-            self._index_records(partition)
+            self._index_records(partition, deferred_event_kinds=deferred_event_kinds)
         return held
 
-    def _index_records(self, records: Iterable[StoredProcedureJournalRecordV1]) -> None:
+    def _index_records(
+        self,
+        records: Iterable[StoredProcedureJournalRecordV1],
+        *,
+        deferred_event_kinds: frozenset[str] = frozenset(),
+    ) -> None:
         """Re-check the receipt links within one partition's records, in order."""
 
         admissions: dict[tuple[str, str], ProcedureAdmissionBoundPayload] = {}
@@ -653,6 +663,7 @@ class JournalProducerReceiptResolver:
                             in unavailable_derived_requests
                             or (manifest.run_id, manifest.admission_binding_digest)
                             in unavailable_derived_runs
+                            or "source_request_derived" in deferred_event_kinds
                         ):
                             unavailable_source_reads.add(read_key)
                             self._note(
@@ -730,6 +741,7 @@ class JournalProducerReceiptResolver:
                             in unavailable_derived_requests
                             or (receipt.run_id, receipt.admission_binding_digest)
                             in unavailable_derived_runs
+                            or "source_request_derived" in deferred_event_kinds
                         ):
                             unavailable_source_reads.add(read_key)
                             self._note(
@@ -835,7 +847,10 @@ class JournalProducerReceiptResolver:
                     if (
                         is_workspace_file_signature(provider_receipt.operation_signature_digest)
                         and source_read is None
-                        and read_key in unavailable_source_reads
+                        and (
+                            read_key in unavailable_source_reads
+                            or "source_read" in deferred_event_kinds
+                        )
                     ):
                         self._note(
                             record_digest=stored.record_digest,

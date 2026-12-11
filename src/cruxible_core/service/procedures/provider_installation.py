@@ -2276,9 +2276,10 @@ def _sweep_instance_installations(
                 kept += 1
                 continue
             # Synchronize final revalidation and removal with pin publication and
-            # acceptance via the instance activation lock so a newly admitted or
-            # activated proposal pinning this build can never race rmtree.
-            with instance.accepted_head_held() as head_oid:
+            # acceptance using holding_accepted_head() (_state_lock -> activation_lock),
+            # matching the canonical writer lock order so GC can neither deadlock
+            # with a concurrent writer nor race a newly admitted/activated pin.
+            with instance.holding_accepted_head() as head_oid:
                 if instance.accepted_coordinate().git_oid != head_oid:
                     kept += 1
                     continue
@@ -2301,6 +2302,60 @@ def _sweep_instance_installations(
                 os.close(fd)
 
     return tuple(removed), kept, reclaimed, tuple(dict.fromkeys(removed_locks))
+
+
+def _preview_installation_keys(
+    instance: PlaybillInstance, installation_ids: Collection[str]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Derive ``(lock_hashes, build_names)`` from explicitly listed installation IDs."""
+
+    install_root = instance.root / "exhaust" / "provider-installations"
+    if install_root.is_symlink() or not install_root.is_dir():
+        return (), ()
+    locks: list[str] = []
+    builds: list[str] = []
+    for raw_id in sorted({item.removeprefix("sha256:") for item in installation_ids}):
+        if not _is_safe_dirname(raw_id):
+            continue
+        prepared_path = install_root / raw_id / "prepared.json"
+        if prepared_path.is_symlink() or not prepared_path.is_file():
+            continue
+        try:
+            saved = json.loads(prepared_path.read_bytes())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(saved, Mapping):
+            continue
+        locks.extend(_installation_lock_hashes(saved))
+        provider_doc = saved.get("provider")
+        if isinstance(provider_doc, Mapping):
+            identity = provider_doc.get("identity")
+            if isinstance(identity, Mapping):
+                name = identity.get("name")
+                if isinstance(name, str) and name:
+                    builds.append(name)
+    return tuple(dict.fromkeys(locks)), tuple(dict.fromkeys(builds))
+
+
+def _locks_for_build_names(
+    instance: PlaybillInstance, build_names: Collection[str]
+) -> tuple[str, ...]:
+    """Resolve ``lock_sha256`` values for a bounded set of build names via PK seeks."""
+
+    identities = tuple(
+        sorted({f"Provider:{b.removeprefix('Provider:')}" for b in build_names if b})
+    )
+    if not identities:
+        return ()
+    marks = ",".join("?" for _ in identities)
+    coord = instance.accepted_coordinate()
+    with instance.bind_accepted_projection(coord) as projection:
+        rows = projection.typed.connection.execute(
+            f"SELECT DISTINCT lock_sha256 FROM main.providers "
+            f"WHERE identity IN ({marks}) AND lock_sha256 IS NOT NULL",
+            identities,
+        ).fetchall()
+    return tuple(str(row[0]).removeprefix("sha256:") for row in rows if row[0])
 
 
 def service_gc_provider_custody(
@@ -2337,18 +2392,36 @@ def service_gc_provider_custody(
             environments=ProviderEnvironmentGcReport(skipped_active_leases=True),
             skipped_reason="active_provider_leases",
         )
-    bounded_by_keys = candidate_installation_ids is None and (
-        candidate_lock_hashes is not None or candidate_build_names is not None
+    bounded_call = (
+        candidate_installation_ids is not None
+        or candidate_lock_hashes is not None
+        or candidate_build_names is not None
     )
-    instance_refs = (
-        _collect_instance_provider_refs(
-            instance,
-            candidate_build_names=candidate_build_names,
-            candidate_lock_hashes=candidate_lock_hashes,
+    derived_install_locks: tuple[str, ...] = ()
+    derived_install_builds: tuple[str, ...] = ()
+    if candidate_installation_ids is not None:
+        derived_install_locks, derived_install_builds = _preview_installation_keys(
+            instance, candidate_installation_ids
         )
-        if bounded_by_keys
-        else _collect_instance_provider_refs(instance)
+    mark_builds = tuple(dict.fromkeys((*(candidate_build_names or ()), *derived_install_builds)))
+    mark_locks = tuple(
+        dict.fromkeys(
+            (
+                *(h.removeprefix("sha256:") for h in (candidate_lock_hashes or ())),
+                *derived_install_locks,
+            )
+        )
     )
+    if not bounded_call:
+        instance_refs = _collect_instance_provider_refs(instance)
+    elif mark_builds or mark_locks:
+        instance_refs = _collect_instance_provider_refs(
+            instance,
+            candidate_build_names=mark_builds or None,
+            candidate_lock_hashes=mark_locks or None,
+        )
+    else:
+        instance_refs = _ProviderReferences()
     if instance_refs is None:
         return ProviderCustodyGcReport(skipped_reason="instance_inspection_failed")
 
@@ -2392,9 +2465,23 @@ def service_gc_provider_custody(
     for removed in removed_installs:
         forget_provider_files(operator.state_root / "provider-environments", removed / "wheels")
 
-    env_candidates: Collection[str] | None = candidate_lock_hashes
-    if candidate_lock_hashes is not None:
-        merged_locks = list(dict.fromkeys((*candidate_lock_hashes, *removed_install_locks)))
+    env_candidates: Collection[str] | None
+    if bounded_call:
+        build_locks = (
+            _locks_for_build_names(instance, candidate_build_names)
+            if candidate_build_names and candidate_lock_hashes is None
+            else ()
+        )
+        merged_locks = list(
+            dict.fromkeys(
+                (
+                    *(h.removeprefix("sha256:") for h in (candidate_lock_hashes or ())),
+                    *derived_install_locks,
+                    *build_locks,
+                    *removed_install_locks,
+                )
+            )
+        )
         env_candidates = tuple(merged_locks)
         if not env_candidates:
             return ProviderCustodyGcReport(
@@ -2402,6 +2489,8 @@ def service_gc_provider_custody(
                 kept_installations=kept_installs,
                 reclaimed_bytes=install_bytes,
             )
+    else:
+        env_candidates = None
 
     shared_instances = _resolve_shared_instances(instance, operator, extra_instances)
     if shared_instances is None:
@@ -2414,8 +2503,8 @@ def service_gc_provider_custody(
 
     shared_refs = _ProviderReferences()
     shared_refs.update(instance_refs)
-    if bounded_by_keys and env_candidates is not None:
-        checked_locks = {h.removeprefix("sha256:") for h in (candidate_lock_hashes or ())}
+    if bounded_call and env_candidates is not None:
+        checked_locks = set(mark_locks)
         extra_locks = tuple(
             h for h in env_candidates if h.removeprefix("sha256:") not in checked_locks
         )
@@ -2459,19 +2548,46 @@ def service_gc_provider_custody(
             skipped_reason="active_provider_leases",
         )
 
-    def _recheck_env_referenced(lock_hex: str, env_dirname: str) -> bool:
+    def _delete_env_if_unreferenced(
+        lock_hex: str, env_dirname: str, remove_fn: Callable[[], None]
+    ) -> bool:
         if _has_active_provider_leases(operator):
-            return True
+            return False
         fresh_shared = _resolve_shared_instances(instance, operator, extra_instances)
         if fresh_shared is None:
+            return False
+        # Hold holding_accepted_head() (_state_lock -> activation_lock) across all
+        # shared instances in deterministic canonical-root order while performing
+        # the final retention check and rmtree atomically, closing any race with
+        # concurrent Line/Procedure/Provider proposal publication or activation.
+        ordered = sorted(fresh_shared, key=lambda inst: str(inst.root.resolve()))
+        ordered_roots = {inst.root.resolve() for inst in ordered}
+        with ExitStack() as stack:
+            for inst in ordered:
+                head_oid = stack.enter_context(inst.holding_accepted_head())
+                if inst.accepted_coordinate().git_oid != head_oid:
+                    return False
+            if _has_active_provider_leases(operator):
+                return False
+            rechecked_shared = _resolve_shared_instances(instance, operator, extra_instances)
+            if (
+                rechecked_shared is None
+                or {inst.root.resolve() for inst in rechecked_shared} != ordered_roots
+            ):
+                return False
+            for inst in ordered:
+                fresh_refs = _collect_instance_provider_refs(
+                    inst, candidate_lock_hashes=(lock_hex,)
+                )
+                if fresh_refs is None:
+                    return False
+                if (
+                    lock_hex in fresh_refs.lock_hashes
+                    or (lock_hex, env_dirname) in fresh_refs.env_keys
+                ):
+                    return False
+            remove_fn()
             return True
-        for inst in fresh_shared:
-            fresh_refs = _collect_instance_provider_refs(inst, candidate_lock_hashes=(lock_hex,))
-            if fresh_refs is None:
-                return True
-            if lock_hex in fresh_refs.lock_hashes or (lock_hex, env_dirname) in fresh_refs.env_keys:
-                return True
-        return False
 
     env_report = sweep_unreferenced_provider_environments(
         operator.state_root / "provider-environments",
@@ -2479,7 +2595,7 @@ def service_gc_provider_custody(
         retained_lock_hashes=shared_refs.lock_hashes,
         candidate_lock_hashes=env_candidates,
         has_active_leases=False,
-        recheck_referenced=_recheck_env_referenced,
+        delete_if_unreferenced=_delete_env_if_unreferenced,
     )
     return ProviderCustodyGcReport(
         removed_installations=removed_installs,
@@ -2536,32 +2652,103 @@ def _previous_head_provider_paths(
     ambiguous_names: list[str] = []
     with instance.bind_accepted_projection(prev_coord) as projection:
         connection = projection.typed.connection
-        for name, path, ambiguous in connection.execute(
-            "SELECT h.provider_name, p.path, h.ambiguous "
-            "FROM main.provider_heads h "
-            "LEFT JOIN main.providers p ON p.identity=h.identity "
-            f"WHERE h.provider_name IN ({placeholders})",
-            ordered_names,
-        ):
-            if path is not None:
-                found.add(str(path))
-            if int(ambiguous or 0):
-                ambiguous_names.append(str(name))
-        for name in ambiguous_names:
-            top_seq_row = connection.execute(
-                "SELECT registration_sequence FROM main.providers "
-                "WHERE provider_name=? AND lifecycle='live' "
-                "ORDER BY registration_sequence DESC LIMIT 1",
-                (name,),
+        mvcc_gen = getattr(connection, "mvcc_gen", None)
+        if isinstance(mvcc_gen, int):
+            # O(1) reverse B-tree seek per changed provider name on
+            # _mvcc_provider_heads(provider_name, since_gen) so temporal parent-gen
+            # lookups never walk retained head history.
+            state_row = connection.execute(
+                "SELECT head_gen FROM main.mvcc_state WHERE singleton=1"
             ).fetchone()
-            if top_seq_row is not None:
-                for (path,) in connection.execute(
-                    "SELECT path FROM main.providers "
-                    "WHERE provider_name=? AND lifecycle='live' "
-                    "AND registration_sequence=?",
-                    (name, int(top_seq_row[0])),
-                ):
+            head_gen = None if state_row is None else int(state_row[0])
+            for name in ordered_names:
+                head_row = connection.execute(
+                    "SELECT identity, ambiguous, until_gen "
+                    "FROM main._mvcc_provider_heads "
+                    "WHERE provider_name=? AND since_gen<=? "
+                    "ORDER BY since_gen DESC LIMIT 1",
+                    (name, mvcc_gen),
+                ).fetchone()
+                if head_row is None:
+                    continue
+                head_identity, ambiguous_flag, until_gen = head_row
+                if until_gen is not None and int(until_gen) <= mvcc_gen:
+                    continue
+                if head_identity is not None:
+                    prov_row = connection.execute(
+                        "SELECT path, until_gen "
+                        "FROM main._mvcc_providers "
+                        "WHERE identity=? AND since_gen<=? "
+                        "ORDER BY since_gen DESC LIMIT 1",
+                        (str(head_identity), mvcc_gen),
+                    ).fetchone()
+                    if prov_row is not None and (
+                        prov_row[1] is None or int(prov_row[1]) > mvcc_gen
+                    ):
+                        found.add(str(prov_row[0]))
+                if int(ambiguous_flag or 0):
+                    ambiguous_names.append(name)
+            for name in ambiguous_names:
+                amb_found: set[str] = set()
+                if head_gen is not None and mvcc_gen + 1 == head_gen:
+                    for (path,) in connection.execute(
+                        "SELECT path FROM main._mvcc_provider_retained_locks "
+                        "WHERE provider_name=? AND reason='head' "
+                        "AND until_gen IS NULL AND since_gen<=?",
+                        (name, mvcc_gen),
+                    ):
+                        amb_found.add(str(path))
+                    for (path,) in connection.execute(
+                        "SELECT path FROM main._mvcc_provider_retained_locks "
+                        "WHERE until_gen=? AND provider_name=? AND reason='head' "
+                        "AND since_gen<=?",
+                        (head_gen, name, mvcc_gen),
+                    ):
+                        amb_found.add(str(path))
+                if amb_found:
+                    found.update(amb_found)
+                else:
+                    top_seq_row = connection.execute(
+                        "SELECT registration_sequence FROM main.providers "
+                        "WHERE provider_name=? AND lifecycle='live' "
+                        "ORDER BY registration_sequence DESC LIMIT 1",
+                        (name,),
+                    ).fetchone()
+                    if top_seq_row is not None:
+                        for (path,) in connection.execute(
+                            "SELECT path FROM main.providers "
+                            "WHERE provider_name=? AND lifecycle='live' "
+                            "AND registration_sequence=?",
+                            (name, int(top_seq_row[0])),
+                        ):
+                            found.add(str(path))
+        else:
+            for name, path, ambiguous in connection.execute(
+                "SELECT h.provider_name, p.path, h.ambiguous "
+                "FROM main.provider_heads h "
+                "LEFT JOIN main.providers p ON p.identity=h.identity "
+                f"WHERE h.provider_name IN ({placeholders})",
+                ordered_names,
+            ):
+                if path is not None:
                     found.add(str(path))
+                if int(ambiguous or 0):
+                    ambiguous_names.append(str(name))
+            for name in ambiguous_names:
+                top_seq_row = connection.execute(
+                    "SELECT registration_sequence FROM main.providers "
+                    "WHERE provider_name=? AND lifecycle='live' "
+                    "ORDER BY registration_sequence DESC LIMIT 1",
+                    (name,),
+                ).fetchone()
+                if top_seq_row is not None:
+                    for (path,) in connection.execute(
+                        "SELECT path FROM main.providers "
+                        "WHERE provider_name=? AND lifecycle='live' "
+                        "AND registration_sequence=?",
+                        (name, int(top_seq_row[0])),
+                    ):
+                        found.add(str(path))
     return found
 
 

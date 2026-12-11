@@ -1019,6 +1019,32 @@ def test_missing_derived_glob_request_body_degrades_producer_receipt_without_mal
     assert resolver.producer_receipt(receipt_digest, run_id=state.run_id) is None
     assert not any(note.code == "producer_receipt_malformed_candidate" for note in resolver.notes)
 
+    # Astra R5 P2 #2: losing the outer source_request_derived payload AND rebuilding
+    # the journal index from scratch must STILL degrade to None with zero malformed notes.
+    outer_derived_digest = derived_recs[0].record.payload_digest
+    outer_path = bodies._path(outer_derived_digest)  # noqa: SLF001
+    assert outer_path.is_file()
+    outer_path.unlink()
+    bodies._durable.discard(outer_derived_digest)  # noqa: SLF001
+    assert not bodies.verify(outer_derived_digest)
+
+    # Wipe the SQLite journal index so the resolver rebuilds locators from the raw journal.
+    index_db = journal.index.path
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(str(index_db) + suffix)
+        if p.exists():
+            p.unlink()
+
+    rebuilt_resolver = journal_producer_receipt_resolver(
+        journal=journal,
+        instance_id=instance.descriptor.instance_id,
+        bodies=bodies,
+    )
+    assert rebuilt_resolver.producer_receipt(receipt_digest, run_id=state.run_id) is None
+    assert not any(
+        note.code == "producer_receipt_malformed_candidate" for note in rebuilt_resolver.notes
+    )
+
 
 def test_run_evidence_reused_single_file_capture_reads_only_matching_source_read_payload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1122,15 +1148,23 @@ def test_run_evidence_reused_single_file_capture_reads_only_matching_source_read
         lambda _inst, _coord: _SingleReadableResolver(),
     )
 
-    read_sr_digests: list[str] = []
-    real_run_payload = runs_mod.run_payload
+    # Spy directly on ContentAddressedBodyStore.read so payloads opened inside
+    # BOTH JournalIndex AND runs.py are counted.
+    from cruxible_core.storage.cas import ContentAddressedBodyStore
 
-    def _spy_run_payload(inst: Any, digest: str) -> Any:
+    bodies_read_sr: list[str] = []
+    orig_body_read = ContentAddressedBodyStore.read
+
+    def _spy_body_read(
+        self: ContentAddressedBodyStore, digest: str, *args: Any, **kwargs: Any
+    ) -> Any:
         if digest in prod_sr_digests:
-            read_sr_digests.append(digest)
-        return real_run_payload(inst, digest)
+            bodies_read_sr.append(digest)
+        return orig_body_read(self, digest, *args, **kwargs)
 
-    monkeypatch.setattr(runs_mod, "run_payload", _spy_run_payload)
+    monkeypatch.setattr(ContentAddressedBodyStore, "read", _spy_body_read)
+
+    # 1. Steady state (populated locators): strictly 1 source_read payload opened total.
     ev = runs_mod.procedure_run_evidence(
         instance,
         instance.accepted_coordinate(),
@@ -1139,5 +1173,64 @@ def test_run_evidence_reused_single_file_capture_reads_only_matching_source_read
     )
     by_digest = {row.digest: row for row in ev.captures}
     assert by_digest[target_digest].path == "data/item-05.json"
-    # Strictly 1 source_read payload from prod_run was read (not all 12!).
-    assert len(read_sr_digests) == 1
+    assert len(bodies_read_sr) == 1
+
+    # 2. Astra R5 P2 #3: even when unrelated source_read records of prod_run are
+    # pending in proof_pending, a direct lookup whose locator is already present
+    # opens ZERO pending payloads (still strictly 1 source_read read total).
+    target_sr_digest = bodies_read_sr[0]
+    with journal.index.connection() as conn:
+        pending_other = conn.execute(
+            "SELECT id, stream_id, run_ref FROM records "
+            "WHERE event_kind='source_read' AND payload_digest!=?",
+            (bytes.fromhex(target_sr_digest.removeprefix("sha256:")),),
+        ).fetchall()
+        for row in pending_other:
+            conn.execute(
+                "INSERT OR IGNORE INTO proof_pending VALUES (?,?,?,NULL)",
+                (row["id"], row["stream_id"], row["run_ref"]),
+            )
+    bodies_read_sr.clear()
+    ev2 = runs_mod.procedure_run_evidence(
+        instance,
+        instance.accepted_coordinate(),
+        reuse_run.run_id,
+        access=BodyAccessContext(principal_id="reader", can_read_body=True),
+    )
+    assert {row.digest: row for row in ev2.captures}[target_digest].path == "data/item-05.json"
+    assert len(bodies_read_sr) == 1
+
+    # 3. Cold pending lookup (no locators yet) targeting the first source_read record
+    # stops on first_match without opening all 12 source_read payloads.
+    first_digest = reused_digests[0]
+    first_env = parse_capture_envelope(
+        instance.body_store().read(
+            first_digest,
+            access=BodyAccessContext(principal_id="test-check", can_read_body=True),
+        )
+    )
+    assert first_env.production_evidence is not None
+    first_sr_receipt = first_env.production_evidence.source_read_receipt_digest
+    assert first_sr_receipt is not None
+    with journal.index.connection() as conn:
+        conn.execute("DELETE FROM proof_locators")
+        all_sr_rows = conn.execute(
+            "SELECT id, stream_id, run_ref FROM records WHERE event_kind='source_read'"
+        ).fetchall()
+        for row in all_sr_rows:
+            conn.execute(
+                "INSERT OR IGNORE INTO proof_pending VALUES (?,?,?,NULL)",
+                (row["id"], row["stream_id"], row["run_ref"]),
+            )
+    bodies_read_sr.clear()
+    located, _held = journal.located_records(
+        stream,
+        run_id=prod_run.run_id,
+        locators=(f"source_read:{first_sr_receipt}",),
+        bodies=instance.body_store(),
+        access=BodyAccessContext(principal_id="reader", can_read_body=True),
+        expand=False,
+        first_match=True,
+    )
+    assert len(located) == 1
+    assert len(bodies_read_sr) == 1
