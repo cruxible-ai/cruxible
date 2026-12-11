@@ -28,7 +28,10 @@ from typing import (
     Any,
     ForwardRef,
     Literal,
+    NotRequired,
+    Required,
     TypeAlias,
+    Union,
     cast,
     get_args,
     get_origin,
@@ -120,6 +123,7 @@ from cruxible_client.contracts.shapes import (
     SubjectType,
     check_value,
     parse_contract_ref,
+    parse_field_spelling,
     parse_type,
     render_type,
 )
@@ -438,6 +442,19 @@ class PipelineFieldSpec:
     evidence_requirement: EvidenceRequirement
     cardinality: Literal["one", "many"]
     replaces: tuple[ClaimRoleName, ...] | None = None
+    optional: bool = False
+
+
+def _row_field_spelling(spec: PipelineFieldSpec) -> str:
+    """Render the row-Contract field spelling, preserving optionality ('?')."""
+    base = (
+        f"list<{spec.value_type}>{{max_items: {MAX_LIST_ITEMS}}}"
+        if spec.cardinality == "many" and not spec.value_type.startswith("list<")
+        else spec.value_type
+    )
+    if spec.optional and not base.rstrip().endswith("?"):
+        return f"{base}?"
+    return base
 
 
 @dataclass(frozen=True)
@@ -659,6 +676,7 @@ class _ModuleTypeContext:
     module_imports: dict[str, str]
     subject_kinds: dict[str, str]
     subject_field_predicates: dict[str, dict[str, str]] = field(default_factory=dict)
+    typeddict_optional_fields: dict[str, frozenset[str]] = field(default_factory=dict)
     # Enclosing lexical function/class AST scopes, ordered innermost to outermost,
     # so inner type-only imports shadow module-level runtime globals.
     local_scopes: tuple[_ModuleTypeContext, ...] = ()
@@ -669,6 +687,7 @@ class _ResolvedRowTarget:
     model_or_kind: type[Subject] | str
     row_fields: tuple[str, ...] | None = None
     field_predicates: Mapping[str, str] | None = None
+    optional_fields: frozenset[str] = frozenset()
 
 
 def _annotation_text(ann: Any) -> str | None:
@@ -717,6 +736,52 @@ def _default_kind_from_cls_name(class_name: str) -> str:
     return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", step).lower()
 
 
+def _ast_expr_allows_none(expr: ast.expr) -> bool:
+    """Whether an AST annotation permits None (Optional[T], T | None, Union[T, None])."""
+    if isinstance(expr, ast.Constant) and expr.value is None:
+        return True
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+        return _ast_expr_allows_none(expr.left) or _ast_expr_allows_none(expr.right)
+    if isinstance(expr, ast.Subscript):
+        leaf = _ast_dotted_leaf(expr.value)
+        if leaf in ("Annotated", "Required", "NotRequired"):
+            inner = (
+                expr.slice.elts[0]
+                if isinstance(expr.slice, ast.Tuple) and expr.slice.elts
+                else expr.slice
+            )
+            return _ast_expr_allows_none(inner)
+        if leaf == "Optional":
+            return True
+        if leaf == "Union":
+            elts = expr.slice.elts if isinstance(expr.slice, ast.Tuple) else [expr.slice]
+            return any(_ast_expr_allows_none(e) for e in elts)
+    return False
+
+
+def _ast_field_is_optional(expr: ast.expr, *, default_optional: bool) -> bool:
+    """Whether an AST TypedDict field is optional (NotRequired, total=False, or | None)."""
+    cur = expr
+    required_override: bool | None = None
+    while isinstance(cur, ast.Subscript):
+        leaf = _ast_dotted_leaf(cur.value)
+        if leaf == "Annotated":
+            if isinstance(cur.slice, ast.Tuple) and cur.slice.elts:
+                cur = cur.slice.elts[0]
+                continue
+            break
+        if leaf == "NotRequired":
+            return True
+        if leaf == "Required":
+            required_override = False
+            cur = cur.slice
+            continue
+        break
+    if _ast_expr_allows_none(cur):
+        return True
+    return default_optional if required_override is None else required_override
+
+
 def _parse_class_typeddict_fields(stmt: ast.ClassDef) -> dict[str, ast.expr] | None:
     is_td = any(
         (isinstance(b, ast.Name) and b.id == "TypedDict")
@@ -730,6 +795,20 @@ def _parse_class_typeddict_fields(stmt: ast.ClassDef) -> dict[str, ast.expr] | N
         if isinstance(item_stmt, ast.AnnAssign) and isinstance(item_stmt.target, ast.Name):
             fields[item_stmt.target.id] = item_stmt.annotation
     return fields
+
+
+def _parse_class_typeddict_optional_fields(
+    stmt: ast.ClassDef, fields: Mapping[str, ast.expr]
+) -> frozenset[str]:
+    total_false = any(
+        kw.arg == "total" and isinstance(kw.value, ast.Constant) and kw.value.value is False
+        for kw in stmt.keywords
+    )
+    return frozenset(
+        name
+        for name, expr in fields.items()
+        if _ast_field_is_optional(expr, default_optional=total_false)
+    )
 
 
 def _extract_explicit_subject_kind(stmt: ast.ClassDef) -> str | None:
@@ -761,6 +840,7 @@ def _collect_scope_layer(
     outer_field_predicates: Mapping[str, Mapping[str, str]],
 ) -> tuple[_ModuleTypeContext, dict[str, str], dict[str, dict[str, str]]]:
     typeddicts: dict[str, dict[str, ast.expr]] = {}
+    typeddict_optional_fields: dict[str, frozenset[str]] = {}
     from_imports: dict[str, tuple[str | None, int, str]] = {}
     module_imports: dict[str, str] = {}
     raw_classes: list[ast.ClassDef] = []
@@ -784,6 +864,9 @@ def _collect_scope_layer(
                 td_fields = _parse_class_typeddict_fields(stmt)
                 if td_fields is not None:
                     typeddicts[stmt.name] = td_fields
+                    typeddict_optional_fields[stmt.name] = _parse_class_typeddict_optional_fields(
+                        stmt, td_fields
+                    )
 
     _collect(body)
 
@@ -830,6 +913,7 @@ def _collect_scope_layer(
         module_imports=module_imports,
         subject_kinds=layer_kinds,
         subject_field_predicates=layer_preds,
+        typeddict_optional_fields=typeddict_optional_fields,
     )
     return layer, known_kinds, known_preds
 
@@ -969,6 +1053,38 @@ def _typeddict_raw_annotations(td_cls: type[Any]) -> dict[str, Any]:
     return merged
 
 
+def _runtime_annotation_is_optional(ann: Any) -> bool:
+    text = _annotation_text(ann)
+    if text is not None:
+        try:
+            parsed = ast.parse(text, mode="eval")
+        except SyntaxError:
+            return False
+        return _ast_field_is_optional(parsed.body, default_optional=False)
+    origin = get_origin(ann)
+    if origin is Annotated:
+        args = get_args(ann)
+        return bool(args) and _runtime_annotation_is_optional(args[0])
+    if origin is NotRequired:
+        return True
+    if origin is Required:
+        args = get_args(ann)
+        return bool(args) and _runtime_annotation_is_optional(args[0])
+    if origin in (Union, types.UnionType):
+        return any(a is type(None) or _runtime_annotation_is_optional(a) for a in get_args(ann))
+    return ann is type(None)
+
+
+def _runtime_typeddict_optional_fields(
+    td_cls: type[Any], raw_anns: Mapping[str, Any]
+) -> frozenset[str]:
+    opt = set(getattr(td_cls, "__optional_keys__", ()))
+    for name, ann in raw_anns.items():
+        if name not in opt and _runtime_annotation_is_optional(ann):
+            opt.add(name)
+    return frozenset(opt)
+
+
 def _reject_subject_return(cls_name: str, *, label: str) -> PipelineError:
     return PipelineError(
         f"{label}: pipeline reducers return plain wire dicts, not Subject instances "
@@ -998,6 +1114,7 @@ def _resolve_row_from_module_obj(
                 return _ResolvedRowTarget(
                     model_or_kind=cast("type[Subject]", base_obj),
                     row_fields=tuple(raw_anns) if raw_anns else None,
+                    optional_fields=_runtime_typeddict_optional_fields(obj, raw_anns),
                 )
         raise PipelineError(
             f"{label}: TypedDict {mod_obj.__name__}.{symbol} does not match a Subject class "
@@ -1027,10 +1144,18 @@ def _resolve_row_from_module_file(
         base_name = symbol[:-3]
         if base_name in ctx.subject_kinds:
             td_fields = ctx.typeddicts.get(symbol)
+            opt_fields = ctx.typeddict_optional_fields.get(symbol, frozenset())
+            if td_fields is None:
+                sibling_types = mod_path.parent / "schema_types.py"
+                if sibling_types.is_file():
+                    types_ctx = _parse_module_type_context(sibling_types)
+                    td_fields = types_ctx.typeddicts.get(symbol)
+                    opt_fields = types_ctx.typeddict_optional_fields.get(symbol, frozenset())
             return _ResolvedRowTarget(
                 model_or_kind=ctx.subject_kinds[base_name],
                 row_fields=tuple(td_fields) if td_fields else None,
                 field_predicates=ctx.subject_field_predicates.get(base_name) or None,
+                optional_fields=opt_fields,
             )
     raise PipelineError(
         f"{label}: {mod_path} does not define {symbol!r} with a matching base Subject class; "
@@ -1059,6 +1184,7 @@ def _resolve_runtime_row_object(
                 return _ResolvedRowTarget(
                     model_or_kind=cast("type[Subject]", mod_base),
                     row_fields=tuple(raw_anns) if raw_anns else None,
+                    optional_fields=_runtime_typeddict_optional_fields(obj, raw_anns),
                 )
             scope_base = scope.get(base_name)
             if _is_subject_type(scope_base):
@@ -1066,6 +1192,7 @@ def _resolve_runtime_row_object(
                 return _ResolvedRowTarget(
                     model_or_kind=cast("type[Subject]", scope_base),
                     row_fields=tuple(raw_anns) if raw_anns else None,
+                    optional_fields=_runtime_typeddict_optional_fields(obj, raw_anns),
                 )
     raise PipelineError(
         f"{label}: expected a *Row TypedDict inside list[ModelRow], got {obj!r}; "
@@ -1248,6 +1375,7 @@ def _resolve_ast_row_typeddict_base(
     base_name: str,
     td_fields: tuple[str, ...] | None,
     *,
+    td_optional_fields: frozenset[str] = frozenset(),
     local_layers: Sequence[_ModuleTypeContext],
     closure_scope: Mapping[str, Any],
     global_scope: Mapping[str, Any],
@@ -1268,11 +1396,13 @@ def _resolve_ast_row_typeddict_base(
                 return _ResolvedRowTarget(
                     model_or_kind=cast("type[Subject]", rt_local),
                     row_fields=td_fields,
+                    optional_fields=td_optional_fields,
                 )
             return _ResolvedRowTarget(
                 model_or_kind=kind_str,
                 row_fields=td_fields,
                 field_predicates=layer.subject_field_predicates.get(base_name) or None,
+                optional_fields=td_optional_fields,
             )
         if base_name in layer.from_imports:
             raw_mod, level, orig_base = layer.from_imports[base_name]
@@ -1289,22 +1419,26 @@ def _resolve_ast_row_typeddict_base(
                 model_or_kind=resolved_base.model_or_kind,
                 row_fields=td_fields,
                 field_predicates=resolved_base.field_predicates,
+                optional_fields=td_optional_fields,
             )
     if base_name in closure_scope and _is_subject_type(closure_scope[base_name]):
         return _ResolvedRowTarget(
             model_or_kind=cast("type[Subject]", closure_scope[base_name]),
             row_fields=td_fields,
+            optional_fields=td_optional_fields,
         )
     if base_name in global_scope and _is_subject_type(global_scope[base_name]):
         return _ResolvedRowTarget(
             model_or_kind=cast("type[Subject]", global_scope[base_name]),
             row_fields=td_fields,
+            optional_fields=td_optional_fields,
         )
     if base_name in mod_ctx.subject_kinds:
         return _ResolvedRowTarget(
             model_or_kind=mod_ctx.subject_kinds[base_name],
             row_fields=td_fields,
             field_predicates=mod_ctx.subject_field_predicates.get(base_name) or None,
+            optional_fields=td_optional_fields,
         )
     if base_name in mod_ctx.from_imports:
         raw_mod, level, orig_base = mod_ctx.from_imports[base_name]
@@ -1321,6 +1455,7 @@ def _resolve_ast_row_typeddict_base(
             model_or_kind=resolved_base.model_or_kind,
             row_fields=td_fields,
             field_predicates=resolved_base.field_predicates,
+            optional_fields=td_optional_fields,
         )
     return None
 
@@ -1403,6 +1538,7 @@ def _resolve_ast_row_symbol(
                     found = _resolve_ast_row_typeddict_base(
                         sym[:-3],
                         tuple(layer.typeddicts[sym]) or None,
+                        td_optional_fields=layer.typeddict_optional_fields.get(sym, frozenset()),
                         local_layers=mod_ctx.local_scopes[idx:],
                         closure_scope=closure_scope,
                         global_scope=global_scope,
@@ -1439,6 +1575,7 @@ def _resolve_ast_row_symbol(
             found = _resolve_ast_row_typeddict_base(
                 sym[:-3],
                 tuple(mod_ctx.typeddicts[sym]) or None,
+                td_optional_fields=mod_ctx.typeddict_optional_fields.get(sym, frozenset()),
                 local_layers=(),
                 closure_scope=closure_scope,
                 global_scope=global_scope,
@@ -1519,6 +1656,7 @@ def _build_inferred_target(
         inferred_fields={
             f: (resolved.field_predicates or {}).get(f, f) for f in resolved.row_fields
         },
+        inferred_optional_fields=resolved.optional_fields,
         label=label,
     )
 
@@ -2461,17 +2599,9 @@ class PipelineDraft:
         # 1. Row Contracts (non-key emitted fields only) + derived CaptureContract layout.
         record_set_entries: list[tuple[str, str]] = []
         layout_records: dict[str, Any] = {}
-        from cruxible_client.contracts.shapes import MAX_LIST_ITEMS
 
         for rec_name, target in self.outputs:
-            row_fields = {
-                f.row_field: (
-                    f"list<{f.value_type}>{{max_items: {MAX_LIST_ITEMS}}}"
-                    if f.cardinality == "many" and not f.value_type.startswith("list<")
-                    else f.value_type
-                )
-                for f in target.fields
-            }
+            row_fields = {f.row_field: _row_field_spelling(f) for f in target.fields}
             row_contract_name = f"{self.name}.{rec_name}.row"
             row_ver, should_author = self._resolve_contract_version(
                 reader, row_contract_name, row_fields
@@ -3577,16 +3707,10 @@ class PipelineDraft:
             key_part_by_field = {kp.source_field: kp for kp in target.key_parts}
             key_types = {kp.source_field: parse_type(kp.value_type) for kp in target.key_parts}
             field_by_name = {f.row_field: f for f in target.fields}
-            row_contract_spellings = {
-                f.row_field: (
-                    f"list<{f.value_type}>{{max_items: {MAX_LIST_ITEMS}}}"
-                    if f.cardinality == "many" and not f.value_type.startswith("list<")
-                    else f.value_type
-                )
-                for f in target.fields
-            }
-            row_contract_types = {
-                fname: parse_type(spelling) for fname, spelling in row_contract_spellings.items()
+            row_contract_spellings = {f.row_field: _row_field_spelling(f) for f in target.fields}
+            row_contract_parsed = {
+                fname: parse_field_spelling(spelling)
+                for fname, spelling in row_contract_spellings.items()
             }
             allowed_keys = set(key_part_by_field) | set(field_by_name)
             checked_rows: list[dict[str, Any]] = []
@@ -3641,8 +3765,7 @@ class PipelineDraft:
                 for fname in sorted(field_by_name):
                     fspec = field_by_name[fname]
                     spelling = row_contract_spellings[fname]
-                    is_optional = spelling.rstrip().endswith("?")
-                    ft = row_contract_types[fname]
+                    ft, is_optional = row_contract_parsed[fname]
                     if fname not in row_dict:
                         if is_optional:
                             continue
@@ -4262,6 +4385,7 @@ def build_subject_pipeline_target(
     key: Mapping[str, str] | None = None,
     records: str | None = None,
     inferred_fields: Mapping[str, str] | None = None,
+    inferred_optional_fields: frozenset[str] | None = None,
     label: str = "pipeline",
     pending_definitions: Sequence[WriteDefinitionInput] = (),
 ) -> PipelineTarget:
@@ -4408,21 +4532,20 @@ def build_subject_pipeline_target(
             except Exception:
                 ct = None
 
+        matched_info = (
+            next((i for i in schema_fields.values() if i.predicate == pred), None)
+            or schema_fields.get(target_field)
+            or schema_fields.get(row_field)
+            if is_model
+            else None
+        )
         if ct is not None:
             permitted = tuple(_role_str(r) for r in ct.permitted_roles)
             ev_req: EvidenceRequirement = ct.evidence_requirement
             vtype_str = render_type(ct.value)
             cardinality: Literal["one", "many"] = ct.cardinality
-        elif is_model and (
-            row_field in schema_fields
-            or target_field in schema_fields
-            or any(info.predicate == pred for info in schema_fields.values())
-        ):
-            info = next(
-                i
-                for i in schema_fields.values()
-                if i.predicate == pred or i.name in (target_field, row_field)
-            )
+        elif matched_info is not None:
+            info = matched_info
             permitted = tuple(
                 _role_str(r)
                 for r in (info.spec.permitted_roles or (info.spec.role or "normative",))
@@ -4432,6 +4555,12 @@ def build_subject_pipeline_target(
             cardinality = info.cardinality
         else:
             raise PipelineError(f"ClaimType {pred!r} is not declared on SubjectKind {kind!r}")
+
+        is_optional = (
+            row_field in (inferred_optional_fields or frozenset())
+            if inferred_fields is not None
+            else (bool(matched_info.optional) if matched_info is not None else False)
+        )
 
         chosen_role = _role_str(role or "observation")
         if chosen_role not in permitted:
@@ -4456,6 +4585,7 @@ def build_subject_pipeline_target(
                 evidence_requirement=ev_req,
                 cardinality=cardinality,
                 replaces=replaces_tuple,
+                optional=is_optional,
             )
         )
 

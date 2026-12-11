@@ -152,34 +152,42 @@ def test_schema_stub_emits_wire_row_typeddicts(
     _seed(cx)
 
     rendered = cx.stub()
-    assert "class AdvisoryRow(TypedDict):" in rendered
-    assert "    id: str" in rendered
-    assert "    due_on: str\n" in rendered
-    assert "    owner: str\n" in rendered
-    assert "    tags: list[str]" in rendered
+    types_text = getattr(rendered, "types_text", None) or rendered
+    assert "class AdvisoryRow(TypedDict):" in types_text
+    assert "    id: str" in types_text
+    assert "    due_on: str\n" in types_text
+    assert "    owner: str\n" in types_text
+    assert "    tags: list[str]" in types_text
     assert (
         "due_on: str | None"
-        not in rendered.split("class AdvisoryRow(TypedDict):")[1].split("\n\nclass ")[0]
+        not in types_text.split("class AdvisoryRow(TypedDict):")[1].split("\n\nclass ")[0]
     )
 
-    assert "class CompositeRow(TypedDict):" in rendered
-    assert "    pkg: str" in rendered
-    assert "    cve: str" in rendered
+    assert "class CompositeRow(TypedDict):" in types_text
+    assert "    pkg: str" in types_text
+    assert "    cve: str" in types_text
 
     # Minted kinds and fieldless kinds cannot be pipeline targets, so no *Row is emitted.
     assert "class Event(Subject):" in rendered
-    assert "class EventRow(" not in rendered
-    assert "class SemanticSubjectRow(" not in rendered
+    assert "class EventRow(" not in types_text
+    assert "class SemanticSubjectRow(" not in types_text
 
-    # Verify the rendered schema.py compiles and imports cleanly.
+    # Verify the rendered schema.py (+ companion schema_types.py) compiles and imports cleanly.
     schema_path = tmp_path / "schema_erg.py"
     schema_path.write_text(rendered, encoding="utf-8")
-    spec = importlib.util.spec_from_file_location("schema_erg", schema_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    assert hasattr(mod, "AdvisoryRow")
-    assert hasattr(mod, "CompositeRow")
+    if isinstance(getattr(rendered, "types_text", None), str):
+        (tmp_path / "schema_types.py").write_text(rendered.types_text, encoding="utf-8")
+    sys.path.insert(0, str(tmp_path))
+    try:
+        spec = importlib.util.spec_from_file_location("schema_erg", schema_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        assert hasattr(mod, "AdvisoryRow")
+        assert hasattr(mod, "CompositeRow")
+    finally:
+        sys.path.remove(str(tmp_path))
+        sys.modules.pop("schema_types", None)
 
 
 def test_pipeline_fn_inference_type_checking_typeddict_and_param_validation(
@@ -418,7 +426,19 @@ def test_pipeline_test_catches_refusals_and_row_defects(
         pipe.test(lambda feed: [{"id": "x"}], feed={})
 
     with pytest.raises(PipelineError, match=r"cannot be None"):
-        pipe.test(lambda feed: [{**valid_row, "due_on": None}], feed={})
+        pipe.test(lambda feed: [{**valid_row, "summary": None}], feed={})
+
+    # Nullable Subject fields (due_on: date | None = None, owner: Ref[Owner] | None = None)
+    # emit optional ('?') row contracts so None or omitted keys pass cleanly.
+    opt_rows, opt_out = pipe.test(
+        lambda feed: [
+            {"id": "a_opt1", "status": "open", "summary": "OK", "tags": [], "due_on": None},
+            {"id": "a_opt2", "status": "open", "summary": "OK", "tags": []},
+        ],
+        feed={},
+    )
+    assert opt_out.status == "settled"
+    assert len(opt_rows["advisory"]) == 2
 
     with pytest.raises(PipelineError, match=r"failed key contract"):
         pipe.test(lambda feed: [{**valid_row, "id": []}], feed={})
@@ -553,10 +573,14 @@ def test_pipeline_inference_module_isolation_and_stub_name_collisions(
         ):
             sys.modules.pop(mod_key, None)
 
-    # P2#9: generated schema.py has zero duplicate class names and never shadows typing.Any.
+    # P2#9: generated schema.py (+ schema_types.py) has zero duplicate classes and no typing.Any.
     rendered = cx.stub()
+    types_text = getattr(rendered, "types_text", None) or ""
     tree = ast.parse(rendered)
-    class_defs = [node.name for node in tree.body if isinstance(node, ast.ClassDef)]
+    types_tree = ast.parse(types_text) if types_text else ast.Module(body=[], type_ignores=[])
+    class_defs = [
+        node.name for node in (*tree.body, *types_tree.body) if isinstance(node, ast.ClassDef)
+    ]
     assert len(class_defs) == len(set(class_defs)), f"Duplicate class defs: {class_defs}"
     assert "Any" not in class_defs
     assert "Incident" in class_defs
@@ -614,7 +638,10 @@ def test_pipeline_inference_shadowing_lazy_mod_forwardref_predicates_and_json_ro
     # Write generated .cruxible/schema.py so type-only `from schema import WorkItemRow` works.
     schema_dir = ws / ".cruxible"
     schema_dir.mkdir(parents=True, exist_ok=True)
-    (schema_dir / "schema.py").write_text(cx.stub(), encoding="utf-8")
+    stub_rendered = cx.stub()
+    (schema_dir / "schema.py").write_text(stub_rendered, encoding="utf-8")
+    if isinstance(getattr(stub_rendered, "types_text", None), str):
+        (schema_dir / "schema_types.py").write_text(stub_rendered.types_text, encoding="utf-8")
 
     alpha_mod = types.ModuleType("r2_alpha_mod")
 
