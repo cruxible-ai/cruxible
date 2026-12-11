@@ -302,12 +302,10 @@ def _record_and_prune_fd(
         ordered = ordered[len(ordered) - max_files :]
         for victim_cat, victim_name in victims:
             _unlink_owned_file(inspect_fd, victim_cat, victim_name)
+    from cruxible_client.contracts.primitives import canonical_json
+
     payload = (
-        json.dumps(
-            {"files": [{"category": cat, "name": name} for cat, name in ordered]},
-            separators=(",", ":"),
-        )
-        + "\n"
+        canonical_json({"files": [{"category": cat, "name": name} for cat, name in ordered]}) + "\n"
     ).encode("utf-8")
     _write_atomic_fd(inspect_fd, _MANIFEST_NAME, payload)
 

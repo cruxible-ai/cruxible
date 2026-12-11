@@ -145,7 +145,9 @@ def test_state_input_model_and_field_validation() -> None:
 
 
 def test_schema_stub_emits_wire_row_typeddicts(
-    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+    playbill_http: tuple[TestClient, str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, instance_id, _key = playbill_http
     cx = _make_sdk(client, instance_id, tmp_path / "ws")
@@ -177,7 +179,7 @@ def test_schema_stub_emits_wire_row_typeddicts(
     schema_path.write_text(rendered, encoding="utf-8")
     if isinstance(getattr(rendered, "types_text", None), str):
         (tmp_path / "schema_types.py").write_text(rendered.types_text, encoding="utf-8")
-    sys.path.insert(0, str(tmp_path))
+    monkeypatch.syspath_prepend(str(tmp_path))
     try:
         spec = importlib.util.spec_from_file_location("schema_erg", schema_path)
         assert spec is not None and spec.loader is not None
@@ -186,7 +188,6 @@ def test_schema_stub_emits_wire_row_typeddicts(
         assert hasattr(mod, "AdvisoryRow")
         assert hasattr(mod, "CompositeRow")
     finally:
-        sys.path.remove(str(tmp_path))
         sys.modules.pop("schema_types", None)
 
 

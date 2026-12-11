@@ -369,7 +369,7 @@ def test_p1_enable_line_failure_preserves_accepted_tx_receipt_and_reports_progre
     assert "tx.receipt is populated" in msg
     assert "Enabled: ['rev.en_one']" in msg
     assert "remaining: ['rev.en_two']" in msg
-    assert exc_info.value.repair_line == "cruxible line enable rev.en_two"
+    assert exc_info.value.repair_line == "cx.line('rev.en_two').enable()"
 
 
 def test_p1_inspect_export_refuses_symlinks_uses_0600_and_prunes_only_owned_files(

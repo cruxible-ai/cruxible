@@ -2291,7 +2291,7 @@ class Tx:
                     raise TxRefusalError(
                         getattr(err, "error_code", "cruxible.tx.post_accept_enable_failed"),
                         detail,
-                        repair_line=f"cruxible line enable {lname}",
+                        repair_line=f"cx.line({lname!r}).enable()",
                     ) from err
                 enabled.append(lname)
         return self.receipt
