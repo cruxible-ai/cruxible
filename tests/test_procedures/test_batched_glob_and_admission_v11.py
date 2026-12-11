@@ -1164,7 +1164,37 @@ def test_run_evidence_reused_single_file_capture_reads_only_matching_source_read
 
     monkeypatch.setattr(ContentAddressedBodyStore, "read", _spy_body_read)
 
-    # 1. Steady state (populated locators): strictly 1 source_read payload opened total.
+    # 0. New single-file workspace.file Captures carry coordinate["relative_path"] directly,
+    # so steady-state procedure_run_evidence opens ZERO source_read payloads.
+    ev_direct = runs_mod.procedure_run_evidence(
+        instance,
+        instance.accepted_coordinate(),
+        reuse_run.run_id,
+        access=BodyAccessContext(principal_id="reader", can_read_body=True),
+    )
+    assert {row.digest: row for row in ev_direct.captures}[target_digest].path == (
+        "data/item-05.json"
+    )
+    assert len(bodies_read_sr) == 0
+
+    # 1. Historical fallback (pre-parity Capture without coordinate["relative_path"]):
+    # steady state with populated locators opens strictly 1 source_read payload total.
+    from cruxible_core.storage import capture_metadata as cap_meta_mod
+
+    orig_cap_env = cap_meta_mod.capture_envelope
+
+    def _strip_coord_path(store: Any, digest: str, **kwargs: Any) -> Any:
+        parsed = orig_cap_env(store, digest, **kwargs)
+        src = getattr(parsed, "source", None)
+        coord = getattr(src, "coordinate", None)
+        if isinstance(coord, dict) and "relative_path" in coord:
+            stripped_coord = {k: v for k, v in coord.items() if k != "relative_path"}
+            return parsed.model_copy(
+                update={"source": src.model_copy(update={"coordinate": stripped_coord})}
+            )
+        return parsed
+
+    monkeypatch.setattr(cap_meta_mod, "capture_envelope", _strip_coord_path)
     ev = runs_mod.procedure_run_evidence(
         instance,
         instance.accepted_coordinate(),
