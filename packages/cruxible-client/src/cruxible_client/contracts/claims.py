@@ -751,7 +751,7 @@ def render_claim(claim: ClaimArtifact) -> bytes:
     return pretty_canonical_bytes(claim.model_dump(mode="json"))
 
 
-_CLAIM_PARSES: ParseMemo[ClaimArtifact] = ParseMemo(capacity=4096, max_bytes=32 * 1024 * 1024)
+_CLAIM_PARSES: ParseMemo[ClaimArtifact] = ParseMemo(capacity=8192, max_bytes=128 * 1024 * 1024)
 
 
 def parse_claim(

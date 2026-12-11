@@ -29,7 +29,7 @@ import re
 import threading
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from cruxible_client.contracts.capture_reads import BodyRestricted
 from cruxible_client.contracts.captures import (
@@ -108,6 +108,12 @@ class CaptureAccessResolver:
     projection: ProjectionHandle | None = None
     _versions: dict[str, CaptureKindVersion | None] = field(default_factory=dict)
     _captures: dict[str, CaptureKindAccess] = field(default_factory=dict)
+    _body_store: object = field(default=None, init=False, repr=False)
+
+    def _store(self) -> Any:
+        if self._body_store is None:
+            self._body_store = self.instance.body_store()
+        return self._body_store
 
     def capture(self, digest: str) -> CaptureKindAccess:
         known = self._captures.get(digest)
@@ -138,7 +144,7 @@ class CaptureAccessResolver:
         decision before the whole graph is in hand.
         """
 
-        named = self.instance.body_store().capture_envelopes.contracts_of(digests)
+        named = self._store().capture_envelopes.contracts_of(digests)
         self.versions(set(named.values()))
         for digest in digests:
             contract = named.get(digest)
@@ -180,7 +186,7 @@ class CaptureAccessResolver:
         frontier = [digest for digest in dict.fromkeys(digests) if open_derived(digest)]
         if not frontier:
             return
-        envelopes = self.instance.body_store().capture_envelopes
+        envelopes = self._store().capture_envelopes
         graph: dict[str, tuple[str, ...] | None] = {}
         queued = set(frontier)
         while frontier:

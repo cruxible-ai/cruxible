@@ -730,6 +730,13 @@ class PlaybillInstance:
         self.query_vocabulary_memo: BoundedCache[object] = self.derived.memo(
             "query-vocabulary", max_entries=16, max_bytes=16 * 1024 * 1024
         )
+        # Sealed parsed Claims and admission definitions per immutable accepted version.
+        self.parsed_claim_memo: BoundedCache[object] = self.derived.memo(
+            "parsed-claims", max_entries=16384, max_bytes=64 * 1024 * 1024
+        )
+        self.admission_artifact_memo: BoundedCache[object] = self.derived.memo(
+            "admission-artifacts", max_entries=2048, max_bytes=16 * 1024 * 1024
+        )
         self.prepared_evaluations = PreparedEvaluationAdapter(
             self.derived, fact_inputs=self.query_fact_inputs
         )

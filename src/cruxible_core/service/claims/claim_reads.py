@@ -5,12 +5,24 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from datetime import datetime
 from typing import Any
 
+from pydantic import TypeAdapter
+
 from cruxible_client.contracts import AcceptedCoordinate as ClientAcceptedCoordinate
-from cruxible_client.contracts import ClaimViewRecord
+from cruxible_client.contracts import (
+    CaptureAdmissionAccount,
+    CaptureEvidenceAdmission,
+    ClaimViewRecord,
+)
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.capture_reads import BodyRestricted
+from cruxible_client.contracts.captures import (
+    AcceptedCaptureContract,
+    CaptureEnvelope,
+    CaptureEnvelopeV1,
+)
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
 from cruxible_client.contracts.claim_reads import (
     ClaimBackingsRequest,
@@ -21,34 +33,158 @@ from cruxible_client.contracts.claim_reads import (
     ClaimValuesRequest,
     ClaimValuesResult,
 )
-from cruxible_client.contracts.claim_types import claim_type_path
+from cruxible_client.contracts.claim_types import ClaimType, claim_type_path, parse_claim_type
 from cruxible_client.contracts.claims import (
+    ClaimArtifact,
     ClaimFormatError,
     claim_path,
     claim_statement_digest,
     parse_claim,
 )
+from cruxible_client.contracts.content_memo import artifact_request, is_sealed, seal
 from cruxible_client.contracts.declared_blocks import ProjectionClaimBacking
 from cruxible_client.contracts.errors import (
     ClaimNotFoundError,
     FormatError,
 )
 from cruxible_core.authoring.id_prefixes import resolve_id_prefix
+from cruxible_core.evidence.attestation_verification import _capture_contracts
 from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProjectionCoordinate
+from cruxible_core.indexes.sql_batch import select_in
 from cruxible_core.runtime.instance import PlaybillInstance, accepted_coordinate_at
+from cruxible_core.service.claims.claims import (
+    ClaimViewRecord as CoreClaimViewRecord,
+)
 from cruxible_core.service.claims.claims import (
     _accepted_generation_time,
     _public_claim,
     materialize_playbill_claim_view,
 )
 from cruxible_core.service.evidence.body_access import (
+    NO_RESTRICTED_ACCESS,
     capture_access_resolver,
+    named_captures,
     withhold_evidence_payload,
 )
 from cruxible_core.service.evidence.evidence import (
     _claim_read_history_index,
     _IndexedClaimLawEvidence,
 )
+from cruxible_core.storage.read_positions import positioned_read
+
+_NON_CAPTURE_FACT_SCHEMAS = frozenset(
+    {
+        "cruxible.claim.identity",
+        "cruxible.claim.backing",
+        "cruxible.claim.lifecycle",
+        "cruxible.claim.history",
+        "cruxible.claim.governance",
+        "cruxible.claim.source_mapping",
+        "cruxible.claim.provenance",
+    }
+)
+
+
+_EVALUATION_TIME_ADAPTER: TypeAdapter[datetime] = TypeAdapter(datetime)
+
+
+def _to_client_claim_view(
+    view: CoreClaimViewRecord,
+    *,
+    coordinate: ClientAcceptedCoordinate,
+    evaluation_time_str: str,
+) -> ClaimViewRecord:
+    """Convert a core ClaimViewRecord directly to the wire contract without JSON round-trip."""
+
+    return ClaimViewRecord.model_construct(
+        tag=view.tag,
+        coordinate_kind=view.coordinate_kind,
+        coordinate=coordinate,
+        envelope=view.envelope,
+        facts=list(view.facts),
+        admission_evaluation_time=evaluation_time_str,
+        admission_accounts=[
+            CaptureAdmissionAccount.model_construct(
+                tag=account.tag,
+                citation_id=account.citation_id,
+                capture_digest=account.capture_digest,
+                citation_role=account.citation_role,
+                citation_origin=account.citation_origin,
+                capture_contract_identity=account.capture_contract_identity,
+                capture_contract_digest=account.capture_contract_digest,
+                status=account.status,
+                decision=(
+                    CaptureEvidenceAdmission.model_construct(
+                        tag=account.decision.tag,
+                        status=account.decision.status,
+                        rule_id=account.decision.rule_id,
+                        admission=account.decision.admission,
+                        refusal_code=account.decision.refusal_code,
+                        closest_rule_id=account.decision.closest_rule_id,
+                    )
+                    if account.decision is not None
+                    else None
+                ),
+            )
+            for account in view.admission_accounts
+        ],
+        statement=view.statement,
+    )
+
+
+def _claim_view_capture_digests(claim: ClaimArtifact, view: CoreClaimViewRecord) -> tuple[str, ...]:
+    """Every Capture digest named in ``view`` without dumping the view to JSON."""
+
+    found: set[str] = set(claim.backing.capture_digests)
+    for citation in claim.backing.citations:
+        found.add(citation.capture_digest)
+    procedure_evidence = claim.backing.procedure_evidence
+    if procedure_evidence is not None:
+        value = procedure_evidence.value
+        capture = getattr(value, "capture_digest", None)
+        if isinstance(capture, str):
+            found.add(capture)
+        for extraction in getattr(value, "extractions", ()):
+            ext_digest = getattr(extraction, "capture_digest", None)
+            if isinstance(ext_digest, str):
+                found.add(ext_digest)
+        absence = procedure_evidence.absence
+        if absence is not None:
+            found.add(absence.capture)
+            found.update(absence.captures)
+    for account in view.admission_accounts:
+        found.add(account.capture_digest)
+    for fact in view.facts:
+        schema_id = fact.get("schema_id")
+        if schema_id in _NON_CAPTURE_FACT_SCHEMAS:
+            continue
+        fact_value = fact.get("value")
+        if schema_id == "cruxible.claim.statement":
+            obj = fact_value.get("object") if isinstance(fact_value, dict) else None
+            lit = obj.get("value") if isinstance(obj, dict) else None
+            if isinstance(lit, (dict, list)):
+                found.update(named_captures(lit))
+            continue
+        if schema_id == "cruxible.claim.attestation_coverage" and isinstance(fact_value, dict):
+            atts = fact_value.get("attestations")
+            if atts:
+                found.update(named_captures(atts))
+            claim_atts = fact_value.get("claim_attestations")
+            if claim_atts:
+                found.update(named_captures(claim_atts))
+            continue
+        if schema_id == "cruxible.claim.current_verdict" and isinstance(fact_value, dict):
+            expirations = fact_value.get("freshness_expirations")
+            if expirations:
+                found.update(named_captures(expirations))
+            continue
+        if schema_id == "cruxible.claim.evidence_basis" and isinstance(fact_value, dict):
+            atts = fact_value.get("attestations")
+            if atts:
+                found.update(named_captures(atts))
+            continue
+        found.update(named_captures(fact_value))
+    return tuple(sorted(found))
 
 
 def _cursor_selection(request: ClaimReadBatchRequest) -> str:
@@ -75,6 +211,7 @@ def _exact_oid_coordinate(instance: PlaybillInstance, oid: str) -> AcceptedProje
     return instance.coordinate_for_oid(oid)
 
 
+@positioned_read
 def service_read_claim_batch(
     instance: PlaybillInstance,
     *,
@@ -164,15 +301,16 @@ def service_read_claim_batch(
         # One shared exact accepted blob selection; single-view admission logic
         # still evaluates each Claim independently against this same material.
         wanted: set[str] = set()
-        for identity in identities:
+        if identities:
             wanted.update(
-                row[0]
-                for row in projection.typed.connection.execute(
+                str(row[0])
+                for row in select_in(
+                    projection.typed.connection,
                     "SELECT DISTINCT t.path FROM citation_uses u "
                     "JOIN captures c ON c.capture_digest=u.capture_digest "
                     "JOIN capture_contracts t ON t.artifact_digest=c.contract_digest "
-                    "WHERE u.owner_kind='Claim' AND u.owner_key=? ORDER BY t.path",
-                    (identity,),
+                    "WHERE u.owner_kind='Claim' AND u.owner_key IN ({})",
+                    identities,
                 )
             )
         for public in public_views:
@@ -183,9 +321,63 @@ def service_read_claim_batch(
             )
             if isinstance(statement, dict):
                 wanted.add(claim_type_path(str(statement["predicate"])))
-        admission_tree = (
-            instance.blobs_at(coordinate.git_oid, tuple(sorted(wanted))) if public_views else {}
-        )
+        # Resolve needed ClaimTypes and CaptureContracts from the instance's
+        # content-keyed admission memo first, fetching only cache misses from Git.
+        parsed_claim_types: dict[str, ClaimType] = {}
+        parsed_contracts: dict[str, AcceptedCaptureContract] = {}
+        admission_tree: dict[str, bytes] = {}
+        if public_views and wanted:
+            sorted_wanted = tuple(sorted(wanted))
+            member_digests = {
+                str(row[0]): str(row[1])
+                for row in select_in(
+                    projection.typed.connection,
+                    "SELECT path, file_digest FROM main.members WHERE path IN ({})",
+                    sorted_wanted,
+                )
+            }
+            missing_wanted: list[str] = []
+            for path in sorted_wanted:
+                file_digest = member_digests.get(path)
+                cached = (
+                    instance.admission_artifact_memo.get((path, file_digest))
+                    if file_digest is not None
+                    else None
+                )
+                if isinstance(cached, ClaimType):
+                    parsed_claim_types[path] = cached
+                elif isinstance(cached, AcceptedCaptureContract):
+                    parsed_contracts[cached.artifact_digest] = cached
+                else:
+                    missing_wanted.append(path)
+            if missing_wanted:
+                fetched = instance.blobs_at(coordinate.git_oid, tuple(missing_wanted))
+                admission_tree.update(fetched)
+                for path, raw in fetched.items():
+                    file_digest = member_digests.get(path)
+                    if path.startswith("claim-types/"):
+                        ct = parse_claim_type(raw, path=path)
+                        parsed_claim_types[path] = ct
+                        if file_digest is not None and (is_sealed(ct) or seal(ct)):
+                            instance.admission_artifact_memo.put(
+                                (path, file_digest), ct, weight=len(raw) * 5 + len(path)
+                            )
+                fetched_contracts = _capture_contracts(fetched)
+                for contract_digest, contract in fetched_contracts.items():
+                    parsed_contracts[contract_digest] = contract
+                    cpath = contract.path
+                    contract_raw = fetched.get(cpath)
+                    file_digest = member_digests.get(cpath)
+                    if (
+                        contract_raw is not None
+                        and file_digest is not None
+                        and (is_sealed(contract) or seal(contract))
+                    ):
+                        instance.admission_artifact_memo.put(
+                            (cpath, file_digest),
+                            contract,
+                            weight=len(contract_raw) * 5 + len(cpath),
+                        )
         claim_history = _claim_read_history_index(
             instance, coordinate=coordinate, records=projection.typed.records
         )
@@ -198,26 +390,112 @@ def service_read_claim_batch(
             _accepted_generation_time(instance, coordinate) if public_views else None
         )
         bodies = instance.body_store() if public_views else None
-        # One access memo for every view, reading through this bound projection.
-        resolver = capture_access_resolver(instance, coordinate, projection=projection)
-        for public in public_views:
-            assert evaluation_time is not None
-            view = materialize_playbill_claim_view(
-                instance,
-                public=public,
-                coordinate=coordinate,
-                evaluation_time=evaluation_time,
-                admission_tree=admission_tree,
-                law=claim_history.law_evidence.get(str(public.envelope["path"])),
-                bodies=bodies,
+        parsed_envelopes: dict[str, CaptureEnvelopeV1 | CaptureEnvelope | None] = {}
+        superseded_contracts: dict[str, AcceptedCaptureContract | None] = {}
+        # Reuse sealed Claim parses keyed by immutable (path, artifact_digest),
+        # reading Git blobs only for Claims not yet in the instance memo.
+        claim_keys = tuple(
+            (str(public.envelope["path"]), str(public.envelope["artifact_digest"]))
+            for public in public_views
+        )
+        parsed_claims: list[ClaimArtifact | None] = []
+        missing_claim_paths: list[str] = []
+        for path, artifact_digest in claim_keys:
+            cached_claim = instance.parsed_claim_memo.get((path, artifact_digest))
+            if isinstance(cached_claim, ClaimArtifact):
+                parsed_claims.append(cached_claim)
+            else:
+                parsed_claims.append(None)
+                missing_claim_paths.append(path)
+        if missing_claim_paths:
+            projection.typed.prefetch_members(tuple(missing_claim_paths))
+        materialized: list[tuple[ClaimArtifact, CoreClaimViewRecord]] = []
+        with artifact_request():
+            for public, (path, artifact_digest), cached_claim in zip(
+                public_views, claim_keys, parsed_claims, strict=True
+            ):
+                assert evaluation_time is not None
+                if cached_claim is None:
+                    raw = projection.typed.member_bytes(path)
+                    parsed_claim = parse_claim(raw, path=path)
+                    if is_sealed(parsed_claim) or seal(parsed_claim):
+                        instance.parsed_claim_memo.put(
+                            (path, artifact_digest),
+                            parsed_claim,
+                            weight=len(raw) * 5 + len(path),
+                        )
+                else:
+                    parsed_claim = cached_claim
+                view = materialize_playbill_claim_view(
+                    instance,
+                    public=public,
+                    coordinate=coordinate,
+                    evaluation_time=evaluation_time,
+                    admission_tree=admission_tree,
+                    law=claim_history.law_evidence.get(path),
+                    bodies=bodies,
+                    claim=parsed_claim,
+                    claim_types=parsed_claim_types,
+                    contracts=parsed_contracts,
+                    envelopes=parsed_envelopes,
+                    superseded_contracts=superseded_contracts,
+                )
+                materialized.append((parsed_claim, view))
+        evaluation_time_str = (
+            str(_EVALUATION_TIME_ADAPTER.dump_python(evaluation_time, mode="json"))
+            if evaluation_time is not None
+            else ""
+        )
+        effective_access = access or NO_RESTRICTED_ACCESS
+        if effective_access.can_read_restricted or not materialized:
+            views.extend(
+                _to_client_claim_view(
+                    view, coordinate=resolved_at, evaluation_time_str=evaluation_time_str
+                )
+                for _claim, view in materialized
             )
-            payload, notice = withhold_evidence_payload(
-                instance, coordinate, view.model_dump(mode="json"), access, resolver=resolver
-            )
-            if notice is not None:
-                withheld_digests.update(notice.capture_digests)
-                withheld_kinds.update(notice.capture_kinds)
-            views.append(ClaimViewRecord.model_validate(payload))
+        else:
+            # One access memo for every view, checked in a single batched pass so
+            # clean/unwithheld Claims skip model_dump + model_validate completely.
+            resolver = capture_access_resolver(instance, coordinate, projection=projection)
+            view_captures = [
+                _claim_view_capture_digests(parsed_claim, view)
+                for parsed_claim, view in materialized
+            ]
+            all_captures: set[str] = set()
+            for digests in view_captures:
+                all_captures.update(digests)
+            batch_withheld, batch_notice = resolver.withheld(all_captures, effective_access)
+            if batch_notice is None:
+                views.extend(
+                    _to_client_claim_view(
+                        view, coordinate=resolved_at, evaluation_time_str=evaluation_time_str
+                    )
+                    for _claim, view in materialized
+                )
+            else:
+                withheld_set = set(batch_withheld)
+                for (_parsed_claim, view), digests in zip(materialized, view_captures, strict=True):
+                    if any(digest in withheld_set for digest in digests):
+                        payload, notice = withhold_evidence_payload(
+                            instance,
+                            coordinate,
+                            view.model_dump(mode="json"),
+                            access,
+                            resolver=resolver,
+                        )
+                        if notice is not None:
+                            withheld_digests.update(notice.capture_digests)
+                            withheld_kinds.update(notice.capture_kinds)
+                        views.append(ClaimViewRecord.model_validate(payload))
+                    else:
+                        views.append(
+                            _to_client_claim_view(
+                                view,
+                                coordinate=resolved_at,
+                                evaluation_time_str=evaluation_time_str,
+                            )
+                        )
     cursor = None
     if truncated:
         cursor = base64.urlsafe_b64encode(

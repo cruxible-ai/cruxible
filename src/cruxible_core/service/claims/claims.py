@@ -17,6 +17,8 @@ from cruxible_client.contracts.accepted_attestations import (
 from cruxible_client.contracts.capture_reads import BodyRestricted
 from cruxible_client.contracts.captures import (
     AcceptedCaptureContract,
+    CaptureEnvelope,
+    CaptureEnvelopeV1,
 )
 from cruxible_client.contracts.claim_types import (
     ClaimType,
@@ -415,11 +417,16 @@ def materialize_playbill_claim_view(
     law: ClaimLawEvidence | None,
     admission_tree: dict[str, bytes] | None = None,
     bodies: ContentAddressedBodyStore | None = None,
+    claim: ClaimArtifact | None = None,
+    claim_types: MutableMapping[str, ClaimType] | None = None,
+    contracts: Mapping[str, AcceptedCaptureContract] | None = None,
+    envelopes: MutableMapping[str, CaptureEnvelopeV1 | CaptureEnvelope | None] | None = None,
+    superseded_contracts: MutableMapping[str, AcceptedCaptureContract | None] | None = None,
 ) -> ClaimViewRecord:
     """Shared single/batch admission semantics; binding and selection happen upstream."""
     if law is None:
         raise ProposalIntegrityError("accepted Claim has no reproducible Claim law evidence")
-    parsed = _claim_from_view(public)
+    parsed = _claim_from_view(public) if claim is None else claim
     return ClaimViewRecord(
         coordinate=public.coordinate,
         envelope=public.envelope,
@@ -436,6 +443,10 @@ def materialize_playbill_claim_view(
             law=law,
             bodies=bodies,
             coordinate=coordinate,
+            claim_types=claim_types,
+            contracts=contracts,
+            envelopes=envelopes,
+            superseded_contracts=superseded_contracts,
         ),
         statement=claim_statement_card(parsed),
     )
@@ -594,29 +605,59 @@ def _claim_admission_accounts(
     law: ClaimLawEvidence,
     bodies: ContentAddressedBodyStore | None = None,
     coordinate: AcceptedProjectionCoordinate | None = None,
+    claim_types: MutableMapping[str, ClaimType] | None = None,
+    contracts: Mapping[str, AcceptedCaptureContract] | None = None,
+    envelopes: MutableMapping[str, CaptureEnvelopeV1 | CaptureEnvelope | None] | None = None,
+    superseded_contracts: MutableMapping[str, AcceptedCaptureContract | None] | None = None,
 ) -> tuple[CaptureAdmissionAccountV1, ...]:
     from cruxible_core.evidence.attestation_verification import _capture_contracts
 
     claim_type_path_value = claim_type_path(claim.statement.predicate)
-    claim_type = parse_claim_type(tree[claim_type_path_value], path=claim_type_path_value)
-    contracts = _capture_contracts(tree)
+    if claim_types is not None and claim_type_path_value in claim_types:
+        claim_type = claim_types[claim_type_path_value]
+    else:
+        claim_type = parse_claim_type(tree[claim_type_path_value], path=claim_type_path_value)
+        if claim_types is not None:
+            claim_types[claim_type_path_value] = claim_type
+    resolved_contracts = _capture_contracts(tree) if contracts is None else contracts
     accounts: list[CaptureAdmissionAccountV1] = []
     # A batch resolves the confined body store once and passes it down.
     bodies = instance.body_store() if bodies is None else bodies
+    envelope_access = BodyAccessContext(principal_id="playbill-service", can_read_body=True)
+
+    def _resolve_contract(digest: str) -> AcceptedCaptureContract | None:
+        found = resolved_contracts.get(digest)
+        if found is not None:
+            return found
+        if superseded_contracts is not None and digest in superseded_contracts:
+            return superseded_contracts[digest]
+        superseded = _superseded_contract(instance, coordinate, digest)
+        if superseded_contracts is not None:
+            superseded_contracts[digest] = superseded
+        return superseded
+
     for citation in claim_citation_references(claim):
-        try:
-            envelope = capture_envelope(
-                bodies,
-                citation.capture_digest,
-                access=BodyAccessContext(principal_id="playbill-service", can_read_body=True),
-            )
-        except CasError:
-            # The accepted citation remains; its missing metadata supplies no
-            # admission account. The verdict reports replay unavailability.
-            continue
-        contract = contracts.get(envelope.capture_contract_digest) or _superseded_contract(
-            instance, coordinate, envelope.capture_contract_digest
-        )
+        if envelopes is not None and citation.capture_digest in envelopes:
+            cached_envelope = envelopes[citation.capture_digest]
+            if cached_envelope is None:
+                continue
+            envelope = cached_envelope
+        else:
+            try:
+                envelope = capture_envelope(
+                    bodies,
+                    citation.capture_digest,
+                    access=envelope_access,
+                )
+            except CasError:
+                if envelopes is not None:
+                    envelopes[citation.capture_digest] = None
+                # The accepted citation remains; its missing metadata supplies no
+                # admission account. The verdict reports replay unavailability.
+                continue
+            if envelopes is not None:
+                envelopes[citation.capture_digest] = envelope
+        contract = _resolve_contract(envelope.capture_contract_digest)
         if contract is None:
             raise ProposalIntegrityError("accepted Claim CaptureContract no longer resolves")
         # The verdict's own gate: a copy its rule admits is evidence like any other.
@@ -626,9 +667,7 @@ def _claim_admission_accounts(
             capture_contract=contract,
             capture_digest=citation.capture_digest,
             envelope=envelope,
-            historical_capture_contract=lambda digest: (
-                contracts.get(digest) or _superseded_contract(instance, coordinate, digest)
-            ),
+            historical_capture_contract=_resolve_contract,
         )
         if isinstance(citation, ClaimCitation) and citation.role == "copy" and not eligible:
             accounts.append(
@@ -650,9 +689,7 @@ def _claim_admission_accounts(
             capture_contract=contract,
             envelope=envelope,
             verified_attestations=law.verified_attestations,
-            historical_capture_contract=lambda digest: (
-                contracts.get(digest) or _superseded_contract(instance, coordinate, digest)
-            ),
+            historical_capture_contract=_resolve_contract,
         )
         decisions = tuple(
             CaptureEvidenceAdmissionV1(
