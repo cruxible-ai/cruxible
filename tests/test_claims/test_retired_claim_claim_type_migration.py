@@ -73,15 +73,18 @@ def _setup_workspace_file(workspace: Path, rel_path: str, content: str) -> Path:
 
 
 def _verify_cold_replay(instance: PlaybillInstance, tmp_path: Path) -> None:
-    """Copy the instance without projections or checkpoints and verify genesis-rooted replay."""
+    """Copy the instance without projections or exhaust and verify genesis-rooted replay."""
     replay_root = tmp_path / "cold-replay"
     shutil.copytree(
         instance.root,
         replay_root,
-        ignore=shutil.ignore_patterns("projections", "leases"),
+        ignore=shutil.ignore_patterns(
+            "projections", "leases", "exhaust", "*-journal", "*-wal", "*-shm"
+        ),
     )
     (replay_root / "projections").mkdir(exist_ok=True)
     (replay_root / "leases").mkdir(exist_ok=True)
+    (replay_root / "exhaust").mkdir(exist_ok=True)
     reopened = PlaybillInstance.open(replay_root, trust_root=instance.trust_root)
     reopened_coord = reopened.accepted_coordinate()
     live_coord = instance.accepted_coordinate()
