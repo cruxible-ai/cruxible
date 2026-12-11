@@ -579,6 +579,72 @@ def _cited_rows(
     ).fetchall()
 
 
+def _iter_pending_deferred_range(
+    conn: sqlite3.Connection,
+    base: str,
+    *,
+    stream_id: int,
+    run_ref: int,
+    kind: str,
+    lower_exclusive: str | None,
+    upper_exclusive: str | None,
+    chunk_size: int,
+) -> Iterator[sqlite3.Row]:
+    """Iterate non-NULL deferred_at rows in native proof_pending_run_kind order via
+    exact O(chunk_size) B-tree seeks (current bucket first, then next deferred_at)."""
+
+    last_key: tuple[str, int] | None = None
+    while True:
+        batch: list[sqlite3.Row] = []
+        if last_key is not None:
+            batch = conn.execute(
+                base
+                + "WHERE p.stream_id=? AND p.run_ref=? AND p.event_kind=? "
+                + "AND p.deferred_at=? AND p.record_id>? "
+                + "ORDER BY p.record_id LIMIT ?",
+                (stream_id, run_ref, kind, last_key[0], last_key[1], chunk_size),
+            ).fetchall()
+        if not batch:
+            effective_lower = last_key[0] if last_key is not None else lower_exclusive
+            if effective_lower is not None and upper_exclusive is not None:
+                batch = conn.execute(
+                    base
+                    + "WHERE p.stream_id=? AND p.run_ref=? AND p.event_kind=? "
+                    + "AND p.deferred_at>? AND p.deferred_at<? "
+                    + "ORDER BY p.deferred_at, p.record_id LIMIT ?",
+                    (stream_id, run_ref, kind, effective_lower, upper_exclusive, chunk_size),
+                ).fetchall()
+            elif effective_lower is not None:
+                batch = conn.execute(
+                    base
+                    + "WHERE p.stream_id=? AND p.run_ref=? AND p.event_kind=? "
+                    + "AND p.deferred_at>? "
+                    + "ORDER BY p.deferred_at, p.record_id LIMIT ?",
+                    (stream_id, run_ref, kind, effective_lower, chunk_size),
+                ).fetchall()
+            elif upper_exclusive is not None:
+                batch = conn.execute(
+                    base
+                    + "WHERE p.stream_id=? AND p.run_ref=? AND p.event_kind=? "
+                    + "AND p.deferred_at IS NOT NULL AND p.deferred_at<? "
+                    + "ORDER BY p.deferred_at, p.record_id LIMIT ?",
+                    (stream_id, run_ref, kind, upper_exclusive, chunk_size),
+                ).fetchall()
+            else:
+                batch = conn.execute(
+                    base
+                    + "WHERE p.stream_id=? AND p.run_ref=? AND p.event_kind=? "
+                    + "AND p.deferred_at IS NOT NULL "
+                    + "ORDER BY p.deferred_at, p.record_id LIMIT ?",
+                    (stream_id, run_ref, kind, chunk_size),
+                ).fetchall()
+        if not batch:
+            break
+        for row in batch:
+            last_key = (str(row["_pending_deferred_at"]), int(row["id"]))
+            yield row
+
+
 def _iter_pending_rows_by_kinds(
     conn: sqlite3.Connection,
     stream_id: int,
@@ -605,22 +671,8 @@ def _iter_pending_rows_by_kinds(
         "LEFT JOIN run_names rn ON rn.id=r.run_ref "
     )
     for kind in sorted(event_kinds):
-        if head is None:
-            last_id = -1
-            while True:
-                batch = conn.execute(
-                    base
-                    + "WHERE p.stream_id=? AND p.run_ref=? AND p.event_kind=? "
-                    + "AND p.record_id>? ORDER BY p.record_id LIMIT ?",
-                    (stream_id, run_ref, kind, last_id, chunk_size),
-                ).fetchall()
-                if not batch:
-                    break
-                for row in batch:
-                    last_id = int(row["id"])
-                    yield row
-            continue
-        # Partition 1: deferred_at IS NULL (never deferred yet).
+        # Partition 1: deferred_at IS NULL (follows proof_pending_run_kind directly,
+        # no sort across deferred_at values for either head=None or head!=None).
         last_id = -1
         while True:
             batch = conn.execute(
@@ -635,41 +687,41 @@ def _iter_pending_rows_by_kinds(
             for row in batch:
                 last_id = int(row["id"])
                 yield row
-        # Partitions 2 & 3: deferred_at < head, then deferred_at > head.
-        for op in ("<", ">"):
-            last_key: tuple[str, int] | None = None
-            while True:
-                if last_key is None:
-                    batch = conn.execute(
-                        base
-                        + "WHERE p.stream_id=? AND p.run_ref=? AND p.event_kind=? "
-                        + f"AND p.deferred_at {op} ? "
-                        + "ORDER BY p.deferred_at, p.record_id LIMIT ?",
-                        (stream_id, run_ref, kind, head, chunk_size),
-                    ).fetchall()
-                else:
-                    batch = conn.execute(
-                        base
-                        + "WHERE p.stream_id=? AND p.run_ref=? AND p.event_kind=? "
-                        + f"AND p.deferred_at {op} ? "
-                        + "AND (p.deferred_at > ? OR (p.deferred_at = ? AND p.record_id > ?)) "
-                        + "ORDER BY p.deferred_at, p.record_id LIMIT ?",
-                        (
-                            stream_id,
-                            run_ref,
-                            kind,
-                            head,
-                            last_key[0],
-                            last_key[0],
-                            last_key[1],
-                            chunk_size,
-                        ),
-                    ).fetchall()
-                if not batch:
-                    break
-                for row in batch:
-                    last_key = (str(row["_pending_deferred_at"]), int(row["id"]))
-                    yield row
+        if head is None:
+            # Partition 2 (retry / no head): all non-NULL deferred_at rows in native
+            # (deferred_at, record_id) index order without temp B-tree sorting.
+            yield from _iter_pending_deferred_range(
+                conn,
+                base,
+                stream_id=stream_id,
+                run_ref=run_ref,
+                kind=kind,
+                lower_exclusive=None,
+                upper_exclusive=None,
+                chunk_size=chunk_size,
+            )
+            continue
+        # Partitions 2 & 3 (with head): deferred_at < head, then deferred_at > head.
+        yield from _iter_pending_deferred_range(
+            conn,
+            base,
+            stream_id=stream_id,
+            run_ref=run_ref,
+            kind=kind,
+            lower_exclusive=None,
+            upper_exclusive=head,
+            chunk_size=chunk_size,
+        )
+        yield from _iter_pending_deferred_range(
+            conn,
+            base,
+            stream_id=stream_id,
+            run_ref=run_ref,
+            kind=kind,
+            lower_exclusive=head,
+            upper_exclusive=None,
+            chunk_size=chunk_size,
+        )
 
 
 def _pending_rows(

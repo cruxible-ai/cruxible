@@ -2061,7 +2061,9 @@ def test_tied_parent_heads_without_locks_and_settled_oid_parent_stay_o1_and_exac
         conn = sqlite3.connect(":memory:")
         conn.executescript(mvcc_complete_schema_sql())
         _seed_stat1(conn)
-        head_gen = 5
+        # Simulate intervening unrelated acceptances (head_gen=8 > prev_gen+1=5)
+        # AND mixed tied parent heads (t1 carries a lock_sha256; t2 and t3 lack locks).
+        head_gen = 8
         prev_gen = 4
         conn.execute(
             "INSERT INTO mvcc_state VALUES (1, 1, 47, 'inst', 'sha256', ?, 0)",
@@ -2091,9 +2093,9 @@ def test_tied_parent_heads_without_locks_and_settled_oid_parent_stay_o1_and_exac
                     1,
                 ),
             )
-        for tag in ("t1", "t2"):
+        for tag, lock_val in (("t1", "sha256:" + "1" * 64), ("t2", None), ("t3", None)):
             conn.execute(
-                "INSERT INTO _mvcc_providers VALUES (4,NULL,?,?,?,?,NULL,1,?,?,?,?,?,NULL,?)",
+                "INSERT INTO _mvcc_providers VALUES (4,NULL,?,?,?,?,NULL,1,?,?,?,?,?,?,?)",
                 (
                     f"Provider:p/{tag}",
                     f"providers/p/{tag}.json",
@@ -2104,6 +2106,7 @@ def test_tied_parent_heads_without_locks_and_settled_oid_parent_stay_o1_and_exac
                     "p",
                     tag,
                     "1.0",
+                    lock_val,
                     4,
                 ),
             )
@@ -2156,12 +2159,13 @@ def test_tied_parent_heads_without_locks_and_settled_oid_parent_stay_o1_and_exac
 
     vm_10, paths_10 = _measure_tied_without_locks(10)
     vm_1000, paths_1000 = _measure_tied_without_locks(1_000)
-    assert paths_10 == {"providers/p/t1.json", "providers/p/t2.json"}
-    assert paths_1000 == {"providers/p/t1.json", "providers/p/t2.json"}
+    assert paths_10 == {"providers/p/t1.json", "providers/p/t2.json", "providers/p/t3.json"}
+    assert paths_1000 == {"providers/p/t1.json", "providers/p/t2.json", "providers/p/t3.json"}
     assert vm_10 > 0
     assert vm_1000 <= vm_10 * 2 + 50, (vm_10, vm_1000)
 
-    # Verify settled_git_oid still finds b1 even after an unrelated acceptance advances head.
+    # Verify settled_git_oid resolves parent from verified history even if ledger.parent_of
+    # would fail, after an unrelated acceptance advances head.
     inst = _init(tmp_path / "inst-intervening")
     b1, lock1, _, _ = _distinct_build(tag_char="1", version="1.0.0", provider_id="racep")
     b2, _, _, _ = _distinct_build(tag_char="2", version="2.0.0", provider_id="racep")
@@ -2173,13 +2177,179 @@ def test_tied_parent_heads_without_locks_and_settled_oid_parent_stay_o1_and_exac
     _propose_build(inst, other, suffix="other", activate=True)
     assert inst.accepted_coordinate().git_oid != settled_oid
 
-    locks, builds = service._affected_retired_provider_keys(  # noqa: SLF001
-        inst,
-        provider_name="racep",
-        settled_git_oid=settled_oid,
-    )
+    orig_parent_of = inst._ledger.parent_of  # noqa: SLF001
+
+    def _boom(_oid: str) -> str:
+        raise RuntimeError("parent_of should not be needed for in-history settled_git_oid")
+
+    inst._ledger.parent_of = _boom  # type: ignore[method-assign]  # noqa: SLF001
+    try:
+        locks, builds = service._affected_retired_provider_keys(  # noqa: SLF001
+            inst,
+            provider_name="racep",
+            settled_git_oid=settled_oid,
+        )
+    finally:
+        inst._ledger.parent_of = orig_parent_of  # type: ignore[method-assign]  # noqa: SLF001
     assert b1.identity.name in builds
     assert f"sha256:{lock1}" in locks
+
+
+def test_bootstrap_failed_first_open_rolls_back_managed_root_for_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra R7 P1: a failed first PlaybillInstance.open() inside initialize() removes
+    the incomplete managed_root so retry succeeds cleanly."""
+
+    from cruxible_core.runtime.instance import PlaybillInstance
+    from tests.core_support._support import FIXED_TIMESTAMP, generate_client
+
+    state_root = tmp_path / "state"
+    (state_root / "daemon").mkdir(parents=True)
+    target_root = state_root / "instances" / "inst_retry_boot"
+    keys_dir = tmp_path / "keys"
+    keys_dir.mkdir()
+    owner = generate_client(
+        keys_dir, managed_root=target_root, principal_id="owner", roles=("owner",)
+    )
+    reviewer = generate_client(
+        keys_dir, managed_root=target_root, principal_id="reviewer", roles=("reviewer",)
+    )
+
+    orig_open = PlaybillInstance.open
+    failed_once = False
+
+    def _fail_first_open(cls: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise OSError("simulated first-open I/O failure")
+        return orig_open.__func__(cls, *args, **kwargs)  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(PlaybillInstance, "open", classmethod(_fail_first_open))
+    with pytest.raises(OSError, match="simulated first-open I/O failure"):
+        PlaybillInstance.initialize(
+            target_root,
+            instance_id="inst_retry_boot",
+            client_principals=(owner.principal, reviewer.principal),
+            workspace_roots=(tmp_path / "workspace",),
+            timestamp=FIXED_TIMESTAMP,
+        )
+    assert not target_root.exists(), "failed initialize() must roll back managed_root"
+
+    # Retrying initialization now succeeds cleanly.
+    inst = PlaybillInstance.initialize(
+        target_root,
+        instance_id="inst_retry_boot",
+        client_principals=(owner.principal, reviewer.principal),
+        workspace_roots=(tmp_path / "workspace",),
+        timestamp=FIXED_TIMESTAMP,
+    )
+    assert (inst.root / "instance.json").is_file()
+
+
+def test_membership_lock_fork_reset_and_moved_builds_settlement_gc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra R7 P2 #1 & #5: fork-reset clears inherited membership-lock state without
+    breaking parent/child flock mutual exclusion, and provider_move settlement GC sweeps
+    explicitly moved-from builds even after an intervening unrelated acceptance."""
+
+    import subprocess
+    import sys
+
+    state_root = tmp_path / "state"
+    (state_root / "daemon").mkdir(parents=True)
+    probe_script = f"""
+import fcntl, os
+from pathlib import Path
+from cruxible_core import storage as storage_mod
+
+root = Path({str(state_root)!r})
+r_fd, w_fd = os.pipe()
+with storage_mod.instance_membership_lock(root):
+    pid = os.fork()
+    if pid == 0:
+        os.close(r_fd)
+        held = getattr(storage_mod._HELD_MEMBERSHIP_FDS, "counts", None)
+        locks_n = len(storage_mod._MEMBERSHIP_LOCKS)
+        lock_path = root.resolve() / "daemon" / ".instance-membership.lock"
+        fd = os.open(lock_path, os.O_RDWR)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                blocked = False
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except BlockingIOError:
+                blocked = True
+        finally:
+            os.close(fd)
+        os.write(w_fd, f"{{held is None}},{{locks_n}},{{blocked}}".encode())
+        os.close(w_fd)
+        os._exit(0)
+    os.close(w_fd)
+    _, status = os.waitpid(pid, 0)
+    assert status == 0, status
+    data = os.read(r_fd, 128).decode()
+    os.close(r_fd)
+    assert data == "True,0,True", data
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0
+
+    # P2 #5: gc_after_provider_settlement with moved_from_builds + settled_git_oid
+    # sweeps the moved-from build even when an intervening acceptance advances head.
+    inst = _init(tmp_path / "inst-move-gc")
+    operator = _fake_operator(state_root)
+    b1, lock1, mat1, dep1 = _distinct_build(tag_char="1", version="1.0.0", provider_id="mover")
+    b2, lock2, mat2, dep2 = _distinct_build(tag_char="2", version="2.0.0", provider_id="mover")
+    other, _, _, _ = _distinct_build(tag_char="3", version="1.0.0", provider_id="otherp")
+    _propose_build(inst, b1, suffix="b1", activate=True)
+    _propose_build(inst, b2, suffix="b2", activate=True)
+    settled_oid = inst.accepted_coordinate().git_oid
+    env1, inst1 = _materialize_fake_custody(
+        inst,
+        state_root,
+        build=b1,
+        lock_hex=lock1,
+        mat_hex=mat1,
+        deployment_digest=dep1,
+        install_id="1" * 64,
+    )
+    _materialize_fake_custody(
+        inst,
+        state_root,
+        build=b2,
+        lock_hex=lock2,
+        mat_hex=mat2,
+        deployment_digest=dep2,
+        install_id="2" * 64,
+    )
+    # Intervening acceptance moves head past settled_oid.
+    _propose_build(inst, other, suffix="other", activate=True)
+    assert inst.accepted_coordinate().git_oid != settled_oid
+
+    from cruxible_core.runtime import playbill_manager as pm_mod
+
+    fake_mgr = SimpleNamespace(
+        get=lambda _id: inst,
+        provider_runtime_operator=lambda: operator,
+    )
+    monkeypatch.setattr(pm_mod, "get_playbill_manager", lambda: fake_mgr)
+    report = service.gc_after_provider_settlement(
+        "inst-move-gc",
+        moved_from_builds=(b1.identity.name,),
+        settled_git_oid=settled_oid,
+    )
+    assert not inst1.exists()
+    assert not env1.exists()
+    assert inst1 in report.removed_installations
+    assert env1 in report.environments.removed_environments
 
 
 def test_settlement_candidates_from_head_delta_avoids_temporal_pinner_sql(

@@ -3384,7 +3384,17 @@ def playbill_resolve_coverage(
         source_digest = obs_digests.get(source_id)
         if source_digest is None:
             continue
-        if span.health != "complete" or span.omitted_card_count != 0:
+        # When coverage is scoped to observed sources (the served default), a
+        # partial span whose sole reason is ``evidence_index_truncated`` means
+        # only foreign/unobserved exact-bytes Captures were omitted -- every
+        # citation naming this observed source was loaded and scanned completely,
+        # so its verified same-source anchors and source bytes are sound.
+        scoped_foreign_only = (
+            only_observed_sources
+            and span.health == "partial"
+            and span.coverage.reason_codes == ("evidence_index_truncated",)
+        )
+        if (span.health != "complete" and not scoped_foreign_only) or span.omitted_card_count != 0:
             continue
         proved = {
             (proof.commitment_digest, proof.byte_length)

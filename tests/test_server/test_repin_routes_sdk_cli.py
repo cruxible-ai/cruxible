@@ -1001,9 +1001,10 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
     assert small["ws_pol"] == 0
     assert small["ws_daemon_citations"] == 1
     assert small["ws_daemon_envelopes"] == 1
-    # Single-pass scoped captures fetch + one citation_uses lookup = 2 queries total.
-    assert small["ws_sql_queries"] == 2
-    assert small["ws_sql_rows"] == 2
+    # Bounded O(1) scoped queries: logical-source lookup + content-digest lookup +
+    # bounded exact_bytes omission probe + batched citation_uses lookup = 4 queries total.
+    assert small["ws_sql_queries"] == 4
+    assert small["ws_sql_rows"] == 4
 
 
 def test_finding5_repin_rejects_raw_drift_observations_and_replayed_or_forged_receipts(

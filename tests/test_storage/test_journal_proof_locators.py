@@ -137,16 +137,17 @@ def test_deferred_proof_kinds_and_incremental_first_match_are_o1_in_pending_coun
         _iter_pending_rows_by_kinds,
     )
 
-    def _measure(n_pending: int) -> tuple[int, int]:
+    def _measure(n_pending: int) -> tuple[int, int, int, int]:
         conn = _index()
         stream_id = _intern_stream(conn, STREAM)
         run_ref = _intern_run(conn, "RUN-1")
         for i in range(n_pending):
             kind = "source_read" if i % 2 == 0 else "source_request_derived"
             rec_id = _record(conn, "RUN-1", kind)
+            deferred_val = None if i == 0 else f"h:{i % 3}"
             conn.execute(
-                "INSERT INTO proof_pending VALUES (?,?,?,?,NULL)",
-                (rec_id, stream_id, run_ref, kind),
+                "INSERT INTO proof_pending VALUES (?,?,?,?,?)",
+                (rec_id, stream_id, run_ref, kind, deferred_val),
             )
 
         def _probe_kinds() -> list[sqlite3.Row]:
@@ -177,12 +178,46 @@ def test_deferred_proof_kinds_and_incremental_first_match_are_o1_in_pending_coun
             assert row["event_kind"] == "source_read"
             return [row]
 
+        def _first_source_read_no_head() -> list[sqlite3.Row]:
+            row = next(
+                _iter_pending_rows_by_kinds(
+                    conn,
+                    stream_id,
+                    run_ref,
+                    head=None,
+                    event_kinds=frozenset({"source_read"}),
+                    chunk_size=1,
+                )
+            )
+            assert row["event_kind"] == "source_read"
+            return [row]
+
+        def _first_non_null_no_head() -> list[sqlite3.Row]:
+            # source_request_derived has ONLY non-NULL deferred_at across multiple values;
+            # take 3 chunks (chunk_size=1) to verify Partition 2 keyset seeks stay O(1).
+            it = _iter_pending_rows_by_kinds(
+                conn,
+                stream_id,
+                run_ref,
+                head=None,
+                event_kinds=frozenset({"source_request_derived"}),
+                chunk_size=1,
+            )
+            rows = [next(it), next(it), next(it)]
+            assert all(r["event_kind"] == "source_request_derived" for r in rows)
+            assert len({int(r["id"]) for r in rows}) == 3
+            return rows
+
         def_steps = _steps(conn, _probe_kinds)
         first_steps = _steps(conn, _first_source_read)
+        no_head_steps = _steps(conn, _first_source_read_no_head)
+        non_null_no_head_steps = _steps(conn, _first_non_null_no_head)
         conn.close()
-        return def_steps, first_steps
+        return def_steps, first_steps, no_head_steps, non_null_no_head_steps
 
-    def_10, first_10 = _measure(10)
-    def_1000, first_1000 = _measure(1_000)
+    def_10, first_10, no_head_10, non_null_10 = _measure(10)
+    def_1000, first_1000, no_head_1000, non_null_1000 = _measure(1_000)
     assert def_10 == def_1000, (def_10, def_1000)
     assert first_10 == first_1000, (first_10, first_1000)
+    assert no_head_10 == no_head_1000, (no_head_10, no_head_1000)
+    assert non_null_1000 <= non_null_10 + 50, (non_null_10, non_null_1000)

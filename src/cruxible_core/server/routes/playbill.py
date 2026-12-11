@@ -266,7 +266,11 @@ def provider_retire(instance_id: str, request: ProviderRetireRequest) -> Provide
             gc_after_provider_settlement,
         )
 
-        gc_after_provider_settlement(resolved, retired_build=result.build)
+        gc_after_provider_settlement(
+            resolved,
+            retired_build=result.build,
+            settled_git_oid=(result.coordinate.git_oid if result.coordinate is not None else None),
+        )
     return result
 
 
@@ -279,7 +283,15 @@ def provider_move(instance_id: str, request: ProviderMoveRequest) -> ProviderMov
             gc_after_provider_settlement,
         )
 
-        gc_after_provider_settlement(resolved)
+        gc_after_provider_settlement(
+            resolved,
+            moved_from_builds=tuple(
+                item.from_build
+                for item in result.moved
+                if item.action == "successor" and item.from_build
+            ),
+            settled_git_oid=(result.coordinate.git_oid if result.coordinate is not None else None),
+        )
     return result
 
 

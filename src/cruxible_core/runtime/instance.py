@@ -1348,16 +1348,16 @@ class PlaybillInstance:
                     canonical_bytes(descriptor.model_dump(mode="json")) + b"\n",
                 )
                 _fsync_directory(managed_root)
+                return cls.open(
+                    managed_root,
+                    trust_root=trust_root,
+                    promotion_verifier=promotion_verifier,
+                )
             except BaseException:
                 # `managed_root` was proven absent and created by this invocation.
                 # Removing this exact incomplete target cannot affect prior user data.
                 shutil.rmtree(managed_root)
                 raise
-        return cls.open(
-            managed_root,
-            trust_root=trust_root,
-            promotion_verifier=promotion_verifier,
-        )
 
     @classmethod
     def open(
