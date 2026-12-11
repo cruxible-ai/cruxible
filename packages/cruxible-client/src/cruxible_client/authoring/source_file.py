@@ -522,39 +522,11 @@ def load_local_workspace_sources(workspace: Path) -> dict[str, tuple[str, Path]]
     2. `.cruxible/files.yaml` (both `cruxible-sources-v1` and legacy `catalog_kind: portable`)
     """
 
+    from cruxible_client.authoring._floor_ledger import read_floor_ledger_workspace_sources
+
     root = workspace.expanduser().resolve()
     aliases = load_local_root_aliases(root)
-    resolved: dict[str, tuple[str, Path]] = {}
-
-    ledger_path = workspace_path(root, "floor/sources/LEDGER")
-    if ledger_path.is_file():
-        try:
-            text = read_regular_file(ledger_path).decode("utf-8", errors="replace")
-        except OSError:
-            text = ""
-        for raw_line in text.splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or line.startswith("source_id"):
-                continue
-            parts = line.split("\t")
-            if len(parts) < 3:
-                continue
-            sid = parts[0].strip()
-            locator = parts[2].strip()
-            if not locator.startswith("workspace:"):
-                continue
-            rest = locator.removeprefix("workspace:")
-            ws_root, sep, rel = rest.partition(":")
-            if not sep or not ws_root or not rel:
-                continue
-            local_p = resolve_workspace_source_path(root, root=ws_root, path=rel, aliases=aliases)
-            if local_p is not None:
-                display = (
-                    local_p.relative_to(root).as_posix()
-                    if local_p.is_relative_to(root)
-                    else str(local_p)
-                )
-                resolved[sid] = (display, local_p)
+    resolved: dict[str, tuple[str, Path]] = read_floor_ledger_workspace_sources(root, aliases)
 
     files_yaml = _default_sources_file_path(root)
     if files_yaml.is_file():

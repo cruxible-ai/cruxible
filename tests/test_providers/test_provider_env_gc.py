@@ -2649,7 +2649,6 @@ def test_post_accept_gc_error_preserves_acceptance_and_retries(
 
     from cruxible_client.contracts.provider_installation import ProviderMoveRequest
     from cruxible_core.runtime import playbill_manager as pm_mod
-    from cruxible_core.runtime.provider_settlement_gc import read_pending_settlement_gc
     from cruxible_core.service.procedures.provider_builds import service_move_provider
 
     state_root = tmp_path / "state"
@@ -2731,28 +2730,26 @@ def test_post_accept_gc_error_preserves_acceptance_and_retries(
     assert inst.accepted_coordinate().git_oid == settled_oid
     assert advertise_calls == 1, "workspace advertisement must still run when GC fails"
     assert mirror_calls == 1, "ledger mirror request must still run when GC fails"
-    # Superseded shared env survived while unreadable and its OID is queued for retry.
+    # Superseded shared env survived while unreadable.
     assert env1.is_dir()
-    pending = read_pending_settlement_gc(inst.root)
-    assert any(entry.settled_git_oid == settled_oid for entry in pending)
 
-    # Retrying after permissions recover sweeps superseded custody and clears queue.
+    # Retrying after permissions recover sweeps superseded custody cleanly.
     retry_report = service.gc_after_accepted_provider_delta(inst, settled_git_oid=settled_oid)
     assert retry_report is not None and retry_report.skipped_reason is None
     assert not env1.exists(), "retry must sweep superseded env"
     assert not inst1.exists(), "retry must sweep superseded installation"
     assert env2.is_dir() and inst2.is_dir()
-    assert read_pending_settlement_gc(inst.root) == ()
 
 
 def test_delayed_settlement_gc_and_retired_reinstall_after_mvcc_eviction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Astra R9 P1 #2 & P2 #1:
-    1) With MVCC retention=1, resolving a delayed settlement after eviction reads the
-       persisted head transition without triggering any historical projection rebuild.
-    2) Retiring a provider's final live build, running unrelated acceptances + MVCC
-       eviction, and installing a successor still finds the retired build for GC."""
+    """Astra R9 P1 #2 & P2 #1 (trimmed design):
+    1) After MVCC eviction, delayed settlement GC skips evicted historical projections in O(1)
+       with zero rebuilds/history walks (deferring rare leftovers to startup/explicit GC).
+    2) Retiring a provider's final live build, running unrelated acceptances + MVCC eviction,
+       and installing a successor still finds the retired build via live
+       ``provider_heads.last_retired_paths_json`` with zero rebuilds."""
 
     from cruxible_client.contracts.providers import provider_path
     from cruxible_core.compiler.assembler import ProjectionAssembler
@@ -2761,9 +2758,10 @@ def test_delayed_settlement_gc_and_retired_reinstall_after_mvcc_eviction(
     state_root = tmp_path / "state"
     (state_root / "daemon").mkdir(parents=True)
     inst = _init(state_root / "instances" / "inst_evict")
-    inst.retention = RetentionSettings(generations=1)
+    # Keep 2 retained generations (head + immediate parent) so earlier generations evict.
+    inst.retention = RetentionSettings(generations=2)
 
-    b1, lock1, _mat1, _dep1 = _distinct_build(tag_char="1", version="1.0.0", provider_id="evictp")
+    b1, _lock1, _mat1, _dep1 = _distinct_build(tag_char="1", version="1.0.0", provider_id="evictp")
     b2, lock2, _mat2, _dep2 = _distinct_build(tag_char="2", version="2.0.0", provider_id="evictp")
     b3, _lock3, _mat3, _dep3 = _distinct_build(tag_char="3", version="3.0.0", provider_id="evictp")
 
@@ -2787,7 +2785,7 @@ def test_delayed_settlement_gc_and_retired_reinstall_after_mvcc_eviction(
     )
     assert ret2.status == "retired"
 
-    # Run 4 unrelated provider acceptances under retention=1 to force MVCC compaction/eviction
+    # Run 4 unrelated provider acceptances under retention=2 to force MVCC compaction/eviction
     # of oid_b2 and the retirement generation.
     for idx in range(4):
         other_b, _, _, _ = _distinct_build(
@@ -2820,16 +2818,17 @@ def test_delayed_settlement_gc_and_retired_reinstall_after_mvcc_eviction(
     monkeypatch.setattr(ProjectionAssembler, "assemble", _spy_assemble)
     monkeypatch.setattr(inst, "_accepted_coordinates_by_sequence", _spy_walk)
 
-    # P1 #2: delayed settlement GC on the evicted oid_b2 finds b1 with ZERO rebuilds/walks!
+    # P1 #2: delayed settlement GC on the already-evicted oid_b2 returns cleanly in O(1)
+    # with ZERO historical projection rebuilds and ZERO coordinate-history walks!
     delayed_locks, delayed_builds = service._settlement_candidates_from_head_delta(
         inst, settled_git_oid=oid_b2
     )
-    assert f"sha256:{lock1}" in delayed_locks or lock1 in delayed_locks
-    assert b1.identity.name in delayed_builds
+    assert delayed_locks == () and delayed_builds == ()
     assert assemble_calls == 0, "delayed settlement GC must not rebuild evicted projections"
     assert coord_walks == 0, "delayed settlement GC must not walk accepted coordinate history"
 
-    # P2 #1 end-to-end: installing successor b3 after retirement + eviction finds b2!
+    # P2 #1 end-to-end: installing successor b3 after retirement + eviction finds b2
+    # from retained parent's last_retired_paths_json with zero rebuilds!
     _propose_build(inst, b3, suffix="b3", activate=True)
     oid_b3 = inst.accepted_coordinate().git_oid
     assemble_calls = 0

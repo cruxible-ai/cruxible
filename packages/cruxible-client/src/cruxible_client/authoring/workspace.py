@@ -177,76 +177,16 @@ def _has_catalog_file(root: Path, *, include_floor_ledger: bool = False) -> bool
 def _quick_floor_ledger_paths(root: Path) -> list[str]:
     """Read workspace file display paths directly from ``.cruxible/floor/sources/LEDGER``.
 
-    Pure stdlib (no ``selectors``/``source_file``/``yaml`` imports) so floor-only
-    ``orient --json`` stays within the CLI startup module budget while matching
-    ``load_local_workspace_sources`` validation and last-entry-wins semantics.
+    Uses the shared stdlib ``_floor_ledger`` leaf (no ``selectors``/``source_file``/``yaml``
+    imports) so floor-only ``orient --json`` stays within the CLI startup module budget.
     """
 
-    import unicodedata
-    from pathlib import PurePosixPath
+    from cruxible_client.authoring._floor_ledger import read_floor_ledger_workspace_sources
 
-    try:
-        ledger_path = workspace_path(root, "floor/sources/LEDGER")
-    except (OSError, ValueError, CruxibleError):
-        return []
-    if not ledger_path.is_file():
-        return []
     resolved_root = root.expanduser().resolve()
     aliases = _quick_local_root_aliases(resolved_root)
-    try:
-        text = read_regular_file(ledger_path).decode("utf-8", errors="replace")
-    except OSError:
-        return []
-    forbidden = frozenset({".git", ".cruxible"})
-    resolved: dict[str, str] = {}
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or line.startswith("source_id"):
-            continue
-        parts = line.split("\t")
-        if len(parts) < 3:
-            continue
-        sid = parts[0].strip()
-        locator = parts[2].strip()
-        if not locator.startswith("workspace:"):
-            continue
-        ws_root, sep, rel = locator.removeprefix("workspace:").partition(":")
-        if (
-            not sep
-            or not ws_root
-            or not rel
-            or len(rel) > 4096
-            or rel.startswith("/")
-            or rel.endswith("/")
-            or "\\" in rel
-            or (len(rel) >= 2 and rel[1] == ":" and rel[0].isascii() and rel[0].isalpha())
-            or unicodedata.normalize("NFC", rel) != rel
-            or any(ord(ch) < 32 or ord(ch) == 127 or ch == "\ufeff" for ch in rel)
-        ):
-            continue
-        rel_parts = rel.split("/")
-        if any(
-            part in ("", ".", "..") or part != part.strip() or part.casefold() in forbidden
-            for part in rel_parts
-        ):
-            continue
-        base = aliases.get(ws_root)
-        if base is None:
-            continue
-        base_resolved = base.expanduser().resolve()
-        candidate = (base_resolved / PurePosixPath(rel)).resolve()
-        if not candidate.is_relative_to(base_resolved):
-            continue
-        rel_resolved = candidate.relative_to(base_resolved)
-        if any(part.casefold() in forbidden for part in rel_resolved.parts):
-            continue
-        display = (
-            candidate.relative_to(resolved_root).as_posix()
-            if candidate.is_relative_to(resolved_root)
-            else str(candidate)
-        )
-        resolved[sid] = display
-    return sorted(set(resolved.values()), key=str.encode)
+    resolved = read_floor_ledger_workspace_sources(resolved_root, aliases)
+    return sorted({display for display, _local in resolved.values()}, key=str.encode)
 
 
 def _quick_local_root_aliases(root: Path) -> dict[str, Path]:

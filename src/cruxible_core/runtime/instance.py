@@ -3500,9 +3500,24 @@ class PlaybillInstance:
             _PROJECTION_POOL.reset(token)
             pool.close()
 
+    def bind_retained_accepted_projection(
+        self,
+        coordinate: AcceptedProjectionCoordinate,
+    ) -> ProjectionHandle:
+        """Bind a serving or already-retained historical projection without rebuilding.
+
+        Raises ``ProjectionEvicted`` if ``coordinate`` has already been evicted from
+        retained storage, so best-effort housekeeping never triggers an ephemeral
+        historical rebuild.
+        """
+
+        return self._bind_accepted_projection(coordinate, allow_rebuild=False)
+
     def _bind_accepted_projection(
         self,
         coordinate: AcceptedProjectionCoordinate,
+        *,
+        allow_rebuild: bool = True,
     ) -> ProjectionHandle:
         verified = self.resolve_accepted_coordinate(
             git_oid=coordinate.git_oid,
@@ -3564,6 +3579,8 @@ class PlaybillInstance:
                         raise
                     retried_trust = True
                     continue
+            if not allow_rebuild:
+                raise ProjectionEvicted("historical projection was evicted; rebuild skipped")
             # Only replay-proven coordinates reach this point. Rebuild a missing
             # historical projection (never built, or evicted past retention)
             # under its own compiler, without changing serving or rewriting the
@@ -4038,28 +4055,8 @@ class PlaybillInstance:
                 else None
             )
             publisher = self.activation_publisher()
-            provider_member_paths = tuple(
-                dict.fromkeys(
-                    member.path
-                    for member in candidate.members
-                    if member.path.startswith("providers/")
-                )
-            )
-            affected_provider_names: tuple[str, ...] = ()
-            pre_provider_heads: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
-            recorded_provider_transition = False
-            if provider_member_paths:
-                affected_provider_names, pre_provider_heads = (
-                    self._capture_pre_activation_provider_heads(
-                        publication_directory=publisher.publication_directory,
-                        base=base,
-                        candidate_tree=candidate_tree,
-                        provider_member_paths=provider_member_paths,
-                    )
-                )
 
             def install(result: ActivationResult) -> None:
-                nonlocal recorded_provider_transition
                 # The publisher holds the cross-process lock until this returns.
                 # Never install a stale epoch or manufacture an accepted result
                 # when the CAS lost. Full recovery supplies the winning history.
@@ -4091,19 +4088,11 @@ class PlaybillInstance:
                 ):
                     self._refresh_locked()
                     return
-                post_provider_heads: dict[str, tuple[str, ...]] | None = None
                 try:
                     with bind_current_projection(
                         publisher.publication_directory, expected=expected
-                    ) as bound_post:
-                        if affected_provider_names:
-                            from cruxible_core.runtime.provider_settlement_gc import (
-                                read_live_provider_head_paths,
-                            )
-
-                            post_provider_heads = read_live_provider_head_paths(
-                                bound_post.typed.connection, affected_provider_names
-                            )
+                    ):
+                        pass
                 except (OSError, ProjectionIntegrityError):
                     self._refresh_locked()
                     return
@@ -4148,32 +4137,6 @@ class PlaybillInstance:
                     and expected.compiler == base.compiler
                     else None
                 )
-                if affected_provider_names and post_provider_heads is not None:
-                    from cruxible_core.runtime.provider_settlement_gc import (
-                        record_provider_head_transition,
-                    )
-
-                    recorded_provider_transition = True
-                    post_snapshot = post_provider_heads
-                    self._housekeeping(
-                        "provider_head_transition",
-                        lambda: record_provider_head_transition(
-                            self.root,
-                            settled_git_oid=bundle.oid,
-                            prev_heads={
-                                name: pre_provider_heads.get(name, ((), ()))[0]
-                                for name in affected_provider_names
-                            },
-                            prev_last_retired={
-                                name: pre_provider_heads.get(name, ((), ()))[1]
-                                for name in affected_provider_names
-                            },
-                            new_heads={
-                                name: post_snapshot.get(name, ())
-                                for name in affected_provider_names
-                            },
-                        ),
-                    )
 
             try:
                 projection = publisher.prebuild(bundle, base=base)
@@ -4196,103 +4159,12 @@ class PlaybillInstance:
             with phase("post_accept"):
                 with self._state_lock:
                     head = self._recovered.head.sequence
-                if (
-                    affected_provider_names
-                    and not recorded_provider_transition
-                    and activated.accepted is not None
-                ):
-                    self._record_post_activation_provider_transition(
-                        publication_directory=publisher.publication_directory,
-                        accepted=activated.accepted,
-                        affected_provider_names=affected_provider_names,
-                        pre_provider_heads=pre_provider_heads,
-                    )
                 self._evict_after_request()
                 self._housekeeping("consumption_fold", self.fold_consumption_if_due)
                 self._housekeeping(
                     "candidate_retirement", lambda: self.retire_settled_candidates((head,))
                 )
         return activated
-
-    def _capture_pre_activation_provider_heads(
-        self,
-        *,
-        publication_directory: Path,
-        base: AcceptedProjectionCoordinate,
-        candidate_tree: Mapping[str, bytes],
-        provider_member_paths: Sequence[str],
-    ) -> tuple[tuple[str, ...], dict[str, tuple[tuple[str, ...], tuple[str, ...]]]]:
-        """Read live ``provider_heads`` at ``base`` before activation commits.
-
-        Avoids historical projection rebuilds when delayed settlement GC runs
-        after MVCC eviction. Returns ``((), {})`` if ``base`` is not the live
-        projection (in which case CAS activation will lose anyway).
-        """
-
-        from cruxible_client.contracts.providers import parse_provider
-        from cruxible_core.runtime.provider_settlement_gc import (
-            read_live_provider_heads_and_retired,
-        )
-
-        names: list[str] = []
-        deleted_paths: list[str] = []
-        try:
-            for path in provider_member_paths:
-                raw = candidate_tree.get(path)
-                if raw is None:
-                    deleted_paths.append(path)
-                else:
-                    names.append(parse_provider(raw, path=path).provider_name)
-            if deleted_paths:
-                prev_blobs = self.blobs_at(base.git_oid, deleted_paths)
-                for path, raw in prev_blobs.items():
-                    names.append(parse_provider(raw, path=path).provider_name)
-            ordered_names = tuple(dict.fromkeys(names))
-            if not ordered_names:
-                return (), {}
-            with bind_current_projection(publication_directory, expected=base) as bound_pre:
-                pre_heads = read_live_provider_heads_and_retired(
-                    bound_pre.typed.connection, ordered_names
-                )
-            return ordered_names, pre_heads
-        except Exception:
-            return (), {}
-
-    def _record_post_activation_provider_transition(
-        self,
-        *,
-        publication_directory: Path,
-        accepted: AcceptedProjectionCoordinate,
-        affected_provider_names: Sequence[str],
-        pre_provider_heads: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]],
-    ) -> None:
-        """Fallback transition persistence before eviction when ``install`` refreshed instead."""
-
-        from cruxible_core.runtime.provider_settlement_gc import (
-            read_live_provider_head_paths,
-            record_provider_head_transition,
-        )
-
-        def _write() -> None:
-            with bind_current_projection(publication_directory, expected=accepted) as bound_post:
-                post_heads = read_live_provider_head_paths(
-                    bound_post.typed.connection, affected_provider_names
-                )
-            record_provider_head_transition(
-                self.root,
-                settled_git_oid=accepted.git_oid,
-                prev_heads={
-                    name: pre_provider_heads.get(name, ((), ()))[0]
-                    for name in affected_provider_names
-                },
-                prev_last_retired={
-                    name: pre_provider_heads.get(name, ((), ()))[1]
-                    for name in affected_provider_names
-                },
-                new_heads={name: post_heads.get(name, ()) for name in affected_provider_names},
-            )
-
-        self._housekeeping("provider_head_transition", _write)
 
 
 def accepted_coordinate_at(

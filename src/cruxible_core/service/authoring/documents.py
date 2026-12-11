@@ -1334,8 +1334,8 @@ def _activate_candidate(
                 )
             except Exception:
                 # Settlement already committed, advertised, and queued its mirror.
-                # Candidate keys stay queued in exhaust/provider-settlement-gc.json
-                # so cleanup retries without masking the accepted receipt.
+                # Best-effort post-accept cleanup must never mask an accepted receipt;
+                # any leftover custody is reclaimed by startup or explicit custody GC.
                 structlog.get_logger(__name__).warning(
                     "provider_post_accept_gc_failed",
                     proposal_id=proposal_id,
