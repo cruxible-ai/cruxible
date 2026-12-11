@@ -372,6 +372,11 @@ class RunSourceCapture:
     fields: tuple[str, ...] = ()
     withheld: bool = False
 
+    @property
+    def capture_id(self) -> str:
+        """Alias for ``capture`` (the Capture handle, e.g. ``CAP-...``)."""
+        return self.capture
+
 
 @dataclass(frozen=True)
 class LiteralValue:

@@ -1868,7 +1868,7 @@ class Tx:
         pipeline: Any,
         *,
         bindings: Mapping[str, str] | None = None,
-        provider: str | None = None,
+        provider: Any = None,
         operation: str | None = None,
         parameters: Mapping[str, Any] | None = None,
         mandate: Literal["settle", "propose", "none"] | None = None,

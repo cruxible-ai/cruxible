@@ -29,6 +29,7 @@ from typing import (
     ForwardRef,
     Literal,
     NotRequired,
+    Protocol,
     Required,
     TypeAlias,
     Union,
@@ -156,7 +157,39 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     )
     from cruxible_client.authoring.sdk_types import ClaimRole, Diagnostic
     from cruxible_client.contracts.orient import OrientSubjectKind
+    from cruxible_client.contracts.provider_installation import ProviderInstallResult
     from cruxible_client.contracts.write import WriteAccept, WriteDefinitionInput
+
+
+class _HasProviderInstall(Protocol):
+    @property
+    def install(self) -> ProviderInstallResult: ...
+
+
+def _coerce_provider_ref(provider: object) -> str | None:
+    """Resolve ``provider=`` from a build string, PublishResult, or ProviderInstallResult."""
+    if provider is None:
+        return None
+    if isinstance(provider, str):
+        return provider
+    from cruxible_client.contracts.provider_installation import ProviderInstallResult
+
+    install: object = provider
+    if not isinstance(provider, ProviderInstallResult) and hasattr(provider, "install"):
+        install = getattr(provider, "install")
+    if isinstance(install, ProviderInstallResult):
+        if not install.build:
+            raise PipelineError(
+                "provider= received a PublishResult/ProviderInstallResult with no installed "
+                f"build (status={install.status!r}); install the provider first or pass a "
+                "'dist[/build]' string."
+            )
+        return install.build
+    raise TypeError(
+        "provider= expects a 'dist[/build]' string, a PublishResult, or a "
+        f"ProviderInstallResult, got {type(provider).__name__}"
+    )
+
 
 ClaimRoleName: TypeAlias = Literal["normative", "observation", "environment_binding", "derivation"]
 PipelineMandateMode: TypeAlias = Literal["settle", "propose", "none"]
@@ -3944,7 +3977,7 @@ class PipelineDraft:
         name: str | None = None,
         *,
         max_authority: Literal["observe", "propose", "settle"] = "propose",
-        provider: str | None = None,
+        provider: str | _HasProviderInstall | ProviderInstallResult | None = None,
         operation: str | None = None,
         bindings: Mapping[str, str] | None = None,
         parameters: CanonicalValue | None = None,
@@ -3973,10 +4006,11 @@ class PipelineDraft:
 
         line_name = name or self.name
         line_bindings: dict[str, str] = {} if bindings is None else dict(bindings)
-        if provider is not None and "reduce" not in line_bindings:
+        provider_str = _coerce_provider_ref(provider)
+        if provider_str is not None and "reduce" not in line_bindings:
             op_name = operation or f"{self.name}.reduce"
-            _, has_op_sep, _ = provider.partition("#")
-            line_bindings["reduce"] = provider if has_op_sep else f"{provider}#{op_name}"
+            _, has_op_sep, _ = provider_str.partition("#")
+            line_bindings["reduce"] = provider_str if has_op_sep else f"{provider_str}#{op_name}"
 
         # Use the latest head coordinate so newly published providers / Procedures are visible.
         head = self._cx._client.head(self._cx._instance_id)
@@ -4776,14 +4810,15 @@ def _procedure_exists(cx: Cruxible, name: str, *, coordinate: AcceptedCoordinate
 def _merge_reduce_bindings(
     *,
     override_bindings: Mapping[str, str] | None,
-    provider: str | None,
+    provider: str | _HasProviderInstall | ProviderInstallResult | None,
     operation: str | None,
 ) -> dict[str, str]:
     merged: dict[str, str] = {}
     if override_bindings:
         merged.update({str(k): str(v) for k, v in override_bindings.items()})
-    if provider is not None and "reduce" not in merged:
-        merged["reduce"] = f"{provider}#{operation}" if operation else provider
+    provider_str = _coerce_provider_ref(provider)
+    if provider_str is not None and "reduce" not in merged:
+        merged["reduce"] = f"{provider_str}#{operation}" if operation else provider_str
     return merged
 
 
@@ -4913,7 +4948,7 @@ def compile_pipeline_definitions(
     pipe: PipelineDraft,
     *,
     bindings: Mapping[str, str] | None = None,
-    provider: str | None = None,
+    provider: str | _HasProviderInstall | ProviderInstallResult | None = None,
     operation: str | None = None,
     parameters: Mapping[str, Any] | None = None,
     mandate: PipelineMandateMode | None = None,

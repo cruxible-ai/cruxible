@@ -8,6 +8,8 @@ Covers:
 2. Single-file workspace.file reads populate envelope.source.coordinate['relative_path']
    (parity with workspace.files globs), so direct Capture proof readers see the file path
    without having to walk Run source_read receipts.
+3. SDK ergonomics: tx.stage(..., provider=pub) / pipe.bind_line(provider=pub) accept
+   PublishResult or ProviderInstallResult directly, and RunSourceCapture exposes .capture_id.
 """
 
 from __future__ import annotations
@@ -315,10 +317,10 @@ def test_workspace_file_capture_envelope_carries_relative_path(
     with cx.tx(because="Stage smoke.path_parity") as tx:
         tx.stage(pipe)
     pub = pipe.publish_provider(reducer, fn="reduce_advisories", runtime_wheel=runtime)
-    with cx.tx(because="Bind and enable smoke.path_parity") as tx:
+    with cx.tx(because="Bind and enable smoke.path_parity using PublishResult directly") as tx:
         tx.stage(
             pipe,
-            provider=pub.install.build,
+            provider=pub,
             mandate="settle",
             expires_at="2028-06-01T00:00:00Z",
             enable=True,
@@ -331,12 +333,13 @@ def test_workspace_file_capture_envelope_carries_relative_path(
     sources = cx.run_source_captures(run.run_id)
     observed = [s for s in sources if s.grade == "observed"]
     assert len(observed) == 1
+    assert observed[0].capture_id == observed[0].capture
     assert observed[0].source == "release-tick"
     assert observed[0].path == "feeds/current_tick.json"
 
     got = client.get(
         instance_id,
-        request=GetRequest(ref=observed[0].capture, detail="proof", surface="sdk"),
+        request=GetRequest(ref=observed[0].capture_id, detail="proof", surface="sdk"),
     )
     assert isinstance(got.proof, dict)
     envelope = got.proof["envelope"]
@@ -345,3 +348,48 @@ def test_workspace_file_capture_envelope_carries_relative_path(
         "revision": "working",
         "relative_path": "feeds/current_tick.json",
     }
+
+
+def test_provider_ref_coercion_and_run_source_capture_alias() -> None:
+    """_coerce_provider_ref unwraps PublishResult/ProviderInstallResult and fails clearly."""
+    from dataclasses import dataclass
+
+    from cruxible_client.authoring.pipeline import _coerce_provider_ref
+    from cruxible_client.authoring.sdk_types import RunSourceCapture
+    from cruxible_client.contracts.provider_installation import ProviderInstallResult
+
+    installed = ProviderInstallResult(
+        installation_id="inst_1",
+        provider_id="prov_1",
+        status="ready",
+        installed=True,
+        registered=True,
+        build="smoke-reducer/0.0.1",
+    )
+
+    @dataclass(frozen=True)
+    class _FakePublishResult:
+        install: ProviderInstallResult
+
+    assert _coerce_provider_ref(None) is None
+    assert _coerce_provider_ref("smoke-reducer/0.0.1") == "smoke-reducer/0.0.1"
+    assert _coerce_provider_ref(installed) == "smoke-reducer/0.0.1"
+    assert _coerce_provider_ref(_FakePublishResult(install=installed)) == "smoke-reducer/0.0.1"
+
+    no_build = ProviderInstallResult(
+        installation_id="inst_2",
+        provider_id="prov_2",
+        status="blocked",
+        installed=False,
+        registered=False,
+        build=None,
+    )
+    with pytest.raises(PipelineError, match=r"no installed build"):
+        _coerce_provider_ref(no_build)
+    with pytest.raises(PipelineError, match=r"no installed build"):
+        _coerce_provider_ref(_FakePublishResult(install=no_build))
+    with pytest.raises(TypeError, match=r"PublishResult"):
+        _coerce_provider_ref(42)
+
+    cap = RunSourceCapture(capture="CAP-0123456789ab", digest="sha256:" + "0" * 64)
+    assert cap.capture_id == "CAP-0123456789ab"
