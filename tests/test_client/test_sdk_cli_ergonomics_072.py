@@ -288,6 +288,11 @@ def test_knowledge_card_to_dict_and_top_level_snapshot_evidence_export() -> None
     assert as_dict["coordinate"]["git_oid"] == "a" * 40
     assert as_dict["value"]["subject"] == "smoke.item/i1"
     assert json.loads(json.dumps(as_dict)) == as_dict
+    assert card.model_dump() == as_dict
+    assert card.model_dump(mode="json") == as_dict
+    assert card.model_dump(mode="python") == as_dict
+    with pytest.raises(ValueError, match="unsupported mode"):
+        card.model_dump(mode="yaml")  # type: ignore[arg-type]
 
     # 2. ClaimView payload.
     view = ClaimView(

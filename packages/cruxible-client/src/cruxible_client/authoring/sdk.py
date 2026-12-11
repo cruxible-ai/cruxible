@@ -798,6 +798,18 @@ class KnowledgeCard:
             "value": serialized_value,
         }
 
+    def model_dump(self, *, mode: Literal["json", "python"] = "json") -> dict[str, Any]:
+        """Pydantic-compatible alias for :meth:`to_dict`.
+
+        Accepts ``mode="json"`` or ``mode="python"`` and returns the same
+        JSON-serializable dict as ``to_dict()``.
+        Next: pass ``card.ref`` to ``cx.get(..., detail=...)`` for another detail.
+        """
+
+        if mode not in {"json", "python"}:
+            raise ValueError(f"unsupported mode {mode!r}; expected 'json' or 'python'")
+        return self.to_dict()
+
     def claims(self, predicate: str | None = None) -> tuple[ClaimView, ...]:
         """Return live ``ClaimView`` records for this Subject card at its coordinate.
 

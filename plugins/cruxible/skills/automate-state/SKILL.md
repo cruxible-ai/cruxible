@@ -56,3 +56,4 @@ with Cruxible.connect() as cx:
 
 - Never self-approve; commit `accept="never"`, trust `tx.receipt`, wait once on an independent `reviewer`, and reconcile stale coordinates.
 - Enable Lines (`cruxible line enable NAME`) before dispatching. Admit captures with `cx.admit_source_capture(...)`, backfill with `cruxible line evaluate NAME --backfill`, and drain with `cruxible line dispatch NAME` (or `--resolve OCC_ID --because TEXT`).
+- **Zero-LLM tick hooks:** inspect `run["gate_outcome"]["status"]` (`settled`, `no_changes`, `proposed`, or `review_required`) from `cruxible line run NAME --json` instead of snapshotting `cx.list(...)` before and after every tick.
