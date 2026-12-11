@@ -804,3 +804,110 @@ def test_mvcc_head_views_skip_retired_rows_for_scoped_coverage_and_retained_lock
     assert cov_10 > 0 and lock_10 > 0
     assert cov_1000 <= cov_10 * 2 + 50, (cov_10, cov_1000)
     assert lock_1000 <= lock_10 * 2 + 50, (lock_10, lock_1000)
+
+
+def test_source_claim_uses_retired_windows_ignore_attestation_only_captures_on_mvcc() -> None:
+    """Astra R8 P1 #3: retired citation-window lookup (source_claim_uses) starts from
+    claim_cited_captures on MVCC head views so attestation-only Captures on the observed
+    source never cause linear scanning."""
+
+    import sqlite3
+
+    from cruxible_core.indexes.evidence.citation_coverage import CitationAccess, coverage_rows
+    from cruxible_core.indexes.evidence.citation_sql import CitationReader
+    from cruxible_core.indexes.mvcc import (
+        _DictInterner,
+        _seed_stat1,
+        mvcc_complete_schema_sql,
+        mvcc_schema_specs,
+        rewrite_mvcc_read_sql,
+    )
+
+    obs_source = "src.mvcc.retired"
+
+    class _MvccReader(CitationReader):
+        def _rows(self, sql: str, values: tuple[object, ...] = ()) -> tuple[dict[str, object], ...]:
+            return super()._rows(rewrite_mvcc_read_sql(sql), values)
+
+    def _measure(n_attestations: int) -> tuple[int, int]:
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(mvcc_complete_schema_sql())
+        _seed_stat1(conn)
+        specs, _, _, _ = mvcc_schema_specs()
+        for spec in specs:
+            conn.execute(spec.head_view_sql())
+        interner = _DictInterner(conn)
+        src_id = interner.intern(obs_source)
+        contract_id = interner.intern("sha256:" + "c" * 64)
+        prod_id = interner.intern("Principal:owner")
+        kind_id = interner.intern("exact_bytes")
+        for i in range(n_attestations):
+            ref_id = interner.intern(f"ref:{i}")
+            cap_dig = f"sha256:{i:064x}"
+            cap_id = interner.intern(cap_dig)
+            att_key = f"att:{i}"
+            conn.execute(
+                "INSERT INTO _mvcc_source_references("
+                "since_gen,until_gen,source_ref_key,kind,source_identity"
+                ") VALUES (0, NULL, ?, 'external', ?)",
+                (ref_id, src_id),
+            )
+            conn.execute(
+                "INSERT INTO _mvcc_captures("
+                "since_gen,until_gen,capture_digest,contract_digest,evidence_commitment_digest,"
+                "commitment_byte_length_decimal,logical_source_id,source_ref_key,producer_identity,"
+                "observed_at_us,commitment_digest_kind,observed_content_digest"
+                ") VALUES (0, NULL, ?, ?, ?, '10', ?, ?, ?, ?, ?, ?)",
+                (cap_dig, contract_id, cap_id, src_id, ref_id, prod_id, i, kind_id, cap_id),
+            )
+            conn.execute(
+                "INSERT INTO _mvcc_citation_uses("
+                "since_gen,until_gen,owner_kind,owner_key,use_key,capture_digest,origin,role"
+                ") VALUES (0, NULL, 'attestation', ?, ?, ?, NULL, NULL)",
+                (att_key, cap_dig, cap_id),
+            )
+        reader = _MvccReader(conn, exact_source=lambda _p: b"")
+        at = AcceptedCoordinate(
+            git_oid="a" * 40,
+            semantic_root="sha256:" + "1" * 64,
+            generation_root="sha256:" + "2" * 64,
+            compiler_digest="sha256:" + "3" * 64,
+        )
+        access = CitationAccess(
+            restricted=lambda _digests: set(),
+            self_asserted=lambda _cd: False,
+            withhold=False,
+        )
+        vm = 0
+
+        def _tick() -> int:
+            nonlocal vm
+            vm += 1
+            return 0
+
+        conn.set_progress_handler(_tick, 1)
+        idx, _envs = coverage_rows(
+            reader,
+            bodies=None,  # type: ignore[arg-type]
+            at=at,
+            version=2,
+            access=access,
+            only_logical_sources=(LogicalSourceIdentity(plane="external", identity=obs_source),),
+        )
+        cov_vm = vm
+        assert idx.citations == ()
+        assert idx.truncated is False
+
+        vm = 0
+        rows = reader.source_claim_uses(obs_source, lifecycle="retired")
+        retired_vm = vm
+        conn.set_progress_handler(None, 0)
+        conn.close()
+        assert rows == ()
+        return cov_vm, retired_vm
+
+    cov_10, ret_10 = _measure(10)
+    cov_1000, ret_1000 = _measure(1_000)
+    assert cov_10 > 0 and ret_10 > 0
+    assert cov_1000 <= cov_10 * 2 + 50, (cov_10, cov_1000)
+    assert ret_1000 <= ret_10 * 2 + 50, (ret_10, ret_1000)

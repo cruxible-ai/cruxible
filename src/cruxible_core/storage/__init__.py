@@ -97,8 +97,11 @@ def instance_membership_lock(state_root: Path) -> Iterator[None]:
         lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         lock_path = lock_dir / ".instance-membership.lock"
         flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-        fd = os.open(lock_path, flags, 0o600)
+        # Keep open+register and unregister+close each atomic under
+        # _MEMBERSHIP_LOCKS_GUARD (which before-fork acquires) so os.fork()
+        # can never inherit an unregistered lock descriptor.
         with _MEMBERSHIP_LOCKS_GUARD:
+            fd = os.open(lock_path, flags, 0o600)
             _OPEN_MEMBERSHIP_FDS.add(fd)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
@@ -113,7 +116,7 @@ def instance_membership_lock(state_root: Path) -> Iterator[None]:
             if os.getpid() == owner_pid:
                 with _MEMBERSHIP_LOCKS_GUARD:
                     _OPEN_MEMBERSHIP_FDS.discard(fd)
-                os.close(fd)
+                    os.close(fd)
 
 
 def fsync_directory(path: Path) -> None:

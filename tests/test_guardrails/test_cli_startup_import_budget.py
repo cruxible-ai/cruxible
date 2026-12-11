@@ -334,3 +334,20 @@ def test_unscoped_next_workspace_observation_fetches_first_source_page_once(
     assert multi.raw_calls == 1
     assert multi.typed_calls == ["src-a"]
     assert obs2 is not None
+
+
+def test_enrich_orient_json_includes_floor_only_workspace_catalog(tmp_path: Path) -> None:
+    """Astra R8 P2 #8: orient --json enrichment includes workspace_files from a floor-only
+    .cruxible/floor/sources/LEDGER even when files.yaml is absent."""
+
+    from cruxible_client.authoring.workspace import enrich_orient_payload_dict
+
+    ledger = tmp_path / ".cruxible" / "floor" / "sources" / "LEDGER"
+    ledger.parent.mkdir(parents=True)
+    (tmp_path / "policy.md").write_text("# Policy\n", encoding="utf-8")
+    ledger.write_text(
+        "source_id\tclass\tlocator\ndoc.policy\tworkspace\tworkspace:default:policy.md\n",
+        encoding="utf-8",
+    )
+    enriched = enrich_orient_payload_dict(tmp_path, {"kinds": [], "section": None})
+    assert enriched.get("workspace_files") == {"total": 1, "paths": ["policy.md"]}

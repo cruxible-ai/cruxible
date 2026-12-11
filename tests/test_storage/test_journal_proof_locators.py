@@ -221,3 +221,43 @@ def test_deferred_proof_kinds_and_incremental_first_match_are_o1_in_pending_coun
     assert first_10 == first_1000, (first_10, first_1000)
     assert no_head_10 == no_head_1000, (no_head_10, no_head_1000)
     assert non_null_1000 <= non_null_10 + 50, (non_null_10, non_null_1000)
+
+
+def test_no_head_and_retry_proof_passes_visit_unavailable_records_once() -> None:
+    """Astra R8 P2 #7: when payloads are unavailable and caller re-defers to ``head or ''``,
+    neither head=None nor retry=True visits any row twice in the same pass."""
+
+    from cruxible_core.exhaust.journal_index import _iter_pending_rows_by_kinds
+
+    for head, retry, initial_deferred in (
+        (None, False, [None] * 100),
+        ("h:1", True, [None] * 40 + ["h:0"] * 30 + ["h:1"] * 15 + ["h:2"] * 15),
+    ):
+        conn = _index()
+        stream_id = _intern_stream(conn, STREAM)
+        run_ref = _intern_run(conn, "RUN-ONCE")
+        for dval in initial_deferred:
+            rec_id = _record(conn, "RUN-ONCE", "source_read")
+            conn.execute(
+                "INSERT INTO proof_pending VALUES (?,?,?,?,?)",
+                (rec_id, stream_id, run_ref, "source_read", dval),
+            )
+        seen: list[int] = []
+        for row in _iter_pending_rows_by_kinds(
+            conn,
+            stream_id,
+            run_ref,
+            head=head,
+            event_kinds=frozenset({"source_read"}),
+            chunk_size=8,
+            retry=retry,
+        ):
+            seen.append(int(row["id"]))
+            # Mirror read_for_citation's exact re-deferral mutation on unavailable payload.
+            conn.execute(
+                "UPDATE proof_pending SET deferred_at=? WHERE record_id=?",
+                (head or "", row["id"]),
+            )
+        conn.close()
+        assert len(seen) == len(initial_deferred), (head, retry, len(seen))
+        assert len(set(seen)) == len(initial_deferred), (head, retry, len(seen), len(set(seen)))

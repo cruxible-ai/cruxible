@@ -9,6 +9,7 @@ and ambiguity without enumerating a name's retained builds.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
@@ -25,7 +26,8 @@ CREATE TABLE provider_registration_order (
  PRIMARY KEY(path,digest)
 ) STRICT;
 CREATE TABLE provider_heads (
- provider_name TEXT PRIMARY KEY, identity TEXT, ambiguous INTEGER NOT NULL CHECK(ambiguous IN (0,1))
+ provider_name TEXT PRIMARY KEY, identity TEXT, ambiguous INTEGER NOT NULL CHECK(ambiguous IN (0,1)),
+ head_paths_json TEXT NOT NULL DEFAULT '[]'
 ) STRICT;
 CREATE TABLE provider_control_domains (
  provider_name TEXT NOT NULL, control_domain TEXT NOT NULL, build_count INTEGER NOT NULL CHECK(build_count>0),
@@ -269,25 +271,47 @@ def refresh_provider_heads(
             )
         surviving_names = [name for name in names if name in surviving]
     # Indexed top-two lookups per surviving changed name, regardless of retained build count.
-    heads = execute_values(
+    raw_heads = execute_values(
         connection,
         "WITH changed(provider_name) AS (VALUES {}), selected AS ("
         "SELECT provider_name,"
         "(SELECT identity FROM providers p WHERE p.provider_name=changed.provider_name "
         "AND lifecycle='live' ORDER BY registration_sequence DESC,identity LIMIT 1) AS identity,"
+        "(SELECT path FROM providers p WHERE p.provider_name=changed.provider_name "
+        "AND lifecycle='live' ORDER BY registration_sequence DESC,identity LIMIT 1) AS head_path,"
         "(SELECT registration_sequence FROM providers p WHERE p.provider_name=changed.provider_name "
         "AND lifecycle='live' ORDER BY registration_sequence DESC,identity LIMIT 1) AS first,"
         "(SELECT registration_sequence FROM providers p WHERE p.provider_name=changed.provider_name "
         "AND lifecycle='live' ORDER BY registration_sequence DESC,identity LIMIT 1 OFFSET 1) AS second "
-        "FROM changed) SELECT provider_name,identity,coalesce(first=second,0) FROM selected",
+        "FROM changed) SELECT provider_name,identity,head_path,first,coalesce(first=second,0) FROM selected",
         [(name,) for name in surviving_names],
     )
+    heads: list[tuple[object, ...]] = []
+    for pname, ident, head_path, first_seq, is_amb in raw_heads:
+        amb_int = int(is_amb or 0)
+        if ident is None:
+            paths_json = "[]"
+        elif amb_int:
+            tied_paths = [
+                str(r[0])
+                for r in connection.execute(
+                    "SELECT path FROM providers "
+                    "WHERE provider_name=? AND lifecycle='live' AND registration_sequence=? "
+                    "ORDER BY path",
+                    (str(pname), int(first_seq)),
+                )
+            ]
+            paths_json = json.dumps(tied_paths, separators=(",", ":"))
+        else:
+            paths_json = json.dumps([str(head_path)], separators=(",", ":"))
+        heads.append((pname, ident, amb_int, paths_json))
     insert_rows(
         connection,
         "provider_heads",
         heads,
         suffix=" ON CONFLICT(provider_name) DO UPDATE SET "
-        "identity=excluded.identity,ambiguous=excluded.ambiguous",
+        "identity=excluded.identity,ambiguous=excluded.ambiguous,"
+        "head_paths_json=excluded.head_paths_json",
     )
     # Maintain lock-keyed retention index for heads and active pinners so
     # automatic GC and under-lock rechecks seek directly by lock_sha256 in O(1)

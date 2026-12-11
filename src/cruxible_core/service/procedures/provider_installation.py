@@ -1445,7 +1445,10 @@ def _install_locked(
             evidence = instance.proposal_evidence().read_candidate(candidate_digest)
             if not evidence.approval_requirements:
                 activation = service_activate_playbill_proposal(
-                    instance, proposal_id=proposal_id, activated_by=actor_id
+                    instance,
+                    proposal_id=proposal_id,
+                    activated_by=actor_id,
+                    trigger_provider_gc=False,
                 )
                 landed = activation.status == "accepted"
                 settled_coord = getattr(activation, "accepted_coordinate", None)
@@ -2638,11 +2641,13 @@ def _previous_head_provider_paths(
     prev_oid: str,
     provider_names: Collection[str],
 ) -> set[str]:
-    """Return the immediately preceding head build path(s) for ``provider_names`` at ``prev_oid``.
+    """Return the head build path(s) for ``provider_names`` at ``prev_oid`` in O(1).
 
-    Bounded strictly to O(|provider_names|): reads ``main.provider_heads`` (at most one
-    head per name, or the tied top rows on the rare ``ambiguous=1`` case) instead of
-    enumerating historical builds.
+    Every ``provider_heads`` row persists its exact sorted head build paths in
+    ``head_paths_json`` (covering unambiguous and tied heads alike, with or without
+    ``local_env`` locks), so historical MVCC lookups perform one O(1) PK reverse
+    seek on ``_mvcc_provider_heads(provider_name, since_gen)`` regardless of later
+    retirements or later registrations.
     """
 
     ordered_names = tuple(sorted(set(provider_names)))
@@ -2651,17 +2656,13 @@ def _previous_head_provider_paths(
     prev_coord = instance.coordinate_for_oid(prev_oid)
     placeholders = ",".join("?" for _ in ordered_names)
     found: set[str] = set()
-    ambiguous_names: list[str] = []
     with instance.bind_accepted_projection(prev_coord) as projection:
         connection = projection.typed.connection
         mvcc_gen = getattr(connection, "mvcc_gen", None)
         if isinstance(mvcc_gen, int):
-            # O(1) reverse B-tree seek per changed provider name on
-            # _mvcc_provider_heads(provider_name, since_gen) so temporal parent-gen
-            # lookups never walk retained head history.
             for name in ordered_names:
                 head_row = connection.execute(
-                    "SELECT identity, ambiguous, until_gen "
+                    "SELECT head_paths_json, until_gen "
                     "FROM main._mvcc_provider_heads "
                     "WHERE provider_name=? AND since_gen<=? "
                     "ORDER BY since_gen DESC LIMIT 1",
@@ -2669,99 +2670,28 @@ def _previous_head_provider_paths(
                 ).fetchone()
                 if head_row is None:
                     continue
-                head_identity, ambiguous_flag, until_gen = head_row
+                head_paths_json, until_gen = head_row
                 if until_gen is not None and int(until_gen) <= mvcc_gen:
                     continue
-                if head_identity is not None:
-                    prov_row = connection.execute(
-                        "SELECT path, until_gen "
-                        "FROM main._mvcc_providers "
-                        "WHERE identity=? AND since_gen<=? "
-                        "ORDER BY since_gen DESC LIMIT 1",
-                        (str(head_identity), mvcc_gen),
-                    ).fetchone()
-                    if prov_row is not None and (
-                        prov_row[1] is None or int(prov_row[1]) > mvcc_gen
-                    ):
-                        found.add(str(prov_row[0]))
-                if int(ambiguous_flag or 0):
-                    ambiguous_names.append(name)
-            for name in ambiguous_names:
-                # Unified O(1) tied-head resolution for ANY mvcc_gen (including
-                # after intervening acceptances and for mixed locked/unlocked
-                # builds): every build live at mvcc_gen is either still live
-                # (indexed via _mvcc_providers_by_registration) or retired after
-                # mvcc_gen (indexed via _mvcc_providers_retired(until_gen)).
-                retired_live = [
-                    (int(r[0]), str(r[1]))
-                    for r in connection.execute(
-                        "SELECT registration_sequence, path FROM main._mvcc_providers "
-                        "WHERE until_gen>? AND provider_name=? AND lifecycle='live' "
-                        "AND since_gen<=?",
-                        (mvcc_gen, name, mvcc_gen),
-                    )
-                ]
-                top_live_row = connection.execute(
-                    "SELECT registration_sequence FROM main._mvcc_providers "
-                    "WHERE provider_name=? AND lifecycle='live' AND until_gen IS NULL "
-                    "AND since_gen<=? "
-                    "ORDER BY registration_sequence DESC, identity LIMIT 1",
-                    (name, mvcc_gen),
-                ).fetchone()
-                top_live_seq = None if top_live_row is None else int(top_live_row[0])
-                max_candidates = [seq for seq, _ in retired_live]
-                if top_live_seq is not None:
-                    max_candidates.append(top_live_seq)
-                if max_candidates:
-                    max_seq = max(max_candidates)
-                    for seq, path in retired_live:
-                        if seq == max_seq:
-                            found.add(path)
-                    if top_live_seq == max_seq:
-                        for (path,) in connection.execute(
-                            "SELECT path FROM main._mvcc_providers "
-                            "WHERE provider_name=? AND lifecycle='live' "
-                            "AND until_gen IS NULL AND registration_sequence=? "
-                            "AND since_gen<=?",
-                            (name, max_seq, mvcc_gen),
-                        ):
-                            found.add(str(path))
+                for path in json.loads(str(head_paths_json)):
+                    found.add(str(path))
         else:
-            for name, path, ambiguous in connection.execute(
-                "SELECT h.provider_name, p.path, h.ambiguous "
-                "FROM main.provider_heads h "
-                "LEFT JOIN main.providers p ON p.identity=h.identity "
-                f"WHERE h.provider_name IN ({placeholders})",
+            for (head_paths_json,) in connection.execute(
+                "SELECT head_paths_json FROM main.provider_heads "
+                f"WHERE provider_name IN ({placeholders})",
                 ordered_names,
             ):
-                if path is not None:
+                for path in json.loads(str(head_paths_json)):
                     found.add(str(path))
-                if int(ambiguous or 0):
-                    ambiguous_names.append(str(name))
-            for name in ambiguous_names:
-                top_seq_row = connection.execute(
-                    "SELECT registration_sequence FROM main.providers "
-                    "WHERE provider_name=? AND lifecycle='live' "
-                    "ORDER BY registration_sequence DESC LIMIT 1",
-                    (name,),
-                ).fetchone()
-                if top_seq_row is not None:
-                    for (path,) in connection.execute(
-                        "SELECT path FROM main.providers "
-                        "WHERE provider_name=? AND lifecycle='live' "
-                        "AND registration_sequence=?",
-                        (name, int(top_seq_row[0])),
-                    ):
-                        found.add(str(path))
     return found
 
 
-def _last_retired_head_provider_path(
+def _last_retired_head_provider_paths(
     instance: PlaybillInstance,
     oid: str,
     provider_name: str,
-) -> str | None:
-    """Return the most recently retired head build path for ``provider_name`` at or before
+) -> set[str]:
+    """Return the most recently retired head build path(s) for ``provider_name`` at or before
     ``oid`` in O(1) via a single PK reverse seek on ``_mvcc_provider_heads``."""
 
     coord = instance.coordinate_for_oid(oid)
@@ -2770,27 +2700,62 @@ def _last_retired_head_provider_path(
         mvcc_gen = getattr(connection, "mvcc_gen", None)
         if isinstance(mvcc_gen, int):
             row = connection.execute(
-                "SELECT identity FROM main._mvcc_provider_heads "
+                "SELECT head_paths_json FROM main._mvcc_provider_heads "
                 "WHERE provider_name=? AND since_gen<=? AND identity IS NOT NULL "
                 "ORDER BY since_gen DESC LIMIT 1",
                 (provider_name, mvcc_gen),
             ).fetchone()
             if row is None:
-                return None
-            prov_row = connection.execute(
-                "SELECT path FROM main._mvcc_providers "
-                "WHERE identity=? AND since_gen<=? "
-                "ORDER BY since_gen DESC LIMIT 1",
-                (str(row[0]), mvcc_gen),
-            ).fetchone()
-            return None if prov_row is None else str(prov_row[0])
+                return set()
+            return {str(path) for path in json.loads(str(row[0]))}
         retired_row = connection.execute(
             "SELECT path FROM main.providers "
             "WHERE provider_name=? AND lifecycle!='live' "
             "ORDER BY identity DESC LIMIT 1",
             (provider_name,),
         ).fetchone()
-        return None if retired_row is None else str(retired_row[0])
+        return set() if retired_row is None else {str(retired_row[0])}
+
+
+def _resolve_generation_parent_and_members(
+    instance: PlaybillInstance,
+    *,
+    settled_git_oid: str | None = None,
+    need_members: bool = False,
+) -> tuple[str | None, str | None, tuple[str, ...]]:
+    """Resolve ``(target_oid, prev_oid, member_paths)`` in O(1) via ``accepted_history_reader``.
+
+    Uses ``generations_by_oid``, ``accepted_generations(sequence)``, and
+    ``accepted_member_locations(sequence, member_ordinal)`` so cost is independent
+    of intervening acceptances since ``settled_git_oid``.
+    """
+
+    with instance.accepted_history_reader() as reader:
+        if settled_git_oid is not None:
+            loc = reader.generation_for_oid(settled_git_oid)
+            if loc is None:
+                # Surface any ledger error rather than silently falling back to
+                # an unrelated head parent.
+                prev_oid = instance._ledger.parent_of(settled_git_oid)  # noqa: SLF001
+                return settled_git_oid, prev_oid, ()
+            prev_oid = (
+                reader.generation(loc.parent_sequence).git_oid
+                if loc.parent_sequence is not None
+                else None
+            )
+            members = reader.generation_member_paths(loc.sequence) if need_members else ()
+            return loc.git_oid, prev_oid, members
+        if reader.sequence == 0:
+            loc = reader.generation(0)
+            return loc.git_oid, None, ()
+        loc = reader.generation(reader.sequence)
+        prev_oid = (
+            reader.generation(loc.parent_sequence).git_oid
+            if loc.parent_sequence is not None
+            else None
+        )
+        members = reader.generation_member_paths(loc.sequence) if need_members else ()
+        return loc.git_oid, prev_oid, members
 
 
 def _affected_retired_provider_keys(
@@ -2818,22 +2783,9 @@ def _affected_retired_provider_keys(
         provider_path(build.removeprefix("Provider:")) for build in moved_from_builds if build
     }
     if provider_name:
-        prev_oid: str | None = None
-        history = instance.accepted_history()
-        if settled_git_oid is not None:
-            matched_idx: int | None = None
-            for idx in range(len(history) - 1, -1, -1):
-                if history[idx].oid == settled_git_oid:
-                    matched_idx = idx
-                    break
-            if matched_idx is not None:
-                prev_oid = history[matched_idx - 1].oid if matched_idx > 0 else None
-            else:
-                # Surface any ledger error rather than silently falling back to
-                # an unrelated head parent.
-                prev_oid = instance._ledger.parent_of(settled_git_oid)  # noqa: SLF001
-        elif len(history) >= 2:
-            prev_oid = history[-2].oid
+        _target_oid, prev_oid, _members = _resolve_generation_parent_and_members(
+            instance, settled_git_oid=settled_git_oid, need_members=False
+        )
         prev_paths: set[str] = set()
         if prev_oid is not None:
             prev_paths = _previous_head_provider_paths(instance, prev_oid, (provider_name,))
@@ -2843,9 +2795,8 @@ def _affected_retired_provider_keys(
         if prev_paths:
             paths.update(p for p in prev_paths if p not in current_head_paths)
         elif prev_oid is not None:
-            last_retired = _last_retired_head_provider_path(instance, prev_oid, provider_name)
-            if last_retired is not None and last_retired not in current_head_paths:
-                paths.add(last_retired)
+            last_retired = _last_retired_head_provider_paths(instance, prev_oid, provider_name)
+            paths.update(p for p in last_retired if p not in current_head_paths)
     return _extract_build_gc_keys(instance, coord.git_oid, paths)
 
 
@@ -2863,39 +2814,25 @@ def _settlement_candidates_from_head_delta(
     - provider builds previously pinned by changed ``lines/`` or ``procedures/`` members.
     """
 
-    history = instance.accepted_history()
-    if len(history) < 2:
-        return (), ()
-    if settled_git_oid is not None:
-        matched_idx: int | None = None
-        for idx in range(len(history) - 1, -1, -1):
-            if history[idx].oid == settled_git_oid:
-                matched_idx = idx
-                break
-        if matched_idx is None or matched_idx == 0:
-            return (), ()
-        head_gen = history[matched_idx]
-        prev_gen = history[matched_idx - 1]
-    else:
-        head_gen = history[-1]
-        prev_gen = history[-2]
-    record = head_gen.record
-    if record is None or not record.members:
+    head_oid, prev_oid, member_paths = _resolve_generation_parent_and_members(
+        instance, settled_git_oid=settled_git_oid, need_members=True
+    )
+    if head_oid is None or prev_oid is None or not member_paths:
         return (), ()
 
     candidate_paths: set[str] = set()
     deleted_provider_paths: set[str] = set()
     delta_provider_paths: list[str] = []
     pinner_paths: list[str] = []
-    for member in record.members:
-        if member.path.startswith("providers/"):
-            delta_provider_paths.append(member.path)
-        elif member.path.startswith(("lines/", "procedures/")):
-            pinner_paths.append(member.path)
+    for member_path in member_paths:
+        if member_path.startswith("providers/"):
+            delta_provider_paths.append(member_path)
+        elif member_path.startswith(("lines/", "procedures/")):
+            pinner_paths.append(member_path)
 
     if delta_provider_paths:
         unique_delta_paths = tuple(dict.fromkeys(delta_provider_paths))
-        head_blobs = instance.blobs_at(head_gen.oid, unique_delta_paths)
+        head_blobs = instance.blobs_at(head_oid, unique_delta_paths)
         affected_names: list[str] = []
         live_delta_paths: list[str] = []
         for path_str in unique_delta_paths:
@@ -2910,13 +2847,11 @@ def _settlement_candidates_from_head_delta(
             else:
                 candidate_paths.add(path_str)
         if affected_names:
-            current_head_paths = _previous_head_provider_paths(
-                instance, head_gen.oid, affected_names
-            )
+            current_head_paths = _previous_head_provider_paths(instance, head_oid, affected_names)
             for path_str in live_delta_paths:
                 if path_str not in current_head_paths:
                     candidate_paths.add(path_str)
-            prev_heads = _previous_head_provider_paths(instance, prev_gen.oid, affected_names)
+            prev_heads = _previous_head_provider_paths(instance, prev_oid, affected_names)
             candidate_paths.update(p for p in prev_heads if p not in current_head_paths)
 
     if pinner_paths:
@@ -2928,7 +2863,7 @@ def _settlement_candidates_from_head_delta(
         from cruxible_client.contracts.procedures.artifacts import parse_procedure
         from cruxible_client.contracts.procedures.line_specs import parse_line_spec
 
-        prev_blobs = instance.blobs_at(prev_gen.oid, tuple(sorted(set(pinner_paths))))
+        prev_blobs = instance.blobs_at(prev_oid, tuple(sorted(set(pinner_paths))))
         for path, raw in prev_blobs.items():
             if raw is None:
                 continue
@@ -2948,17 +2883,69 @@ def _settlement_candidates_from_head_delta(
     if not candidate_paths and not deleted_provider_paths:
         return (), ()
     locks, builds = (
-        _extract_build_gc_keys(instance, head_gen.oid, candidate_paths)
-        if candidate_paths
-        else ((), ())
+        _extract_build_gc_keys(instance, head_oid, candidate_paths) if candidate_paths else ((), ())
     )
     if deleted_provider_paths:
-        prev_locks, prev_builds = _extract_build_gc_keys(
-            instance, prev_gen.oid, deleted_provider_paths
-        )
+        prev_locks, prev_builds = _extract_build_gc_keys(instance, prev_oid, deleted_provider_paths)
         locks = tuple(dict.fromkeys((*locks, *prev_locks)))
         builds = tuple(dict.fromkeys((*builds, *prev_builds)))
     return locks, builds
+
+
+def _resolve_operator_for_instance(instance: PlaybillInstance) -> ProviderRuntimeOperator | None:
+    """Resolve the shared ``ProviderRuntimeOperator`` for *instance*, if managed."""
+
+    from cruxible_core.runtime.playbill_manager import get_playbill_manager
+    from cruxible_core.server.config import get_server_state_root
+
+    manager = get_playbill_manager()
+    instance_id = instance.descriptor.instance_id
+    with manager._lock:  # noqa: SLF001
+        managed = manager._instances.get(instance_id)  # noqa: SLF001
+    if managed is instance:
+        return manager.provider_runtime_operator()
+    resolved_root = instance.root.resolve()
+    try:
+        server_root = get_server_state_root().resolve()
+    except Exception:  # pragma: no cover - defensive when state root is unconfigured
+        server_root = None
+    if server_root is not None and resolved_root.is_relative_to(server_root):
+        return manager.provider_runtime_operator()
+    parent = resolved_root.parent
+    if parent.name == "instances":
+        candidate_root = parent.parent
+        if (candidate_root / "provider-environments").exists() or (
+            candidate_root / "daemon"
+        ).is_dir():
+            return ProviderRuntimeOperator(candidate_root)
+    return None
+
+
+def gc_after_accepted_provider_delta(
+    instance: PlaybillInstance,
+    *,
+    settled_git_oid: str,
+) -> ProviderCustodyGcReport | None:
+    """Run bounded custody GC after any accepted proposal touching providers/lines/procedures.
+
+    Covers deferred proposal approval and activation (not just inline landing on
+    provider routes), deriving candidates strictly from ``settled_git_oid``'s delta.
+    """
+
+    operator = _resolve_operator_for_instance(instance)
+    if operator is None:
+        return None
+    locks, builds = _settlement_candidates_from_head_delta(
+        instance, settled_git_oid=settled_git_oid
+    )
+    if not locks and not builds:
+        return ProviderCustodyGcReport()
+    return service_gc_provider_custody(
+        instance,
+        operator=operator,
+        candidate_lock_hashes=locks,
+        candidate_build_names=builds,
+    )
 
 
 def _maybe_gc_after_install(

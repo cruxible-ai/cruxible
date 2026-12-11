@@ -486,14 +486,22 @@ class CitationReader:
         *,
         lifecycle: Literal["live", "retired"] | None = None,
     ) -> tuple[dict[str, object], ...]:
-        """Return selected owner metadata without rereading immutable source bodies."""
+        """Return selected owner metadata without rereading immutable source bodies.
+
+        Drives the lookup from ``claim_cited_captures`` (live-only MVCC index on
+        ``logical_source_id``) so attestation-only Captures on the observed source
+        are never scanned.
+        """
         return self._rows(
             "SELECT u.*,c.path,c.artifact_digest,c.lifecycle,p.evidence_commitment_digest,"
             "p.commitment_byte_length_decimal,s.source_identity,s.coordinate_type,s.selector_type "
-            "FROM captures p "
-            "JOIN source_references s USING(source_ref_key) "
-            "JOIN citation_uses u USING(capture_digest) JOIN claims c ON c.identity=u.owner_key "
-            "WHERE p.logical_source_id=? AND s.kind='external' AND u.owner_kind='Claim' "
+            "FROM claim_cited_captures cc INDEXED BY claim_cited_captures_by_logical_source "
+            "CROSS JOIN captures p ON p.capture_digest=cc.capture_digest "
+            "CROSS JOIN source_references s ON s.source_ref_key=p.source_ref_key "
+            "CROSS JOIN citation_uses u INDEXED BY citations_by_capture "
+            "ON u.capture_digest=cc.capture_digest "
+            "CROSS JOIN claims c ON c.identity=u.owner_key "
+            "WHERE cc.logical_source_id=? AND s.kind='external' AND u.owner_kind='Claim' "
             + ("AND c.lifecycle=? " if lifecycle is not None else "")
             + "ORDER BY c.path,u.use_key",
             (source_id,) if lifecycle is None else (source_id, lifecycle),

@@ -164,9 +164,11 @@ def _default_presentation_policy_dict() -> dict[str, Any]:
     }
 
 
-def _has_catalog_file(root: Path) -> bool:
+def _has_catalog_file(root: Path, *, include_floor_ledger: bool = False) -> bool:
     try:
-        candidates = (workspace_path(root, "files.yaml"), root / "files.yaml")
+        candidates: list[Path] = [workspace_path(root, "files.yaml"), root / "files.yaml"]
+        if include_floor_ledger:
+            candidates.append(workspace_path(root, "floor/sources/LEDGER"))
     except (OSError, ValueError, CruxibleError):
         return False
     return any(path.is_file() for path in candidates)
@@ -1875,7 +1877,7 @@ def enrich_orient_payload_dict(workspace: str | Path, payload: dict[str, Any]) -
     if (
         result.get("kinds") is not None
         and result.get("section") is None
-        and _has_catalog_file(root)
+        and _has_catalog_file(root, include_floor_ledger=True)
     ):
         from cruxible_client.authoring.selectors import catalog_file_paths
         from cruxible_client.contracts.orient import ORIENT_WORKSPACE_FILES

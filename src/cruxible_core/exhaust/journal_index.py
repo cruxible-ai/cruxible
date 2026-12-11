@@ -653,12 +653,21 @@ def _iter_pending_rows_by_kinds(
     head: str | None,
     event_kinds: frozenset[str],
     chunk_size: int = 8,
+    retry: bool = False,
 ) -> Iterator[sqlite3.Row]:
     """Yield due pending proof records for *event_kinds* via ``proof_pending_run_kind``.
 
     Uses bounded keyset chunks (``chunk_size=1`` for ``first_match`` lookups) so
     a match near the start never materializes unrelated pending records or
     conflicts with ``DELETE FROM proof_pending`` inside the caller loop.
+
+    Ordering guarantees that re-deferring an unavailable row to ``dest = head or ""``
+    can NEVER place it ahead of the cursor in the same pass:
+    - When ``head is not None and not retry``: visits ``NULL``, ``< head``, ``> head``
+      (skipping ``= head``, where failures land).
+    - When ``head is None or retry``: visits ``= dest`` FIRST (monotonic ``record_id``),
+      then ``< dest`` (when ``dest != ""``), then ``> dest``, then ``NULL``; any row
+      re-deferred to ``dest`` lands strictly behind the cursor.
     """
 
     base = (
@@ -670,9 +679,8 @@ def _iter_pending_rows_by_kinds(
         "JOIN partition_names pn ON pn.id=r.part_id "
         "LEFT JOIN run_names rn ON rn.id=r.run_ref "
     )
-    for kind in sorted(event_kinds):
-        # Partition 1: deferred_at IS NULL (follows proof_pending_run_kind directly,
-        # no sort across deferred_at values for either head=None or head!=None).
+
+    def _yield_null(kind: str) -> Iterator[sqlite3.Row]:
         last_id = -1
         while True:
             batch = conn.execute(
@@ -687,21 +695,51 @@ def _iter_pending_rows_by_kinds(
             for row in batch:
                 last_id = int(row["id"])
                 yield row
-        if head is None:
-            # Partition 2 (retry / no head): all non-NULL deferred_at rows in native
-            # (deferred_at, record_id) index order without temp B-tree sorting.
+
+    def _yield_exact(kind: str, deferred_val: str) -> Iterator[sqlite3.Row]:
+        last_id = -1
+        while True:
+            batch = conn.execute(
+                base
+                + "WHERE p.stream_id=? AND p.run_ref=? AND p.event_kind=? "
+                + "AND p.deferred_at=? AND p.record_id>? "
+                + "ORDER BY p.record_id LIMIT ?",
+                (stream_id, run_ref, kind, deferred_val, last_id, chunk_size),
+            ).fetchall()
+            if not batch:
+                break
+            for row in batch:
+                last_id = int(row["id"])
+                yield row
+
+    for kind in sorted(event_kinds):
+        if head is None or retry:
+            dest = head or ""
+            yield from _yield_exact(kind, dest)
+            if dest:
+                yield from _iter_pending_deferred_range(
+                    conn,
+                    base,
+                    stream_id=stream_id,
+                    run_ref=run_ref,
+                    kind=kind,
+                    lower_exclusive=None,
+                    upper_exclusive=dest,
+                    chunk_size=chunk_size,
+                )
             yield from _iter_pending_deferred_range(
                 conn,
                 base,
                 stream_id=stream_id,
                 run_ref=run_ref,
                 kind=kind,
-                lower_exclusive=None,
+                lower_exclusive=dest,
                 upper_exclusive=None,
                 chunk_size=chunk_size,
             )
+            yield from _yield_null(kind)
             continue
-        # Partitions 2 & 3 (with head): deferred_at < head, then deferred_at > head.
+        yield from _yield_null(kind)
         yield from _iter_pending_deferred_range(
             conn,
             base,
@@ -1977,9 +2015,10 @@ class JournalIndex:
                         conn,
                         stream_id,
                         run_ref,
-                        head=None if retry else head,
+                        head=head,
                         event_kinds=allowed_kinds,
                         chunk_size=1 if first_match else 8,
+                        retry=retry,
                     )
                     if allowed_kinds is not None
                     else _pending_rows(conn, stream_id, run_id, head=None if retry else head)

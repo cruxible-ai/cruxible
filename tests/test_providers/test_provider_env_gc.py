@@ -1376,7 +1376,10 @@ def test_provider_gc_retention_sql_is_constant_across_historical_live_builds(
                 "INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)",
                 (ident, path, "live", "local", "acme.scan", None, f"0.{i}.0", lock, i),
             )
-        conn.execute("INSERT INTO provider_heads VALUES ('acme.scan', ?, 0)", (head_id,))
+        conn.execute(
+            "INSERT INTO provider_heads VALUES ('acme.scan', ?, 0, ?)",
+            (head_id, json.dumps([head_path])),
+        )
         conn.execute(
             "INSERT INTO provider_control_domains VALUES ('acme.scan', 'local', ?)", (n_builds,)
         )
@@ -1402,7 +1405,10 @@ def test_provider_gc_retention_sql_is_constant_across_historical_live_builds(
                     1,
                 ),
             )
-            conn.execute("INSERT INTO provider_heads VALUES ('other.pinned', ?, 0)", (other_id,))
+            conn.execute(
+                "INSERT INTO provider_heads VALUES ('other.pinned', ?, 0, ?)",
+                (other_id, json.dumps([other_path])),
+            )
             conn.execute("INSERT INTO provider_control_domains VALUES ('other.pinned', 'local', 1)")
             conn.execute(
                 "INSERT INTO provider_retained_locks VALUES (?,?,?,?,?)",
@@ -1428,7 +1434,10 @@ def test_provider_gc_retention_sql_is_constant_across_historical_live_builds(
                 "INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)",
                 (uid, upath, "live", "local", uname, None, "1.0.0", ulock, 1),
             )
-            conn.execute("INSERT INTO provider_heads VALUES (?, ?, 0)", (uname, uid))
+            conn.execute(
+                "INSERT INTO provider_heads VALUES (?, ?, 0, ?)",
+                (uname, uid, json.dumps([upath])),
+            )
             conn.execute("INSERT INTO provider_control_domains VALUES (?, 'local', 1)", (uname,))
             conn.execute(
                 "INSERT INTO provider_retained_locks VALUES (?,?,?,?,?)",
@@ -1785,16 +1794,16 @@ def test_previous_head_provider_paths_is_o1_in_retained_head_history(
         conn.executescript(mvcc_complete_schema_sql())
         _seed_stat1(conn)
         conn.execute(
-            "INSERT INTO mvcc_state VALUES (1, 1, 47, 'inst', 'sha256', ?, 0)",
+            "INSERT INTO mvcc_state VALUES (1, 1, 48, 'inst', 'sha256', ?, 0)",
             (n_hist - 1,),
         )
         for g in range(n_hist):
             until = g + 1 if g < n_hist - 1 else None
             conn.execute(
                 "INSERT INTO _mvcc_provider_heads("
-                "since_gen,until_gen,provider_name,identity,ambiguous"
-                ") VALUES (?,?,?,?,0)",
-                (g, until, "p", f"Provider:p/b{g}"),
+                "since_gen,until_gen,provider_name,identity,ambiguous,head_paths_json"
+                ") VALUES (?,?,?,?,0,?)",
+                (g, until, "p", f"Provider:p/b{g}", json.dumps([f"providers/p/b{g}.json"])),
             )
             conn.execute(
                 "INSERT INTO _mvcc_providers VALUES (?,NULL,?,?,?,?,NULL,1,?,?,?,?,?,?,?)",
@@ -2057,25 +2066,36 @@ def test_tied_parent_heads_without_locks_and_settled_oid_parent_stay_o1_and_exac
 
     from cruxible_core.indexes.mvcc import _seed_stat1, mvcc_complete_schema_sql
 
-    def _measure_tied_without_locks(n_older: int) -> tuple[int, set[str]]:
+    def _measure_tied_without_locks(
+        n_older: int,
+        *,
+        n_later_other_retirements: int = 0,
+        n_later_same_registrations: int = 0,
+    ) -> tuple[int, set[str]]:
         conn = sqlite3.connect(":memory:")
         conn.executescript(mvcc_complete_schema_sql())
         _seed_stat1(conn)
-        # Simulate intervening unrelated acceptances (head_gen=8 > prev_gen+1=5)
-        # AND mixed tied parent heads (t1 carries a lock_sha256; t2 and t3 lack locks).
-        head_gen = 8
+        # Simulate intervening unrelated acceptances (head_gen > prev_gen+1),
+        # mixed tied parent heads (t1 carries a lock_sha256; t2 and t3 lack locks),
+        # later retirements of another provider, AND newer live registrations of 'p'.
         prev_gen = 4
+        head_gen = 8 + n_later_other_retirements + n_later_same_registrations
         conn.execute(
-            "INSERT INTO mvcc_state VALUES (1, 1, 47, 'inst', 'sha256', ?, 0)",
+            "INSERT INTO mvcc_state VALUES (1, 1, 48, 'inst', 'sha256', ?, 0)",
             (head_gen,),
         )
+        tied_paths = ["providers/p/t1.json", "providers/p/t2.json", "providers/p/t3.json"]
         conn.execute(
-            "INSERT INTO _mvcc_provider_heads(since_gen,until_gen,provider_name,identity,ambiguous)"
-            " VALUES (4, 5, 'p', 'Provider:p/t1', 1)"
+            "INSERT INTO _mvcc_provider_heads("
+            "since_gen,until_gen,provider_name,identity,ambiguous,head_paths_json"
+            ") VALUES (4, 5, 'p', 'Provider:p/t1', 1, ?)",
+            (json.dumps(tied_paths, separators=(",", ":")),),
         )
         conn.execute(
-            "INSERT INTO _mvcc_provider_heads(since_gen,until_gen,provider_name,identity,ambiguous)"
-            " VALUES (5, NULL, 'p', 'Provider:p/new', 0)"
+            "INSERT INTO _mvcc_provider_heads("
+            "since_gen,until_gen,provider_name,identity,ambiguous,head_paths_json"
+            ") VALUES (5, NULL, 'p', 'Provider:p/new', 0, ?)",
+            (json.dumps(["providers/p/new.json"], separators=(",", ":")),),
         )
         for i in range(n_older):
             conn.execute(
@@ -2091,6 +2111,40 @@ def test_tied_parent_heads_without_locks_and_settled_oid_parent_stay_o1_and_exac
                     f"old{i}",
                     "1.0",
                     1,
+                ),
+            )
+        for i in range(n_later_other_retirements):
+            conn.execute(
+                "INSERT INTO _mvcc_providers VALUES (1,?,?,?,?,?,NULL,1,?,?,?,?,?,NULL,?)",
+                (
+                    6 + i,
+                    f"Provider:other/ret{i}",
+                    f"providers/other/ret{i}.json",
+                    "tag",
+                    f"sha256:{20000 + i:064x}",
+                    "live",
+                    "local",
+                    "other",
+                    f"ret{i}",
+                    "1.0",
+                    1,
+                ),
+            )
+        for i in range(n_later_same_registrations):
+            conn.execute(
+                "INSERT INTO _mvcc_providers VALUES (?,NULL,?,?,?,?,NULL,1,?,?,?,?,?,NULL,?)",
+                (
+                    6 + n_later_other_retirements + i,
+                    f"Provider:p/newer{i}",
+                    f"providers/p/newer{i}.json",
+                    "tag",
+                    f"sha256:{30000 + i:064x}",
+                    "live",
+                    "local",
+                    "p",
+                    f"newer{i}",
+                    "1.0",
+                    10 + i,
                 ),
             )
         for tag, lock_val in (("t1", "sha256:" + "1" * 64), ("t2", None), ("t3", None)):
@@ -2164,8 +2218,20 @@ def test_tied_parent_heads_without_locks_and_settled_oid_parent_stay_o1_and_exac
     assert vm_10 > 0
     assert vm_1000 <= vm_10 * 2 + 50, (vm_10, vm_1000)
 
-    # Verify settled_git_oid resolves parent from verified history even if ledger.parent_of
-    # would fail, after an unrelated acceptance advances head.
+    # Astra R8 P1 #1: later retirements of another provider AND newer live registrations
+    # of the queried provider both stay strictly O(1) via head_paths_json PK reverse seek.
+    ret_10, ret_p10 = _measure_tied_without_locks(5, n_later_other_retirements=10)
+    ret_1000, ret_p1000 = _measure_tied_without_locks(5, n_later_other_retirements=1_000)
+    assert ret_p10 == ret_p1000 == paths_10
+    assert ret_1000 <= ret_10 * 2 + 50, (ret_10, ret_1000)
+
+    reg_10, reg_p10 = _measure_tied_without_locks(5, n_later_same_registrations=10)
+    reg_1000, reg_p1000 = _measure_tied_without_locks(5, n_later_same_registrations=1_000)
+    assert reg_p10 == reg_p1000 == paths_10
+    assert reg_1000 <= reg_10 * 2 + 50, (reg_10, reg_1000)
+
+    # Verify settled_git_oid resolves parent in O(1) via accepted_history_reader without
+    # ever calling accepted_history() or ledger.parent_of(), after an unrelated acceptance.
     inst = _init(tmp_path / "inst-intervening")
     b1, lock1, _, _ = _distinct_build(tag_char="1", version="1.0.0", provider_id="racep")
     b2, _, _, _ = _distinct_build(tag_char="2", version="2.0.0", provider_id="racep")
@@ -2178,21 +2244,33 @@ def test_tied_parent_heads_without_locks_and_settled_oid_parent_stay_o1_and_exac
     assert inst.accepted_coordinate().git_oid != settled_oid
 
     orig_parent_of = inst._ledger.parent_of  # noqa: SLF001
+    orig_history = inst.accepted_history
 
-    def _boom(_oid: str) -> str:
+    def _boom_parent(_oid: str) -> str:
         raise RuntimeError("parent_of should not be needed for in-history settled_git_oid")
 
-    inst._ledger.parent_of = _boom  # type: ignore[method-assign]  # noqa: SLF001
+    def _boom_history() -> Any:
+        raise AssertionError("O(1) history_reader lookup must not walk accepted_history()")
+
+    inst._ledger.parent_of = _boom_parent  # type: ignore[method-assign]  # noqa: SLF001
+    inst.accepted_history = _boom_history  # type: ignore[method-assign]
     try:
         locks, builds = service._affected_retired_provider_keys(  # noqa: SLF001
             inst,
             provider_name="racep",
             settled_git_oid=settled_oid,
         )
+        d_locks, d_builds = service._settlement_candidates_from_head_delta(  # noqa: SLF001
+            inst,
+            settled_git_oid=settled_oid,
+        )
     finally:
         inst._ledger.parent_of = orig_parent_of  # type: ignore[method-assign]  # noqa: SLF001
+        inst.accepted_history = orig_history  # type: ignore[method-assign]
     assert b1.identity.name in builds
     assert f"sha256:{lock1}" in locks
+    assert b1.identity.name in d_builds
+    assert f"sha256:{lock1}" in d_locks
 
 
 def test_bootstrap_failed_first_open_rolls_back_managed_root_for_retry(
@@ -2421,3 +2499,124 @@ def test_settlement_candidates_from_head_delta_avoids_temporal_pinner_sql(
     assert f"sha256:{lock1}" in locks
     # Zero temporal projection binds on the parent generation for Line-only delta!
     assert bound_oids == []
+
+
+def test_deferred_provider_move_activation_and_route_settled_oid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra R8 P1 #2 & P2 #4:
+    1) A deferred provider move proposal activated later via service_activate_playbill_proposal
+       automatically sweeps the superseded environment and installation custody.
+    2) Standalone provider_move and provider_retire return and pass the post-acceptance
+       accepted_coordinate git_oid (not the pre-change base OID) to GC."""
+
+    import threading
+
+    from cruxible_client.contracts.provider_installation import ProviderMoveRequest
+    from cruxible_core.runtime import playbill_manager as pm_mod
+    from cruxible_core.server.routes import playbill as routes_mod
+    from cruxible_core.service.procedures.provider_builds import (
+        service_move_provider,
+    )
+
+    state_root = tmp_path / "state"
+    (state_root / "daemon").mkdir(parents=True)
+    inst = _init(state_root / "instances" / "inst_deferred")
+    operator = _fake_operator(state_root)
+    fake_mgr = SimpleNamespace(
+        _lock=threading.RLock(),
+        _instances={inst.descriptor.instance_id: inst},
+        get=lambda _id: inst,
+        provider_runtime_operator=lambda: operator,
+    )
+    monkeypatch.setattr(pm_mod, "get_playbill_manager", lambda: fake_mgr)
+
+    b1, lock1, mat1, dep1 = _distinct_build(tag_char="1", version="1.0.0", provider_id="deferred")
+    b2, lock2, mat2, dep2 = _distinct_build(tag_char="2", version="2.0.0", provider_id="deferred")
+    _propose_build(inst, b1, suffix="b1", activate=True)
+    _propose_build(inst, b2, suffix="b2", activate=True)
+    _propose_line_pinning_build(inst, b1, line_name="demo.def", suffix="l1", activate=True)
+
+    env1, inst1 = _materialize_fake_custody(
+        inst,
+        state_root,
+        build=b1,
+        lock_hex=lock1,
+        mat_hex=mat1,
+        deployment_digest=dep1,
+        install_id="1" * 64,
+    )
+    env2, inst2 = _materialize_fake_custody(
+        inst,
+        state_root,
+        build=b2,
+        lock_hex=lock2,
+        mat_hex=mat2,
+        deployment_digest=dep2,
+        install_id="2" * 64,
+    )
+
+    # 1. Propose move (may_activate=False) -> custody must stay until activation.
+    proposed = service_move_provider(
+        inst,
+        ProviderMoveRequest(provider="deferred", to=b2.identity.name, dry_run=False),
+        actor_id="owner",
+        timestamp=TIMESTAMP,
+        may_activate=False,
+    )
+    assert proposed.status == "proposed" and proposed.proposal_id is not None
+    assert env1.is_dir() and inst1.is_dir()
+
+    # Activating the deferred proposal through the common proposal service sweeps b1!
+    act = service_activate_playbill_proposal(
+        inst, proposal_id=proposed.proposal_id, activated_by="owner"
+    )
+    assert getattr(act, "status", None) == "accepted"
+    assert not env1.exists(), "deferred proposal activation must sweep superseded env"
+    assert not inst1.exists(), "deferred proposal activation must sweep superseded installation"
+    assert env2.is_dir() and inst2.is_dir()
+
+    # 2. Route-level check for provider_move and provider_retire: verify result.coordinate
+    #    and settled_git_oid passed to gc_after_provider_settlement equal the post-acceptance OID.
+    b3, _, _, _ = _distinct_build(tag_char="3", version="3.0.0", provider_id="deferred")
+    _propose_build(inst, b3, suffix="b3", activate=True)
+    captured_gc: list[dict[str, Any]] = []
+
+    def _capture_gc(instance_id: str, **kwargs: Any) -> Any:
+        captured_gc.append({"instance_id": instance_id, **kwargs})
+        return service.ProviderCustodyGcReport()
+
+    monkeypatch.setattr(service, "gc_after_provider_settlement", _capture_gc)
+    monkeypatch.setattr(routes_mod, "resolve_server_instance_id", lambda iid: iid)
+
+    pre_move_oid = inst.accepted_coordinate().git_oid
+    monkeypatch.setattr(
+        routes_mod.playbill_api,
+        "playbill_provider_move",
+        lambda _iid, req: service_move_provider(inst, req, actor_id="owner", timestamp=TIMESTAMP),
+    )
+    move_res = routes_mod.provider_move(
+        inst.descriptor.instance_id,
+        ProviderMoveRequest(provider="deferred", to=b3.identity.name, dry_run=False),
+    )
+    post_move_oid = inst.accepted_coordinate().git_oid
+    assert move_res.status == "accepted"
+    assert post_move_oid != pre_move_oid
+    assert move_res.coordinate is not None and move_res.coordinate.git_oid == post_move_oid
+    assert captured_gc[-1]["settled_git_oid"] == post_move_oid
+
+    pre_retire_oid = inst.accepted_coordinate().git_oid
+    monkeypatch.setattr(
+        routes_mod.playbill_api,
+        "playbill_provider_retire",
+        lambda _iid, req: service_retire_provider(inst, req, actor_id="owner", timestamp=TIMESTAMP),
+    )
+    retire_res = routes_mod.provider_retire(
+        inst.descriptor.instance_id,
+        ProviderRetireRequest(build=b1.identity.name, dry_run=False),
+    )
+    post_retire_oid = inst.accepted_coordinate().git_oid
+    assert retire_res.status == "retired"
+    assert post_retire_oid != pre_retire_oid
+    assert retire_res.coordinate is not None and retire_res.coordinate.git_oid == post_retire_oid
+    assert captured_gc[-1]["settled_git_oid"] == post_retire_oid

@@ -642,6 +642,20 @@ class HistoryReader:
         ).fetchall()
         return AcceptedGenerationLocation(*rows[0]) if len(rows) == 1 else None
 
+    def generation_member_paths(self, sequence: int) -> tuple[str, ...]:
+        """Return the changed member paths recorded at ``sequence`` in O(|members|)."""
+
+        if sequence < 0 or sequence > self.sequence:
+            raise FormatError("generation is outside requested accepted history")
+        return tuple(
+            str(row[0])
+            for row in self._connection.execute(
+                "SELECT member_path FROM accepted_member_locations "
+                "WHERE sequence=? ORDER BY member_ordinal",
+                (sequence,),
+            )
+        )
+
     def generation_for_semantic_root(self, root: str) -> AcceptedGenerationLocation | None:
         rows = self._connection.execute(
             "SELECT * FROM accepted_generations WHERE semantic_root=? AND sequence<=? LIMIT 2",
