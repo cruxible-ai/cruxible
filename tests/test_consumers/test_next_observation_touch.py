@@ -24,34 +24,36 @@ _NOW = datetime(2026, 11, 16, 12, 0, tzinfo=UTC)
 def _state(current: int, stale: int) -> sqlite3.Connection:
     connection = sqlite3.connect(":memory:")
     connection.executescript(facts._SCHEMA)  # noqa: SLF001
-    columns = [row[1] for row in connection.execute("PRAGMA table_info(claim_facts)")]
+    digest_id = facts._intern_digest(connection, "sha256:" + "0" * 64)  # noqa: SLF001
+    slot_id = facts._intern(connection, "intern_slots", "slot", "slot")  # noqa: SLF001
+    obs_read_id = facts._intern(  # noqa: SLF001
+        connection, "intern_read_keys", "read_key", f"observed:{_KEY[0]}|{_KEY[1]}"
+    )
+    columns = [
+        row[1] for row in connection.execute("PRAGMA table_info(claim_facts)") if row[1] != "id"
+    ]
     for index in range(current + stale):
         row = {name: None for name in columns}
         row.update(
             claim_id=f"Claim:c{index}",
             path=f"claims/c{index}.json",
-            artifact_digest="sha256:" + "0" * 64,
+            artifact_digest_id=digest_id,
             lifecycle="live",
             predicate="p",
             subject_path="subjects/k/s.json",
-            res_slot="slot",
-            conflict_slot="slot",
-            input_digests="[]",
-            pin_targets="[]",
+            res_slot_id=slot_id,
             verdict="supported" if index < current else "stale_evidence",
             currency="current" if index < current else "stale",
         )
-        connection.execute(
+        cursor = connection.execute(
             f"INSERT INTO claim_facts({','.join(row)}) VALUES({','.join('?' for _ in row)})",
             tuple(row.values()),
         )
+        claim_rowid = cursor.lastrowid
         # Only a Claim an observation can change keeps the edge (the facts
         # writer drops it from supported-and-current ones, review 2b F-007).
         if index >= current:
-            connection.execute(
-                "INSERT INTO fact_reads VALUES(?,?)",
-                (f"observed:{_KEY[0]}|{_KEY[1]}", f"Claim:c{index}"),
-            )
+            connection.execute("INSERT INTO fact_reads VALUES(?,?)", (obs_read_id, claim_rowid))
     return connection
 
 

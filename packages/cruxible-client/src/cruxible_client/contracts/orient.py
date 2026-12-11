@@ -54,7 +54,12 @@ from cruxible_client.contracts.operational_reads import (
 )
 from cruxible_client.contracts.policy_rows import PolicyInForce
 from cruxible_client.contracts.principals import AuthoringRefusal
-from cruxible_client.contracts.projection import AcceptedCoordinate
+from cruxible_client.contracts.projection import (
+    AcceptedCoordinate,
+)
+from cruxible_client.contracts.projection import (
+    Head as Head,
+)
 from cruxible_client.contracts.provider_registration import OperationSource
 from cruxible_client.contracts.types import PrincipalRecord
 
@@ -459,20 +464,6 @@ class OrientVocabularyFile(_StrictOrientModel):
     at: str | None
     state: Literal["current", "behind", "invalid"]
     definitions_behind: int = Field(default=0, ge=0)
-
-
-class Head(_StrictOrientModel):
-    """The accepted head (or the coordinate ``at`` names) and its generation.
-
-    The cheapest read there is: no kind, artifact or attention fold, only the
-    coordinate a caller pins its next reads to and the generation a floor's
-    freshness is counted in. Internal callers use it in place of ``orient``.
-    """
-
-    tag: Literal["playbill-head-v1"] = "playbill-head-v1"
-    instance: str
-    coordinate: AcceptedCoordinate
-    generation: int = Field(ge=0)
 
 
 #: The most characters of a generation's ``because`` an orient row carries.

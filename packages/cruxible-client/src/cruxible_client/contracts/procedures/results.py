@@ -45,7 +45,9 @@ from cruxible_client.contracts.repairs import (
 )
 from cruxible_client.contracts.temporal import ensure_utc
 from cruxible_client.contracts.workspace_file import (
+    SourceReadManifest,
     SourceReadReceipt,
+    source_read_manifest_digest,
     source_read_receipt_digest,
 )
 
@@ -1015,11 +1017,18 @@ class ProcedureSourceObservation(_StrictResultModel):
     field: str | None = Field(default=None, exclude_if=lambda value: value is None)
     source_read_receipt: SourceReadReceipt | None = None
     source_read_receipt_digest: str | None = None
+    source_read_manifest: SourceReadManifest | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    source_read_manifest_digest: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     invocation_receipt_digest: str | None = None
     capture_digest: str | None = None
 
     _observation_digests = field_validator(
         "source_read_receipt_digest",
+        "source_read_manifest_digest",
         "invocation_receipt_digest",
         "capture_digest",
     )(_digest)
@@ -1028,12 +1037,24 @@ class ProcedureSourceObservation(_StrictResultModel):
     def _receipt_pairing(self) -> "ProcedureSourceObservation":
         if (self.source_read_receipt is None) != (self.source_read_receipt_digest is None):
             raise ValueError("a Source read receipt and its digest are present together")
+        if (self.source_read_manifest is None) != (self.source_read_manifest_digest is None):
+            raise ValueError("a Source read manifest and its digest are present together")
+        if self.source_read_receipt is not None and self.source_read_manifest is not None:
+            raise ValueError(
+                "a Source observation carries either a receipt or a manifest, not both"
+            )
         if (
             self.source_read_receipt is not None
             and source_read_receipt_digest(self.source_read_receipt)
             != self.source_read_receipt_digest
         ):
             raise ValueError("Source read receipt digest does not reproduce")
+        if (
+            self.source_read_manifest is not None
+            and source_read_manifest_digest(self.source_read_manifest)
+            != self.source_read_manifest_digest
+        ):
+            raise ValueError("Source read manifest digest does not reproduce")
         return self
 
 

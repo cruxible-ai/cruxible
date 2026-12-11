@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -19,15 +20,11 @@ import tempfile
 import unicodedata
 from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from urllib.parse import urlsplit
 
 from cruxible_client import contracts
 from cruxible_client._safe_files import read_regular_file
-from cruxible_client.authoring.blocks import (
-    ProjectionMarkerError,
-    parse_projection_blocks,
-)
 from cruxible_client.authoring.floor_apply import (
     _DIRECTORY,
     FloorApplyError,
@@ -38,26 +35,8 @@ from cruxible_client.authoring.floor_apply import (
     read_floor_manifest,
     read_floor_manifest_header,
 )
-from cruxible_client.authoring.projection_manifests import load_projection_manifests
-from cruxible_client.authoring.selectors import WorkspaceFiles
 from cruxible_client.contracts.canonical import Sha256Value, typed_digest
-from cruxible_client.contracts.declared_blocks import (
-    MAX_PROJECTION_CARDS_PER_SOURCE,
-    MAX_PROJECTION_COVERAGE_BINDINGS,
-    PresentationPolicy,
-    PresentationPolicyAny,
-    PresentationPolicyNote,
-    PresentationPolicyV1,
-    ProjectionCoverageBinding,
-    ProjectionCoverageObservation,
-    projection_manifest_refs,
-    projection_processing_policy,
-    read_projection_source,
-    resolve_projection_manifest_digest,
-    upgrade_presentation_policy,
-)
 from cruxible_client.contracts.errors import CruxibleError
-from cruxible_client.contracts.file_catalog import refuse_legacy_file_catalogs
 from cruxible_client.contracts.floor import (
     FLOOR_CHECKSUMS_PATH,
     FLOOR_FORMAT,
@@ -72,6 +51,8 @@ from cruxible_client.contracts.floor_inventory import floor_manifest_state_of
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.workspace_layout import (
     FLOOR_PATH,
+    VOCABULARY_FILE_PATH,
+    refuse_legacy_file_catalogs,
     workspace_directory_conflict,
     workspace_path,
 )
@@ -82,6 +63,151 @@ from cruxible_client.contracts.workspace_layout import WorkspaceError as Workspa
 from cruxible_client.contracts.workspace_layout import (
     ensure_workspace_directory as ensure_workspace_directory,
 )
+
+if TYPE_CHECKING:
+    from cruxible_client.authoring.blocks import ProjectionMarkerError, parse_projection_blocks
+    from cruxible_client.authoring.projection_manifests import load_projection_manifests
+    from cruxible_client.authoring.selectors import WorkspaceFiles
+    from cruxible_client.contracts.declared_blocks import (
+        MAX_PROJECTION_CARDS_PER_SOURCE,
+        MAX_PROJECTION_COVERAGE_BINDINGS,
+        PresentationPolicy,
+        PresentationPolicyAny,
+        PresentationPolicyNote,
+        PresentationPolicyV1,
+        ProjectionCoverageBinding,
+        ProjectionCoverageObservation,
+        projection_manifest_refs,
+        projection_processing_policy,
+        read_projection_source,
+        resolve_projection_manifest_digest,
+        upgrade_presentation_policy,
+    )
+
+_LAZY_WORKSPACE_EXPORTS: dict[str, tuple[str, str]] = {
+    "ProjectionMarkerError": ("cruxible_client.authoring.blocks", "ProjectionMarkerError"),
+    "parse_projection_blocks": ("cruxible_client.authoring.blocks", "parse_projection_blocks"),
+    "load_projection_manifests": (
+        "cruxible_client.authoring.projection_manifests",
+        "load_projection_manifests",
+    ),
+    "WorkspaceFiles": ("cruxible_client.authoring.selectors", "WorkspaceFiles"),
+    "MAX_PROJECTION_CARDS_PER_SOURCE": (
+        "cruxible_client.contracts.declared_blocks",
+        "MAX_PROJECTION_CARDS_PER_SOURCE",
+    ),
+    "MAX_PROJECTION_COVERAGE_BINDINGS": (
+        "cruxible_client.contracts.declared_blocks",
+        "MAX_PROJECTION_COVERAGE_BINDINGS",
+    ),
+    "PresentationPolicy": ("cruxible_client.contracts.declared_blocks", "PresentationPolicy"),
+    "PresentationPolicyAny": ("cruxible_client.contracts.declared_blocks", "PresentationPolicyAny"),
+    "PresentationPolicyNote": (
+        "cruxible_client.contracts.declared_blocks",
+        "PresentationPolicyNote",
+    ),
+    "PresentationPolicyV1": ("cruxible_client.contracts.declared_blocks", "PresentationPolicyV1"),
+    "ProjectionCoverageBinding": (
+        "cruxible_client.contracts.declared_blocks",
+        "ProjectionCoverageBinding",
+    ),
+    "ProjectionCoverageObservation": (
+        "cruxible_client.contracts.declared_blocks",
+        "ProjectionCoverageObservation",
+    ),
+    "projection_manifest_refs": (
+        "cruxible_client.contracts.declared_blocks",
+        "projection_manifest_refs",
+    ),
+    "projection_processing_policy": (
+        "cruxible_client.contracts.declared_blocks",
+        "projection_processing_policy",
+    ),
+    "read_projection_source": (
+        "cruxible_client.contracts.declared_blocks",
+        "read_projection_source",
+    ),
+    "resolve_projection_manifest_digest": (
+        "cruxible_client.contracts.declared_blocks",
+        "resolve_projection_manifest_digest",
+    ),
+    "upgrade_presentation_policy": (
+        "cruxible_client.contracts.declared_blocks",
+        "upgrade_presentation_policy",
+    ),
+}
+
+
+def _ensure_ws(*names: str) -> None:
+    ns = globals()
+    for name in names:
+        if name not in ns:
+            mod_name, attr_name = _LAZY_WORKSPACE_EXPORTS[name]
+            ns[name] = getattr(importlib.import_module(mod_name), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_WORKSPACE_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = target
+    value = getattr(importlib.import_module(mod_name), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _default_presentation_policy_dict() -> dict[str, Any]:
+    return {
+        "tag": "playbill-presentation-policy-v2",
+        "archival_source_ids": [],
+        "projection_advisories": {"claim": False, "procedure": False},
+    }
+
+
+def _has_catalog_file(root: Path, *, include_floor_ledger: bool = False) -> bool:
+    try:
+        candidates: list[Path] = [workspace_path(root, "files.yaml"), root / "files.yaml"]
+        if include_floor_ledger:
+            candidates.append(workspace_path(root, "floor/sources/LEDGER"))
+    except (OSError, ValueError, CruxibleError):
+        return False
+    return any(path.is_file() for path in candidates)
+
+
+def _quick_floor_ledger_paths(root: Path) -> list[str]:
+    """Read workspace file display paths directly from ``.cruxible/floor/sources/LEDGER``.
+
+    Uses the shared stdlib ``_floor_ledger`` leaf (no ``selectors``/``source_file``/``yaml``
+    imports) so floor-only ``orient --json`` stays within the CLI startup module budget.
+    """
+
+    from cruxible_client.authoring._floor_ledger import read_floor_ledger_workspace_sources
+
+    resolved_root = root.expanduser().resolve()
+    aliases = _quick_local_root_aliases(resolved_root)
+    resolved = read_floor_ledger_workspace_sources(resolved_root, aliases)
+    return sorted({display for display, _local in resolved.values()}, key=str.encode)
+
+
+def _quick_local_root_aliases(root: Path) -> dict[str, Path]:
+    resolved_root = root.expanduser().resolve()
+    aliases: dict[str, Path] = {"default": resolved_root}
+    try:
+        local_path = workspace_path(resolved_root, "files.local.yaml")
+    except (OSError, ValueError, CruxibleError):
+        return aliases
+    if not local_path.is_file():
+        return aliases
+    from cruxible_client.authoring.source_file import load_local_root_aliases
+
+    return load_local_root_aliases(resolved_root)
+
+
+def _quick_local_observed_roots(root: Path) -> tuple[str, ...]:
+    aliases = _quick_local_root_aliases(root)
+    present = [name for name, directory in aliases.items() if directory.is_dir()]
+    return tuple(sorted(set(present), key=lambda item: item.encode("utf-8")))
+
 
 _FLOOR_MANIFEST_V7_TAG = "playbill-floor-manifest-v7"
 
@@ -483,6 +609,7 @@ def _presentation_policy(
     *,
     known_source_ids: Sequence[str],
 ) -> tuple[PresentationPolicy | None, tuple[PresentationPolicyNote, ...]]:
+    _ensure_ws("PresentationPolicy", "PresentationPolicyV1", "upgrade_presentation_policy")
     path = workspace_path(root, "presentation-policy.json")
     try:
         if not path.exists():
@@ -519,6 +646,14 @@ def _observe_presentation_policy(
     *,
     known_source_ids: Sequence[str],
 ) -> None:
+    try:
+        policy_path = workspace_path(root, "presentation-policy.json")
+        if not policy_path.exists():
+            observation["presentation_policy"] = _default_presentation_policy_dict()
+            observation["presentation_policy_notes"] = []
+            return
+    except (OSError, ValueError, CruxibleError):
+        pass
     policy, notes = _presentation_policy(root, known_source_ids=known_source_ids)
     observation["presentation_policy"] = None if policy is None else policy.model_dump(mode="json")
     observation["presentation_policy_notes"] = list(notes)
@@ -1014,6 +1149,7 @@ def _write_floor_local(workspace: Path, relative: str, text: str) -> None:
 def _rendered_blocks(root: Path, content: bytes) -> list[tuple[str, str]]:
     """Each compact projection block in ``content``: its ref and declared generation."""
 
+    _ensure_ws("projection_manifest_refs", "resolve_projection_manifest_digest")
     directory = workspace_path(root, "manifests")
     blocks: list[tuple[str, str]] = []
     try:
@@ -1079,6 +1215,7 @@ def write_projection_index(workspace: str | Path) -> int | None:
 
     # Keep the supplied workspace path for no-follow output traversal. Resolving
     # it again must not bless a replacement symlink after a caller's check.
+    _ensure_ws("WorkspaceFiles", "read_projection_source")
     output_root = Path(workspace).expanduser().absolute()
     root = _workspace_root(workspace)
     floor = _relative_destination(root, FLOOR_PATH)
@@ -1671,6 +1808,9 @@ def workspace_vocabulary_at(workspace: str | Path) -> str | None:
     (``workspace_vocabulary_freshness`` then marks it invalid).
     """
 
+    root = Path(workspace).expanduser().resolve()
+    if workspace_directory_conflict(root) is not None or not (root / VOCABULARY_FILE_PATH).exists():
+        return None
     from cruxible_client.authoring.vocabulary_file import workspace_vocabulary_baseline
 
     baseline = workspace_vocabulary_baseline(workspace)
@@ -1687,15 +1827,87 @@ def workspace_vocabulary_freshness(
     it; this reads only the header lines.
     """
 
-    from cruxible_client.authoring.vocabulary_file import workspace_vocabulary_baseline
-
     if orientation.vocabulary_file is not None:
         return orientation
+    root = Path(workspace).expanduser().resolve()
+    if workspace_directory_conflict(root) is not None or not (root / VOCABULARY_FILE_PATH).exists():
+        return orientation
+    from cruxible_client.authoring.vocabulary_file import workspace_vocabulary_baseline
+
     if workspace_vocabulary_baseline(workspace) is not False:
         return orientation
     return orientation.model_copy(
         update={"vocabulary_file": contracts.OrientVocabularyFile(at=None, state="invalid")}
     )
+
+
+def enrich_orient_payload_dict(workspace: str | Path, payload: dict[str, Any]) -> dict[str, Any]:
+    """Apply floor, vocabulary, and catalog freshness directly onto a JSON orient dict."""
+
+    resolved = Path(workspace).expanduser().resolve()
+    if workspace_directory_conflict(resolved) is not None:
+        return payload
+    root = _workspace_root(workspace)
+    result = dict(payload)
+
+    floor = root / FLOOR_PATH
+    try:
+        manifest = json.loads(read_regular_file(floor / "manifest.json").decode("utf-8"))
+        if isinstance(manifest, Mapping) and (
+            manifest.get("tag") == _FLOOR_MANIFEST_V7_TAG or manifest.get("format") == FLOOR_FORMAT
+        ):
+            _verify_v7_checksums_binding(floor, manifest)
+        at = manifest["coordinate"]["git_oid"]
+        config = _read_workspace_config(root / _CONFIG_PATH)
+        if isinstance(at, str) and (
+            config is None or config.get("instance_id") in (None, result.get("instance"))
+        ):
+            behind: int | None = None
+            coord = result.get("coordinate")
+            if isinstance(coord, Mapping) and at == coord.get("git_oid"):
+                behind = 0
+            else:
+                gen = manifest.get("generation")
+                cur_gen = result.get("generation")
+                if (
+                    isinstance(gen, int)
+                    and not isinstance(gen, bool)
+                    and isinstance(cur_gen, int)
+                    and not isinstance(cur_gen, bool)
+                ):
+                    behind = max(0, cur_gen - gen)
+            floor_entry: dict[str, Any] = {"at": at, "generations_behind": behind}
+            result["floor"] = floor_entry
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+
+    if result.get("vocabulary_file") is None and (root / VOCABULARY_FILE_PATH).exists():
+        from cruxible_client.authoring.vocabulary_file import workspace_vocabulary_baseline
+
+        if workspace_vocabulary_baseline(workspace) is False:
+            result["vocabulary_file"] = {"at": None, "state": "invalid"}
+
+    if result.get("kinds") is not None and result.get("section") is None:
+        if _has_catalog_file(root):
+            from cruxible_client.authoring.selectors import catalog_file_paths
+            from cruxible_client.contracts.orient import ORIENT_WORKSPACE_FILES
+
+            paths = sorted(set(catalog_file_paths(root).values()), key=str.encode)
+            cap = ORIENT_WORKSPACE_FILES
+        elif _has_catalog_file(root, include_floor_ledger=True):
+            # Lightweight stdlib floor-ledger parse (cap matches ORIENT_WORKSPACE_FILES = 10)
+            # so floor-only `orient --json` never imports selectors/yaml/contracts.orient.
+            paths = _quick_floor_ledger_paths(root)
+            cap = 10
+        else:
+            paths = []
+            cap = 10
+        if paths:
+            result["workspace_files"] = {
+                "total": len(paths),
+                "paths": list(paths[:cap]),
+            }
+    return result
 
 
 def next_unobserved_reasons(domains: Sequence[str], workspace_root: Path) -> list[str]:
@@ -1713,6 +1925,7 @@ def next_unobserved_reasons(domains: Sequence[str], workspace_root: Path) -> lis
     )
     sources: Any = None
     if catalog_present:
+        _ensure_ws("WorkspaceFiles")
         try:
             sources = WorkspaceFiles(workspace)
         except (OSError, ValueError):
@@ -1772,7 +1985,7 @@ def observe_next_workspace(
             "floor_status": "not_configured",
             "installed_coordinate": None,
             "drift_observations": None,
-            "presentation_policy": PresentationPolicy().model_dump(mode="json"),
+            "presentation_policy": _default_presentation_policy_dict(),
             "presentation_policy_notes": [],
         }
     root = _workspace_root(workspace)
@@ -1787,16 +2000,17 @@ def observe_next_workspace(
             else floor.installed_coordinate.model_dump(mode="json")
         ),
         "drift_observations": None,
-        "presentation_policy": PresentationPolicy().model_dump(mode="json"),
+        "presentation_policy": _default_presentation_policy_dict(),
         "presentation_policy_notes": [],
     }
     # The vocabulary file's export baseline (its header alone); next names a file
     # behind accepted state.
-    from cruxible_client.authoring.vocabulary_file import vocabulary_file_observation
+    if (root / VOCABULARY_FILE_PATH).exists():
+        from cruxible_client.authoring.vocabulary_file import vocabulary_file_observation
 
-    vocabulary = vocabulary_file_observation(root)
-    if vocabulary is not None:
-        observation["vocabulary_file"] = vocabulary
+        vocabulary = vocabulary_file_observation(root)
+        if vocabulary is not None:
+            observation["vocabulary_file"] = vocabulary
     try:
         candidates = (
             workspace_path(root, "files.yaml"),
@@ -1809,6 +2023,7 @@ def observe_next_workspace(
         overlay_path = workspace_path(root, "files.local.yaml")
         if overlay_path.is_file() and not overlay_path.resolve().is_relative_to(root):
             return observation
+        _ensure_ws("WorkspaceFiles", "read_projection_source")
         sources = WorkspaceFiles(root)
     except (OSError, ValueError, CruxibleError):
         _observe_presentation_policy(observation, root, known_source_ids=())
@@ -1867,6 +2082,7 @@ def observe_next_workspace(
 
 
 def _manifest_observation(root: Path, content: bytes) -> dict[str, object]:
+    _ensure_ws("ProjectionMarkerError", "load_projection_manifests")
     try:
         manifests = load_projection_manifests(root, content)
     except ProjectionMarkerError:
@@ -1883,6 +2099,7 @@ def _manifest_observation(root: Path, content: bytes) -> dict[str, object]:
 def _projection_marker_observation(
     source_id: str, content: bytes, *, workspace: Path
 ) -> tuple[list[dict[str, object]], tuple[str, ...]]:
+    _ensure_ws("ProjectionMarkerError", "load_projection_manifests", "parse_projection_blocks")
     try:
         blocks = parse_projection_blocks(
             content,
@@ -1918,6 +2135,17 @@ def observe_projection_coverage(
     kind from ``complete_kinds`` instead of manufacturing absence.
     """
 
+    _ensure_ws(
+        "MAX_PROJECTION_COVERAGE_BINDINGS",
+        "ProjectionCoverageBinding",
+        "ProjectionCoverageObservation",
+        "ProjectionMarkerError",
+        "WorkspaceFiles",
+        "load_projection_manifests",
+        "parse_projection_blocks",
+        "projection_processing_policy",
+        "read_projection_source",
+    )
     root = _workspace_root(workspace)
     try:
         sources = WorkspaceFiles(root)
@@ -2015,16 +2243,30 @@ def _coverage_v3_fields(
     *,
     source_id: str,
     content: bytes,
+    scoped_to_observed_sources: bool = False,
 ) -> tuple[
     list[dict[str, object]],
     list[dict[str, object]],
     list[dict[str, object]],
     tuple[str, ...],
 ]:
+    _ensure_ws("MAX_PROJECTION_CARDS_PER_SOURCE")
     notes: set[str] = set()
     if span.get("tag") != "playbill-coverage-span-result-v3":
         return [], [], [], ("coverage_result_version_unsupported",)
-    if span.get("health") != "complete":
+    coverage_meta = span.get("coverage")
+    span_reasons = coverage_meta.get("reason_codes") if isinstance(coverage_meta, Mapping) else None
+    # When workspace observation explicitly scoped coverage to observed sources,
+    # a partial span whose sole reason is ``evidence_index_truncated`` means
+    # only foreign/unobserved citations were excluded -- every citation naming
+    # this observed source was loaded and scanned completely.
+    scoped_foreign_only = (
+        scoped_to_observed_sources
+        and span.get("health") == "partial"
+        and isinstance(span_reasons, list)
+        and span_reasons == ["evidence_index_truncated"]
+    )
+    if span.get("health") != "complete" and not scoped_foreign_only:
         notes.add("coverage_" + str(span.get("health", "unavailable")))
     if span.get("ambiguous_occurrence_count", 0):
         notes.add("coverage_occurrence_ambiguous")
@@ -2317,15 +2559,6 @@ def observe_next_workspace_with_coverage(
     read from disk, and sent for coverage resolution.
     """
 
-    from cruxible_client.authoring.source_file import (
-        SourceFileError,
-        load_local_root_aliases,
-        local_observed_roots,
-        read_governed_sources,
-        resolve_workspace_source_path,
-    )
-    from cruxible_client.contracts.sources import SourceRegistration, WorkspaceSourceSpec
-
     only_set = None if only_source_ids is None else frozenset(only_source_ids)
     if observation is not None:
         base: dict[str, object] = dict(observation)
@@ -2339,7 +2572,7 @@ def observe_next_workspace_with_coverage(
             "floor_status": "not_configured",
             "installed_coordinate": None,
             "drift_observations": None,
-            "presentation_policy": PresentationPolicy().model_dump(mode="json"),
+            "presentation_policy": _default_presentation_policy_dict(),
             "presentation_policy_notes": [],
         }
     else:
@@ -2353,8 +2586,8 @@ def observe_next_workspace_with_coverage(
     unchecked = Path(workspace).expanduser().resolve()
     valid_workspace = workspace_directory_conflict(unchecked) is None
     root = _workspace_root(workspace) if valid_workspace else unchecked
-    local_aliases = load_local_root_aliases(root) if valid_workspace else {}
-    observed_roots = local_observed_roots(root) if valid_workspace else ()
+    local_aliases = _quick_local_root_aliases(root) if valid_workspace else {}
+    observed_roots = _quick_local_observed_roots(root) if valid_workspace else ()
 
     # Read ONLY cited / Document-linked / Note-linked governed workspace sources so
     # idle `next` reads never scale with uncited workspace registrations, or ONLY the
@@ -2378,7 +2611,7 @@ def observe_next_workspace_with_coverage(
     source_listing_failed = False
     if valid_workspace and hasattr(client, "list_sources"):
         client_supports_sources = True
-        governed: dict[str, SourceRegistration] = {}
+        governed: dict[str, Any] = {}
         try:
             if pinned_coordinate is None and hasattr(client, "head"):
                 head_res = cast(Any, client).head(instance_id)
@@ -2390,7 +2623,41 @@ def observe_next_workspace_with_coverage(
                         else head_coord
                     )
                     pinned_at = pinned_coordinate.git_oid
-            if only_set is not None:
+            raw_empty_unscoped = False
+            raw_first_page: dict[str, Any] | None = None
+            if only_set is None and hasattr(client, "_list_sources_raw_json"):
+                raw_page = cast(Any, client)._list_sources_raw_json(
+                    instance_id,
+                    source_class="workspace",
+                    include_retired=False,
+                    cited_only=True,
+                    include_unregistered_cited=True,
+                    at=pinned_at,
+                    limit=200,
+                )
+                raw_items = raw_page.get("items") or []
+                if not raw_items and raw_page.get("next_cursor") is None:
+                    raw_empty_unscoped = True
+                    raw_oid = raw_page.get("git_oid")
+                    if isinstance(raw_oid, str) and raw_oid and raw_oid != "0" * 40:
+                        listed_git_oid = raw_oid
+                    raw_unreg = raw_page.get("unregistered_cited_ids")
+                    if raw_unreg is not None:
+                        unregistered_cited_supported = True
+                        if isinstance(raw_unreg, list):
+                            unregistered_cited_ids.update(
+                                str(item) for item in raw_unreg if isinstance(item, str)
+                            )
+                else:
+                    raw_first_page = raw_page
+            if raw_empty_unscoped:
+                pass
+            elif only_set is not None:
+                from cruxible_client.contracts.sources import (
+                    SourceRegistration,
+                    WorkspaceSourceSpec,
+                )
+
                 ordered_ids = sorted(only_set, key=lambda item: item.encode("utf-8"))
                 list_fn = cast(Any, client).list_sources
                 import inspect
@@ -2478,6 +2745,13 @@ def observe_next_workspace_with_coverage(
                             else:
                                 non_workspace_live_ids.add(sid)
             else:
+                from cruxible_client.authoring.source_file import read_governed_sources
+
+                parsed_first_page: Any = None
+                if raw_first_page is not None:
+                    from cruxible_client.contracts.sources import SourceListResponse
+
+                    parsed_first_page = SourceListResponse.model_validate(raw_first_page)
                 unregistered_supported_flag: list[bool] = []
                 _coord, governed = read_governed_sources(
                     cast(Any, client),
@@ -2489,6 +2763,7 @@ def observe_next_workspace_with_coverage(
                     need_coordinate=False,
                     unregistered_out=unregistered_cited_ids,
                     unregistered_supported_out=unregistered_supported_flag,
+                    initial_page=parsed_first_page,
                 )
                 unregistered_cited_supported = bool(
                     unregistered_supported_flag and unregistered_supported_flag[0]
@@ -2497,27 +2772,27 @@ def observe_next_workspace_with_coverage(
                     listed_git_oid = _coord.git_oid
             if pinned_at is not None and listed_git_oid is not None and listed_git_oid != pinned_at:
                 coordinate_skew = True
-        except SourceFileError as exc:
-            governed = {}
-            governed_resolved_ids.clear()
-            non_workspace_live_ids.clear()
-            unregistered_cited_ids.clear()
-            unregistered_cited_supported = False
-            listed_git_oid = None
-            client_supports_sources = False
-            source_listing_failed = True
-            if exc.error_code == "cruxible.source_file.coordinate_skew":
-                coordinate_skew = True
-        except Exception:  # noqa: BLE001 - fake/offline coverage clients fall back gracefully
-            if only_set is None:
+        except Exception as exc:  # noqa: BLE001 - fake/offline coverage clients fall back gracefully
+            if getattr(exc, "error_code", None) == "cruxible.source_file.coordinate_skew":
                 governed = {}
                 governed_resolved_ids.clear()
                 non_workspace_live_ids.clear()
-            unregistered_cited_ids.clear()
-            unregistered_cited_supported = False
-            listed_git_oid = None
-            client_supports_sources = False
-            source_listing_failed = True
+                unregistered_cited_ids.clear()
+                unregistered_cited_supported = False
+                listed_git_oid = None
+                client_supports_sources = False
+                source_listing_failed = True
+                coordinate_skew = True
+            else:
+                if only_set is None:
+                    governed = {}
+                    governed_resolved_ids.clear()
+                    non_workspace_live_ids.clear()
+                unregistered_cited_ids.clear()
+                unregistered_cited_supported = False
+                listed_git_oid = None
+                client_supports_sources = False
+                source_listing_failed = True
         if coordinate_skew:
             base.pop("source_observations", None)
             base.pop("missing_bindings", None)
@@ -2528,6 +2803,9 @@ def observe_next_workspace_with_coverage(
                 )
             return base, None
         if governed:
+            from cruxible_client.authoring.source_file import resolve_workspace_source_path
+            from cruxible_client.contracts.sources import WorkspaceSourceSpec
+
             has_governed_workspace = True
             governed_resolved_ids.update(governed)
             for source_id, reg in sorted(governed.items(), key=lambda kv: kv[0].encode("utf-8")):
@@ -2588,6 +2866,7 @@ def observe_next_workspace_with_coverage(
                         already_present_ids.add(item["source_id"])
             local_needed_ids.update(unregistered_cited_ids - already_present_ids)
     if valid_workspace and local_needed_ids:
+        _ensure_ws("WorkspaceFiles", "read_projection_source")
         try:
             local_fallback = WorkspaceFiles(root)
         except (OSError, ValueError, CruxibleError):
@@ -2760,6 +3039,7 @@ def observe_next_workspace_with_coverage(
         else []
     )
     if has_governed_workspace:
+        _ensure_ws("read_projection_source")
         seen_ids = {
             str(item["source_id"])
             for item in entries_list
@@ -2808,10 +3088,13 @@ def observe_next_workspace_with_coverage(
         )
         if only_set is not None:
             return base, resolved_coordinate
-        try:
-            local_sources = WorkspaceFiles(root)
-        except (OSError, ValueError, CruxibleError):
-            local_sources = None
+        local_sources = None
+        if _has_catalog_file(root) or "WorkspaceFiles" in globals():
+            _ensure_ws("WorkspaceFiles")
+            try:
+                local_sources = WorkspaceFiles(root)
+            except (OSError, ValueError, CruxibleError):
+                local_sources = None
         if local_sources is not None and local_sources.procedure_projection_entries:
             if resolved_coordinate is None:
                 if pinned_coordinate is not None:
@@ -2841,6 +3124,7 @@ def observe_next_workspace_with_coverage(
     )
     sources: WorkspaceFiles | None = None
     if needs_local_sources:
+        _ensure_ws("WorkspaceFiles")
         try:
             sources = WorkspaceFiles(root)
         except (OSError, ValueError, CruxibleError):
@@ -2850,6 +3134,9 @@ def observe_next_workspace_with_coverage(
         base.pop("observed_roots", None)
         return base, None
 
+    _ensure_ws(
+        "MAX_PROJECTION_CARDS_PER_SOURCE", "projection_processing_policy", "read_projection_source"
+    )
     material: dict[str, bytes] = {}
     document_ids: dict[str, str | None] = {}
     payloads: list[dict[str, object]] = []
@@ -2907,18 +3194,17 @@ def observe_next_workspace_with_coverage(
             "max_scanned_bytes": projection_processing_policy().max_bytes,
         },
     }
-    if only_set is not None:
-        import inspect
+    import inspect
 
-        params: Mapping[str, inspect.Parameter]
-        try:
-            params = inspect.signature(client.resolve_coverage).parameters
-        except (TypeError, ValueError):
-            params = {}
-        if "only_observed_sources" in params or any(
-            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-        ):
-            resolve_kwargs["only_observed_sources"] = True
+    params: Mapping[str, inspect.Parameter]
+    try:
+        params = inspect.signature(client.resolve_coverage).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "only_observed_sources" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        resolve_kwargs["only_observed_sources"] = True
     coverage = client.resolve_coverage(
         instance_id,
         **resolve_kwargs,
@@ -2972,7 +3258,10 @@ def observe_next_workspace_with_coverage(
         windows: list[dict[str, object]] = []
         if not notes:
             occurrences, proofs, windows, scan_notes = _coverage_v3_fields(
-                candidates[0], source_id=source_id, content=content
+                candidates[0],
+                source_id=source_id,
+                content=content,
+                scoped_to_observed_sources=bool(resolve_kwargs.get("only_observed_sources")),
             )
             notes.extend(scan_notes)
         enriched[source_id] = {

@@ -193,8 +193,36 @@ class CandidateGenerationProjectionCoordinate(_StrictProjectionModel):
         return self
 
 
+class Head(_StrictProjectionModel):
+    """The accepted head (or the coordinate ``at`` names) and its generation.
+
+    The cheapest read there is: no kind, artifact or attention fold, only the
+    coordinate a caller pins its next reads to and the generation a floor's
+    freshness is counted in. Internal callers use it in place of ``orient``.
+    """
+
+    tag: Literal["playbill-head-v1"] = "playbill-head-v1"
+    instance: str
+    coordinate: AcceptedCoordinate
+    generation: int = Field(ge=0)
+
+
+class WorkspaceFloorStatus(_StrictProjectionModel):
+    """Freshness of the configured local floor against a daemon coordinate."""
+
+    tag: Literal["playbill-workspace-floor-status-v1"] = "playbill-workspace-floor-status-v1"
+    status: Literal["not_configured", "missing", "current", "stale", "invalid"]
+    path: str | None = None
+    destination: str | None = None
+    installed_coordinate: AcceptedCoordinate | None = None
+    current_coordinate: AcceptedCoordinate | None = None
+    message: str | None = None
+
+
 __all__ = [
     "AcceptedCoordinate",
     "AcceptedProjectionCoordinate",
     "CandidateGenerationProjectionCoordinate",
+    "Head",
+    "WorkspaceFloorStatus",
 ]

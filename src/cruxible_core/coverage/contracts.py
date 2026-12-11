@@ -45,9 +45,12 @@ from cruxible_client.contracts.claims import (
 from cruxible_client.contracts.content_memo import ValueMemo
 from cruxible_client.contracts.discovery import DiscoveryMatchBasisKind
 from cruxible_client.contracts.errors import CanonicalEncodingError, CruxibleError
+from cruxible_client.contracts.next_reads import (
+    CoverageAccessProfile as CoverageAccessProfile,
+)
 from cruxible_client.contracts.query.grammar import byte_sorted
 from cruxible_client.contracts.semantic import SemanticAddress
-from cruxible_client.contracts.source_references import CoverageDescriptor, SourceAccessClass
+from cruxible_client.contracts.source_references import CoverageDescriptor
 from cruxible_core.indexes.projection import AcceptedCoordinate
 from cruxible_core.query.semantic_discovery import MATCH_BASIS_RESOLVES_EQUIVALENCE
 
@@ -403,31 +406,6 @@ class CoverageCardBudget(_StrictCoverageModel):
     tag: Literal["playbill-coverage-card-budget-v1"] = "playbill-coverage-card-budget-v1"
     max_cards_per_span: int = Field(default=8, ge=1)
     max_candidate_cards_per_span: int = Field(default=4, ge=0)
-
-
-class CoverageAccessProfile(_StrictCoverageModel):
-    """Which access classes this caller may be told about, and how to refuse.
-
-    ``disclose_restricted_existence`` is the §11.6.3 non-disclosure branch: when
-    it is false, the boundary is reported incomplete (`partial`) without naming
-    the restricted material at all, rather than reporting `denied` and thereby
-    revealing that restricted coverage exists.
-    """
-
-    tag: Literal["playbill-coverage-access-profile-v1"] = "playbill-coverage-access-profile-v1"
-    profile_id: str = Field(pattern=r"^[a-z][a-z0-9_.-]{0,127}$")
-    permitted_access_classes: tuple[SourceAccessClass, ...] = ("public", "instance")
-    disclose_restricted_existence: bool = True
-
-    @field_validator("permitted_access_classes")
-    @classmethod
-    def _classes(cls, value: tuple[SourceAccessClass, ...]) -> tuple[SourceAccessClass, ...]:
-        if value != byte_sorted(tuple(value)):
-            raise ValueError("permitted access classes must be sorted and unique")
-        return value
-
-    def permits(self, access_class: SourceAccessClass) -> bool:
-        return access_class in self.permitted_access_classes
 
 
 class CoverageRequestV1(_StrictCoverageModel):

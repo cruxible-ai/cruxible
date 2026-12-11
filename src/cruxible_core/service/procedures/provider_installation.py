@@ -9,12 +9,10 @@ import os
 import shutil
 import subprocess
 import tempfile
-import threading
 import time
 import tomllib
 import weakref
-from collections import OrderedDict
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -1405,6 +1403,7 @@ def _install_locked(
         # proposes (the build, and with ``move`` the Lines moved to it) is pending.
         landed = not changed
         activation_blocked = False
+        settled_git_oid: str | None = None
         if changed:
             suffix = _registration_suffix(base, candidate_tree, changed)
             target = f"refs/proposals/{actor_id}/provider-install-{suffix}"
@@ -1446,9 +1445,15 @@ def _install_locked(
             evidence = instance.proposal_evidence().read_candidate(candidate_digest)
             if not evidence.approval_requirements:
                 activation = service_activate_playbill_proposal(
-                    instance, proposal_id=proposal_id, activated_by=actor_id
+                    instance,
+                    proposal_id=proposal_id,
+                    activated_by=actor_id,
+                    trigger_provider_gc=False,
                 )
                 landed = activation.status == "accepted"
+                settled_coord = getattr(activation, "accepted_coordinate", None)
+                if landed and settled_coord is not None:
+                    settled_git_oid = settled_coord.git_oid
                 registered = registered or landed
                 activation_blocked = not landed
         if changed and landed:
@@ -1460,6 +1465,7 @@ def _install_locked(
                 moved_from_builds=tuple(
                     item.from_build for item in move.moved if item.action == "successor"
                 ),
+                settled_git_oid=settled_git_oid,
             )
         operations = _operation_readiness(document, provider, deployment, operator, request)
         return ProviderInstallResult(
@@ -1639,48 +1645,66 @@ def _has_active_provider_leases(operator: ProviderRuntimeOperator) -> bool:
     return False
 
 
-# Bounded per-process cache of immutable content-addressed CandidateRecord
-# provider member paths. Keyed by ``candidate_digest`` so repeated GC passes
-# skip re-reading or re-parsing non-provider open proposals.
-_CANDIDATE_PROVIDER_PATHS_MAX = 1024
-_CANDIDATE_PROVIDER_PATHS_LOCK = threading.Lock()
-_CANDIDATE_PROVIDER_PATHS: OrderedDict[str, tuple[str, ...]] = OrderedDict()
+def _ambiguous_head_paths(
+    connection: Any,
+    provider_names: Sequence[str],
+    *,
+    lock_hashes: tuple[str, ...] | None = None,
+) -> set[str]:
+    """Return top-sequence live paths for rare ``ambiguous=1`` provider names."""
+
+    found: set[str] = set()
+    for name in provider_names:
+        top_row = connection.execute(
+            "SELECT registration_sequence FROM main.providers "
+            "WHERE provider_name=? AND lifecycle='live' "
+            "ORDER BY registration_sequence DESC LIMIT 1",
+            (name,),
+        ).fetchone()
+        if top_row is None:
+            continue
+        top_seq = int(top_row[0])
+        if lock_hashes is None:
+            rows = connection.execute(
+                "SELECT path FROM main.providers "
+                "WHERE provider_name=? AND lifecycle='live' AND registration_sequence=?",
+                (name, top_seq),
+            )
+        else:
+            marks = ",".join("?" for _ in lock_hashes)
+            rows = connection.execute(
+                "SELECT path FROM main.providers "
+                "WHERE provider_name=? AND lifecycle='live' AND registration_sequence=? "
+                f"AND lock_sha256 IN ({marks})",
+                (name, top_seq, *lock_hashes),
+            )
+        for (path,) in rows:
+            found.add(str(path))
+    return found
 
 
-def _open_proposal_provider_paths(evidence: Any, candidate_digest: str) -> tuple[str, ...]:
-    """Return non-delete ``providers/`` member paths for one immutable candidate.
+def _collect_instance_provider_refs(
+    instance: PlaybillInstance,
+    *,
+    candidate_build_names: Collection[str] | None = None,
+    candidate_lock_hashes: Collection[str] | None = None,
+) -> _ProviderReferences | None:
+    """Collect provider refs retained for materialization-only custody GC.
 
-    Uses the content-addressed digest cache first, then the compact
-    ``CandidateReviewSummary`` (which avoids parsing full ``CandidateRecord``
-    models for the common non-provider proposals), and only reads the full
-    candidate when ``providers/`` appears in its member roll.
-    """
+    Retains local ``.venv`` and unpacked ``wheels/`` materializations for:
+    - every build pinned by a live Line or live Procedure (``main.provider_pinners``),
+    - the newest live build per provider name (``main.provider_heads``, failing
+      closed on ambiguous heads or unindexed live providers) so freshly
+      published builds before ``tx.stage`` are never evicted, and
+    - every build referenced by an open Proposal (either directly under
+      ``providers/`` or pinned by a live ``lines/``/``procedures/`` member).
 
-    with _CANDIDATE_PROVIDER_PATHS_LOCK:
-        cached = _CANDIDATE_PROVIDER_PATHS.get(candidate_digest)
-        if cached is not None:
-            _CANDIDATE_PROVIDER_PATHS.move_to_end(candidate_digest)
-            return cached
-    summary = evidence.read_candidate_review_summary_if_present(candidate_digest)
-    if summary is not None and "providers/" not in summary.member_roll:
-        paths: tuple[str, ...] = ()
-    else:
-        record = evidence.read_candidate(candidate_digest)
-        paths = tuple(
-            member.path
-            for member in record.members
-            if member.path.startswith("providers/") and member.disposition != "delete"
-        )
-    with _CANDIDATE_PROVIDER_PATHS_LOCK:
-        _CANDIDATE_PROVIDER_PATHS[candidate_digest] = paths
-        _CANDIDATE_PROVIDER_PATHS.move_to_end(candidate_digest)
-        while len(_CANDIDATE_PROVIDER_PATHS) > _CANDIDATE_PROVIDER_PATHS_MAX:
-            _CANDIDATE_PROVIDER_PATHS.popitem(last=False)
-    return paths
-
-
-def _collect_instance_provider_refs(instance: PlaybillInstance) -> _ProviderReferences | None:
-    """Collect provider refs pinned by head live builds, active Lines, or open proposals.
+    When ``candidate_build_names`` and/or ``candidate_lock_hashes`` are given,
+    retention checks stay bounded to those candidate keys via indexed head,
+    pinner-target, and ``lock_sha256`` lookups instead of running a full mark
+    pass. Full-instance enumeration is reserved for explicit repair (both
+    candidate arguments ``None``). Neither mode scans historical ``main.providers``
+    rows.
 
     Returns None when an admission is mid-evaluation or inspection fails so the
     caller fails closed without deleting referenced files.
@@ -1688,70 +1712,181 @@ def _collect_instance_provider_refs(instance: PlaybillInstance) -> _ProviderRefe
 
     from cruxible_core.service.proposals.proposals import _bound_inventory
 
+    bounded = candidate_build_names is not None or candidate_lock_hashes is not None
+    wanted_builds = tuple(
+        sorted({b.removeprefix("Provider:") for b in (candidate_build_names or ()) if b})
+    )
+    wanted_identities = tuple(f"Provider:{b}" for b in wanted_builds)
+    wanted_provider_names = tuple(sorted({b.split("/", 1)[0] for b in wanted_builds}))
+    wanted_locks = tuple(
+        sorted({f"sha256:{h.removeprefix('sha256:')}" for h in (candidate_lock_hashes or ()) if h})
+    )
+
     refs = _ProviderReferences()
     try:
         coord = instance.accepted_coordinate()
         with instance.bind_accepted_projection(coord) as projection:
             connection = projection.typed.connection
-            paths = {
-                str(row[0])
-                for row in connection.execute(
-                    "SELECT path FROM main.providers WHERE lifecycle='live'"
+            paths: set[str] = set()
+            if not bounded:
+                unindexed = connection.execute(
+                    "SELECT d.provider_name FROM main.provider_control_domains d "
+                    "WHERE NOT EXISTS ("
+                    " SELECT 1 FROM main.provider_heads h WHERE h.provider_name=d.provider_name"
+                    ") LIMIT 1"
+                ).fetchone()
+                if unindexed is not None:
+                    return None
+                paths.update(
+                    str(row[0])
+                    for row in connection.execute(
+                        "SELECT p.path FROM main.provider_heads h "
+                        "CROSS JOIN main.providers p ON p.identity=h.identity "
+                        "WHERE h.ambiguous=0 AND h.identity IS NOT NULL AND p.lifecycle='live'"
+                    )
                 )
-            }
-            paths.update(
-                str(row[0])
-                for row in connection.execute(
-                    "SELECT DISTINCT b.path FROM main.provider_pinners p "
-                    "JOIN main.providers b ON b.identity=p.target_identity"
+                ambiguous_names = [
+                    str(row[0])
+                    for row in connection.execute(
+                        "SELECT provider_name FROM main.provider_heads WHERE ambiguous=1"
+                    )
+                ]
+                if ambiguous_names:
+                    paths.update(_ambiguous_head_paths(connection, ambiguous_names))
+                paths.update(
+                    str(row[0])
+                    for row in connection.execute(
+                        "SELECT DISTINCT b.path FROM main.provider_pinners p "
+                        "CROSS JOIN main.providers b ON b.identity=p.target_identity"
+                    )
                 )
-            )
+            else:
+                if wanted_provider_names:
+                    name_marks = ",".join("?" for _ in wanted_provider_names)
+                    unindexed = connection.execute(
+                        "SELECT d.provider_name FROM main.provider_control_domains d "
+                        f"WHERE d.provider_name IN ({name_marks}) AND NOT EXISTS ("
+                        " SELECT 1 FROM main.provider_heads h "
+                        " WHERE h.provider_name=d.provider_name"
+                        ") LIMIT 1",
+                        wanted_provider_names,
+                    ).fetchone()
+                    if unindexed is not None:
+                        return None
+                    ambiguous_build_names: list[str] = []
+                    for name, path, ambiguous in connection.execute(
+                        "SELECT h.provider_name, p.path, h.ambiguous "
+                        "FROM main.provider_heads h "
+                        "LEFT JOIN main.providers p "
+                        "ON p.identity=h.identity AND p.lifecycle='live' "
+                        f"WHERE h.provider_name IN ({name_marks})",
+                        wanted_provider_names,
+                    ):
+                        if path is not None:
+                            paths.add(str(path))
+                        if int(ambiguous or 0):
+                            ambiguous_build_names.append(str(name))
+                    if ambiguous_build_names:
+                        paths.update(_ambiguous_head_paths(connection, ambiguous_build_names))
+                if wanted_identities:
+                    id_marks = ",".join("?" for _ in wanted_identities)
+                    paths.update(
+                        str(row[0])
+                        for row in connection.execute(
+                            "SELECT b.path FROM main.providers b "
+                            f"WHERE b.identity IN ({id_marks}) "
+                            "AND EXISTS ("
+                            " SELECT 1 FROM main.provider_pinners p "
+                            " WHERE p.target_identity=b.identity"
+                            ")",
+                            wanted_identities,
+                        )
+                    )
+                if wanted_locks:
+                    lock_marks = ",".join("?" for _ in wanted_locks)
+                    # Direct PK-prefix seek on provider_retained_locks(lock_sha256, ...):
+                    # O(|wanted_locks| + |matching retained builds|), independent of
+                    # unrelated provider names, unrelated pins, and build history.
+                    paths.update(
+                        str(row[0])
+                        for row in connection.execute(
+                            "SELECT DISTINCT path FROM main.provider_retained_locks "
+                            f"WHERE lock_sha256 IN ({lock_marks})",
+                            wanted_locks,
+                        )
+                    )
             blobs = {path: projection.typed.member_bytes(path) for path in sorted(paths)}
         for path, raw in blobs.items():
             _record_provider_refs(parse_provider(raw, path=path), refs)
 
         coord_public = AcceptedCoordinate.from_internal(coord)
+        proposal_provider_paths: dict[tuple[str, str], set[str]] = {}
         with _bound_inventory(instance, coord_public) as bound:
-            if bound is None:
-                open_rows: tuple[tuple[Any, Any, Any], ...] = ()
-            else:
+            if bound is not None:
                 pconn, _sequence = bound
-                missing = pconn.execute(
-                    "SELECT 1 FROM proposals "
-                    "WHERE evaluation_status='missing' AND withdrawal_path IS NULL LIMIT 1"
+                incomplete_eval = pconn.execute(
+                    "SELECT 1 FROM proposals INDEXED BY proposals_by_incomplete_evaluation "
+                    "WHERE (evaluation_status='missing' "
+                    "OR (evaluation_status='candidate' AND admission_path IS NULL)) "
+                    "AND withdrawal_path IS NULL LIMIT 1"
                 ).fetchone()
-                if missing is not None:
+                if incomplete_eval is not None:
                     return None
-                open_rows = tuple(
-                    (row[0], row[1], row[2])
-                    for row in pconn.execute(
-                        "SELECT proposal_id, candidate_digest, evaluated_tree_oid "
-                        "FROM proposals "
-                        "WHERE evaluation_status='candidate' "
-                        "AND withdrawal_path IS NULL AND accepted_sequence IS NULL"
-                    ).fetchall()
-                )
-        evidence = instance.proposal_evidence()
-        seen_candidates: set[tuple[str, str]] = set()
-        for proposal_id, candidate_digest, evaluated_tree_oid in open_rows:
-            if candidate_digest is None or evaluated_tree_oid is None:
-                return None
-            digest_str = str(candidate_digest)
-            tree_oid_str = str(evaluated_tree_oid)
-            dedupe_key = (digest_str, tree_oid_str)
-            if dedupe_key in seen_candidates:
-                continue
-            seen_candidates.add(dedupe_key)
-            provider_paths = _open_proposal_provider_paths(evidence, digest_str)
-            if not provider_paths:
-                continue
+                incomplete_refs = pconn.execute(
+                    "SELECT 1 FROM proposal_provider_refs WHERE ref_kind='incomplete' LIMIT 1"
+                ).fetchone()
+                if incomplete_refs is not None:
+                    return None
+                matched_rows: list[tuple[Any, Any, Any]] = []
+                if not bounded:
+                    matched_rows.extend(
+                        pconn.execute(
+                            "SELECT DISTINCT r.proposal_id, p.evaluated_tree_oid, r.provider_path "
+                            "FROM proposal_provider_refs r "
+                            "JOIN proposals p ON p.proposal_id=r.proposal_id "
+                            "WHERE r.ref_kind='build'"
+                        ).fetchall()
+                    )
+                else:
+                    if wanted_builds:
+                        build_marks = ",".join("?" for _ in wanted_builds)
+                        matched_rows.extend(
+                            pconn.execute(
+                                "SELECT r.proposal_id, p.evaluated_tree_oid, r.provider_path "
+                                "FROM proposal_provider_refs r "
+                                "JOIN proposals p ON p.proposal_id=r.proposal_id "
+                                f"WHERE r.ref_kind='build' AND r.ref_key IN ({build_marks})",
+                                wanted_builds,
+                            ).fetchall()
+                        )
+                    if wanted_locks:
+                        lock_marks = ",".join("?" for _ in wanted_locks)
+                        matched_rows.extend(
+                            pconn.execute(
+                                "SELECT r.proposal_id, p.evaluated_tree_oid, r.provider_path "
+                                "FROM proposal_provider_refs r "
+                                "JOIN proposals p ON p.proposal_id=r.proposal_id "
+                                f"WHERE r.ref_kind='lock' AND r.ref_key IN ({lock_marks})",
+                                wanted_locks,
+                            ).fetchall()
+                        )
+                for proposal_id, evaluated_tree_oid, provider_member_path in matched_rows:
+                    if evaluated_tree_oid is None:
+                        return None
+                    proposal_provider_paths.setdefault(
+                        (str(proposal_id), str(evaluated_tree_oid)), set()
+                    ).add(str(provider_member_path))
+        for (proposal_id_str, tree_oid_str), member_paths in proposal_provider_paths.items():
             proposal_blobs = instance.proposal_blobs(
-                tree_oid_str, provider_paths, proposal_id=str(proposal_id)
+                tree_oid_str,
+                tuple(sorted(member_paths)),
+                proposal_id=proposal_id_str,
             )
-            for path in provider_paths:
+            for path in sorted(member_paths):
                 raw_blob = proposal_blobs.get(path)
-                if raw_blob is not None:
-                    _record_provider_refs(parse_provider(raw_blob, path=path), refs)
+                if raw_blob is None:
+                    return None
+                _record_provider_refs(parse_provider(raw_blob, path=path), refs)
     except Exception:
         return None
     return refs
@@ -2013,6 +2148,8 @@ def _sweep_instance_installations(
     exclude_dirs: Collection[Path] = (),
     now: float | None = None,
     unprepared_grace_seconds: float = _UNPREPARED_INSTALLATION_GRACE_SECONDS,
+    recheck_referenced: Callable[[Mapping[str, Any]], bool] | None = None,
+    recheck_unprepared: Callable[[], bool] | None = None,
 ) -> tuple[tuple[Path, ...], int, int, tuple[str, ...]]:
     """Remove unreferenced ``exhaust/provider-installations/<id>`` directories."""
 
@@ -2119,6 +2256,9 @@ def _sweep_instance_installations(
                 if age < unprepared_grace_seconds:
                     kept += 1
                     continue
+                if recheck_unprepared is not None and recheck_unprepared():
+                    kept += 1
+                    continue
                 size = directory_size_bytes(entry)
                 shutil.rmtree(entry)
                 reclaimed += size
@@ -2146,10 +2286,21 @@ def _sweep_instance_installations(
             if _installation_is_referenced(saved, refs):
                 kept += 1
                 continue
-            entry_locks = _installation_lock_hashes(saved)
-            size = directory_size_bytes(entry)
-            shutil.rmtree(entry)
-            _remove_installation_index(install_root, entry.name, saved)
+            # Synchronize final revalidation and removal with pin publication and
+            # acceptance using holding_accepted_head() (_state_lock -> activation_lock),
+            # matching the canonical writer lock order so GC can neither deadlock
+            # with a concurrent writer nor race a newly admitted/activated pin.
+            with instance.holding_accepted_head() as head_oid:
+                if instance.accepted_coordinate().git_oid != head_oid:
+                    kept += 1
+                    continue
+                if recheck_referenced is not None and recheck_referenced(saved):
+                    kept += 1
+                    continue
+                entry_locks = _installation_lock_hashes(saved)
+                size = directory_size_bytes(entry)
+                shutil.rmtree(entry)
+                _remove_installation_index(install_root, entry.name, saved)
             reclaimed += size
             removed.append(entry)
             removed_locks.extend(entry_locks)
@@ -2162,6 +2313,60 @@ def _sweep_instance_installations(
                 os.close(fd)
 
     return tuple(removed), kept, reclaimed, tuple(dict.fromkeys(removed_locks))
+
+
+def _preview_installation_keys(
+    instance: PlaybillInstance, installation_ids: Collection[str]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Derive ``(lock_hashes, build_names)`` from explicitly listed installation IDs."""
+
+    install_root = instance.root / "exhaust" / "provider-installations"
+    if install_root.is_symlink() or not install_root.is_dir():
+        return (), ()
+    locks: list[str] = []
+    builds: list[str] = []
+    for raw_id in sorted({item.removeprefix("sha256:") for item in installation_ids}):
+        if not _is_safe_dirname(raw_id):
+            continue
+        prepared_path = install_root / raw_id / "prepared.json"
+        if prepared_path.is_symlink() or not prepared_path.is_file():
+            continue
+        try:
+            saved = json.loads(prepared_path.read_bytes())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(saved, Mapping):
+            continue
+        locks.extend(_installation_lock_hashes(saved))
+        provider_doc = saved.get("provider")
+        if isinstance(provider_doc, Mapping):
+            identity = provider_doc.get("identity")
+            if isinstance(identity, Mapping):
+                name = identity.get("name")
+                if isinstance(name, str) and name:
+                    builds.append(name)
+    return tuple(dict.fromkeys(locks)), tuple(dict.fromkeys(builds))
+
+
+def _locks_for_build_names(
+    instance: PlaybillInstance, build_names: Collection[str]
+) -> tuple[str, ...]:
+    """Resolve ``lock_sha256`` values for a bounded set of build names via PK seeks."""
+
+    identities = tuple(
+        sorted({f"Provider:{b.removeprefix('Provider:')}" for b in build_names if b})
+    )
+    if not identities:
+        return ()
+    marks = ",".join("?" for _ in identities)
+    coord = instance.accepted_coordinate()
+    with instance.bind_accepted_projection(coord) as projection:
+        rows = projection.typed.connection.execute(
+            f"SELECT DISTINCT lock_sha256 FROM main.providers "
+            f"WHERE identity IN ({marks}) AND lock_sha256 IS NOT NULL",
+            identities,
+        ).fetchall()
+    return tuple(str(row[0]).removeprefix("sha256:") for row in rows if row[0])
 
 
 def service_gc_provider_custody(
@@ -2198,9 +2403,61 @@ def service_gc_provider_custody(
             environments=ProviderEnvironmentGcReport(skipped_active_leases=True),
             skipped_reason="active_provider_leases",
         )
-    instance_refs = _collect_instance_provider_refs(instance)
+    bounded_call = (
+        candidate_installation_ids is not None
+        or candidate_lock_hashes is not None
+        or candidate_build_names is not None
+    )
+    derived_install_locks: tuple[str, ...] = ()
+    derived_install_builds: tuple[str, ...] = ()
+    if candidate_installation_ids is not None:
+        derived_install_locks, derived_install_builds = _preview_installation_keys(
+            instance, candidate_installation_ids
+        )
+    mark_builds = tuple(dict.fromkeys((*(candidate_build_names or ()), *derived_install_builds)))
+    mark_locks = tuple(
+        dict.fromkeys(
+            (
+                *(h.removeprefix("sha256:") for h in (candidate_lock_hashes or ())),
+                *derived_install_locks,
+            )
+        )
+    )
+    if not bounded_call:
+        instance_refs = _collect_instance_provider_refs(instance)
+    elif mark_builds or mark_locks:
+        instance_refs = _collect_instance_provider_refs(
+            instance,
+            candidate_build_names=mark_builds or None,
+            candidate_lock_hashes=mark_locks or None,
+        )
+    else:
+        instance_refs = _ProviderReferences()
     if instance_refs is None:
         return ProviderCustodyGcReport(skipped_reason="instance_inspection_failed")
+
+    def _recheck_install_referenced(saved: Mapping[str, Any]) -> bool:
+        if _has_active_provider_leases(operator):
+            return True
+        entry_locks = _installation_lock_hashes(saved)
+        entry_builds: list[str] = []
+        provider_doc = saved.get("provider")
+        if isinstance(provider_doc, Mapping):
+            identity = provider_doc.get("identity")
+            if isinstance(identity, Mapping):
+                name = identity.get("name")
+                if isinstance(name, str) and name:
+                    entry_builds.append(name)
+        if not entry_builds and not entry_locks:
+            return True
+        fresh_refs = _collect_instance_provider_refs(
+            instance,
+            candidate_build_names=tuple(entry_builds) if entry_builds else None,
+            candidate_lock_hashes=entry_locks if entry_locks else None,
+        )
+        if fresh_refs is None:
+            return True
+        return _installation_is_referenced(saved, fresh_refs)
 
     removed_installs, kept_installs, install_bytes, removed_install_locks = (
         _sweep_instance_installations(
@@ -2211,15 +2468,31 @@ def service_gc_provider_custody(
             candidate_build_names=candidate_build_names,
             exclude_dirs=exclude_installation_dirs,
             unprepared_grace_seconds=unprepared_grace_seconds,
+            recheck_referenced=_recheck_install_referenced,
+            recheck_unprepared=lambda: _has_active_provider_leases(operator),
         )
     )
 
     for removed in removed_installs:
         forget_provider_files(operator.state_root / "provider-environments", removed / "wheels")
 
-    env_candidates: Collection[str] | None = candidate_lock_hashes
-    if candidate_lock_hashes is not None:
-        merged_locks = list(dict.fromkeys((*candidate_lock_hashes, *removed_install_locks)))
+    env_candidates: Collection[str] | None
+    if bounded_call:
+        build_locks = (
+            _locks_for_build_names(instance, candidate_build_names)
+            if candidate_build_names and candidate_lock_hashes is None
+            else ()
+        )
+        merged_locks = list(
+            dict.fromkeys(
+                (
+                    *(h.removeprefix("sha256:") for h in (candidate_lock_hashes or ())),
+                    *derived_install_locks,
+                    *build_locks,
+                    *removed_install_locks,
+                )
+            )
+        )
         env_candidates = tuple(merged_locks)
         if not env_candidates:
             return ProviderCustodyGcReport(
@@ -2227,6 +2500,8 @@ def service_gc_provider_custody(
                 kept_installations=kept_installs,
                 reclaimed_bytes=install_bytes,
             )
+    else:
+        env_candidates = None
 
     shared_instances = _resolve_shared_instances(instance, operator, extra_instances)
     if shared_instances is None:
@@ -2239,11 +2514,32 @@ def service_gc_provider_custody(
 
     shared_refs = _ProviderReferences()
     shared_refs.update(instance_refs)
+    if bounded_call and env_candidates is not None:
+        checked_locks = set(mark_locks)
+        extra_locks = tuple(
+            h for h in env_candidates if h.removeprefix("sha256:") not in checked_locks
+        )
+        if extra_locks:
+            extra_refs = _collect_instance_provider_refs(
+                instance, candidate_lock_hashes=extra_locks
+            )
+            if extra_refs is None:
+                return ProviderCustodyGcReport(
+                    removed_installations=removed_installs,
+                    kept_installations=kept_installs,
+                    reclaimed_bytes=install_bytes,
+                    skipped_reason="instance_inspection_failed",
+                )
+            shared_refs.update(extra_refs)
     primary_root = instance.root.resolve()
     for sibling in shared_instances:
         if sibling.root.resolve() == primary_root:
             continue
-        sibling_refs = _collect_instance_provider_refs(sibling)
+        sibling_refs = (
+            _collect_instance_provider_refs(sibling, candidate_lock_hashes=env_candidates)
+            if env_candidates is not None
+            else _collect_instance_provider_refs(sibling)
+        )
         if sibling_refs is None:
             return ProviderCustodyGcReport(
                 removed_installations=removed_installs,
@@ -2263,19 +2559,43 @@ def service_gc_provider_custody(
             skipped_reason="active_provider_leases",
         )
 
-    def _recheck_env_referenced(lock_hex: str, env_dirname: str) -> bool:
+    def _delete_env_if_unreferenced(
+        lock_hex: str, env_dirname: str, remove_fn: Callable[[], None]
+    ) -> bool:
+        from cruxible_core.storage import instance_membership_lock
+
         if _has_active_provider_leases(operator):
-            return True
-        fresh_shared = _resolve_shared_instances(instance, operator, extra_instances)
-        if fresh_shared is None:
-            return True
-        for inst in fresh_shared:
-            fresh_refs = _collect_instance_provider_refs(inst)
-            if fresh_refs is None:
+            return False
+        # Hold instance_membership_lock(state_root) continuously across sibling
+        # discovery, holding_accepted_head() on every discovered sibling (in
+        # deterministic canonical-root order), final bounded retention check,
+        # and rmtree so neither an existing sibling nor a newly registering
+        # sibling can race shared-environment deletion.
+        with instance_membership_lock(operator.state_root):
+            fresh_shared = _resolve_shared_instances(instance, operator, extra_instances)
+            if fresh_shared is None:
+                return False
+            ordered = sorted(fresh_shared, key=lambda inst: str(inst.root.resolve()))
+            with ExitStack() as stack:
+                for inst in ordered:
+                    head_oid = stack.enter_context(inst.holding_accepted_head())
+                    if inst.accepted_coordinate().git_oid != head_oid:
+                        return False
+                if _has_active_provider_leases(operator):
+                    return False
+                for inst in ordered:
+                    fresh_refs = _collect_instance_provider_refs(
+                        inst, candidate_lock_hashes=(lock_hex,)
+                    )
+                    if fresh_refs is None:
+                        return False
+                    if (
+                        lock_hex in fresh_refs.lock_hashes
+                        or (lock_hex, env_dirname) in fresh_refs.env_keys
+                    ):
+                        return False
+                remove_fn()
                 return True
-            if lock_hex in fresh_refs.lock_hashes or (lock_hex, env_dirname) in fresh_refs.env_keys:
-                return True
-        return False
 
     env_report = sweep_unreferenced_provider_environments(
         operator.state_root / "provider-environments",
@@ -2283,7 +2603,7 @@ def service_gc_provider_custody(
         retained_lock_hashes=shared_refs.lock_hashes,
         candidate_lock_hashes=env_candidates,
         has_active_leases=False,
-        recheck_referenced=_recheck_env_referenced,
+        delete_if_unreferenced=_delete_env_if_unreferenced,
     )
     return ProviderCustodyGcReport(
         removed_installations=removed_installs,
@@ -2319,82 +2639,360 @@ def _extract_build_gc_keys(
     return tuple(dict.fromkeys(locks)), tuple(dict.fromkeys(builds))
 
 
+def _previous_head_provider_paths(
+    instance: PlaybillInstance,
+    prev_oid: str,
+    provider_names: Collection[str],
+) -> set[str] | None:
+    """Return head build path(s) for ``provider_names`` at ``prev_oid`` in O(1), or ``None``.
+
+    Every ``provider_heads`` row persists its exact sorted head build paths in
+    ``head_paths_json`` (covering unambiguous and tied heads alike, with or without
+    ``local_env`` locks), so retained MVCC lookups perform one O(1) PK reverse seek on
+    ``_mvcc_provider_heads(provider_name, since_gen)``. If ``prev_oid`` has already been
+    evicted from retained projections, returns ``None`` without triggering an ephemeral
+    historical rebuild; startup or explicit custody GC reclaims any rare leftover.
+    """
+
+    from cruxible_core.indexes.sqlite import ProjectionEvicted
+
+    ordered_names = tuple(sorted(set(provider_names)))
+    if not ordered_names:
+        return set()
+    prev_coord = instance.coordinate_for_oid(prev_oid)
+    placeholders = ",".join("?" for _ in ordered_names)
+    found: set[str] = set()
+    bind_fn = getattr(
+        instance, "bind_retained_accepted_projection", instance.bind_accepted_projection
+    )
+    try:
+        with bind_fn(prev_coord) as projection:
+            connection = projection.typed.connection
+            mvcc_gen = getattr(connection, "mvcc_gen", None)
+            if isinstance(mvcc_gen, int):
+                for name in ordered_names:
+                    head_row = connection.execute(
+                        "SELECT head_paths_json, until_gen "
+                        "FROM main._mvcc_provider_heads "
+                        "WHERE provider_name=? AND since_gen<=? "
+                        "ORDER BY since_gen DESC LIMIT 1",
+                        (name, mvcc_gen),
+                    ).fetchone()
+                    if head_row is None:
+                        continue
+                    head_paths_json, until_gen = head_row
+                    if until_gen is not None and int(until_gen) <= mvcc_gen:
+                        continue
+                    for path in json.loads(str(head_paths_json)):
+                        found.add(str(path))
+            else:
+                for (head_paths_json,) in connection.execute(
+                    "SELECT head_paths_json FROM main.provider_heads "
+                    f"WHERE provider_name IN ({placeholders})",
+                    ordered_names,
+                ):
+                    for path in json.loads(str(head_paths_json)):
+                        found.add(str(path))
+    except ProjectionEvicted:
+        return None
+    return found
+
+
+def _last_retired_head_provider_paths(
+    instance: PlaybillInstance,
+    oid: str,
+    provider_name: str,
+) -> set[str]:
+    """Return the most recently retired head build path(s) for ``provider_name`` at ``oid`` in O(1).
+
+    Reads ``last_retired_paths_json`` from the live ``provider_heads`` row (or its
+    retained MVCC snapshot at ``oid``), which survives MVCC compaction and eviction.
+    Returns an empty set without rebuilding if ``oid`` was already evicted.
+    """
+
+    from cruxible_core.indexes.sqlite import ProjectionEvicted
+
+    coord = instance.coordinate_for_oid(oid)
+    bind_fn = getattr(
+        instance, "bind_retained_accepted_projection", instance.bind_accepted_projection
+    )
+    try:
+        with bind_fn(coord) as projection:
+            connection = projection.typed.connection
+            mvcc_gen = getattr(connection, "mvcc_gen", None)
+            if isinstance(mvcc_gen, int):
+                row = connection.execute(
+                    "SELECT last_retired_paths_json, until_gen "
+                    "FROM main._mvcc_provider_heads "
+                    "WHERE provider_name=? AND since_gen<=? "
+                    "ORDER BY since_gen DESC LIMIT 1",
+                    (provider_name, mvcc_gen),
+                ).fetchone()
+                if row is None:
+                    return set()
+                last_retired_json, until_gen = row
+                if until_gen is not None and int(until_gen) <= mvcc_gen:
+                    return set()
+                return {str(path) for path in json.loads(str(last_retired_json))}
+            row = connection.execute(
+                "SELECT last_retired_paths_json FROM main.provider_heads WHERE provider_name=?",
+                (provider_name,),
+            ).fetchone()
+            if row is None:
+                return set()
+            return {str(path) for path in json.loads(str(row[0]))}
+    except ProjectionEvicted:
+        return set()
+
+
+def _resolve_generation_parent_and_members(
+    instance: PlaybillInstance,
+    *,
+    settled_git_oid: str | None = None,
+    need_members: bool = False,
+) -> tuple[str | None, str | None, tuple[str, ...]]:
+    """Resolve ``(target_oid, prev_oid, member_paths)`` in O(1) via ``accepted_history_reader``.
+
+    Uses ``generations_by_oid``, ``accepted_generations(sequence)``, and
+    ``accepted_member_locations(sequence, member_ordinal)`` so cost is independent
+    of intervening acceptances since ``settled_git_oid``.
+    """
+
+    with instance.accepted_history_reader() as reader:
+        if settled_git_oid is not None:
+            loc = reader.generation_for_oid(settled_git_oid)
+            if loc is None:
+                # Surface any ledger error rather than silently falling back to
+                # an unrelated head parent.
+                prev_oid = instance._ledger.parent_of(settled_git_oid)  # noqa: SLF001
+                return settled_git_oid, prev_oid, ()
+            prev_oid = (
+                reader.generation(loc.parent_sequence).git_oid
+                if loc.parent_sequence is not None
+                else None
+            )
+            members = reader.generation_member_paths(loc.sequence) if need_members else ()
+            return loc.git_oid, prev_oid, members
+        if reader.sequence == 0:
+            loc = reader.generation(0)
+            return loc.git_oid, None, ()
+        loc = reader.generation(reader.sequence)
+        prev_oid = (
+            reader.generation(loc.parent_sequence).git_oid
+            if loc.parent_sequence is not None
+            else None
+        )
+        members = reader.generation_member_paths(loc.sequence) if need_members else ()
+        return loc.git_oid, prev_oid, members
+
+
 def _affected_retired_provider_keys(
     instance: PlaybillInstance,
     *,
     provider_name: str | None = None,
     moved_from_builds: Collection[str] = (),
+    settled_git_oid: str | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Find retired or moved-from builds for one settled install/move via indexed lookup."""
+    """Find the immediately superseded or moved-from build(s) for one settled install/move.
 
-    coord = instance.accepted_coordinate()
+    Strictly O(1) per install: derives candidates from ``moved_from_builds`` and the
+    immediately preceding head from the parent of ``settled_git_oid`` (or current head
+    when omitted), so an unrelated acceptance landing between install settlement and
+    GC never hides the superseded build. Full historical enumeration is reserved for
+    explicit repair via ``service_gc_provider_custody``.
+    """
+
+    coord = (
+        instance.coordinate_for_oid(settled_git_oid)
+        if settled_git_oid is not None
+        else instance.accepted_coordinate()
+    )
     paths: set[str] = {
         provider_path(build.removeprefix("Provider:")) for build in moved_from_builds if build
     }
     if provider_name:
-        with instance.bind_accepted_projection(coord) as projection:
-            connection = projection.typed.connection
-            for row in connection.execute(
-                "SELECT path FROM main.providers WHERE provider_name=? AND lifecycle!='live'",
-                (provider_name,),
-            ):
-                paths.add(str(row[0]))
+        _target_oid, prev_oid, _members = _resolve_generation_parent_and_members(
+            instance, settled_git_oid=settled_git_oid, need_members=False
+        )
+        current_head_paths = _previous_head_provider_paths(
+            instance, coord.git_oid, (provider_name,)
+        )
+        if current_head_paths is not None:
+            prev_paths: set[str] | None = (
+                _previous_head_provider_paths(instance, prev_oid, (provider_name,))
+                if prev_oid is not None
+                else set()
+            )
+            if prev_paths:
+                paths.update(p for p in prev_paths if p not in current_head_paths)
+            elif prev_paths is not None and prev_oid is not None:
+                last_retired = _last_retired_head_provider_paths(instance, prev_oid, provider_name)
+                paths.update(p for p in last_retired if p not in current_head_paths)
     return _extract_build_gc_keys(instance, coord.git_oid, paths)
 
 
 def _settlement_candidates_from_head_delta(
     instance: PlaybillInstance,
+    *,
+    settled_git_oid: str | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Derive bounded GC keys solely from the just-settled head generation's delta."""
+    """Derive O(|delta|) GC keys solely from one settled generation's delta.
 
-    history = instance.accepted_history()
-    if len(history) < 2:
-        return (), ()
-    head_gen = history[-1]
-    prev_gen = history[-2]
-    record = head_gen.record
-    if record is None or not record.members:
+    Candidates come only from:
+    - changed ``providers/`` members in the settled generation (e.g., retired builds),
+    - the immediately preceding head of each affected ``provider_name`` at the parent
+      generation (never all historical builds of that name), and
+    - provider builds previously pinned by changed ``lines/`` or ``procedures/`` members.
+    """
+
+    head_oid, prev_oid, member_paths = _resolve_generation_parent_and_members(
+        instance, settled_git_oid=settled_git_oid, need_members=True
+    )
+    if head_oid is None or prev_oid is None or not member_paths:
         return (), ()
 
     candidate_paths: set[str] = set()
+    deleted_provider_paths: set[str] = set()
+    delta_provider_paths: list[str] = []
     pinner_paths: list[str] = []
-    for member in record.members:
-        if member.path.startswith("providers/"):
-            candidate_paths.add(member.path)
-        elif member.path.startswith(("lines/", "procedures/")):
-            pinner_paths.append(member.path)
+    for member_path in member_paths:
+        if member_path.startswith("providers/"):
+            delta_provider_paths.append(member_path)
+        elif member_path.startswith(("lines/", "procedures/")):
+            pinner_paths.append(member_path)
+
+    if delta_provider_paths:
+        unique_delta_paths = tuple(dict.fromkeys(delta_provider_paths))
+        head_blobs = instance.blobs_at(head_oid, unique_delta_paths)
+        affected_names: list[str] = []
+        live_delta_paths: list[str] = []
+        for path_str in unique_delta_paths:
+            raw = head_blobs.get(path_str)
+            if raw is None:
+                deleted_provider_paths.add(path_str)
+                continue
+            parsed = parse_provider(raw, path=path_str)
+            affected_names.append(parsed.provider_name)
+            if parsed.lifecycle.state == "live":
+                live_delta_paths.append(path_str)
+            else:
+                candidate_paths.add(path_str)
+        if affected_names:
+            unique_names = tuple(dict.fromkeys(affected_names))
+            current_head_paths = _previous_head_provider_paths(instance, head_oid, unique_names)
+            if current_head_paths is not None:
+                for path_str in live_delta_paths:
+                    if path_str not in current_head_paths:
+                        candidate_paths.add(path_str)
+                prev_heads = _previous_head_provider_paths(instance, prev_oid, unique_names)
+                if prev_heads is not None:
+                    candidate_paths.update(p for p in prev_heads if p not in current_head_paths)
+                    for name in unique_names:
+                        prev_for_name = _previous_head_provider_paths(instance, prev_oid, (name,))
+                        if prev_for_name is not None and not prev_for_name:
+                            cur_for_name = _previous_head_provider_paths(
+                                instance, head_oid, (name,)
+                            )
+                            if cur_for_name:
+                                last_retired = _last_retired_head_provider_paths(
+                                    instance, prev_oid, name
+                                )
+                                candidate_paths.update(
+                                    p for p in last_retired if p not in cur_for_name
+                                )
 
     if pinner_paths:
-        prev_blobs = instance.blobs_at(prev_gen.oid, tuple(sorted(set(pinner_paths))))
-        source_identities: list[str] = []
-        for raw in prev_blobs.values():
+        # Derive previously pinned Provider build paths directly from the parent
+        # generation's changed Line/Procedure blobs (already fetched in memory):
+        # O(|changed pinners|), zero temporal provider_pinners SQL scans.
+        from cruxible_client.contracts.dependencies import dependency_pins
+        from cruxible_client.contracts.errors import CruxibleError
+        from cruxible_client.contracts.procedures.artifacts import parse_procedure
+        from cruxible_client.contracts.procedures.line_specs import parse_line_spec
+
+        prev_blobs = instance.blobs_at(prev_oid, tuple(sorted(set(pinner_paths))))
+        for path, raw in prev_blobs.items():
             if raw is None:
                 continue
-            with suppress(ValueError):
-                decoded = json.loads(raw)
-                ident = decoded.get("identity") if isinstance(decoded, Mapping) else None
-                if isinstance(ident, Mapping):
-                    kind = ident.get("kind")
-                    name = ident.get("name")
-                    if isinstance(kind, str) and isinstance(name, str):
-                        source_identities.append(f"{kind}:{name}")
-        if source_identities:
-            prev_coord = instance.coordinate_for_oid(prev_gen.oid)
-            placeholders = ",".join("?" for _ in source_identities)
-            with instance.bind_accepted_projection(prev_coord) as projection:
-                connection = projection.typed.connection
-                for row in connection.execute(
-                    "SELECT DISTINCT b.path FROM main.provider_pinners p "
-                    "JOIN main.providers b ON b.identity=p.target_identity "
-                    f"WHERE p.source_identity IN ({placeholders})",
-                    tuple(source_identities),
-                ):
-                    candidate_paths.add(str(row[0]))
+            with suppress(CruxibleError, ValueError, KeyError):
+                artifact: Any = (
+                    parse_line_spec(raw, path=path)
+                    if path.startswith("lines/")
+                    else parse_procedure(raw, path=path)
+                )
+                if artifact.lifecycle.state != "live":
+                    continue
+                for pin in dependency_pins(artifact):
+                    target = pin.target.qualified
+                    if target.startswith("Provider:"):
+                        candidate_paths.add(provider_path(target.removeprefix("Provider:")))
 
-    if not candidate_paths:
+    if not candidate_paths and not deleted_provider_paths:
         return (), ()
-    head_coord = instance.accepted_coordinate()
-    return _extract_build_gc_keys(instance, head_coord.git_oid, candidate_paths)
+    locks, builds = (
+        _extract_build_gc_keys(instance, head_oid, candidate_paths) if candidate_paths else ((), ())
+    )
+    if deleted_provider_paths:
+        prev_locks, prev_builds = _extract_build_gc_keys(instance, prev_oid, deleted_provider_paths)
+        locks = tuple(dict.fromkeys((*locks, *prev_locks)))
+        builds = tuple(dict.fromkeys((*builds, *prev_builds)))
+    return locks, builds
+
+
+def _resolve_operator_for_instance(instance: PlaybillInstance) -> ProviderRuntimeOperator | None:
+    """Resolve the shared ``ProviderRuntimeOperator`` for *instance*, if managed."""
+
+    from cruxible_core.runtime.playbill_manager import get_playbill_manager
+    from cruxible_core.server.config import get_server_state_root
+
+    manager = get_playbill_manager()
+    instance_id = instance.descriptor.instance_id
+    with manager._lock:  # noqa: SLF001
+        managed = manager._instances.get(instance_id)  # noqa: SLF001
+    if managed is instance:
+        return manager.provider_runtime_operator()
+    resolved_root = instance.root.resolve()
+    try:
+        server_root = get_server_state_root().resolve()
+    except Exception:  # pragma: no cover - defensive when state root is unconfigured
+        server_root = None
+    if server_root is not None and resolved_root.is_relative_to(server_root):
+        return manager.provider_runtime_operator()
+    parent = resolved_root.parent
+    if parent.name == "instances":
+        candidate_root = parent.parent
+        if (candidate_root / "provider-environments").exists() or (
+            candidate_root / "daemon"
+        ).is_dir():
+            return ProviderRuntimeOperator(candidate_root)
+    return None
+
+
+def gc_after_accepted_provider_delta(
+    instance: PlaybillInstance,
+    *,
+    settled_git_oid: str,
+) -> ProviderCustodyGcReport | None:
+    """Run bounded custody GC after any accepted proposal touching providers/lines/procedures.
+
+    Covers deferred proposal approval and activation (not just inline landing on
+    provider routes), deriving candidates strictly from ``settled_git_oid``'s delta.
+    """
+
+    operator = _resolve_operator_for_instance(instance)
+    if operator is None:
+        return None
+    locks, builds = _settlement_candidates_from_head_delta(
+        instance, settled_git_oid=settled_git_oid
+    )
+    if not locks and not builds:
+        return ProviderCustodyGcReport()
+    return service_gc_provider_custody(
+        instance,
+        operator=operator,
+        candidate_lock_hashes=locks,
+        candidate_build_names=builds,
+    )
 
 
 def _maybe_gc_after_install(
@@ -2404,29 +3002,44 @@ def _maybe_gc_after_install(
     current_dir: Path,
     provider_name: str | None = None,
     moved_from_builds: Collection[str] = (),
+    settled_git_oid: str | None = None,
 ) -> None:
     """Bounded custody sweep for only the builds superseded by this install or move."""
+
+    import structlog
 
     candidate_locks, candidate_builds = _affected_retired_provider_keys(
         instance,
         provider_name=provider_name,
         moved_from_builds=moved_from_builds,
+        settled_git_oid=settled_git_oid,
     )
     if not candidate_locks and not candidate_builds:
         return
-    service_gc_provider_custody(
-        instance,
-        operator=operator,
-        candidate_lock_hashes=candidate_locks,
-        candidate_build_names=candidate_builds,
-        exclude_installation_dirs=(current_dir,),
-    )
+    try:
+        service_gc_provider_custody(
+            instance,
+            operator=operator,
+            candidate_lock_hashes=candidate_locks,
+            candidate_build_names=candidate_builds,
+            exclude_installation_dirs=(current_dir,),
+        )
+    except Exception:
+        # Install registration already settled; startup or explicit GC sweeps any leftover.
+        structlog.get_logger(__name__).warning(
+            "provider_install_post_accept_gc_failed",
+            provider_name=provider_name,
+            settled_git_oid=settled_git_oid,
+            exc_info=True,
+        )
 
 
 def gc_after_provider_settlement(
     instance_id: str,
     *,
     retired_build: str | None = None,
+    moved_from_builds: Collection[str] = (),
+    settled_git_oid: str | None = None,
     candidate_lock_hashes: Collection[str] | None = None,
     candidate_installation_ids: Collection[str] | None = None,
 ) -> ProviderCustodyGcReport:
@@ -2444,14 +3057,28 @@ def gc_after_provider_settlement(
     candidate_builds: tuple[str, ...] | None = None
     if retired_build is not None:
         build_name = retired_build.removeprefix("Provider:")
-        coord = instance.accepted_coordinate()
-        locks, builds = _extract_build_gc_keys(
-            instance, coord.git_oid, (provider_path(build_name),)
-        )
+        target_oid = settled_git_oid or instance.accepted_coordinate().git_oid
+        locks, builds = _extract_build_gc_keys(instance, target_oid, (provider_path(build_name),))
         candidate_lock_hashes = locks
         candidate_builds = builds or (build_name,)
+    elif moved_from_builds:
+        target_oid = settled_git_oid or instance.accepted_coordinate().git_oid
+        moved_paths = tuple(
+            dict.fromkeys(
+                provider_path(build.removeprefix("Provider:"))
+                for build in moved_from_builds
+                if build
+            )
+        )
+        locks, builds = _extract_build_gc_keys(instance, target_oid, moved_paths)
+        candidate_lock_hashes = locks
+        candidate_builds = builds or tuple(
+            dict.fromkeys(build.removeprefix("Provider:") for build in moved_from_builds if build)
+        )
     elif candidate_lock_hashes is None and candidate_installation_ids is None:
-        locks, builds = _settlement_candidates_from_head_delta(instance)
+        locks, builds = _settlement_candidates_from_head_delta(
+            instance, settled_git_oid=settled_git_oid
+        )
         if not locks and not builds:
             return ProviderCustodyGcReport()
         candidate_lock_hashes = locks

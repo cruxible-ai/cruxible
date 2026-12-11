@@ -143,6 +143,7 @@ def _accepted_evidence_inputs_v2(
     at: AcceptedCoordinate,
     access: BodyAccessContext | None = None,
     only_logical_sources: Sequence[LogicalSourceIdentity] | None = None,
+    only_content_digests: Sequence[str] | None = None,
 ) -> tuple[EvidenceCitationIndexV2, dict[str, CaptureEnvelopeAny]]:
     """Retain only this request's exact envelopes and full digest export.
 
@@ -175,6 +176,7 @@ def _accepted_evidence_inputs_v2(
             at=at,
             access=classify,
             only_logical_sources=only_logical_sources,
+            only_content_digests=only_content_digests,
         )
 
 
@@ -442,18 +444,20 @@ def service_resolve_playbill_coverage(
     budget: CoverageCardBudget | None = None,
     scan_budget: CoverageScanBudget | None = None,
     access: BodyAccessContext | None = None,
-    only_observed_sources: bool = False,
+    only_observed_sources: bool = True,
 ) -> CoverageResultV3:
     """Resolve one batch of working-set observations against accepted state.
 
     ``access`` decides whether restricted evidence is shown (C14): only with
     ``can_read_restricted``; ``None`` is the instance read profile.
 
-    When ``only_observed_sources`` is true, the accepted citation lookup is
-    scoped via ``captures_by_logical_source`` to only the sources named in
-    ``observations`` (O(observed) instead of O(all cited Captures)), and the
-    freshness manifest is built in memory without overwriting the instance's
-    full-instance manifest file on disk.
+    When ``only_observed_sources`` is true (the default for served reads),
+    the accepted citation lookup is scoped via ``captures_by_logical_source``
+    and ``captures_by_commitment`` to only the sources and content digests
+    named in ``observations`` (O(observed) instead of O(all cited Captures)),
+    and the freshness manifest is built in memory without overwriting the
+    instance's full-instance manifest file on disk. Pass
+    ``only_observed_sources=False`` for explicit full-instance export/repair.
     """
 
     if not observations:
@@ -462,11 +466,13 @@ def service_resolve_playbill_coverage(
     coordinate = _resolve_coordinate(instance, at)
     if only_observed_sources:
         scoped_sources = tuple(dict.fromkeys(obs.source for obs in observations))
+        scoped_digests = tuple(dict.fromkeys(obs.content_digest for obs in observations))
         index, envelopes = _accepted_evidence_inputs_v2(
             instance,
             at=coordinate,
             access=access,
             only_logical_sources=scoped_sources,
+            only_content_digests=scoped_digests,
         )
     else:
         index, envelopes = _accepted_evidence_inputs_v2(

@@ -135,7 +135,9 @@ class PlaybillInstanceManager:
         git_object_format: GitObjectFormat | None = None,
     ) -> PlaybillInstance:
         managed_root, trust_path, workspaces = self._paths(instance_id)
-        with self._lock:
+        from cruxible_core.storage import instance_membership_lock
+
+        with instance_membership_lock(get_registry().state_root), self._lock:
             if managed_root.exists() or trust_path.exists():
                 instance = self.get(instance_id)
                 actual_clients = tuple(

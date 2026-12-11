@@ -37,8 +37,16 @@ PHASES = (
     "post_accept",
     "git",
 )
+LINE_RUN_PHASES = (
+    "admission",
+    "acquire",
+    "provider",
+    "terminal",
+    "journal",
+)
 
 _log = structlog.get_logger("cruxible.write_phases")
+_line_log = structlog.get_logger("cruxible.line_run_phases")
 
 
 @dataclass
@@ -51,6 +59,23 @@ class _Timer:
 
 
 _CURRENT: ContextVar[_Timer | None] = ContextVar("cruxible_write_phases", default=None)
+_LINE_CURRENT: ContextVar[_Timer | None] = ContextVar("cruxible_line_run_phases", default=None)
+
+
+def _enter_phase(timer: _Timer, name: str) -> None:
+    now = time.perf_counter_ns()
+    if timer.stack:
+        outer, since = timer.stack[-1]
+        timer.phases[outer] = timer.phases.get(outer, 0) + now - since
+    timer.stack.append((name, now))
+
+
+def _exit_phase(timer: _Timer, name: str) -> None:
+    end = time.perf_counter_ns()
+    _name, since = timer.stack.pop()
+    timer.phases[name] = timer.phases.get(name, 0) + end - since
+    if timer.stack:
+        timer.stack[-1] = (timer.stack[-1][0], end)
 
 
 @contextmanager
@@ -94,19 +119,60 @@ def phase(name: str) -> Iterator[None]:
     if timer is None:
         yield
         return
-    now = time.perf_counter_ns()
-    if timer.stack:
-        outer, since = timer.stack[-1]
-        timer.phases[outer] = timer.phases.get(outer, 0) + now - since
-    timer.stack.append((name, now))
+    _enter_phase(timer, name)
     try:
         yield
     finally:
-        end = time.perf_counter_ns()
-        _name, since = timer.stack.pop()
-        timer.phases[name] = timer.phases.get(name, 0) + end - since
-        if timer.stack:
-            timer.stack[-1] = (timer.stack[-1][0], end)
+        _exit_phase(timer, name)
+
+
+@contextmanager
+def line_run_timing(line: str, **fields: object) -> Iterator[dict[str, object]]:
+    """Time one Line run and emit a structured ``line_run_phases`` log event."""
+
+    extra: dict[str, object] = dict(fields)
+    if _LINE_CURRENT.get() is not None:
+        yield extra
+        return
+    timer = _Timer(line, time.perf_counter_ns())
+    token = _LINE_CURRENT.set(timer)
+    status = "ok"
+    try:
+        yield extra
+    except BaseException as exc:
+        status = type(exc).__name__
+        raise
+    finally:
+        _LINE_CURRENT.reset(token)
+        total = time.perf_counter_ns() - timer.started
+        claimed = sum(timer.phases.values())
+        try:
+            _line_log.info(
+                "line_run_phases",
+                line=line,
+                status=status,
+                total_ms=_ms(total),
+                **{f"{name}_ms": _ms(timer.phases.get(name, 0)) for name in LINE_RUN_PHASES},
+                other_ms=_ms(max(0, total - claimed)),
+                **extra,
+            )
+        except Exception:  # pragma: no cover - a broken log sink never fails a run
+            pass
+
+
+@contextmanager
+def line_run_phase(name: str) -> Iterator[None]:
+    """Attribute the time inside to Line run phase ``name``."""
+
+    timer = _LINE_CURRENT.get()
+    if timer is None:
+        yield
+        return
+    _enter_phase(timer, name)
+    try:
+        yield
+    finally:
+        _exit_phase(timer, name)
 
 
 def _ms(nanoseconds: int) -> float:
@@ -145,4 +211,13 @@ def timed_phase(name: str) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
     return decorate
 
 
-__all__ = ["PHASES", "operation_timing", "phase", "timed_operation", "timed_phase"]
+__all__ = [
+    "LINE_RUN_PHASES",
+    "PHASES",
+    "line_run_phase",
+    "line_run_timing",
+    "operation_timing",
+    "phase",
+    "timed_operation",
+    "timed_phase",
+]

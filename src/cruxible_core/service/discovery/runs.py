@@ -59,8 +59,8 @@ from cruxible_core.exhaust.payloads import UnavailablePayload, read_payload, rea
 from cruxible_core.exhaust.records import JournalStreamIdentityV1
 from cruxible_core.procedures.execution import (
     ProcedureRunAdmission,
-    parse_admission_payload,
     procedure_line_partition,
+    read_admission_payload,
 )
 from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.service.discovery.operational_viewer import (
@@ -126,10 +126,10 @@ def run_identity(
 ) -> tuple[str, str | None] | None:
     """A run's (Procedure, Line) from its ``admission_bound`` payload; ``None`` when it is lost."""
 
-    payload = read_payload(instance.body_store(), admission_digest, access=_ACCESS)
-    if isinstance(payload, UnavailablePayload):
+    bound = read_admission_payload(instance.body_store(), admission_digest, access=_ACCESS)
+    if isinstance(bound, UnavailablePayload):
         return None
-    admission = parse_admission_payload(payload).admission
+    admission = bound.admission
     line = admission.line_identity
     return admission.procedure_identity.qualified, None if line is None else line.qualified
 
@@ -261,12 +261,10 @@ def _admission(instance: PlaybillInstance, run_id: str) -> ProcedureRunAdmission
     )
     if not locators:
         return None
-    payload = run_payload(instance, locators[0].admission_payload_digest)
-    return (
-        None
-        if isinstance(payload, UnavailablePayload)
-        else parse_admission_payload(payload).admission
+    bound = read_admission_payload(
+        instance.body_store(), locators[0].admission_payload_digest, access=_ACCESS
     )
+    return None if isinstance(bound, UnavailablePayload) else bound.admission
 
 
 def _arming_run(
@@ -377,8 +375,10 @@ def procedure_run_card(
     assert journal is not None
     (locator,) = locators
     stream = procedure_run_stream(instance)
-    admission_payload = run_payload(instance, locator.admission_payload_digest)
-    if isinstance(admission_payload, UnavailablePayload):
+    admission = read_admission_payload(
+        instance.body_store(), locator.admission_payload_digest, access=_ACCESS
+    )
+    if isinstance(admission, UnavailablePayload):
         from cruxible_core.service.procedures.procedure_runs import (
             service_get_playbill_procedure_run,
         )
@@ -395,7 +395,6 @@ def procedure_run_card(
             started_at=started,
             terminal=state.terminal,
         )
-    admission = parse_admission_payload(admission_payload)
     bound = admission.admission
     started = parse_datetime(locator.admitted_at)
     assert started is not None
@@ -573,11 +572,12 @@ def procedure_run_evidence(
     if not locators:
         raise ProcedureRunNotFoundForRead(run_id)
     (locator,) = locators
-    admission_payload = run_payload(instance, locator.admission_payload_digest)
-    if isinstance(admission_payload, UnavailablePayload):
+    admission = read_admission_payload(
+        instance.body_store(), locator.admission_payload_digest, access=_ACCESS
+    )
+    if isinstance(admission, UnavailablePayload):
         procedure_id = "unavailable"
     else:
-        admission = parse_admission_payload(admission_payload)
         procedure_id = admission.admission.procedure_identity.qualified
 
     consumed_digests, known = run_consumed_captures(instance, run_id)
@@ -624,30 +624,53 @@ def procedure_run_evidence(
         can_read_body=True,
         can_read_restricted=True,
     )
-    # Historical single-file workspace.file reads recorded relative_path only on source_read
-    # receipts rather than inside envelope.source.coordinate; keep the fallback so older runs
-    # still surface their paths alongside newer runs that record coordinate["relative_path"].
-    source_read_paths: dict[tuple[str, str], str] = {}
+    # Historical single-file workspace.file reads recorded relative_path only on their own
+    # source_read receipt rather than inside envelope.source.coordinate (newer single-file
+    # reads and glob Captures carry coordinate relative_path directly). Resolve fallback paths
+    # lazily from each readable Capture's producing run by exact receipt_digest (after the C14
+    # withholding check) so older or reused single-file Captures keep their path across
+    # unchanged reruns and restricted glob paths never leak.
+    from cruxible_client.contracts.captures import (
+        CaptureEnvelope,
+        ProviderInvocationCaptureEvidence,
+    )
+
+    stream = procedure_run_stream(instance)
     assert journal is not None
-    for stored in journal.index.select(
-        procedure_run_stream(instance), run_id=run_id, event_kind="source_read", limit=256
-    ):
-        sr_payload = run_payload(instance, stored.record.payload_digest)
-        if not isinstance(sr_payload, Mapping):
-            continue
-        receipt = sr_payload.get("receipt")
-        if not isinstance(receipt, Mapping):
-            continue
-        sr_source = receipt.get("logical_source")
-        sr_bytes = receipt.get("bytes_digest")
-        sr_path = receipt.get("relative_path")
-        if (
-            isinstance(sr_source, str)
-            and isinstance(sr_bytes, str)
-            and isinstance(sr_path, str)
-            and sr_path
-        ):
-            source_read_paths.setdefault((sr_source, sr_bytes), sr_path)
+    path_by_receipt: dict[tuple[str, str], str | None] = {}
+
+    def _source_read_path(producing_run_id: str, receipt_digest: str) -> str | None:
+        cache_key = (producing_run_id, receipt_digest)
+        if cache_key in path_by_receipt:
+            return path_by_receipt[cache_key]
+        found: str | None = None
+        located, _held = journal.located_records(
+            stream,
+            run_id=producing_run_id,
+            locators=(f"source_read:{receipt_digest}",),
+            bodies=bodies,
+            access=service_access,
+            expand=False,
+            first_match=True,
+        )
+        for stored in located:
+            if stored.record.event_kind != "source_read":
+                continue
+            sr_payload = run_payload(instance, stored.record.payload_digest)
+            if not isinstance(sr_payload, Mapping):
+                continue
+            receipt = sr_payload.get("receipt")
+            sr_digest = sr_payload.get("receipt_digest")
+            if (
+                isinstance(receipt, Mapping)
+                and sr_digest == receipt_digest
+                and isinstance(receipt.get("relative_path"), str)
+                and receipt["relative_path"]
+            ):
+                found = str(receipt["relative_path"])
+                break
+        path_by_receipt[cache_key] = found
+        return found
 
     names = CaptureContractNames(instance, coordinate)
     rows: list[GetRunSourceCapture] = []
@@ -693,8 +716,15 @@ def procedure_run_evidence(
                 rel = raw_coord.get("relative_path") or raw_coord.get("path")
                 if isinstance(rel, str) and rel:
                     path_val = rel
-            if path_val is None and source_id is not None:
-                path_val = source_read_paths.get((source_id, envelope.commitment.digest))
+            if (
+                path_val is None
+                and isinstance(envelope, CaptureEnvelope)
+                and isinstance(envelope.production_evidence, ProviderInvocationCaptureEvidence)
+            ):
+                sr_digest = envelope.production_evidence.source_read_receipt_digest
+                producing_run_id = envelope.run_coordinate.run_id
+                if producing_run_id and sr_digest is not None:
+                    path_val = _source_read_path(producing_run_id, sr_digest)
         rows.append(
             GetRunSourceCapture(
                 capture=handle,

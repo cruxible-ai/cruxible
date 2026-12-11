@@ -72,6 +72,21 @@ uv run cruxible init
 - Do NOT include `Co-Authored-By` lines in commit messages.
 - When implementing multi-fix plans, commit each logical fix as it's completed (source + tests together). Don't defer all commits to the end — partial staging across shared files is error-prone. After all commits, prepare a review guide covering the full set.
 
+## Independent review loop cap
+
+- **Max 2 automatic review rounds.** When running independent reviews (e.g.,
+  Astra or another delegated reviewer), run at most **2 rounds** automatically
+  (R1 review → fixes → R2 re-check).
+- **Stop and surface after R2.** If R2 still returns findings, **stop before
+  launching R3** and present the remaining findings to the maintainer with a
+  concise severity-vs-complexity assessment (real bugs vs. diminishing-returns
+  edge cases or added machinery) before continuing any loop.
+- **Guard against overbuilding.** Do not add new storage schema versions,
+  sidecar persistence files, or cross-layer settlement hooks solely to close a
+  best-effort or speculative review edge case without checking with the
+  maintainer whether a simpler fallback (such as startup/repair sweep) is the
+  right design.
+
 ## Strict project-state adherence
 
 Project state is the record of what was agreed and what is done. Conversation

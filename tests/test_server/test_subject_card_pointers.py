@@ -195,7 +195,9 @@ def test_an_index_from_before_the_subject_rows_reconstructs_once(
     get_playbill_manager().clear()
     with sqlite3.connect(path) as old:
         old.execute("DROP TABLE proposal_subjects")
+        old.execute("DROP TABLE proposal_provider_refs")
         old.execute("DROP TABLE proposal_readmissions")
+        old.execute("DROP INDEX IF EXISTS proposals_by_incomplete_evaluation")
 
     assert _pending(instance_id) == [(held.proposal.proposal_id, ("status",))]
 

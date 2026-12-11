@@ -232,6 +232,7 @@ from cruxible_core.runtime.phase_timing import phase
 from cruxible_core.runtime.retention import DEFAULT_RETENTION, RetentionSettings
 from cruxible_core.startup_progress import slow_step
 from cruxible_core.storage import fsync_directory as _fsync_directory
+from cruxible_core.storage import instance_membership_lock
 from cruxible_core.storage.cas import (
     CasObjectMetadata,
     ContentAddressedBodyStore,
@@ -1241,101 +1242,122 @@ class PlaybillInstance:
                 "independent approval requires at least two active ordinary principals"
             )
         layout = StorageLayout()
-        managed_root.parent.mkdir(parents=True, exist_ok=True)
-        managed_root.mkdir(mode=0o700)
-        os.chmod(managed_root, 0o700)
-        try:
-            for relative in (
-                layout.projections,
-                layout.cas,
-                layout.exhaust,
-                layout.leases,
-            ):
-                directory = managed_root / relative
-                directory.mkdir(mode=0o700)
-                os.chmod(directory, 0o700)
+        # Synchronize sibling instance creation and descriptor publication under
+        # <state_root>/instances/<id> with shared provider environment GC.
+        membership_parent = (
+            managed_root.parent.parent
+            if managed_root.parent.name == "instances"
+            and not managed_root.parent.is_symlink()
+            and managed_root.parent.parent.is_dir()
+            and (
+                (managed_root.parent.parent / "daemon").is_dir()
+                or (managed_root.parent.parent / "provider-environments").is_dir()
+            )
+            else None
+        )
+        with (
+            instance_membership_lock(membership_parent)
+            if membership_parent is not None
+            else nullcontext()
+        ):
+            managed_root.parent.mkdir(parents=True, exist_ok=True)
+            managed_root.mkdir(mode=0o700)
+            os.chmod(managed_root, 0o700)
+            try:
+                for relative in (
+                    layout.projections,
+                    layout.cas,
+                    layout.exhaust,
+                    layout.leases,
+                ):
+                    directory = managed_root / relative
+                    directory.mkdir(mode=0o700)
+                    os.chmod(directory, 0o700)
 
-            credentials = managed_root / layout.credentials
-            daemon_material = generate_daemon_key(credentials)
-            principals = tuple(
-                sorted((daemon_material.principal, *clients), key=lambda item: item.principal_id)
-            )
-            trust_root = TrustRoot(
-                instance_id=instance_id,
-                daemon_public_key=daemon_material.principal.public_key,
-                principals=principals,
-            )
-
-            ledger = GitLedger.initialize(
-                managed_root / layout.ledger,
-                object_format=git_object_format,
-                signing_key_path=daemon_material.private_key_path,
-                allowed_signers_path=credentials / ALLOWED_SIGNERS_FILE,
-            )
-            commit_timestamp = timestamp or format_datetime(utc_now())
-            if commit_timestamp is None:
-                raise BootstrapError("failed to produce a canonical bootstrap timestamp")
-            verified = prepare_genesis(
-                ledger,
-                trust_root=trust_root,
-                approval_policy=ApprovalPolicy(
-                    mode=(
-                        "independent_approval_required"
-                        if require_independent_approval
-                        else "self_approval_allowed"
+                credentials = managed_root / layout.credentials
+                daemon_material = generate_daemon_key(credentials)
+                principals = tuple(
+                    sorted(
+                        (daemon_material.principal, *clients),
+                        key=lambda item: item.principal_id,
                     )
-                ),
-                procedure_runtime_policy=seeded_procedure_runtime_policy(),
-                timestamp=commit_timestamp,
-            )
-            descriptor = Descriptor(
-                instance_id=instance_id,
-                git_object_format=git_object_format,
-                daemon_public_key=trust_root.daemon_public_key,
-                compiler=current_compiler_coordinate(),
-                authority=initial_authority_matrix(),
-                operating_profile=operating_profile,
-                recovery_posture=recovery_posture,
-                storage=layout,
-                genesis=GenesisCoordinate(
-                    git_oid=verified.oid,
-                    bootstrap_root=verified.bootstrap_root.tagged,
-                    semantic_root=verified.semantic_root.tagged,
-                    generation_root=verified.generation_root.tagged,
-                ),
-            )
-            # Straight after genesis the base kit lands through the ordinary kit
-            # add, as the creating owner (the first active ordinary principal).
-            # The step is recorded before the descriptor makes the root openable,
-            # and the open below runs it, so an open after a process death
-            # between here and the add finishes it. Under independent approval
-            # it stops at proposed, like any kit add.
-            from cruxible_core.kits.base_kit import record_pending_base_kit
+                )
+                trust_root = TrustRoot(
+                    instance_id=instance_id,
+                    daemon_public_key=daemon_material.principal.public_key,
+                    principals=principals,
+                )
 
-            owner = next(
-                record.principal_id
-                for record in client_principals
-                if record.kind == "ordinary" and record.status == "active"
-            )
-            genesis_time = parse_datetime(commit_timestamp)
-            assert genesis_time is not None
-            if install_base_kit:
-                record_pending_base_kit(managed_root, actor_id=owner, at=genesis_time)
-            _exclusive_write(
-                managed_root / DESCRIPTOR_FILE,
-                canonical_bytes(descriptor.model_dump(mode="json")) + b"\n",
-            )
-            _fsync_directory(managed_root)
-            return cls.open(
-                managed_root,
-                trust_root=trust_root,
-                promotion_verifier=promotion_verifier,
-            )
-        except BaseException:
-            # `managed_root` was proven absent and created by this invocation.
-            # Removing this exact incomplete target cannot affect prior user data.
-            shutil.rmtree(managed_root)
-            raise
+                ledger = GitLedger.initialize(
+                    managed_root / layout.ledger,
+                    object_format=git_object_format,
+                    signing_key_path=daemon_material.private_key_path,
+                    allowed_signers_path=credentials / ALLOWED_SIGNERS_FILE,
+                )
+                commit_timestamp = timestamp or format_datetime(utc_now())
+                if commit_timestamp is None:
+                    raise BootstrapError("failed to produce a canonical bootstrap timestamp")
+                verified = prepare_genesis(
+                    ledger,
+                    trust_root=trust_root,
+                    approval_policy=ApprovalPolicy(
+                        mode=(
+                            "independent_approval_required"
+                            if require_independent_approval
+                            else "self_approval_allowed"
+                        )
+                    ),
+                    procedure_runtime_policy=seeded_procedure_runtime_policy(),
+                    timestamp=commit_timestamp,
+                )
+                descriptor = Descriptor(
+                    instance_id=instance_id,
+                    git_object_format=git_object_format,
+                    daemon_public_key=trust_root.daemon_public_key,
+                    compiler=current_compiler_coordinate(),
+                    authority=initial_authority_matrix(),
+                    operating_profile=operating_profile,
+                    recovery_posture=recovery_posture,
+                    storage=layout,
+                    genesis=GenesisCoordinate(
+                        git_oid=verified.oid,
+                        bootstrap_root=verified.bootstrap_root.tagged,
+                        semantic_root=verified.semantic_root.tagged,
+                        generation_root=verified.generation_root.tagged,
+                    ),
+                )
+                # Straight after genesis the base kit lands through the ordinary kit
+                # add, as the creating owner (the first active ordinary principal).
+                # The step is recorded before the descriptor makes the root openable,
+                # and the open below runs it, so an open after a process death
+                # between here and the add finishes it. Under independent approval
+                # it stops at proposed, like any kit add.
+                from cruxible_core.kits.base_kit import record_pending_base_kit
+
+                owner = next(
+                    record.principal_id
+                    for record in client_principals
+                    if record.kind == "ordinary" and record.status == "active"
+                )
+                genesis_time = parse_datetime(commit_timestamp)
+                assert genesis_time is not None
+                if install_base_kit:
+                    record_pending_base_kit(managed_root, actor_id=owner, at=genesis_time)
+                _exclusive_write(
+                    managed_root / DESCRIPTOR_FILE,
+                    canonical_bytes(descriptor.model_dump(mode="json")) + b"\n",
+                )
+                _fsync_directory(managed_root)
+                return cls.open(
+                    managed_root,
+                    trust_root=trust_root,
+                    promotion_verifier=promotion_verifier,
+                )
+            except BaseException:
+                # `managed_root` was proven absent and created by this invocation.
+                # Removing this exact incomplete target cannot affect prior user data.
+                shutil.rmtree(managed_root)
+                raise
 
     @classmethod
     def open(
@@ -3478,9 +3500,24 @@ class PlaybillInstance:
             _PROJECTION_POOL.reset(token)
             pool.close()
 
+    def bind_retained_accepted_projection(
+        self,
+        coordinate: AcceptedProjectionCoordinate,
+    ) -> ProjectionHandle:
+        """Bind a serving or already-retained historical projection without rebuilding.
+
+        Raises ``ProjectionEvicted`` if ``coordinate`` has already been evicted from
+        retained storage, so best-effort housekeeping never triggers an ephemeral
+        historical rebuild.
+        """
+
+        return self._bind_accepted_projection(coordinate, allow_rebuild=False)
+
     def _bind_accepted_projection(
         self,
         coordinate: AcceptedProjectionCoordinate,
+        *,
+        allow_rebuild: bool = True,
     ) -> ProjectionHandle:
         verified = self.resolve_accepted_coordinate(
             git_oid=coordinate.git_oid,
@@ -3542,6 +3579,8 @@ class PlaybillInstance:
                         raise
                     retried_trust = True
                     continue
+            if not allow_rebuild:
+                raise ProjectionEvicted("historical projection was evicted; rebuild skipped")
             # Only replay-proven coordinates reach this point. Rebuild a missing
             # historical projection (never built, or evicted past retention)
             # under its own compiler, without changing serving or rewriting the

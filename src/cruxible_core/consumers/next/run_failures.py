@@ -110,7 +110,7 @@ def _failure_code_and_cause(
 def _line_of(instance: Any, journal: Any, stream: Any, run_id: str) -> tuple[str, bool] | None:
     """The run's Line identity and whether a Trigger (directly or via Runbook) admitted it."""
 
-    from cruxible_core.procedures.execution import parse_admission_payload
+    from cruxible_core.procedures.execution import read_admission_payload
     from cruxible_core.triggers.journal import is_runbook_step_occurrence
 
     admissions = journal.select_records(
@@ -118,12 +118,11 @@ def _line_of(instance: Any, journal: Any, stream: Any, run_id: str) -> tuple[str
     )
     if not admissions:
         return None
-    payload = read_payload(
-        instance.body_store(), admissions[0].record.payload_digest, access=_ACCESS
-    )
-    if isinstance(payload, UnavailablePayload):
+    bodies = instance.body_store()
+    bound = read_admission_payload(bodies, admissions[0].record.payload_digest, access=_ACCESS)
+    if isinstance(bound, UnavailablePayload):
         return None
-    admission = parse_admission_payload(payload).admission
+    admission = bound.admission
     line = admission.line_identity
     if line is None or admission.parent_binding is not None:
         return None

@@ -279,6 +279,7 @@ def authenticate_source_rows(projection: Any, *, repository: Any) -> None:
             "provider_heads",
             "provider_control_domains",
             "provider_pinners",
+            "provider_retained_locks",
             "provider_operations",
             "runbook_lines",
             *(owner.table for owner in OWNER_CODECS),
@@ -474,9 +475,18 @@ def replace_rows(
     evidence_before = evidence_states(connection, evidence_claims)
     from cruxible_core.indexes.provider_heads import remove_provider_domains
 
-    remove_provider_domains(
-        connection, [identity for _path, identity, kind in replaced if kind == "provider"]
-    )
+    replaced_provider_identities = [
+        identity for _path, identity, kind in replaced if kind == "provider"
+    ]
+    removed_provider_names = [
+        str(row[0])
+        for row in select_in(
+            connection,
+            "SELECT DISTINCT provider_name FROM providers WHERE identity IN ({})",
+            replaced_provider_identities,
+        )
+    ]
+    remove_provider_domains(connection, replaced_provider_identities)
     incoming_claims = {row.identity for row in parsed.envelopes if row.kind == "claim"}
     incoming_claim_paths = {
         row.path: row.identity for row in parsed.envelopes if row.kind == "claim"
@@ -518,6 +528,14 @@ def replace_rows(
         [identity for _path, identity, kind in replaced if kind == "runbook"],
     )
     identities = [identity for _path, identity, _kind in replaced]
+    touched_pin_targets: set[str] = {
+        str(row[0])
+        for row in select_in(
+            connection,
+            "SELECT DISTINCT target_identity FROM provider_pinners WHERE source_identity IN ({})",
+            identities,
+        )
+    }
     for table in ("provider_pinners", "claim_type_names", "vocabulary_terms"):
         execute_in(connection, f"DELETE FROM {table} WHERE source_identity IN ({{}})", identities)
     execute_in(
@@ -548,7 +566,28 @@ def replace_rows(
     )
     from cruxible_core.indexes.provider_heads import refresh_provider_heads
 
-    refresh_provider_heads(connection, sources, historical_source=historical_provider_source)
+    if changed:
+        incoming_pinners = [
+            row.identity for row in parsed.envelopes if row.kind in {"line", "procedure"}
+        ]
+        if incoming_pinners:
+            touched_pin_targets.update(
+                str(row[0])
+                for row in select_in(
+                    connection,
+                    "SELECT DISTINCT target_identity FROM provider_pinners "
+                    "WHERE source_identity IN ({})",
+                    incoming_pinners,
+                )
+            )
+    refresh_provider_heads(
+        connection,
+        sources,
+        historical_source=historical_provider_source,
+        removed_provider_names=removed_provider_names,
+        removed_provider_identities=replaced_provider_identities,
+        touched_pin_targets=None if not changed else touched_pin_targets,
+    )
     if not changed:
         refresh_subject_keys(connection)
         refresh_claim_units(connection)

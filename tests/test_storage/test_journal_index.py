@@ -69,6 +69,7 @@ def test_selected_bytes_are_verified_not_served_from_sql(tmp_path: Path) -> None
 
 def _run_world(tmp_path: Path):  # type: ignore[no-untyped-def]
     from cruxible_client.contracts.canonical import canonical_bytes
+    from cruxible_core.exhaust.journal_index import _intern_partition, _intern_run, _intern_stream
     from cruxible_core.exhaust.records import JournalStreamIdentityV1
 
     backend = LocalJournalBackend(tmp_path)
@@ -81,20 +82,23 @@ def _run_world(tmp_path: Path):  # type: ignore[no-untyped-def]
     def record(partition: str, run_id: str, kind: str, occurrence: str | None = None) -> None:
         sequences[partition] = sequences.get(partition, 0) + 1
         with backend.index.connection() as conn:
+            stream_id = _intern_stream(conn, key)
+            part_id = _intern_partition(conn, partition)
+            run_ref = _intern_run(conn, run_id)
             conn.execute(
-                "INSERT INTO records(stream,partition_id,sequence,offset,size,digest,previous,"
-                "event_kind,run_id,occurrence_id,payload_digest,recorded_at) "
+                "INSERT INTO records(stream_id,part_id,sequence,offset,size,digest,previous,"
+                "event_kind,run_ref,occurrence_id,payload_digest,recorded_at) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
-                    key,
-                    partition,
+                    stream_id,
+                    part_id,
                     sequences[partition],
                     0,
                     0,
                     "d",
                     "p",
                     kind,
-                    run_id,
+                    run_ref,
                     occurrence,
                     "sha256:0",
                     "2026-09-01T00:00:00Z",
@@ -105,14 +109,22 @@ def _run_world(tmp_path: Path):  # type: ignore[no-untyped-def]
 
 
 def _reference_counts(conn, key: str, partition: str | None) -> tuple[int, int]:  # type: ignore[no-untyped-def]
-    where = "a.stream=? AND a.event_kind='admission_bound' AND a.run_id IS NOT NULL"
-    args: list[str] = [key]
+    from cruxible_core.exhaust.journal_index import _lookup_partition, _lookup_stream
+
+    stream_id = _lookup_stream(conn, key)
+    if stream_id is None:
+        return 0, 0
+    where = "a.stream_id=? AND a.event_kind='admission_bound' AND a.run_ref IS NOT NULL"
+    args: list[object] = [stream_id]
     if partition is not None:
-        where += " AND a.partition_id=?"
-        args.append(partition)
+        part_id = _lookup_partition(conn, partition)
+        if part_id is None:
+            return 0, 0
+        where += " AND a.part_id=?"
+        args.append(part_id)
     row = conn.execute(
         "SELECT count(*), coalesce(sum(NOT EXISTS(SELECT 1 FROM records f "
-        "WHERE f.stream=a.stream AND f.run_id=a.run_id "
+        "WHERE f.stream_id=a.stream_id AND f.run_ref=a.run_ref "
         "AND f.event_kind='attempt_finalized')),0) FROM records a WHERE " + where,
         args,
     ).fetchone()
@@ -147,11 +159,17 @@ def test_run_counts_and_open_runs_track_inserts_and_partition_rebuilds(tmp_path:
     # Replacing a partition deletes its rows: the finalization of RUN-x goes away
     # with it, so RUN-x is running again until the rebuilt rows land.
     with backend.index.connection() as conn:
-        conn.execute("DELETE FROM records WHERE partition_id='direct:x'")
+        conn.execute(
+            "DELETE FROM records WHERE part_id="
+            "(SELECT id FROM partition_names WHERE partition_id='direct:x')"
+        )
     check()
     assert backend.index.run_counts(stream) == (7, 3)
     with backend.index.connection() as conn:
-        conn.execute("DELETE FROM records WHERE partition_id='line:b'")
+        conn.execute(
+            "DELETE FROM records WHERE part_id="
+            "(SELECT id FROM partition_names WHERE partition_id='line:b')"
+        )
     check()
     assert backend.index.run_counts(stream, partition_id="line:b") == (0, 0)
 
@@ -294,7 +312,7 @@ def test_run_reads_use_bounded_index_ranges(tmp_path: Path, monkeypatch) -> None
     # empty, it visits nothing else.
     pending = next(plan for sql, plan in plans if "FROM invocation_pending p" in sql)
     assert pending[0].startswith(
-        "SEARCH p USING COVERING INDEX invocation_pending_stream (stream=?)"
+        "SEARCH p USING COVERING INDEX invocation_pending_stream (stream_id=?)"
     ), pending
     assert not any("records_stream_position" in line for line in pending), pending
     running = [plan for sql, plan in plans if "open_runs o" in sql]
@@ -443,3 +461,75 @@ def test_exact_payload_retry_probe_uses_bounded_work_at_two_history_sizes(tmp_pa
         payload = next(plan for sql, plan in plans if "payload_digest=?" in sql)
         assert any("records_payload" in line and "payload_digest=?" in line for line in payload)
     assert work[1] <= work[0] + 20, work
+
+
+def test_newest_events_seeks_directly_without_scanning_partitions(tmp_path: Path) -> None:
+    """Astra R1 P1 #4: ``newest_events`` seeks directly on ``event_newest`` in
+    O(limit) SQLite VM steps across 10 vs 300 partitions even with reverse-lexical
+    insertion order and tied boundary timestamps."""
+
+    from datetime import UTC, datetime
+    from typing import Any
+
+    work_first: list[int] = []
+    work_paged: list[int] = []
+    tied_instant = datetime(2026, 7, 1, 12, 0, 0, tzinfo=UTC)
+    for count in (10, 300):
+        backend = _backend(tmp_path, f"parts-{count}")
+        stream = _stream()
+        # Insert partitions in reverse lexical order (non-monotonic part_id vs partition_id)
+        # with identical timestamps so tie-breaking exercises lexical partition_id ordering.
+        for idx in range(count - 1, -1, -1):
+            pid = f"p-{idx:04d}"
+            head = backend.read_head(stream, pid)
+            backend.activate_writer(stream, pid, fencing_token="w", expected_head=head)
+            draft = _draft(f"item-{idx}", stream=stream, recorded_at=tied_instant).model_copy(
+                update={
+                    "partition_id": pid,
+                    "event_kind": "attempt_finalized",
+                    "run_id": f"RUN-{idx:064x}",
+                }
+            )
+            backend.append(
+                draft,
+                fencing_token="w",
+                expected_head=head,
+            )
+
+        def _measure(fn: Any) -> tuple[Any, int]:
+            steps = 0
+
+            def tick() -> int:
+                nonlocal steps
+                steps += 1
+                return 0
+
+            with backend.index.connection() as connection:
+                connection.set_progress_handler(tick, 1)
+                try:
+                    result = fn()
+                finally:
+                    connection.set_progress_handler(None, 0)
+            return result, steps
+
+        top, steps1 = _measure(
+            lambda b=backend, s=stream: b.index.newest_events(
+                s, event_kind="attempt_finalized", limit=1
+            )
+        )
+        assert len(top) == 1
+        assert top[0].partition_id == f"p-{count - 1:04d}"
+        work_first.append(steps1)
+
+        cursor = (top[0].recorded_at, top[0].partition_id, top[0].position)
+        nxt, steps2 = _measure(
+            lambda b=backend, s=stream, c=cursor: b.index.newest_events(
+                s, event_kind="attempt_finalized", limit=1, before=c
+            )
+        )
+        assert len(nxt) == 1
+        assert nxt[0].partition_id == f"p-{count - 2:04d}"
+        work_paged.append(steps2)
+
+    assert work_first[1] <= work_first[0] + 40, work_first
+    assert work_paged[1] <= work_paged[0] + 40, work_paged

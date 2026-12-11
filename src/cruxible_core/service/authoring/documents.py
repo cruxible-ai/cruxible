@@ -1010,6 +1010,7 @@ def service_activate_playbill_proposal(
     mandate_digest: str | None = None,
     handoff: SettlementHandoff | None = None,
     workspace_observation: dict[str, Any] | None = None,
+    trigger_provider_gc: bool = True,
     _same_request_observation_receipt: str | None = None,
     _same_request_id: str | None = None,
 ) -> ActivationReceipt | ProposalRecompiled:
@@ -1034,6 +1035,7 @@ def service_activate_playbill_proposal(
                 mandate_digest=mandate_digest,
                 handoff=handoff,
                 workspace_observation=workspace_observation,
+                trigger_provider_gc=trigger_provider_gc,
                 _same_request_observation_receipt=_same_request_observation_receipt,
                 _same_request_id=request_id,
                 _before_activate=before_activate,
@@ -1065,6 +1067,7 @@ def service_activate_playbill_proposal(
             activated_by=activated_by,
             mandate_digest=mandate_digest,
             workspace_observation=workspace_observation,
+            trigger_provider_gc=trigger_provider_gc,
             _same_request_observation_receipt=obs_token,
             _same_request_id=request_id,
             _before_activate=before_activate,
@@ -1082,6 +1085,7 @@ def _activate_candidate(
     mandate_digest: str | None = None,
     handoff: SettlementHandoff | None = None,
     workspace_observation: dict[str, Any] | None = None,
+    trigger_provider_gc: bool = True,
     _recompiled: bool = False,
     _same_request_observation_receipt: str | None = None,
     _same_request_id: str | None = None,
@@ -1310,6 +1314,34 @@ def _activate_candidate(
         advertisement = instance.advertise_workspace()
         # Publish accepted main and remove the closed review branch.
         instance.request_ledger_mirror()
+        if (
+            status == "accepted"
+            and trigger_provider_gc
+            and activation.accepted is not None
+            and any(
+                member.path.startswith(("providers/", "lines/", "procedures/"))
+                for member in candidate.members
+            )
+        ):
+            from cruxible_core.service.procedures.provider_installation import (
+                gc_after_accepted_provider_delta,
+            )
+
+            try:
+                gc_after_accepted_provider_delta(
+                    instance,
+                    settled_git_oid=activation.accepted.git_oid,
+                )
+            except Exception:
+                # Settlement already committed, advertised, and queued its mirror.
+                # Best-effort post-accept cleanup must never mask an accepted receipt;
+                # any leftover custody is reclaimed by startup or explicit custody GC.
+                structlog.get_logger(__name__).warning(
+                    "provider_post_accept_gc_failed",
+                    proposal_id=proposal_id,
+                    settled_git_oid=activation.accepted.git_oid,
+                    exc_info=True,
+                )
     return ActivationReceipt(
         proposal_id=proposal_id,
         activated_by=activated_by,

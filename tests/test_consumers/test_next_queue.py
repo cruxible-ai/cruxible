@@ -1839,10 +1839,13 @@ def test_source_observations_read_only_source_citations_by_index() -> None:
     for size in (100, 10_000):
         connection = sqlite3.connect(":memory:")
         connection.executescript(facts._SCHEMA)
+        commit_a = facts._pack_digest("sha256:" + "a" * 64)
+        commit_b = facts._pack_digest("sha256:" + "b" * 64)
+        source_c = facts._intern_digest(connection, "sha256:" + "c" * 64)
         connection.executemany(
             "INSERT INTO citation_commitments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
-                (f"Claim:{i}", f"citation:{i}", "sha256:" + "a" * 64, 1, None, None)
+                (i + 1, f"citation:{i}", commit_a, 1, None, None)
                 + (None, None, None, None, None, None, None, 0)
                 for i in range(size)
             ),
@@ -1850,8 +1853,8 @@ def test_source_observations_read_only_source_citations_by_index() -> None:
         connection.executemany(
             "INSERT INTO citation_commitments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
-                (f"Claim:s{i}", f"citation:s{i}", "sha256:" + "b" * 64, 1, "fixture.items")
-                + ("sha256:" + "c" * 64, 0, 1, None, None, None, "foreign", None, 0)
+                (size + i + 1, f"citation:s{i}", commit_b, 1, "fixture.items")
+                + (source_c, 0, 1, None, None, None, "foreign", None, 0)
                 for i in range(3)
             ),
         )

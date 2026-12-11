@@ -31,6 +31,9 @@ from cruxible_client.contracts.procedures.windows import (
     ObservationWindow,
 )
 from cruxible_client.contracts.projection import AcceptedCoordinate
+from cruxible_client.contracts.resolution_contract_ref import (
+    ResolutionContractReference as ResolutionContractReference,
+)
 from cruxible_client.contracts.resolution_rules import (
     PredictionObservationSelector,
     PredictionRule,
@@ -175,24 +178,6 @@ def parse_resolution_contract(content: bytes, *, path: str) -> ResolutionContrac
     if render_resolution_contract(contract) != content:
         raise FormatError("ResolutionContract bytes are not canonical")
     return contract
-
-
-class ResolutionContractReference(_ContractModel):
-    identity: ArtifactIdentity
-    artifact_digest: str
-    coordinate: AcceptedCoordinate
-
-    @field_validator("artifact_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        ArtifactDigest.from_tagged(value)
-        return value
-
-    @model_validator(mode="after")
-    def _kind(self) -> ResolutionContractReference:
-        if self.identity.kind != "ResolutionContract":
-            raise ValueError("investigation must reference a ResolutionContract")
-        return self
 
 
 class InvestigationBinding(_ContractModel):

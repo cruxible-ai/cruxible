@@ -74237,6 +74237,29 @@
                 "title": "Occurrence Path",
                 "type": "string"
               },
+              "source_read_manifest": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SourceReadManifest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "source_read_manifest_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Read Manifest Digest"
+              },
               "source_read_receipt": {
                 "anyOf": [
                   {
@@ -75082,6 +75105,96 @@
             "title": "SettleScopeGap",
             "type": "object"
           },
+          "SourceReadManifest": {
+            "additionalProperties": false,
+            "description": "Daemon receipt independently attesting one batched authorized glob read.",
+            "properties": {
+              "admission_binding_digest": {
+                "title": "Admission Binding Digest",
+                "type": "string"
+              },
+              "derived_request_digest": {
+                "title": "Derived Request Digest",
+                "type": "string"
+              },
+              "entries_digest": {
+                "title": "Entries Digest",
+                "type": "string"
+              },
+              "entry_count": {
+                "minimum": 0,
+                "title": "Entry Count",
+                "type": "integer"
+              },
+              "glob": {
+                "title": "Glob",
+                "type": "string"
+              },
+              "logical_source": {
+                "title": "Logical Source",
+                "type": "string"
+              },
+              "occurrence_path": {
+                "title": "Occurrence Path",
+                "type": "string"
+              },
+              "policy_coordinate": {
+                "$ref": "#/$defs/AcceptedCoordinate"
+              },
+              "provider_input_digest": {
+                "title": "Provider Input Digest",
+                "type": "string"
+              },
+              "read_at": {
+                "description": "Reads EVALUATION INSTANT.",
+                "format": "date-time",
+                "title": "Read At",
+                "type": "string"
+              },
+              "resolved_max_bytes": {
+                "minimum": 1,
+                "title": "Resolved Max Bytes",
+                "type": "integer"
+              },
+              "run_id": {
+                "title": "Run Id",
+                "type": "string"
+              },
+              "tag": {
+                "const": "playbill-source-read-manifest-v1",
+                "default": "playbill-source-read-manifest-v1",
+                "title": "Tag",
+                "type": "string"
+              },
+              "total_bytes": {
+                "minimum": 0,
+                "title": "Total Bytes",
+                "type": "integer"
+              },
+              "workspace_binding_digest": {
+                "title": "Workspace Binding Digest",
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id",
+              "admission_binding_digest",
+              "occurrence_path",
+              "logical_source",
+              "workspace_binding_digest",
+              "glob",
+              "entries_digest",
+              "entry_count",
+              "total_bytes",
+              "policy_coordinate",
+              "resolved_max_bytes",
+              "derived_request_digest",
+              "provider_input_digest",
+              "read_at"
+            ],
+            "title": "SourceReadManifest",
+            "type": "object"
+          },
           "SourceReadReceipt": {
             "additionalProperties": false,
             "description": "Daemon receipt independently attesting one bounded authorized file read.",
@@ -75755,6 +75868,45 @@
             "type": "string"
           }
         },
+        "source_read_manifest": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "source_read_manifest",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SourceReadManifest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "source_read_manifest_digest": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "source_read_manifest_digest",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Read Manifest Digest"
+          }
+        },
         "source_read_receipt": {
           "default": null,
           "default_json_serializable": true,
@@ -75845,6 +75997,96 @@
               "compiler_digest"
             ],
             "title": "AcceptedCoordinate",
+            "type": "object"
+          },
+          "SourceReadManifest": {
+            "additionalProperties": false,
+            "description": "Daemon receipt independently attesting one batched authorized glob read.",
+            "properties": {
+              "admission_binding_digest": {
+                "title": "Admission Binding Digest",
+                "type": "string"
+              },
+              "derived_request_digest": {
+                "title": "Derived Request Digest",
+                "type": "string"
+              },
+              "entries_digest": {
+                "title": "Entries Digest",
+                "type": "string"
+              },
+              "entry_count": {
+                "minimum": 0,
+                "title": "Entry Count",
+                "type": "integer"
+              },
+              "glob": {
+                "title": "Glob",
+                "type": "string"
+              },
+              "logical_source": {
+                "title": "Logical Source",
+                "type": "string"
+              },
+              "occurrence_path": {
+                "title": "Occurrence Path",
+                "type": "string"
+              },
+              "policy_coordinate": {
+                "$ref": "#/$defs/AcceptedCoordinate"
+              },
+              "provider_input_digest": {
+                "title": "Provider Input Digest",
+                "type": "string"
+              },
+              "read_at": {
+                "description": "Reads EVALUATION INSTANT.",
+                "format": "date-time",
+                "title": "Read At",
+                "type": "string"
+              },
+              "resolved_max_bytes": {
+                "minimum": 1,
+                "title": "Resolved Max Bytes",
+                "type": "integer"
+              },
+              "run_id": {
+                "title": "Run Id",
+                "type": "string"
+              },
+              "tag": {
+                "const": "playbill-source-read-manifest-v1",
+                "default": "playbill-source-read-manifest-v1",
+                "title": "Tag",
+                "type": "string"
+              },
+              "total_bytes": {
+                "minimum": 0,
+                "title": "Total Bytes",
+                "type": "integer"
+              },
+              "workspace_binding_digest": {
+                "title": "Workspace Binding Digest",
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id",
+              "admission_binding_digest",
+              "occurrence_path",
+              "logical_source",
+              "workspace_binding_digest",
+              "glob",
+              "entries_digest",
+              "entry_count",
+              "total_bytes",
+              "policy_coordinate",
+              "resolved_max_bytes",
+              "derived_request_digest",
+              "provider_input_digest",
+              "read_at"
+            ],
+            "title": "SourceReadManifest",
             "type": "object"
           },
           "SourceReadReceipt": {
@@ -76012,6 +76254,29 @@
           "occurrence_path": {
             "title": "Occurrence Path",
             "type": "string"
+          },
+          "source_read_manifest": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SourceReadManifest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "source_read_manifest_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Read Manifest Digest"
           },
           "source_read_receipt": {
             "anyOf": [

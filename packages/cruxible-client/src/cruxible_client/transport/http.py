@@ -685,7 +685,7 @@ class CruxibleClient:
             self.put_capture_upload_part(instance_id, session.upload_id, part, content[start:end])
         return self.complete_capture_upload_cas(instance_id, session.upload_id)
 
-    def list_sources(
+    def _list_sources_raw_json(
         self,
         instance_id: str,
         *,
@@ -700,11 +700,7 @@ class CruxibleClient:
         after: str | None = None,
         limit: int = 200,
         at: str | None = None,
-    ) -> Any:
-        """List governed SourceRegistrations (keyset-paged or O(1) id/locator seek)."""
-
-        from cruxible_client.contracts.sources import SourceListResponse
-
+    ) -> dict[str, Any]:
         params: dict[str, Any] = {"limit": limit}
         if source_class is not None:
             params["source_class"] = source_class
@@ -728,7 +724,43 @@ class CruxibleClient:
         if at is not None:
             params["at"] = at
         response = self._client.get(f"/api/v1/{instance_id}/sources", params=params)
-        return self._parse_model(response, SourceListResponse)
+        return self._parse_json(response)
+
+    def list_sources(
+        self,
+        instance_id: str,
+        *,
+        source_class: Literal["workspace", "remote", "snapshot"] | None = None,
+        include_retired: bool = False,
+        cited_only: bool = False,
+        include_unregistered_cited: bool = False,
+        source_id: str | None = None,
+        source_ids: tuple[str, ...] | list[str] | None = None,
+        root: str | None = None,
+        path: str | None = None,
+        after: str | None = None,
+        limit: int = 200,
+        at: str | None = None,
+    ) -> Any:
+        """List governed SourceRegistrations (keyset-paged or O(1) id/locator seek)."""
+
+        from cruxible_client.contracts.sources import SourceListResponse
+
+        payload = self._list_sources_raw_json(
+            instance_id,
+            source_class=source_class,
+            include_retired=include_retired,
+            cited_only=cited_only,
+            include_unregistered_cited=include_unregistered_cited,
+            source_id=source_id,
+            source_ids=source_ids,
+            root=root,
+            path=path,
+            after=after,
+            limit=limit,
+            at=at,
+        )
+        return SourceListResponse.model_validate(payload)
 
     def admit_source_capture(
         self,
@@ -1030,6 +1062,42 @@ class CruxibleClient:
         response = self._client.get(f"/api/v1/{instance_id}/head", params=params)
         return self._parse_model(response, contracts.Head)
 
+    def _orient_raw_json(
+        self,
+        instance_id: str,
+        *,
+        kind: str | None = None,
+        section: contracts.OrientSection | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+        at: contracts.AcceptedCoordinate | Mapping[str, Any] | str | None = None,
+        evaluation_time: str | None = None,
+        surface: contracts.OrientSurface = "sdk",
+        caller_tools: Sequence[str] | None = None,
+        vocabulary_at: str | None = None,
+        full_ids: bool = False,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = (
+            {"at": at} if isinstance(at, str) else dict(self._coordinate_params(at))
+        )
+        params["surface"] = surface
+        if caller_tools is not None:
+            params["caller_tools"] = list(caller_tools) or [""]
+        for name, value in (
+            ("kind", kind),
+            ("section", section),
+            ("limit", limit),
+            ("cursor", cursor),
+            ("evaluation_time", evaluation_time),
+            ("vocabulary_at", vocabulary_at),
+        ):
+            if value is not None:
+                params[name] = value
+        if full_ids:
+            params["full_ids"] = "true"
+        response = self._client.get(f"/api/v1/{instance_id}/orient", params=params)
+        return self._parse_json(response)
+
     def orient(
         self,
         instance_id: str,
@@ -1052,27 +1120,20 @@ class CruxibleClient:
         ``kind`` reads one kind in full; ``section`` pages one artifact family.
         ``vocabulary_at`` is the Git OID a vocabulary file was exported at.
         """
-        params: dict[str, Any] = (
-            {"at": at} if isinstance(at, str) else dict(self._coordinate_params(at))
+        payload = self._orient_raw_json(
+            instance_id,
+            kind=kind,
+            section=section,
+            limit=limit,
+            cursor=cursor,
+            at=at,
+            evaluation_time=evaluation_time,
+            surface=surface,
+            caller_tools=caller_tools,
+            vocabulary_at=vocabulary_at,
+            full_ids=full_ids,
         )
-        params["surface"] = surface
-        if caller_tools is not None:
-            # An empty value preserves an explicitly empty profile on a GET.
-            params["caller_tools"] = list(caller_tools) or [""]
-        for name, value in (
-            ("kind", kind),
-            ("section", section),
-            ("limit", limit),
-            ("cursor", cursor),
-            ("evaluation_time", evaluation_time),
-            ("vocabulary_at", vocabulary_at),
-        ):
-            if value is not None:
-                params[name] = value
-        if full_ids:
-            params["full_ids"] = "true"
-        response = self._client.get(f"/api/v1/{instance_id}/orient", params=params)
-        return self._parse_model(response, contracts.OrientResult)
+        return contracts.OrientResult.model_validate(payload)
 
     def list_proposals(
         self,
@@ -1846,6 +1907,19 @@ class CruxibleClient:
         )
         return self._parse_model(response, BacklinksResult)
 
+    def _get_raw_json(
+        self,
+        instance_id: str,
+        *,
+        request: _t.GetRequest,
+    ) -> dict[str, Any]:
+        response = self._client.post(
+            f"/api/v1/{instance_id}/get",
+            params={"extended": "true"},
+            json=request.model_dump(mode="json", exclude_none=True),
+        )
+        return self._parse_json(response)
+
     def get(
         self,
         instance_id: str,
@@ -1855,12 +1929,7 @@ class CruxibleClient:
         """One governed thing by any reference form, values first; see ``detail``."""
         from cruxible_client.contracts.get_reads import GetResult
 
-        response = self._client.post(
-            f"/api/v1/{instance_id}/get",
-            params={"extended": "true"},
-            json=request.model_dump(mode="json", exclude_none=True),
-        )
-        return self._parse_model(response, GetResult)
+        return GetResult.model_validate(self._get_raw_json(instance_id, request=request))
 
     def get_batch(
         self,
@@ -2152,7 +2221,7 @@ class CruxibleClient:
         )
         return self._parse_model(response, contracts.LineDispatchResult)
 
-    def run_line(
+    def _run_line_raw_json(
         self,
         instance_id: str,
         line: str,
@@ -2164,7 +2233,7 @@ class CruxibleClient:
         repeat: bool = False,
         parameters: Mapping[str, Any] | None = None,
         compact: bool = False,
-    ) -> contracts.ProcedureRunState:
+    ) -> dict[str, Any]:
         response = self._client.post(
             f"/api/v1/{instance_id}/lines/{line}/runs",
             json={
@@ -2183,7 +2252,33 @@ class CruxibleClient:
                 "evaluation_time": evaluation_time,
             },
         )
-        return self._parse_model(response, contracts.ProcedureRunState)
+        return self._parse_json(response)
+
+    def run_line(
+        self,
+        instance_id: str,
+        line: str,
+        *,
+        occurrence_id: str | None,
+        evaluation_time: str | None = None,
+        resolution_contract: contracts.ResolutionContractReference | None = None,
+        event: contracts.TriggerEventReference | None = None,
+        repeat: bool = False,
+        parameters: Mapping[str, Any] | None = None,
+        compact: bool = False,
+    ) -> contracts.ProcedureRunState:
+        payload = self._run_line_raw_json(
+            instance_id,
+            line,
+            occurrence_id=occurrence_id,
+            evaluation_time=evaluation_time,
+            resolution_contract=resolution_contract,
+            event=event,
+            repeat=repeat,
+            parameters=parameters,
+            compact=compact,
+        )
+        return contracts.ProcedureRunState.model_validate(payload)
 
     def run_runbook(self, instance_id: str, runbook: str) -> _t.RunbookRunResult:
         """Run an accepted Runbook now; the result lists every step's outcome."""
@@ -2366,7 +2461,7 @@ class CruxibleClient:
         at: contracts.AcceptedCoordinate | Mapping[str, Any] | None = None,
         budget: Mapping[str, Any] | None = None,
         scan_budget: Mapping[str, Any] | None = None,
-        only_observed_sources: bool = False,
+        only_observed_sources: bool = True,
     ) -> contracts.CoverageResult:
         """Resolve coverage for a batch of already-observed working sources.
 
@@ -2379,13 +2474,12 @@ class CruxibleClient:
         payload: dict[str, Any] = {
             "at": self._coordinate_body(at),
             "observations": [dict(item) for item in observations],
+            "only_observed_sources": bool(only_observed_sources),
         }
         if budget is not None:
             payload["budget"] = dict(budget)
         if scan_budget is not None:
             payload["scan_budget"] = dict(scan_budget)
-        if only_observed_sources:
-            payload["only_observed_sources"] = True
         response = self._client.post(
             f"/api/v1/{instance_id}/coverage/resolve",
             json=payload,

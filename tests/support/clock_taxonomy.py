@@ -609,7 +609,8 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     # evaluated against it, it records when the operator's act landed.
     ("Decommission", "decommissioned_at"): "ASSERTION TIME",
     ("InstanceDecommissionResult", "decommissioned_at"): "ASSERTION TIME",
-    # The instant the daemon actually read the workspace file it receipted.
+    # The instant the daemon actually read the workspace file(s) it receipted.
+    ("SourceReadManifest", "read_at"): "EVALUATION INSTANT",
     ("SourceReadReceipt", "read_at"): "EVALUATION INSTANT",
     ("SourceEffectiveTime", "effective_from"): "VALIDITY WINDOW",
     ("SourceEffectiveTime", "effective_until"): "VALIDITY WINDOW",

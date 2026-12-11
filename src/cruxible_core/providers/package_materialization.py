@@ -12,6 +12,7 @@ import json
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -108,6 +109,79 @@ def package_preparation_errors() -> Iterator[None]:
         raise ConfigError("Provider dependency download failed") from exc
     except OSError as exc:
         raise ConfigError("Provider installation files could not be read or written") from exc
+
+
+def _precompile_sealed_venv_bytecode(
+    target: Path,
+    *,
+    interpreter: Path,
+    backend: Any,
+    resolved: Any,
+    root_pin: Any,
+    shared_runtime_dir: Path | None,
+    timeout_seconds: float = 60.0,
+) -> None:
+    """Compile read-only checked-hash ``.pyc`` bytecode inside the staged ``.venv`` and reseal.
+
+    Runs inside private staging before publication and before ``share_provider_files`` so
+    every generated ``.pyc`` is hashed into ``execution-seal.json``, marked read-only, and
+    deduplicated across environments while child processes keep ``PYTHONDONTWRITEBYTECODE=1``.
+
+    The staged interpreter is invoked with ``-I -S`` so neither user site nor the virtual
+    environment's ``site`` / ``.pth`` / ``sitecustomize`` startup hooks can execute package
+    code before sealing.
+    """
+
+    site_packages = backend.find_site_packages(target)
+    compile_script = (
+        "import compileall, py_compile, sys; "
+        "ok = compileall.compile_dir("
+        "sys.argv[1], force=True, quiet=1, stripdir=sys.argv[1], "
+        "invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH"
+        "); "
+        "sys.exit(0 if ok else 1)"
+    )
+    subprocess.run(
+        [str(interpreter), "-I", "-S", "-c", compile_script, str(site_packages)],
+        check=True,
+        timeout=timeout_seconds,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+        },
+    )
+    for current, _subdirs, files in os.walk(site_packages, followlinks=False):
+        current_path = Path(current)
+        for name in files:
+            if not name.endswith(".pyc"):
+                continue
+            pyc = current_path / name
+            try:
+                st = pyc.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                os.chmod(pyc, stat.S_IMODE(st.st_mode) & ~0o222)
+    existing_seal = backend.parse_execution_seal(target / "execution-seal.json")
+    runtime_pin = getattr(existing_seal, "runtime", None)
+    allow_readonly_hardlinks = any(
+        (entry := target / item.path).exists()
+        and not entry.is_symlink()
+        and entry.lstat().st_nlink > 1
+        for item in existing_seal.files
+    )
+    backend.write_execution_seal(
+        target,
+        resolved,
+        root=root_pin,
+        runtime=runtime_pin,
+        shared_runtime_dir=shared_runtime_dir,
+        allow_readonly_hardlinks=allow_readonly_hardlinks,
+    )
 
 
 @dataclass(frozen=True)
@@ -789,7 +863,16 @@ def prepare_provider_package(
                             distribution=root_pin,
                         )
                     )
-                    # The builder has hashed the newly built files for its seal.
+                    _precompile_sealed_venv_bytecode(
+                        target,
+                        interpreter=builder.interpreter(target),
+                        backend=backend,
+                        resolved=resolved,
+                        root_pin=root_pin,
+                        shared_runtime_dir=shared_runtime_dir,
+                    )
+                    # The builder has hashed the newly built files (including
+                    # pre-compiled read-only .pyc files) for its seal.
                     # Only touch private staging; the cache verifies it before publication.
                     seal = json.loads((target / "execution-seal.json").read_bytes())
                     share_provider_files(
@@ -998,6 +1081,7 @@ def sweep_unreferenced_provider_environments(
     candidate_lock_hashes: Collection[str] | None = None,
     has_active_leases: bool = False,
     recheck_referenced: Callable[[str, str], bool] | None = None,
+    delete_if_unreferenced: Callable[[str, str, Callable[[], None]], bool] | None = None,
 ) -> ProviderEnvironmentGcReport:
     """Remove unreferenced environments under ``<cache_root>/raw-locks``.
 
@@ -1093,17 +1177,30 @@ def sweep_unreferenced_provider_environments(
                     kept += 1
                     has_remaining_dirs = True
                     continue
-                if recheck_referenced is not None and recheck_referenced(lock_dir.name, entry.name):
-                    kept += 1
-                    has_remaining_dirs = True
-                    continue
-                if entry.is_symlink() or not entry.is_dir():
-                    continue
-                size = directory_size_bytes(entry)
-                shutil.rmtree(entry)
-                forget_provider_files(cache_root, entry)
-                reclaimed += size
-                removed_envs.append(entry)
+
+                def _remove_entry() -> None:
+                    nonlocal reclaimed
+                    if entry.is_symlink() or not entry.is_dir():
+                        return
+                    size = directory_size_bytes(entry)
+                    shutil.rmtree(entry)
+                    forget_provider_files(cache_root, entry)
+                    reclaimed += size
+                    removed_envs.append(entry)
+
+                if delete_if_unreferenced is not None:
+                    if not delete_if_unreferenced(lock_dir.name, entry.name, _remove_entry):
+                        kept += 1
+                        has_remaining_dirs = True
+                        continue
+                else:
+                    if recheck_referenced is not None and recheck_referenced(
+                        lock_dir.name, entry.name
+                    ):
+                        kept += 1
+                        has_remaining_dirs = True
+                        continue
+                    _remove_entry()
             except OSError:
                 kept += 1
                 has_remaining_dirs = True

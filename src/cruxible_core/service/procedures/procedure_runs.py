@@ -34,6 +34,7 @@ from cruxible_client.contracts.captures import (
 from cruxible_client.contracts.claim_evidence import ClaimsDiagnostic, RunCompleteness
 from cruxible_client.contracts.dependencies import dependency_pins
 from cruxible_client.contracts.errors import (
+    CasError,
     CruxibleError,
     ExecutionError,
     ProjectionIntegrityError,
@@ -43,6 +44,7 @@ from cruxible_client.contracts.gate_outcome import (
     GateOutcome,
     gate_outcome_for_procedure_run,
 )
+from cruxible_client.contracts.line_run import LineRunRequest as LineRunRequest
 from cruxible_client.contracts.operational_reads import GetRunNode
 from cruxible_client.contracts.procedure_mandates import (
     PROCEDURE_MANDATE_CLOCK_SKEW,
@@ -195,7 +197,10 @@ from cruxible_client.contracts.triggers import (
     schedule_is_timed,
 )
 from cruxible_client.contracts.workspace_file import (
+    SourceReadManifest,
     SourceReadReceipt,
+    parse_source_read_manifest_entries,
+    source_read_manifest_digest,
     source_read_receipt_digest,
 )
 from cruxible_core.claims.closure import DEFERRED_PIN_TARGET_KINDS
@@ -283,6 +288,7 @@ from cruxible_core.procedures.terminal_dependencies import (
     TerminalItemDependencyManifest,
 )
 from cruxible_core.procedures.terminal_payloads import (
+    join_admission_bound_read,
     join_derived_source_request_read,
     join_source_capture_associations,
     join_terminal_egress_read,
@@ -301,6 +307,7 @@ from cruxible_core.providers.provider_process_leases import (
 )
 from cruxible_core.runtime.instance import PlaybillInstance, accepted_coordinate_at
 from cruxible_core.runtime.permissions import PermissionMode, get_capability_ceiling
+from cruxible_core.runtime.phase_timing import line_run_phase, line_run_timing
 from cruxible_core.runtime.request_scope import projection_request
 from cruxible_core.service.procedures.capture_observations import InstanceCaptureObservations
 from cruxible_core.service.procedures.nested_runs import ServedNestedProcedureRunner
@@ -640,71 +647,6 @@ class ProcedureRunRequest(_StrictProcedureSurfaceModel):
     @classmethod
     def _input(cls, value: object) -> CanonicalValue:
         return normalize_canonical(value)
-
-
-class LineRunRequest(_StrictProcedureSurfaceModel):
-    """One manual run of an accepted Line, now: never a Trigger's occurrence.
-
-    The run uses the Line's own inputs, budgets, authority ceiling and mandate
-    and is recorded on its history. ``event`` is the retained Capture event a
-    Line whose Procedure takes an event input runs on; one the enabled Line
-    already admitted refuses unless ``repeat`` says to run it again.
-    """
-
-    tag: Literal["playbill-line-run-request-v1"] = "playbill-line-run-request-v1"
-    resolution_contract: ResolutionContractReference | None = None
-    event: TriggerEventReference | None = None
-    repeat: bool = Field(
-        default=False,
-        description="Run on an event the enabled Line already admitted, deliberately again.",
-    )
-    compact: bool = Field(
-        default=False,
-        exclude_if=lambda value: not value,
-        description=(
-            "Return a bounded summary over HTTP (collapsing raw outcomes, egress children, "
-            "and oversized results) instead of streaming the full run receipt."
-        ),
-    )
-    line: str
-    occurrence_id: str | None = None
-    evaluation_time: datetime | None = Field(
-        default=None,
-        description=(
-            "Reads EVALUATION INSTANT. An assertion only: the occurrence's instant "
-            "is the daemon clock's, and an assertion outside the ProcedureMandate "
-            "skew bound refuses."
-        ),
-    )
-    parameters: dict[str, object] | None = Field(
-        default=None,
-        exclude_if=lambda value: value is None,
-        description=(
-            "Per-run values over the Line's parameters (checked against the Procedure's "
-            "params Contract). A run whose parameters differ from the Line's runs without "
-            "the Line's mandate: it may propose, never settle. Triggers always run on the "
-            "Line's own parameters."
-        ),
-    )
-
-    @field_validator("parameters", mode="before")
-    @classmethod
-    def _parameters(cls, value: object) -> object:
-        return None if value is None else normalize_canonical(value)
-
-    @field_validator("line")
-    @classmethod
-    def _line(cls, value: str) -> str:
-        if value.startswith("sha256:"):
-            Sha256Value.from_tagged(value)
-        else:
-            ArtifactIdentity(kind="Line", name=value.removeprefix("Line:"))
-        return value
-
-    @field_validator("evaluation_time")
-    @classmethod
-    def _evaluation_time(cls, value: datetime | None) -> datetime | None:
-        return None if value is None else ensure_utc(value)
 
 
 PROCEDURE_RUN_CONFIG_PATH = Path("daemon/procedure-runs.json")
@@ -1464,19 +1406,23 @@ def _stored_line_admission(
 ) -> ProcedureRunAdmission | _UnavailableLineAdmission | None:
     if stored.record.event_kind != "admission_bound":
         return None
-    payload = read_payload(
-        instance.body_store(),
-        stored.record.payload_digest,
-        access=BodyAccessContext(
-            principal_id="line-occurrence-registry",
-            can_read_body=True,
-        ),
+    bodies = instance.body_store()
+    access = BodyAccessContext(
+        principal_id="line-occurrence-registry",
+        can_read_body=True,
     )
+    payload = read_payload(
+        bodies,
+        stored.record.payload_digest,
+        access=access,
+    )
+    if not isinstance(payload, UnavailablePayload):
+        payload = join_admission_bound_read(payload, bodies, access=access)
     if isinstance(payload, UnavailablePayload):
         return _UnavailableLineAdmission(stored)
     if not isinstance(payload, dict):
         return None
-    admission = parse_admission_payload(payload).admission
+    admission = parse_admission_payload(payload, bodies=bodies, access=access).admission
     # A nested child's admission is its parent's run, never a Line occurrence's.
     if admission.invocation_origin != "line" or admission.parent_binding is not None:
         return None
@@ -2557,21 +2503,21 @@ def _provider_admission_terminal(
 
 def _source_observation_rows(
     derived: Sequence[ProcedureDerivedSourceRequest],
-    reads: Sequence[SourceReadReceipt],
+    reads: Sequence[SourceReadReceipt | SourceReadManifest],
     associations: Sequence[ProcedureSourceCaptureAssociation],
     completed_inputs: Mapping[str, str],
 ) -> list[
     tuple[
         ProcedureDerivedSourceRequest | None,
-        SourceReadReceipt | None,
+        SourceReadReceipt | SourceReadManifest | None,
         ProcedureSourceCaptureAssociation | None,
     ]
 ]:
     """One occurrence's observations: each Capture with the read and request behind it.
 
-    An occurrence derives one Source request (and one read) per file it read: a
-    glob read (D-R41) has one per member, matched to a Capture by the input its
-    invocation consumed. An occurrence that bound no Capture shows each read.
+    An occurrence derives one Source request (and one read) per file or per
+    batched glob it read, matched to a Capture by the input its invocation
+    consumed. An occurrence that bound no Capture shows each read.
 
     Both joins are index lookups, built once per occurrence rather than
     rescanned per member: a glob with N matches stays linear in N instead of
@@ -2581,19 +2527,23 @@ def _source_observation_rows(
     by_request_digest: dict[str, ProcedureDerivedSourceRequest] = {}
     for one_derived in derived:
         by_request_digest.setdefault(one_derived.request_digest, one_derived)
-    by_provider_input: dict[str, SourceReadReceipt] = {}
+    by_provider_input: dict[str, SourceReadReceipt | SourceReadManifest] = {}
     if len(reads) > 1:
         for one_read in reads:
             by_provider_input.setdefault(one_read.provider_input_digest, one_read)
 
-    def request_for(read: SourceReadReceipt | None) -> ProcedureDerivedSourceRequest | None:
+    def request_for(
+        read: SourceReadReceipt | SourceReadManifest | None,
+    ) -> ProcedureDerivedSourceRequest | None:
         if read is not None:
             found = by_request_digest.get(read.derived_request_digest)
             if found is not None:
                 return found
         return derived[0] if derived else None
 
-    def read_for(association: ProcedureSourceCaptureAssociation) -> SourceReadReceipt | None:
+    def read_for(
+        association: ProcedureSourceCaptureAssociation,
+    ) -> SourceReadReceipt | SourceReadManifest | None:
         if len(reads) <= 1:
             return reads[0] if reads else None
         consumed = completed_inputs.get(association.invocation_receipt_digest)
@@ -2667,7 +2617,7 @@ def _state_from_records(
     # Per occurrence, each Source request it derived and each read, in journal
     # order: a glob read (D-R41) derives and reads one per matched file.
     derived_source_requests: dict[str, list[ProcedureDerivedSourceRequest]] = {}
-    source_reads: dict[str, list[SourceReadReceipt]] = {}
+    source_reads: dict[str, list[SourceReadReceipt | SourceReadManifest]] = {}
     #: Each occurrence path's derived request digests seen so far: backs the
     #: duplicate check and the provider-start validation without rescanning
     #: ``derived_source_requests[path]``, which grows with a glob's members.
@@ -2693,7 +2643,9 @@ def _state_from_records(
     nodes: list[GetRunNode] = []
     for stored in records:
         payload = read_payload(bodies, stored.record.payload_digest, access=access)
-        if stored.record.event_kind == "terminal_egress":
+        if stored.record.event_kind == "admission_bound":
+            payload = join_admission_bound_read(payload, bodies, access=access)
+        elif stored.record.event_kind == "terminal_egress":
             payload = join_terminal_egress_read(payload, bodies, access=access)
         elif stored.record.event_kind == "source_request_derived":
             payload = join_derived_source_request_read(payload, bodies, access=access)
@@ -2730,7 +2682,7 @@ def _state_from_records(
             terminal_egress[folded.node_id] = folded
         if stored.record.event_kind == "admission_bound":
             admission_count += 1
-            bound = parse_admission_payload(payload)
+            bound = parse_admission_payload(payload, bodies=bodies, access=access)
             admission = bound.admission
             admission_material_manifest = bound.admission_material_manifest
             admission_material_manifest_digest = bound.admission_material_manifest_digest
@@ -2781,40 +2733,96 @@ def _state_from_records(
                 run_value_digest("provider-input", derived.request)
             )
         if stored.record.event_kind == "source_read" and isinstance(payload, dict):
-            try:
-                read_receipt = SourceReadReceipt.model_validate(payload.get("receipt"))
-            except (ValidationError, TypeError, ValueError) as exc:
-                raise ProcedureRunRecoveryRequired(
-                    f"{ProcedureRunRecoveryRequired.code}: Source read receipt is invalid"
-                ) from exc
-            path_read_digests = source_read_digests.setdefault(read_receipt.occurrence_path, set())
-            if (
-                read_receipt.run_id != run_id
-                or read_receipt.admission_binding_digest != stored.record.admission_binding_digest
-                or payload.get("receipt_digest") != source_read_receipt_digest(read_receipt)
-                or read_receipt.derived_request_digest in path_read_digests
-            ):
-                raise ProcedureRunRecoveryRequired(
-                    f"{ProcedureRunRecoveryRequired.code}: Source read receipt does not bind "
-                    "this run exactly"
+            if "manifest" in payload:
+                try:
+                    read_manifest = SourceReadManifest.model_validate(payload.get("manifest"))
+                except (ValidationError, TypeError, ValueError) as exc:
+                    raise ProcedureRunRecoveryRequired(
+                        f"{ProcedureRunRecoveryRequired.code}: Source read manifest is invalid"
+                    ) from exc
+                path_read_digests = source_read_digests.setdefault(
+                    read_manifest.occurrence_path, set()
                 )
-            # A governed workspace read hands the Provider the bytes the
-            # daemon really read, not the request that named them. The read
-            # receipt is what binds the two, so the reconstruction requires
-            # that binding before it accepts the substitution -- checked here,
-            # once per read, rather than rescanned per invocation start.
-            if read_receipt.derived_request_digest not in derived_request_digests.get(
-                read_receipt.occurrence_path, ()
-            ):
-                raise ProcedureRunRecoveryRequired(
-                    f"{ProcedureRunRecoveryRequired.code}: Source read receipt names "
-                    "another derived request"
+                if (
+                    read_manifest.run_id != run_id
+                    or read_manifest.admission_binding_digest
+                    != stored.record.admission_binding_digest
+                    or payload.get("manifest_digest") != source_read_manifest_digest(read_manifest)
+                    or read_manifest.derived_request_digest in path_read_digests
+                ):
+                    raise ProcedureRunRecoveryRequired(
+                        f"{ProcedureRunRecoveryRequired.code}: Source read manifest does not bind "
+                        "this run exactly"
+                    )
+                if read_manifest.derived_request_digest not in derived_request_digests.get(
+                    read_manifest.occurrence_path, ()
+                ):
+                    raise ProcedureRunRecoveryRequired(
+                        f"{ProcedureRunRecoveryRequired.code}: Source read manifest names "
+                        "another derived request"
+                    )
+                try:
+                    entries_raw = bodies.read(read_manifest.entries_digest, access=access)
+                    parsed_entries = parse_source_read_manifest_entries(entries_raw)
+                except (CasError, OSError):
+                    return _unavailable_run_state(stored, admission=admission)
+                except (ValidationError, ValueError) as exc:
+                    raise ProcedureRunRecoveryRequired(
+                        f"{ProcedureRunRecoveryRequired.code}: Source read manifest entries "
+                        "are invalid"
+                    ) from exc
+                if (
+                    len(parsed_entries.entries) != read_manifest.entry_count
+                    or sum(item.byte_length for item in parsed_entries.entries)
+                    != read_manifest.total_bytes
+                ):
+                    raise ProcedureRunRecoveryRequired(
+                        f"{ProcedureRunRecoveryRequired.code}: Source read manifest summary "
+                        "disagrees with its entries"
+                    )
+                source_reads.setdefault(read_manifest.occurrence_path, []).append(read_manifest)
+                path_read_digests.add(read_manifest.derived_request_digest)
+                expected_provider_inputs.setdefault(read_manifest.occurrence_path, set()).add(
+                    read_manifest.provider_input_digest
                 )
-            source_reads.setdefault(read_receipt.occurrence_path, []).append(read_receipt)
-            path_read_digests.add(read_receipt.derived_request_digest)
-            expected_provider_inputs.setdefault(read_receipt.occurrence_path, set()).add(
-                read_receipt.provider_input_digest
-            )
+            else:
+                try:
+                    read_receipt = SourceReadReceipt.model_validate(payload.get("receipt"))
+                except (ValidationError, TypeError, ValueError) as exc:
+                    raise ProcedureRunRecoveryRequired(
+                        f"{ProcedureRunRecoveryRequired.code}: Source read receipt is invalid"
+                    ) from exc
+                path_read_digests = source_read_digests.setdefault(
+                    read_receipt.occurrence_path, set()
+                )
+                if (
+                    read_receipt.run_id != run_id
+                    or read_receipt.admission_binding_digest
+                    != stored.record.admission_binding_digest
+                    or payload.get("receipt_digest") != source_read_receipt_digest(read_receipt)
+                    or read_receipt.derived_request_digest in path_read_digests
+                ):
+                    raise ProcedureRunRecoveryRequired(
+                        f"{ProcedureRunRecoveryRequired.code}: Source read receipt does not bind "
+                        "this run exactly"
+                    )
+                # A governed workspace read hands the Provider the bytes the
+                # daemon really read, not the request that named them. The read
+                # receipt is what binds the two, so the reconstruction requires
+                # that binding before it accepts the substitution -- checked here,
+                # once per read, rather than rescanned per invocation start.
+                if read_receipt.derived_request_digest not in derived_request_digests.get(
+                    read_receipt.occurrence_path, ()
+                ):
+                    raise ProcedureRunRecoveryRequired(
+                        f"{ProcedureRunRecoveryRequired.code}: Source read receipt names "
+                        "another derived request"
+                    )
+                source_reads.setdefault(read_receipt.occurrence_path, []).append(read_receipt)
+                path_read_digests.add(read_receipt.derived_request_digest)
+                expected_provider_inputs.setdefault(read_receipt.occurrence_path, set()).add(
+                    read_receipt.provider_input_digest
+                )
         if stored.record.event_kind == "provider_invocation_started":
             try:
                 started = ProviderInvocationStarted.model_validate(payload)
@@ -3220,9 +3228,17 @@ def _state_from_records(
                 else f"{derived.input_name}.{association.field}"
             ),
             field=None if association is None else association.field,
-            source_read_receipt=receipt,
+            source_read_receipt=(receipt if isinstance(receipt, SourceReadReceipt) else None),
             source_read_receipt_digest=(
-                None if receipt is None else source_read_receipt_digest(receipt)
+                source_read_receipt_digest(receipt)
+                if isinstance(receipt, SourceReadReceipt)
+                else None
+            ),
+            source_read_manifest=(receipt if isinstance(receipt, SourceReadManifest) else None),
+            source_read_manifest_digest=(
+                source_read_manifest_digest(receipt)
+                if isinstance(receipt, SourceReadManifest)
+                else None
             ),
             invocation_receipt_digest=(
                 None if association is None else association.invocation_receipt_digest
@@ -4554,25 +4570,30 @@ def service_run_playbill_line(
         )
     from cruxible_core.procedures.line_admission import line_admission_guard
 
-    with line_admission_guard(instance.root, _line_reference_digest(path_identity_digest)):
-        return _run_playbill_line(
-            instance,
-            path_identity_digest=path_identity_digest,
-            request=request,
-            actor_context=actor_context,
-            caller_rung=caller_rung,
-            provider_runtime_operator=provider_runtime_operator,
-            workspace_file_reader=workspace_file_reader,
-            daemon_clock=daemon_clock,
-            evaluation_instant_skew=evaluation_instant_skew,
-            occurrence_basis_time=occurrence_basis_time,
-            expected_line_artifact_digest=expected_line_artifact_digest,
-            expected_trigger_artifact_digest=expected_trigger_artifact_digest,
-            expected_trigger_pins=expected_trigger_pins,
-            trigger_fire=trigger_fire,
-            runbook_step=runbook_step,
-            allow_backfill=allow_backfill,
-        )
+    with line_run_timing(line=path_identity_digest) as timing_fields:
+        with line_admission_guard(instance.root, _line_reference_digest(path_identity_digest)):
+            state = _run_playbill_line(
+                instance,
+                path_identity_digest=path_identity_digest,
+                request=request,
+                actor_context=actor_context,
+                caller_rung=caller_rung,
+                provider_runtime_operator=provider_runtime_operator,
+                workspace_file_reader=workspace_file_reader,
+                daemon_clock=daemon_clock,
+                evaluation_instant_skew=evaluation_instant_skew,
+                occurrence_basis_time=occurrence_basis_time,
+                expected_line_artifact_digest=expected_line_artifact_digest,
+                expected_trigger_artifact_digest=expected_trigger_artifact_digest,
+                expected_trigger_pins=expected_trigger_pins,
+                trigger_fire=trigger_fire,
+                runbook_step=runbook_step,
+                allow_backfill=allow_backfill,
+            )
+            if state.run_id is not None:
+                timing_fields["run_id"] = state.run_id
+            timing_fields["run_status"] = state.status
+            return state
 
 
 def _run_playbill_line(
@@ -4611,6 +4632,63 @@ def _run_playbill_line(
     """
 
     clock = daemon_clock or SystemProcedureClock()
+    import sys as _sys
+
+    admission_phase = line_run_phase("admission")
+    admission_phase.__enter__()
+    admission_open = True
+
+    def _close_admission() -> None:
+        nonlocal admission_open
+        if admission_open:
+            admission_open = False
+            admission_phase.__exit__(None, None, None)
+
+    try:
+        return _run_playbill_line_body(
+            instance,
+            path_identity_digest=path_identity_digest,
+            request=request,
+            actor_context=actor_context,
+            caller_rung=caller_rung,
+            provider_runtime_operator=provider_runtime_operator,
+            workspace_file_reader=workspace_file_reader,
+            clock=clock,
+            evaluation_instant_skew=evaluation_instant_skew,
+            occurrence_basis_time=occurrence_basis_time,
+            expected_line_artifact_digest=expected_line_artifact_digest,
+            expected_trigger_artifact_digest=expected_trigger_artifact_digest,
+            expected_trigger_pins=expected_trigger_pins,
+            trigger_fire=trigger_fire,
+            runbook_step=runbook_step,
+            allow_backfill=allow_backfill,
+            end_admission=_close_admission,
+        )
+    finally:
+        if admission_open:
+            admission_phase.__exit__(*_sys.exc_info())
+
+
+def _run_playbill_line_body(
+    instance: PlaybillInstance,
+    *,
+    path_identity_digest: str,
+    request: LineRunRequest,
+    actor_context: GovernedActorContext,
+    caller_rung: int,
+    provider_runtime_operator: ProviderRuntimeOperatorProtocol | None,
+    workspace_file_reader: WorkspaceFileReader | None,
+    clock: ProcedureClockProtocol,
+    evaluation_instant_skew: timedelta | None,
+    occurrence_basis_time: datetime | None,
+    expected_line_artifact_digest: str | None,
+    expected_trigger_artifact_digest: str | None,
+    expected_trigger_pins: dict[str, str] | None,
+    trigger_fire: TriggerFire | None,
+    runbook_step: RunbookStepOccurrence | None,
+    allow_backfill: bool,
+    end_admission: Callable[[], None],
+) -> ProcedureRunStateV2:
     evaluation_time = ensure_utc(clock.now())
     asserted = request.evaluation_time
     skew = (
@@ -5551,6 +5629,7 @@ def _run_playbill_line(
             )
         )
         try:
+            end_admission()
             result = service_execute_direct_procedure(
                 prepared,
                 accepted,
@@ -5697,10 +5776,12 @@ def load_playbill_procedure_run_grain(
         if kind not in {"admission_bound", "node_fired", "branch_evaluated", "attempt_finalized"}:
             continue
         payload = read_payload(bodies, stored.record.payload_digest, access=access)
+        if kind == "admission_bound":
+            payload = join_admission_bound_read(payload, bodies, access=access)
         if not isinstance(payload, dict):
             continue
         if kind == "admission_bound":
-            admission = parse_admission_payload(payload).admission
+            admission = parse_admission_payload(payload, bodies=bodies, access=access).admission
         elif kind == "node_fired":
             node_id = payload.get("node_id")
             verdict = payload.get("verdict")
@@ -5809,11 +5890,13 @@ def service_recover_provider_invocations(
         completed: dict[str, ProviderInvocationCompleted] = {}
         for stored in records:
             payload = read_payload(bodies, stored.record.payload_digest, access=access)
+            if stored.record.event_kind == "admission_bound":
+                payload = join_admission_bound_read(payload, bodies, access=access)
             if isinstance(payload, UnavailablePayload):
                 admission = None
                 break
             if stored.record.event_kind == "admission_bound" and isinstance(payload, dict):
-                bound = parse_admission_payload(payload)
+                bound = parse_admission_payload(payload, bodies=bodies, access=access)
                 admission = bound.admission
                 plan = bound.acquisition_plan
             elif stored.record.event_kind == "provider_invocation_started":

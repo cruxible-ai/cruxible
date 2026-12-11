@@ -1013,11 +1013,17 @@ def _with_changes(
     withheld = summary.withheld is not None
     evidence = instance.proposal_evidence()
     operation = None if withheld else evidence.item_reason_operation(admission)
+    loaded_reasons = (
+        {}
+        if operation is None
+        else evidence.read_item_reasons(
+            operation,
+            [str(row["path"]) for row in rows if "path" in row],
+        )
+    )
 
     def reason(path: str) -> str | None:
-        if operation is None:
-            return None
-        record = evidence.read_item_reason(operation, path)
+        record = loaded_reasons.get(path)
         return None if record is None else record.reason
 
     cited = CitedText(

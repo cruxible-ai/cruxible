@@ -79,6 +79,18 @@ CREATE INDEX captures_by_commitment ON captures(evidence_commitment_digest,captu
 CREATE INDEX captures_by_observed_content ON captures(observed_content_digest,capture_digest);
 CREATE INDEX captures_by_logical_source ON captures(logical_source_id,capture_digest);
 CREATE INDEX captures_by_source_ref ON captures(source_ref_key,capture_digest);
+CREATE TABLE claim_cited_captures (
+ capture_digest TEXT PRIMARY KEY,
+ logical_source_id TEXT,
+ evidence_commitment_digest TEXT NOT NULL,
+ commitment_digest_kind TEXT NOT NULL
+) STRICT;
+CREATE INDEX claim_cited_captures_by_logical_source
+ ON claim_cited_captures(logical_source_id,capture_digest);
+CREATE INDEX claim_cited_captures_by_commitment
+ ON claim_cited_captures(evidence_commitment_digest,capture_digest);
+CREATE INDEX claim_cited_captures_exact_bytes
+ ON claim_cited_captures(capture_digest) WHERE commitment_digest_kind='exact_bytes';
 CREATE TABLE capture_count (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), amount INTEGER NOT NULL CHECK(amount>0)
 ) STRICT;
@@ -106,6 +118,15 @@ CREATE TABLE citation_group_members (
 CREATE INDEX citation_groups_by_use ON citation_group_members
  (claim_identity,citation_id,group_kind,group_key);
 """
+
+
+def _capture_logical_source_id(envelope: CaptureEnvelopeAny) -> str | None:
+    source = envelope.source
+    if isinstance(source, ExternalSourceReference):
+        return source.source_identity
+    if isinstance(source, LedgerSourceReference):
+        return source.address.artifact_path
+    return None
 
 
 def _insert_capture(
@@ -172,9 +193,7 @@ def _insert_capture(
             None
             if envelope.commitment.byte_length is None
             else str(envelope.commitment.byte_length),
-            external.source_identity
-            if external
-            else (ledger.address.artifact_path if ledger else None),
+            _capture_logical_source_id(envelope),
             key,
             envelope.producer.qualified,
             observed_us,
@@ -186,6 +205,22 @@ def _insert_capture(
         ),
     )
     return envelope
+
+
+def _prune_claim_cited_captures(connection: sqlite3.Connection, captures: Iterable[str]) -> None:
+    """Drop Capture digests from ``claim_cited_captures`` once no Claim cites them."""
+
+    unique = sorted(set(captures))
+    if not unique:
+        return
+    execute_in(
+        connection,
+        "DELETE FROM claim_cited_captures WHERE capture_digest IN ({}) "
+        "AND NOT EXISTS (SELECT 1 FROM citation_uses u "
+        "WHERE u.capture_digest=claim_cited_captures.capture_digest "
+        "AND u.owner_kind='Claim')",
+        unique,
+    )
 
 
 def _cleanup_captures(connection: sqlite3.Connection, captures: Iterable[str]) -> None:
@@ -221,9 +256,10 @@ def remove_owner_citations(
     connection.execute("SAVEPOINT remove_citations")
     try:
         captures: list[str] = []
+        claim_captures: list[str] = []
         for kind, keys in selected.items():
-            captures.extend(
-                r[0]
+            found = [
+                str(r[0])
                 for r in select_in(
                     connection,
                     "SELECT capture_digest FROM citation_uses "
@@ -231,13 +267,17 @@ def remove_owner_citations(
                     keys,
                     prefix=(kind,),
                 )
-            )
+            ]
+            captures.extend(found)
+            if kind == "Claim":
+                claim_captures.extend(found)
             execute_in(
                 connection,
                 "DELETE FROM citation_uses WHERE owner_kind=? AND owner_key IN ({})",
                 keys,
                 prefix=(kind,),
             )
+        _prune_claim_cited_captures(connection, claim_captures)
         execute_in(
             connection,
             "DELETE FROM citation_group_members WHERE claim_identity IN ({})",
@@ -311,10 +351,17 @@ def populate_citations(
         owned = [identity for identity, _claim in claims]
         uses: list[tuple[object, ...]] = []
         members: list[tuple[object, ...]] = []
+        added_claim_captures: dict[str, tuple[str | None, str, str]] = {}
         for identity, claim in claims:
             for reference in claim_citation_references(claim):
                 digest = reference.capture_digest
                 envelope = insert_capture(digest)
+                if digest not in added_claim_captures:
+                    added_claim_captures[digest] = (
+                        _capture_logical_source_id(envelope),
+                        envelope.commitment.digest,
+                        envelope.commitment.digest_kind,
+                    )
                 uses.append(
                     (
                         "Claim",
@@ -356,7 +403,19 @@ def populate_citations(
             owners=owned,
             key_columns=("group_kind", "group_key", "claim_identity", "citation_id"),
         )
-        _cleanup_captures(connection, [row[3] for row in removed])
+        if added_claim_captures:
+            connection.executemany(
+                "INSERT OR IGNORE INTO claim_cited_captures VALUES (?,?,?,?)",
+                [
+                    (digest, logical_id, commitment_digest, digest_kind)
+                    for digest, (logical_id, commitment_digest, digest_kind) in sorted(
+                        added_claim_captures.items()
+                    )
+                ],
+            )
+        removed_digests = [str(row[3]) for row in removed]
+        _prune_claim_cited_captures(connection, removed_digests)
+        _cleanup_captures(connection, removed_digests)
         connection.execute("RELEASE populate_citations")
     except BaseException:
         connection.execute("ROLLBACK TO populate_citations")
@@ -427,14 +486,22 @@ class CitationReader:
         *,
         lifecycle: Literal["live", "retired"] | None = None,
     ) -> tuple[dict[str, object], ...]:
-        """Return selected owner metadata without rereading immutable source bodies."""
+        """Return selected owner metadata without rereading immutable source bodies.
+
+        Drives the lookup from ``claim_cited_captures`` (live-only MVCC index on
+        ``logical_source_id``) so attestation-only Captures on the observed source
+        are never scanned.
+        """
         return self._rows(
             "SELECT u.*,c.path,c.artifact_digest,c.lifecycle,p.evidence_commitment_digest,"
             "p.commitment_byte_length_decimal,s.source_identity,s.coordinate_type,s.selector_type "
-            "FROM captures p "
-            "JOIN source_references s USING(source_ref_key) "
-            "JOIN citation_uses u USING(capture_digest) JOIN claims c ON c.identity=u.owner_key "
-            "WHERE p.logical_source_id=? AND s.kind='external' AND u.owner_kind='Claim' "
+            "FROM claim_cited_captures cc INDEXED BY claim_cited_captures_by_logical_source "
+            "CROSS JOIN captures p ON p.capture_digest=cc.capture_digest "
+            "CROSS JOIN source_references s ON s.source_ref_key=p.source_ref_key "
+            "CROSS JOIN citation_uses u INDEXED BY citations_by_capture "
+            "ON u.capture_digest=cc.capture_digest "
+            "CROSS JOIN claims c ON c.identity=u.owner_key "
+            "WHERE cc.logical_source_id=? AND s.kind='external' AND u.owner_kind='Claim' "
             + ("AND c.lifecycle=? " if lifecycle is not None else "")
             + "ORDER BY c.path,u.use_key",
             (source_id,) if lifecycle is None else (source_id, lifecycle),

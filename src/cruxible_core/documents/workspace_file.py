@@ -29,6 +29,7 @@ from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.temporal import ensure_utc
 from cruxible_client.contracts.workspace_file import (
     MAX_WORKSPACE_GLOB_FILES,
+    ExecutedWorkspaceFileGlobRequestV1,
     ExecutedWorkspaceFileSourceRequestV2,
     SourceReadReceipt,
     WorkspaceFileGlobRequestV1,
@@ -269,6 +270,20 @@ class WorkspaceFileReader:
 
         root = self._resolve_root(request.workspace)
         return ExecutedWorkspaceFileSourceRequestV2.executing(
+            request,
+            workspace=root.name,
+            binding_digest=workspace_binding_digest(
+                instance_id=self.instance_id, canonical_root=root
+            ),
+        )
+
+    def resolve_glob(
+        self, request: WorkspaceFileGlobRequestV1
+    ) -> ExecutedWorkspaceFileGlobRequestV1:
+        """Resolve an authored glob request's workspace to the root the daemon will read."""
+
+        root = self._resolve_root(request.workspace)
+        return ExecutedWorkspaceFileGlobRequestV1.executing(
             request,
             workspace=root.name,
             binding_digest=workspace_binding_digest(

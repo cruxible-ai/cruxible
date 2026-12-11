@@ -25,8 +25,12 @@ OBSERVED = "Claim:CLM-observed"
 def _hub(size: int) -> sqlite3.Connection:
     connection = sqlite3.connect(":memory:")
     connection.executescript(facts._SCHEMA)
+    connection.execute("INSERT INTO intern_slots(id,slot) VALUES (1,'x')")
+    connection.execute(
+        "INSERT INTO intern_digests(id,digest) VALUES (1,?)", (facts._pack_digest("x"),)
+    )
     columns = [
-        str(row[1])
+        (str(row[1]), str(row[2]))
         for row in connection.execute("PRAGMA table_info(claim_facts)")
         if row[3] and row[1] not in {"claim_id", "subject_path", "lifecycle"}
     ]
@@ -34,8 +38,16 @@ def _hub(size: int) -> sqlite3.Connection:
     def add(claim_id: str, subject: str, obj: str | None, is_key: int, lifecycle: str) -> None:
         connection.execute(
             f"INSERT INTO claim_facts(claim_id,subject_path,object_path,is_key,lifecycle,visible,"
-            f"{','.join(columns)}) VALUES (?,?,?,?,?,1,{','.join('?' for _ in columns)})",
-            (claim_id, subject, obj, is_key, lifecycle, *("x" for _ in columns)),
+            f"{','.join(name for name, _ in columns)}) VALUES (?,?,?,?,?,1,"
+            f"{','.join('?' for _ in columns)})",
+            (
+                claim_id,
+                subject,
+                obj,
+                is_key,
+                lifecycle,
+                *(1 if col_type == "INTEGER" else "x" for _name, col_type in columns),
+            ),
         )
 
     add(RETIRED, END, None, 0, "retired")

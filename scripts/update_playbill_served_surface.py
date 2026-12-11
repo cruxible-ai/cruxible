@@ -184,6 +184,11 @@ def _client_operations(
 # Request/response schemas and all other surface fields are still compared exactly.
 _FROZEN_MODEL_MODULE_LABELS = {
     "cruxible_client.contracts._root": "cruxible_client.contracts",
+    "cruxible_client.contracts.get_request": "cruxible_client.contracts.get_reads",
+    "cruxible_client.contracts.line_run": "cruxible_core.service.playbill_procedure_runs",
+    "cruxible_client.contracts.next_reads": "cruxible_client.contracts",
+    "cruxible_client.contracts.projection": "cruxible_client.contracts.orient",
+    "cruxible_client.contracts.proposal_list": "cruxible_client.contracts",
     "cruxible_core.claims.claim_type_migrations": "cruxible_core.playbill.claim_type_migrations",
     "cruxible_core.service.procedures.procedure_runs": (
         "cruxible_core.service.playbill_procedure_runs"

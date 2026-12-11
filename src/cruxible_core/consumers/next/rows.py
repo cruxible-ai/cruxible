@@ -191,19 +191,13 @@ class RowContext:
     # -- facts --------------------------------------------------------------
 
     def facts(self, claim_ids: Iterable[str]) -> dict[str, dict[str, Any] | None]:
+        from cruxible_core.consumers.next import facts as next_facts
+
         claim_ids = tuple(claim_ids)
         wanted = sorted({claim_id for claim_id in claim_ids if claim_id not in self._facts})
-        for start in range(0, len(wanted), 500):
-            chunk = wanted[start : start + 500]
-            found = {
-                str(row[0]): dict(zip(_FACT_COLUMNS, row, strict=True))
-                for row in self.connection.execute(
-                    f"SELECT {','.join(_FACT_COLUMNS)} FROM claim_facts "
-                    f"WHERE claim_id IN ({','.join('?' for _ in chunk)})",
-                    chunk,
-                )
-            }
-            for claim_id in chunk:
+        if wanted:
+            found = next_facts._stored_facts(self.connection, wanted)
+            for claim_id in wanted:
                 self._facts[claim_id] = found.get(claim_id)
         return {claim_id: self._facts[claim_id] for claim_id in claim_ids}
 
@@ -211,11 +205,11 @@ class RowContext:
         return self.facts((claim_id,))[claim_id]
 
     def verdict(self, fact: Mapping[str, Any] | None) -> ClaimVerdictResult | None:
+        from cruxible_core.consumers.next import facts as next_facts
+
         if fact is None or fact["verdict_json"] is None:
             return None
-        return _VERDICTS.validate_python(
-            {**json.loads(fact["verdict_json"]), "evaluation_time": self.at}
-        )
+        return next_facts.decode_verdict(fact["verdict_json"], evaluation_time=self.at)
 
     def claim(self, claim_id: str) -> ClaimArtifact | None:
         try:
@@ -823,21 +817,23 @@ def snapshot_source_key(context: RowContext, source_id: str) -> KeyRows | None:
         parse_source,
         source_path,
     )
+    from cruxible_core.consumers.next import facts as next_facts
     from cruxible_core.service.discovery.next import (
         _CitationCommitment,
         snapshot_source_drift_rows,
     )
 
     found = context.connection.execute(
-        "SELECT c.claim_id, c.citation_id, c.commitment_digest, c.byte_length, "
-        "c.source_id, c.source_digest, c.original_start, c.original_end, "
+        "SELECT f.claim_id, c.citation_id, c.commitment_digest, c.byte_length, "
+        "c.source_id, sd.digest, c.original_start, c.original_end, "
         "c.lineage_note, CASE WHEN c.restatable THEN f.set_args_json END, "
         "c.section, c.source_kind, c.selector_json, c.whole, "
         "f.subject_path, f.predicate "
         "FROM citation_commitments c INDEXED BY citation_commitments_by_snapshot_source "
-        "LEFT JOIN claim_facts f ON f.claim_id = c.claim_id "
+        "LEFT JOIN claim_facts f ON f.id = c.claim_rowid "
+        "LEFT JOIN intern_digests sd ON sd.id = c.source_digest_id "
         "WHERE c.source_id=? AND c.source_kind='snapshot' "
-        "ORDER BY c.claim_id, c.citation_id",
+        "ORDER BY f.claim_id, c.citation_id",
         (source_id,),
     ).fetchall()
     if not found:
@@ -876,11 +872,15 @@ def snapshot_source_key(context: RowContext, source_id: str) -> KeyRows | None:
             commitments.append(
                 _CitationCommitment(
                     citation_id=str(citation_id),
-                    commitment_digest=str(digest),
+                    commitment_digest=next_facts._unpack_digest(digest),
                     byte_length=int(length),
                     claim_identity=str(claim_id),
                     source_id=None if row_source_id is None else str(row_source_id),
-                    source_digest=None if row_source_digest is None else str(row_source_digest),
+                    source_digest=(
+                        None
+                        if row_source_digest is None
+                        else next_facts._unpack_digest(row_source_digest)
+                    ),
                     original_start=start,
                     original_end=end,
                     lineage_note=note,

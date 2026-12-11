@@ -54,7 +54,7 @@ _R = TypeVar("_R")
 #: Bumped whenever a table or index changes shape: an index file written under
 #: another version is migrated or rebuilt from the retained journal, which is
 #: the authority (this file is a disposable cache).
-_SCHEMA_VERSION = 12
+_SCHEMA_VERSION = 16
 _TABLES = (
     "source_capture_landings",
     "capture_source_tallies",
@@ -71,6 +71,9 @@ _TABLES = (
     "run_tallies",
     "records",
     "partitions",
+    "run_names",
+    "partition_names",
+    "streams",
     "index_identity",
     "initialized",
 )
@@ -86,26 +89,22 @@ PROOF_LOCATOR_KINDS = frozenset(
 )
 _PROOF_SCHEMA = """
 -- The receipt, Capture and Source occurrence each proof record of a run names
--- (proof_locator), keyed under its stream and run so one citation's lookup is
--- a range of its own run whatever other runs name the same locator. The
--- writer that appends a proof record notes its locators (note_proof_locators);
--- a record indexed without a note (a rebuilt index, a crash between append and
--- note, an append by another writer) waits in proof_pending until a lookup of
--- its run projects it from its payload. One that cannot be projected (its
--- frame or payload unreadable) stays pending, deferred at the body landing
--- head it was tried under, and is tried again once that head moves or a
--- lookup of its run misses.
+-- (proof_locator), keyed under its interned stream and run so one citation's
+-- lookup is a range of its own run whatever other runs name the same locator.
 CREATE TABLE IF NOT EXISTS proof_locators (
  record_id INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
- stream TEXT NOT NULL, run_id TEXT NOT NULL, locator TEXT NOT NULL,
+ stream_id INTEGER NOT NULL, run_ref INTEGER NOT NULL, locator TEXT NOT NULL,
  PRIMARY KEY(record_id, locator));
 CREATE INDEX IF NOT EXISTS proof_by_locator
- ON proof_locators(stream, run_id, locator, record_id);
+ ON proof_locators(stream_id, run_ref, locator, record_id);
 CREATE TABLE IF NOT EXISTS proof_pending (
  record_id INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
- stream TEXT NOT NULL, run_id TEXT NOT NULL, deferred_at TEXT);
+ stream_id INTEGER NOT NULL, run_ref INTEGER NOT NULL,
+ event_kind TEXT NOT NULL, deferred_at TEXT);
 CREATE INDEX IF NOT EXISTS proof_pending_run
- ON proof_pending(stream, run_id, deferred_at, record_id);
+ ON proof_pending(stream_id, run_ref, deferred_at, record_id);
+CREATE INDEX IF NOT EXISTS proof_pending_run_kind
+ ON proof_pending(stream_id, run_ref, event_kind, deferred_at, record_id);
 """
 
 
@@ -136,9 +135,11 @@ def proof_locators(event_kind: str, payload: object) -> tuple[str, ...]:
         if path := _text(payload.get("occurrence_path")):
             found.append("occurrence:" + path)
     elif event_kind == "source_read":
-        receipt = payload.get("receipt")
+        receipt = payload.get("receipt") or payload.get("manifest")
         if isinstance(receipt, dict) and (path := _text(receipt.get("occurrence_path"))):
             found.append("occurrence:" + path)
+        if digest := _text(payload.get("receipt_digest")):
+            found.append("source_read:" + digest)
     elif event_kind == "produced_capture":
         if capture := _text(payload.get("capture_digest")):
             found.append("capture:" + capture)
@@ -160,50 +161,46 @@ def proof_locators(event_kind: str, payload: object) -> tuple[str, ...]:
 
 _LANDING_SCHEMA = """
 -- Landings by logical source. Each projected produced_capture record keeps one
--- capture_selectors row (its stream, landing instant and whether its envelope
--- could be read); a landing whose payload is lost keeps a capture_unattributed
--- row instead. Triggers keep capture_source_tallies -- landings per (stream,
--- logical source, contract digest), and under ('', '') per stream the landings
--- no source can be read for -- on every insert and delete, so a count never
--- visits the landings it counts and a partition rebuilt after replacement
--- (whose rows cascade away and are projected again) stays exact. A row is
--- written once and never rewritten: an UPDATE of a tallied column and an
--- INSERT that would replace a row (whose implicit delete runs no trigger) are
--- refused, so no write can leave a tally behind its rows.
+-- capture_selectors row (its interned stream_id, landing instant and whether
+-- its envelope could be read); a landing whose payload is lost keeps a
+-- capture_unattributed row instead. Triggers keep capture_source_tallies --
+-- landings per (stream_id, logical source, contract digest), and under
+-- ('', '') per stream_id the landings no source can be read for -- on every
+-- insert and delete.
 CREATE TABLE IF NOT EXISTS capture_unattributed (
  record_id INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
- stream TEXT NOT NULL);
+ stream_id INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS capture_source_tallies (
- stream TEXT NOT NULL, logical_source TEXT NOT NULL, contract_digest TEXT NOT NULL,
+ stream_id INTEGER NOT NULL, logical_source TEXT NOT NULL, contract_digest TEXT NOT NULL,
  landings INTEGER NOT NULL CHECK(landings >= 0),
- PRIMARY KEY(stream, logical_source, contract_digest)) WITHOUT ROWID;
+ PRIMARY KEY(stream_id, logical_source, contract_digest)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS capture_source_latest
- ON capture_selectors(stream, logical_source, landed_at, record_id)
+ ON capture_selectors(stream_id, logical_source, landed_at, record_id)
  WHERE logical_source IS NOT NULL;
 CREATE TRIGGER IF NOT EXISTS capture_landing_attributed AFTER INSERT ON capture_selectors
- WHEN new.stream IS NOT NULL AND (new.logical_source IS NOT NULL OR new.source_lost=1) BEGIN
- INSERT INTO capture_source_tallies VALUES(new.stream, coalesce(new.logical_source, ''),
+ WHEN new.stream_id IS NOT NULL AND (new.logical_source IS NOT NULL OR new.source_lost=1) BEGIN
+ INSERT INTO capture_source_tallies VALUES(new.stream_id, coalesce(new.logical_source, ''),
   CASE WHEN new.logical_source IS NULL THEN '' ELSE new.contract_digest END, 1)
-  ON CONFLICT(stream, logical_source, contract_digest) DO UPDATE SET landings=landings+1;
+  ON CONFLICT(stream_id, logical_source, contract_digest) DO UPDATE SET landings=landings+1;
 END;
 CREATE TRIGGER IF NOT EXISTS capture_landing_unattributed AFTER DELETE ON capture_selectors
- WHEN old.stream IS NOT NULL AND (old.logical_source IS NOT NULL OR old.source_lost=1) BEGIN
- UPDATE capture_source_tallies SET landings=landings-1 WHERE stream=old.stream
+ WHEN old.stream_id IS NOT NULL AND (old.logical_source IS NOT NULL OR old.source_lost=1) BEGIN
+ UPDATE capture_source_tallies SET landings=landings-1 WHERE stream_id=old.stream_id
   AND logical_source=coalesce(old.logical_source, '')
   AND contract_digest=CASE WHEN old.logical_source IS NULL THEN '' ELSE old.contract_digest END;
- DELETE FROM capture_source_tallies WHERE landings=0 AND stream=old.stream
+ DELETE FROM capture_source_tallies WHERE landings=0 AND stream_id=old.stream_id
   AND logical_source=coalesce(old.logical_source, '')
   AND contract_digest=CASE WHEN old.logical_source IS NULL THEN '' ELSE old.contract_digest END;
 END;
 CREATE TRIGGER IF NOT EXISTS capture_landing_lost AFTER INSERT ON capture_unattributed BEGIN
- INSERT INTO capture_source_tallies VALUES(new.stream, '', '', 1)
-  ON CONFLICT(stream, logical_source, contract_digest) DO UPDATE SET landings=landings+1;
+ INSERT INTO capture_source_tallies VALUES(new.stream_id, '', '', 1)
+  ON CONFLICT(stream_id, logical_source, contract_digest) DO UPDATE SET landings=landings+1;
 END;
 CREATE TRIGGER IF NOT EXISTS capture_landing_found AFTER DELETE ON capture_unattributed BEGIN
  UPDATE capture_source_tallies SET landings=landings-1
-  WHERE stream=old.stream AND logical_source='' AND contract_digest='';
+  WHERE stream_id=old.stream_id AND logical_source='' AND contract_digest='';
  DELETE FROM capture_source_tallies WHERE landings=0
-  AND stream=old.stream AND logical_source='' AND contract_digest='';
+  AND stream_id=old.stream_id AND logical_source='' AND contract_digest='';
 END;
 """
 #: The landing rows' immutability guards: every open installs them (idempotently),
@@ -220,7 +217,7 @@ END;
 CREATE TRIGGER IF NOT EXISTS capture_landing_sealed BEFORE UPDATE ON capture_selectors
  WHEN old.record_id IS NOT new.record_id
  OR old.logical_source IS NOT new.logical_source OR old.contract_digest IS NOT new.contract_digest
- OR old.stream IS NOT new.stream OR old.source_lost IS NOT new.source_lost BEGIN
+ OR old.stream_id IS NOT new.stream_id OR old.source_lost IS NOT new.source_lost BEGIN
  SELECT RAISE(ABORT, 'a projected landing keeps its record, source, contract and stream');
 END;
 CREATE TRIGGER IF NOT EXISTS capture_unattributed_once BEFORE INSERT ON capture_unattributed
@@ -228,7 +225,7 @@ CREATE TRIGGER IF NOT EXISTS capture_unattributed_once BEFORE INSERT ON capture_
  SELECT RAISE(ABORT, 'an unattributed landing is never replaced');
 END;
 CREATE TRIGGER IF NOT EXISTS capture_unattributed_fixed BEFORE UPDATE ON capture_unattributed
- WHEN old.record_id IS NOT new.record_id OR old.stream IS NOT new.stream BEGIN
+ WHEN old.record_id IS NOT new.record_id OR old.stream_id IS NOT new.stream_id BEGIN
  SELECT RAISE(ABORT, 'an unattributed landing keeps its stream');
 END;
 """
@@ -238,123 +235,144 @@ _SCHEMA = (
     """
 CREATE TABLE IF NOT EXISTS initialized (singleton INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS index_identity (singleton INTEGER PRIMARY KEY, identity TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS streams (
+ id INTEGER PRIMARY KEY, stream TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS partition_names (
+ id INTEGER PRIMARY KEY, partition_id TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS run_names (
+ id INTEGER PRIMARY KEY, run_id TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS partitions (
- stream TEXT NOT NULL, partition_id TEXT NOT NULL, end_offset INTEGER NOT NULL,
- sequence INTEGER NOT NULL, digest TEXT NOT NULL, signature TEXT NOT NULL,
- PRIMARY KEY(stream, partition_id));
+ stream_id INTEGER NOT NULL, part_id INTEGER NOT NULL, end_offset INTEGER NOT NULL,
+ sequence INTEGER NOT NULL, digest NOT NULL, signature TEXT NOT NULL,
+ PRIMARY KEY(stream_id, part_id));
 CREATE TABLE IF NOT EXISTS records (
- id INTEGER PRIMARY KEY AUTOINCREMENT, stream TEXT NOT NULL, partition_id TEXT NOT NULL,
+ id INTEGER PRIMARY KEY AUTOINCREMENT, stream_id INTEGER NOT NULL, part_id INTEGER NOT NULL,
  sequence INTEGER NOT NULL, offset INTEGER NOT NULL, size INTEGER NOT NULL,
- digest TEXT NOT NULL, previous TEXT NOT NULL, event_kind TEXT NOT NULL,
- run_id TEXT, occurrence_id TEXT, payload_digest TEXT NOT NULL, recorded_at TEXT NOT NULL,
- UNIQUE(stream, partition_id, sequence));
-CREATE INDEX IF NOT EXISTS records_payload ON records(stream,event_kind,payload_digest);
-CREATE INDEX IF NOT EXISTS records_run ON records(stream, run_id, sequence);
-CREATE INDEX IF NOT EXISTS records_run_kind ON records(stream, run_id, event_kind, sequence);
-CREATE INDEX IF NOT EXISTS records_event
- ON records(stream, event_kind, recorded_at, partition_id, sequence);
+ digest NOT NULL, previous NOT NULL, event_kind TEXT NOT NULL,
+ run_ref INTEGER, occurrence_id TEXT, payload_digest NOT NULL, recorded_at TEXT NOT NULL,
+ UNIQUE(stream_id, part_id, sequence));
+CREATE INDEX IF NOT EXISTS records_payload ON records(stream_id, event_kind, payload_digest);
+CREATE INDEX IF NOT EXISTS records_run_kind
+ ON records(stream_id, run_ref, event_kind, sequence) WHERE run_ref IS NOT NULL;
+CREATE TABLE IF NOT EXISTS event_newest (
+ stream_id INTEGER NOT NULL, event_kind TEXT NOT NULL,
+ recorded_at TEXT NOT NULL, partition_id TEXT NOT NULL, sequence INTEGER NOT NULL,
+ record_id INTEGER NOT NULL,
+ PRIMARY KEY(stream_id, event_kind, recorded_at, partition_id, sequence)
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS event_newest_insert AFTER INSERT ON records BEGIN
+ INSERT INTO event_newest(stream_id, event_kind, recorded_at, partition_id, sequence, record_id)
+  VALUES(new.stream_id, new.event_kind, new.recorded_at,
+   (SELECT partition_id FROM partition_names WHERE id=new.part_id),
+   new.sequence, new.id);
+END;
+CREATE TRIGGER IF NOT EXISTS event_newest_delete AFTER DELETE ON records BEGIN
+ DELETE FROM event_newest
+  WHERE stream_id=old.stream_id AND event_kind=old.event_kind
+   AND recorded_at=old.recorded_at
+   AND partition_id=(SELECT partition_id FROM partition_names WHERE id=old.part_id)
+   AND sequence=old.sequence;
+END;
 CREATE INDEX IF NOT EXISTS records_occurrence
- ON records(stream, partition_id, occurrence_id, event_kind, sequence);
+ ON records(stream_id, part_id, occurrence_id, event_kind, sequence)
+ WHERE occurrence_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS capture_selectors (
  record_id INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
  contract_digest TEXT NOT NULL, logical_source TEXT, contract_identity TEXT,
- stream TEXT, landed_at TEXT, source_lost INTEGER NOT NULL DEFAULT 0);
+ stream_id INTEGER, landed_at TEXT, source_lost INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS capture_contract_names (digest TEXT PRIMARY KEY, identity TEXT);
 CREATE TABLE IF NOT EXISTS capture_name_progress
- (stream TEXT PRIMARY KEY, record_id INTEGER NOT NULL);
+ (stream_id INTEGER PRIMARY KEY, record_id INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS capture_name
- ON capture_selectors(contract_identity,logical_source,record_id);
+ ON capture_selectors(contract_identity, logical_source, record_id);
 CREATE INDEX IF NOT EXISTS capture_contract ON capture_selectors(contract_digest, record_id);
 CREATE INDEX IF NOT EXISTS capture_selectors_stream_record
- ON capture_selectors(stream, record_id);
+ ON capture_selectors(stream_id, record_id);
 CREATE INDEX IF NOT EXISTS capture_contract_source
  ON capture_selectors(contract_digest, logical_source, record_id) WHERE logical_source IS NOT NULL;
-CREATE INDEX IF NOT EXISTS records_kind_position ON records(stream,event_kind,id);
-CREATE INDEX IF NOT EXISTS records_stream_position ON records(stream,id);
+CREATE INDEX IF NOT EXISTS records_kind_position ON records(stream_id, event_kind, id);
+CREATE INDEX IF NOT EXISTS records_stream_position ON records(stream_id, id);
 CREATE INDEX IF NOT EXISTS records_partition_position
- ON records(stream,partition_id,event_kind,id);
-CREATE TABLE IF NOT EXISTS capture_progress(stream TEXT PRIMARY KEY, record_id INTEGER NOT NULL);
+ ON records(stream_id, part_id, event_kind, id) WHERE event_kind='admission_bound';
+CREATE TABLE IF NOT EXISTS capture_progress (
+ stream_id INTEGER PRIMARY KEY, record_id INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS source_capture_landings (
  record_id INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
- stream TEXT NOT NULL, source_id TEXT NOT NULL, logical_source TEXT NOT NULL,
+ stream_id INTEGER NOT NULL, source_id TEXT NOT NULL, logical_source TEXT NOT NULL,
  contract_digest TEXT NOT NULL, contract_identity TEXT, capture_digest TEXT NOT NULL,
  recorded_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS source_capture_by_digest
- ON source_capture_landings(stream, source_id, capture_digest);
+ ON source_capture_landings(stream_id, source_id, capture_digest);
 CREATE INDEX IF NOT EXISTS source_capture_latest_digest
  ON source_capture_landings(
-  stream, source_id, logical_source, contract_digest, recorded_at DESC, record_id DESC);
+  stream_id, source_id, logical_source, contract_digest, recorded_at DESC, record_id DESC);
 CREATE INDEX IF NOT EXISTS source_capture_latest_identity
  ON source_capture_landings(
-  stream, source_id, logical_source, contract_identity, recorded_at DESC, record_id DESC);
+  stream_id, source_id, logical_source, contract_identity, recorded_at DESC, record_id DESC);
 """
     + _LANDING_SCHEMA
-    + """-- The Provider invocation each provider_invocation_started record names. The
--- writer that appends a start records its locator (note_invocation); a start
--- indexed without one (a rebuilt index, a crash between append and note) waits
--- in invocation_pending until a lookup projects it from its payload.
+    + """-- The Provider invocation each provider_invocation_started record names.
 CREATE TABLE IF NOT EXISTS invocation_locators (
  record_id INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
  invocation_id TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS invocation_by_id ON invocation_locators(invocation_id, record_id);
 CREATE TABLE IF NOT EXISTS invocation_pending (
  record_id INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
- stream TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS invocation_pending_stream ON invocation_pending(stream, record_id);
+ stream_id INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS invocation_pending_stream ON invocation_pending(stream_id, record_id);
 """
     + _PROOF_SCHEMA
     + """-- Admissions whose run has no attempt_finalized record yet, keyed by the
 -- admission row: running runs are read without visiting finished ones.
 CREATE TABLE IF NOT EXISTS open_runs (
- row_id INTEGER PRIMARY KEY, stream TEXT NOT NULL, partition_id TEXT NOT NULL,
- run_id TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS open_runs_run ON open_runs(stream, run_id);
-CREATE INDEX IF NOT EXISTS open_runs_stream ON open_runs(stream, row_id);
-CREATE INDEX IF NOT EXISTS open_runs_partition ON open_runs(stream, partition_id, row_id);
--- Admission counts per partition and, under the partition id '' (never a valid
--- partition id), per stream: a count never visits the admissions it counts.
+ row_id INTEGER PRIMARY KEY, stream_id INTEGER NOT NULL, part_id INTEGER NOT NULL,
+ run_ref INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS open_runs_run ON open_runs(stream_id, run_ref);
+CREATE INDEX IF NOT EXISTS open_runs_stream ON open_runs(stream_id, row_id);
+CREATE INDEX IF NOT EXISTS open_runs_partition ON open_runs(stream_id, part_id, row_id);
+-- Admission counts per partition and, under part_id 0 (never a valid
+-- partition_names.id), per stream: a count never visits the admissions it counts.
 CREATE TABLE IF NOT EXISTS run_tallies (
- stream TEXT NOT NULL, partition_id TEXT NOT NULL, admitted INTEGER NOT NULL,
- PRIMARY KEY(stream, partition_id));
+ stream_id INTEGER NOT NULL, part_id INTEGER NOT NULL, admitted INTEGER NOT NULL,
+ PRIMARY KEY(stream_id, part_id));
 -- Triggers keep both current on every insert and delete of an indexed record,
--- including a partition rebuilt after replacement. One trigger per event serves
--- every kind (each statement guarded by its kind), so an insert runs one
--- trigger program, not one per kind it might be.
+-- including a partition rebuilt after replacement.
 CREATE TRIGGER IF NOT EXISTS records_inserted AFTER INSERT ON records
  WHEN new.event_kind IN ('provider_invocation_started','admission_bound','attempt_finalized',
   'provider_invocation_completed','terminal_egress','produced_capture','source_request_derived',
   'source_read')
  BEGIN
- INSERT INTO invocation_pending SELECT new.id, new.stream
+ INSERT INTO invocation_pending SELECT new.id, new.stream_id
   WHERE new.event_kind='provider_invocation_started';
- INSERT INTO proof_pending SELECT new.id, new.stream, new.run_id, NULL
-  WHERE new.run_id IS NOT NULL AND new.event_kind IN ('provider_invocation_completed',
+ INSERT INTO proof_pending SELECT new.id, new.stream_id, new.run_ref, new.event_kind, NULL
+  WHERE new.run_ref IS NOT NULL AND new.event_kind IN ('provider_invocation_completed',
   'terminal_egress','produced_capture','source_request_derived','source_read');
- INSERT INTO run_tallies SELECT new.stream,new.partition_id,1
-  WHERE new.event_kind='admission_bound' AND new.run_id IS NOT NULL
-  ON CONFLICT(stream,partition_id) DO UPDATE SET admitted=admitted+1;
- INSERT INTO run_tallies SELECT new.stream,'',1
-  WHERE new.event_kind='admission_bound' AND new.run_id IS NOT NULL
-  ON CONFLICT(stream,partition_id) DO UPDATE SET admitted=admitted+1;
- INSERT INTO open_runs SELECT new.id,new.stream,new.partition_id,new.run_id
-  WHERE new.event_kind='admission_bound' AND new.run_id IS NOT NULL
-  AND NOT EXISTS(SELECT 1 FROM records f WHERE f.stream=new.stream
-  AND f.run_id=new.run_id AND f.event_kind='attempt_finalized');
- DELETE FROM open_runs WHERE new.event_kind='attempt_finalized' AND new.run_id IS NOT NULL
-  AND stream=new.stream AND run_id=new.run_id;
+ INSERT INTO run_tallies SELECT new.stream_id,new.part_id,1
+  WHERE new.event_kind='admission_bound' AND new.run_ref IS NOT NULL
+  ON CONFLICT(stream_id,part_id) DO UPDATE SET admitted=admitted+1;
+ INSERT INTO run_tallies SELECT new.stream_id,0,1
+  WHERE new.event_kind='admission_bound' AND new.run_ref IS NOT NULL
+  ON CONFLICT(stream_id,part_id) DO UPDATE SET admitted=admitted+1;
+ INSERT INTO open_runs SELECT new.id,new.stream_id,new.part_id,new.run_ref
+  WHERE new.event_kind='admission_bound' AND new.run_ref IS NOT NULL
+  AND NOT EXISTS(SELECT 1 FROM records f WHERE f.stream_id=new.stream_id
+  AND f.run_ref=new.run_ref AND f.event_kind='attempt_finalized');
+ DELETE FROM open_runs WHERE new.event_kind='attempt_finalized' AND new.run_ref IS NOT NULL
+  AND stream_id=new.stream_id AND run_ref=new.run_ref;
 END;
 CREATE TRIGGER IF NOT EXISTS records_unadmitted AFTER DELETE ON records
- WHEN old.event_kind='admission_bound' AND old.run_id IS NOT NULL BEGIN
+ WHEN old.event_kind='admission_bound' AND old.run_ref IS NOT NULL BEGIN
  UPDATE run_tallies SET admitted=admitted-1
-  WHERE stream=old.stream AND partition_id IN (old.partition_id,'');
+  WHERE stream_id=old.stream_id AND part_id IN (old.part_id,0);
  DELETE FROM open_runs WHERE row_id=old.id;
 END;
 CREATE TRIGGER IF NOT EXISTS records_unfinalized AFTER DELETE ON records
- WHEN old.event_kind='attempt_finalized' AND old.run_id IS NOT NULL BEGIN
- INSERT OR IGNORE INTO open_runs SELECT a.id,a.stream,a.partition_id,a.run_id
-  FROM records a WHERE a.stream=old.stream AND a.run_id=old.run_id
+ WHEN old.event_kind='attempt_finalized' AND old.run_ref IS NOT NULL BEGIN
+ INSERT OR IGNORE INTO open_runs SELECT a.id,a.stream_id,a.part_id,a.run_ref
+  FROM records a WHERE a.stream_id=old.stream_id AND a.run_ref=old.run_ref
   AND a.event_kind='admission_bound' AND NOT EXISTS(SELECT 1 FROM records f
-  WHERE f.stream=old.stream AND f.run_id=old.run_id AND f.event_kind='attempt_finalized');
+  WHERE f.stream_id=old.stream_id AND f.run_ref=old.run_ref AND f.event_kind='attempt_finalized');
 END;
 """
 )
@@ -393,66 +411,396 @@ def _install_landing_guards(conn: sqlite3.Connection) -> None:
     _statements(conn, _LANDING_GUARDS)
 
 
-def _cited_rows(
-    conn: sqlite3.Connection, key: str, run_id: str, locators: tuple[str, ...]
+def _pack_digest(value: str) -> bytes | str:
+    """Pack canonical ``sha256:<64 hex>`` digests to 32-byte BLOBs for index density."""
+
+    if value.startswith("sha256:") and len(value) == 71:
+        try:
+            return bytes.fromhex(value[7:])
+        except ValueError:
+            return value
+    return value
+
+
+def _unpack_digest(value: object) -> str:
+    if isinstance(value, (bytes, memoryview)):
+        return "sha256:" + bytes(value).hex()
+    return str(value)
+
+
+def _intern_stream(conn: sqlite3.Connection, stream_key: str) -> int:
+    row = conn.execute("SELECT id FROM streams WHERE stream=?", (stream_key,)).fetchone()
+    if row is not None:
+        return int(row[0])
+    conn.execute("INSERT OR IGNORE INTO streams(stream) VALUES (?)", (stream_key,))
+    return int(conn.execute("SELECT id FROM streams WHERE stream=?", (stream_key,)).fetchone()[0])
+
+
+def _lookup_stream(conn: sqlite3.Connection, stream_key: str) -> int | None:
+    row = conn.execute("SELECT id FROM streams WHERE stream=?", (stream_key,)).fetchone()
+    return None if row is None else int(row[0])
+
+
+def _intern_partition(conn: sqlite3.Connection, partition_id: str) -> int:
+    row = conn.execute(
+        "SELECT id FROM partition_names WHERE partition_id=?", (partition_id,)
+    ).fetchone()
+    if row is not None:
+        return int(row[0])
+    conn.execute("INSERT OR IGNORE INTO partition_names(partition_id) VALUES (?)", (partition_id,))
+    return int(
+        conn.execute(
+            "SELECT id FROM partition_names WHERE partition_id=?", (partition_id,)
+        ).fetchone()[0]
+    )
+
+
+def _lookup_partition(conn: sqlite3.Connection, partition_id: str) -> int | None:
+    row = conn.execute(
+        "SELECT id FROM partition_names WHERE partition_id=?", (partition_id,)
+    ).fetchone()
+    return None if row is None else int(row[0])
+
+
+def _intern_run(conn: sqlite3.Connection, run_id: str | None) -> int | None:
+    if run_id is None:
+        return None
+    row = conn.execute("SELECT id FROM run_names WHERE run_id=?", (run_id,)).fetchone()
+    if row is not None:
+        return int(row[0])
+    conn.execute("INSERT OR IGNORE INTO run_names(run_id) VALUES (?)", (run_id,))
+    return int(conn.execute("SELECT id FROM run_names WHERE run_id=?", (run_id,)).fetchone()[0])
+
+
+def _lookup_run(conn: sqlite3.Connection, run_id: str) -> int | None:
+    row = conn.execute("SELECT id FROM run_names WHERE run_id=?", (run_id,)).fetchone()
+    return None if row is None else int(row[0])
+
+
+def _resolve_stream_arg(conn: sqlite3.Connection, key: str | int) -> int | None:
+    if isinstance(key, int):
+        return key
+    return _lookup_stream(conn, key)
+
+
+def _locator_event_kinds(locators: Iterable[str]) -> frozenset[str]:
+    """Return the subset of ``PROOF_LOCATOR_KINDS`` that can emit any locator in *locators*."""
+
+    kinds: set[str] = set()
+    for locator in locators:
+        if locator.startswith("source_read:"):
+            kinds.add("source_read")
+        elif locator.startswith("capture:"):
+            kinds.update(("produced_capture", "terminal_egress"))
+        elif locator.startswith("receipt:"):
+            kinds.update(("provider_invocation_completed", "terminal_egress"))
+        else:
+            return PROOF_LOCATOR_KINDS
+    return frozenset(kinds)
+
+
+def _present_locators(
+    conn: sqlite3.Connection,
+    stream_id: int,
+    run_ref: int,
+    locators: tuple[str, ...],
+) -> set[str]:
+    """Return the subset of *locators* already indexed in ``proof_locators``."""
+
+    if not locators:
+        return set()
+    marks = ",".join("?" for _ in locators)
+    return {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT DISTINCT locator FROM proof_locators INDEXED BY proof_by_locator "
+            f"WHERE stream_id=? AND run_ref=? AND locator IN ({marks})",
+            (stream_id, run_ref, *locators),
+        )
+    }
+
+
+def _direct_located_rows(
+    conn: sqlite3.Connection, key: str | int, run_id: str, locators: tuple[str, ...]
 ) -> list[sqlite3.Row]:
-    """The run's records a citation of these locators reads, in journal order.
+    """Only the run's records directly naming one of ``locators``, in journal order."""
 
-    Every range is under the run's own ``(stream, run_id)`` prefix: the cited
-    records, the Source occurrences they name (by record), the run's records
-    naming those occurrences, and the run's admissions. Other runs naming the
-    same receipt, Capture or occurrence are never visited.
-    """
+    if not locators:
+        return []
+    stream_id = _resolve_stream_arg(conn, key)
+    run_ref = _lookup_run(conn, run_id)
+    if stream_id is None or run_ref is None:
+        return []
+    marks = ",".join("?" for _ in locators)
+    return conn.execute(
+        "SELECT r.*, s.stream AS stream, p.partition_id AS partition_id, rn.run_id AS run_id "
+        "FROM records r "
+        "JOIN streams s ON s.id=r.stream_id "
+        "JOIN partition_names p ON p.id=r.part_id "
+        "LEFT JOIN run_names rn ON rn.id=r.run_ref "
+        "WHERE r.id IN ("
+        "SELECT record_id FROM proof_locators INDEXED BY proof_by_locator "
+        f"WHERE stream_id=? AND run_ref=? AND locator IN ({marks})) "
+        "ORDER BY p.partition_id, r.sequence",
+        (stream_id, run_ref, *locators),
+    ).fetchall()
 
+
+def _cited_rows(
+    conn: sqlite3.Connection, key: str | int, run_id: str, locators: tuple[str, ...]
+) -> list[sqlite3.Row]:
+    """The run's records a citation of these locators reads, in journal order."""
+
+    stream_id = _resolve_stream_arg(conn, key)
+    run_ref = _lookup_run(conn, run_id)
+    if stream_id is None or run_ref is None:
+        return []
     marks = ",".join("?" for _ in locators)
     return conn.execute(
         "WITH cited(record_id) AS (SELECT record_id FROM proof_locators "
         "INDEXED BY proof_by_locator "
-        f"WHERE stream=? AND run_id=? AND locator IN ({marks})), "
+        f"WHERE stream_id=? AND run_ref=? AND locator IN ({marks})), "
         "occurrences(locator) AS (SELECT l.locator FROM cited c "
         "JOIN proof_locators l ON l.record_id=c.record_id "
         "AND l.locator >= 'occurrence:' AND l.locator < 'occurrence;') "
-        "SELECT r.* FROM records r WHERE r.id IN ("
+        "SELECT r.*, s.stream AS stream, p.partition_id AS partition_id, rn.run_id AS run_id "
+        "FROM records r "
+        "JOIN streams s ON s.id=r.stream_id "
+        "JOIN partition_names p ON p.id=r.part_id "
+        "LEFT JOIN run_names rn ON rn.id=r.run_ref "
+        "WHERE r.id IN ("
         "SELECT record_id FROM cited "
         "UNION SELECT o.record_id FROM proof_locators o INDEXED BY proof_by_locator "
-        "WHERE o.stream=? AND o.run_id=? AND o.locator IN (SELECT locator FROM occurrences) "
+        "WHERE o.stream_id=? AND o.run_ref=? AND o.locator IN (SELECT locator FROM occurrences) "
         "UNION SELECT a.id FROM records a INDEXED BY records_run_kind "
-        "WHERE a.stream=? AND a.run_id=? AND a.event_kind='admission_bound') "
-        "ORDER BY r.partition_id, r.sequence",
-        (key, run_id, *locators, key, run_id, key, run_id),
+        "WHERE a.stream_id=? AND a.run_ref=? AND a.event_kind='admission_bound') "
+        "ORDER BY p.partition_id, r.sequence",
+        (stream_id, run_ref, *locators, stream_id, run_ref, stream_id, run_ref),
     ).fetchall()
 
 
-def _pending_rows(
-    conn: sqlite3.Connection, key: str, run_id: str, *, head: str | None
-) -> list[sqlite3.Row]:
-    """The run's pending proof records to project now.
+def _iter_pending_deferred_range(
+    conn: sqlite3.Connection,
+    base: str,
+    *,
+    stream_id: int,
+    run_ref: int,
+    kind: str,
+    lower_exclusive: str | None,
+    upper_exclusive: str | None,
+    chunk_size: int,
+) -> Iterator[sqlite3.Row]:
+    """Iterate non-NULL deferred_at rows in native proof_pending_run_kind order via
+    exact O(chunk_size) B-tree seeks (current bucket first, then next deferred_at)."""
 
-    With a landing ``head``: those never tried, and those deferred under
-    another head (each a range of the index, so records deferred under the
-    current head are not visited). Without one (a retry): every pending record.
+    last_key: tuple[str, int] | None = None
+    while True:
+        batch: list[sqlite3.Row] = []
+        if last_key is not None:
+            batch = conn.execute(
+                base
+                + "WHERE p.stream_id=? AND p.run_ref=? AND p.event_kind=? "
+                + "AND p.deferred_at=? AND p.record_id>? "
+                + "ORDER BY p.record_id LIMIT ?",
+                (stream_id, run_ref, kind, last_key[0], last_key[1], chunk_size),
+            ).fetchall()
+        if not batch:
+            effective_lower = last_key[0] if last_key is not None else lower_exclusive
+            if effective_lower is not None and upper_exclusive is not None:
+                batch = conn.execute(
+                    base
+                    + "WHERE p.stream_id=? AND p.run_ref=? AND p.event_kind=? "
+                    + "AND p.deferred_at>? AND p.deferred_at<? "
+                    + "ORDER BY p.deferred_at, p.record_id LIMIT ?",
+                    (stream_id, run_ref, kind, effective_lower, upper_exclusive, chunk_size),
+                ).fetchall()
+            elif effective_lower is not None:
+                batch = conn.execute(
+                    base
+                    + "WHERE p.stream_id=? AND p.run_ref=? AND p.event_kind=? "
+                    + "AND p.deferred_at>? "
+                    + "ORDER BY p.deferred_at, p.record_id LIMIT ?",
+                    (stream_id, run_ref, kind, effective_lower, chunk_size),
+                ).fetchall()
+            elif upper_exclusive is not None:
+                batch = conn.execute(
+                    base
+                    + "WHERE p.stream_id=? AND p.run_ref=? AND p.event_kind=? "
+                    + "AND p.deferred_at IS NOT NULL AND p.deferred_at<? "
+                    + "ORDER BY p.deferred_at, p.record_id LIMIT ?",
+                    (stream_id, run_ref, kind, upper_exclusive, chunk_size),
+                ).fetchall()
+            else:
+                batch = conn.execute(
+                    base
+                    + "WHERE p.stream_id=? AND p.run_ref=? AND p.event_kind=? "
+                    + "AND p.deferred_at IS NOT NULL "
+                    + "ORDER BY p.deferred_at, p.record_id LIMIT ?",
+                    (stream_id, run_ref, kind, chunk_size),
+                ).fetchall()
+        if not batch:
+            break
+        for row in batch:
+            last_key = (str(row["_pending_deferred_at"]), int(row["id"]))
+            yield row
+
+
+def _iter_pending_rows_by_kinds(
+    conn: sqlite3.Connection,
+    stream_id: int,
+    run_ref: int,
+    *,
+    head: str | None,
+    event_kinds: frozenset[str],
+    chunk_size: int = 8,
+    retry: bool = False,
+) -> Iterator[sqlite3.Row]:
+    """Yield due pending proof records for *event_kinds* via ``proof_pending_run_kind``.
+
+    Uses bounded keyset chunks (``chunk_size=1`` for ``first_match`` lookups) so
+    a match near the start never materializes unrelated pending records or
+    conflicts with ``DELETE FROM proof_pending`` inside the caller loop.
+
+    Ordering guarantees that re-deferring an unavailable row to ``dest = head or ""``
+    can NEVER place it ahead of the cursor in the same pass:
+    - When ``head is not None and not retry``: visits ``NULL``, ``< head``, ``> head``
+      (skipping ``= head``, where failures land).
+    - When ``head is None or retry``: visits ``= dest`` FIRST (monotonic ``record_id``),
+      then ``< dest`` (when ``dest != ""``), then ``> dest``, then ``NULL``; any row
+      re-deferred to ``dest`` lands strictly behind the cursor.
     """
 
+    base = (
+        "SELECT r.*, s.stream AS stream, pn.partition_id AS partition_id, "
+        "rn.run_id AS run_id, p.deferred_at AS _pending_deferred_at "
+        "FROM proof_pending p INDEXED BY proof_pending_run_kind "
+        "JOIN records r ON r.id=p.record_id "
+        "JOIN streams s ON s.id=r.stream_id "
+        "JOIN partition_names pn ON pn.id=r.part_id "
+        "LEFT JOIN run_names rn ON rn.id=r.run_ref "
+    )
+
+    def _yield_null(kind: str) -> Iterator[sqlite3.Row]:
+        last_id = -1
+        while True:
+            batch = conn.execute(
+                base
+                + "WHERE p.stream_id=? AND p.run_ref=? AND p.event_kind=? "
+                + "AND p.deferred_at IS NULL AND p.record_id>? "
+                + "ORDER BY p.record_id LIMIT ?",
+                (stream_id, run_ref, kind, last_id, chunk_size),
+            ).fetchall()
+            if not batch:
+                break
+            for row in batch:
+                last_id = int(row["id"])
+                yield row
+
+    def _yield_exact(kind: str, deferred_val: str) -> Iterator[sqlite3.Row]:
+        last_id = -1
+        while True:
+            batch = conn.execute(
+                base
+                + "WHERE p.stream_id=? AND p.run_ref=? AND p.event_kind=? "
+                + "AND p.deferred_at=? AND p.record_id>? "
+                + "ORDER BY p.record_id LIMIT ?",
+                (stream_id, run_ref, kind, deferred_val, last_id, chunk_size),
+            ).fetchall()
+            if not batch:
+                break
+            for row in batch:
+                last_id = int(row["id"])
+                yield row
+
+    for kind in sorted(event_kinds):
+        if head is None or retry:
+            dest = head or ""
+            yield from _yield_exact(kind, dest)
+            if dest:
+                yield from _iter_pending_deferred_range(
+                    conn,
+                    base,
+                    stream_id=stream_id,
+                    run_ref=run_ref,
+                    kind=kind,
+                    lower_exclusive=None,
+                    upper_exclusive=dest,
+                    chunk_size=chunk_size,
+                )
+            yield from _iter_pending_deferred_range(
+                conn,
+                base,
+                stream_id=stream_id,
+                run_ref=run_ref,
+                kind=kind,
+                lower_exclusive=dest,
+                upper_exclusive=None,
+                chunk_size=chunk_size,
+            )
+            yield from _yield_null(kind)
+            continue
+        yield from _yield_null(kind)
+        yield from _iter_pending_deferred_range(
+            conn,
+            base,
+            stream_id=stream_id,
+            run_ref=run_ref,
+            kind=kind,
+            lower_exclusive=None,
+            upper_exclusive=head,
+            chunk_size=chunk_size,
+        )
+        yield from _iter_pending_deferred_range(
+            conn,
+            base,
+            stream_id=stream_id,
+            run_ref=run_ref,
+            kind=kind,
+            lower_exclusive=head,
+            upper_exclusive=None,
+            chunk_size=chunk_size,
+        )
+
+
+def _pending_rows(
+    conn: sqlite3.Connection, key: str | int, run_id: str, *, head: str | None
+) -> list[sqlite3.Row]:
+    """The run's pending proof records to project now."""
+
+    stream_id = _resolve_stream_arg(conn, key)
+    run_ref = _lookup_run(conn, run_id)
+    if stream_id is None or run_ref is None:
+        return []
     if head is None:
         return conn.execute(
-            "SELECT r.* FROM proof_pending p INDEXED BY proof_pending_run "
-            "JOIN records r ON r.id=p.record_id WHERE p.stream=? AND p.run_id=? "
+            "SELECT r.*, s.stream AS stream, pn.partition_id AS partition_id, rn.run_id AS run_id "
+            "FROM proof_pending p INDEXED BY proof_pending_run "
+            "JOIN records r ON r.id=p.record_id "
+            "JOIN streams s ON s.id=r.stream_id "
+            "JOIN partition_names pn ON pn.id=r.part_id "
+            "LEFT JOIN run_names rn ON rn.id=r.run_ref "
+            "WHERE p.stream_id=? AND p.run_ref=? "
             "ORDER BY p.record_id",
-            (key, run_id),
+            (stream_id, run_ref),
         ).fetchall()
     due = (
         "SELECT record_id FROM proof_pending INDEXED BY proof_pending_run "
-        "WHERE stream=? AND run_id=? AND deferred_at "
+        "WHERE stream_id=? AND run_ref=? AND deferred_at "
     )
     return conn.execute(
-        "SELECT r.* FROM records r WHERE r.id IN ("
+        "SELECT r.*, s.stream AS stream, pn.partition_id AS partition_id, rn.run_id AS run_id "
+        "FROM records r "
+        "JOIN streams s ON s.id=r.stream_id "
+        "JOIN partition_names pn ON pn.id=r.part_id "
+        "LEFT JOIN run_names rn ON rn.id=r.run_ref "
+        "WHERE r.id IN ("
         + due
         + "IS NULL UNION ALL "
         + due
         + "< ? UNION ALL "
         + due
         + "> ?) ORDER BY r.id",
-        (key, run_id, key, run_id, head, key, run_id, head),
+        (stream_id, run_ref, stream_id, run_ref, head, stream_id, run_ref, head),
     ).fetchall()
 
 
@@ -577,7 +925,7 @@ class SourceLandingPage:
 
 
 def source_landing_page(
-    conn: sqlite3.Connection, stream: str, *, limit: int, after: str | None
+    conn: sqlite3.Connection, stream: str | int, *, limit: int, after: str | None
 ) -> SourceLandingPage:
     """Up to ``limit`` sources after ``after``, from the tallies and one seek per source.
 
@@ -587,12 +935,15 @@ def source_landing_page(
     record); one key read of the stream's unattributed tally.
     """
 
+    stream_id = _resolve_stream_arg(conn, stream)
+    if stream_id is None:
+        return SourceLandingPage(sources=(), stop=None, unattributed=0)
     page: list[tuple[str, list[tuple[str, int]]]] = []
     more = False
     cursor = conn.execute(
         "SELECT logical_source, contract_digest, landings FROM capture_source_tallies "
-        "WHERE stream=? AND logical_source>? ORDER BY logical_source, contract_digest",
-        (stream, "" if after is None else after),
+        "WHERE stream_id=? AND logical_source>? ORDER BY logical_source, contract_digest",
+        (stream_id, "" if after is None else after),
     )
     try:
         for source, contract, count in cursor:
@@ -607,12 +958,14 @@ def source_landing_page(
     sources: list[SourceLandings] = []
     for source, counts in page:
         row = conn.execute(
-            "SELECT r.id,r.recorded_at,r.partition_id,r.sequence,r.run_id,r.payload_digest "
+            "SELECT r.id,r.recorded_at,pn.partition_id,r.sequence,rn.run_id,r.payload_digest "
             "FROM capture_selectors c INDEXED BY capture_source_latest "
             "JOIN records r ON r.id=c.record_id "
-            "WHERE c.stream=? AND c.logical_source=? "
+            "JOIN partition_names pn ON pn.id=r.part_id "
+            "LEFT JOIN run_names rn ON rn.id=r.run_ref "
+            "WHERE c.stream_id=? AND c.logical_source=? "
             "ORDER BY c.landed_at DESC, c.record_id DESC LIMIT 1",
-            (stream, source),
+            (stream_id, source),
         ).fetchone()
         sources.append(
             SourceLandings(
@@ -624,14 +977,14 @@ def source_landing_page(
                     partition_id=str(row[2]),
                     position=int(row[3]),
                     run_id=None if row[4] is None else str(row[4]),
-                    payload_digest=str(row[5]),
+                    payload_digest=_unpack_digest(row[5]),
                 ),
             )
         )
     lost = conn.execute(
         "SELECT landings FROM capture_source_tallies "
-        "WHERE stream=? AND logical_source='' AND contract_digest=''",
-        (stream,),
+        "WHERE stream_id=? AND logical_source='' AND contract_digest=''",
+        (stream_id,),
     ).fetchone()
     return SourceLandingPage(
         sources=tuple(sources),
@@ -664,9 +1017,28 @@ class JournalIndex:
     def _open(self) -> sqlite3.Connection:
         """Connect, migrate and initialize the index file once for this process."""
 
-        conn = sqlite3.connect(self.path, check_same_thread=False)
+        import time
+
+        conn = sqlite3.connect(self.path, timeout=30.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         try:
+            conn.execute("PRAGMA busy_timeout=30000")
+            # SQLite returns SQLITE_BUSY immediately (without waiting on
+            # busy_timeout) when concurrent connections switch a DELETE-mode
+            # database to WAL at the same instant; retry briefly on lock race.
+            for attempt in range(20):
+                try:
+                    mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+                    if mode != "wal":
+                        conn.execute("PRAGMA journal_mode=WAL")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if attempt == 19 or (
+                        "locked" not in str(exc).lower() and "busy" not in str(exc).lower()
+                    ):
+                        raise
+                    time.sleep(0.01 * (attempt + 1))
+            conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA foreign_keys=ON")
             if conn.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION:
                 _rebuild_schema(conn)
@@ -739,9 +1111,11 @@ class JournalIndex:
         """Index the just-bound group, only if the log proves the exact extension."""
         first, _, _ = frames[0]
         end = frames[-1][0] + frames[-1][1]
+        stream_id = _intern_stream(conn, _key(stream))
+        part_id = _intern_partition(conn, partition_id)
         prior = conn.execute(
-            "SELECT end_offset,sequence,digest FROM partitions WHERE stream=? AND partition_id=?",
-            (_key(stream), partition_id),
+            "SELECT end_offset,sequence,digest FROM partitions WHERE stream_id=? AND part_id=?",
+            (stream_id, part_id),
         ).fetchone()
         record = frames[0][2].record
         if (
@@ -754,46 +1128,54 @@ class JournalIndex:
                 and (
                     prior[0] != first
                     or prior[1] != record.sequence - 1
-                    or prior[2] != record.previous_record_digest
+                    or _unpack_digest(prior[2]) != record.previous_record_digest
                 )
             )
         ):
             self._sync(conn, stream, partition_id, directory=directory)
             raise JournalIntegrityError("journal changed during fenced append")
         rows = []
+        run_cache: dict[str, int] = {}
         for offset, size, stored in frames:
             item = stored.record
+            run_ref: int | None = None
+            if item.run_id is not None:
+                run_ref = run_cache.get(item.run_id)
+                if run_ref is None:
+                    run_ref = _intern_run(conn, item.run_id)
+                    assert run_ref is not None
+                    run_cache[item.run_id] = run_ref
             rows.append(
                 (
-                    _key(stream),
-                    partition_id,
+                    stream_id,
+                    part_id,
                     item.sequence,
                     offset,
                     size,
-                    stored.record_digest,
-                    item.previous_record_digest,
+                    _pack_digest(stored.record_digest),
+                    _pack_digest(item.previous_record_digest),
                     item.event_kind,
-                    item.run_id,
+                    run_ref,
                     item.occurrence_id,
-                    item.payload_digest,
+                    _pack_digest(item.payload_digest),
                     format_datetime(item.recorded_at),
                 )
             )
         insert_rows(
             conn,
-            "records(stream,partition_id,sequence,offset,size,digest,previous,"
-            "event_kind,run_id,occurrence_id,payload_digest,recorded_at)",
+            "records(stream_id,part_id,sequence,offset,size,digest,previous,"
+            "event_kind,run_ref,occurrence_id,payload_digest,recorded_at)",
             rows,
         )
         last = frames[-1][2]
         conn.execute(
             "INSERT OR REPLACE INTO partitions VALUES(?,?,?,?,?,?)",
             (
-                _key(stream),
-                partition_id,
+                stream_id,
+                part_id,
                 end,
                 last.record.sequence,
-                last.record_digest,
+                _pack_digest(last.record_digest),
                 ":".join(map(str, after)),
             ),
         )
@@ -813,30 +1195,34 @@ class JournalIndex:
             directory = self.backend._partition_directory(stream, partition_id, create=False)
         log = directory / "records.log"
         if not log.exists():
-            # The log is the authority: with none, the journal is empty. A
-            # locator that outlived its log (a first append commits it without
-            # the log being durable) is dropped, so no head or record of the
-            # lost log is served.
-            if conn.execute(
-                "SELECT 1 FROM partitions WHERE stream=? AND partition_id=?",
-                (_key(stream), partition_id),
-            ).fetchone():
+            stream_id = _lookup_stream(conn, _key(stream))
+            part_id = _lookup_partition(conn, partition_id)
+            if (
+                stream_id is not None
+                and part_id is not None
+                and conn.execute(
+                    "SELECT 1 FROM partitions WHERE stream_id=? AND part_id=?",
+                    (stream_id, part_id),
+                ).fetchone()
+            ):
                 conn.execute(
-                    "DELETE FROM records WHERE stream=? AND partition_id=?",
-                    (_key(stream), partition_id),
+                    "DELETE FROM records WHERE stream_id=? AND part_id=?",
+                    (stream_id, part_id),
                 )
                 conn.execute(
-                    "DELETE FROM partitions WHERE stream=? AND partition_id=?",
-                    (_key(stream), partition_id),
+                    "DELETE FROM partitions WHERE stream_id=? AND part_id=?",
+                    (stream_id, part_id),
                 )
             return
+        stream_id = _intern_stream(conn, _key(stream))
+        part_id = _intern_partition(conn, partition_id)
         stat = log.stat()
         signature = (
             f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
         )
         prior = conn.execute(
-            "SELECT * FROM partitions WHERE stream=? AND partition_id=?",
-            (_key(stream), partition_id),
+            "SELECT * FROM partitions WHERE stream_id=? AND part_id=?",
+            (stream_id, part_id),
         ).fetchone()
         if (
             prior is not None
@@ -852,12 +1238,17 @@ class JournalIndex:
             and stat.st_size > prior["end_offset"]
             and prior["signature"].split(":")[:2] == signature.split(":")[:2]
         ):
-            offset, sequence, previous = prior["end_offset"], prior["sequence"], prior["digest"]
+            offset, sequence, previous = (
+                prior["end_offset"],
+                prior["sequence"],
+                _unpack_digest(prior["digest"]),
+            )
         else:
             conn.execute(
-                "DELETE FROM records WHERE stream=? AND partition_id=?",
-                (_key(stream), partition_id),
+                "DELETE FROM records WHERE stream_id=? AND part_id=?",
+                (stream_id, part_id),
             )
+        run_cache_sync: dict[str, int] = {}
         for start, size, stored in self.backend._read_frames(
             directory,
             stream=stream,
@@ -869,22 +1260,29 @@ class JournalIndex:
             previous=previous,
         ):
             record = stored.record
+            run_ref_sync: int | None = None
+            if record.run_id is not None:
+                run_ref_sync = run_cache_sync.get(record.run_id)
+                if run_ref_sync is None:
+                    run_ref_sync = _intern_run(conn, record.run_id)
+                    assert run_ref_sync is not None
+                    run_cache_sync[record.run_id] = run_ref_sync
             conn.execute(
-                "INSERT INTO records(stream,partition_id,sequence,offset,size,digest,previous,"
-                "event_kind,run_id,occurrence_id,payload_digest,recorded_at) "
+                "INSERT INTO records(stream_id,part_id,sequence,offset,size,digest,previous,"
+                "event_kind,run_ref,occurrence_id,payload_digest,recorded_at) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
-                    _key(stream),
-                    partition_id,
+                    stream_id,
+                    part_id,
                     record.sequence,
                     start,
                     size,
-                    stored.record_digest,
-                    record.previous_record_digest,
+                    _pack_digest(stored.record_digest),
+                    _pack_digest(record.previous_record_digest),
                     record.event_kind,
-                    record.run_id,
+                    run_ref_sync,
                     record.occurrence_id,
-                    record.payload_digest,
+                    _pack_digest(record.payload_digest),
                     format_datetime(record.recorded_at),
                 ),
             )
@@ -895,7 +1293,7 @@ class JournalIndex:
         )
         conn.execute(
             "INSERT OR REPLACE INTO partitions VALUES(?,?,?,?,?,?)",
-            (_key(stream), partition_id, offset, sequence, previous, signature),
+            (stream_id, part_id, offset, sequence, _pack_digest(previous), signature),
         )
 
     def sync(
@@ -924,15 +1322,23 @@ class JournalIndex:
     def head(self, stream: JournalStreamIdentityV1, partition_id: str) -> JournalPartitionHeadV1:
         with self.connection() as conn:
             self._sync(conn, stream, partition_id)
-            row = conn.execute(
-                "SELECT sequence,digest FROM partitions WHERE stream=? AND partition_id=?",
-                (_key(stream), partition_id),
-            ).fetchone()
+            stream_id = _lookup_stream(conn, _key(stream))
+            part_id = _lookup_partition(conn, partition_id)
+            row = (
+                None
+                if stream_id is None or part_id is None
+                else conn.execute(
+                    "SELECT sequence,digest FROM partitions WHERE stream_id=? AND part_id=?",
+                    (stream_id, part_id),
+                ).fetchone()
+            )
             return JournalPartitionHeadV1(
                 stream=stream,
                 partition_id=partition_id,
                 sequence=row[0] if row else 0,
-                record_digest=row[1] if row else journal_genesis_digest(stream, partition_id),
+                record_digest=(
+                    _unpack_digest(row[1]) if row else journal_genesis_digest(stream, partition_id)
+                ),
             )
 
     def read_row(self, row: sqlite3.Row) -> StoredProcedureJournalRecordV1:
@@ -948,11 +1354,11 @@ class JournalIndex:
             recover_tail=False,
             offset=row["offset"],
             sequence=row["sequence"] - 1,
-            previous=row["previous"],
+            previous=_unpack_digest(row["previous"]),
         )
         try:
             _, size, stored = next(frames)
-            if size != row["size"] or stored.record_digest != row["digest"]:
+            if size != row["size"] or stored.record_digest != _unpack_digest(row["digest"]):
                 raise JournalIntegrityError("indexed journal record differs from retained bytes")
             return stored
         except StopIteration as exc:
@@ -977,38 +1383,61 @@ class JournalIndex:
         with self.connection() as conn:
             if partition_id is not None:
                 self._sync(conn, stream, partition_id)
-            where = ["stream=?"]
-            args: list[Any] = [_key(stream)]
+            stream_id = _lookup_stream(conn, _key(stream))
+            if stream_id is None:
+                return ()
+            part_id: int | None = None
+            if partition_id is not None:
+                part_id = _lookup_partition(conn, partition_id)
+                if part_id is None:
+                    return ()
+            run_ref: int | None = None
+            if run_id is not None:
+                run_ref = _lookup_run(conn, run_id)
+                if run_ref is None:
+                    return ()
+            where = ["r.stream_id=?"]
+            args: list[Any] = [stream_id]
+            if part_id is not None:
+                where.append("r.part_id=?")
+                args.append(part_id)
+            if run_ref is not None:
+                where.append("r.run_ref=?")
+                args.append(run_ref)
             for name, value in (
-                ("partition_id", partition_id),
-                ("run_id", run_id),
-                ("event_kind", event_kind),
-                ("occurrence_id", occurrence_id),
-                ("payload_digest", payload_digest),
+                ("r.event_kind", event_kind),
+                ("r.occurrence_id", occurrence_id),
             ):
                 if value is not None:
                     where.append(f"{name}=?")
                     args.append(value)
+            if payload_digest is not None:
+                where.append("r.payload_digest=?")
+                args.append(_pack_digest(payload_digest))
             for op, bound in ((">=", first_sequence), ("<=", last_sequence)):
                 if bound is not None:
-                    where.append(f"sequence{op}?")
+                    where.append(f"r.sequence{op}?")
                     args.append(bound)
             order = "DESC" if descending else "ASC"
             # An exact payload, occurrence or run is one short index range; without the
             # hint the planner may prefer an index that only serves the order.
             hint = (
                 " INDEXED BY records_occurrence"
-                if occurrence_id is not None and partition_id is not None
+                if occurrence_id is not None and part_id is not None
                 else " INDEXED BY records_run_kind"
-                if run_id is not None and event_kind is not None
+                if run_ref is not None
                 else " INDEXED BY records_payload"
                 if payload_digest is not None and event_kind is not None
                 else ""
             )
             sql = (
-                f"SELECT * FROM records{hint} WHERE "
+                f"SELECT r.*, s.stream AS stream, p.partition_id AS partition_id "
+                f"FROM records r{hint} "
+                f"JOIN streams s ON s.id=r.stream_id "
+                f"JOIN partition_names p ON p.id=r.part_id "
+                f"WHERE "
                 + " AND ".join(where)
-                + f" ORDER BY sequence {order}, partition_id {order}"
+                + f" ORDER BY r.sequence {order}, p.partition_id {order}"
             )
             if limit is not None:
                 sql += " LIMIT ?"
@@ -1036,59 +1465,73 @@ class JournalIndex:
         positions that no longer exist, so it refuses rather than guess.
         """
 
-        where = ["a.stream=?", "a.event_kind='admission_bound'", "a.run_id IS NOT NULL"]
-        args: list[Any] = [_key(stream)]
-        if partition_id is not None:
-            where.append("a.partition_id=?")
-            args.append(partition_id)
-        if run_id is not None:
-            where.append("a.run_id=?")
-            args.append(run_id)
-        # Each shape names the index whose range holds exactly its candidates.
-        source = "records a INDEXED BY " + (
-            "records_run_kind"
-            if run_id is not None
-            else "records_partition_position"
-            if partition_id is not None
-            else "records_kind_position"
-        )
-        if running_only:
-            # Only open admissions are visited: finished history is never scanned.
-            source = (
-                "open_runs o INDEXED BY "
-                + ("open_runs_partition" if partition_id is not None else "open_runs_stream")
-                + " JOIN records a ON a.id=o.row_id"
-            )
-            where.append("o.stream=?")
-            args.append(_key(stream))
-            if partition_id is not None:
-                where.append("o.partition_id=?")
-                args.append(partition_id)
-        final = (
-            "(SELECT f.payload_digest FROM records f INDEXED BY records_run_kind "
-            "WHERE f.stream=a.stream AND f.run_id=a.run_id AND f.event_kind='attempt_finalized' "
-            "ORDER BY f.sequence DESC LIMIT 1)"
-        )
         with self.connection() as conn:
             identity = conn.execute(
                 "SELECT identity FROM index_identity WHERE singleton=1"
             ).fetchone()[0]
-            if after is not None:
-                if after[0] != identity:
-                    raise RunPageInvalidated(
-                        "the run index was rebuilt since this page's first read"
-                    )
+            if after is not None and after[0] != identity:
+                raise RunPageInvalidated("the run index was rebuilt since this page's first read")
+            stream_id = _lookup_stream(conn, _key(stream))
+            if stream_id is None:
+                return (), False
+            part_id: int | None = None
+            if partition_id is not None:
+                part_id = _lookup_partition(conn, partition_id)
+                if part_id is None:
+                    return (), False
+            run_ref: int | None = None
+            if run_id is not None:
+                run_ref = _lookup_run(conn, run_id)
+                if run_ref is None:
+                    return (), False
+            where = ["a.stream_id=?", "a.event_kind='admission_bound'", "a.run_ref IS NOT NULL"]
+            args: list[Any] = [stream_id]
+            if part_id is not None:
+                where.append("a.part_id=?")
+                args.append(part_id)
+            if run_ref is not None:
+                where.append("a.run_ref=?")
+                args.append(run_ref)
+            # Each shape names the index whose range holds exactly its candidates.
+            source = "records a INDEXED BY " + (
+                "records_run_kind"
+                if run_ref is not None
+                else "records_partition_position"
+                if part_id is not None
+                else "records_kind_position"
+            )
+            if running_only:
+                # Only open admissions are visited: finished history is never scanned.
+                source = (
+                    "open_runs o INDEXED BY "
+                    + ("open_runs_partition" if part_id is not None else "open_runs_stream")
+                    + " CROSS JOIN records a ON a.id=o.row_id"
+                )
+                where.append("o.stream_id=?")
+                args.append(stream_id)
+                if part_id is not None:
+                    where.append("o.part_id=?")
+                    args.append(part_id)
+            final = (
+                "(SELECT f.payload_digest FROM records f INDEXED BY records_run_kind "
+                "WHERE f.stream_id=a.stream_id AND f.run_ref=a.run_ref "
+                "AND f.event_kind='attempt_finalized' "
+                "ORDER BY f.sequence DESC LIMIT 1)"
+            )
             order = "o.row_id" if running_only else "a.id"
             if after is not None:
                 where.append(f"{order}<?")
                 args.append(after[1])
             rows = conn.execute(
-                f"SELECT a.id AS row_id, a.run_id AS run_id, a.recorded_at AS admitted_at, "
-                f"a.partition_id AS partition_id, a.payload_digest AS payload_digest, "
+                f"SELECT a.id AS row_id, rn.run_id AS run_id, a.recorded_at AS admitted_at, "
+                f"pn.partition_id AS partition_id, a.payload_digest AS payload_digest, "
                 f"{final} AS final_digest, "
                 "(SELECT count(*) FROM records n INDEXED BY records_run_kind "
-                "WHERE n.stream=a.stream AND n.run_id=a.run_id AND n.event_kind='node_fired') "
-                f"AS nodes FROM {source} WHERE "
+                "WHERE n.stream_id=a.stream_id AND n.run_ref=a.run_ref "
+                "AND n.event_kind='node_fired') "
+                f"AS nodes FROM {source} "
+                f"CROSS JOIN partition_names pn ON pn.id=a.part_id "
+                f"CROSS JOIN run_names rn ON rn.id=a.run_ref WHERE "
                 + " AND ".join(where)
                 + f" ORDER BY {order} DESC LIMIT ?",
                 (*args, limit + 1),
@@ -1099,8 +1542,10 @@ class JournalIndex:
                     run_id=row["run_id"],
                     admitted_at=row["admitted_at"],
                     partition_id=row["partition_id"],
-                    admission_payload_digest=row["payload_digest"],
-                    final_payload_digest=row["final_digest"],
+                    admission_payload_digest=_unpack_digest(row["payload_digest"]),
+                    final_payload_digest=(
+                        None if row["final_digest"] is None else _unpack_digest(row["final_digest"])
+                    ),
                     nodes_done=int(row["nodes"]),
                     index_identity=str(identity),
                     row_id=int(row["row_id"]),
@@ -1120,48 +1565,85 @@ class JournalIndex:
     ) -> tuple[EventLocator, ...]:
         """One kind's records, newest record instant first: a locator read.
 
-        One range of ``records_event`` in its own order (instant, partition,
-        sequence), starting strictly ``before`` that key when one is given, so a
-        page costs its rows and never the records newer or older than it. The
-        key is the journal's own (it survives an index rebuild), and a record
-        appended later with a newer instant never lands behind it. No payload
-        is read.
+        One direct seek on ``event_newest`` in lexical
+        ``(recorded_at, partition_id, sequence)`` order, starting strictly
+        ``before`` that key when one is given, so a page costs O(limit) work
+        regardless of partition count or timestamp ties.
         """
 
+        if limit <= 0:
+            return ()
         with self.connection() as conn:
+            stream_id = _lookup_stream(conn, _key(stream))
+            if stream_id is None:
+                return ()
             rows = rows_before(
                 conn,
-                select="id,recorded_at,partition_id,sequence,run_id,payload_digest",
-                source="records INDEXED BY records_event",
-                where="stream=? AND event_kind=?",
-                args=(_key(stream), event_kind),
+                select="record_id,recorded_at,partition_id,sequence",
+                source="event_newest",
+                where="stream_id=? AND event_kind=?",
+                args=(stream_id, event_kind),
                 columns=("recorded_at", "partition_id", "sequence"),
                 bound=before,
                 limit=limit,
             )
-        return tuple(
-            EventLocator(
-                record_id=int(row[0]),
-                recorded_at=str(row[1]),
-                partition_id=str(row[2]),
-                position=int(row[3]),
-                run_id=None if row[4] is None else str(row[4]),
-                payload_digest=str(row[5]),
+            if not rows:
+                return ()
+            rec_ids = [int(row[0]) for row in rows]
+            marks = ",".join("?" for _ in rec_ids)
+            rec_info = {
+                int(rec[0]): (rec[1], rec[2])
+                for rec in conn.execute(
+                    f"SELECT id, run_ref, payload_digest FROM records WHERE id IN ({marks})",
+                    rec_ids,
+                )
+            }
+            run_refs = sorted(
+                {int(run_ref) for run_ref, _ in rec_info.values() if run_ref is not None}
             )
-            for row in rows
-        )
+            run_marks = ",".join("?" for _ in run_refs)
+            run_map = (
+                {
+                    int(rid): str(rname)
+                    for rid, rname in conn.execute(
+                        f"SELECT id, run_id FROM run_names WHERE id IN ({run_marks})",
+                        run_refs,
+                    )
+                }
+                if run_refs
+                else {}
+            )
+            return tuple(
+                EventLocator(
+                    record_id=int(row[0]),
+                    recorded_at=str(row[1]),
+                    partition_id=str(row[2]),
+                    position=int(row[3]),
+                    run_id=(
+                        None
+                        if rec_info[int(row[0])][0] is None
+                        else run_map[int(rec_info[int(row[0])][0])]
+                    ),
+                    payload_digest=_unpack_digest(rec_info[int(row[0])][1]),
+                )
+                for row in rows
+            )
 
     def run_admission_digest(self, stream: JournalStreamIdentityV1, run_id: str) -> str | None:
         """The payload digest of one run's ``admission_bound`` record: one index seek."""
 
         with self.connection() as conn:
+            stream_id = _lookup_stream(conn, _key(stream))
+            run_ref = _lookup_run(conn, run_id)
+            if stream_id is None or run_ref is None:
+                return None
             row = conn.execute(
                 "SELECT payload_digest FROM records INDEXED BY records_run_kind "
-                "WHERE stream=? AND run_id=? AND event_kind='admission_bound' "
+                "WHERE stream_id=? AND run_ref=? AND event_kind='admission_bound' "
                 "ORDER BY sequence LIMIT 1",
-                (_key(stream), run_id),
+                (stream_id, run_ref),
             ).fetchone()
-        return None if row is None else str(row[0])
+        return None if row is None else _unpack_digest(row[0])
 
     def running(
         self, stream: JournalStreamIdentityV1, *, page_size: int = 256
@@ -1186,13 +1668,18 @@ class JournalIndex:
         """Admitted run ids starting with ``prefix``, in id order: a locator read."""
 
         with self.connection() as conn:
+            stream_id = _lookup_stream(conn, _key(stream))
+            if stream_id is None:
+                return ()
             return tuple(
                 str(row[0])
                 for row in conn.execute(
-                    "SELECT DISTINCT run_id FROM records WHERE stream=? "
-                    "AND event_kind='admission_bound' AND run_id>=? AND run_id<? "
-                    "ORDER BY run_id LIMIT ?",
-                    (_key(stream), prefix, prefix + "\uffff", limit),
+                    "SELECT rn.run_id FROM run_names rn "
+                    "WHERE rn.run_id>=? AND rn.run_id<? "
+                    "AND EXISTS (SELECT 1 FROM records r INDEXED BY records_run_kind "
+                    "WHERE r.stream_id=? AND r.run_ref=rn.id AND r.event_kind='admission_bound') "
+                    "ORDER BY rn.run_id LIMIT ?",
+                    (prefix, prefix + "\uffff", stream_id, limit),
                 )
             )
 
@@ -1206,19 +1693,29 @@ class JournalIndex:
         the runs ever admitted.
         """
 
-        scope = partition_id if partition_id is not None else ""
         with self.connection() as conn:
+            stream_id = _lookup_stream(conn, _key(stream))
+            if stream_id is None:
+                return 0, 0
+            if partition_id is not None:
+                part_id = _lookup_partition(conn, partition_id)
+                if part_id is None:
+                    return 0, 0
+                scope_part_id = part_id
+            else:
+                part_id = None
+                scope_part_id = 0
             admitted = conn.execute(
-                "SELECT admitted FROM run_tallies WHERE stream=? AND partition_id=?",
-                (_key(stream), scope),
+                "SELECT admitted FROM run_tallies WHERE stream_id=? AND part_id=?",
+                (stream_id, scope_part_id),
             ).fetchone()
             running = (
                 conn.execute(
-                    "SELECT count(*) FROM open_runs WHERE stream=? AND partition_id=?",
-                    (_key(stream), partition_id),
+                    "SELECT count(*) FROM open_runs WHERE stream_id=? AND part_id=?",
+                    (stream_id, part_id),
                 )
-                if partition_id is not None
-                else conn.execute("SELECT count(*) FROM open_runs WHERE stream=?", (_key(stream),))
+                if part_id is not None
+                else conn.execute("SELECT count(*) FROM open_runs WHERE stream_id=?", (stream_id,))
             ).fetchone()
         row = (0 if admitted is None else admitted[0], running[0])
         return int(row[0]), int(row[1])
@@ -1234,13 +1731,16 @@ class JournalIndex:
         """The payload digests of one kind's records in one live-reader range, by position."""
 
         with self.connection() as conn:
+            stream_id = _lookup_stream(conn, _key(stream))
+            if stream_id is None:
+                return ()
             return tuple(
-                str(row[0])
+                _unpack_digest(row[0])
                 for row in conn.execute(
                     "SELECT DISTINCT payload_digest FROM records "
                     "INDEXED BY records_kind_position "
-                    "WHERE stream=? AND event_kind=? AND id>? AND id<=?",
-                    (_key(stream), event_kind, after, through),
+                    "WHERE stream_id=? AND event_kind=? AND id>? AND id<=?",
+                    (stream_id, event_kind, after, through),
                 )
             )
 
@@ -1263,10 +1763,16 @@ class JournalIndex:
             identity = str(
                 conn.execute("SELECT identity FROM index_identity WHERE singleton=1").fetchone()[0]
             )
+            stream_id = _lookup_stream(conn, _key(stream))
+            if stream_id is None:
+                return identity, ()
             rows = conn.execute(
-                "SELECT * FROM records INDEXED BY records_kind_position "
-                "WHERE stream=? AND event_kind=? AND id>? ORDER BY id LIMIT ?",
-                (_key(stream), event_kind, after, limit),
+                "SELECT r.*, s.stream AS stream, pn.partition_id AS partition_id "
+                "FROM records r INDEXED BY records_kind_position "
+                "JOIN streams s ON s.id=r.stream_id "
+                "JOIN partition_names pn ON pn.id=r.part_id "
+                "WHERE r.stream_id=? AND r.event_kind=? AND r.id>? ORDER BY r.id LIMIT ?",
+                (stream_id, event_kind, after, limit),
             ).fetchall()
             return identity, tuple((int(row["id"]), self.read_row(row)) for row in rows)
 
@@ -1285,14 +1791,17 @@ class JournalIndex:
             identity = conn.execute(
                 "SELECT identity FROM index_identity WHERE singleton=1"
             ).fetchone()[0]
+            stream_id = _lookup_stream(conn, _key(stream))
+            if stream_id is None:
+                return {"generation": identity, "ordinal": 0}
             ordinal = (
                 conn.execute(
-                    "SELECT coalesce(max(id),0) FROM records WHERE stream=?", (_key(stream),)
+                    "SELECT coalesce(max(id),0) FROM records WHERE stream_id=?", (stream_id,)
                 )
                 if event_kind is None
                 else conn.execute(
-                    "SELECT coalesce(max(id),0) FROM records WHERE stream=? AND event_kind=?",
-                    (_key(stream), event_kind),
+                    "SELECT coalesce(max(id),0) FROM records WHERE stream_id=? AND event_kind=?",
+                    (stream_id, event_kind),
                 )
             ).fetchone()[0]
             return {"generation": identity, "ordinal": ordinal}
@@ -1319,10 +1828,15 @@ class JournalIndex:
                 raise JournalIntegrityError(
                     "live event reader position was invalidated by an index rebuild"
                 )
+            stream_id = _lookup_stream(conn, _key(stream))
+            if stream_id is None:
+                return (), None
             rows = conn.execute(
-                "SELECT id,partition_id FROM records WHERE stream=? AND id>? AND id<=? "
-                "ORDER BY id LIMIT ?",
-                (_key(stream), after["ordinal"], through["ordinal"], limit + 1),
+                "SELECT r.id, pn.partition_id "
+                "FROM records r JOIN partition_names pn ON pn.id=r.part_id "
+                "WHERE r.stream_id=? AND r.id>? AND r.id<=? "
+                "ORDER BY r.id LIMIT ?",
+                (stream_id, after["ordinal"], through["ordinal"], limit + 1),
             ).fetchall()
         partitions = tuple(dict.fromkeys(row["partition_id"] for row in rows[:limit]))
         if len(rows) > limit:
@@ -1345,11 +1859,17 @@ class JournalIndex:
 
         with self.connection() as conn:
             self._sync(conn, stream, partition_id)
-            row = conn.execute(
-                "SELECT id,event_kind FROM records WHERE stream=? AND partition_id=? "
-                "AND sequence=?",
-                (_key(stream), partition_id, sequence),
-            ).fetchone()
+            stream_id = _lookup_stream(conn, _key(stream))
+            part_id = _lookup_partition(conn, partition_id)
+            row = (
+                None
+                if stream_id is None or part_id is None
+                else conn.execute(
+                    "SELECT id,event_kind FROM records WHERE stream_id=? AND part_id=? "
+                    "AND sequence=?",
+                    (stream_id, part_id, sequence),
+                ).fetchone()
+            )
             if row is None or row["event_kind"] != "provider_invocation_started":
                 raise JournalIntegrityError("noted invocation start is not indexed")
             conn.execute(
@@ -1374,25 +1894,91 @@ class JournalIndex:
 
         with self.connection() as conn:
             self._sync(conn, stream, partition_id)
-            row = conn.execute(
-                "SELECT id,event_kind,stream,run_id FROM records WHERE stream=? "
-                "AND partition_id=? AND sequence=?",
-                (_key(stream), partition_id, sequence),
-            ).fetchone()
+            stream_id = _lookup_stream(conn, _key(stream))
+            part_id = _lookup_partition(conn, partition_id)
+            row = (
+                None
+                if stream_id is None or part_id is None
+                else conn.execute(
+                    "SELECT id,event_kind,stream_id,run_ref FROM records WHERE stream_id=? "
+                    "AND part_id=? AND sequence=?",
+                    (stream_id, part_id, sequence),
+                ).fetchone()
+            )
             if row is None or row["event_kind"] not in PROOF_LOCATOR_KINDS:
                 raise JournalIntegrityError("noted proof record is not indexed")
             self._locate(conn, row, locators)
 
+    def note_proof_locators_batch(
+        self,
+        stream: JournalStreamIdentityV1,
+        *,
+        items: Iterable[tuple[str, int, tuple[str, ...]]],
+    ) -> None:
+        """Record locators for a batch of just-appended proof records in one transaction."""
+
+        batch = tuple(items)
+        if not batch:
+            return
+        with self.connection() as conn:
+            synced: dict[str, int | None] = {}
+            stream_id: int | None = None
+            for partition_id, sequence, locators in batch:
+                if partition_id not in synced:
+                    self._sync(conn, stream, partition_id)
+                    if stream_id is None:
+                        stream_id = _lookup_stream(conn, _key(stream))
+                    synced[partition_id] = _lookup_partition(conn, partition_id)
+                part_id = synced[partition_id]
+                row = (
+                    None
+                    if stream_id is None or part_id is None
+                    else conn.execute(
+                        "SELECT id,event_kind,stream_id,run_ref FROM records WHERE stream_id=? "
+                        "AND part_id=? AND sequence=?",
+                        (stream_id, part_id, sequence),
+                    ).fetchone()
+                )
+                if row is None or row["event_kind"] not in PROOF_LOCATOR_KINDS:
+                    raise JournalIntegrityError("noted proof record is not indexed")
+                self._locate(conn, row, locators)
+
     @staticmethod
     def _locate(conn: sqlite3.Connection, row: sqlite3.Row, locators: tuple[str, ...]) -> None:
-        if locators and row["run_id"] is not None:
+        if locators and row["run_ref"] is not None:
             insert_rows(
                 conn,
-                "proof_locators(record_id,stream,run_id,locator)",
-                [(row["id"], row["stream"], row["run_id"], locator) for locator in locators],
+                "proof_locators(record_id,stream_id,run_ref,locator)",
+                [(row["id"], row["stream_id"], row["run_ref"], locator) for locator in locators],
                 verb="INSERT OR IGNORE",
             )
         conn.execute("DELETE FROM proof_pending WHERE record_id=?", (row["id"],))
+
+    def deferred_proof_event_kinds(
+        self,
+        stream: JournalStreamIdentityV1,
+        *,
+        run_id: str,
+    ) -> frozenset[str]:
+        """Event kinds of proof records still pending/deferred for *run_id* (O(1) per kind)."""
+
+        with self.connection() as conn:
+            stream_id = _lookup_stream(conn, _key(stream))
+            run_ref = _lookup_run(conn, run_id)
+            if stream_id is None or run_ref is None:
+                return frozenset()
+            present: set[str] = set()
+            for kind in sorted(PROOF_LOCATOR_KINDS):
+                if (
+                    conn.execute(
+                        "SELECT 1 FROM proof_pending INDEXED BY proof_pending_run_kind "
+                        "WHERE stream_id=? AND run_ref=? AND event_kind=? LIMIT 1",
+                        (stream_id, run_ref, kind),
+                    ).fetchone()
+                    is not None
+                ):
+                    present.add(kind)
+            return frozenset(present)
 
     def located_records(
         self,
@@ -1403,47 +1989,71 @@ class JournalIndex:
         bodies: Any,
         access: Any,
         retry: bool = False,
+        expand: bool = True,
+        first_match: bool = False,
     ) -> tuple[tuple[StoredProcedureJournalRecordV1, ...], bool]:
-        """The records of one run a citation of these locators reads, and whether any are held back.
+        """The records of one run a citation of these locators reads, plus deferred status."""
 
-        The records are every record naming one of the locators, the records
-        sharing a Source occurrence with them (its derived request and Source
-        read), and the run's admissions: never another record of the run, nor
-        of another run. The run's proof records indexed without a note are
-        projected first, once each, from their payloads. A record that cannot be
-        projected -- its frame or payload unreadable, or not a journal payload
-        -- is left pending, deferred under the current body landing head, and
-        never fails the lookup: it is tried again once that head moves, or with
-        ``retry`` (a lookup that missed). The second value says whether the run
-        still holds such a record, so the caller knows a miss may rest on it.
-        """
-
-        key = _key(stream)
+        if not locators:
+            return (), False
         head = _landing_head(bodies)
         with self.connection() as conn:
-            for row in _pending_rows(conn, key, run_id, head=None if retry else head):
-                try:
-                    stored = self.read_row(row)
-                    payload = read_payload(bodies, stored.record.payload_digest, access=access)
-                    if isinstance(payload, UnavailablePayload):
-                        raise LookupError("proof payload unavailable")
-                    found = proof_locators(row["event_kind"], payload)
-                except (LookupError, OSError, TypeError, CruxibleError, ValueError):
-                    conn.execute(
-                        "UPDATE proof_pending SET deferred_at=? WHERE record_id=?",
-                        (head or "", row["id"]),
+            stream_id = _lookup_stream(conn, _key(stream))
+            run_ref = _lookup_run(conn, run_id)
+            if stream_id is None or run_ref is None:
+                return (), False
+            missing: set[str] | None = None
+            allowed_kinds: frozenset[str] | None = None
+            if not expand:
+                present = _present_locators(conn, stream_id, run_ref, locators)
+                missing = set(locators) - present
+                if missing:
+                    allowed_kinds = _locator_event_kinds(missing)
+            if expand or missing:
+                pending_iter: Iterable[sqlite3.Row] = (
+                    _iter_pending_rows_by_kinds(
+                        conn,
+                        stream_id,
+                        run_ref,
+                        head=head,
+                        event_kinds=allowed_kinds,
+                        chunk_size=1 if first_match else 8,
+                        retry=retry,
                     )
-                    continue
-                self._locate(conn, row, found)
+                    if allowed_kinds is not None
+                    else _pending_rows(conn, stream_id, run_id, head=None if retry else head)
+                )
+                for row in pending_iter:
+                    try:
+                        stored = self.read_row(row)
+                        payload = read_payload(bodies, stored.record.payload_digest, access=access)
+                        if isinstance(payload, UnavailablePayload):
+                            raise LookupError("proof payload unavailable")
+                        found = proof_locators(row["event_kind"], payload)
+                    except (LookupError, OSError, TypeError, CruxibleError, ValueError):
+                        conn.execute(
+                            "UPDATE proof_pending SET deferred_at=? WHERE record_id=?",
+                            (head or "", row["id"]),
+                        )
+                        continue
+                    self._locate(conn, row, found)
+                    if missing is not None:
+                        missing.difference_update(found)
+                        if first_match and not missing:
+                            break
             held = (
                 conn.execute(
                     "SELECT 1 FROM proof_pending INDEXED BY proof_pending_run "
-                    "WHERE stream=? AND run_id=? LIMIT 1",
-                    (key, run_id),
+                    "WHERE stream_id=? AND run_ref=? LIMIT 1",
+                    (stream_id, run_ref),
                 ).fetchone()
                 is not None
             )
-            rows = _cited_rows(conn, key, run_id, locators)
+            rows = (
+                _cited_rows(conn, stream_id, run_id, locators)
+                if expand
+                else _direct_located_rows(conn, stream_id, run_id, locators)
+            )
             return tuple(self.read_row(row) for row in rows), held
 
     def invocation_runs(
@@ -1465,14 +2075,20 @@ class JournalIndex:
 
         access = BodyAccessContext(principal_id="provider-recovery", can_read_body=True)
         with self.connection() as conn:
+            stream_id = _lookup_stream(conn, _key(stream))
+            if stream_id is None:
+                return {}
             while True:
                 pending = conn.execute(
                     # Driven by the pending rows of this stream: when none are
                     # pending, nothing else is visited.
-                    "SELECT r.* FROM invocation_pending p INDEXED BY invocation_pending_stream "
+                    "SELECT r.*, s.stream AS stream, pn.partition_id AS partition_id "
+                    "FROM invocation_pending p INDEXED BY invocation_pending_stream "
                     "JOIN records r ON r.id=p.record_id "
-                    "WHERE p.stream=? ORDER BY p.record_id LIMIT 1024",
-                    (_key(stream),),
+                    "JOIN streams s ON s.id=r.stream_id "
+                    "JOIN partition_names pn ON pn.id=r.part_id "
+                    "WHERE p.stream_id=? ORDER BY p.record_id LIMIT 1024",
+                    (stream_id,),
                 ).fetchall()
                 if not pending:
                     break
@@ -1498,10 +2114,12 @@ class JournalIndex:
             found: dict[str, tuple[str, str]] = {}
             for invocation_id in invocation_ids:
                 row = conn.execute(
-                    "SELECT r.run_id,r.partition_id FROM invocation_locators l "
+                    "SELECT rn.run_id, pn.partition_id FROM invocation_locators l "
                     "JOIN records r ON r.id=l.record_id "
-                    "WHERE l.invocation_id=? AND r.stream=? ORDER BY l.record_id LIMIT 1",
-                    (invocation_id, _key(stream)),
+                    "JOIN partition_names pn ON pn.id=r.part_id "
+                    "LEFT JOIN run_names rn ON rn.id=r.run_ref "
+                    "WHERE l.invocation_id=? AND r.stream_id=? ORDER BY l.record_id LIMIT 1",
+                    (invocation_id, stream_id),
                 ).fetchone()
                 if row is not None and row[0] is not None:
                     found[invocation_id] = (str(row[0]), str(row[1]))
@@ -1511,30 +2129,25 @@ class JournalIndex:
     def _project_landings(
         self, conn: sqlite3.Connection, stream: JournalStreamIdentityV1, bodies: Any
     ) -> bool:
-        """Project up to one chunk of new landings; whether the projection is caught up.
-
-        Each produced_capture record is read once, after the high-water mark:
-        its contract, its logical source (from its Capture's envelope), its
-        landing instant and stream. A lost payload records the landing as
-        unattributed; a lost envelope keeps it, with no source, marked lost.
-
-        What it writes is kept for good, so it reads the store as it is now,
-        never at the positions of a read it runs inside: a landing appended
-        after that read pinned the body store's landing log has an envelope
-        the pinned read cannot see, and recording it lost would misattribute
-        it permanently.
-        """
+        """Project up to one chunk of new landings; whether the projection is caught up."""
 
         from cruxible_core.storage.cas import BodyAccessContext
 
         access = BodyAccessContext(principal_id="trigger-discovery", can_read_body=True)
+        stream_id = _lookup_stream(conn, _key(stream))
+        if stream_id is None:
+            return True
         progress = conn.execute(
-            "SELECT record_id FROM capture_progress WHERE stream=?", (_key(stream),)
+            "SELECT record_id FROM capture_progress WHERE stream_id=?", (stream_id,)
         ).fetchone()
         fresh = conn.execute(
-            "SELECT * FROM records WHERE stream=? AND event_kind='produced_capture' "
-            "AND id>? ORDER BY id LIMIT ?",
-            (_key(stream), progress[0] if progress else 0, _LANDING_CHUNK + 1),
+            "SELECT r.*, s.stream AS stream, pn.partition_id AS partition_id "
+            "FROM records r "
+            "JOIN streams s ON s.id=r.stream_id "
+            "JOIN partition_names pn ON pn.id=r.part_id "
+            "WHERE r.stream_id=? AND r.event_kind='produced_capture' "
+            "AND r.id>? ORDER BY r.id LIMIT ?",
+            (stream_id, progress[0] if progress else 0, _LANDING_CHUNK + 1),
         ).fetchall()
         for row in fresh[:_LANDING_CHUNK]:
             stored = self.read_row(row)
@@ -1543,7 +2156,7 @@ class JournalIndex:
                 conn.execute(
                     "INSERT INTO capture_unattributed SELECT ?,? WHERE NOT EXISTS("
                     "SELECT 1 FROM capture_unattributed WHERE record_id=?)",
-                    (row["id"], _key(stream), row["id"]),
+                    (row["id"], stream_id, row["id"]),
                 )
                 continue
             if (
@@ -1560,12 +2173,12 @@ class JournalIndex:
                 source = None
             conn.execute(
                 "INSERT INTO capture_selectors(record_id,contract_digest,logical_source,"
-                "stream,landed_at,source_lost) VALUES (?,?,?,?,?,?)",
+                "stream_id,landed_at,source_lost) VALUES (?,?,?,?,?,?)",
                 (
                     row["id"],
                     payload["capture_contract_digest"],
                     source,
-                    _key(stream),
+                    stream_id,
                     row["recorded_at"],
                     int(lost),
                 ),
@@ -1584,11 +2197,11 @@ class JournalIndex:
             ):
                 conn.execute(
                     "INSERT OR IGNORE INTO source_capture_landings("
-                    "record_id,stream,source_id,logical_source,contract_digest,"
+                    "record_id,stream_id,source_id,logical_source,contract_digest,"
                     "capture_digest,recorded_at) VALUES (?,?,?,?,?,?,?)",
                     (
                         row["id"],
-                        _key(stream),
+                        stream_id,
                         src_id,
                         log_src,
                         payload["capture_contract_digest"],
@@ -1599,7 +2212,7 @@ class JournalIndex:
         if fresh:
             conn.execute(
                 "INSERT OR REPLACE INTO capture_progress VALUES(?,?)",
-                (_key(stream), fresh[min(len(fresh), _LANDING_CHUNK) - 1]["id"]),
+                (stream_id, fresh[min(len(fresh), _LANDING_CHUNK) - 1]["id"]),
             )
         return len(fresh) <= _LANDING_CHUNK
 
@@ -1611,14 +2224,7 @@ class JournalIndex:
         limit: int,
         after: str | None,
     ) -> SourceLandingPage:
-        """One page of logical sources by name, each with its landings: tallies and one seek.
-
-        New landings are projected first, a chunk per transaction, each read
-        once whatever reads it next (Capture-landing Triggers project the same
-        rows). The page then walks the per-source tallies and seeks each
-        source's newest landing: it costs its sources and their contracts,
-        never their landings.
-        """
+        """One page of logical sources by name, each with its landings: tallies and one seek."""
 
         while True:
             with self.connection() as conn:
@@ -1633,14 +2239,17 @@ class JournalIndex:
     ) -> bool:
         """Resolve contract_identity once per projected produced_capture record."""
 
+        stream_id = _lookup_stream(conn, _key(stream))
+        if stream_id is None:
+            return True
         progress = conn.execute(
-            "SELECT record_id FROM capture_name_progress WHERE stream=?", (_key(stream),)
+            "SELECT record_id FROM capture_name_progress WHERE stream_id=?", (stream_id,)
         ).fetchone()
         pending = conn.execute(
             "SELECT record_id, contract_digest FROM capture_selectors "
             "INDEXED BY capture_selectors_stream_record "
-            "WHERE stream=? AND record_id>? ORDER BY record_id LIMIT 1025",
-            (_key(stream), 0 if progress is None else progress[0]),
+            "WHERE stream_id=? AND record_id>? ORDER BY record_id LIMIT 1025",
+            (stream_id, 0 if progress is None else progress[0]),
         ).fetchall()
         for record_id, digest in pending[:1024]:
             known = conn.execute(
@@ -1662,7 +2271,7 @@ class JournalIndex:
         if pending:
             conn.execute(
                 "INSERT OR REPLACE INTO capture_name_progress VALUES(?,?)",
-                (_key(stream), pending[min(len(pending), 1024) - 1][0]),
+                (stream_id, pending[min(len(pending), 1024) - 1][0]),
             )
         return len(pending) <= 1024
 
@@ -1679,11 +2288,14 @@ class JournalIndex:
         while True:
             with self.connection() as conn:
                 if self._project_landings(conn, stream, bodies):
+                    stream_id = _lookup_stream(conn, _key(stream))
+                    if stream_id is None:
+                        return False
                     row = conn.execute(
                         "SELECT 1 FROM source_capture_landings "
                         "INDEXED BY source_capture_by_digest "
-                        "WHERE stream=? AND source_id=? AND capture_digest=? LIMIT 1",
-                        (_key(stream), source_id, capture_digest),
+                        "WHERE stream_id=? AND source_id=? AND capture_digest=? LIMIT 1",
+                        (stream_id, source_id, capture_digest),
                     ).fetchone()
                     return row is not None
 
@@ -1708,24 +2320,32 @@ class JournalIndex:
                     continue
                 if not self._project_capture_contract_names(conn, stream, resolve_contract):
                     continue
-                key = _key(stream)
+                stream_id = _lookup_stream(conn, _key(stream))
+                if stream_id is None:
+                    return None
                 by_digest = conn.execute(
-                    "SELECT r.*, s.capture_digest "
+                    "SELECT r.*, st.stream AS stream, pn.partition_id AS partition_id, "
+                    "s.capture_digest "
                     "FROM source_capture_landings s INDEXED BY source_capture_latest_digest "
                     "JOIN records r ON r.id=s.record_id "
-                    "WHERE s.stream=? AND s.source_id=? AND s.logical_source=? "
+                    "JOIN streams st ON st.id=r.stream_id "
+                    "JOIN partition_names pn ON pn.id=r.part_id "
+                    "WHERE s.stream_id=? AND s.source_id=? AND s.logical_source=? "
                     "AND s.contract_digest=? AND s.recorded_at<=? "
                     "ORDER BY s.recorded_at DESC, s.record_id DESC LIMIT 1",
-                    (key, source_id, logical_source, contract_digest, until_iso),
+                    (stream_id, source_id, logical_source, contract_digest, until_iso),
                 ).fetchone()
                 by_identity = conn.execute(
-                    "SELECT r.*, s.capture_digest "
+                    "SELECT r.*, st.stream AS stream, pn.partition_id AS partition_id, "
+                    "s.capture_digest "
                     "FROM source_capture_landings s INDEXED BY source_capture_latest_identity "
                     "JOIN records r ON r.id=s.record_id "
-                    "WHERE s.stream=? AND s.source_id=? AND s.logical_source=? "
+                    "JOIN streams st ON st.id=r.stream_id "
+                    "JOIN partition_names pn ON pn.id=r.part_id "
+                    "WHERE s.stream_id=? AND s.source_id=? AND s.logical_source=? "
                     "AND s.contract_identity=? AND s.recorded_at<=? "
                     "ORDER BY s.recorded_at DESC, s.record_id DESC LIMIT 1",
-                    (key, source_id, logical_source, contract_identity, until_iso),
+                    (stream_id, source_id, logical_source, contract_identity, until_iso),
                 ).fetchone()
                 candidates = [row for row in (by_digest, by_identity) if row is not None]
                 if not candidates:
@@ -1764,16 +2384,19 @@ class JournalIndex:
                     )
                 if not self._project_capture_contract_names(conn, stream, resolve_contract):
                     return (), None, False
+            stream_id = _lookup_stream(conn, _key(stream))
+            if stream_id is None:
+                return (), None, True
             args: list[Any]
             where, args = (
                 [
-                    "r.stream=?",
+                    "r.stream_id=?",
                     "c.contract_identity=?"
                     if contract_identity is not None
                     else "c.contract_digest=?",
                 ],
                 [
-                    _key(stream),
+                    stream_id,
                     contract_identity if contract_identity is not None else contract_digest,
                 ],
             )
@@ -1801,12 +2424,17 @@ class JournalIndex:
                 where.append("r.recorded_at>=?")
                 args.append(format_datetime(since))
             if cursor is not None:
-                where.append("(r.recorded_at,r.partition_id,r.sequence)<(?,?,?)")
+                where.append("(r.recorded_at,pn.partition_id,r.sequence)<(?,?,?)")
                 args.extend(cursor)
             rows = conn.execute(
-                "SELECT r.* FROM capture_selectors c JOIN records r ON r.id=c.record_id WHERE "
+                "SELECT r.*, s.stream AS stream, pn.partition_id AS partition_id "
+                "FROM capture_selectors c "
+                "JOIN records r ON r.id=c.record_id "
+                "JOIN streams s ON s.id=r.stream_id "
+                "JOIN partition_names pn ON pn.id=r.part_id "
+                "WHERE "
                 + " AND ".join(where)
-                + " ORDER BY r.recorded_at DESC,r.partition_id DESC,r.sequence DESC LIMIT ?",
+                + " ORDER BY r.recorded_at DESC,pn.partition_id DESC,r.sequence DESC LIMIT ?",
                 (*args, limit + 1),
             ).fetchall()
             selected = tuple(self.read_row(row) for row in rows[:limit])
