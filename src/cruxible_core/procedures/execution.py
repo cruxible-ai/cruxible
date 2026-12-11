@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import time
+import zlib
 from collections import Counter
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
@@ -383,6 +384,7 @@ from cruxible_core.procedures.terminal_dependencies import (
 from cruxible_core.procedures.terminal_payloads import (
     ADMISSION_BOUND_PAYLOAD_V10_TAG,
     ADMISSION_BOUND_PAYLOAD_V11_TAG,
+    ADMISSION_BOUND_PAYLOAD_V12_TAG,
     join_admission_bound_read,
     split_admission_bound_payload,
     split_derived_source_request,
@@ -576,29 +578,246 @@ class StateTapMaterialV2(_StrictExecutionModel):
         )
 
 
+class StateTapMaterialV3(_StrictExecutionModel):
+    """A Query read's retained material: compressed, coordinate-free and budget-free.
+
+    Stripping ``coordinate``, ``budgets``, evaluation instants, and redundant
+    derived top-level fields lets identical Query rows deduplicate across
+    changing accepted generations and changing remaining read ceilings. The
+    coordinate and budgets are restored from ``AcceptedStateRunInputV2`` (or
+    explicit overrides when a synthetic reader differs) before verifying
+    ``run_value_digest("state-result", value)``.
+    """
+
+    tag: Literal["playbill-state-tap-material-v3"] = "playbill-state-tap-material-v3"
+    result_body_digest: str
+    result_body_encoding: Literal["zlib-json-v1"] = "zlib-json-v1"
+    evaluated_at: str = Field(description="Reads EVALUATION INSTANT.")
+    receipt_evaluation_time: str = Field(description="Reads EVALUATION INSTANT.")
+    receipt_result_digest: str
+    coordinate: dict[str, object] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    budgets: dict[str, object] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    _body = field_validator("result_body_digest")(_cas_material_digest)
+
+    def restore(
+        self,
+        compressed: bytes,
+        *,
+        coordinate: Mapping[str, object],
+        budgets: Mapping[str, object],
+    ) -> CanonicalValue:
+        """Restore the exact Query state-tap view from compressed timeless bytes."""
+
+        try:
+            raw = zlib.decompress(compressed)
+            timeless = normalize_canonical(json.loads(raw))
+        except (zlib.error, UnicodeDecodeError, ValueError, TypeError) as exc:
+            raise ValueError("a v3 state-tap body is corrupt or non-canonical") from exc
+        if canonical_bytes(timeless) != raw:
+            raise ValueError("a v3 state-tap body is not in exact canonical form")
+        if not isinstance(timeless, dict) or set(timeless) != {"result", "receipt"}:
+            raise ValueError("a v3 state-tap body must carry only result and receipt")
+        result, receipt = timeless.get("result"), timeless.get("receipt")
+        if not isinstance(result, dict) or not isinstance(receipt, dict):
+            raise ValueError("a v3 state-tap body names no result and receipt")
+        if {"evaluated_at", "coordinate", "budgets"} & set(result) or {
+            "evaluation_time",
+            "result_digest",
+            "coordinate",
+            "budgets",
+        } & set(receipt):
+            raise ValueError("a v3 state-tap body still carries stripped volatile fields")
+        effective_coord = dict(self.coordinate if self.coordinate is not None else coordinate)
+        effective_budgets = dict(self.budgets if self.budgets is not None else budgets)
+        full_result: dict[str, Any] = {
+            **result,
+            "coordinate": effective_coord,
+            "budgets": effective_budgets,
+            "evaluated_at": self.evaluated_at,
+        }
+        full_receipt: dict[str, Any] = {
+            **receipt,
+            "coordinate": effective_coord,
+            "budgets": effective_budgets,
+            "evaluation_time": self.receipt_evaluation_time,
+            "result_digest": self.receipt_result_digest,
+        }
+        raw_rows = full_result.get("rows")
+        if not isinstance(raw_rows, list):
+            raise ValueError("a v3 state-tap result has no rows list")
+        plain_rows: list[dict[str, Any]] = []
+        has_row_conflicts = False
+        for row in raw_rows:
+            if not isinstance(row, dict) or not isinstance(row.get("fields"), list):
+                raise ValueError("a v3 state-tap result row is malformed")
+            if row.get("conflicts"):
+                has_row_conflicts = True
+            plain_rows.append(
+                {
+                    item["name"]: item["value"]
+                    for item in row["fields"]
+                    if isinstance(item, dict) and item.get("state") == "present"
+                }
+            )
+        truncation = full_result.get("truncation")
+        if not isinstance(truncation, dict):
+            raise ValueError("a v3 state-tap result lacks truncation metadata")
+        return normalize_canonical(
+            {
+                "rows": plain_rows,
+                "result": full_result,
+                "coordinate": effective_coord,
+                "definition_path": full_result.get("definition_path"),
+                "definition_digest": full_result.get("definition_digest"),
+                "receipt": full_receipt,
+                "completed": full_result.get("verdict") == "completed",
+                "truncated": bool(truncation.get("truncated")),
+                "has_conflicts": bool(full_result.get("conflicts") or has_row_conflicts),
+            }
+        )
+
+
 def retain_state_tap_material(
-    bodies: ContentAddressedBodyStore, node: ReadNode, value: CanonicalValue
+    bodies: ContentAddressedBodyStore,
+    node: ReadNode,
+    value: CanonicalValue,
+    *,
+    read_coordinate: AcceptedCoordinate | None = None,
+    effective_budgets: QueryBudgets | None = None,
 ) -> str:
     """Store one read's view; return the digest its run input names (``material_body_digest``).
 
-    A Query read stores its result without the evaluation instant
-    (deduplicated across runs and steps reading the same answer) and a
-    :class:`StateTapMaterialV2` naming it. A Claim read stores its value whole.
+    A Query read stores its coordinate-free, budget-free, instant-free result
+    body compressed with zlib (deduplicated across generations, budgets, and
+    instants) and a small :class:`StateTapMaterialV3` wrapper naming it. A
+    Claim read stores its value whole.
     """
 
+    v3 = _compact_state_view_v3(
+        value,
+        reads_claims=node.reads_claims,
+        read_coordinate=read_coordinate,
+        effective_budgets=effective_budgets,
+    )
+    if v3 is not None:
+        compressed_body, material_fields = v3
+        body = bodies.store(compressed_body)
+        material = StateTapMaterialV3(
+            result_body_digest=body.digest,
+            **material_fields,
+        )
+        return bodies.store(canonical_bytes(material.model_dump(mode="json"))).digest
     timeless = _timeless_state_view(value, reads_claims=node.reads_claims)
     if timeless is None:
         return bodies.store(canonical_bytes(value)).digest
     result = cast(dict[str, Any], cast(dict[str, Any], value)["result"])
     receipt = cast(dict[str, Any], cast(dict[str, Any], value)["receipt"])
     body = bodies.store(timeless)
-    material = StateTapMaterialV2(
+    v2_material = StateTapMaterialV2(
         result_body_digest=body.digest,
         evaluated_at=cast(str, result["evaluated_at"]),
         receipt_evaluation_time=cast(str, receipt["evaluation_time"]),
         receipt_result_digest=cast(str, receipt["result_digest"]),
     )
-    return bodies.store(canonical_bytes(material.model_dump(mode="json"))).digest
+    return bodies.store(canonical_bytes(v2_material.model_dump(mode="json"))).digest
+
+
+def _compact_state_view_v3(
+    value: object,
+    *,
+    reads_claims: bool,
+    read_coordinate: AcceptedCoordinate | None,
+    effective_budgets: QueryBudgets | None,
+) -> tuple[bytes, dict[str, Any]] | None:
+    """Build compressed v3 timeless body + wrapper fields if ``value`` has standard Query shape."""
+
+    if reads_claims or not isinstance(value, dict):
+        return None
+    result = value.get("result")
+    receipt = value.get("receipt")
+    if (
+        not isinstance(result, dict)
+        or not isinstance(receipt, dict)
+        or not isinstance(result.get("evaluated_at"), str)
+        or not isinstance(receipt.get("evaluation_time"), str)
+        or not isinstance(receipt.get("result_digest"), str)
+        or not isinstance(result.get("coordinate"), dict)
+        or not isinstance(result.get("budgets"), dict)
+        or not isinstance(result.get("rows"), list)
+        or not isinstance(result.get("truncation"), dict)
+        or result.get("coordinate") != value.get("coordinate")
+        or result.get("coordinate") != receipt.get("coordinate")
+        or result.get("budgets") != receipt.get("budgets")
+        or set(value)
+        != {
+            "rows",
+            "result",
+            "coordinate",
+            "definition_path",
+            "definition_digest",
+            "receipt",
+            "completed",
+            "truncated",
+            "has_conflicts",
+        }
+    ):
+        return None
+    plain_rows: list[dict[str, Any]] = []
+    has_row_conflicts = False
+    for row in result["rows"]:
+        if not isinstance(row, dict) or not isinstance(row.get("fields"), list):
+            return None
+        if row.get("conflicts"):
+            has_row_conflicts = True
+        plain_rows.append(
+            {
+                item["name"]: item["value"]
+                for item in row["fields"]
+                if isinstance(item, dict) and item.get("state") == "present"
+            }
+        )
+    if (
+        value["rows"] != plain_rows
+        or value["definition_path"] != result.get("definition_path")
+        or value["definition_digest"] != result.get("definition_digest")
+        or value["completed"] != (result.get("verdict") == "completed")
+        or value["truncated"] != bool(result["truncation"].get("truncated"))
+        or value["has_conflicts"] != bool(result.get("conflicts") or has_row_conflicts)
+    ):
+        return None
+    stripped_result = {
+        key: item
+        for key, item in result.items()
+        if key not in {"evaluated_at", "coordinate", "budgets"}
+    }
+    stripped_receipt = {
+        key: item
+        for key, item in receipt.items()
+        if key not in {"evaluation_time", "result_digest", "coordinate", "budgets"}
+    }
+    raw_timeless = canonical_bytes({"result": stripped_result, "receipt": stripped_receipt})
+    compressed = zlib.compress(raw_timeless, level=6)
+    input_coord = (
+        normalize_canonical(read_coordinate.model_dump(mode="json"))
+        if read_coordinate is not None
+        else None
+    )
+    input_budgets = (
+        normalize_canonical(effective_budgets.model_dump(mode="json"))
+        if effective_budgets is not None
+        else None
+    )
+    fields: dict[str, Any] = {
+        "evaluated_at": result["evaluated_at"],
+        "receipt_evaluation_time": receipt["evaluation_time"],
+        "receipt_result_digest": receipt["result_digest"],
+        "coordinate": None if input_coord == result["coordinate"] else result["coordinate"],
+        "budgets": None if input_budgets == result["budgets"] else result["budgets"],
+    }
+    return compressed, fields
 
 
 def _timeless_state_view(value: object, *, reads_claims: bool) -> bytes | None:
@@ -1877,9 +2096,10 @@ def parse_admission_payload(
     if not isinstance(payload, dict):
         raise ExecutionError("admission payload is not an object")
     tag = payload.get("tag")
-    if tag == ADMISSION_BOUND_PAYLOAD_V11_TAG:
+    if tag in {ADMISSION_BOUND_PAYLOAD_V11_TAG, ADMISSION_BOUND_PAYLOAD_V12_TAG}:
         if bodies is None:
-            raise ExecutionError("admission payload v11 requires a body store")
+            version = "v12" if tag == ADMISSION_BOUND_PAYLOAD_V12_TAG else "v11"
+            raise ExecutionError(f"admission payload {version} requires a body store")
         joined = join_admission_bound_read(
             cast(CanonicalValue, payload),
             bodies,
@@ -2300,7 +2520,13 @@ def read_state_tap(
         query_result=read.query_result,
         query_receipt=read.query_receipt,
     )
-    retained = retain_state_tap_material(bodies, node, value)
+    retained = retain_state_tap_material(
+        bodies,
+        node,
+        value,
+        read_coordinate=accepted_coordinate,
+        effective_budgets=read.effective_budgets,
+    )
     common = dict(
         input_name=node.as_,
         read_coordinate=accepted_coordinate,
@@ -3670,20 +3896,35 @@ class ProcedureExecutor:
         """
 
         value = self._retained_body(run_input.material_body_digest, access=access)
-        if (
-            isinstance(run_input, AcceptedStateRunInputV2)
-            and isinstance(value, dict)
-            and value.get("tag") == "playbill-state-tap-material-v2"
-        ):
-            try:
-                material = StateTapMaterialV2.model_validate(value)
-            except ValidationError as exc:
-                raise _OperationalFailure("replay_material_mismatch") from exc
-            timeless = self._retained_body(material.result_body_digest, access=access)
-            try:
-                value = material.restore(timeless)
-            except ValueError as exc:
-                raise _OperationalFailure("replay_material_mismatch") from exc
+        if isinstance(run_input, AcceptedStateRunInputV2) and isinstance(value, dict):
+            tag = value.get("tag")
+            if tag == "playbill-state-tap-material-v3":
+                try:
+                    material_v3 = StateTapMaterialV3.model_validate(value)
+                except ValidationError as exc:
+                    raise _OperationalFailure("replay_material_mismatch") from exc
+                try:
+                    compressed = self.bodies.read(material_v3.result_body_digest, access=access)
+                except Exception as exc:
+                    raise _OperationalFailure("cas_unavailable_at_replay") from exc
+                try:
+                    value = material_v3.restore(
+                        compressed,
+                        coordinate=run_input.read_coordinate.model_dump(mode="json"),
+                        budgets=run_input.effective_query_budgets.model_dump(mode="json"),
+                    )
+                except ValueError as exc:
+                    raise _OperationalFailure("replay_material_mismatch") from exc
+            elif tag == "playbill-state-tap-material-v2":
+                try:
+                    material = StateTapMaterialV2.model_validate(value)
+                except ValidationError as exc:
+                    raise _OperationalFailure("replay_material_mismatch") from exc
+                timeless = self._retained_body(material.result_body_digest, access=access)
+                try:
+                    value = material.restore(timeless)
+                except ValueError as exc:
+                    raise _OperationalFailure("replay_material_mismatch") from exc
         if run_value_digest("state-result", value) != run_input.result_digest:
             raise _OperationalFailure("replay_material_mismatch")
         return value
@@ -6638,10 +6879,11 @@ class ProcedureExecutor:
                     admission_digest,
                     access=BodyAccessContext(principal_id="procedure-reuse", can_read_body=True),
                 )
-                if isinstance(loaded, Mapping) and isinstance(
-                    loaded.get("static_commitments_digest"), str
-                ):
-                    proof_items.append(str(loaded["static_commitments_digest"]))
+                if isinstance(loaded, Mapping):
+                    if isinstance(loaded.get("static_commitments_digest"), str):
+                        proof_items.append(str(loaded["static_commitments_digest"]))
+                    if isinstance(loaded.get("line_commitments_digest"), str):
+                        proof_items.append(str(loaded["line_commitments_digest"]))
                 state.admission_proof = tuple(proof_items)
         invocation = state.invocation_proofs.get(invocation_receipt_digest)
         if state.admission_proof is None or invocation is None:

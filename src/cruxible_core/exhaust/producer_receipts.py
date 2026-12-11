@@ -69,6 +69,7 @@ from cruxible_core.procedures.execution import (
 )
 from cruxible_core.procedures.terminal_payloads import (
     ADMISSION_BOUND_PAYLOAD_V11_TAG,
+    ADMISSION_BOUND_PAYLOAD_V12_TAG,
     join_admission_bound_payload,
     join_admission_bound_read,
     join_derived_source_request_read,
@@ -281,9 +282,9 @@ class _VerifiedAdmissionSummary:
 
 _ADMISSION_SUMMARY_CAPACITY = 256
 _ADMISSION_SUMMARY_MAX_BYTES = 64 * 1024 * 1024
-_ADMISSION_SUMMARY_MEMO: OrderedDict[tuple[bytes, bytes], tuple[_VerifiedAdmissionSummary, int]] = (
-    OrderedDict()
-)
+_ADMISSION_SUMMARY_MEMO: OrderedDict[
+    tuple[bytes, bytes, bytes], tuple[_VerifiedAdmissionSummary, int]
+] = OrderedDict()
 _ADMISSION_SUMMARY_BYTES = 0
 _ADMISSION_SUMMARY_LOCK = threading.Lock()
 
@@ -312,7 +313,7 @@ def _summarize_admission(
 
 
 def _cached_admission_summary(
-    key: tuple[bytes, bytes],
+    key: tuple[bytes, bytes, bytes],
 ) -> _VerifiedAdmissionSummary | None:
     with _ADMISSION_SUMMARY_LOCK:
         found = _ADMISSION_SUMMARY_MEMO.get(key)
@@ -323,10 +324,10 @@ def _cached_admission_summary(
 
 
 def _remember_admission_summary(
-    key: tuple[bytes, bytes], summary: _VerifiedAdmissionSummary
+    key: tuple[bytes, bytes, bytes], summary: _VerifiedAdmissionSummary
 ) -> None:
     global _ADMISSION_SUMMARY_BYTES
-    weight = len(key[0]) + len(key[1])
+    weight = len(key[0]) + len(key[1]) + len(key[2])
     if weight > _ADMISSION_SUMMARY_MAX_BYTES // 4:
         return
     with _ADMISSION_SUMMARY_LOCK:
@@ -612,36 +613,68 @@ class JournalProducerReceiptResolver:
                         continue
                     header_payload = parse_journal_payload(raw_header)
                     raw_static = b""
+                    raw_line = b""
+                    header_tag = (
+                        header_payload.get("tag") if isinstance(header_payload, dict) else None
+                    )
                     cited_static = (
                         header_payload.get("static_commitments_digest")
                         if isinstance(header_payload, dict)
                         else None
                     )
-                    if (
-                        isinstance(header_payload, dict)
-                        and header_payload.get("tag") == ADMISSION_BOUND_PAYLOAD_V11_TAG
-                        and isinstance(cited_static, str)
-                    ):
-                        used.append(cited_static)
-                        static_result = read_payload_bytes(
-                            self._bodies, cited_static, access=self._access
-                        )
-                        if isinstance(static_result, UnavailablePayload):
-                            if (
-                                record.run_id is not None
-                                and record.admission_binding_digest is not None
-                            ):
-                                unavailable_admissions.add(
-                                    (record.run_id, record.admission_binding_digest)
-                                )
-                            self._note(
-                                record_digest=stored.record_digest,
-                                event_kind=record.event_kind,
-                                candidate_digest=None,
-                                message="exhaust payload unavailable",
+                    cited_line = (
+                        header_payload.get("line_commitments_digest")
+                        if isinstance(header_payload, dict)
+                        else None
+                    )
+                    if header_tag in {
+                        ADMISSION_BOUND_PAYLOAD_V11_TAG,
+                        ADMISSION_BOUND_PAYLOAD_V12_TAG,
+                    }:
+                        if isinstance(cited_static, str):
+                            used.append(cited_static)
+                            static_result = read_payload_bytes(
+                                self._bodies, cited_static, access=self._access
                             )
-                            continue
-                        raw_static = static_result
+                            if isinstance(static_result, UnavailablePayload):
+                                if (
+                                    record.run_id is not None
+                                    and record.admission_binding_digest is not None
+                                ):
+                                    unavailable_admissions.add(
+                                        (record.run_id, record.admission_binding_digest)
+                                    )
+                                self._note(
+                                    record_digest=stored.record_digest,
+                                    event_kind=record.event_kind,
+                                    candidate_digest=None,
+                                    message="exhaust payload unavailable",
+                                )
+                                continue
+                            raw_static = static_result
+                        if header_tag == ADMISSION_BOUND_PAYLOAD_V12_TAG and isinstance(
+                            cited_line, str
+                        ):
+                            used.append(cited_line)
+                            line_result = read_payload_bytes(
+                                self._bodies, cited_line, access=self._access
+                            )
+                            if isinstance(line_result, UnavailablePayload):
+                                if (
+                                    record.run_id is not None
+                                    and record.admission_binding_digest is not None
+                                ):
+                                    unavailable_admissions.add(
+                                        (record.run_id, record.admission_binding_digest)
+                                    )
+                                self._note(
+                                    record_digest=stored.record_digest,
+                                    event_kind=record.event_kind,
+                                    candidate_digest=None,
+                                    message="exhaust payload unavailable",
+                                )
+                                continue
+                            raw_line = line_result
                 except (KeyError, OSError, TypeError, CruxibleError, ValueError) as exc:
                     self._malformed(
                         record_digest=stored.record_digest,
@@ -654,21 +687,25 @@ class JournalProducerReceiptResolver:
                 if not isinstance(header_payload, dict):
                     continue
                 try:
-                    cache_key = (raw_header, raw_static)
+                    cache_key = (raw_header, raw_static, raw_line)
                     summary = _cached_admission_summary(cache_key)
                     if summary is None:
-                        if raw_static and isinstance(cited_static, str):
-                            expected_static_digest = cited_static
-                            expected_static_bytes = raw_static
+                        if raw_static or raw_line:
+                            prefetched: dict[str, bytes] = {}
+                            if raw_static and isinstance(cited_static, str):
+                                prefetched[cited_static] = raw_static
+                            if raw_line and isinstance(cited_line, str):
+                                prefetched[cited_line] = raw_line
 
-                            def _read_static(digest: str) -> bytes:
-                                if digest == expected_static_digest:
-                                    return expected_static_bytes
+                            def _read_prefetched(digest: str) -> bytes:
+                                found_raw = prefetched.get(digest)
+                                if found_raw is not None:
+                                    return found_raw
                                 return bytes(self._bodies.read(digest, access=self._access))
 
                             joined = join_admission_bound_payload(
                                 header_payload,
-                                _read_static,
+                                _read_prefetched,
                             )
                         else:
                             joined = join_admission_bound_read(

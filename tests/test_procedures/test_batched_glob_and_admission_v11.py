@@ -41,6 +41,8 @@ from cruxible_core.procedures.execution import (
 from cruxible_core.procedures.terminal_payloads import (
     ADMISSION_BOUND_PAYLOAD_V10_TAG,
     ADMISSION_BOUND_PAYLOAD_V11_TAG,
+    ADMISSION_BOUND_PAYLOAD_V12_TAG,
+    ADMISSION_STATIC_COMMITMENTS_V1_TAG,
     join_admission_bound_read,
 )
 from cruxible_core.runtime.provider_runtime import ProviderRuntimeOperator
@@ -344,9 +346,9 @@ def test_batched_glob_manifest_verifies_granular_captures_and_rejects_tamper_and
 def test_admission_bound_v11_dedups_static_commitments_and_preserves_frozen_v10(
     tmp_path: Path,
 ) -> None:
-    """New runs journal admission_bound v11 citing a run-free static commitments CAS body,
-    unchanged runs reuse that CAS digest, tampering fails closed, and frozen v10 payloads
-    continue to parse without a body store."""
+    """New runs journal admission_bound v12 citing run-free line and coordinate commitment
+    CAS bodies, unchanged runs reuse both CAS digests, tampering fails closed, and frozen
+    v10 and v11 payloads continue to parse cleanly."""
 
     instance, root = _glob_world(tmp_path, glob="pkg/*.txt", max_files=10)
     (root / "pkg").mkdir()
@@ -367,12 +369,13 @@ def test_admission_bound_v11_dedups_static_commitments_and_preserves_frozen_v10(
     raw1 = read_payload(bodies, rec1.record.payload_digest, access=access)
     raw2 = read_payload(bodies, rec2.record.payload_digest, access=access)
     assert isinstance(raw1, dict) and isinstance(raw2, dict)
-    assert raw1["tag"] == ADMISSION_BOUND_PAYLOAD_V11_TAG
-    assert raw2["tag"] == ADMISSION_BOUND_PAYLOAD_V11_TAG
-    # Static commitments CAS digest is 100% run-free and deduplicated across runs.
+    assert raw1["tag"] == ADMISSION_BOUND_PAYLOAD_V12_TAG
+    assert raw2["tag"] == ADMISSION_BOUND_PAYLOAD_V12_TAG
+    # Both commitment CAS digests are run-free and deduplicated across unchanged runs.
+    assert raw1["line_commitments_digest"] == raw2["line_commitments_digest"]
     assert raw1["static_commitments_digest"] == raw2["static_commitments_digest"]
 
-    # Round-trip v11 through parse_admission_payload and verify frozen v10 still parses inline.
+    # Round-trip v12 through parse_admission_payload and verify frozen v10 and v11 still parse.
     bound1 = parse_admission_payload(raw1, bodies=bodies, access=access)
     assert isinstance(bound1, ProcedureAdmissionBoundPayload)
     assert bound1.acquisition_plan is not None
@@ -381,8 +384,38 @@ def test_admission_bound_v11_dedups_static_commitments_and_preserves_frozen_v10(
     assert v10_dict["tag"] == ADMISSION_BOUND_PAYLOAD_V10_TAG
     assert parse_admission_payload(v10_dict) == bound1  # frozen v10 needs no body store
 
-    # v11 without a body store refuses explicitly.
+    # Verify frozen v11 format still parses identically through parse_admission_payload.
+    from cruxible_client.contracts.canonical import canonical_bytes
+    from cruxible_core.procedures.terminal_payloads import (
+        _ACQUISITION_PLAN_OCCURRENCE_FIELDS,
+        _ADMISSION_STATIC_FIELDS,
+    )
+
+    adm_v10 = v10_dict["admission"]
+    plan_v10 = v10_dict["acquisition_plan"]
+    v11_static_body = {
+        "tag": ADMISSION_STATIC_COMMITMENTS_V1_TAG,
+        "admission_static": {k: v for k, v in adm_v10.items() if k in _ADMISSION_STATIC_FIELDS},
+        "admission_material_manifest": v10_dict["admission_material_manifest"],
+        "acquisition_plan_static": {
+            k: v for k, v in plan_v10.items() if k not in _ACQUISITION_PLAN_OCCURRENCE_FIELDS
+        },
+    }
+    v11_static_digest = bodies.store(canonical_bytes(v11_static_body), journal_payload=True).digest
+    v11_dict = {
+        "tag": ADMISSION_BOUND_PAYLOAD_V11_TAG,
+        "admission": {k: v for k, v in adm_v10.items() if k not in _ADMISSION_STATIC_FIELDS},
+        "static_commitments_digest": v11_static_digest,
+        "admission_material_manifest_digest": v10_dict["admission_material_manifest_digest"],
+        "acquisition_plan_digest": v10_dict["acquisition_plan_digest"],
+        "required_reservation_ids": v10_dict["required_reservation_ids"],
+    }
+    assert parse_admission_payload(v11_dict, bodies=bodies, access=access) == bound1
     with pytest.raises(ExecutionError, match="v11 requires a body store"):
+        parse_admission_payload(v11_dict)
+
+    # v12 without a body store refuses explicitly.
+    with pytest.raises(ExecutionError, match="v12 requires a body store"):
         parse_admission_payload(raw1)
 
     # Tampering with static commitments (e.g. changing acquisition_plan_digest) fails closed.
@@ -391,11 +424,16 @@ def test_admission_bound_v11_dedups_static_commitments_and_preserves_frozen_v10(
     with pytest.raises((ExecutionError, ValueError)):
         parse_admission_payload(tampered, bodies=bodies, access=access)
 
-    # Missing static commitments CAS body yields UnavailablePayload via join_admission_bound_read.
+    # Missing static or line commitments body yields UnavailablePayload.
     missing_ref = copy.deepcopy(raw1)
     missing_ref["static_commitments_digest"] = "sha256:" + "a" * 64
     joined_missing = join_admission_bound_read(missing_ref, bodies, access=access)
     assert getattr(joined_missing, "state", None) == "unavailable"
+
+    missing_line_ref = copy.deepcopy(raw1)
+    missing_line_ref["line_commitments_digest"] = "sha256:" + "b" * 64
+    joined_missing_line = join_admission_bound_read(missing_line_ref, bodies, access=access)
+    assert getattr(joined_missing_line, "state", None) == "unavailable"
 
 
 def test_exhaust_sqlite_indexes_use_wal_mode(tmp_path: Path) -> None:
@@ -693,7 +731,7 @@ def test_v11_missing_commitments_body_degrades_to_unavailable_in_reads_and_run_f
     bodies = instance.body_store()
     access = BodyAccessContext(principal_id="test-v11-loss", can_read_body=True)
     header = json.loads(bodies.read(adm_rec.record.payload_digest, access=access))["payload"]
-    assert header["tag"] == ADMISSION_BOUND_PAYLOAD_V11_TAG
+    assert header["tag"] == ADMISSION_BOUND_PAYLOAD_V12_TAG
     commitments_digest = header["static_commitments_digest"]
 
     # Remove the referenced v11 static commitments body on disk and clear CAS memoization.
