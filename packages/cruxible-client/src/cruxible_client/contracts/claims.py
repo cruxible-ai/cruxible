@@ -2751,11 +2751,13 @@ def evaluate_claim_law(
             path=path,
             field="subject",
         )
-    # Revision 11: an attributed retirement (unchanged otherwise) still names the
-    # Subject version it was accepted about -- the retired Subject's predecessor,
-    # or any earlier version of that same Subject when a successor carried it (a
-    # keyed Subject's key Claims, maintainer ruling). ``accepted_subject_version``
-    # says whether a digest is an accepted version of the Subject at a path.
+    # Revision 11: an attributed retirement (unchanged otherwise), a retirement
+    # paired with ClaimType succession, or a ClaimType rederivation of an
+    # already-retired Claim still names the Subject version it was accepted
+    # about -- the retired Subject's predecessor, or any earlier version of
+    # that same Subject when a successor carried it (a keyed Subject's key
+    # Claims, maintainer ruling). ``accepted_subject_version`` says whether a
+    # digest is an accepted version of the Subject at a path.
     observed_subject_digest = subject.artifact_digest
     accepted_about = claim.backing.referent_context.subject_content_digest
     held_subject = subjects.get(statement.subject.artifact_path)
@@ -2766,7 +2768,10 @@ def evaluate_claim_law(
         and predecessor is not None
         and predecessor.path == path
         and claim.lifecycle.predecessor_digest == predecessor.artifact_digest
-        and _is_attributed_retirement(claim, predecessor=predecessor.claim)
+        and (
+            _is_attributed_retirement(claim, predecessor=predecessor.claim)
+            or claim_type_attributed_retirement
+        )
         and (
             (
                 held_subject.shell.lifecycle.state == "retired"
@@ -2903,9 +2908,10 @@ def evaluate_claim_law(
                 path=path,
                 field="object",
             )
-        # The object side of revision 11: an attributed retirement whose object
-        # Subject the same change retires (a pair's endpoint Claim, retired with
-        # the pair and its end, R5) names the object version it was accepted with.
+        # The object side of revision 11: an attributed retirement (or a
+        # ClaimType-succession retirement / rederivation of an already-retired
+        # Claim) whose object Subject was retired or succeeded names the object
+        # version it was accepted with.
         observed_object_digest = object_subject.artifact_digest
         accepted_object = claim.backing.referent_context.object_content_digest
         held_object = subjects.get(judged_object.address.artifact_path)
@@ -2917,7 +2923,10 @@ def evaluate_claim_law(
             and predecessor is not None
             and predecessor.path == path
             and claim.lifecycle.predecessor_digest == predecessor.artifact_digest
-            and _is_attributed_retirement(claim, predecessor=predecessor.claim)
+            and (
+                _is_attributed_retirement(claim, predecessor=predecessor.claim)
+                or claim_type_attributed_retirement
+            )
             and (
                 (
                     held_object.shell.lifecycle.state == "retired"
