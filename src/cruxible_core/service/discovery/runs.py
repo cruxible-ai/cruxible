@@ -624,8 +624,9 @@ def procedure_run_evidence(
         can_read_body=True,
         can_read_restricted=True,
     )
-    # Single-file workspace.file reads record relative_path on source_read receipts rather
-    # than inside envelope.source.coordinate (glob reads populate coordinate["relative_path"]).
+    # Historical single-file workspace.file reads recorded relative_path only on source_read
+    # receipts rather than inside envelope.source.coordinate; keep the fallback so older runs
+    # still surface their paths alongside newer runs that record coordinate["relative_path"].
     source_read_paths: dict[tuple[str, str], str] = {}
     assert journal is not None
     for stored in journal.index.select(

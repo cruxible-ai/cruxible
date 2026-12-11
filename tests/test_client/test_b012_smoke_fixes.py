@@ -5,6 +5,9 @@ Covers:
    and NotRequired / T | None TypedDict fields render optional ('?') row-Contract
    spellings so None or omitted values extract as FieldAbsent and settle with zero
    extract_refused.absent_required refusals and needs_attention=False.
+2. Single-file workspace.file reads populate envelope.source.coordinate['relative_path']
+   (parity with workspace.files globs), so direct Capture proof readers see the file path
+   without having to walk Run source_read receipts.
 """
 
 from __future__ import annotations
@@ -261,3 +264,84 @@ def test_live_pipeline_nullable_fields_settle_without_absent_required(
     assert adv57_after.sla_due_date == "2027-02-01"
     assert adv59_after.affected_since_date == "2027-01-24"
     assert adv59_after.sla_due_date == "2027-01-31"
+
+
+def test_workspace_file_capture_envelope_carries_relative_path(
+    publisher: tuple[Any, Any, str, Any, Path],  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-file workspace.file Capture envelopes record coordinate['relative_path']."""
+    from cruxible_client.contracts.get_reads import GetRequest
+
+    _http, client, instance_id, _reviewer, runtime = publisher
+    workspace = tmp_path / "ws"
+    (workspace / "feeds").mkdir(parents=True)
+    host_api.attach_workspace(instance_id, str(workspace))
+    manager = get_playbill_manager()
+    operator = manager.provider_runtime_operator()
+    monkeypatch.setattr(
+        operator,
+        "config",
+        operator.config.model_copy(update={"workspace_allowed_roots": (str(workspace.resolve()),)}),
+    )
+
+    feed = workspace / "feeds" / "current_tick.json"
+    feed.write_text(
+        json.dumps([{"id": "ADV-100", "status": "not_imported"}]),
+        encoding="utf-8",
+    )
+    reducer = tmp_path / "path_parity_reducer.py"
+    reducer.write_text(
+        "import json\n\ndef reduce_advisories(feed):\n    return json.loads(feed.text)\n",
+        encoding="utf-8",
+    )
+
+    cx = Cruxible._from_client(client, instance_id=instance_id, workspace=workspace)  # noqa: SLF001
+    with cx.tx(because="Register advisory model for relative_path test") as tx:
+        tx.schema(_NullableAdvisory)
+
+    pipe = cx.pipeline(
+        "smoke.path_parity",
+        inputs=cx.file_input(
+            "feed",
+            path="feeds/current_tick.json",
+            logical_source="release-tick",
+            capture_contract="smoke.path_raw",
+        ),
+        outputs=_NullableAdvisory.emit(cx, role="normative"),
+        fn=lambda feed: [],
+    )
+    with cx.tx(because="Stage smoke.path_parity") as tx:
+        tx.stage(pipe)
+    pub = pipe.publish_provider(reducer, fn="reduce_advisories", runtime_wheel=runtime)
+    with cx.tx(because="Bind and enable smoke.path_parity") as tx:
+        tx.stage(
+            pipe,
+            provider=pub.install.build,
+            mandate="settle",
+            expires_at="2028-06-01T00:00:00Z",
+            enable=True,
+        )
+
+    run = cx.line("smoke.path_parity").run()
+    assert run.status == "succeeded"
+    assert run.run_id is not None
+
+    sources = cx.run_source_captures(run.run_id)
+    observed = [s for s in sources if s.grade == "observed"]
+    assert len(observed) == 1
+    assert observed[0].source == "release-tick"
+    assert observed[0].path == "feeds/current_tick.json"
+
+    got = client.get(
+        instance_id,
+        request=GetRequest(ref=observed[0].capture, detail="proof", surface="sdk"),
+    )
+    assert isinstance(got.proof, dict)
+    envelope = got.proof["envelope"]
+    assert envelope["source"]["source_identity"] == "release-tick"
+    assert envelope["source"]["coordinate"] == {
+        "revision": "working",
+        "relative_path": "feeds/current_tick.json",
+    }

@@ -718,7 +718,10 @@ def test_authored_request_never_carries_the_binding_digest() -> None:
         "workspace-snapshot-v1",
         "workspace-file-v1",
     )
-    assert (read.coordinate, read.selector) == ({"revision": "working"}, {"whole": True})
+    assert (read.coordinate, read.selector) == (
+        {"revision": "working", "relative_path": "note.txt"},
+        {"whole": True},
+    )
     # A field the builtin does not read is refused, never ignored.
     with pytest.raises(ValueError, match="coordinate_type"):
         parse_authored_workspace_request({**authored, "coordinate_type": "x"}, shape)

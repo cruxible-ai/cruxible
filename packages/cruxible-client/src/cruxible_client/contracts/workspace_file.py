@@ -434,8 +434,13 @@ class WorkspaceReadShape(_StrictWorkspaceFileModel):
     selector_type: str
     replayability: Literal["exact", "attested_only"]
 
-    def coordinate(self, revision: str | None) -> dict[str, object]:
-        return {"revision": revision or "working"}
+    def coordinate(
+        self, revision: str | None, *, relative_path: str | None = None
+    ) -> dict[str, object]:
+        coord: dict[str, object] = {"revision": revision or "working"}
+        if relative_path is not None:
+            coord["relative_path"] = relative_path
+        return coord
 
     @staticmethod
     def selector() -> dict[str, object]:
@@ -721,7 +726,7 @@ class WorkspaceFileSourceRequestV2(_StrictWorkspaceFileModel):
             workspace=authored.workspace,
             relative_path=authored.relative_path,
             coordinate_type=shape.coordinate_type,
-            coordinate=shape.coordinate(authored.revision),
+            coordinate=shape.coordinate(authored.revision, relative_path=authored.relative_path),
             selector_type=shape.selector_type,
             selector=shape.selector(),
             replayability=shape.replayability,
