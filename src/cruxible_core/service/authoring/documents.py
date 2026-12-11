@@ -1311,25 +1311,37 @@ def _activate_candidate(
                     known_state="reviewed",
                     known_note="superseded",
                 )
-            if (
-                trigger_provider_gc
-                and activation.accepted is not None
-                and any(
-                    member.path.startswith(("providers/", "lines/", "procedures/"))
-                    for member in candidate.members
-                )
-            ):
-                from cruxible_core.service.procedures.provider_installation import (
-                    gc_after_accepted_provider_delta,
-                )
+        advertisement = instance.advertise_workspace()
+        # Publish accepted main and remove the closed review branch.
+        instance.request_ledger_mirror()
+        if (
+            status == "accepted"
+            and trigger_provider_gc
+            and activation.accepted is not None
+            and any(
+                member.path.startswith(("providers/", "lines/", "procedures/"))
+                for member in candidate.members
+            )
+        ):
+            from cruxible_core.service.procedures.provider_installation import (
+                gc_after_accepted_provider_delta,
+            )
 
+            try:
                 gc_after_accepted_provider_delta(
                     instance,
                     settled_git_oid=activation.accepted.git_oid,
                 )
-        advertisement = instance.advertise_workspace()
-        # Publish accepted main and remove the closed review branch.
-        instance.request_ledger_mirror()
+            except Exception:
+                # Settlement already committed, advertised, and queued its mirror.
+                # Candidate keys stay queued in exhaust/provider-settlement-gc.json
+                # so cleanup retries without masking the accepted receipt.
+                structlog.get_logger(__name__).warning(
+                    "provider_post_accept_gc_failed",
+                    proposal_id=proposal_id,
+                    settled_git_oid=activation.accepted.git_oid,
+                    exc_info=True,
+                )
     return ActivationReceipt(
         proposal_id=proposal_id,
         activated_by=activated_by,

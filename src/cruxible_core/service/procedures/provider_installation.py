@@ -1793,9 +1793,12 @@ def _collect_instance_provider_refs(
                     paths.update(
                         str(row[0])
                         for row in connection.execute(
-                            "SELECT DISTINCT b.path FROM main.provider_pinners p "
-                            "CROSS JOIN main.providers b ON b.identity=p.target_identity "
-                            f"WHERE p.target_identity IN ({id_marks})",
+                            "SELECT b.path FROM main.providers b "
+                            f"WHERE b.identity IN ({id_marks}) "
+                            "AND EXISTS ("
+                            " SELECT 1 FROM main.provider_pinners p "
+                            " WHERE p.target_identity=b.identity"
+                            ")",
                             wanted_identities,
                         )
                     )
@@ -2602,6 +2605,15 @@ def service_gc_provider_custody(
         has_active_leases=False,
         delete_if_unreferenced=_delete_env_if_unreferenced,
     )
+    if (
+        candidate_lock_hashes is None
+        and candidate_installation_ids is None
+        and candidate_build_names is None
+    ):
+        from cruxible_core.runtime.provider_settlement_gc import clear_pending_settlement_gc
+
+        with suppress(Exception):
+            clear_pending_settlement_gc(instance.root)
     return ProviderCustodyGcReport(
         removed_installations=removed_installs,
         kept_installations=kept_installs,
@@ -2691,8 +2703,11 @@ def _last_retired_head_provider_paths(
     oid: str,
     provider_name: str,
 ) -> set[str]:
-    """Return the most recently retired head build path(s) for ``provider_name`` at or before
-    ``oid`` in O(1) via a single PK reverse seek on ``_mvcc_provider_heads``."""
+    """Return the most recently retired head build path(s) for ``provider_name`` at ``oid`` in O(1).
+
+    Reads ``last_retired_paths_json`` from the live ``provider_heads`` row (or its
+    MVCC snapshot at ``oid``), which survives MVCC compaction and eviction.
+    """
 
     coord = instance.coordinate_for_oid(oid)
     with instance.bind_accepted_projection(coord) as projection:
@@ -2700,21 +2715,25 @@ def _last_retired_head_provider_paths(
         mvcc_gen = getattr(connection, "mvcc_gen", None)
         if isinstance(mvcc_gen, int):
             row = connection.execute(
-                "SELECT head_paths_json FROM main._mvcc_provider_heads "
-                "WHERE provider_name=? AND since_gen<=? AND identity IS NOT NULL "
+                "SELECT last_retired_paths_json, until_gen "
+                "FROM main._mvcc_provider_heads "
+                "WHERE provider_name=? AND since_gen<=? "
                 "ORDER BY since_gen DESC LIMIT 1",
                 (provider_name, mvcc_gen),
             ).fetchone()
             if row is None:
                 return set()
-            return {str(path) for path in json.loads(str(row[0]))}
-        retired_row = connection.execute(
-            "SELECT path FROM main.providers "
-            "WHERE provider_name=? AND lifecycle!='live' "
-            "ORDER BY identity DESC LIMIT 1",
+            last_retired_json, until_gen = row
+            if until_gen is not None and int(until_gen) <= mvcc_gen:
+                return set()
+            return {str(path) for path in json.loads(str(last_retired_json))}
+        row = connection.execute(
+            "SELECT last_retired_paths_json FROM main.provider_heads WHERE provider_name=?",
             (provider_name,),
         ).fetchone()
-        return set() if retired_row is None else {str(retired_row[0])}
+        if row is None:
+            return set()
+        return {str(path) for path in json.loads(str(row[0]))}
 
 
 def _resolve_generation_parent_and_members(
@@ -2783,20 +2802,36 @@ def _affected_retired_provider_keys(
         provider_path(build.removeprefix("Provider:")) for build in moved_from_builds if build
     }
     if provider_name:
-        _target_oid, prev_oid, _members = _resolve_generation_parent_and_members(
-            instance, settled_git_oid=settled_git_oid, need_members=False
-        )
-        prev_paths: set[str] = set()
-        if prev_oid is not None:
-            prev_paths = _previous_head_provider_paths(instance, prev_oid, (provider_name,))
-        current_head_paths = _previous_head_provider_paths(
-            instance, coord.git_oid, (provider_name,)
-        )
-        if prev_paths:
-            paths.update(p for p in prev_paths if p not in current_head_paths)
-        elif prev_oid is not None:
-            last_retired = _last_retired_head_provider_paths(instance, prev_oid, provider_name)
-            paths.update(p for p in last_retired if p not in current_head_paths)
+        from cruxible_core.runtime.provider_settlement_gc import read_provider_head_transition
+
+        transition = read_provider_head_transition(instance.root, coord.git_oid)
+        if transition is not None and (
+            provider_name in transition.new_heads
+            or provider_name in transition.prev_heads
+            or provider_name in transition.prev_last_retired
+        ):
+            prev_paths = set(transition.prev_heads.get(provider_name, ()))
+            current_head_paths = set(transition.new_heads.get(provider_name, ()))
+            if prev_paths:
+                paths.update(p for p in prev_paths if p not in current_head_paths)
+            else:
+                last_retired = set(transition.prev_last_retired.get(provider_name, ()))
+                paths.update(p for p in last_retired if p not in current_head_paths)
+        else:
+            _target_oid, prev_oid, _members = _resolve_generation_parent_and_members(
+                instance, settled_git_oid=settled_git_oid, need_members=False
+            )
+            prev_paths = set()
+            if prev_oid is not None:
+                prev_paths = _previous_head_provider_paths(instance, prev_oid, (provider_name,))
+            current_head_paths = _previous_head_provider_paths(
+                instance, coord.git_oid, (provider_name,)
+            )
+            if prev_paths:
+                paths.update(p for p in prev_paths if p not in current_head_paths)
+            elif prev_oid is not None:
+                last_retired = _last_retired_head_provider_paths(instance, prev_oid, provider_name)
+                paths.update(p for p in last_retired if p not in current_head_paths)
     return _extract_build_gc_keys(instance, coord.git_oid, paths)
 
 
@@ -2847,12 +2882,45 @@ def _settlement_candidates_from_head_delta(
             else:
                 candidate_paths.add(path_str)
         if affected_names:
-            current_head_paths = _previous_head_provider_paths(instance, head_oid, affected_names)
-            for path_str in live_delta_paths:
-                if path_str not in current_head_paths:
-                    candidate_paths.add(path_str)
-            prev_heads = _previous_head_provider_paths(instance, prev_oid, affected_names)
-            candidate_paths.update(p for p in prev_heads if p not in current_head_paths)
+            from cruxible_core.runtime.provider_settlement_gc import read_provider_head_transition
+
+            unique_names = tuple(dict.fromkeys(affected_names))
+            transition = read_provider_head_transition(instance.root, head_oid)
+            if transition is not None and all(
+                name in transition.new_heads for name in unique_names
+            ):
+                current_head_paths = {
+                    p for name in unique_names for p in transition.new_heads.get(name, ())
+                }
+                for path_str in live_delta_paths:
+                    if path_str not in current_head_paths:
+                        candidate_paths.add(path_str)
+                for name in unique_names:
+                    cur_for_name = set(transition.new_heads.get(name, ()))
+                    prev_for_name = set(transition.prev_heads.get(name, ()))
+                    if prev_for_name:
+                        candidate_paths.update(p for p in prev_for_name if p not in cur_for_name)
+                    elif cur_for_name:
+                        candidate_paths.update(
+                            p
+                            for p in transition.prev_last_retired.get(name, ())
+                            if p not in cur_for_name
+                        )
+            else:
+                current_head_paths = _previous_head_provider_paths(instance, head_oid, unique_names)
+                for path_str in live_delta_paths:
+                    if path_str not in current_head_paths:
+                        candidate_paths.add(path_str)
+                prev_heads = _previous_head_provider_paths(instance, prev_oid, unique_names)
+                candidate_paths.update(p for p in prev_heads if p not in current_head_paths)
+                for name in unique_names:
+                    if not _previous_head_provider_paths(instance, prev_oid, (name,)):
+                        cur_for_name = _previous_head_provider_paths(instance, head_oid, (name,))
+                        if cur_for_name:
+                            last_retired = _last_retired_head_provider_paths(
+                                instance, prev_oid, name
+                            )
+                            candidate_paths.update(p for p in last_retired if p not in cur_for_name)
 
     if pinner_paths:
         # Derive previously pinned Provider build paths directly from the parent
@@ -2921,6 +2989,48 @@ def _resolve_operator_for_instance(instance: PlaybillInstance) -> ProviderRuntim
     return None
 
 
+def _merge_pending_settlement_gc(
+    instance_root: Path,
+    *,
+    settled_git_oid: str | None,
+    locks: Sequence[str],
+    builds: Sequence[str],
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Persist new settlement candidates before GC and merge any queued retries."""
+
+    from cruxible_core.runtime.provider_settlement_gc import (
+        PendingSettlementGcEntry,
+        enqueue_pending_settlement_gc,
+        read_pending_settlement_gc,
+    )
+
+    if settled_git_oid and (locks or builds):
+        with suppress(Exception):
+            enqueue_pending_settlement_gc(
+                instance_root,
+                settled_git_oid=settled_git_oid,
+                locks=locks,
+                builds=builds,
+            )
+    pending: tuple[PendingSettlementGcEntry, ...] = ()
+    with suppress(Exception):
+        pending = read_pending_settlement_gc(instance_root)
+    merged_locks: list[str] = list(locks)
+    merged_builds: list[str] = list(builds)
+    processed_oids: list[str] = []
+    if settled_git_oid:
+        processed_oids.append(settled_git_oid)
+    for entry in pending:
+        merged_locks.extend(entry.locks)
+        merged_builds.extend(entry.builds)
+        processed_oids.append(entry.settled_git_oid)
+    return (
+        tuple(dict.fromkeys(item for item in merged_locks if item)),
+        tuple(dict.fromkeys(item for item in merged_builds if item)),
+        tuple(dict.fromkeys(processed_oids)),
+    )
+
+
 def gc_after_accepted_provider_delta(
     instance: PlaybillInstance,
     *,
@@ -2929,8 +3039,11 @@ def gc_after_accepted_provider_delta(
     """Run bounded custody GC after any accepted proposal touching providers/lines/procedures.
 
     Covers deferred proposal approval and activation (not just inline landing on
-    provider routes), deriving candidates strictly from ``settled_git_oid``'s delta.
+    provider routes), deriving candidates strictly from ``settled_git_oid``'s delta
+    plus any previously failed/skipped settlement GC retries.
     """
+
+    from cruxible_core.runtime.provider_settlement_gc import clear_pending_settlement_gc
 
     operator = _resolve_operator_for_instance(instance)
     if operator is None:
@@ -2938,14 +3051,24 @@ def gc_after_accepted_provider_delta(
     locks, builds = _settlement_candidates_from_head_delta(
         instance, settled_git_oid=settled_git_oid
     )
-    if not locks and not builds:
+    merged_locks, merged_builds, processed_oids = _merge_pending_settlement_gc(
+        instance.root,
+        settled_git_oid=settled_git_oid,
+        locks=locks,
+        builds=builds,
+    )
+    if not merged_locks and not merged_builds:
         return ProviderCustodyGcReport()
-    return service_gc_provider_custody(
+    report = service_gc_provider_custody(
         instance,
         operator=operator,
-        candidate_lock_hashes=locks,
-        candidate_build_names=builds,
+        candidate_lock_hashes=merged_locks,
+        candidate_build_names=merged_builds,
     )
+    if report.skipped_reason is None and processed_oids:
+        with suppress(Exception):
+            clear_pending_settlement_gc(instance.root, processed_oids)
+    return report
 
 
 def _maybe_gc_after_install(
@@ -2959,21 +3082,44 @@ def _maybe_gc_after_install(
 ) -> None:
     """Bounded custody sweep for only the builds superseded by this install or move."""
 
+    import structlog
+
+    from cruxible_core.runtime.provider_settlement_gc import clear_pending_settlement_gc
+
     candidate_locks, candidate_builds = _affected_retired_provider_keys(
         instance,
         provider_name=provider_name,
         moved_from_builds=moved_from_builds,
         settled_git_oid=settled_git_oid,
     )
-    if not candidate_locks and not candidate_builds:
-        return
-    service_gc_provider_custody(
-        instance,
-        operator=operator,
-        candidate_lock_hashes=candidate_locks,
-        candidate_build_names=candidate_builds,
-        exclude_installation_dirs=(current_dir,),
+    merged_locks, merged_builds, processed_oids = _merge_pending_settlement_gc(
+        instance.root,
+        settled_git_oid=settled_git_oid,
+        locks=candidate_locks,
+        builds=candidate_builds,
     )
+    if not merged_locks and not merged_builds:
+        return
+    try:
+        report = service_gc_provider_custody(
+            instance,
+            operator=operator,
+            candidate_lock_hashes=merged_locks,
+            candidate_build_names=merged_builds,
+            exclude_installation_dirs=(current_dir,),
+        )
+    except Exception:
+        # Install registration already settled; pending candidates stay queued for retry.
+        structlog.get_logger(__name__).warning(
+            "provider_install_post_accept_gc_failed",
+            provider_name=provider_name,
+            settled_git_oid=settled_git_oid,
+            exc_info=True,
+        )
+        return
+    if report.skipped_reason is None and processed_oids:
+        with suppress(Exception):
+            clear_pending_settlement_gc(instance.root, processed_oids)
 
 
 def gc_after_provider_settlement(
@@ -2992,6 +3138,7 @@ def gc_after_provider_settlement(
     """
 
     from cruxible_core.runtime.playbill_manager import get_playbill_manager
+    from cruxible_core.runtime.provider_settlement_gc import clear_pending_settlement_gc
 
     manager = get_playbill_manager()
     instance = manager.get(instance_id)
@@ -3021,14 +3168,26 @@ def gc_after_provider_settlement(
         locks, builds = _settlement_candidates_from_head_delta(
             instance, settled_git_oid=settled_git_oid
         )
-        if not locks and not builds:
-            return ProviderCustodyGcReport()
         candidate_lock_hashes = locks
         candidate_builds = builds
-    return service_gc_provider_custody(
+    merged_locks, merged_builds, processed_oids = _merge_pending_settlement_gc(
+        instance.root,
+        settled_git_oid=settled_git_oid,
+        locks=tuple(candidate_lock_hashes or ()),
+        builds=tuple(candidate_builds or ()),
+    )
+    if not merged_locks and not merged_builds and candidate_installation_ids is None:
+        return ProviderCustodyGcReport()
+    report = service_gc_provider_custody(
         instance,
         operator=operator,
-        candidate_lock_hashes=candidate_lock_hashes if candidate_lock_hashes is not None else (),
+        candidate_lock_hashes=merged_locks,
         candidate_installation_ids=candidate_installation_ids,
-        candidate_build_names=candidate_builds,
+        candidate_build_names=merged_builds
+        if (merged_builds or candidate_builds is not None)
+        else None,
     )
+    if report.skipped_reason is None and processed_oids:
+        with suppress(Exception):
+            clear_pending_settlement_gc(instance.root, processed_oids)
+    return report

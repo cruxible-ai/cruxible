@@ -436,3 +436,101 @@ def test_deleting_last_provider_build_removes_head_row_matching_cold(
     assert inc.execute("SELECT * FROM provider_retained_locks").fetchall() == []
     inc.close()
     cold.close()
+
+
+def test_last_retired_paths_json_cold_matches_incremental(monkeypatch) -> None:
+    """Astra R9 P2 #1: retiring out-of-registration-order builds keeps exact cold==inc parity
+    on provider_heads.last_retired_paths_json."""
+
+    def _seed(conn: sqlite3.Connection, rows: list[tuple[object, ...]]) -> None:
+        conn.executescript(schema_sql())
+        insert_rows(conn, "providers", rows)
+
+    lock_a = "sha256:" + "a" * 64
+    lock_b = "sha256:" + "b" * 64
+    row_a = (
+        "Provider:p/a",
+        "providers/p/a.json",
+        "tag",
+        "sha256:" + "1" * 64,
+        None,
+        1,
+        "live",
+        "operator",
+        "p",
+        "a",
+        "1.0",
+        lock_a,
+        0,
+    )
+    row_b = (
+        "Provider:p/b",
+        "providers/p/b.json",
+        "tag",
+        "sha256:" + "2" * 64,
+        None,
+        1,
+        "live",
+        "operator",
+        "p",
+        "b",
+        "2.0",
+        lock_b,
+        0,
+    )
+    records = {
+        "changesets/1.json": SimpleNamespace(
+            sequence=1, members=(SimpleNamespace(artifact_kind="provider", path=row_a[1]),)
+        ),
+        "changesets/2.json": SimpleNamespace(
+            sequence=2, members=(SimpleNamespace(artifact_kind="provider", path=row_b[1]),)
+        ),
+        "changesets/3.json": SimpleNamespace(
+            sequence=3, members=(SimpleNamespace(artifact_kind="provider", path=row_b[1]),)
+        ),
+        "changesets/4.json": SimpleNamespace(
+            sequence=4, members=(SimpleNamespace(artifact_kind="provider", path=row_a[1]),)
+        ),
+    }
+    monkeypatch.setattr(provider_heads, "parse_change_set_record", lambda _raw, path: records[path])
+
+    inc = sqlite3.connect(":memory:")
+    _seed(inc, [row_a])
+    provider_heads.refresh_provider_heads(inc, {row_a[1]: b"", "changesets/1.json": b""})
+    inc.execute(
+        "INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        row_b,
+    )
+    provider_heads.refresh_provider_heads(inc, {row_b[1]: b"", "changesets/2.json": b""})
+    # Retire newer build B first (A becomes live head again), then retire A last.
+    inc.execute("UPDATE providers SET lifecycle='retired' WHERE identity='Provider:p/b'")
+    provider_heads.refresh_provider_heads(inc, {row_b[1]: b"", "changesets/3.json": b""})
+    inc.execute("UPDATE providers SET lifecycle='retired' WHERE identity='Provider:p/a'")
+    provider_heads.refresh_provider_heads(inc, {row_a[1]: b"", "changesets/4.json": b""})
+
+    cold = sqlite3.connect(":memory:")
+    _seed(
+        cold,
+        [
+            (*row_a[:6], "retired", *row_a[7:]),
+            (*row_b[:6], "retired", *row_b[7:]),
+        ],
+    )
+    provider_heads.refresh_provider_heads(
+        cold,
+        {
+            row_a[1]: b"",
+            row_b[1]: b"",
+            "changesets/1.json": b"",
+            "changesets/2.json": b"",
+            "changesets/3.json": b"",
+            "changesets/4.json": b"",
+        },
+    )
+
+    inc_rows = inc.execute("SELECT * FROM provider_heads ORDER BY provider_name").fetchall()
+    cold_rows = cold.execute("SELECT * FROM provider_heads ORDER BY provider_name").fetchall()
+    assert inc_rows == cold_rows
+    assert inc_rows == [("p", None, 0, "[]", '["providers/p/a.json"]')]
+    inc.close()
+    cold.close()

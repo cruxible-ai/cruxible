@@ -351,3 +351,86 @@ def test_enrich_orient_json_includes_floor_only_workspace_catalog(tmp_path: Path
     )
     enriched = enrich_orient_payload_dict(tmp_path, {"kinds": [], "section": None})
     assert enriched.get("workspace_files") == {"total": 1, "paths": ["policy.md"]}
+
+
+def test_cli_orient_json_populated_floor_stays_within_module_budget(
+    stub_unix_socket: tuple[str, Path],
+    tmp_path: Path,
+) -> None:
+    """Astra R9 P2 #3: orient --json in a workspace with a populated floor-only LEDGER
+    stays within the 60-module startup budget and still emits workspace_files."""
+
+    sock_path, _workdir = stub_unix_socket
+    ledger = tmp_path / ".cruxible" / "floor" / "sources" / "LEDGER"
+    ledger.parent.mkdir(parents=True)
+    (tmp_path / "policy.md").write_text("# Policy\n", encoding="utf-8")
+    ledger.write_text(
+        "source_id\tclass\tlocator\ndoc.policy\tworkspace\tworkspace:default:policy.md\n",
+        encoding="utf-8",
+    )
+    argv = [
+        "--server-socket",
+        sock_path,
+        "--instance-id",
+        "inst_budget",
+        "orient",
+        "--json",
+    ]
+    snippet = f"""
+import io, json, sys
+from contextlib import redirect_stdout
+from cruxible_core.cli.main import cli
+buf = io.StringIO()
+with redirect_stdout(buf):
+    cli.main({argv!r}, standalone_mode=False)
+parsed = json.loads(buf.getvalue())
+assert parsed.get("workspace_files") == {{"total": 1, "paths": ["policy.md"]}}, parsed
+print(json.dumps(list(sys.modules)))
+"""
+    env = {k: v for k, v in os.environ.items() if k != "CRUXIBLE_NO_AUTOSTART"}
+    completed = subprocess.run(
+        [sys.executable, "-c", snippet],
+        check=False,
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env=env,
+    )
+    assert completed.returncode == 0, completed.stderr
+    _assert_clean_modules(
+        json.loads(completed.stdout),
+        cap=CLI_JSON_CRUXIBLE_MODULE_CAP,
+        label="orient --json (populated floor)",
+    )
+
+
+def test_enrich_orient_json_legacy_floor_manifest_validates_against_orient_floor(
+    tmp_path: Path,
+) -> None:
+    """Astra R9 P2 #4: legacy floor manifests without a generation stamp must still emit
+    generations_behind=None so OrientFloor.model_validate succeeds."""
+
+    from cruxible_client.authoring.workspace import enrich_orient_payload_dict
+    from cruxible_client.contracts.orient import OrientFloor
+
+    floor_dir = tmp_path / ".cruxible" / "floor"
+    floor_dir.mkdir(parents=True)
+    # Valid legacy manifest with a non-head coordinate.git_oid and no generation field.
+    (floor_dir / "manifest.json").write_text(
+        json.dumps({"coordinate": {"git_oid": "b" * 40}}),
+        encoding="utf-8",
+    )
+    enriched = enrich_orient_payload_dict(
+        tmp_path,
+        {
+            "instance": "inst_budget",
+            "coordinate": {"git_oid": "a" * 40},
+            "generation": 5,
+            "kinds": [],
+            "section": None,
+        },
+    )
+    assert enriched.get("floor") == {"at": "b" * 40, "generations_behind": None}
+    validated = OrientFloor.model_validate(enriched["floor"])
+    assert validated.at == "b" * 40
+    assert validated.generations_behind is None

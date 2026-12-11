@@ -27,7 +27,8 @@ CREATE TABLE provider_registration_order (
 ) STRICT;
 CREATE TABLE provider_heads (
  provider_name TEXT PRIMARY KEY, identity TEXT, ambiguous INTEGER NOT NULL CHECK(ambiguous IN (0,1)),
- head_paths_json TEXT NOT NULL DEFAULT '[]'
+ head_paths_json TEXT NOT NULL DEFAULT '[]',
+ last_retired_paths_json TEXT NOT NULL DEFAULT '[]'
 ) STRICT;
 CREATE TABLE provider_control_domains (
  provider_name TEXT NOT NULL, control_domain TEXT NOT NULL, build_count INTEGER NOT NULL CHECK(build_count>0),
@@ -143,6 +144,7 @@ def refresh_provider_heads(
 ) -> None:
     # sources is the accepted delta (the entire source only at cold construction).
     registrations: dict[tuple[str, str], int] = {}
+    last_touched: dict[str, int] = {}
 
     def register(path: str, digest: str, sequence: int) -> None:
         key = (path, digest)
@@ -164,6 +166,8 @@ def refresh_provider_heads(
         for member in record.members:
             if member.artifact_kind != "provider":
                 continue
+            if record.sequence > last_touched.get(member.path, -1):
+                last_touched[member.path] = record.sequence
             name = member.path.partition("/")[2].removesuffix(".json")
             digest = ""
             if "/" not in name:
@@ -270,6 +274,18 @@ def refresh_provider_heads(
                 vanished,
             )
         surviving_names = [name for name in names if name in surviving]
+    # Snapshot prior head/retired paths for changed names BEFORE overwriting so
+    # retiring the final live build preserves last_retired_paths_json on the live
+    # row across MVCC compaction and eviction.
+    prior_heads: dict[str, tuple[str, str]] = {}
+    if surviving_names:
+        for pname, prev_head_json, prev_retired_json in select_in(
+            connection,
+            "SELECT provider_name,head_paths_json,last_retired_paths_json "
+            "FROM provider_heads WHERE provider_name IN ({})",
+            surviving_names,
+        ):
+            prior_heads[str(pname)] = (str(prev_head_json), str(prev_retired_json))
     # Indexed top-two lookups per surviving changed name, regardless of retained build count.
     raw_heads = execute_values(
         connection,
@@ -288,9 +304,39 @@ def refresh_provider_heads(
     )
     heads: list[tuple[object, ...]] = []
     for pname, ident, head_path, first_seq, is_amb in raw_heads:
+        pname_str = str(pname)
         amb_int = int(is_amb or 0)
         if ident is None:
             paths_json = "[]"
+            prev_head_json, prev_retired_json = prior_heads.get(pname_str, ("[]", "[]"))
+            if prev_head_json != "[]":
+                last_retired_json = prev_head_json
+            elif prev_retired_json != "[]":
+                last_retired_json = prev_retired_json
+            else:
+                # Cold rebuild (no prior provider_heads row): derive the latest
+                # retired head(s) by last changeset touch sequence (breaking ties
+                # by registration_sequence) for exact cold==inc parity.
+                retired_rows = list(
+                    connection.execute(
+                        "SELECT path, registration_sequence FROM providers "
+                        "WHERE provider_name=? AND lifecycle!='live'",
+                        (pname_str,),
+                    )
+                )
+                if retired_rows:
+                    scored = [
+                        (last_touched.get(str(r[0]), 0), int(r[1]), str(r[0])) for r in retired_rows
+                    ]
+                    best_key = max((touch_seq, reg_seq) for touch_seq, reg_seq, _ in scored)
+                    ret_paths = sorted(
+                        path
+                        for touch_seq, reg_seq, path in scored
+                        if (touch_seq, reg_seq) == best_key
+                    )
+                    last_retired_json = json.dumps(ret_paths, separators=(",", ":"))
+                else:
+                    last_retired_json = "[]"
         elif amb_int:
             tied_paths = [
                 str(r[0])
@@ -298,20 +344,23 @@ def refresh_provider_heads(
                     "SELECT path FROM providers "
                     "WHERE provider_name=? AND lifecycle='live' AND registration_sequence=? "
                     "ORDER BY path",
-                    (str(pname), int(first_seq)),
+                    (pname_str, int(first_seq)),
                 )
             ]
             paths_json = json.dumps(tied_paths, separators=(",", ":"))
+            last_retired_json = "[]"
         else:
             paths_json = json.dumps([str(head_path)], separators=(",", ":"))
-        heads.append((pname, ident, amb_int, paths_json))
+            last_retired_json = "[]"
+        heads.append((pname, ident, amb_int, paths_json, last_retired_json))
     insert_rows(
         connection,
         "provider_heads",
         heads,
         suffix=" ON CONFLICT(provider_name) DO UPDATE SET "
         "identity=excluded.identity,ambiguous=excluded.ambiguous,"
-        "head_paths_json=excluded.head_paths_json",
+        "head_paths_json=excluded.head_paths_json,"
+        "last_retired_paths_json=excluded.last_retired_paths_json",
     )
     # Maintain lock-keyed retention index for heads and active pinners so
     # automatic GC and under-lock rechecks seek directly by lock_sha256 in O(1)

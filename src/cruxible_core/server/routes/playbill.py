@@ -260,39 +260,13 @@ def provider_install(instance_id: str, request: ProviderInstallRequest) -> Provi
 @router.post("/{instance_id}/providers/retire", response_model=ProviderRetireResult)
 def provider_retire(instance_id: str, request: ProviderRetireRequest) -> ProviderRetireResult:
     resolved = resolve_server_instance_id(instance_id)
-    result = playbill_api.playbill_provider_retire(resolved, request)
-    if not request.dry_run and result.status == "retired":
-        from cruxible_core.service.procedures.provider_installation import (
-            gc_after_provider_settlement,
-        )
-
-        gc_after_provider_settlement(
-            resolved,
-            retired_build=result.build,
-            settled_git_oid=(result.coordinate.git_oid if result.coordinate is not None else None),
-        )
-    return result
+    return playbill_api.playbill_provider_retire(resolved, request)
 
 
 @router.post("/{instance_id}/providers/move", response_model=ProviderMoveResult)
 def provider_move(instance_id: str, request: ProviderMoveRequest) -> ProviderMoveResult:
     resolved = resolve_server_instance_id(instance_id)
-    result = playbill_api.playbill_provider_move(resolved, request)
-    if not request.dry_run and result.status == "accepted":
-        from cruxible_core.service.procedures.provider_installation import (
-            gc_after_provider_settlement,
-        )
-
-        gc_after_provider_settlement(
-            resolved,
-            moved_from_builds=tuple(
-                item.from_build
-                for item in result.moved
-                if item.action == "successor" and item.from_build
-            ),
-            settled_git_oid=(result.coordinate.git_oid if result.coordinate is not None else None),
-        )
-    return result
+    return playbill_api.playbill_provider_move(resolved, request)
 
 
 @router.post("/{instance_id}/kits/build", response_model=KitBuildResult)

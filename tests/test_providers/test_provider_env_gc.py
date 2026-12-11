@@ -1377,7 +1377,7 @@ def test_provider_gc_retention_sql_is_constant_across_historical_live_builds(
                 (ident, path, "live", "local", "acme.scan", None, f"0.{i}.0", lock, i),
             )
         conn.execute(
-            "INSERT INTO provider_heads VALUES ('acme.scan', ?, 0, ?)",
+            "INSERT INTO provider_heads VALUES ('acme.scan', ?, 0, ?, '[]')",
             (head_id, json.dumps([head_path])),
         )
         conn.execute(
@@ -1406,7 +1406,7 @@ def test_provider_gc_retention_sql_is_constant_across_historical_live_builds(
                 ),
             )
             conn.execute(
-                "INSERT INTO provider_heads VALUES ('other.pinned', ?, 0, ?)",
+                "INSERT INTO provider_heads VALUES ('other.pinned', ?, 0, ?, '[]')",
                 (other_id, json.dumps([other_path])),
             )
             conn.execute("INSERT INTO provider_control_domains VALUES ('other.pinned', 'local', 1)")
@@ -1435,7 +1435,7 @@ def test_provider_gc_retention_sql_is_constant_across_historical_live_builds(
                 (uid, upath, "live", "local", uname, None, "1.0.0", ulock, 1),
             )
             conn.execute(
-                "INSERT INTO provider_heads VALUES (?, ?, 0, ?)",
+                "INSERT INTO provider_heads VALUES (?, ?, 0, ?, '[]')",
                 (uname, uid, json.dumps([upath])),
             )
             conn.execute("INSERT INTO provider_control_domains VALUES (?, 'local', 1)", (uname,))
@@ -1794,15 +1794,16 @@ def test_previous_head_provider_paths_is_o1_in_retained_head_history(
         conn.executescript(mvcc_complete_schema_sql())
         _seed_stat1(conn)
         conn.execute(
-            "INSERT INTO mvcc_state VALUES (1, 1, 48, 'inst', 'sha256', ?, 0)",
+            "INSERT INTO mvcc_state VALUES (1, 1, 49, 'inst', 'sha256', ?, 0)",
             (n_hist - 1,),
         )
         for g in range(n_hist):
             until = g + 1 if g < n_hist - 1 else None
             conn.execute(
                 "INSERT INTO _mvcc_provider_heads("
-                "since_gen,until_gen,provider_name,identity,ambiguous,head_paths_json"
-                ") VALUES (?,?,?,?,0,?)",
+                "since_gen,until_gen,provider_name,identity,ambiguous,head_paths_json,"
+                "last_retired_paths_json"
+                ") VALUES (?,?,?,?,0,?,'[]')",
                 (g, until, "p", f"Provider:p/b{g}", json.dumps([f"providers/p/b{g}.json"])),
             )
             conn.execute(
@@ -2081,20 +2082,22 @@ def test_tied_parent_heads_without_locks_and_settled_oid_parent_stay_o1_and_exac
         prev_gen = 4
         head_gen = 8 + n_later_other_retirements + n_later_same_registrations
         conn.execute(
-            "INSERT INTO mvcc_state VALUES (1, 1, 48, 'inst', 'sha256', ?, 0)",
+            "INSERT INTO mvcc_state VALUES (1, 1, 49, 'inst', 'sha256', ?, 0)",
             (head_gen,),
         )
         tied_paths = ["providers/p/t1.json", "providers/p/t2.json", "providers/p/t3.json"]
         conn.execute(
             "INSERT INTO _mvcc_provider_heads("
-            "since_gen,until_gen,provider_name,identity,ambiguous,head_paths_json"
-            ") VALUES (4, 5, 'p', 'Provider:p/t1', 1, ?)",
+            "since_gen,until_gen,provider_name,identity,ambiguous,head_paths_json,"
+            "last_retired_paths_json"
+            ") VALUES (4, 5, 'p', 'Provider:p/t1', 1, ?, '[]')",
             (json.dumps(tied_paths, separators=(",", ":")),),
         )
         conn.execute(
             "INSERT INTO _mvcc_provider_heads("
-            "since_gen,until_gen,provider_name,identity,ambiguous,head_paths_json"
-            ") VALUES (5, NULL, 'p', 'Provider:p/new', 0, ?)",
+            "since_gen,until_gen,provider_name,identity,ambiguous,head_paths_json,"
+            "last_retired_paths_json"
+            ") VALUES (5, NULL, 'p', 'Provider:p/new', 0, ?, '[]')",
             (json.dumps(["providers/p/new.json"], separators=(",", ":")),),
         )
         for i in range(n_older):
@@ -2576,17 +2579,26 @@ def test_deferred_provider_move_activation_and_route_settled_oid(
     assert not inst1.exists(), "deferred proposal activation must sweep superseded installation"
     assert env2.is_dir() and inst2.is_dir()
 
-    # 2. Route-level check for provider_move and provider_retire: verify result.coordinate
-    #    and settled_git_oid passed to gc_after_provider_settlement equal the post-acceptance OID.
+    # 2. Route-level check for provider_move and provider_retire (Astra R8 P2 #4 + R9 P2 #2):
+    #    verify result.coordinate equals the post-acceptance OID AND custody GC runs
+    #    EXACTLY ONCE per accepted standalone move/retire (single ownership in _activate_candidate).
     b3, _, _, _ = _distinct_build(tag_char="3", version="3.0.0", provider_id="deferred")
     _propose_build(inst, b3, suffix="b3", activate=True)
-    captured_gc: list[dict[str, Any]] = []
+    delta_oids: list[str] = []
+    custody_calls: list[dict[str, Any]] = []
+    orig_delta_gc = service.gc_after_accepted_provider_delta
+    orig_custody_gc = service.service_gc_provider_custody
 
-    def _capture_gc(instance_id: str, **kwargs: Any) -> Any:
-        captured_gc.append({"instance_id": instance_id, **kwargs})
-        return service.ProviderCustodyGcReport()
+    def _spy_delta_gc(instance: Any, *, settled_git_oid: str) -> Any:
+        delta_oids.append(settled_git_oid)
+        return orig_delta_gc(instance, settled_git_oid=settled_git_oid)
 
-    monkeypatch.setattr(service, "gc_after_provider_settlement", _capture_gc)
+    def _spy_custody_gc(instance: Any, **kwargs: Any) -> Any:
+        custody_calls.append(dict(kwargs))
+        return orig_custody_gc(instance, **kwargs)
+
+    monkeypatch.setattr(service, "gc_after_accepted_provider_delta", _spy_delta_gc)
+    monkeypatch.setattr(service, "service_gc_provider_custody", _spy_custody_gc)
     monkeypatch.setattr(routes_mod, "resolve_server_instance_id", lambda iid: iid)
 
     pre_move_oid = inst.accepted_coordinate().git_oid
@@ -2603,8 +2615,11 @@ def test_deferred_provider_move_activation_and_route_settled_oid(
     assert move_res.status == "accepted"
     assert post_move_oid != pre_move_oid
     assert move_res.coordinate is not None and move_res.coordinate.git_oid == post_move_oid
-    assert captured_gc[-1]["settled_git_oid"] == post_move_oid
+    assert delta_oids == [post_move_oid], "standalone provider_move must run delta GC exactly once"
+    assert len(custody_calls) == 1, "standalone provider_move must invoke custody GC exactly once"
 
+    delta_oids.clear()
+    custody_calls.clear()
     pre_retire_oid = inst.accepted_coordinate().git_oid
     monkeypatch.setattr(
         routes_mod.playbill_api,
@@ -2619,4 +2634,335 @@ def test_deferred_provider_move_activation_and_route_settled_oid(
     assert retire_res.status == "retired"
     assert post_retire_oid != pre_retire_oid
     assert retire_res.coordinate is not None and retire_res.coordinate.git_oid == post_retire_oid
-    assert captured_gc[-1]["settled_git_oid"] == post_retire_oid
+    assert delta_oids == [post_retire_oid], "standalone provider_retire must run delta GC once"
+    assert len(custody_calls) == 1, "standalone provider_retire must invoke custody GC once"
+
+
+def test_post_accept_gc_error_preserves_acceptance_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra R9 P1 #1: an unreadable provider custody directory during post-accept GC must
+    never hide a committed acceptance receipt or bypass workspace advertisement/mirroring,
+    and the queued settlement OID must clean up once permissions recover."""
+
+    import threading
+
+    from cruxible_client.contracts.provider_installation import ProviderMoveRequest
+    from cruxible_core.runtime import playbill_manager as pm_mod
+    from cruxible_core.runtime.provider_settlement_gc import read_pending_settlement_gc
+    from cruxible_core.service.procedures.provider_builds import service_move_provider
+
+    state_root = tmp_path / "state"
+    (state_root / "daemon").mkdir(parents=True)
+    inst = _init(state_root / "instances" / "inst_gc_err")
+    operator = _fake_operator(state_root)
+    fake_mgr = SimpleNamespace(
+        _lock=threading.RLock(),
+        _instances={inst.descriptor.instance_id: inst},
+        get=lambda _id: inst,
+        provider_runtime_operator=lambda: operator,
+    )
+    monkeypatch.setattr(pm_mod, "get_playbill_manager", lambda: fake_mgr)
+
+    b1, lock1, mat1, dep1 = _distinct_build(tag_char="1", version="1.0.0", provider_id="gcerr")
+    b2, lock2, mat2, dep2 = _distinct_build(tag_char="2", version="2.0.0", provider_id="gcerr")
+    _propose_build(inst, b1, suffix="b1", activate=True)
+    _propose_build(inst, b2, suffix="b2", activate=True)
+    _propose_line_pinning_build(inst, b1, line_name="demo.gcerr", suffix="l1", activate=True)
+
+    env1, inst1 = _materialize_fake_custody(
+        inst,
+        state_root,
+        build=b1,
+        lock_hex=lock1,
+        mat_hex=mat1,
+        deployment_digest=dep1,
+        install_id="a" * 64,
+    )
+    env2, inst2 = _materialize_fake_custody(
+        inst,
+        state_root,
+        build=b2,
+        lock_hex=lock2,
+        mat_hex=mat2,
+        deployment_digest=dep2,
+        install_id="b" * 64,
+    )
+    proposed = service_move_provider(
+        inst,
+        ProviderMoveRequest(provider="gcerr", to=b2.identity.name, dry_run=False),
+        actor_id="owner",
+        timestamp=TIMESTAMP,
+        may_activate=False,
+    )
+    assert proposed.status == "proposed" and proposed.proposal_id is not None
+
+    advertise_calls = 0
+    mirror_calls = 0
+    orig_adv = inst.advertise_workspace
+    orig_mirror = inst.request_ledger_mirror
+
+    def _spy_adv() -> Any:
+        nonlocal advertise_calls
+        advertise_calls += 1
+        return orig_adv()
+
+    def _spy_mirror() -> Any:
+        nonlocal mirror_calls
+        mirror_calls += 1
+        return orig_mirror()
+
+    monkeypatch.setattr(inst, "advertise_workspace", _spy_adv)
+    monkeypatch.setattr(inst, "request_ledger_mirror", _spy_mirror)
+
+    # Make custody directory unreadable so GC raises PermissionError.
+    envs_root = state_root / "provider-environments"
+    envs_root.chmod(0o000)
+    try:
+        receipt = service_activate_playbill_proposal(
+            inst, proposal_id=proposed.proposal_id, activated_by="owner"
+        )
+    finally:
+        envs_root.chmod(0o700)
+
+    assert receipt.status == "accepted"
+    assert receipt.accepted_coordinate is not None
+    settled_oid = receipt.accepted_coordinate.git_oid
+    assert inst.accepted_coordinate().git_oid == settled_oid
+    assert advertise_calls == 1, "workspace advertisement must still run when GC fails"
+    assert mirror_calls == 1, "ledger mirror request must still run when GC fails"
+    # Superseded shared env survived while unreadable and its OID is queued for retry.
+    assert env1.is_dir()
+    pending = read_pending_settlement_gc(inst.root)
+    assert any(entry.settled_git_oid == settled_oid for entry in pending)
+
+    # Retrying after permissions recover sweeps superseded custody and clears queue.
+    retry_report = service.gc_after_accepted_provider_delta(inst, settled_git_oid=settled_oid)
+    assert retry_report is not None and retry_report.skipped_reason is None
+    assert not env1.exists(), "retry must sweep superseded env"
+    assert not inst1.exists(), "retry must sweep superseded installation"
+    assert env2.is_dir() and inst2.is_dir()
+    assert read_pending_settlement_gc(inst.root) == ()
+
+
+def test_delayed_settlement_gc_and_retired_reinstall_after_mvcc_eviction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra R9 P1 #2 & P2 #1:
+    1) With MVCC retention=1, resolving a delayed settlement after eviction reads the
+       persisted head transition without triggering any historical projection rebuild.
+    2) Retiring a provider's final live build, running unrelated acceptances + MVCC
+       eviction, and installing a successor still finds the retired build for GC."""
+
+    from cruxible_client.contracts.providers import provider_path
+    from cruxible_core.compiler.assembler import ProjectionAssembler
+    from cruxible_core.runtime.retention import RetentionSettings
+
+    state_root = tmp_path / "state"
+    (state_root / "daemon").mkdir(parents=True)
+    inst = _init(state_root / "instances" / "inst_evict")
+    inst.retention = RetentionSettings(generations=1)
+
+    b1, lock1, _mat1, _dep1 = _distinct_build(tag_char="1", version="1.0.0", provider_id="evictp")
+    b2, lock2, _mat2, _dep2 = _distinct_build(tag_char="2", version="2.0.0", provider_id="evictp")
+    b3, _lock3, _mat3, _dep3 = _distinct_build(tag_char="3", version="3.0.0", provider_id="evictp")
+
+    _propose_build(inst, b1, suffix="b1", activate=True)
+    _propose_build(inst, b2, suffix="b2", activate=True)
+    oid_b2 = inst.accepted_coordinate().git_oid
+
+    # Retire both builds so evictp has zero live builds (b2 was the last live head).
+    ret1 = service_retire_provider(
+        inst,
+        ProviderRetireRequest(build=b1.identity.name, dry_run=False),
+        actor_id="owner",
+        timestamp=TIMESTAMP,
+    )
+    assert ret1.status == "retired"
+    ret2 = service_retire_provider(
+        inst,
+        ProviderRetireRequest(build=b2.identity.name, dry_run=False),
+        actor_id="owner",
+        timestamp=TIMESTAMP,
+    )
+    assert ret2.status == "retired"
+
+    # Run 4 unrelated provider acceptances under retention=1 to force MVCC compaction/eviction
+    # of oid_b2 and the retirement generation.
+    for idx in range(4):
+        other_b, _, _, _ = _distinct_build(
+            tag_char=str(idx + 4), version=f"1.{idx}.0", provider_id=f"unrelated{idx}"
+        )
+        _propose_build(inst, other_b, suffix=f"unrel{idx}", activate=True)
+
+    # P2 #1: live provider_heads.last_retired_paths_json survived eviction!
+    head_after_eviction = inst.accepted_coordinate().git_oid
+    assert service._last_retired_head_provider_paths(inst, head_after_eviction, "evictp") == {
+        provider_path(b2.identity.name)
+    }
+
+    # Spy on historical projection rebuilds and coordinate-history walks.
+    assemble_calls = 0
+    coord_walks = 0
+    orig_assemble = ProjectionAssembler.assemble
+    orig_walk = inst._accepted_coordinates_by_sequence
+
+    def _spy_assemble(self: Any, request: Any) -> Any:
+        nonlocal assemble_calls
+        assemble_calls += 1
+        return orig_assemble(self, request)
+
+    def _spy_walk() -> Any:
+        nonlocal coord_walks
+        coord_walks += 1
+        return orig_walk()
+
+    monkeypatch.setattr(ProjectionAssembler, "assemble", _spy_assemble)
+    monkeypatch.setattr(inst, "_accepted_coordinates_by_sequence", _spy_walk)
+
+    # P1 #2: delayed settlement GC on the evicted oid_b2 finds b1 with ZERO rebuilds/walks!
+    delayed_locks, delayed_builds = service._settlement_candidates_from_head_delta(
+        inst, settled_git_oid=oid_b2
+    )
+    assert f"sha256:{lock1}" in delayed_locks or lock1 in delayed_locks
+    assert b1.identity.name in delayed_builds
+    assert assemble_calls == 0, "delayed settlement GC must not rebuild evicted projections"
+    assert coord_walks == 0, "delayed settlement GC must not walk accepted coordinate history"
+
+    # P2 #1 end-to-end: installing successor b3 after retirement + eviction finds b2!
+    _propose_build(inst, b3, suffix="b3", activate=True)
+    oid_b3 = inst.accepted_coordinate().git_oid
+    assemble_calls = 0
+    coord_walks = 0
+    reinstall_locks, reinstall_builds = service._affected_retired_provider_keys(
+        inst, provider_name="evictp", settled_git_oid=oid_b3
+    )
+    assert f"sha256:{lock2}" in reinstall_locks or lock2 in reinstall_locks
+    assert b2.identity.name in reinstall_builds
+    assert assemble_calls == 0
+    assert coord_walks == 0
+
+
+def test_wanted_identities_pinner_check_o1_vm_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra R9 P1 #3: checking whether one candidate build is pinned by any Line via
+    ``_collect_instance_provider_refs`` runs in O(1) SQLite VM steps via EXISTS instead
+    of scanning every pinner row."""
+
+    import sqlite3
+    from contextlib import contextmanager
+
+    from cruxible_core.indexes.provider_heads import SCHEMA_SQL as HEADS_SCHEMA
+
+    build, lock_hex, _mat_hex, _dep = _distinct_build(
+        tag_char="9", version="1.0.0", provider_id="pintest"
+    )
+    build_id = build.identity.qualified
+    build_path = provider_path(build.identity.name)
+    build_bytes = render_provider(build)
+
+    from cruxible_core.service.proposals import proposals as proposals_mod
+
+    @contextmanager
+    def _empty_inventory(*_args: Any, **_kwargs: Any) -> Any:
+        yield None
+
+    monkeypatch.setattr(proposals_mod, "_bound_inventory", _empty_inventory)
+
+    def _measure(n_pinners: int) -> tuple[int, Any]:
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(
+            """
+            CREATE TABLE providers (
+              identity TEXT PRIMARY KEY,
+              path TEXT NOT NULL,
+              lifecycle TEXT NOT NULL,
+              control_domain TEXT NOT NULL,
+              provider_name TEXT NOT NULL,
+              build_key TEXT,
+              provider_version TEXT,
+              lock_sha256 TEXT,
+              registration_sequence INTEGER NOT NULL
+            ) STRICT;
+            """
+            + HEADS_SCHEMA
+        )
+        conn.execute(
+            "INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                build_id,
+                build_path,
+                "live",
+                "local",
+                "pintest",
+                None,
+                "1.0.0",
+                f"sha256:{lock_hex}",
+                1,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO provider_heads VALUES ('pintest', NULL, 0, '[]', '[]')",
+        )
+        conn.execute("INSERT INTO provider_control_domains VALUES ('pintest', 'local', 1)")
+        conn.executemany(
+            "INSERT INTO provider_pinners VALUES (?,?,?,?)",
+            [
+                (f"Line:pin.{i:04d}", build_id, "sha256:" + "d" * 64, "pintest")
+                for i in range(n_pinners)
+            ],
+        )
+
+        class _FakeTyped:
+            def __init__(self) -> None:
+                self.connection = conn
+
+            def member_bytes(self, _path: str) -> bytes:
+                return build_bytes
+
+        class _FakeInstance:
+            root = tmp_path
+
+            def accepted_coordinate(self) -> Any:
+                return SimpleNamespace(
+                    git_oid="a" * 40,
+                    semantic_root="sha256:" + "1" * 64,
+                    generation_root="sha256:" + "2" * 64,
+                    compiler=SimpleNamespace(rule_digest="sha256:" + "3" * 64),
+                )
+
+            @contextmanager
+            def bind_accepted_projection(self, _coord: Any) -> Any:
+                yield SimpleNamespace(typed=_FakeTyped())
+
+            def proposal_evidence(self) -> Any:
+                return SimpleNamespace()
+
+        steps = 0
+
+        def _tick() -> int:
+            nonlocal steps
+            steps += 1
+            return 0
+
+        conn.set_progress_handler(_tick, 1)
+        try:
+            refs = service._collect_instance_provider_refs(  # noqa: SLF001
+                _FakeInstance(),  # type: ignore[arg-type]
+                candidate_build_names=(build.identity.name,),
+            )
+        finally:
+            conn.set_progress_handler(None, 0)
+            conn.close()
+        return steps, refs
+
+    steps_small, refs_small = _measure(10)
+    steps_large, refs_large = _measure(1000)
+    assert refs_small is not None and build.identity.name in refs_small.build_names
+    assert (lock_hex, f"sha256-{_mat_hex}") in refs_small.env_keys
+    assert refs_large is not None and build.identity.name in refs_large.build_names
+    assert (lock_hex, f"sha256-{_mat_hex}") in refs_large.env_keys
+    assert steps_large <= steps_small + 10, (
+        f"pinner EXISTS probe scaled with pinners: 10->{steps_small} vs 1000->{steps_large}"
+    )
