@@ -945,6 +945,8 @@ def _claim_facts(
     claim_types: dict[str, Any],
     door_captures: Iterable[str] = (),
     strict: bool = False,
+    history_reader: Any = None,
+    new_capture_attestations: Mapping[str, tuple[str, ...]] | None = None,
 ) -> _Facts:
     """Derive one Claim's facts at ``at``, recording every read they made.
 
@@ -996,7 +998,13 @@ def _claim_facts(
     if kind_path is not None:
         reads.add(f"path:{kind_path}")
     door_reads, account_captures = _door_reads(
-        instance, context, claim, door_captures=door_captures, stored=stored, digest=digest
+        instance,
+        context,
+        claim,
+        door_captures=door_captures,
+        stored=stored,
+        digest=digest,
+        new_capture_attestations=new_capture_attestations,
     )
     reads.update(f"capture:{capture}" for capture in door_reads)
     errors: list[tuple[str, str]] = []
@@ -1080,7 +1088,10 @@ def _claim_facts(
     else:
         try:
             lineages, incomplete = _bounded_claim_lineages(
-                instance, coordinate=coordinate, current_claims={path: claim}
+                instance,
+                coordinate=coordinate,
+                current_claims={path: claim},
+                history_reader=history_reader,
             )
             lineage_digests = _json(sorted(set(lineages[path])))
             lineage_complete = int(path not in incomplete)
@@ -1107,6 +1118,8 @@ def _claim_facts(
                 coordinate=coordinate,
                 store=context.body_store(),
                 claim_types=claim_types,
+                read_context=context,
+                history_reader=history_reader,
             )
             citations = tuple(_citation_row(identity, commitment) for commitment in commitments)
             unavailable_citations = tuple(
@@ -1177,6 +1190,7 @@ def _door_reads(
     door_captures: Iterable[str],
     stored: Mapping[str, Any] | None,
     digest: str,
+    new_capture_attestations: Mapping[str, tuple[str, ...]] | None = None,
 ) -> tuple[tuple[str, ...], list[str] | None]:
     """The Captures the door reads for this Claim, and its lineage's account Captures.
 
@@ -1189,11 +1203,14 @@ def _door_reads(
     from cruxible_core.service.discovery.next import _attestation_claim_lineage
 
     cited = set(door_captures)
-    with instance.bind_accepted_projection(context.coordinate) as projection:
-        for envelope in projection.typed.claim_attestations(
-            basis="new_capture", claim_identities=(claim.identity.qualified,)
-        ):
-            cited.update(envelope.statement.cited_capture_digests)
+    if new_capture_attestations is not None:
+        cited.update(new_capture_attestations.get(claim.identity.qualified, ()))
+    else:
+        with instance.bind_accepted_projection(context.coordinate) as projection:
+            for envelope in projection.typed.claim_attestations(
+                basis="new_capture", claim_identities=(claim.identity.qualified,)
+            ):
+                cited.update(envelope.statement.cited_capture_digests)
     if not cited:
         return (), None
     if (
@@ -2033,6 +2050,9 @@ def _derive(
     door-cited Captures.
     """
 
+    from contextlib import ExitStack
+
+    from cruxible_client.contracts.content_memo import artifact_request
     from cruxible_client.contracts.errors import ClaimNotFoundError
 
     delta = _Delta()
@@ -2044,51 +2064,81 @@ def _derive(
         except ClaimNotFoundError:
             delta.removed.add(identity)
             delta.before[identity] = stored.get(identity)
-    _prefetch(context, present)
-    cited = door(tuple(claim.identity.qualified for claim in present))
-    for claim in present:
-        identity = claim.identity.qualified
-        delta.before[identity] = stored.get(identity)
-        delta.facts[identity] = _claim_facts(
+    with ExitStack() as stack:
+        stack.enter_context(artifact_request())
+        scope = getattr(instance, "projection_scope", None)
+        if callable(scope):
+            stack.enter_context(scope())
+        history_reader = None
+        if present and hasattr(instance, "accepted_history_reader"):
+            history_reader = stack.enter_context(
+                instance.accepted_history_reader(
+                    at=AcceptedCoordinate.from_internal(context.coordinate)
+                )
+            )
+        _prefetch(context, present)
+        present_ids = tuple(claim.identity.qualified for claim in present)
+        cited = door(present_ids)
+        new_capture_attestations: dict[str, tuple[str, ...]] | None = None
+        if present_ids and hasattr(instance, "bind_accepted_projection"):
+            grouped_atts: dict[str, set[str]] = {}
+            with instance.bind_accepted_projection(context.coordinate) as projection:
+                for start in range(0, len(present_ids), 400):
+                    chunk = present_ids[start : start + 400]
+                    for envelope in projection.typed.claim_attestations(
+                        basis="new_capture", claim_identities=chunk
+                    ):
+                        grouped_atts.setdefault(
+                            envelope.statement.claim_identity.qualified, set()
+                        ).update(envelope.statement.cited_capture_digests)
+            new_capture_attestations = {
+                cid: tuple(sorted(digests)) for cid, digests in grouped_atts.items()
+            }
+        for claim in present:
+            identity = claim.identity.qualified
+            delta.before[identity] = stored.get(identity)
+            delta.facts[identity] = _claim_facts(
+                instance,
+                context,
+                claim,
+                at=at,
+                stored=stored.get(identity),
+                claim_types=claim_types,
+                door_captures=cited.get(identity, ()),
+                history_reader=history_reader,
+                new_capture_attestations=new_capture_attestations,
+            )
+        slots: set[str] = set()
+        for identity in sorted(delta.removed | set(delta.facts)):
+            before = stored.get(identity)
+            after = delta.facts.get(identity)
+            moved = (
+                every_slot
+                or before is None
+                or after is None
+                or _slot_inputs(before) != _slot_inputs(after.row)
+            )
+            if before is not None and before["lifecycle"] == "live":
+                if moved:
+                    slots.add(str(before["res_slot"]))
+                elif (before["lower_us"], before["upper_us"]) != (
+                    after.row["lower_us"] if after else None,
+                    after.row["upper_us"] if after else None,
+                ):
+                    delta.interval_slots.add(str(before["res_slot"]))
+            if after is not None and after.row["lifecycle"] == "live" and moved:
+                slots.add(str(after.row["res_slot"]))
+        _resolve_slots(
             instance,
             context,
-            claim,
+            slots,
+            delta,
+            stored,
             at=at,
-            stored=stored.get(identity),
             claim_types=claim_types,
-            door_captures=cited.get(identity, ()),
+            load=load,
+            door=door,
         )
-    slots: set[str] = set()
-    for identity in sorted(delta.removed | set(delta.facts)):
-        before = stored.get(identity)
-        after = delta.facts.get(identity)
-        moved = (
-            every_slot
-            or before is None
-            or after is None
-            or _slot_inputs(before) != _slot_inputs(after.row)
-        )
-        if before is not None and before["lifecycle"] == "live":
-            if moved:
-                slots.add(str(before["res_slot"]))
-            elif (before["lower_us"], before["upper_us"]) != (
-                after.row["lower_us"] if after else None,
-                after.row["upper_us"] if after else None,
-            ):
-                delta.interval_slots.add(str(before["res_slot"]))
-        if after is not None and after.row["lifecycle"] == "live" and moved:
-            slots.add(str(after.row["res_slot"]))
-    _resolve_slots(
-        instance,
-        context,
-        slots,
-        delta,
-        stored,
-        at=at,
-        claim_types=claim_types,
-        load=load,
-        door=door,
-    )
     delta.interval_slots |= set(delta.slots)
     return delta
 
@@ -2191,6 +2241,13 @@ def _apply_facts(connection: sqlite3.Connection, delta: _Delta) -> set[str]:
         f"INSERT INTO claim_facts({','.join(_CLAIM_FACTS_COLUMNS)}) "
         f"VALUES ({','.join('?' for _ in _CLAIM_FACTS_COLUMNS)})"
     )
+    fact_read_rows: list[tuple[int, int]] = []
+    citation_rows: list[tuple[Any, ...]] = []
+    unavailable_rows: list[tuple[int, str, str]] = []
+    capture_body_rows: list[tuple[int, int, int, str | None]] = []
+    claim_input_rows: list[tuple[int, int]] = []
+    claim_lineage_rows: list[tuple[int, int]] = []
+    claim_pin_rows: list[tuple[str, int]] = []
     for identity, facts in sorted(delta.facts.items()):
         row = dict(facts.row)
         if row["lifecycle"] == "live":
@@ -2240,19 +2297,15 @@ def _apply_facts(connection: sqlite3.Connection, delta: _Delta) -> set[str]:
         )
         claim_rowid = cursor.lastrowid
         assert isinstance(claim_rowid, int)
-        connection.executemany(
-            "INSERT INTO fact_reads VALUES (?,?)",
-            (
+        for key in sorted(facts.reads):
+            fact_read_rows.append(
                 (
                     _intern(connection, "intern_read_keys", "read_key", key, read_key_cache),
                     claim_rowid,
                 )
-                for key in sorted(facts.reads)
-            ),
-        )
-        connection.executemany(
-            "INSERT INTO citation_commitments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
+            )
+        for citation in facts.citations:
+            citation_rows.append(
                 (
                     claim_rowid,
                     citation[1],
@@ -2273,53 +2326,50 @@ def _apply_facts(connection: sqlite3.Connection, delta: _Delta) -> set[str]:
                     citation[12],
                     citation[13],
                 )
-                for citation in facts.citations
-            ),
-        )
-        delta.sources.update(
-            str(citation[4])
-            for citation in facts.citations
-            if citation[4] is not None and citation[11] == "snapshot"
-        )
-        connection.executemany(
-            "INSERT INTO citation_unavailable VALUES (?,?,?)",
-            (
-                (claim_rowid, citation_id, capture_digest)
-                for citation_id, capture_digest in facts.unavailable_citations
-            ),
-        )
-        connection.executemany(
-            "INSERT INTO capture_bodies VALUES (?,?,?,?)",
-            (
-                (
-                    _intern_digest(connection, body, digest_cache),
-                    _intern_digest(connection, capture, digest_cache),
-                    claim_rowid,
-                    None if found is None else _json(list(found)),
-                )
-                for capture, bodies in sorted(facts.capture_bodies.items())
-                if bodies is not None
-                for body, found in sorted(bodies.items())
-            ),
-        )
-        connection.executemany(
-            "INSERT OR IGNORE INTO claim_inputs VALUES (?,?)",
-            (
+            )
+            if citation[4] is not None and citation[11] == "snapshot":
+                delta.sources.add(str(citation[4]))
+        for citation_id, capture_digest in facts.unavailable_citations:
+            unavailable_rows.append((claim_rowid, citation_id, capture_digest))
+        for capture, bodies in sorted(facts.capture_bodies.items()):
+            if bodies is not None:
+                capture_id = _intern_digest(connection, capture, digest_cache)
+                for body, found in sorted(bodies.items()):
+                    capture_body_rows.append(
+                        (
+                            _intern_digest(connection, body, digest_cache),
+                            capture_id,
+                            claim_rowid,
+                            None if found is None else _json(list(found)),
+                        )
+                    )
+        for value in _json_list(row["input_digests"]):
+            claim_input_rows.append((_intern_digest(connection, value, digest_cache), claim_rowid))
+        for value in _json_list(row["lineage_digests"]):
+            claim_lineage_rows.append(
                 (_intern_digest(connection, value, digest_cache), claim_rowid)
-                for value in _json_list(row["input_digests"])
-            ),
-        )
+            )
+        for value in _json_list(row["pin_targets"]):
+            claim_pin_rows.append((value, claim_rowid))
+    if fact_read_rows:
+        connection.executemany("INSERT INTO fact_reads VALUES (?,?)", fact_read_rows)
+    if citation_rows:
         connection.executemany(
-            "INSERT OR IGNORE INTO claim_lineage VALUES (?,?)",
-            (
-                (_intern_digest(connection, value, digest_cache), claim_rowid)
-                for value in _json_list(row["lineage_digests"])
-            ),
+            "INSERT INTO citation_commitments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            citation_rows,
         )
+    if unavailable_rows:
+        connection.executemany("INSERT INTO citation_unavailable VALUES (?,?,?)", unavailable_rows)
+    if capture_body_rows:
+        connection.executemany("INSERT INTO capture_bodies VALUES (?,?,?,?)", capture_body_rows)
+    if claim_input_rows:
+        connection.executemany("INSERT OR IGNORE INTO claim_inputs VALUES (?,?)", claim_input_rows)
+    if claim_lineage_rows:
         connection.executemany(
-            "INSERT OR IGNORE INTO claim_pins VALUES (?,?)",
-            ((value, claim_rowid) for value in _json_list(row["pin_targets"])),
+            "INSERT OR IGNORE INTO claim_lineage VALUES (?,?)", claim_lineage_rows
         )
+    if claim_pin_rows:
+        connection.executemany("INSERT OR IGNORE INTO claim_pins VALUES (?,?)", claim_pin_rows)
     for identity, status in delta.statuses.items():
         if identity not in delta.facts:
             changed = connection.execute(

@@ -21,7 +21,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -45,6 +45,7 @@ from cruxible_client.contracts.claim_verdicts import (
     CaptureVerdictEvidence,
 )
 from cruxible_client.contracts.claims import claim_artifact_digest, claim_path, parse_claim
+from cruxible_client.contracts.content_memo import request_derive
 from cruxible_client.contracts.errors import CasError, CruxibleError, ReadRefusalError
 from cruxible_client.contracts.primitives import new_id
 from cruxible_client.contracts.procedures.node_summary import ReobservationRefusalReason
@@ -2713,13 +2714,17 @@ class ReobservationReader:
 
         if at_us >= _NEVER:
             return _NEVER
-        self.probes += 1
-        row = conn.execute(
-            "SELECT sequence FROM instants WHERE recorded_us<=? "
-            "ORDER BY recorded_us DESC, sequence DESC LIMIT 1",
-            (at_us,),
-        ).fetchone()
-        return 0 if row is None else int(row[0])
+
+        def _query() -> int:
+            self.probes += 1
+            row = conn.execute(
+                "SELECT sequence FROM instants WHERE recorded_us<=? "
+                "ORDER BY recorded_us DESC, sequence DESC LIMIT 1",
+                (at_us,),
+            ).fetchone()
+            return 0 if row is None else int(row[0])
+
+        return request_derive(("reobs.position", id(self), self._signature, at_us), _query)
 
     def _window(self, conn: sqlite3.Connection, *, at_us: int, through: int) -> "_Window":
         """The journal positions a read admits: recorded by ``at_us`` and through
@@ -2727,54 +2732,72 @@ class ReobservationReader:
 
         return _Window(through=min(through, self._position(conn, at_us)))
 
-    def _sources(self, conn: sqlite3.Connection, pair: tuple[str, str]) -> list[str]:
+    def _sources(self, conn: sqlite3.Connection, pair: tuple[str, str]) -> tuple[str, ...]:
         """The sources (Procedure and step) whose calls ever observed the key."""
 
-        self.probes += 1
-        return [
-            str(row[0])
-            for row in conn.execute(
-                "SELECT source FROM key_sources WHERE contract_digest=? "
-                "AND observed_content_digest=?",
-                pair,
+        def _query() -> tuple[str, ...]:
+            self.probes += 1
+            return tuple(
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT source FROM key_sources WHERE contract_digest=? "
+                    "AND observed_content_digest=?",
+                    pair,
+                )
             )
-        ]
+
+        return request_derive(("reobs.sources", id(self), self._signature, pair), _query)
 
     def _head(
         self, conn: sqlite3.Connection, pair: tuple[str, str], source: str, through: int
     ) -> tuple[Any, ...] | None:
         """The source's key head through ``through``: its set and carried best (one seek)."""
 
-        self.probes += 1
-        row = conn.execute(
-            "SELECT set_digest, carried_us, carried_recorded_us, carried_sequence, "
-            "carried_capture, sequence, recorded_us, 0, 0, 0, carried_latest_us FROM key_heads "
-            "WHERE contract_digest=? AND observed_content_digest=? AND source=? AND sequence<=? "
-            "ORDER BY sequence DESC LIMIT 1",
-            (*pair, source, through),
-        ).fetchone()
-        return None if row is None else tuple(row)
+        def _query() -> tuple[Any, ...] | None:
+            self.probes += 1
+            row = conn.execute(
+                "SELECT set_digest, carried_us, carried_recorded_us, carried_sequence, "
+                "carried_capture, sequence, recorded_us, 0, 0, 0, carried_latest_us "
+                "FROM key_heads WHERE contract_digest=? AND observed_content_digest=? "
+                "AND source=? AND sequence<=? ORDER BY sequence DESC LIMIT 1",
+                (*pair, source, through),
+            ).fetchone()
+            return None if row is None else tuple(row)
+
+        return request_derive(
+            ("reobs.head", id(self), self._signature, pair, source, through), _query
+        )
 
     def _peak(
         self, conn: sqlite3.Connection, set_digest: str, through: int
     ) -> tuple[int, ...] | None:
         """A set's maxima through ``through``: (earliest, its recording, its sequence, latest)."""
 
-        self.probes += 1
-        row = conn.execute(
-            "SELECT earliest_us, earliest_recorded_us, earliest_sequence, latest_us FROM set_peaks "
-            "WHERE set_digest=? AND sequence<=? ORDER BY sequence DESC LIMIT 1",
-            (set_digest, through),
-        ).fetchone()
-        return None if row is None else tuple(int(item) for item in row)
+        def _query() -> tuple[int, ...] | None:
+            self.probes += 1
+            row = conn.execute(
+                "SELECT earliest_us, earliest_recorded_us, earliest_sequence, latest_us "
+                "FROM set_peaks WHERE set_digest=? AND sequence<=? ORDER BY sequence DESC LIMIT 1",
+                (set_digest, through),
+            ).fetchone()
+            return None if row is None else tuple(int(item) for item in row)
+
+        return request_derive(
+            ("reobs.peak", id(self), self._signature, set_digest, through), _query
+        )
 
     def _capture(self, conn: sqlite3.Connection, pair: tuple[str, str], set_digest: str) -> str:
-        row = conn.execute(
-            "SELECT capture_digest FROM observed_sets WHERE contract_digest=? "
-            "AND observed_content_digest=? AND set_digest=?",
-            (*pair, set_digest),
-        ).fetchone()
-        return "" if row is None else str(row[0])
+        def _query() -> str:
+            row = conn.execute(
+                "SELECT capture_digest FROM observed_sets WHERE contract_digest=? "
+                "AND observed_content_digest=? AND set_digest=?",
+                (*pair, set_digest),
+            ).fetchone()
+            return "" if row is None else str(row[0])
+
+        return request_derive(
+            ("reobs.capture", id(self), self._signature, pair, set_digest), _query
+        )
 
     def _next(
         self, conn: sqlite3.Connection, sql: str, params: tuple[object, ...], into: set[datetime]
@@ -3127,11 +3150,45 @@ def cited_content_keys(
         return content_keys_on(projection.typed.connection, capture_digests)
 
 
+def prefetch_content_keys_on(
+    connection: sqlite3.Connection,
+    capture_digests: Iterable[str],
+    cache: dict[str, tuple[str, str] | None],
+) -> None:
+    """Populate ``cache[digest] = (contract_digest, observed_content_digest) | None`` in batches."""
+
+    from cruxible_core.indexes.sql_batch import select_in
+
+    missing = tuple(dict.fromkeys(d for d in capture_digests if d not in cache))
+    if not missing:
+        return
+    found: dict[str, tuple[str, str]] = {}
+    for row in select_in(
+        connection,
+        "SELECT capture_digest, contract_digest, observed_content_digest FROM captures "
+        "WHERE capture_digest IN ({})",
+        missing,
+    ):
+        found[str(row[0])] = (str(row[1]), str(row[2]))
+    for digest in missing:
+        cache[digest] = found.get(digest)
+
+
 def content_keys_on(
-    connection: sqlite3.Connection, capture_digests: Sequence[str]
+    connection: sqlite3.Connection,
+    capture_digests: Sequence[str],
+    *,
+    cache: dict[str, tuple[str, str] | None] | None = None,
 ) -> tuple[ReobservationKey, ...]:
     """``cited_content_keys`` on an accepted projection connection already bound."""
 
+    if cache is not None:
+        prefetch_content_keys_on(connection, capture_digests, cache)
+        return tuple(
+            ReobservationKey(digest, pair[0], pair[1])
+            for digest in capture_digests
+            if (pair := cache.get(digest)) is not None
+        )
     keys: list[ReobservationKey] = []
     for digest in capture_digests:
         row = connection.execute(
@@ -3148,6 +3205,8 @@ def claim_keys_on(
     reader: "ReobservationReader",
     claim: Any,
     capture_digests: Sequence[str],
+    *,
+    capture_keys_cache: dict[str, tuple[str, str] | None] | None = None,
 ) -> tuple[ReobservationKey, ...]:
     """The keys one Claim's freshness depends on (ruling 2026-11-16).
 
@@ -3163,7 +3222,8 @@ def claim_keys_on(
 
     version = claim_artifact_digest(claim).tagged
     content = tuple(
-        replace(key, version=version) for key in content_keys_on(connection, capture_digests)
+        replace(key, version=version)
+        for key in content_keys_on(connection, capture_digests, cache=capture_keys_cache)
     )
     evidence = getattr(getattr(claim, "backing", None), "procedure_evidence", None)
     witness = getattr(evidence, "absence", None)

@@ -608,14 +608,28 @@ def select_query_facts(
             "SELECT amount FROM query_subject_counts WHERE subject_kind=?" + lifecycle, (kind,)
         )
     )
-    budget_paths = sorted(
-        str(row[0])
-        for kind in entry.subject_kinds
-        for row in connection.execute(
-            "SELECT path FROM subjects WHERE subject_kind=?" + lifecycle + " ORDER BY path LIMIT ?",
-            (kind, effective.max_results),
-        )
-    )[: effective.max_results]
+    if live_subjects_only:
+        budget_paths = sorted(
+            str(row[0])
+            for kind in entry.subject_kinds
+            for row in connection.execute(
+                "SELECT path FROM subjects WHERE subject_kind=? AND lifecycle='live' "
+                "ORDER BY path LIMIT ?",
+                (kind, effective.max_results),
+            )
+        )[: effective.max_results]
+    else:
+        # Use the primary path-prefix range so SQLite satisfies ORDER BY path LIMIT
+        # in O(LIMIT) instead of scanning every Subject of the kind into a temp B-tree.
+        budget_paths = sorted(
+            str(row[0])
+            for kind in entry.subject_kinds
+            for prefix in (f"subjects/{kind}/",)
+            for row in connection.execute(
+                "SELECT path FROM subjects WHERE path>=? AND path<? ORDER BY path LIMIT ?",
+                (prefix, prefix[:-1] + chr(ord("/") + 1), effective.max_results),
+            )
+        )[: effective.max_results]
     return QueryFactsSelection(tuple(budget_paths), count)
 
 

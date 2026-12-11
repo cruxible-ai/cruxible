@@ -51,7 +51,7 @@ import os
 import stat
 import threading
 from bisect import bisect_right
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
@@ -129,6 +129,8 @@ class _Presence:
         self.through = 0
         #: Each digest's completions in log order: (sequence, completion kind).
         self.events: dict[str, list[tuple[int, LandingKind]]] = {}
+        #: Sequence numbers of every non-stored completion (erased/missing/corrupt).
+        self.non_stored: list[int] = []
 
 
 #: Per (held algorithm directory, log identity): a replaced log is another index.
@@ -423,6 +425,21 @@ class LandingLog:
         found = self.last_completion_at(digest, identity=identity, sequence=sequence)
         return None if found is None else found[1]
 
+    def _index_through(self, *, identity: str, sequence: int) -> _Presence:
+        """Return the process presence index extended through ``sequence`` (caller holds lock)."""
+
+        key = (str(self._store._algorithm_root), identity)
+        index = _INDEXES.setdefault(key, _Presence())
+        if index.through < sequence:
+            for row in self.after(index.through, through=sequence, identity=identity):
+                if not row.intent:
+                    index.events.setdefault(row.digest, []).append((row.sequence, row.kind))
+                    if row.kind != "stored":
+                        index.non_stored.append(row.sequence)
+                    _saw(key[0], row.digest, row.kind)
+                index.through = row.sequence
+        return index
+
     def last_completion_at(
         self, digest: str, *, identity: str, sequence: int
     ) -> tuple[int, LandingKind] | None:
@@ -430,21 +447,47 @@ class LandingLog:
 
         if not identity or sequence <= 0:
             return None
-        key = (str(self._store._algorithm_root), identity)
         with _INDEXES_LOCK:
-            index = _INDEXES.setdefault(key, _Presence())
-        with _INDEXES_LOCK:
-            if index.through < sequence:
-                for row in self.after(index.through, through=sequence, identity=identity):
-                    if not row.intent:
-                        index.events.setdefault(row.digest, []).append((row.sequence, row.kind))
-                        _saw(key[0], row.digest, row.kind)
-                    index.through = row.sequence
+            index = self._index_through(identity=identity, sequence=sequence)
             events = index.events.get(digest)
             if not events:
                 return None
             found = bisect_right(events, sequence, key=lambda event: event[0])
             return events[found - 1] if found > 0 else None
+
+    def last_non_stored_at(self, *, identity: str, sequence: int) -> int:
+        """Last sequence <= ``sequence`` where any body became erased, missing, or corrupt."""
+
+        if not identity or sequence <= 0:
+            return 0
+        with _INDEXES_LOCK:
+            index = self._index_through(identity=identity, sequence=sequence)
+            found = bisect_right(index.non_stored, sequence)
+            return index.non_stored[found - 1] if found > 0 else 0
+
+    def stored_through_sequence(
+        self, digests: Iterable[str], *, identity: str, sequence: int
+    ) -> int | None:
+        """Max stored-completion sequence across ``digests`` at ``sequence``, or None."""
+
+        if not identity or sequence <= 0:
+            return None
+        with _INDEXES_LOCK:
+            index = self._index_through(identity=identity, sequence=sequence)
+            max_seq = 0
+            for digest in digests:
+                events = index.events.get(digest)
+                if not events:
+                    return None
+                found = bisect_right(events, sequence, key=lambda event: event[0])
+                if found <= 0:
+                    return None
+                event_seq, kind = events[found - 1]
+                if kind != "stored":
+                    return None
+                if event_seq > max_seq:
+                    max_seq = event_seq
+            return max_seq
 
     def _disagrees(self, digest: str, state: BodyState) -> bool:
         """Whether what a verification found contradicts the log's current presence.

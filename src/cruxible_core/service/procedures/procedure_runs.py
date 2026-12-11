@@ -1717,17 +1717,21 @@ def _line_state_materials(
     parameters: object,
     read_ceiling: int,
 ) -> tuple[AcceptedStateRunMaterial, ...]:
-    return bind_accepted_state_materials(
-        accepted_procedure,
-        accepted_coordinate=AcceptedCoordinate.from_internal(coordinate),
-        state_reader=PlaybillProcedureStateTapReader(
-            instance=instance, evaluation_time=evaluation_time
-        ),
-        bodies=instance.body_store(),
-        read_ceiling=read_ceiling,
-        invocation_input=invocation_input,
-        parameters=parameters,
-    )
+    from cruxible_client.contracts.content_memo import artifact_request
+    from cruxible_core.storage.read_positions import read_request
+
+    with artifact_request(), read_request(instance), instance.projection_scope():
+        return bind_accepted_state_materials(
+            accepted_procedure,
+            accepted_coordinate=AcceptedCoordinate.from_internal(coordinate),
+            state_reader=PlaybillProcedureStateTapReader(
+                instance=instance, evaluation_time=evaluation_time
+            ),
+            bodies=instance.body_store(),
+            read_ceiling=read_ceiling,
+            invocation_input=invocation_input,
+            parameters=parameters,
+        )
 
 
 def _provider_nodes(

@@ -866,6 +866,8 @@ GROWS: dict[str, dict[str, str]] = {
         # every non-audit review-operational partition head, and with curation
         # detection off the surface the world records no curation items, so that
         # head no longer grows with the instance.
+        # Its git_blob_reads no longer grow once PlaybillInstance.blobs_at caches
+        # immutable committed blobs by Git blob OID in derived state.
         **_grows(
             _AUDIT,
             "claim_parses",
@@ -873,14 +875,13 @@ GROWS: dict[str, dict[str, str]] = {
             "file_opens",
             "sql_statements",
             "cas_body_reads",
-            "git_blob_reads",
         ),
         "sql_vm_steps": (_AUDIT + "; in SQL, " + _LAW_HEAD + ", and repeatedly " + _ACQUIRE),
     },
     "procedure.settle": {
         # Its encodes and digests no longer grow after the encode-once batch
-        # (measured XPASS).
-        **_grows(_SETTLE, "claim_parses", "git_blob_reads"),
+        # (measured XPASS); git_blob_reads no longer grows with derived blob reuse.
+        **_grows(_SETTLE, "claim_parses"),
         **_grows(
             "settle's SQL work grows on the merged tree after perf B (statements 3,011 -> 4,523 at "
             "10x); attribution owed by dev.roadmap_item/settle-cost-after-batch-a",

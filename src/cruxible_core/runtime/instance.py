@@ -737,6 +737,14 @@ class PlaybillInstance:
         self.admission_artifact_memo: BoundedCache[object] = self.derived.memo(
             "admission-artifacts", max_entries=2048, max_bytes=16 * 1024 * 1024
         )
+        # Verified historical coordinates by accepted git OID, and immutable
+        # committed blob bytes by Git blob OID (cleared on refresh/derived.clear).
+        self._coordinate_memo: BoundedCache[AcceptedProjectionCoordinate] = self.derived.memo(
+            "coordinates-by-oid", max_entries=4096, max_bytes=4 * 1024 * 1024
+        )
+        self._blob_bytes_memo: BoundedCache[bytes] = self.derived.memo(
+            "accepted-blobs", max_entries=32768, max_bytes=64 * 1024 * 1024
+        )
         self.prepared_evaluations = PreparedEvaluationAdapter(
             self.derived, fact_inputs=self.query_fact_inputs
         )
@@ -3176,10 +3184,13 @@ class PlaybillInstance:
     def coordinate_for_oid(self, oid: str) -> AcceptedProjectionCoordinate:
         """Resolve one accepted historical OID to its complete verified coordinate."""
 
+        cached = self._coordinate_memo.get(oid)
+        if cached is not None:
+            return cached
         generation = self._generation_for_oid(oid)
         if generation is None:
             raise FormatError("Git OID is not one accepted generation of this instance")
-        return AcceptedProjectionCoordinate(
+        resolved = AcceptedProjectionCoordinate(
             instance_id=self.descriptor.instance_id,
             repository_path=str(self._ledger.path.resolve(strict=True)),
             git_object_format=self.descriptor.git_object_format,
@@ -3188,6 +3199,8 @@ class PlaybillInstance:
             generation_root=generation.generation_root.tagged,
             compiler=generation.compiler,
         )
+        self._coordinate_memo.put(oid, resolved, weight=256)
+        return resolved
 
     def generation_for_semantic_root(self, semantic_root: str) -> RecoveredGeneration:
         """Resolve one historical signing root without consulting mutable proposal state."""
@@ -3325,7 +3338,26 @@ class PlaybillInstance:
         """Read an exact set of accepted paths under the same acceptance proof."""
 
         self.coordinate_for_oid(oid)
-        return self._ledger.blobs_at(oid, paths)
+        if "blobs_at" in self._ledger.__dict__:
+            return self._ledger.blobs_at(oid, paths)
+        selected = self._ledger.blob_entries_at(oid, paths)
+        if not selected:
+            return {}
+        result: dict[str, bytes] = {}
+        missing: list[tuple[str, str]] = []
+        for entry in selected:
+            cached = self._blob_bytes_memo.get(entry.oid)
+            if cached is not None:
+                result[entry.path] = cached
+            else:
+                missing.append((entry.path, entry.oid))
+        if missing:
+            fetched = self._ledger.read_blobs(tuple(blob_oid for _path, blob_oid in missing))
+            for path, blob_oid in missing:
+                content = fetched[blob_oid]
+                self._blob_bytes_memo.put(blob_oid, content, weight=len(content))
+                result[path] = content
+        return result
 
     def _require_proposal_object(self, oid: str, proposal_id: str | None) -> None:
         if self._ledger.object_exists(oid):

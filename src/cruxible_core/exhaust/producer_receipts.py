@@ -13,15 +13,19 @@ and audit use (``full_journal``).
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, TypeAlias
 
 from pydantic import ValidationError
 
+from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.capture_erasure import RecordedCaptureErasure
 from cruxible_client.contracts.captures import (
     CaptureFormatError,
@@ -32,9 +36,11 @@ from cruxible_client.contracts.captures import (
     provider_capture_receipt_matches_occurrence,
 )
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
+from cruxible_client.contracts.content_memo import seal
 from cruxible_client.contracts.errors import CruxibleError
 from cruxible_client.contracts.provider_execution import (
     ProcedureDerivedSourceRequest,
+    ProviderExternalOccurrencePlan,
     ProviderInvocationCompleted,
 )
 from cruxible_client.contracts.workspace_file import (
@@ -48,8 +54,9 @@ from cruxible_client.contracts.workspace_file import (
     source_read_receipt_digest,
 )
 from cruxible_core.exhaust import LocalJournalBackend
-from cruxible_core.exhaust.payloads import UnavailablePayload, read_payload
-from cruxible_core.exhaust.records import StoredProcedureJournalRecordV1
+from cruxible_core.exhaust.payloads import UnavailablePayload, read_payload, read_payload_bytes
+from cruxible_core.exhaust.records import StoredProcedureJournalRecordV1, parse_journal_payload
+from cruxible_core.indexes.projection import AcceptedCoordinate
 from cruxible_core.procedures.egress import (
     ProcedureProducerReceiptV1,
     TerminalEgressReceiptV2,
@@ -61,6 +68,8 @@ from cruxible_core.procedures.execution import (
     procedure_line_journal_stream,
 )
 from cruxible_core.procedures.terminal_payloads import (
+    ADMISSION_BOUND_PAYLOAD_V11_TAG,
+    join_admission_bound_payload,
     join_admission_bound_read,
     join_derived_source_request_read,
 )
@@ -255,6 +264,83 @@ class ProducerReceiptJournalNote:
 ProducerReceiptResolution: TypeAlias = (
     ProviderProducerReceiptResolution | ProcedureProducerReceiptProtocol
 )
+
+
+@dataclass(frozen=True)
+class _VerifiedAdmissionSummary:
+    """Immutable admission fields needed by producer receipt verification."""
+
+    run_id: str
+    admission_binding_digest: str
+    accepted_coordinate: AcceptedCoordinate
+    procedure_identity: ArtifactIdentity
+    procedure_artifact_digest: str
+    has_acquisition_plan: bool
+    occurrences_by_path: Mapping[str, tuple[ProviderExternalOccurrencePlan, ...]]
+
+
+_ADMISSION_SUMMARY_CAPACITY = 256
+_ADMISSION_SUMMARY_MAX_BYTES = 64 * 1024 * 1024
+_ADMISSION_SUMMARY_MEMO: OrderedDict[tuple[bytes, bytes], tuple[_VerifiedAdmissionSummary, int]] = (
+    OrderedDict()
+)
+_ADMISSION_SUMMARY_BYTES = 0
+_ADMISSION_SUMMARY_LOCK = threading.Lock()
+
+
+def _summarize_admission(
+    bound_payload: ProcedureAdmissionBoundPayload,
+) -> _VerifiedAdmissionSummary:
+    admission = bound_payload.admission
+    plan = bound_payload.acquisition_plan
+    grouped: dict[str, list[ProviderExternalOccurrencePlan]] = {}
+    if plan is not None:
+        for occurrence in plan.external_occurrences:
+            seal(occurrence)
+            grouped.setdefault(occurrence.occurrence_path, []).append(occurrence)
+    return _VerifiedAdmissionSummary(
+        run_id=admission.run_id,
+        admission_binding_digest=admission.admission_binding_digest,
+        accepted_coordinate=admission.accepted_coordinate,
+        procedure_identity=admission.procedure_identity,
+        procedure_artifact_digest=admission.procedure_artifact_digest,
+        has_acquisition_plan=plan is not None,
+        occurrences_by_path=MappingProxyType(
+            {path: tuple(items) for path, items in grouped.items()}
+        ),
+    )
+
+
+def _cached_admission_summary(
+    key: tuple[bytes, bytes],
+) -> _VerifiedAdmissionSummary | None:
+    with _ADMISSION_SUMMARY_LOCK:
+        found = _ADMISSION_SUMMARY_MEMO.get(key)
+        if found is None:
+            return None
+        _ADMISSION_SUMMARY_MEMO.move_to_end(key)
+        return found[0]
+
+
+def _remember_admission_summary(
+    key: tuple[bytes, bytes], summary: _VerifiedAdmissionSummary
+) -> None:
+    global _ADMISSION_SUMMARY_BYTES
+    weight = len(key[0]) + len(key[1])
+    if weight > _ADMISSION_SUMMARY_MAX_BYTES // 4:
+        return
+    with _ADMISSION_SUMMARY_LOCK:
+        if key in _ADMISSION_SUMMARY_MEMO:
+            _ADMISSION_SUMMARY_MEMO.move_to_end(key)
+            return
+        _ADMISSION_SUMMARY_MEMO[key] = (summary, weight)
+        _ADMISSION_SUMMARY_BYTES += weight
+        while _ADMISSION_SUMMARY_MEMO and (
+            len(_ADMISSION_SUMMARY_MEMO) > _ADMISSION_SUMMARY_CAPACITY
+            or _ADMISSION_SUMMARY_BYTES > _ADMISSION_SUMMARY_MAX_BYTES
+        ):
+            _old_key, (_old_val, old_weight) = _ADMISSION_SUMMARY_MEMO.popitem(last=False)
+            _ADMISSION_SUMMARY_BYTES -= old_weight
 
 
 class JournalProducerReceiptResolver:
@@ -484,7 +570,7 @@ class JournalProducerReceiptResolver:
     ) -> None:
         """Re-check the receipt links within one partition's records, in order."""
 
-        admissions: dict[tuple[str, str], ProcedureAdmissionBoundPayload] = {}
+        admissions: dict[tuple[str, str], _VerifiedAdmissionSummary] = {}
         unavailable_admissions: set[tuple[str, str]] = set()
         # One occurrence may derive and read several Source requests (a glob read,
         # D-R41, reads one file each): a derived request is named by its run and
@@ -504,18 +590,132 @@ class JournalProducerReceiptResolver:
             #: any run-free body it cites (derived request, v11 admission static,
             #: or batched glob manifest entries).
             used = [record.payload_digest]
-            try:
-                payload = read_payload(self._bodies, record.payload_digest, access=self._access)
-                if record.event_kind == "admission_bound":
+            if record.event_kind == "admission_bound":
+                try:
+                    raw_header = read_payload_bytes(
+                        self._bodies, record.payload_digest, access=self._access
+                    )
+                    if isinstance(raw_header, UnavailablePayload):
+                        if (
+                            record.run_id is not None
+                            and record.admission_binding_digest is not None
+                        ):
+                            unavailable_admissions.add(
+                                (record.run_id, record.admission_binding_digest)
+                            )
+                        self._note(
+                            record_digest=stored.record_digest,
+                            event_kind=record.event_kind,
+                            candidate_digest=None,
+                            message="exhaust payload unavailable",
+                        )
+                        continue
+                    header_payload = parse_journal_payload(raw_header)
+                    raw_static = b""
                     cited_static = (
-                        payload.get("static_commitments_digest")
-                        if isinstance(payload, dict)
+                        header_payload.get("static_commitments_digest")
+                        if isinstance(header_payload, dict)
                         else None
                     )
-                    if isinstance(cited_static, str):
+                    if (
+                        isinstance(header_payload, dict)
+                        and header_payload.get("tag") == ADMISSION_BOUND_PAYLOAD_V11_TAG
+                        and isinstance(cited_static, str)
+                    ):
                         used.append(cited_static)
-                    payload = join_admission_bound_read(payload, self._bodies, access=self._access)
-                elif record.event_kind == "source_request_derived":
+                        static_result = read_payload_bytes(
+                            self._bodies, cited_static, access=self._access
+                        )
+                        if isinstance(static_result, UnavailablePayload):
+                            if (
+                                record.run_id is not None
+                                and record.admission_binding_digest is not None
+                            ):
+                                unavailable_admissions.add(
+                                    (record.run_id, record.admission_binding_digest)
+                                )
+                            self._note(
+                                record_digest=stored.record_digest,
+                                event_kind=record.event_kind,
+                                candidate_digest=None,
+                                message="exhaust payload unavailable",
+                            )
+                            continue
+                        raw_static = static_result
+                except (KeyError, OSError, TypeError, CruxibleError, ValueError) as exc:
+                    self._malformed(
+                        record_digest=stored.record_digest,
+                        event_kind=record.event_kind,
+                        candidate_digest=None,
+                        exc=exc,
+                    )
+                    continue
+                self._run_bodies.setdefault(self._current_run, set()).update(used)
+                if not isinstance(header_payload, dict):
+                    continue
+                try:
+                    cache_key = (raw_header, raw_static)
+                    summary = _cached_admission_summary(cache_key)
+                    if summary is None:
+                        if raw_static and isinstance(cited_static, str):
+                            expected_static_digest = cited_static
+                            expected_static_bytes = raw_static
+
+                            def _read_static(digest: str) -> bytes:
+                                if digest == expected_static_digest:
+                                    return expected_static_bytes
+                                return bytes(self._bodies.read(digest, access=self._access))
+
+                            joined = join_admission_bound_payload(
+                                header_payload,
+                                _read_static,
+                            )
+                        else:
+                            joined = join_admission_bound_read(
+                                header_payload, self._bodies, access=self._access
+                            )
+                            if isinstance(joined, UnavailablePayload):
+                                if (
+                                    record.run_id is not None
+                                    and record.admission_binding_digest is not None
+                                ):
+                                    unavailable_admissions.add(
+                                        (record.run_id, record.admission_binding_digest)
+                                    )
+                                self._note(
+                                    record_digest=stored.record_digest,
+                                    event_kind=record.event_kind,
+                                    candidate_digest=None,
+                                    message="exhaust payload unavailable",
+                                )
+                                continue
+                        bound_payload = parse_admission_payload(joined)
+                        summary = _summarize_admission(bound_payload)
+                        _remember_admission_summary(cache_key, summary)
+                    if (
+                        record.run_id != summary.run_id
+                        or record.admission_binding_digest != summary.admission_binding_digest
+                        or record.accepted_coordinate != summary.accepted_coordinate
+                        or record.procedure_artifact_digest != summary.procedure_artifact_digest
+                    ):
+                        raise ValueError(
+                            "Capture producer admission journal coordinates do not correspond"
+                        )
+                except (KeyError, TypeError, ValidationError, ValueError, CruxibleError) as exc:
+                    self._malformed(
+                        record_digest=stored.record_digest,
+                        event_kind=record.event_kind,
+                        candidate_digest=None,
+                        exc=exc,
+                    )
+                    continue
+                # Only a run that planned Provider occurrences produces Captures.
+                if summary.has_acquisition_plan:
+                    admissions[(summary.run_id, summary.admission_binding_digest)] = summary
+                continue
+            try:
+                payload = read_payload(self._bodies, record.payload_digest, access=self._access)
+                if record.event_kind == "source_request_derived":
                     derived_header = payload if isinstance(payload, dict) else None
                     cited = (
                         derived_header.get("request_body_digest")
@@ -530,15 +730,7 @@ class JournalProducerReceiptResolver:
                 else:
                     derived_header = None
                 if isinstance(payload, UnavailablePayload):
-                    if (
-                        record.event_kind == "admission_bound"
-                        and record.run_id is not None
-                        and record.admission_binding_digest is not None
-                    ):
-                        unavailable_admissions.add((record.run_id, record.admission_binding_digest))
-                    elif (
-                        record.event_kind == "source_request_derived" and record.run_id is not None
-                    ):
+                    if record.event_kind == "source_request_derived" and record.run_id is not None:
                         req_run_id = (
                             derived_header.get("run_id")
                             if isinstance(derived_header, dict)
@@ -588,33 +780,6 @@ class JournalProducerReceiptResolver:
             candidate_digest = self._candidate_digest(record.event_kind, payload)
             if record.event_kind == "produced_capture":
                 self._produced(stored, payload)
-                continue
-            if record.event_kind == "admission_bound" and isinstance(payload, dict):
-                try:
-                    bound_payload = parse_admission_payload(payload)
-                    admission = bound_payload.admission
-                    if (
-                        record.run_id != admission.run_id
-                        or record.admission_binding_digest != admission.admission_binding_digest
-                        or record.accepted_coordinate != admission.accepted_coordinate
-                        or record.procedure_artifact_digest != admission.procedure_artifact_digest
-                    ):
-                        raise ValueError(
-                            "Capture producer admission journal coordinates do not correspond"
-                        )
-                except (KeyError, TypeError, ValidationError, ValueError, CruxibleError) as exc:
-                    self._malformed(
-                        record_digest=stored.record_digest,
-                        event_kind=record.event_kind,
-                        candidate_digest=None,
-                        exc=exc,
-                    )
-                    continue
-                # Only a run that planned Provider occurrences produces Captures.
-                if bound_payload.acquisition_plan is not None:
-                    admissions[(admission.run_id, admission.admission_binding_digest)] = (
-                        bound_payload
-                    )
                 continue
             if record.event_kind == "source_request_derived":
                 try:
@@ -817,19 +982,15 @@ class JournalProducerReceiptResolver:
                             )
                             continue
                         raise ValueError("Provider completion has no exact admission")
-                    admission = admitted.admission
-                    plan = admitted.acquisition_plan
-                    if plan is None:
+                    if not admitted.has_acquisition_plan:
                         raise ValueError("Provider completion has no admitted acquisition plan")
-                    occurrences = tuple(
-                        occurrence
-                        for occurrence in plan.external_occurrences
-                        if occurrence.occurrence_path == provider_receipt.occurrence_path
+                    occurrences = admitted.occurrences_by_path.get(
+                        provider_receipt.occurrence_path, ()
                     )
                     if (
                         completed.receipt_digest != candidate_digest
                         or len(occurrences) != 1
-                        or provider_receipt.run_id != admission.run_id
+                        or provider_receipt.run_id != admitted.run_id
                         or provider_receipt.admission_binding_digest != binding_digest
                         or not provider_capture_receipt_matches_occurrence(
                             provider_receipt, occurrences[0]
@@ -868,7 +1029,7 @@ class JournalProducerReceiptResolver:
                     if source_read is not None and (
                         source_read.run_id != provider_receipt.run_id
                         or source_read.provider_input_digest != provider_receipt.input_digest
-                        or source_read.policy_coordinate != admission.accepted_coordinate
+                        or source_read.policy_coordinate != admitted.accepted_coordinate
                     ):
                         raise ValueError(
                             "Provider completion source-read receipt differs from invocation"
@@ -924,7 +1085,6 @@ class JournalProducerReceiptResolver:
                             )
                             continue
                         raise ValueError("Capture terminal has no exact admission")
-                    admission = admitted.admission
                     terminal = TerminalEgressReceiptV2.model_validate(payload.get("receipt"))
                     children = payload.get("children")
                     if not isinstance(children, list):
@@ -941,10 +1101,10 @@ class JournalProducerReceiptResolver:
                         raise ValueError("Capture producer terminal omits its contract")
                     procedure_receipt = ProcedureProducerReceiptV1(
                         admission_binding_digest=binding_digest,
-                        run_id=admission.run_id,
-                        accepted_coordinate=admission.accepted_coordinate,
-                        procedure_identity=admission.procedure_identity,
-                        procedure_artifact_digest=admission.procedure_artifact_digest,
+                        run_id=admitted.run_id,
+                        accepted_coordinate=admitted.accepted_coordinate,
+                        procedure_identity=admitted.procedure_identity,
+                        procedure_artifact_digest=admitted.procedure_artifact_digest,
                         terminal_node_id=str(payload.get("node_id")),
                         item_manifest_digests=tuple(manifests),
                         capture_contract_digest=terminal.bound_artifact_digest,

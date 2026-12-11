@@ -1368,6 +1368,10 @@ class StateTapReadResultV1(_StrictExecutionModel):
     effective_budgets: QueryBudgets
     #: Rows the read returned, charged against the run's read ceiling.
     rows: int = Field(default=0, ge=0, exclude=True)
+    #: Already-validated Query result and receipt for in-process callers, so
+    #: state_tap_view skips re-validating ``value`` and recomputing the receipt.
+    query_result: object = Field(default=None, exclude=True)
+    query_receipt: object = Field(default=None, exclude=True)
 
 
 class QueryContractViolated(ExecutionError):
@@ -2172,12 +2176,30 @@ def state_tap_parameters(
     )
 
 
-def state_tap_view(node: ReadNode, value: object) -> CanonicalValue:
+def state_tap_view(
+    node: ReadNode,
+    value: object,
+    *,
+    query_result: object = None,
+    query_receipt: object = None,
+) -> CanonicalValue:
     if not node.reads_claims:
-        from cruxible_client.contracts.query.results import ClaimQueryResult
+        from cruxible_client.contracts.query.results import (
+            ClaimQueryResult,
+            QueryExecutionReceipt,
+        )
         from cruxible_core.query.engine import query_execution_receipt
 
-        result = ClaimQueryResult.model_validate(value)
+        result = (
+            query_result
+            if isinstance(query_result, ClaimQueryResult)
+            else ClaimQueryResult.model_validate(value)
+        )
+        receipt = (
+            query_receipt
+            if isinstance(query_receipt, QueryExecutionReceipt)
+            else query_execution_receipt(result)
+        )
         return normalize_canonical(
             {
                 # Each row as a plain record of its present projected fields: the
@@ -2191,7 +2213,7 @@ def state_tap_view(node: ReadNode, value: object) -> CanonicalValue:
                 "coordinate": result.coordinate.model_dump(mode="json"),
                 "definition_path": result.definition_path,
                 "definition_digest": result.definition_digest,
-                "receipt": query_execution_receipt(result).model_dump(mode="json"),
+                "receipt": receipt.model_dump(mode="json"),
                 "completed": result.verdict == "completed",
                 "truncated": result.truncation.truncated,
                 "has_conflicts": bool(
@@ -2272,7 +2294,12 @@ def read_state_tap(
             "The accepted-state reader refused this selection.",
             details={"node_id": node.node_id, "reason": str(exc)},
         ) from exc
-    value = state_tap_view(node, read.value)
+    value = state_tap_view(
+        node,
+        read.value,
+        query_result=read.query_result,
+        query_receipt=read.query_receipt,
+    )
     retained = retain_state_tap_material(bodies, node, value)
     common = dict(
         input_name=node.as_,

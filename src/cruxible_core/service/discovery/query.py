@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, nullcontext
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal
 
@@ -31,6 +32,7 @@ from cruxible_client.contracts.claims import (
     claim_statement_digest,
     parse_claim,
 )
+from cruxible_client.contracts.content_memo import artifact_request
 from cruxible_client.contracts.errors import (
     ClaimNotFoundError,
     ProjectionIntegrityError,
@@ -52,6 +54,7 @@ from cruxible_core.evidence.claim_reobservations import (
     ReobservationKey,
     ReobservationReader,
     claim_keys_on,
+    prefetch_content_keys_on,
     reobservations_at,
 )
 from cruxible_core.evidence.source_readers import ExternalSourceReaderProtocol
@@ -118,19 +121,49 @@ class PlaybillQueryRunV1(_StrictQueryRunModel):
     journal_record_digest: str | None = None
 
 
+@dataclass
+class SharedQueryReadCache:
+    """Request-scoped cache shared across multiple queries at one pinned coordinate."""
+
+    context: ClaimVerdictReadContext
+    history: ClaimReadHistoryIndex
+    claims: dict[str, ClaimArtifact] = field(default_factory=dict)
+    claim_types: dict[str, ClaimType] = field(default_factory=dict)
+    key_normalizers: dict[str, KeyNormalizer | None] = field(default_factory=dict)
+    rows: dict[str, ClaimFactRowV1] = field(default_factory=dict)
+    subjects: dict[str, AcceptedSubject] = field(default_factory=dict)
+    capture_keys: dict[str, tuple[str, str] | None] = field(default_factory=dict)
+    providers: tuple[Any, ...] | None = None
+    prefetched_law_paths: set[str] = field(default_factory=set)
+    attestations: dict[tuple[str, str], list[ClaimAttestation]] = field(default_factory=dict)
+    attestation_versions_loaded: set[tuple[str, str]] = field(default_factory=set)
+    attestation_predicates_loaded: set[str] = field(default_factory=set)
+    all_current_attestations_loaded: bool = False
+
+
 def _accepted_subjects(
-    tree: Mapping[str, bytes], *, paths: tuple[str, ...] | None = None
+    tree: Mapping[str, bytes],
+    *,
+    paths: tuple[str, ...] | None = None,
+    cache: dict[str, AcceptedSubject] | None = None,
 ) -> tuple[AcceptedSubject, ...]:
-    return tuple(
-        AcceptedSubject(
+    result: list[AcceptedSubject] = []
+    for path in sorted(tree if paths is None else paths, key=lambda item: item.encode("utf-8")):
+        if not path.startswith(SUBJECT_PATH_PREFIX):
+            continue
+        if cache is not None and path in cache:
+            result.append(cache[path])
+            continue
+        shell = parse_subject(tree[path], path=path)
+        item = AcceptedSubject(
             path=path,
             shell=shell,
             artifact_digest=subject_digest(shell).tagged,
         )
-        for path in sorted(tree if paths is None else paths, key=lambda item: item.encode("utf-8"))
-        if path.startswith(SUBJECT_PATH_PREFIX)
-        for shell in (parse_subject(tree[path], path=path),)
-    )
+        if cache is not None:
+            cache[path] = item
+        result.append(item)
+    return tuple(result)
 
 
 def _key_normalizer(
@@ -329,6 +362,7 @@ class _AcceptedQueryFactsRead:
         consulted_bodies: dict[str, Any] | None = None,
         entry_subject_paths: tuple[str, ...] | None = None,
         claim_paths: tuple[str, ...] | None = None,
+        shared_cache: SharedQueryReadCache | None = None,
     ) -> None:
         self._instance = instance
         self._entry_subject_paths = entry_subject_paths
@@ -340,7 +374,21 @@ class _AcceptedQueryFactsRead:
         # A served query names every predicate and entry Subject kind it can
         # read; with both, only the Subjects it can reach are read and parsed.
         self._scoped_subject_kinds = subject_kinds if predicates is not None else None
-        self._context: ClaimVerdictReadContext | None = None
+        usable_shared = (
+            shared_cache
+            if (
+                shared_cache is not None
+                and source_tree is None
+                and not external_readers
+                and consulted_bodies is None
+                and isinstance(instance, PlaybillInstance)
+            )
+            else None
+        )
+        self._shared_cache = usable_shared
+        self._context: ClaimVerdictReadContext | None = (
+            None if usable_shared is None else usable_shared.context
+        )
         self._coordinate = coordinate
         self._readers = dict(external_readers or {})
         self._tree: Mapping[str, bytes] | None = None
@@ -353,12 +401,24 @@ class _AcceptedQueryFactsRead:
         self._subject_paths: tuple[str, ...] = ()
         # Whether ``_subject_paths`` holds only the admitted kinds' Subjects.
         self._subject_paths_by_kind = False
-        self._history: ClaimReadHistoryIndex | None = None
-        self._attestations: dict[tuple[str, str], list[ClaimAttestation]] = {}
-        self._claims: dict[str, ClaimArtifact] = {}
-        self._claim_types: dict[str, ClaimType] = {}
-        self._key_normalizers: dict[str, KeyNormalizer | None] = {}
-        self._rows: dict[str, ClaimFactRowV1] = {}
+        self._history: ClaimReadHistoryIndex | None = (
+            None if usable_shared is None else usable_shared.history
+        )
+        self._attestations: dict[tuple[str, str], list[ClaimAttestation]] = (
+            usable_shared.attestations if usable_shared is not None else {}
+        )
+        self._claims: dict[str, ClaimArtifact] = (
+            usable_shared.claims if usable_shared is not None else {}
+        )
+        self._claim_types: dict[str, ClaimType] = (
+            usable_shared.claim_types if usable_shared is not None else {}
+        )
+        self._key_normalizers: dict[str, KeyNormalizer | None] = (
+            usable_shared.key_normalizers if usable_shared is not None else {}
+        )
+        self._rows: dict[str, ClaimFactRowV1] = (
+            usable_shared.rows if usable_shared is not None else {}
+        )
         self._results: dict[bool, ClaimQueryFactsV1] = {}
 
     def _reachable_subject_paths(self, rows: list[ClaimFactRowV1]) -> tuple[str, ...]:
@@ -426,7 +486,11 @@ class _AcceptedQueryFactsRead:
             return previous
         if self._tree is None:
             if isinstance(self._instance, PlaybillInstance):
-                context = ClaimVerdictReadContext(self._instance, self._coordinate)
+                context = (
+                    self._context
+                    if self._context is not None
+                    else ClaimVerdictReadContext(self._instance, self._coordinate)
+                )
                 self._context = context
                 self._tree = self._source_tree if self._source_tree is not None else context.tree
                 with self._instance.bind_accepted_projection(self._coordinate) as projection:
@@ -456,30 +520,95 @@ class _AcceptedQueryFactsRead:
                         if self._subject_paths_by_kind
                         else tuple(row.path for row in projection.typed.envelopes(kind="subject"))
                     )
-                    for value in projection.typed.claim_attestations(
-                        current_claims_only=not self._narrowed,
-                        claim_predicates=self._predicates if not self._narrowed else None,
-                        claim_versions=(
-                            tuple(
-                                (str(row[0]), str(row[1]))
-                                for row in select_in(
-                                    projection.typed.connection,
-                                    "SELECT identity,artifact_digest FROM claims "
-                                    "WHERE path IN ({})",
-                                    self._claim_paths,
+                    if self._shared_cache is None:
+                        for value in projection.typed.claim_attestations(
+                            current_claims_only=not self._narrowed,
+                            claim_predicates=self._predicates if not self._narrowed else None,
+                            claim_versions=(
+                                tuple(
+                                    (str(row[0]), str(row[1]))
+                                    for row in select_in(
+                                        projection.typed.connection,
+                                        "SELECT identity,artifact_digest FROM claims "
+                                        "WHERE path IN ({})",
+                                        self._claim_paths,
+                                    )
                                 )
-                            )
-                            if self._narrowed
-                            else None
-                        ),
-                    ):
-                        self._attestations.setdefault(
-                            (
-                                value.statement.claim_identity.qualified,
-                                value.statement.claim_artifact_digest,
+                                if self._narrowed
+                                else None
                             ),
-                            [],
-                        ).append(value)
+                        ):
+                            self._attestations.setdefault(
+                                (
+                                    value.statement.claim_identity.qualified,
+                                    value.statement.claim_artifact_digest,
+                                ),
+                                [],
+                            ).append(value)
+                    elif self._narrowed:
+                        versions = tuple(
+                            (str(row[0]), str(row[1]))
+                            for row in select_in(
+                                projection.typed.connection,
+                                "SELECT identity,artifact_digest FROM claims WHERE path IN ({})",
+                                self._claim_paths,
+                            )
+                        )
+                        missing_versions = tuple(
+                            ver
+                            for ver in versions
+                            if ver not in self._shared_cache.attestation_versions_loaded
+                        )
+                        if missing_versions:
+                            for value in projection.typed.claim_attestations(
+                                current_claims_only=False,
+                                claim_versions=missing_versions,
+                            ):
+                                self._attestations.setdefault(
+                                    (
+                                        value.statement.claim_identity.qualified,
+                                        value.statement.claim_artifact_digest,
+                                    ),
+                                    [],
+                                ).append(value)
+                            self._shared_cache.attestation_versions_loaded.update(missing_versions)
+                    elif not self._shared_cache.all_current_attestations_loaded:
+                        if self._predicates is None:
+                            self._attestations.clear()
+                            for value in projection.typed.claim_attestations(
+                                current_claims_only=True
+                            ):
+                                self._attestations.setdefault(
+                                    (
+                                        value.statement.claim_identity.qualified,
+                                        value.statement.claim_artifact_digest,
+                                    ),
+                                    [],
+                                ).append(value)
+                            self._shared_cache.all_current_attestations_loaded = True
+                        else:
+                            missing_preds = tuple(
+                                p
+                                for p in self._predicates
+                                if p not in self._shared_cache.attestation_predicates_loaded
+                            )
+                            if missing_preds:
+                                for value in projection.typed.claim_attestations(
+                                    current_claims_only=True,
+                                    claim_predicates=missing_preds,
+                                ):
+                                    ver_key = (
+                                        value.statement.claim_identity.qualified,
+                                        value.statement.claim_artifact_digest,
+                                    )
+                                    if (
+                                        ver_key
+                                        not in self._shared_cache.attestation_versions_loaded
+                                    ):
+                                        self._attestations.setdefault(ver_key, []).append(value)
+                                self._shared_cache.attestation_predicates_loaded.update(
+                                    missing_preds
+                                )
                     if self._narrowed:
                         type_paths = tuple(
                             claim_type_path(predicate) for predicate in self._predicates or ()
@@ -559,9 +688,14 @@ class _AcceptedQueryFactsRead:
         # Read the law evidence of every row this build will emit under one
         # history snapshot, instead of opening a history reader per Claim.
         law_evidence = history.law_evidence
+        prefetched_law = (
+            self._shared_cache.prefetched_law_paths if self._shared_cache is not None else None
+        )
         if isinstance(law_evidence, _IndexedClaimLawEvidence):
             wanted: list[str] = []
             for path in self._claim_paths:
+                if path in self._rows:
+                    continue
                 claim = self._claims.get(path)
                 if claim is None:
                     claim = parse_claim(tree[path], path=path)
@@ -570,9 +704,14 @@ class _AcceptedQueryFactsRead:
                     claim.statement.predicate not in self._predicates
                 ):
                     continue
-                if include_retired or claim.lifecycle.state == "live":
+                if (include_retired or claim.lifecycle.state == "live") and (
+                    prefetched_law is None or path not in prefetched_law
+                ):
                     wanted.append(path)
-            law_evidence.prefetch(tuple(wanted))
+            if wanted:
+                law_evidence.prefetch(tuple(wanted))
+                if prefetched_law is not None:
+                    prefetched_law.update(wanted)
         # One store per build: obtaining it checks the storage binding.
         store = self._instance.body_store()
         rows: list[ClaimFactRowV1] = []
@@ -585,9 +724,8 @@ class _AcceptedQueryFactsRead:
         )
         # Content observations (one per acquiring call) can refresh any Claim
         # citing observed content. Once any was recorded, each row's cited
-        # contents are looked up on ONE projection bind for the whole build,
-        # and a row reads freshness only when its lineage or a cited content
-        # was observed (a seek each), never a bind per row.
+        # contents are looked up on ONE projection bind for the whole build
+        # with batched capture-key prefetch instead of one SQL query per Claim.
         shared = reader is not None and reader.content_observed()
         bound = ExitStack()
         reobservation_keys = None
@@ -596,6 +734,34 @@ class _AcceptedQueryFactsRead:
                 self._instance.bind_accepted_projection(self._coordinate)
             )
             observed = reader
+            capture_keys_cache: dict[str, tuple[str, str] | None] = (
+                self._shared_cache.capture_keys if self._shared_cache is not None else {}
+            )
+            # Prefetch every capture digest for uncached rows in one batched SQL query.
+            uncached_captures: list[str] = []
+            for path in self._claim_paths:
+                if path in self._rows:
+                    continue
+                claim = self._claims.get(path)
+                if claim is None:
+                    claim = parse_claim(tree[path], path=path)
+                    self._claims[path] = claim
+                if (
+                    self._predicates is not None
+                    and claim.statement.predicate not in self._predicates
+                ):
+                    continue
+                if not include_retired and claim.lifecycle.state != "live":
+                    continue
+                ev = history.law_evidence.get(path)
+                if ev is not None:
+                    for item in ev.verdict_captures:
+                        if item.capture_digest not in capture_keys_cache:
+                            uncached_captures.append(item.capture_digest)
+            if uncached_captures:
+                prefetch_content_keys_on(
+                    projection.typed.connection, uncached_captures, capture_keys_cache
+                )
 
             def reobservation_keys(
                 claim: ClaimArtifact, captures: tuple[Any, ...]
@@ -605,6 +771,7 @@ class _AcceptedQueryFactsRead:
                     observed,
                     claim,
                     [item.capture_digest for item in captures],
+                    capture_keys_cache=capture_keys_cache,
                 )
                 return keys if observed.observed(claim.identity.name, keys) else None
 
@@ -654,10 +821,20 @@ class _AcceptedQueryFactsRead:
                 rows.append(row)
         assembled = next(iter(self._results.values()), None)
         if assembled is None:
-            providers = accepted_claim_providers(self._instance, coordinate=self._coordinate)
-            subjects = _accepted_subjects(tree, paths=self._reachable_subject_paths(rows))
-            ordered_providers = tuple(
-                providers[key] for key in sorted(providers, key=lambda item: item.encode("utf-8"))
+            if self._shared_cache is not None and self._shared_cache.providers is not None:
+                ordered_providers = self._shared_cache.providers
+            else:
+                providers = accepted_claim_providers(self._instance, coordinate=self._coordinate)
+                ordered_providers = tuple(
+                    providers[key]
+                    for key in sorted(providers, key=lambda item: item.encode("utf-8"))
+                )
+                if self._shared_cache is not None:
+                    self._shared_cache.providers = ordered_providers
+            subjects = _accepted_subjects(
+                tree,
+                paths=self._reachable_subject_paths(rows),
+                cache=None if self._shared_cache is None else self._shared_cache.subjects,
             )
         else:
             subjects = assembled.subjects
@@ -749,6 +926,7 @@ def build_accepted_query_facts(
     consulted_bodies: dict[str, Any] | None = None,
     entry_subject_paths: tuple[str, ...] | None = None,
     claim_paths: tuple[str, ...] | None = None,
+    shared_cache: SharedQueryReadCache | None = None,
 ) -> ClaimQueryFactsV1:
     """Project accepted ledger state into the facts one evaluation may read.
 
@@ -774,6 +952,7 @@ def build_accepted_query_facts(
         consulted_bodies=consulted_bodies,
         entry_subject_paths=entry_subject_paths,
         claim_paths=claim_paths,
+        shared_cache=shared_cache,
     ).build(include_retired=include_retired)
 
 
@@ -942,6 +1121,7 @@ def evaluate_accepted_query(
     live_subjects_only: bool = False,
     external_readers: Mapping[str, ExternalSourceReaderProtocol] | None = None,
     procedure_read: ProcedureReadCeiling | None = None,
+    shared_cache: SharedQueryReadCache | None = None,
 ) -> ClaimQueryResult:
     """One dispatch for public reads and projection currency, with lazy Claim facts.
 
@@ -1065,6 +1245,7 @@ def evaluate_accepted_query(
             subject_kinds=definition.query.entry.subject_kinds,
             entry_subject_paths=None if selection is None else selection.paths,
             claim_paths=None if selection is None else selection.claim_paths,
+            shared_cache=shared_cache,
         )
     )
     if live_subjects_only:
@@ -1108,6 +1289,7 @@ def service_run_playbill_query(
     external_readers: Mapping[str, ExternalSourceReaderProtocol] | None = None,
     receipt_journal: PlaybillQueryReceiptJournal | None = None,
     procedure_read: ProcedureReadCeiling | None = None,
+    shared_cache: SharedQueryReadCache | None = None,
 ) -> PlaybillQueryRunV1:
     """Execute one accepted QueryDefinition at one accepted coordinate.
 
@@ -1121,16 +1303,18 @@ def service_run_playbill_query(
         raise DataValidationError("query evaluation_time must be timezone-aware")
     coordinate = accepted_coordinate_at(instance, at)
     definition = accepted_query_definition(instance, name=name, coordinate=coordinate)
-    result = evaluate_accepted_query(
-        instance,
-        definition,
-        coordinate=coordinate,
-        evaluation_time=evaluation_time,
-        parameters=parameters,
-        budgets=budgets,
-        external_readers=external_readers,
-        procedure_read=procedure_read,
-    )
+    with artifact_request():
+        result = evaluate_accepted_query(
+            instance,
+            definition,
+            coordinate=coordinate,
+            evaluation_time=evaluation_time,
+            parameters=parameters,
+            budgets=budgets,
+            external_readers=external_readers,
+            procedure_read=procedure_read,
+            shared_cache=shared_cache,
+        )
     receipt = query_execution_receipt(result)
     accepted = AcceptedCoordinate.from_internal(coordinate)
     journal_record_digest: str | None = None
@@ -1155,6 +1339,7 @@ def service_run_playbill_query(
 __all__ = [
     "PlaybillQueryReceiptJournal",
     "PlaybillQueryRunV1",
+    "SharedQueryReadCache",
     "build_accepted_query_facts",
     "service_run_playbill_query",
 ]
