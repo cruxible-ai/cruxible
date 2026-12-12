@@ -1248,16 +1248,6 @@ def evaluate_accepted_query(
             shared_cache=shared_cache,
         )
     )
-    if live_subjects_only:
-        accepted_facts = accepted_facts.model_copy(
-            update={
-                "subjects": tuple(
-                    subject
-                    for subject in accepted_facts.subjects
-                    if subject.shell.lifecycle.state != "retired"
-                )
-            }
-        )
     return evaluate_claim_query(
         definition,
         resolve_reference=reference_resolver(
@@ -1274,6 +1264,7 @@ def evaluate_accepted_query(
         procedure_read=procedure_read,
         key_normalizers=key_normalizers,
         enum_types=enum_types,
+        live_subjects_only=live_subjects_only,
     )
 
 
@@ -1290,7 +1281,7 @@ def service_run_playbill_query(
     receipt_journal: PlaybillQueryReceiptJournal | None = None,
     procedure_read: ProcedureReadCeiling | None = None,
     shared_cache: SharedQueryReadCache | None = None,
-    live_subjects_only: bool = True,
+    live_subjects_only: bool = False,
 ) -> PlaybillQueryRunV1:
     """Execute one accepted QueryDefinition at one accepted coordinate.
 

@@ -2298,9 +2298,16 @@ def _hydrate_model_state_input(
             if exc.error_code == "cruxible.query.unknown_ref":
                 return []
             raise
-        pinned_coord = res.page.receipt.coordinate.git_oid
-        if res.rows:
-            subject_ids.append(inp.subject)
+        if pinned_coord is None:
+            pinned_coord = res.page.receipt.coordinate
+        for qrow in res.rows:
+            raw_sid = qrow.get("subject_id") or qrow.get("subject")
+            if not isinstance(raw_sid, str) or not raw_sid:
+                continue
+            bare = raw_sid.removeprefix("Subject:").removeprefix(f"{model_kind}/")
+            if bare not in seen_sids:
+                seen_sids.add(bare)
+                subject_ids.append(bare)
     else:
         cursor: str | None = None
         while len(subject_ids) < limit:

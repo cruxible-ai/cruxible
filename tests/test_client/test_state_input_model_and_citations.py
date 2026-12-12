@@ -431,25 +431,32 @@ def test_law_model_pipeline_state_symmetry(
     )
     assert all(r["subject_id"] != "item-b" for r in runtime_all_after)
 
-    # Interactive named query also excludes retired Subjects by default.
-    named_res = cx.query(name="sym.mirror.state.all_items")
-    assert [r["subject_id"] for r in named_res.rows] == ["item-a"]
-
-    # Explicit retired reads remain preserved.
+    # Explicit retired reads and historical named-query receipt replay remain preserved.
     with_retired_ids = {item.id for item in cx.list(Item, include_retired=True)}
     assert with_retired_ids == {"item-a", "item-b"}
     from cruxible_core.service.discovery.query import service_run_playbill_query
+    from cruxible_core.service.procedures.measurements import (
+        RetainedQueryEvidenceV1,
+        reconstruct_query_evidence,
+    )
 
+    inst = get_playbill_manager().get(instance_id)
     explicit_retired_run = service_run_playbill_query(
-        get_playbill_manager().get(instance_id),
+        inst,
         name="sym.mirror.state.all_items",
         evaluation_time=datetime.now(UTC),
-        live_subjects_only=False,
     )
     assert [r.bindings[0].subject_id for r in explicit_retired_run.result.rows] == [
         "item-a",
         "item-b",
     ]
+    # Retained measurement/query receipt recorded at a coordinate containing a retired Subject
+    # continues to reproduce via reconstruct_query_evidence().
+    retained = RetainedQueryEvidenceV1(
+        stored=None,  # type: ignore[arg-type]
+        receipt=explicit_retired_run.receipt,
+    )
+    assert reconstruct_query_evidence(inst, evidence=retained) is True
 
     # Pinned historical reads before retirement still see BOTH item-a and item-b.
     hist_listed = cx.list(Item, at=before_retire)
@@ -483,6 +490,235 @@ def test_law_model_pipeline_state_symmetry(
     assert captured_test_rows["all_items"] == runtime_all_before == [row_a_triaged, row_b]
     assert captured_test_rows["one_item"] == [row_a_triaged]
     assert captured_test_rows["second_item"] == runtime_second_before == [row_b]
+
+
+def test_filtered_state_input_resolves_retired_id_to_surviving_key_holder(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """When retired canonical ID 'adv-004' resolves through a surviving lowercase key holder,
+    pipe.test() and live Procedure state-tap both hydrate the survivor (never a retired stub)."""
+
+    class CollideItem(Subject):
+        kind: ClassVar[str] = "sym.collide_item"
+        status: str
+
+    client, instance_id, _key = playbill_http
+    workspace = tmp_path / "ws"
+    cx = _make_sdk(client, instance_id, workspace)
+
+    with cx.tx(because="Seed colliding uppercase and lowercase keys") as tx:
+        tx.schema(CollideItem, Summary)
+        upper_ref = tx.put(CollideItem(id="ADV-004", status="upper"))
+    assert upper_ref == Ref("sym.collide_item", "adv-004")
+
+    with cx.tx(because="Add distinct lowercase adv-004 holder") as tx:
+        lower_ref = tx.put(CollideItem(id="adv-004", status="lower-survivor"))
+    assert lower_ref.id != "adv-004" and lower_ref.id.startswith("adv-004-")
+
+    # Retire the original canonical 'adv-004' (ADV-004); the spelling 'adv-004' now resolves
+    # through the surviving lowercase key holder lower_ref.
+    with cx.tx(because="Retire canonical adv-004 leaving lowercase survivor") as tx:
+        tx.retire(CollideItem, "adv-004", with_claims=True, reason="superseded")
+
+    captured: list[dict[str, Any]] = []
+
+    def reduce_one(filtered: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        captured.clear()
+        captured.extend(filtered)
+        return [{"id": "snap", "digest_json": json.dumps(filtered, sort_keys=True)}]
+
+    pipe = cx.pipeline(
+        "sym.collide_filter",
+        inputs=[cx.state_input("filtered", model=CollideItem, subject="adv-004")],
+        outputs=Summary.emit(cx, role="normative"),
+        fn=reduce_one,
+    )
+    with cx.tx(because="Stage filtered collide pipeline") as tx:
+        tx.stage(pipe)
+
+    doc, outcome = pipe.test()
+    assert outcome == GateOutcome(status="settled", cause="settled")
+    assert doc is not None
+    runtime_rows = _read_query_rows_as_procedure_runtime(
+        instance_id,
+        "sym.collide_filter.state.filtered",
+        parameters={"subject_id": "adv-004"},
+    )
+    expected = [{"subject_id": lower_ref.id, "status": "lower-survivor"}]
+    assert captured == runtime_rows == expected
+
+
+def test_live_subjects_only_preserves_indexed_subject_value_seek_and_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """live_subjects_only=True preserves O(1) subject_value_seek pushdown and full-load parity."""
+    from cruxible_client.contracts.artifacts import ArtifactIdentity
+    from cruxible_client.contracts.authoring.inputs import QueryDefinitionInput
+    from cruxible_client.contracts.query.definitions import (
+        AcceptedQueryDefinition,
+        QueryDefinitionSpec,
+        QueryEvaluationPolicy,
+        query_definition_digest,
+        query_definition_path,
+    )
+    from cruxible_client.contracts.query.grammar import (
+        QueryBudgets,
+        QueryClaimValueRef,
+        QueryComparisonFilter,
+        QueryEntry,
+        QueryParameterDeclaration,
+        QueryParameterRef,
+        QueryProjection,
+        QueryProjectionField,
+        QuerySubjectFieldRef,
+    )
+    from cruxible_core.service.discovery.query import (
+        _operand_probe,
+        build_accepted_query_facts,
+        evaluate_accepted_query,
+    )
+    from cruxible_core.service.discovery.query_pushdown import select_query_facts
+    from tests.test_server.conftest import _fresh_playbill_http
+
+    class IdxOwner(Subject):
+        kind: ClassVar[str] = "sym.idx_owner"
+        name: str
+
+    class IdxItem(Subject):
+        kind: ClassVar[str] = "sym.idx_item"
+        owner: Ref[IdxOwner]
+
+    owner_kind = IdxOwner.subject_kind()
+    item_kind = IdxItem.subject_kind()
+    owner_pred = f"{item_kind}.owner"
+
+    q_spec = QueryDefinitionSpec(
+        identity=ArtifactIdentity(kind="QueryDefinition", name="sym.idx_by_owner"),
+        entry=QueryEntry(binding="i", subject_kinds=(item_kind,)),
+        where=QueryComparisonFilter(
+            left=QueryClaimValueRef(binding="i", predicate=owner_pred),
+            operator="eq",
+            right=QueryParameterRef(parameter="owner"),
+            value_type="subject_reference",
+        ),
+        result_binding="i",
+        result_shape="subject",
+        result_cardinality="many",
+        dedupe="subject",
+        projection=QueryProjection(
+            fields=(
+                QueryProjectionField(
+                    name="subject_id",
+                    value=QuerySubjectFieldRef(binding="i", field="subject_id"),
+                ),
+            )
+        ),
+        parameters=(
+            QueryParameterDeclaration(name="owner", value_type="subject_reference", required=True),
+        ),
+        evaluation_policy=QueryEvaluationPolicy(
+            visible_verdicts=("supported",),
+            visible_currency=("current",),
+            conflict_behavior="surface_conflicts",
+        ),
+        default_budgets=QueryBudgets(max_results=500, max_traversal_depth=0),
+        maximum_budgets=QueryBudgets(max_results=500, max_traversal_depth=0),
+    )
+
+    selected_counts: list[int] = []
+    loaded_claim_counts: list[int] = []
+    for unrelated in (10, 100):
+        sub_root = tmp_path / f"sz_{unrelated}"
+        sub_root.mkdir()
+        fixture = _fresh_playbill_http(sub_root, monkeypatch, require_independent_approval=False)
+        client, instance_id, _ = next(fixture)
+        try:
+            cx = _make_sdk(client, instance_id, sub_root / "ws")
+            with cx.tx(because="Seed indexed subject_value_seek world") as tx:
+                tx.schema(IdxOwner, IdxItem)
+                tx.add_definitions(
+                    QueryDefinitionInput(kind="query_definition", query_definition=q_spec)
+                )
+                target_ref = tx.put(IdxOwner(id="target", name="Target"))
+                other_ref = tx.put(IdxOwner(id="other", name="Other"))
+                tx.put(IdxItem(id="match-live", owner=target_ref))
+                tx.put(IdxItem(id="match-retired", owner=target_ref))
+                for idx in range(unrelated):
+                    tx.put(IdxItem(id=f"u-{idx:03d}", owner=other_ref))
+            with cx.tx(because="Retire match-retired") as tx:
+                tx.retire(IdxItem, "match-retired", with_claims=True, reason="superseded")
+
+            when = datetime.now(UTC)
+            instance = get_playbill_manager().get(instance_id)
+            coord = instance.accepted_coordinate()
+            tree = instance.immutable_tree_at(coord.git_oid)
+            accepted_def = AcceptedQueryDefinition(
+                path=query_definition_path(q_spec.identity.name),
+                artifact_digest=query_definition_digest(q_spec).tagged,
+                query=q_spec,
+            )
+            params = {"owner": f"Subject:{owner_kind}/target"}
+            with instance.bind_accepted_projection(coord) as proj:
+                conn = proj.typed.connection
+                probe = _operand_probe(
+                    accepted_def,
+                    parameters=params,
+                    evaluation_time=when,
+                    canonical_forms={},
+                    key_normalizers={},
+                    connection=conn,
+                )
+                sel = select_query_facts(
+                    conn,
+                    q_spec,
+                    parameters=params,
+                    budgets=None,
+                    source=tree,
+                    live_subjects_only=True,
+                    operands=probe,
+                )
+            assert sel is not None and sel.paths is not None
+            selected_counts.append(len(sel.paths))
+            scoped_facts = build_accepted_query_facts(
+                instance,
+                coordinate=coord,
+                predicates=q_spec.referenced_predicates,
+                subject_kinds=q_spec.entry.subject_kinds,
+                entry_subject_paths=sel.paths,
+                claim_paths=sel.claim_paths,
+            )
+            loaded_claim_counts.append(len(scoped_facts.claims))
+
+            # Verify evaluator parity between pushdown and full-load oracle under
+            # live_subjects_only=True.
+            indexed_res = evaluate_accepted_query(
+                instance,
+                accepted_def,
+                coordinate=coord,
+                evaluation_time=when,
+                parameters=params,
+                live_subjects_only=True,
+            )
+            whole = build_accepted_query_facts(instance, coordinate=coord)
+            oracle_res = evaluate_accepted_query(
+                instance,
+                accepted_def,
+                coordinate=coord,
+                evaluation_time=when,
+                parameters=params,
+                facts=lambda whole=whole: whole,
+                live_subjects_only=True,
+            )
+            assert indexed_res == oracle_res
+            assert [r.bindings[0].subject_id for r in indexed_res.rows] == ["match-live"]
+        finally:
+            list(fixture)
+
+    # Indexed candidate and Claim-load counts stay O(1) (= 1) at both 10 and 100 unrelated.
+    assert selected_counts == [1, 1]
+    assert loaded_claim_counts == [1, 1]
 
 
 def test_keep_citations_preserves_non_self_captures_and_checks_admission_policy(

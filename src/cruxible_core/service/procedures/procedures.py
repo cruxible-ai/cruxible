@@ -338,6 +338,7 @@ class PlaybillProcedureStateTapReader(StateTapReaderProtocol):
             at=coordinate,
             procedure_read=ProcedureReadCeiling(rows=ceiling),
             shared_cache=self._shared_query_cache(internal),
+            live_subjects_only=True,
         )
         if run.result.verdict != "completed":
             code = None if run.result.refusal is None else run.result.refusal.code

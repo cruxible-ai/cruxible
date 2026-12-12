@@ -498,7 +498,7 @@ def select_query_facts(
         only Subjects holding a live ``p`` Claim naming that target can match.
         """
 
-        if operands is None or live_subjects_only:
+        if operands is None:
             return None
         targets: set[str] = set()
         for item in operand_refs:

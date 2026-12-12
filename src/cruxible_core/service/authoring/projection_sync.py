@@ -616,7 +616,6 @@ class ProjectionCheckContext:
                     coordinate=self.coordinate,
                     evaluation_time=self.evaluation_time,
                     parameters={x.name: x.value for x in backing.resolved_parameter_bindings},
-                    live_subjects_only=True,
                 )
                 if result.verdict != "completed" or result.truncation.clipped_budgets:
                     raise ValueError("query evaluation was refused or truncated")
