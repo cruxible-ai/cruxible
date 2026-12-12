@@ -544,6 +544,7 @@ def test_sdk_line_run_carries_the_asserted_identity_occurrence_and_event(tmp_pat
     assert line.run(occurrence_id="sha256:" + "c" * 64).status == "succeeded"
     assert client.line_request == {
         "resolution_contract": None,
+        "parameters": None,
         "event": None,
         "repeat": False,
         "line": "daily-line",
