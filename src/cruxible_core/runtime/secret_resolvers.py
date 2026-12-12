@@ -28,7 +28,11 @@ BUILTIN_SECRET_RESOLVER_KINDS = frozenset({"file", "environment"})
 _RESOLVER_KIND_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 
 _LOCK = threading.RLock()
+_EntryPointSource = tuple[str, str, str, str | None, str | None]
 _REGISTERED_SECRET_RESOLVERS: dict[str, ProviderSecretResolverProtocol] = {}
+_DISCOVERED_SECRET_RESOLVER_SOURCES: dict[
+    str, tuple[_EntryPointSource, ProviderSecretResolverProtocol]
+] = {}
 _REGISTRY_GENERATION = 0
 
 
@@ -103,22 +107,56 @@ def _looks_like_resolver_instance(obj: object) -> bool:
     )
 
 
+def _entry_point_source(entry_point: EntryPoint, *, group: str) -> _EntryPointSource:
+    distribution = entry_point.dist
+    dist_name = None if distribution is None else getattr(distribution, "name", None)
+    dist_version = None if distribution is None else getattr(distribution, "version", None)
+    return (
+        group,
+        entry_point.name,
+        entry_point.value,
+        dist_name if isinstance(dist_name, str) else None,
+        dist_version if isinstance(dist_version, str) else None,
+    )
+
+
+def _discovery_refusal(
+    entry_point: EntryPoint,
+    *,
+    group: str,
+    detail: str,
+) -> ProviderSecretResolverDiscoveryError:
+    distribution = entry_point.dist
+    dist_name = None if distribution is None else getattr(distribution, "name", None)
+    return ProviderSecretResolverDiscoveryError(
+        name=entry_point.name,
+        entry_point=entry_point.value,
+        distribution=dist_name if isinstance(dist_name, str) else None,
+        group=group,
+        detail=detail,
+    )
+
+
+def _reusable_discovered_locked(
+    source: _EntryPointSource,
+) -> tuple[str, ProviderSecretResolverProtocol] | None:
+    """Return an active resolver previously registered by this exact entry point."""
+
+    for kind, (recorded_source, recorded_resolver) in _DISCOVERED_SECRET_RESOLVER_SOURCES.items():
+        if (
+            recorded_source == source
+            and _REGISTERED_SECRET_RESOLVERS.get(kind) is recorded_resolver
+        ):
+            return kind, recorded_resolver
+    return None
+
+
 def _stage_entry_point(
     entry_point: EntryPoint,
     *,
     group: str,
     staged: Mapping[str, ProviderSecretResolverProtocol],
 ) -> tuple[str, ProviderSecretResolverProtocol]:
-    def _refusal(detail: str) -> ProviderSecretResolverDiscoveryError:
-        distribution = entry_point.dist
-        return ProviderSecretResolverDiscoveryError(
-            name=entry_point.name,
-            entry_point=entry_point.value,
-            distribution=None if distribution is None else distribution.name,
-            group=group,
-            detail=detail,
-        )
-
     try:
         loaded = entry_point.load()
         if isinstance(loaded, type) or (
@@ -128,7 +166,11 @@ def _stage_entry_point(
         else:
             candidate = loaded
     except Exception as exc:  # noqa: BLE001 - fail closed without leaking credentials
-        raise _refusal(f"{type(exc).__name__} while loading provider secret resolver") from exc
+        raise _discovery_refusal(
+            entry_point,
+            group=group,
+            detail=f"{type(exc).__name__} while loading provider secret resolver",
+        ) from exc
 
     try:
         kind, validated = _validate_trusted_resolver(candidate)
@@ -139,7 +181,7 @@ def _stage_entry_point(
                 against={**_REGISTERED_SECRET_RESOLVERS, **staged},
             )
     except (TypeError, ValueError) as exc:
-        raise _refusal(str(exc)) from exc
+        raise _discovery_refusal(entry_point, group=group, detail=str(exc)) from exc
     return kind, validated
 
 
@@ -149,27 +191,62 @@ def discover_provider_secret_resolvers(
 ) -> tuple[str, ...]:
     """Discover and register every advertised provider secret resolver, all-or-nothing.
 
-    Called once at daemon start before serving requests. Any load, construction,
-    validation, or collision error raises :class:`ProviderSecretResolverDiscoveryError`
-    and commits nothing from this group.
+    Safe to call repeatedly in the same process (for example across multiple
+    ``create_app()`` calls): an already-registered entry point with the same
+    group, name, value, and distribution metadata reuses its active resolver
+    instance without re-instantiating it, while any distinct entry point or
+    manually registered resolver claiming the same ``resolver_kind`` still
+    refuses fail-closed with :class:`ProviderSecretResolverDiscoveryError` and
+    commits nothing from this group.
     """
 
-    staged: dict[str, ProviderSecretResolverProtocol] = {}
+    seen_kinds: dict[str, ProviderSecretResolverProtocol] = {}
+    staged_new: dict[str, tuple[ProviderSecretResolverProtocol, _EntryPointSource, EntryPoint]] = {}
     ordered: list[str] = []
     for entry_point in sorted(
         entry_points(group=group),
-        key=lambda item: item.name.encode("utf-8"),
+        key=lambda item: (item.name.encode("utf-8"), item.value.encode("utf-8")),
     ):
-        kind, resolver = _stage_entry_point(entry_point, group=group, staged=staged)
-        staged[kind] = resolver
+        source = _entry_point_source(entry_point, group=group)
+        with _LOCK:
+            reused = _reusable_discovered_locked(source)
+        if reused is not None:
+            kind, resolver = reused
+            if kind in seen_kinds:
+                raise _discovery_refusal(
+                    entry_point,
+                    group=group,
+                    detail=f"provider secret resolver {kind!r} is already registered",
+                )
+            seen_kinds[kind] = resolver
+            ordered.append(kind)
+            continue
+        kind, resolver = _stage_entry_point(entry_point, group=group, staged=seen_kinds)
+        seen_kinds[kind] = resolver
+        staged_new[kind] = (resolver, source, entry_point)
         ordered.append(kind)
-    if staged:
+    if staged_new:
         global _REGISTRY_GENERATION
         with _LOCK:
-            for kind, resolver in staged.items():
-                _refuse_resolver_collision(kind, resolver, against=_REGISTERED_SECRET_RESOLVERS)
-            _REGISTERED_SECRET_RESOLVERS.update(staged)
-            _REGISTRY_GENERATION += 1
+            to_commit: dict[str, tuple[ProviderSecretResolverProtocol, _EntryPointSource]] = {}
+            for kind, (resolver, source, entry_point) in staged_new.items():
+                existing = _REGISTERED_SECRET_RESOLVERS.get(kind)
+                if existing is not None:
+                    if existing is resolver:
+                        continue
+                    if _DISCOVERED_SECRET_RESOLVER_SOURCES.get(kind) == (source, existing):
+                        continue
+                    raise _discovery_refusal(
+                        entry_point,
+                        group=group,
+                        detail=f"provider secret resolver {kind!r} is already registered",
+                    )
+                to_commit[kind] = (resolver, source)
+            if to_commit:
+                for kind, (resolver, source) in to_commit.items():
+                    _REGISTERED_SECRET_RESOLVERS[kind] = resolver
+                    _DISCOVERED_SECRET_RESOLVER_SOURCES[kind] = (source, resolver)
+                _REGISTRY_GENERATION += 1
     return tuple(ordered)
 
 

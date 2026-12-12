@@ -67,6 +67,7 @@ def _state_root(prefix: str) -> Iterator[Path]:
 @pytest.fixture(autouse=True)
 def _isolate_secret_resolver_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(secret_resolver_mod, "_REGISTERED_SECRET_RESOLVERS", {})
+    monkeypatch.setattr(secret_resolver_mod, "_DISCOVERED_SECRET_RESOLVER_SOURCES", {})
     monkeypatch.setattr(secret_resolver_mod, "_REGISTRY_GENERATION", 0)
 
 
@@ -701,3 +702,167 @@ def test_create_app_discovers_provider_secret_resolvers_and_logs_kinds_only(
     ) in logged
     assert secret_token not in repr(logged)
     assert "aws_secrets_manager" in registered_provider_secret_resolvers()
+
+
+def test_discover_provider_secret_resolvers_repeatable_for_same_entry_point_and_refuses_collisions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cruxible_core.server.app as app_mod
+
+    calls = 0
+
+    def _fresh_factory() -> _TenantParitySecretResolver:
+        nonlocal calls
+        calls += 1
+        return _TenantParitySecretResolver(versions={}, active={})
+
+    class _FreshClassResolver:
+        resolver_kind = "custom.fresh_class"
+        instances = 0
+
+        def __init__(self) -> None:
+            _FreshClassResolver.instances += 1
+
+        def active_epoch(self, realm: str, name: str) -> str | None:
+            return None
+
+        def resolve(self, reference: ProviderSecretReference) -> str:
+            return ""
+
+    eps = [
+        _fake_entry_point("a_factory", "pkg:make_aws", _fresh_factory, dist_name="cloud-secrets"),
+        _fake_entry_point("b_class", "pkg:FreshClass", _FreshClassResolver, dist_name="cloud-sec"),
+    ]
+    monkeypatch.setattr(secret_resolver_mod, "entry_points", lambda *, group: eps)
+
+    first = discover_provider_secret_resolvers()
+    assert first == ("aws_secrets_manager", "custom.fresh_class")
+    first_registered = dict(registered_provider_secret_resolvers())
+    first_gen = secret_resolver_mod.provider_secret_resolver_registry_generation()
+    assert calls == 1
+    assert _FreshClassResolver.instances == 1
+
+    # Repeating discovery with the exact same entry points reuses the active instances
+    # without re-invoking factories or colliding on fresh instances.
+    second = discover_provider_secret_resolvers()
+    assert second == ("aws_secrets_manager", "custom.fresh_class")
+    assert registered_provider_secret_resolvers() == first_registered
+    assert secret_resolver_mod.provider_secret_resolver_registry_generation() == first_gen
+    assert calls == 1
+    assert _FreshClassResolver.instances == 1
+
+    # Repeated create_app() in the same process also succeeds cleanly.
+    monkeypatch.setattr(app_mod, "get_registry", lambda: None)
+    monkeypatch.setattr(app_mod, "discover_isolated_executors", lambda: ())
+    fake_manager = SimpleNamespace(
+        recover_provider_runtime=lambda: None,
+        recover_in_process_provider_invocations=lambda: None,
+        recover_proposal_egress=lambda: None,
+        resume_pending_kits=lambda: None,
+        compact_ledgers_at_start=lambda: None,
+        consumer_runner=SimpleNamespace(start=lambda: None, close=lambda: None, wake=lambda: None),
+        flush_replay_checkpoints=lambda: None,
+    )
+    monkeypatch.setattr(app_mod, "get_playbill_manager", lambda: fake_manager)
+    app_mod.create_app()
+    app_mod.create_app()
+    assert calls == 1
+
+    # A distinct entry point (different distribution, name, or value) advertising the
+    # same resolver_kind MUST still refuse as a real collision.
+    for colliding_ep in (
+        _fake_entry_point("a_factory", "pkg:make_aws", _fresh_factory, dist_name="other-dist"),
+        _fake_entry_point("other_name", "pkg:make_aws", _fresh_factory, dist_name="cloud-secrets"),
+        _fake_entry_point("a_factory", "pkg:other_fn", _fresh_factory, dist_name="cloud-secrets"),
+    ):
+        monkeypatch.setattr(secret_resolver_mod, "entry_points", lambda *, group: [colliding_ep])
+        with pytest.raises(ProviderSecretResolverDiscoveryError, match="already registered"):
+            discover_provider_secret_resolvers()
+
+    # Two identical entry points in the same discovery pass refuse as a collision.
+    dup_same_ep = [
+        _fake_entry_point("a_factory", "pkg:make_aws", _fresh_factory, dist_name="cloud-secrets"),
+        _fake_entry_point("a_factory", "pkg:make_aws", _fresh_factory, dist_name="cloud-secrets"),
+    ]
+    monkeypatch.setattr(secret_resolver_mod, "entry_points", lambda *, group: dup_same_ep)
+    with pytest.raises(ProviderSecretResolverDiscoveryError, match="already registered"):
+        discover_provider_secret_resolvers()
+
+    # Resetting only _REGISTERED_SECRET_RESOLVERS invalidates stale source tracking cleanly.
+    before_reset = calls
+    monkeypatch.setattr(secret_resolver_mod, "_REGISTERED_SECRET_RESOLVERS", {})
+    monkeypatch.setattr(secret_resolver_mod, "entry_points", lambda *, group: [eps[0]])
+    assert discover_provider_secret_resolvers() == ("aws_secrets_manager",)
+    assert calls == before_reset + 1
+
+    # Collision against a manually registered resolver still refuses fail-closed.
+    monkeypatch.setattr(secret_resolver_mod, "_REGISTERED_SECRET_RESOLVERS", {})
+    manual = _TenantParitySecretResolver(versions={}, active={})
+    register_provider_secret_resolver(manual)
+    monkeypatch.setattr(secret_resolver_mod, "entry_points", lambda *, group: [eps[0]])
+    with pytest.raises(ProviderSecretResolverDiscoveryError, match="already registered"):
+        discover_provider_secret_resolvers()
+
+
+def test_secret_resolver_accepts_and_exists_exceptions_fail_closed_without_leaking_text() -> None:
+    secret_text = "SENSITIVE_TOKEN_NEVER_LEAK_777"
+
+    class _ThrowingAcceptsResolver:
+        resolver_kind = "custom.throws_accepts"
+
+        def active_epoch(self, realm: str, name: str) -> str | None:
+            return "v1"
+
+        def accepts_reference(self, reference: ProviderSecretReference) -> bool:
+            raise RuntimeError(f"accepts exploded secret={secret_text}")
+
+        def resolve(self, reference: ProviderSecretReference) -> str:
+            return "never"
+
+    class _ThrowingExistsResolver:
+        resolver_kind = "custom.throws_exists"
+
+        def active_epoch(self, realm: str, name: str) -> str | None:
+            return "v1"
+
+        def exists(self, reference: ProviderSecretReference) -> bool:
+            raise RuntimeError(f"exists exploded secret={secret_text}")
+
+        def resolve(self, reference: ProviderSecretReference) -> str:
+            return "never"
+
+    ref_accepts = ProviderSecretReference(
+        realm="prod", name="tok", epoch="v1", resolver_kind="custom.throws_accepts"
+    )
+    plan_accepts = ProviderSecretResolutionPlan(
+        references=(ref_accepts,),
+        binding_identity_digests=(
+            provider_secret_binding_identity_digest(
+                ProviderSecretBindingIdentity(realm="prod", name="tok")
+            ),
+        ),
+        slot_bindings={"api_token": "prod/tok"},
+    )
+    reg_accepts = ProviderSecretResolverRegistry((_ThrowingAcceptsResolver(),))
+    with pytest.raises(ProviderLocalRuntimeRefused) as err_accepts:
+        reg_accepts.validate_plan(plan_accepts, check_availability=True)
+    assert err_accepts.value.code == "secret_epoch_unavailable"
+    assert secret_text not in str(err_accepts.value)
+
+    ref_exists = ProviderSecretReference(
+        realm="prod", name="tok", epoch="v1", resolver_kind="custom.throws_exists"
+    )
+    plan_exists = ProviderSecretResolutionPlan(
+        references=(ref_exists,),
+        binding_identity_digests=(
+            provider_secret_binding_identity_digest(
+                ProviderSecretBindingIdentity(realm="prod", name="tok")
+            ),
+        ),
+        slot_bindings={"api_token": "prod/tok"},
+    )
+    reg_exists = ProviderSecretResolverRegistry((_ThrowingExistsResolver(),))
+    with pytest.raises(ProviderLocalRuntimeRefused) as err_exists:
+        reg_exists.validate_plan(plan_exists, check_availability=True)
+    assert err_exists.value.code == "secret_epoch_unavailable"
+    assert secret_text not in str(err_exists.value)

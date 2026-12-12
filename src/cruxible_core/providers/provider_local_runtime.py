@@ -2770,6 +2770,54 @@ class ProviderSecretResolverRegistry:
         self.validate_plan(plan, check_availability=True)
         return plan
 
+    @staticmethod
+    def _resolver_accepts(
+        resolver: ProviderSecretResolverProtocol,
+        reference: ProviderSecretReference,
+        *,
+        kind: str,
+    ) -> bool:
+        accepts_fn = getattr(resolver, "accepts_reference", None)
+        if not callable(accepts_fn):
+            return True
+        try:
+            return bool(accepts_fn(reference))
+        except ProviderLocalRuntimeRefused:
+            raise
+        except Exception as exc:  # noqa: BLE001 - never leak foreign secret/token text
+            raise ProviderLocalRuntimeRefused(
+                "secret_epoch_unavailable",
+                f"secret {reference.ref} reference check failed in {kind} custody "
+                f"({type(exc).__name__})",
+                details={"secret_ref": reference.ref, "resolver_kind": kind},
+            ) from None
+
+    @staticmethod
+    def _resolver_exists(
+        resolver: ProviderSecretResolverProtocol,
+        reference: ProviderSecretReference,
+        *,
+        kind: str,
+    ) -> bool | None:
+        exists_fn = getattr(resolver, "exists", None)
+        if not callable(exists_fn):
+            return None
+        try:
+            return bool(exists_fn(reference))
+        except ProviderLocalRuntimeRefused:
+            raise
+        except Exception as exc:  # noqa: BLE001 - never leak foreign secret/token text
+            raise ProviderLocalRuntimeRefused(
+                "secret_epoch_unavailable",
+                f"secret {reference.ref} availability check failed in {kind} custody "
+                f"({type(exc).__name__})",
+                details={
+                    "secret_ref": reference.ref,
+                    "epoch": reference.epoch,
+                    "resolver_kind": kind,
+                },
+            ) from None
+
     def _select_resolver_for_reference(
         self,
         reference: ProviderSecretReference,
@@ -2787,8 +2835,7 @@ class ProviderSecretResolverRegistry:
                         "resolver_kind": reference.resolver_kind,
                     },
                 )
-            accepts_fn = getattr(resolver, "accepts_reference", None)
-            if callable(accepts_fn) and not accepts_fn(reference):
+            if not self._resolver_accepts(resolver, reference, kind=reference.resolver_kind):
                 raise ProviderLocalRuntimeRefused(
                     "secret_reference_invalid",
                     f"secret resolver {reference.resolver_kind!r} refused reference "
@@ -2799,8 +2846,8 @@ class ProviderSecretResolverRegistry:
                     },
                 )
             if check_availability:
-                exists_fn = getattr(resolver, "exists", None)
-                if callable(exists_fn) and not exists_fn(reference):
+                exists = self._resolver_exists(resolver, reference, kind=reference.resolver_kind)
+                if exists is False:
                     raise ProviderLocalRuntimeRefused(
                         "secret_epoch_unavailable",
                         f"secret {reference.ref} epoch {reference.epoch!r} is unavailable in "
@@ -2822,13 +2869,12 @@ class ProviderSecretResolverRegistry:
             )
         for kind in order:
             resolver = self._resolvers[kind]
-            accepts_fn = getattr(resolver, "accepts_reference", None)
-            if callable(accepts_fn) and not accepts_fn(reference):
+            if not self._resolver_accepts(resolver, reference, kind=kind):
                 continue
-            exists_fn = getattr(resolver, "exists", None)
-            if callable(exists_fn):
-                bound_ref = reference.model_copy(update={"resolver_kind": kind})
-                if exists_fn(bound_ref):
+            bound_ref = reference.model_copy(update={"resolver_kind": kind})
+            exists = self._resolver_exists(resolver, bound_ref, kind=kind)
+            if exists is not None:
+                if exists:
                     return kind, resolver
                 continue
             return kind, resolver
@@ -2851,7 +2897,6 @@ class ProviderSecretResolverRegistry:
             )
 
     def resolve(self, plan: ProviderSecretResolutionPlan) -> dict[str, str]:
-        self.validate_plan(plan)
         grouped: dict[
             str, tuple[ProviderSecretResolverProtocol, list[ProviderSecretReference]]
         ] = {}
