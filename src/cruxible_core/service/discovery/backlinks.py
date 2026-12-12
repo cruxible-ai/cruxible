@@ -40,6 +40,7 @@ from cruxible_client.contracts.repairs import RepairOperation
 from cruxible_core.indexes.evidence.backlinks import section_target
 from cruxible_core.indexes.projection import AcceptedProjectionCoordinate
 from cruxible_core.runtime.instance import PlaybillInstance
+from cruxible_core.runtime.request_scope import projection_request
 from cruxible_core.service.list_pages import (
     ListCursorMismatch,
     decode_list_cursor,
@@ -967,6 +968,7 @@ def backlinks_of_resolved(
     raise _not_backlinkable(str(request.ref), resolved.kind)
 
 
+@projection_request
 def service_playbill_backlinks(
     instance: PlaybillInstance,
     *,

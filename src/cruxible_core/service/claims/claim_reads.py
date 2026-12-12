@@ -52,6 +52,7 @@ from cruxible_core.evidence.attestation_verification import _capture_contracts
 from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProjectionCoordinate
 from cruxible_core.indexes.sql_batch import select_in
 from cruxible_core.runtime.instance import PlaybillInstance, accepted_coordinate_at
+from cruxible_core.runtime.request_scope import projection_request
 from cruxible_core.service.claims.claims import (
     ClaimViewRecord as CoreClaimViewRecord,
 )
@@ -211,6 +212,7 @@ def _exact_oid_coordinate(instance: PlaybillInstance, oid: str) -> AcceptedProje
     return instance.coordinate_for_oid(oid)
 
 
+@projection_request
 @positioned_read
 def service_read_claim_batch(
     instance: PlaybillInstance,
@@ -515,6 +517,7 @@ def service_read_claim_batch(
     )
 
 
+@projection_request
 def service_read_claim_backings(
     instance: PlaybillInstance,
     *,
@@ -559,6 +562,7 @@ def service_read_claim_backings(
     return ClaimBackingsResult(coordinate=request.at, backings=tuple(backings))
 
 
+@projection_request
 def service_read_claim_values(
     instance: PlaybillInstance,
     *,

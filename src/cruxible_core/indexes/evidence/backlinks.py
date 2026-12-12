@@ -33,6 +33,7 @@ from cruxible_client.contracts.cas_contracts import BodyAccessContext
 from cruxible_client.contracts.documents import parse_document
 from cruxible_client.contracts.notes import capture_section, parse_note
 from cruxible_core.compiler.projection_artifacts import ParsedProjectionTree
+from cruxible_core.indexes.projection import ProjectionBuildInputGuard
 from cruxible_core.indexes.sql_batch import execute_in, insert_rows, select_in
 
 _ACCESS = BodyAccessContext(principal_id="playbill-backlink-index", can_read_body=True)
@@ -96,6 +97,9 @@ def refresh_backlinks(
     sources: Mapping[str, bytes],
     replaced: Iterable[tuple[str, str, str]],
     bodies: Any,
+    input_guard: ProjectionBuildInputGuard | None = None,
+    capture_sections: dict[str, tuple[str, tuple[str, ...], str] | None] | None = None,
+    capture_observed_at: dict[str, int] | None = None,
 ) -> None:
     """Re-derive the rows of the owners this publication replaces or writes.
 
@@ -135,8 +139,18 @@ def refresh_backlinks(
                 continue
             observed = None
             if bodies is not None:
-                envelope = parse_capture_envelope(bodies.read(note.capture_digest, access=_ACCESS))
-                observed = _microseconds(envelope.observed_at)
+                if capture_observed_at is not None and note.capture_digest in capture_observed_at:
+                    observed = capture_observed_at[note.capture_digest]
+                else:
+                    if input_guard is not None:
+                        input_guard.before_citation_envelope(note.capture_digest, bodies)
+                    raw = bodies.read(note.capture_digest, access=_ACCESS)
+                    if input_guard is not None:
+                        input_guard.record_retained_citation_envelope(note.capture_digest, len(raw))
+                    envelope = parse_capture_envelope(raw)
+                    observed = _microseconds(envelope.observed_at)
+                    if capture_observed_at is not None:
+                        capture_observed_at[note.capture_digest] = observed
             rows.extend(
                 (
                     "about",
@@ -156,7 +170,15 @@ def refresh_backlinks(
             )
     claims = [row.identity for row in incoming if row.kind == "claim"]
     if bodies is not None and claims:
-        rows.extend(_claim_section_rows(connection, claims, bodies))
+        rows.extend(
+            _claim_section_rows(
+                connection,
+                claims,
+                bodies,
+                input_guard=input_guard,
+                capture_sections=capture_sections,
+            )
+        )
         insert_rows(
             connection, "live_file_citations", _claim_file_citation_rows(connection, claims)
         )
@@ -241,7 +263,12 @@ def _claim_file_citation_rows(
 
 
 def _claim_section_rows(
-    connection: sqlite3.Connection, claims: list[str], bodies: Any
+    connection: sqlite3.Connection,
+    claims: list[str],
+    bodies: Any,
+    *,
+    input_guard: ProjectionBuildInputGuard | None = None,
+    capture_sections: dict[str, tuple[str, tuple[str, ...], str] | None] | None = None,
 ) -> list[tuple[object, ...]]:
     """Each live Claim's citations of a workspace section, from the citation index.
 
@@ -304,11 +331,18 @@ def _claim_section_rows(
         cited.append(
             (owner_text, str(capture_digest), str(role), live_subjects[owner_text], cap[1])
         )
-    sections: dict[str, tuple[str, tuple[str, ...], str] | None] = {}
+    sections: dict[str, tuple[str, tuple[str, ...], str] | None] = (
+        capture_sections if capture_sections is not None else {}
+    )
     rows: list[tuple[object, ...]] = []
     for owner, capture, role, subject_path, observed in cited:
         if capture not in sections:
-            envelope = parse_capture_envelope(bodies.read(capture, access=_ACCESS))
+            if input_guard is not None:
+                input_guard.before_citation_envelope(capture, bodies)
+            raw = bodies.read(capture, access=_ACCESS)
+            if input_guard is not None:
+                input_guard.record_retained_citation_envelope(capture, len(raw))
+            envelope = parse_capture_envelope(raw)
             sections[capture] = capture_section(envelope)
         found = sections[capture]
         if found is None:

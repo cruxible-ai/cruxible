@@ -72,6 +72,7 @@ from cruxible_core.query.dereference import (
     dereference_source_handle,
 )
 from cruxible_core.runtime.instance import PlaybillInstance, accepted_coordinate_at
+from cruxible_core.runtime.request_scope import projection_request
 from cruxible_core.service.claims.retirement_context import (
     ClaimRetirementContextV1,
     claim_retirement_context,
@@ -364,6 +365,7 @@ def _resolved_claim_id(
     )
 
 
+@projection_request
 @positioned_read
 def service_get_playbill_claim(
     instance: PlaybillInstance,
@@ -452,6 +454,7 @@ def materialize_playbill_claim_view(
     )
 
 
+@projection_request
 @positioned_read
 def service_list_playbill_claims(
     instance: PlaybillInstance,
@@ -983,6 +986,7 @@ def claim_attestation_accounts(
     return tuple(accounts)
 
 
+@projection_request
 @positioned_read
 def service_explain_playbill_claim(
     instance: PlaybillInstance,

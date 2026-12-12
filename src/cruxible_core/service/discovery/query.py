@@ -82,6 +82,7 @@ from cruxible_core.query.engine import (
     resolve_query_parameters,
 )
 from cruxible_core.runtime.instance import PlaybillInstance, accepted_coordinate_at
+from cruxible_core.runtime.request_scope import projection_request
 from cruxible_core.service.discovery.query_definitions import accepted_query_definition
 from cruxible_core.service.discovery.query_pushdown import select_query_facts
 from cruxible_core.service.evidence.evidence import (
@@ -1271,6 +1272,7 @@ def evaluate_accepted_query(
     )
 
 
+@projection_request
 @positioned_read
 def service_run_playbill_query(
     instance: PlaybillInstance,

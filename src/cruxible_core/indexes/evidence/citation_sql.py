@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from cruxible_client.contracts.captures import (
+    FOREIGN_SOURCE_SELECTOR_TYPE,
     CaptureEnvelopeAny,
     capture_digest,
     observed_content,
@@ -20,6 +21,7 @@ from cruxible_client.contracts.captures import (
 from cruxible_client.contracts.cas_contracts import BodyAccessContext, BodyProjectionProtocol
 from cruxible_client.contracts.claims import claim_citation_references, parse_claim
 from cruxible_client.contracts.errors import ProjectionFormatError
+from cruxible_client.contracts.notes import capture_section
 from cruxible_client.contracts.projection_extensions import ProjectionFact
 from cruxible_client.contracts.source_references import (
     CasSourceReference,
@@ -32,6 +34,7 @@ from cruxible_core.evidence.citation_relations import (
     _same_version_span_key,
     external_source_relation_subject,
 )
+from cruxible_core.indexes.projection import ProjectionBuildInputGuard
 from cruxible_core.indexes.sql_batch import (
     execute_in,
     replace_owned_rows,
@@ -129,17 +132,32 @@ def _capture_logical_source_id(envelope: CaptureEnvelopeAny) -> str | None:
     return None
 
 
+_CaptureSummary = tuple[str | None, str, str, list[tuple[str, str]]]
+
+
 def _insert_capture(
-    connection: sqlite3.Connection, digest: str, bodies: BodyProjectionProtocol
-) -> CaptureEnvelopeAny:
-    envelope = parse_capture_envelope(bodies.read(digest, access=_ACCESS))
+    connection: sqlite3.Connection,
+    digest: str,
+    bodies: BodyProjectionProtocol,
+    *,
+    input_guard: ProjectionBuildInputGuard | None = None,
+    capture_sections: dict[str, tuple[str, tuple[str, ...], str] | None] | None = None,
+    capture_observed_at: dict[str, int] | None = None,
+) -> _CaptureSummary:
+    if input_guard is not None:
+        input_guard.before_citation_envelope(digest, bodies)
+    raw = bodies.read(digest, access=_ACCESS)
+    if input_guard is not None:
+        input_guard.record_retained_citation_envelope(digest, len(raw))
+    envelope = parse_capture_envelope(raw)
     if capture_digest(envelope).tagged != digest:
         raise ProjectionFormatError("citation Capture digest differs from its exact envelope")
     source = envelope.source
     # Source locators commit the full source contract. Conflict grouping keeps
     # its original narrower derivation, including its producer-binding exclusion.
-    key = _digest_identity("source-reference", source.model_dump(mode="json"))
-    span = _same_version_span_key({"source": source.model_dump(mode="json")})
+    source_dump = source.model_dump(mode="json")
+    key = _digest_identity("source-reference", source_dump)
+    span = _same_version_span_key({"source": source_dump})
     version, start, end = span if span is not None else (None, None, None)
     start_decimal = end_decimal = None
     if end is not None and end > _MAX_SQL_INTEGER:
@@ -184,27 +202,39 @@ def _insert_capture(
     )
     elapsed = envelope.observed_at.astimezone(UTC) - datetime(1970, 1, 1, tzinfo=UTC)
     observed_us = (elapsed.days * 86400 + elapsed.seconds) * 1000000 + elapsed.microseconds
+    logical_source_id = _capture_logical_source_id(envelope)
+    commitment_digest = envelope.commitment.digest
+    digest_kind = envelope.commitment.digest_kind
     connection.execute(
         "INSERT OR IGNORE INTO captures VALUES (?,?,?,?,?,?,?,?,?,?)",
         (
             digest,
             envelope.capture_contract_digest,
-            envelope.commitment.digest,
+            commitment_digest,
             None
             if envelope.commitment.byte_length is None
             else str(envelope.commitment.byte_length),
-            _capture_logical_source_id(envelope),
+            logical_source_id,
             key,
             envelope.producer.qualified,
             observed_us,
             # Access is never stored: it is the Capture's exact kind version's,
             # resolved per read (service/evidence/body_access.py, C14). The
             # commitment kind lets a withheld row be described without its envelope.
-            envelope.commitment.digest_kind,
+            digest_kind,
             observed_content(envelope).digest,
         ),
     )
-    return envelope
+    groups: list[tuple[str, str]] = [("capture", digest)]
+    if external is not None:
+        groups.append(("exact_external", external_source_relation_subject(external)))
+        if span is not None:
+            groups.append(("same_version_span", span[0]))
+        if capture_sections is not None and external.selector_type == FOREIGN_SOURCE_SELECTOR_TYPE:
+            capture_sections[digest] = capture_section(envelope)
+    if capture_observed_at is not None:
+        capture_observed_at[digest] = observed_us
+    return (logical_source_id, commitment_digest, digest_kind, groups)
 
 
 def _prune_claim_cited_captures(connection: sqlite3.Connection, captures: Iterable[str]) -> None:
@@ -297,25 +327,38 @@ def populate_citations(
     *,
     bodies: BodyProjectionProtocol,
     owner_exists: OwnerExists,
+    input_guard: ProjectionBuildInputGuard | None = None,
+    capture_sections: dict[str, tuple[str, tuple[str, ...], str] | None] | None = None,
+    capture_observed_at: dict[str, int] | None = None,
 ) -> None:
     """Replace changed Claim owners after typed owner publication, with exact source IDs."""
     # SAVEPOINT composes with a larger transaction and rolls back a partial owner
     # replacement on failed/missing CAS reads without committing caller writes.
     connection.execute("SAVEPOINT populate_citations")
     # One Capture cited by many changed owners is read, verified and inserted
-    # once per call, and its citation groups derived once. A row inserted here
-    # keeps the citation use inserted right after it, so no owner's cleanup in
-    # this call can remove it before a later owner cites it again.
-    envelopes: dict[str, CaptureEnvelopeAny] = {}
-    groups_of: dict[str, list[tuple[str, str]]] = {}
+    # once per call, and its citation groups derived once without retaining full
+    # parsed CaptureEnvelope objects across distinct Captures. A row inserted
+    # here keeps the citation use inserted right after it, so no owner's cleanup
+    # in this call can remove it before a later owner cites it again.
+    capture_summaries: dict[str, _CaptureSummary] = {}
     claims: list[tuple[str, Any]] = []
 
-    def insert_capture(digest: str) -> CaptureEnvelopeAny:
-        envelope = envelopes.get(digest)
-        if envelope is None:
-            envelope = _insert_capture(connection, digest, bodies)
-            envelopes[digest] = envelope
-        return envelope
+    def insert_capture(digest: str) -> _CaptureSummary:
+        summary = capture_summaries.get(digest)
+        if summary is None:
+            if input_guard is None and capture_sections is None and capture_observed_at is None:
+                summary = _insert_capture(connection, digest, bodies)
+            else:
+                summary = _insert_capture(
+                    connection,
+                    digest,
+                    bodies,
+                    input_guard=input_guard,
+                    capture_sections=capture_sections,
+                    capture_observed_at=capture_observed_at,
+                )
+            capture_summaries[digest] = summary
+        return summary
 
     try:
         for path, content in sorted(sources.items()):
@@ -355,12 +398,12 @@ def populate_citations(
         for identity, claim in claims:
             for reference in claim_citation_references(claim):
                 digest = reference.capture_digest
-                envelope = insert_capture(digest)
+                logical_source_id, commitment_digest, digest_kind, groups = insert_capture(digest)
                 if digest not in added_claim_captures:
                     added_claim_captures[digest] = (
-                        _capture_logical_source_id(envelope),
-                        envelope.commitment.digest,
-                        envelope.commitment.digest_kind,
+                        logical_source_id,
+                        commitment_digest,
+                        digest_kind,
                     )
                 uses.append(
                     (
@@ -372,19 +415,6 @@ def populate_citations(
                         reference.role,
                     )
                 )
-                groups = groups_of.get(digest)
-                if groups is None:
-                    groups = [("capture", digest)]
-                    if isinstance(envelope.source, ExternalSourceReference):
-                        groups.append(
-                            ("exact_external", external_source_relation_subject(envelope.source))
-                        )
-                        span = _same_version_span_key(
-                            {"source": envelope.source.model_dump(mode="json")}
-                        )
-                        if span is not None:
-                            groups.append(("same_version_span", span[0]))
-                    groups_of[digest] = groups
                 members.extend((kind, key, identity, reference.citation_id) for kind, key in groups)
         removed = replace_owned_rows(
             connection,

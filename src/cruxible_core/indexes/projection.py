@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Annotated, Any, Final, Literal, cast
+from typing import Annotated, Any, Final, Literal, Protocol, cast
 
 from pydantic import Field, PrivateAttr, field_validator, model_validator
 
@@ -380,6 +380,20 @@ def render_projection_manifest(manifest: ProjectionManifest) -> bytes:
     return canonical_bytes(manifest.model_dump(mode="json")) + b"\n"
 
 
+class ProjectionBuildInputGuard(Protocol):
+    """Optional pre-read and retention guard for bounded historical projection builds."""
+
+    def before_document_metadata(self, digest: str, bodies: Any) -> None: ...
+
+    def before_promotion_output(self, digest: str, bodies: Any) -> None: ...
+
+    def after_promotion_output_read(self, digest: str, byte_length: int) -> None: ...
+
+    def before_citation_envelope(self, digest: str, bodies: Any) -> None: ...
+
+    def record_retained_citation_envelope(self, digest: str, byte_length: int) -> None: ...
+
+
 __all__ = [
     "AcceptedCoordinate",
     "AcceptedProjectionCoordinate",
@@ -389,6 +403,7 @@ __all__ = [
     "AssemblerResult",
     "BuildInstrumentation",
     "MVCCProjectionPiece",
+    "ProjectionBuildInputGuard",
     "ProjectionManifest",
     "ProjectionOrphan",
     "ProjectionPiece",
