@@ -340,7 +340,7 @@ def record_source_built_mvcc(
     *,
     accepted: Any,
     manifest: ProjectionManifest,
-    inventory: tuple[int, int] | None = None,
+    inventory: tuple[int, int],
 ) -> dict[str, object]:
     """Mark one freshly committed MVCC generation ready and source-authenticated."""
     from cruxible_core.indexes.mvcc import mark_mvcc_generation_authenticated

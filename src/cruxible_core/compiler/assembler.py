@@ -328,6 +328,7 @@ class ProjectionAssembler:
             self.publication_directory,
             accepted=self.accepted,
             manifest=manifest,
+            inventory=(len(blob_map), sum(len(content) for content in blob_map.values())),
         )
         return AssemblerResult(
             manifest_path=str(final_manifest),

@@ -189,3 +189,65 @@ def test_cold_logical_scan_does_not_hold_namespace_acquisition_guard(tmp_path, m
     monkeypatch.setattr(mvcc_module, "compute_mvcc_table_sums", concurrent_unrelated_entry)
     with storage.bind_projection(manifest, expected=coordinate) as projection:
         assert projection._connection.execute("SELECT COUNT(*) FROM pins").fetchone()[0] == 1
+
+
+def test_idempotent_mvcc_commit_refuses_corrupted_inventory_and_never_blesses_db_totals(
+    tmp_path,
+):
+    repository, coordinate, result = _publication(tmp_path)
+    directory = Path(result.manifest_path).parent
+    piece = result.manifest.pieces[0]
+    db_path = mvcc_module.mvcc_database_path(directory)
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT sequence, assembler_implementation, contract_version, file_count, byte_total "
+            "FROM main.generations WHERE mvcc_gen = ?",
+            (piece.mvcc_gen,),
+        ).fetchone()
+        assert row is not None
+        seq, assembler_impl, contract_ver, true_files, true_bytes = row
+        conn.execute(
+            "UPDATE main.generations SET byte_total = byte_total + 17 WHERE mvcc_gen = ?",
+            (piece.mvcc_gen,),
+        )
+        conn.commit()
+
+    # 1. Idempotent commit retry with the authoritative delta must reject corrupted DB inventory.
+    delta = mvcc_module.StagedMVCCDelta(
+        base_gen=None,
+        new_gen=piece.mvcc_gen,
+        sequence=int(seq),
+        instance_id=coordinate.instance_id,
+        git_object_format=coordinate.git_object_format,
+        git_oid=coordinate.git_oid,
+        semantic_root=coordinate.semantic_root,
+        generation_root=coordinate.generation_root,
+        compiler_digest=coordinate.compiler.rule_digest,
+        schema_version=coordinate.compiler.schema_version,
+        assembler_implementation=str(assembler_impl),
+        contract_version=int(contract_ver),
+        file_count=int(true_files),
+        byte_total=int(true_bytes),
+        logical_digest=result.manifest.logical_digest,
+        row_counts=result.manifest.row_counts,
+        deleted_pks={},
+        inserted_rows={},
+        updated_sums={},
+        full_reset=False,
+    )
+    with pytest.raises(ProjectionIntegrityError, match="inventory conflict"):
+        mvcc_module.commit_mvcc_delta(directory, delta)
+
+    # 2. record_source_built_mvcc records the explicit trusted inventory rather than the DB's.
+    stamp = storage.record_source_built_mvcc(
+        directory,
+        accepted=coordinate,
+        manifest=result.manifest,
+        inventory=(int(true_files), int(true_bytes)),
+    )
+    assert stamp["tree_inventory"] == [int(true_files), int(true_bytes)]
+    assert f":files={true_files}:bytes={true_bytes}" in str(stamp["physical_digest"])
+    storage.reset_projection_verification_memo()
+    with storage.bind_projection(Path(result.manifest_path), expected=coordinate) as projection:
+        with pytest.raises(ProjectionIntegrityError, match="tree_inventory"):
+            projection.require_source_authentication(repository=repository)

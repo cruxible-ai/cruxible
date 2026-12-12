@@ -4101,9 +4101,9 @@ def commit_mvcc_delta(
             if str(state[1]) != delta.instance_id or str(state[2]) != delta.git_object_format:
                 raise ProjectionPublicationError("MVCC database belongs to another instance")
 
-            # Idempotent if already committed at this exact coordinate and digest.
+            # Idempotent if already committed at this exact coordinate, digest, and inventory.
             existing = conn.execute(
-                "SELECT mvcc_gen, logical_digest FROM main.generations "
+                "SELECT mvcc_gen, logical_digest, file_count, byte_total FROM main.generations "
                 "WHERE git_oid=? AND semantic_root=? AND generation_root=? "
                 "AND compiler_digest=? AND schema_version=? AND status='accepted'",
                 (
@@ -4115,8 +4115,14 @@ def commit_mvcc_delta(
                 ),
             ).fetchone()
             if existing is not None:
-                if str(existing[1]) != delta.logical_digest:
-                    raise ProjectionIntegrityError("MVCC generation digest conflict")
+                if (
+                    str(existing[1]) != delta.logical_digest
+                    or int(existing[2]) != delta.file_count
+                    or int(existing[3]) != delta.byte_total
+                ):
+                    raise ProjectionIntegrityError(
+                        "MVCC generation digest or tree inventory conflict"
+                    )
                 committed_gen = int(existing[0])
                 conn.rollback()
             else:

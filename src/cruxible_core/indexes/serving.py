@@ -202,7 +202,10 @@ def publish_serving_manifest(
             compiler=CompilerCoordinate(rule_digest=sealed_manifest.compiler_digest),
         )
         built_stamp = record_source_built_mvcc(
-            directory, accepted=accepted_coord, manifest=sealed_manifest
+            directory,
+            accepted=accepted_coord,
+            manifest=sealed_manifest,
+            inventory=(delta.file_count, delta.byte_total),
         )
         result = result.model_copy(
             update={"manifest": sealed_manifest, "manifest_path": str(final_manifest_path)}
