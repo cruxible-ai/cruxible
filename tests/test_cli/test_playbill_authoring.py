@@ -70,7 +70,10 @@ def test_cli_line_run_forwards_only_the_occurrence_assertion(monkeypatch) -> Non
             resolution_contract=None,
             event=None,
             repeat=False,
+            parameters=None,
+            compact=False,
         ) -> contracts.ProcedureRunState:
+            assert parameters is None and compact is True
             assert resolution_contract is None and event is None and repeat is False
             calls.append((instance_id, line_identity_digest, occurrence_id, evaluation_time))
             return contracts.ProcedureRunState(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -140,12 +141,14 @@ def test_cli_review_sends_bounded_coordinate_bound_projection_observation(
     )
 
     assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
     if detail:
-        assert '"unprojected_count": 1' in result.output
-        assert "reviewers will see raw JSON only" in result.output
+        advisory = payload["projection_advisory"]
+        assert advisory["unprojected_count"] == 1
+        assert "reviewers will see raw JSON only" in advisory["message"]
     else:
-        assert '"tag": "playbill-proposal-review-summary-v1"' in result.output
-        assert '"created": 1000' in result.output
+        assert payload["tag"] == "playbill-proposal-review-summary-v1"
+        assert payload["counts"]["created"] == 1000
 
         text = CliRunner().invoke(
             cli,
