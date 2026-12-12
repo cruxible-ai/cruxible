@@ -745,11 +745,7 @@ class PlaybillInstance:
         self.admission_artifact_memo: BoundedCache[object] = self.derived.memo(
             "admission-artifacts", max_entries=2048, max_bytes=16 * 1024 * 1024
         )
-        # Verified historical coordinates by accepted git OID, and immutable
-        # committed blob bytes by Git blob OID (cleared on refresh/derived.clear).
-        self._coordinate_memo: BoundedCache[AcceptedProjectionCoordinate] = self.derived.memo(
-            "coordinates-by-oid", max_entries=4096, max_bytes=4 * 1024 * 1024
-        )
+        # Immutable committed blob bytes by Git blob OID (cleared on refresh).
         self._blob_bytes_memo: BoundedCache[bytes] = self.derived.memo(
             "accepted-blobs", max_entries=32768, max_bytes=64 * 1024 * 1024
         )
@@ -3192,13 +3188,12 @@ class PlaybillInstance:
     def coordinate_for_oid(self, oid: str) -> AcceptedProjectionCoordinate:
         """Resolve one accepted historical OID to its complete verified coordinate."""
 
-        cached = self._coordinate_memo.get(oid)
-        if cached is not None:
-            return cached
+        # An OID identifies immutable bytes, but membership and the repository
+        # path must still be verified against this captured recovery epoch.
         generation = self._generation_for_oid(oid)
         if generation is None:
             raise FormatError("Git OID is not one accepted generation of this instance")
-        resolved = AcceptedProjectionCoordinate(
+        return AcceptedProjectionCoordinate(
             instance_id=self.descriptor.instance_id,
             repository_path=str(self._ledger.path.resolve(strict=True)),
             git_object_format=self.descriptor.git_object_format,
@@ -3207,8 +3202,6 @@ class PlaybillInstance:
             generation_root=generation.generation_root.tagged,
             compiler=generation.compiler,
         )
-        self._coordinate_memo.put(oid, resolved, weight=256)
-        return resolved
 
     def generation_for_semantic_root(self, semantic_root: str) -> RecoveredGeneration:
         """Resolve one historical signing root without consulting mutable proposal state."""
