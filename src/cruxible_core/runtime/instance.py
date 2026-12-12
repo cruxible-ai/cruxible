@@ -44,6 +44,7 @@ from cruxible_client.contracts.errors import (
     BootstrapError,
     CasError,
     FormatError,
+    GitError,
     InstanceDecommissioned,
     PrincipalIntegrityError,
     ProjectionIntegrityError,
@@ -117,6 +118,7 @@ from cruxible_core.governance.keys import (
     ALLOWED_SIGNERS_FILE,
     DAEMON_PRIVATE_KEY_FILE,
     GeneratedKeyMaterial,
+    daemon_private_public_key_hex,
     generate_daemon_key,
     has_staged_daemon_key,
     promote_staged_daemon_key,
@@ -1444,7 +1446,6 @@ class PlaybillInstance:
         paths = cls._validated_paths(managed_root, descriptor.storage)
         private_key_path = paths["credentials"] / DAEMON_PRIVATE_KEY_FILE
         allowed_signers_path = paths["credentials"] / ALLOWED_SIGNERS_FILE
-        on_disk_daemon_key = validate_daemon_key_files(paths["credentials"])
 
         ledger = GitLedger(
             paths["ledger"],
@@ -1490,21 +1491,42 @@ class PlaybillInstance:
             checkpoint_directory=cls._checkpoint_directory(managed_root),
         )
         head_daemon = recovered.head.principals.require_active("daemon")
-        if on_disk_daemon_key != head_daemon.public_key:
-            historical_daemon_keys = {
-                gen.principals.require_active("daemon").public_key for gen in recovered.history
-            }
-            if on_disk_daemon_key in historical_daemon_keys and has_staged_daemon_key(
-                paths["credentials"], head_daemon.public_key
-            ):
-                if not is_previewing():
-                    promote_staged_daemon_key(paths["credentials"], head_daemon.public_key)
-            else:
+        historical_daemon_keys = {
+            gen.principals.require_active("daemon").public_key for gen in recovered.history
+        }
+        try:
+            on_disk_daemon_key: str | None = validate_daemon_key_files(paths["credentials"])
+        except SigningKeyError:
+            on_disk_daemon_key = None
+        if on_disk_daemon_key == head_daemon.public_key:
+            if not is_previewing():
+                remove_staged_daemon_key(paths["credentials"], head_daemon.public_key)
+        elif has_staged_daemon_key(paths["credentials"], head_daemon.public_key):
+            # Crash recovery: ledger advanced to a rotated daemon key before or
+            # midway through custody promotion. Verify the existing private key
+            # belongs to a governed historical or head daemon key before
+            # completing atomic promotion.
+            priv_pub_hex = daemon_private_public_key_hex(paths["credentials"])
+            if priv_pub_hex not in historical_daemon_keys | {head_daemon.public_key}:
+                raise SigningKeyError(
+                    "daemon private key does not match any governed daemon principal"
+                )
+            if not is_previewing():
+                promote_staged_daemon_key(paths["credentials"], head_daemon.public_key)
+        elif on_disk_daemon_key is not None:
+            raise SigningKeyError("daemon private key does not match the active daemon principal")
+        else:
+            try:
+                allowed_daemon_key = ledger.allowed_signer_public_key_hex("daemon")
+            except (GitError, SigningKeyError, OSError) as exc:
+                raise BootstrapError("allowed daemon signer is missing or invalid") from exc
+            if allowed_daemon_key != head_daemon.public_key:
+                raise BootstrapError("allowed daemon signer differs from active daemon key")
+            active_daemon_key = validate_daemon_key_files(paths["credentials"])
+            if active_daemon_key != head_daemon.public_key:
                 raise SigningKeyError(
                     "daemon private key does not match the active daemon principal"
                 )
-        elif not is_previewing():
-            remove_staged_daemon_key(paths["credentials"], head_daemon.public_key)
         recovered = _ensure_mvcc_projection(paths["projections"], recovered)
         instance = cls(
             managed_root,

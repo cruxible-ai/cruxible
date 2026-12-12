@@ -507,6 +507,21 @@ def has_staged_daemon_key(credentials_directory: Path, public_key_hex: str) -> b
     return True
 
 
+def daemon_private_public_key_hex(credentials_directory: Path) -> str:
+    """Return the raw Ed25519 public key hex derived from the active daemon private key."""
+
+    private_key_path = credentials_directory / DAEMON_PRIVATE_KEY_FILE
+    with _open_secure_directory(credentials_directory, create=False) as dir_fd:
+        private_bytes = _read_regular_file_at(
+            dir_fd,
+            DAEMON_PRIVATE_KEY_FILE,
+            display_path=private_key_path,
+            require_private_mode=True,
+            missing_message="managed daemon private key must be a regular file",
+        )
+    return public_key_hex_from_private_bytes(private_bytes)
+
+
 def validate_daemon_key_files(credentials_directory: Path) -> str:
     """Validate managed daemon key files (nonsymlink, 0600 private, matching public key)."""
 

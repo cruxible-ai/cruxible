@@ -557,6 +557,20 @@ def test_daemon_key_succession_crash_recovery_and_negative_guards(tmp_path: Path
     assert validate_daemon_key_files(cred_dir) == k1
     assert not staged_priv.exists()
 
+    # Simulate a crash MIDWAY through custody swap (private key is already K1,
+    # allowed_signers is still K0, and staged K1 is still present): reopen completes promotion.
+    (cred_dir / DAEMON_PRIVATE_KEY_FILE).write_bytes(k1_priv_bytes)
+    (cred_dir / DAEMON_PUBLIC_KEY_FILE).write_bytes(k0_pub_bytes)
+    (cred_dir / ALLOWED_SIGNERS_FILE).write_bytes(k0_allowed_bytes)
+    staged_priv.write_bytes(k1_priv_bytes)
+    staged_priv.chmod(0o600)
+    staged_pub.write_bytes(k1_pub_bytes)
+    staged_pub.chmod(0o644)
+    recovered_mid_swap = PlaybillInstance.open(instance_root, trust_root=instance.trust_root)
+    assert validate_daemon_key_files(cred_dir) == k1
+    assert not staged_priv.exists()
+    assert recovered_mid_swap.accepted_history()[-1].sequence == 1
+
     # Tampered active daemon key without staged recovery refuses to open.
     (cred_dir / DAEMON_PRIVATE_KEY_FILE).write_bytes(k0_priv_bytes)
     (cred_dir / DAEMON_PUBLIC_KEY_FILE).write_bytes(k0_pub_bytes)

@@ -25,7 +25,7 @@ from cruxible_client.contracts.canonical import (
     semantic_projection,
     typed_digest,
 )
-from cruxible_client.contracts.errors import BootstrapError
+from cruxible_client.contracts.errors import BootstrapError, GitError, SigningKeyError
 from cruxible_client.contracts.merkle import merkle_manifest_root
 from cruxible_client.contracts.principal_rendering import render_principal
 from cruxible_client.contracts.procedure_runtime_policy import (
@@ -250,11 +250,19 @@ def verify_genesis(
 
     if ledger.parent_of(oid) is not None:
         raise BootstrapError("genesis commit unexpectedly has a Git parent")
-    if not ledger.verify_commit_with_public_key(
-        oid,
-        principal_id="daemon",
-        public_key_hex=trust_root.daemon_public_key,
-    ):
+    try:
+        allowed_daemon = ledger.allowed_signer_public_key_hex("daemon")
+    except (GitError, SigningKeyError, OSError):
+        allowed_daemon = None
+    if allowed_daemon == trust_root.daemon_public_key:
+        genesis_signed = ledger.verify_commit(oid)
+    else:
+        genesis_signed = ledger.verify_commit_with_public_key(
+            oid,
+            principal_id="daemon",
+            public_key_hex=trust_root.daemon_public_key,
+        )
+    if not genesis_signed:
         raise BootstrapError("genesis is not signed by the bootstrap daemon key")
 
     tree = ledger.read_tree(oid)
