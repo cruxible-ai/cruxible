@@ -10919,10 +10919,6 @@
               "resolver_kind": {
                 "anyOf": [
                   {
-                    "enum": [
-                      "file",
-                      "environment"
-                    ],
                     "type": "string"
                   },
                   {
@@ -40709,6 +40705,7 @@
                   "budget_cost",
                   "secret_bundle_too_large",
                   "secret_reference_invalid",
+                  "provider_build_not_allowed",
                   "operation_refused",
                   "provider_protocol_violation"
                 ],
@@ -41716,6 +41713,7 @@
                   "budget_cost",
                   "secret_bundle_too_large",
                   "secret_reference_invalid",
+                  "provider_build_not_allowed",
                   "operation_refused",
                   "provider_protocol_violation"
                 ],
@@ -68608,6 +68606,7 @@
                   "budget_cost",
                   "secret_bundle_too_large",
                   "secret_reference_invalid",
+                  "provider_build_not_allowed",
                   "operation_refused",
                   "provider_protocol_violation"
                 ],
@@ -73078,6 +73077,7 @@
                   "budget_cost",
                   "secret_bundle_too_large",
                   "secret_reference_invalid",
+                  "provider_build_not_allowed",
                   "operation_refused",
                   "provider_protocol_violation"
                 ],
