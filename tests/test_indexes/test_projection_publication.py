@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-import cruxible_core.indexes.logical_digest as logical_digest_module
+import cruxible_core.indexes.mvcc as mvcc_module
 import cruxible_core.indexes.sqlite as projection_module
 from cruxible_client.contracts.errors import ProjectionIntegrityError
 from cruxible_core.compiler.assembler import PROJECTION_CRASH_POINTS, ProjectionAssembler
@@ -21,7 +21,6 @@ from cruxible_core.indexes.projection import (
 from cruxible_core.indexes.sqlite import (
     bind_projection,
     detect_projection_orphans,
-    physical_file_digest,
 )
 from tests.core_support._projection_support import (
     MemoryLedger,
@@ -80,13 +79,15 @@ def test_tampered_missing_and_torn_publications_refuse_serving(tmp_path: Path) -
     piece_path = manifest_path.parent / result.manifest.pieces[0].name
 
     original_piece = piece_path.read_bytes()
+    tampered = bytearray(original_piece)
+    tampered[100] ^= 0xFF
+    tampered[-1] ^= 0xFF
     os.chmod(piece_path, 0o600)
-    piece_path.write_bytes(original_piece[:-1] + bytes([original_piece[-1] ^ 1]))
-    with pytest.raises(ProjectionIntegrityError, match="digest mismatch"):
+    piece_path.write_bytes(bytes(tampered))
+    with pytest.raises(ProjectionIntegrityError):
         bind_projection(manifest_path, expected=assembler.accepted)
 
     piece_path.write_bytes(original_piece)
-    os.chmod(piece_path, 0o400)
     original_manifest = manifest_path.read_bytes()
     manifest_path.unlink()
     with pytest.raises(ProjectionIntegrityError, match="regular file"):
@@ -109,23 +110,13 @@ def test_manifest_cannot_launder_a_changed_sqlite_logical_state(tmp_path: Path) 
     connection = sqlite3.connect(piece_path)
     try:
         connection.execute(
-            "UPDATE subjects SET revision=revision+1 "
-            "WHERE identity='Subject:project.work_item/one'",
+            "UPDATE _mvcc_subjects SET revision=revision+1 "
+            "WHERE identity='Subject:project.work_item/one' AND until_gen IS NULL",
         )
         connection.commit()
     finally:
         connection.close()
-    os.chmod(piece_path, 0o400)
-    changed_piece = result.manifest.pieces[0].model_copy(
-        update={
-            "byte_length": piece_path.stat().st_size,
-            "physical_digest": physical_file_digest(piece_path).tagged,
-        }
-    )
-    forged = result.manifest.model_copy(update={"pieces": (changed_piece,)})
-    os.chmod(manifest_path, 0o600)
-    manifest_path.write_bytes(render_projection_manifest(forged))
-    os.chmod(manifest_path, 0o400)
+    projection_module.reset_projection_verification_memo()
     with pytest.raises(ProjectionIntegrityError, match="logical digest"):
         bind_projection(manifest_path, expected=assembler.accepted)
 
@@ -137,15 +128,15 @@ def test_binding_verifies_once_and_reads_do_not_rehash(monkeypatch, tmp_path: Pa
     )
     assembler, result = _publish(tmp_path, repository)
     calls = 0
-    real = logical_digest_module.verify_logical_digest
+    real = mvcc_module.compute_mvcc_table_sums
 
-    def counted(connection, expected):  # type: ignore[no-untyped-def]
+    def counted(connection, **kwargs):  # type: ignore[no-untyped-def]
         nonlocal calls
         calls += 1
-        return real(connection, expected)
+        return real(connection, **kwargs)
 
     projection_module.reset_projection_verification_memo()
-    monkeypatch.setattr(logical_digest_module, "verify_logical_digest", counted)
+    monkeypatch.setattr(mvcc_module, "compute_mvcc_table_sums", counted)
     handle = bind_projection(Path(result.manifest_path), expected=assembler.accepted)
     assert calls == 1
     assert handle.typed.envelope("Subject:project.work_item/one") == handle.typed.envelope(
@@ -163,9 +154,7 @@ def test_manifest_models_ordered_pieces_but_pb_b_never_selects_them_independentl
     )
     assembler, result = _publish(tmp_path, repository)
     first = result.manifest.pieces[0]
-    second = first.model_copy(
-        update={"ordinal": 1, "name": first.name.replace("-0000.sqlite", "-0001.sqlite")}
-    )
+    second = first.model_copy(update={"ordinal": 1})
     future_shaped = result.manifest.model_copy(update={"pieces": (first, second)})
     assert (
         ProjectionManifest.model_validate_json(future_shaped.model_dump_json()).pieces[1].ordinal
@@ -218,38 +207,6 @@ def test_bound_old_handle_survives_later_publication_without_mixed_generation(
     assert old_handle.manifest.git_oid != new_handle.manifest.git_oid
 
 
-def test_a_transiently_unopenable_descriptor_alias_is_retried(monkeypatch, tmp_path: Path) -> None:
-    """Darwin's descriptor filesystem can refuse a live alias under cross-process load.
-
-    SQLite lstat()s each component of the alias it opens and reports that
-    transient EBADF as CANTOPEN. An alias to a descriptor that is not open
-    produces the same genuine CANTOPEN; the bind retries instead of calling a
-    valid piece invalid.
-    """
-
-    repository = MemoryLedger(
-        tmp_path / "repository",
-        {"subjects/project.work_item/one.json": subject_bytes("one")},
-    )
-    assembler, result = _publish(tmp_path, repository)
-    connect = sqlite3.connect
-    refused: list[str] = []
-
-    def refuse_first_alias(database, *args, **kwargs):  # type: ignore[no-untyped-def]
-        if "/fd/" in str(database) and not refused:
-            refused.append(str(database))
-            unopened = str(database).rsplit("/", 1)[0] + "/999999?mode=ro&immutable=1"
-            return connect(unopened, *args, **kwargs)
-        return connect(database, *args, **kwargs)
-
-    monkeypatch.setattr(sqlite3, "connect", refuse_first_alias)
-    handle = bind_projection(Path(result.manifest_path), expected=assembler.accepted)
-    if not refused:
-        pytest.skip("this platform binds without a descriptor alias")
-    assert handle.typed.envelope("Subject:project.work_item/one") is not None
-    handle.close()
-
-
 def test_bound_handle_keeps_the_verified_inode_if_path_is_replaced(tmp_path: Path) -> None:
     repository = MemoryLedger(
         tmp_path / "repository",
@@ -258,13 +215,13 @@ def test_bound_handle_keeps_the_verified_inode_if_path_is_replaced(tmp_path: Pat
     assembler, result = _publish(tmp_path, repository)
     handle = bind_projection(Path(result.manifest_path), expected=assembler.accepted)
     piece_path = Path(result.manifest_path).parent / result.manifest.pieces[0].name
-    replacement = tmp_path / "replacement.sqlite"
+    replacement = tmp_path / "replacement.sqlite3"
     shutil.copyfile(piece_path, replacement)
     connection = sqlite3.connect(replacement)
     try:
         connection.execute(
-            "UPDATE subjects SET lifecycle='retired' "
-            "WHERE identity='Subject:project.work_item/one'",
+            "UPDATE _mvcc_subjects SET lifecycle='retired' "
+            "WHERE identity='Subject:project.work_item/one' AND until_gen IS NULL",
         )
         connection.commit()
     finally:

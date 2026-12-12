@@ -410,3 +410,78 @@ def test_reopen_replaces_retired_physical_projection_pointer(tmp_path: Path) -> 
     )
     with bind_current_projection(publication, expected=coordinate) as handle:
         assert handle.manifest.git_oid == bundle.oid
+
+
+def test_restart_recovers_after_cold_create_crash_before_mvcc_commit(tmp_path: Path) -> None:
+    from cruxible_core.indexes.mvcc import close_idle_mvcc_connections, mvcc_database_path
+
+    instance, base, bundle = _prepared(tmp_path)
+    publication = Path(instance.inspect().storage_directories["projections"])
+    db_path = mvcc_database_path(publication)
+    close_idle_mvcc_connections(publication)
+    db_path.unlink()
+    Path(f"{db_path}-wal").unlink(missing_ok=True)
+    Path(f"{db_path}-shm").unlink(missing_ok=True)
+    for manifest_file in publication.glob("projection-*.json"):
+        manifest_file.unlink()
+    (publication / SERVING_MANIFEST_FILE).unlink(missing_ok=True)
+
+    publisher = instance.activation_publisher()
+    projection = publisher.prebuild(bundle, base=base)
+    assert not db_path.exists()
+
+    def crash(actual: str) -> None:
+        if actual == "before:mvcc.commit":
+            raise SimulatedCrash(actual)
+
+    with pytest.raises(SimulatedCrash):
+        publisher.activate(bundle, projection, base=base, crash_hook=crash)
+
+    assert not db_path.exists()
+    assert any(orphan.kind == "missing-piece" for orphan in detect_projection_orphans(publication))
+
+    reopened = PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
+    coordinate = reopened.accepted_coordinate()
+    assert coordinate.git_oid == bundle.oid
+    assert db_path.is_file()
+    assert detect_projection_orphans(publication) == ()
+    with bind_current_projection(publication, expected=coordinate) as handle:
+        assert handle.manifest.git_oid == bundle.oid
+
+
+def test_recovery_preserves_live_ephemeral_snapshot_and_sweeps_unlocked_ephemeral_dir(
+    tmp_path: Path,
+) -> None:
+    import fcntl
+    import os
+
+    from cruxible_core.runtime.historical_projections import (
+        EPHEMERAL_DIR_PREFIX,
+        EPHEMERAL_LOCK_FILE,
+    )
+
+    instance, _owner, _reviewer = _instance(tmp_path)
+    publication = Path(instance.inspect().storage_directories["projections"])
+    live_dir = publication / f"{EPHEMERAL_DIR_PREFIX}live-reader"
+    live_dir.mkdir(mode=0o700)
+    live_lock = live_dir / EPHEMERAL_LOCK_FILE
+    live_marker = live_dir / "marker.txt"
+    live_marker.write_text("still-reading", encoding="utf-8")
+    dead_dir = publication / f"{EPHEMERAL_DIR_PREFIX}unlocked-dead"
+    dead_dir.mkdir(mode=0o700)
+    (dead_dir / EPHEMERAL_LOCK_FILE).write_bytes(b"")
+    (dead_dir / "stale.txt").write_text("stale", encoding="utf-8")
+
+    fd = os.open(live_lock, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        assert not any(
+            Path(orphan.path) in {live_dir, dead_dir}
+            for orphan in detect_projection_orphans(publication)
+        )
+        PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
+        assert live_dir.is_dir()
+        assert live_marker.read_text(encoding="utf-8") == "still-reading"
+        assert not dead_dir.exists()
+    finally:
+        os.close(fd)

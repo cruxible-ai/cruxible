@@ -83,7 +83,11 @@ def test_an_obsolete_derived_schema_refuses_and_current_coordinates_rebuild(tmp_
                 "SELECT name FROM sqlite_master WHERE type IN ('table','index')"
             )
         }
-        assert {"subject_keys", "subject_keys_by_key", "claims_by_predicate"} <= tables
+        assert {
+            "_mvcc_subject_keys",
+            "_mvcc_subject_keys_by_key",
+            "_mvcc_claims_by_predicate",
+        } <= tables
         assert projection.typed.envelope(subject.identity.qualified) is None
     rebuilt = _manifests(root)
     # Under MVCC, head persists in projection.sqlite3 while evicted historical

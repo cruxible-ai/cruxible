@@ -78,24 +78,17 @@ from cruxible_client.contracts.workspace_advertisement import (
     WorkspaceAdvertisement,
 )
 from cruxible_core.authoring.assignment_records import SubjectAssignmentRecords
-from cruxible_core.compiler.assembler import (
-    ProjectionAssembler,
-    ProjectionCrashHook,
-    _sorted_projection_tree,
-)
+from cruxible_core.compiler.assembler import ProjectionAssembler
 from cruxible_core.compiler.compiler import (
     current_compiler_coordinate,
     require_installed_compiler,
 )
 from cruxible_core.compiler.projection_artifacts import (
     ArtifactEnvelopeRow,
-    parse_projection_tree,
     registered_path_kind,
 )
-from cruxible_core.compiler.projection_delta import _LOCAL_KINDS
 from cruxible_core.compiler.projection_tree import (
     TreeReadLimits,
-    read_registered_delta,
     read_registered_tree,
 )
 from cruxible_core.curation.review_operational import ReviewOperationalStore
@@ -138,38 +131,27 @@ from cruxible_core.indexes.history.history_index import (
     VerifiedRecord,
 )
 from cruxible_core.indexes.mvcc import (
-    build_mvcc_from_piece,
     has_mvcc_database,
     remove_legacy_v1_pieces,
-    stage_mvcc_cold_successor,
-    stage_mvcc_successor,
 )
 from cruxible_core.indexes.projection import (
     AcceptedCoordinate,
     AcceptedProjectionCoordinate,
     AssemblerRequest,
-    AssemblerResult,
-    BuildInstrumentation,
     MVCCProjectionPiece,
-    ProjectionPiece,
     projection_manifest_name,
 )
 from cruxible_core.indexes.projection_retention import (
     compact_mvcc_retired_rows,
     evict_or_wait,
-    held_here,
     released_mvcc_manifests,
-    released_pieces,
     retention_lock,
 )
 from cruxible_core.indexes.proposals.proposal_note_projection import ProposalNoteIndex
 from cruxible_core.indexes.proposals.proposal_note_reader import proposal_note_snapshot
 from cruxible_core.indexes.serving import (
-    ServingManifestV2,
     ServingPointerMoved,
     bind_current_projection,
-    load_serving_manifest,
-    publish_serving_manifest,
 )
 from cruxible_core.indexes.sqlite import (
     ProjectionEvicted,
@@ -178,10 +160,8 @@ from cruxible_core.indexes.sqlite import (
     ProjectionTrustEpochAdvanced,
     bind_projection,
     load_projection_manifest,
-    projection_tree_inventory,
-    record_source_built_mvcc,
 )
-from cruxible_core.indexes.typed_sqlite import cold_claim_digest_resolver, parse_static_owners
+from cruxible_core.indexes.typed_sqlite import parse_static_owners
 from cruxible_core.ledger.activation import ActivationPublisher, ActivationResult
 from cruxible_core.ledger.bootstrap import (
     VerifiedGenesis,
@@ -271,282 +251,6 @@ DEFAULT_GIT_OBJECT_FORMAT: GitObjectFormat = "sha1"
 
 def _resolved(path: Path) -> Path:
     return path.expanduser().resolve(strict=False)
-
-
-def _ensure_mvcc_projection(
-    directory: Path,
-    recovered: RecoveredInstanceState,
-) -> RecoveredInstanceState:
-    """Ensure ``directory`` serves from the single WAL temporal MVCC database."""
-    if is_previewing() or recovered.projection is None:
-        return recovered
-    pub_dir = directory.resolve(strict=True)
-    head_manifest = recovered.projection.manifest
-    head_piece = head_manifest.pieces[0] if head_manifest.pieces else None
-    if (
-        isinstance(head_piece, MVCCProjectionPiece)
-        and head_piece.stage_digest is None
-        and has_mvcc_database(pub_dir)
-    ):
-        try:
-            serving = load_serving_manifest(pub_dir)
-        except ProjectionIntegrityError:
-            serving = None
-        if isinstance(serving, ServingManifestV2) and serving.mvcc_gen == head_piece.mvcc_gen:
-            return recovered
-    if not isinstance(head_piece, ProjectionPiece):
-        return recovered
-    piece_path = pub_dir / head_piece.name
-    if not piece_path.is_file():
-        return recovered
-    with retention_lock(pub_dir):
-        mvcc_manifest, mvcc_manifest_path = build_mvcc_from_piece(
-            pub_dir,
-            piece_path=piece_path,
-            manifest=head_manifest,
-            sequence=recovered.head.sequence,
-        )
-        for entry in pub_dir.iterdir():
-            if (
-                entry.name.startswith("projection-")
-                and entry.name.endswith(".json")
-                and entry.name != mvcc_manifest_path.name
-                and entry.is_file()
-                and not entry.is_symlink()
-            ):
-                entry.unlink(missing_ok=True)
-        remove_legacy_v1_pieces(pub_dir)
-        stamp = record_source_built_mvcc(
-            pub_dir, accepted=recovered.coordinate, manifest=mvcc_manifest
-        )
-        mvcc_result = recovered.projection.model_copy(
-            update={
-                "manifest_path": str(mvcc_manifest_path),
-                "manifest": mvcc_manifest,
-                "logical_digest": mvcc_manifest.logical_digest,
-                "row_counts": mvcc_manifest.row_counts,
-                "source_authentication_stamp": stamp,
-            }
-        )
-        publish_serving_manifest(pub_dir, mvcc_result)
-    return RecoveredInstanceState(
-        genesis=recovered.genesis,
-        head=recovered.head,
-        history=recovered.history,
-        coordinate=recovered.coordinate,
-        projection=mvcc_result,
-    )
-
-
-class _MVCCActivationPublisher(ActivationPublisher):
-    """ActivationPublisher staging O(delta) successors against ``projection.sqlite3``."""
-
-    def prebuild(
-        self,
-        bundle: VerifiedGenerationBundle,
-        *,
-        base: AcceptedProjectionCoordinate,
-        crash_hook: ProjectionCrashHook | None = None,
-    ) -> AssemblerResult:
-        if not has_mvcc_database(self.publication_directory):
-            return super().prebuild(bundle, base=base, crash_hook=crash_hook)
-        coordinate = bundle.projection_coordinate(base=base)
-        accepted_coordinates = dict(self.accepted_coordinates_by_sequence)
-        accepted_coordinates.setdefault(
-            bundle.record.sequence - 1,
-            AcceptedCoordinate(
-                git_oid=base.git_oid,
-                semantic_root=base.semantic_root,
-                generation_root=base.generation_root,
-                compiler_digest=base.compiler.rule_digest,
-            ),
-        )
-        accepted_coordinates[bundle.record.sequence] = AcceptedCoordinate(
-            git_oid=coordinate.git_oid,
-            semantic_root=coordinate.semantic_root,
-            generation_root=coordinate.generation_root,
-            compiler_digest=coordinate.compiler.rule_digest,
-        )
-        assembler = ProjectionAssembler(
-            self.ledger,
-            accepted=coordinate,
-            publication_directory=self.publication_directory,
-            bodies=self.bodies,
-            accepted_coordinates_by_sequence=accepted_coordinates,
-            resolve_claim_digest=self.resolve_claim_digest,
-        )
-        request = assembler.request(
-            output_staging_directory=self.publication_directory
-            / f".stage-mvcc-req-{secrets.token_hex(8)}"
-        )
-        assembler._verify_request(request)
-        timings: dict[str, int] = {
-            "git_traversal": 0,
-            "parse_normalize": 0,
-            "sort": 0,
-            "sqlite_load": 0,
-            "logical_export_digest": 0,
-            "fsync": 0,
-            "publication": 0,
-        }
-
-        if (
-            self.member_history is not None
-            and coordinate.compiler == base.compiler
-            and isinstance(bundle.record, ChangeSetRecord)
-            and all(member.artifact_kind in _LOCAL_KINDS for member in bundle.record.members)
-            and isinstance(self.ledger, GitLedger)
-        ):
-            parent_request = AssemblerRequest(
-                instance_id=base.instance_id,
-                repository_path=base.repository_path,
-                git_object_format=base.git_object_format,
-                git_oid=base.git_oid,
-                semantic_root=base.semantic_root,
-                generation_root=base.generation_root,
-                compiler_digest=base.compiler.rule_digest,
-                schema_version=base.compiler.schema_version,
-                output_staging_directory=str(self.publication_directory / ".parent"),
-                limits=request.limits,
-            )
-            parent_manifest = self.publication_directory / projection_manifest_name(parent_request)
-            if parent_manifest.is_file():
-                members = frozenset(member.path for member in bundle.record.members)
-                with bind_projection(parent_manifest, expected=base) as parent:
-                    parent.require_source_authentication(repository=self.ledger)
-                    t0 = time.perf_counter_ns()
-                    changes = self.ledger.changed_entries(base.git_oid, request.git_oid)
-                    changed = {change.path for change in changes}
-                    extra = {p for p in changed - members if not is_candidate_card_path(p)}
-                    if extra != {bundle.record_path}:
-                        raise ProjectionIntegrityError(
-                            "Git successor differs outside its changeset"
-                        )
-                    blobs, inventory = read_registered_delta(
-                        self.ledger,
-                        changes,
-                        base_oid=base.git_oid,
-                        head_oid=request.git_oid,
-                        parent_inventory=projection_tree_inventory(parent),
-                        limits=request.limits,
-                        include_paths=members | {bundle.record_path},
-                    )
-                    inputs = {blob.path: blob.content for blob in blobs}
-                    if bundle.record_path not in inputs:
-                        raise ProjectionIntegrityError("verified successor changeset is absent")
-                    timings["git_traversal"] += time.perf_counter_ns() - t0
-                prior = self.member_history(tuple(sorted(members)))
-                if any(record.sequence >= bundle.record.sequence for _path, record in prior):
-                    raise ProjectionIntegrityError(
-                        "derived-index member history is not before the delta"
-                    )
-                records = (*prior, (bundle.record_path, bundle.record))
-                t1 = time.perf_counter_ns()
-                parsed = parse_projection_tree(
-                    {p: body for p, body in inputs.items() if p in members},
-                    bodies=self.bodies,
-                    coordinate=request,
-                    accepted_coordinates_by_sequence=accepted_coordinates,
-                    selected_member_history=records,
-                    carry_members=True,
-                )
-                timings["parse_normalize"] += time.perf_counter_ns() - t1
-                envelope_by_path = {row.path: row for row in parsed.envelopes}
-                for member in bundle.record.members:
-                    row = envelope_by_path.get(member.path)
-                    if row is not None and row.artifact_digest != getattr(
-                        member, "candidate_artifact_digest", None
-                    ):
-                        raise ProjectionIntegrityError(
-                            "compiled delta member differs from its changeset"
-                        )
-                t2 = time.perf_counter_ns()
-                staged_out = stage_mvcc_successor(
-                    self.publication_directory,
-                    base=base,
-                    request=request,
-                    parsed=parsed,
-                    changed_paths=members,
-                    sources=inputs,
-                    inventory=inventory,
-                    sequence=bundle.record.sequence,
-                    bodies=self.bodies,
-                    resolve_digest=self.resolve_claim_digest,
-                    crash_hook=crash_hook,
-                )
-                timings["sqlite_load"] += time.perf_counter_ns() - t2
-                if staged_out is not None:
-                    manifest, manifest_path, staged = staged_out
-                    return AssemblerResult(
-                        manifest_path=str(manifest_path),
-                        manifest=manifest,
-                        git_oid=manifest.git_oid,
-                        semantic_root=manifest.semantic_root,
-                        generation_root=manifest.generation_root,
-                        logical_digest=manifest.logical_digest,
-                        row_counts=manifest.row_counts,
-                        instrumentation=BuildInstrumentation(
-                            phase_nanoseconds=timings,
-                            high_water_memory_bytes=None,
-                        ),
-                    ).with_mvcc_staged_delta(staged)
-
-        t0 = time.perf_counter_ns()
-        tree_blobs = read_registered_tree(
-            self.ledger,
-            request.git_oid,
-            limits=request.limits,
-        )
-        blob_map = {blob.path: blob.content for blob in tree_blobs}
-        timings["git_traversal"] += time.perf_counter_ns() - t0
-        t1 = time.perf_counter_ns()
-        parsed_full = parse_projection_tree(
-            blob_map,
-            bodies=self.bodies,
-            coordinate=request,
-            accepted_coordinates_by_sequence=accepted_coordinates,
-        )
-        timings["parse_normalize"] += time.perf_counter_ns() - t1
-        t_sort = time.perf_counter_ns()
-        parsed_full = _sorted_projection_tree(parsed_full)
-        timings["sort"] += time.perf_counter_ns() - t_sort
-        resolver = self.resolve_claim_digest
-        if resolver is None:
-            resolver = cold_claim_digest_resolver(
-                blob_map,
-                repository=self.ledger,
-                head_oid=request.git_oid,
-                coordinates=accepted_coordinates,
-            )
-        t2 = time.perf_counter_ns()
-        cold_out = stage_mvcc_cold_successor(
-            self.publication_directory,
-            request=request,
-            parsed=parsed_full,
-            sources=blob_map,
-            repository=self.ledger,
-            sequence=bundle.record.sequence,
-            bodies=self.bodies,
-            resolve_digest=resolver,
-            crash_hook=crash_hook,
-        )
-        timings["sqlite_load"] += time.perf_counter_ns() - t2
-        if cold_out is not None:
-            manifest, manifest_path, staged = cold_out
-            return AssemblerResult(
-                manifest_path=str(manifest_path),
-                manifest=manifest,
-                git_oid=manifest.git_oid,
-                semantic_root=manifest.semantic_root,
-                generation_root=manifest.generation_root,
-                logical_digest=manifest.logical_digest,
-                row_counts=manifest.row_counts,
-                instrumentation=BuildInstrumentation(
-                    phase_nanoseconds=timings,
-                    high_water_memory_bytes=None,
-                ),
-            ).with_mvcc_staged_delta(staged)
-        return super().prebuild(bundle, base=base, crash_hook=crash_hook)
 
 
 def _is_within(candidate: Path, root: Path) -> bool:
@@ -1525,7 +1229,8 @@ class PlaybillInstance:
                 raise SigningKeyError(
                     "daemon private key does not match the active daemon principal"
                 )
-        recovered = _ensure_mvcc_projection(paths["projections"], recovered)
+        if not is_previewing():
+            remove_legacy_v1_pieces(paths["projections"])
         instance = cls(
             managed_root,
             descriptor,
@@ -3723,56 +3428,21 @@ class PlaybillInstance:
                 raise ProjectionEvicted("historical projection was evicted; rebuild skipped")
             # Only replay-proven coordinates reach this point. Rebuild a missing
             # historical projection (never built, or evicted past retention)
-            # under its own compiler, without changing serving or rewriting the
-            # accepted record/receipt. Under MVCC, delegate to the bounded
-            # historical projection coordinator without mutating projection.sqlite3.
-            if has_mvcc_database(directory):
-                with self._state_lock:
-                    history_generations = len(self._recovered.history)
-                handle = self.historical_projections.bind_historical_projection(
-                    directory=directory,
-                    coordinate=verified,
-                    ledger=self._ledger,
-                    bodies=self._disk_body_store(),
-                    accepted_coordinates_by_sequence=self._accepted_coordinates_by_sequence,
-                    history_reader_factory=lambda at_coord: self.accepted_history_reader(
-                        at=at_coord
-                    ),
-                    history_generations=history_generations,
-                )
-                return self._projection_sources(handle)
-            rebuilt = False
-            with retention_lock(directory):
-                if not manifest_path.exists():
-                    assembler = ProjectionAssembler(
-                        self._ledger,
-                        accepted=verified,
-                        publication_directory=directory,
-                        bodies=self._disk_body_store(),
-                        accepted_coordinates_by_sequence=self._accepted_coordinates_by_sequence(),
-                    )
-                    request = assembler.request(
-                        output_staging_directory=directory
-                        / f".stage-historical-bind-{secrets.token_hex(12)}"
-                    )
-                    assembler.assemble(request)
-                    rebuilt = True
-                handle = bind_projection(manifest_path, expected=verified)
-            if rebuilt:
-                self._rebuilt_on_miss(verified, manifest_path)
+            # under its own compiler via the bounded historical projection
+            # coordinator without mutating projection.sqlite3 or serving.
+            with self._state_lock:
+                history_generations = len(self._recovered.history)
+            handle = self.historical_projections.bind_historical_projection(
+                directory=directory,
+                coordinate=verified,
+                ledger=self._ledger,
+                bodies=self._disk_body_store(),
+                accepted_coordinates_by_sequence=self._accepted_coordinates_by_sequence,
+                history_reader_factory=lambda at_coord: self.accepted_history_reader(at=at_coord),
+                history_generations=history_generations,
+            )
             return self._projection_sources(handle)
         raise ProjectionEvicted("projection was evicted on every bind attempt")
-
-    def _rebuilt_on_miss(
-        self, coordinate: AcceptedProjectionCoordinate, manifest_path: Path
-    ) -> None:
-        """A piece rebuilt on a miss is held by its new handle: evict it once that is released."""
-
-        with self.accepted_history_reader() as history:
-            location = history.generation_for_oid(coordinate.git_oid)
-        if location is not None:
-            with held_here(manifest_path, location.sequence):
-                pass
 
     @staticmethod
     def _manifest_name_for_coordinate(
@@ -3854,8 +3524,6 @@ class PlaybillInstance:
                     )
                     for sequence in range(max(self._evicted_through + 1, 0), cutoff + 1)
                 }
-            for name, sequence in released_pieces(directory, through=cutoff).items():
-                candidates.setdefault(name, sequence)
             for name, sequence in released_mvcc_manifests(directory, through=cutoff).items():
                 candidates.setdefault(name, sequence)
             retried_elsewhere: set[str] = set()
@@ -4039,7 +3707,8 @@ class PlaybillInstance:
             query_facts_builder=self._accepted_query_facts,
             checkpoint_directory=self._checkpoint_directory(self.root),
         )
-        self._recovered = _ensure_mvcc_projection(paths["projections"], self._recovered)
+        if not is_previewing():
+            remove_legacy_v1_pieces(paths["projections"])
         head_daemon = self._recovered.head.principals.require_active("daemon")
         if not is_previewing() and has_staged_daemon_key(
             paths["credentials"], head_daemon.public_key
@@ -4086,7 +3755,7 @@ class PlaybillInstance:
         """Bind PB-D activation to this instance's projection and body stores."""
 
         paths = self._validated_paths(self.root, self.descriptor.storage)
-        return _MVCCActivationPublisher(
+        return ActivationPublisher(
             self._ledger,
             publication_directory=paths["projections"],
             bodies=self.body_store(),

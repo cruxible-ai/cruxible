@@ -85,18 +85,18 @@ def test_standalone_cold_preserves_historical_consumed_input_resolution(tmp_path
 
 
 def test_successor_matches_every_cold_row_across_create_revise_and_retire(tmp_path, monkeypatch):
-    from cruxible_core.runtime import instance as instance_module
+    from cruxible_core.ledger import activation as activation_module
 
     instance, owner = initialize_local(tmp_path)
     _seed_claim_surface(instance, owner)
     coordinator = _coordinator(instance)
     actor = AuthenticatedActor(actor_id="owner")
-    prebuild = instance_module._MVCCActivationPublisher.prebuild
-    stage = instance_module.stage_mvcc_successor
+    prebuild = activation_module.ActivationPublisher.prebuild
+    stage = activation_module.stage_mvcc_successor
     seen = []
     staged_count = [0]
     compiled_paths = []
-    parse = instance_module.parse_projection_tree
+    parse = activation_module.parse_projection_tree
 
     def bounded_parse(blobs, **kwargs):
         compiled_paths.append(set(blobs))
@@ -128,9 +128,9 @@ def test_successor_matches_every_cold_row_across_create_revise_and_retire(tmp_pa
         seen.append(result)
         return result
 
-    monkeypatch.setattr(instance_module, "parse_projection_tree", bounded_parse)
-    monkeypatch.setattr(instance_module, "stage_mvcc_successor", counted_stage)
-    monkeypatch.setattr(instance_module._MVCCActivationPublisher, "prebuild", checked_prebuild)
+    monkeypatch.setattr(activation_module, "parse_projection_tree", bounded_parse)
+    monkeypatch.setattr(activation_module, "stage_mvcc_successor", counted_stage)
+    monkeypatch.setattr(activation_module.ActivationPublisher, "prebuild", checked_prebuild)
 
     def assert_matches_cold(label):
         coord = instance.accepted_coordinate()
@@ -182,19 +182,19 @@ def test_successor_matches_every_cold_row_across_create_revise_and_retire(tmp_pa
 
 
 def test_delta_rejects_wrong_successor_before_consuming_artifacts(tmp_path, monkeypatch):
-    from cruxible_core.runtime import instance as instance_module
+    from cruxible_core.ledger import activation as activation_module
 
     instance, owner = initialize_local(tmp_path)
     _seed_claim_surface(instance, owner)
     coordinator = _coordinator(instance)
     actor = AuthenticatedActor(actor_id="owner")
-    prebuild = instance_module._MVCCActivationPublisher.prebuild
+    prebuild = activation_module.ActivationPublisher.prebuild
 
     def wrong(self, bundle, *, base, crash_hook=None):
         bad_base = base.model_copy(update={"git_oid": "0" * 40})
         return prebuild(self, bundle, base=bad_base, crash_hook=crash_hook)
 
-    monkeypatch.setattr(instance_module._MVCCActivationPublisher, "prebuild", wrong)
+    monkeypatch.setattr(activation_module.ActivationPublisher, "prebuild", wrong)
     before = instance.accepted_coordinate()
     intent = coordinator.create(
         actor=actor, payload=_change_set(_claim()), canonical_timestamp=TIMESTAMP
@@ -209,7 +209,7 @@ def test_delta_rejects_wrong_successor_before_consuming_artifacts(tmp_path, monk
 @pytest.mark.parametrize("parent_state", ["missing", "corrupt"])
 def test_parent_recovery_or_refusal_preserves_authority(tmp_path, monkeypatch, parent_state):
     from cruxible_core.indexes.projection import AssemblerRequest, projection_manifest_name
-    from cruxible_core.runtime import instance as instance_module
+    from cruxible_core.ledger import activation as activation_module
 
     instance, owner = initialize_local(tmp_path)
     _seed_claim_surface(instance, owner)
@@ -221,9 +221,9 @@ def test_parent_recovery_or_refusal_preserves_authority(tmp_path, monkeypatch, p
         canonical_timestamp=TIMESTAMP,
     ).intent
     _accept(instance, owner, coordinator, existing.intent_id, actor)
-    prebuild = instance_module._MVCCActivationPublisher.prebuild
-    stage_inc = instance_module.stage_mvcc_successor
-    stage_cold = instance_module.stage_mvcc_cold_successor
+    prebuild = activation_module.ActivationPublisher.prebuild
+    stage_inc = activation_module.stage_mvcc_successor
+    stage_cold = activation_module.stage_mvcc_cold_successor
     outcomes = []
 
     def tracked_inc(*args, **kwargs):
@@ -256,9 +256,9 @@ def test_parent_recovery_or_refusal_preserves_authority(tmp_path, monkeypatch, p
             manifest.write_bytes(b"corrupt")
         return prebuild(self, bundle, base=base, crash_hook=crash_hook)
 
-    monkeypatch.setattr(instance_module, "stage_mvcc_successor", tracked_inc)
-    monkeypatch.setattr(instance_module, "stage_mvcc_cold_successor", tracked_cold)
-    monkeypatch.setattr(instance_module._MVCCActivationPublisher, "prebuild", damaged)
+    monkeypatch.setattr(activation_module, "stage_mvcc_successor", tracked_inc)
+    monkeypatch.setattr(activation_module, "stage_mvcc_cold_successor", tracked_cold)
+    monkeypatch.setattr(activation_module.ActivationPublisher, "prebuild", damaged)
     before = instance.accepted_coordinate()
     intent = coordinator.create(
         actor=actor, payload=_change_set(_claim()), canonical_timestamp=TIMESTAMP

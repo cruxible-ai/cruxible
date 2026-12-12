@@ -84,9 +84,11 @@ def test_a_record_that_appears_while_the_process_runs_is_not_honored(
     playbill_projection.reset_projection_verification_memo()
     assert playbill_projection._trusted_stamps(stamps.parent) == []
     # ... is later handed one, as a replacement written beside the piece would be.
+    from cruxible_core.indexes.mvcc import reset_mvcc_verification_memo
+
     stamps.write_bytes(recorded)
     calls = _count_authentications(monkeypatch)
-    playbill_projection._VERIFIED_PIECES.clear()
+    reset_mvcc_verification_memo()
     with instance.bind_accepted_projection(coordinate):
         pass
     assert calls == [1]
@@ -163,7 +165,11 @@ def test_a_piece_replaced_after_startup_is_authenticated_before_it_is_served(
     (directory / SERVING_MANIFEST_FILE).write_bytes(render_serving_manifest(serving))
     (directory / playbill_projection.SOURCE_AUTHENTICATION_STAMPS).write_text(
         json.dumps(
-            [playbill_projection._authentication_stamp(live.accepted_coordinate(), replaced)]
+            [
+                playbill_projection._authentication_stamp(
+                    live.accepted_coordinate(), replaced, directory=directory
+                )
+            ]
         )
     )
 

@@ -31,8 +31,9 @@ state root, which the scale guard's tracing does not see), plus four of this
 file's, each counted on the measuring thread inside the window:
 
 - ``realpaths``: calls of ``os.path.realpath``;
-- ``piece_bytes_hashed``: bytes of whole projection pieces hashed
-  (``physical_file_digest`` at build, the descriptor digest at a cold bind);
+- ``mvcc_full_table_scans``: calls to ``mvcc.compute_mvcc_table_sums`` or
+  ``typed_sqlite.compute_table_sums`` (full-table logical recomputation or
+  cold-rebuild fallback on an incremental route);
 - ``git_listed_names``: names ledger directory listings returned
   (``GitLedger.tree_child_names``);
 - ``persistent_sets``: ``PersistentMap.set`` calls.
@@ -74,9 +75,9 @@ from cruxible_client.contracts.procedures.line_specs import (
     line_spec_path,
     render_line_spec,
 )
-from cruxible_core.compiler import assembler
 from cruxible_core.governance.keys import generate_client_principal_key
-from cruxible_core.indexes import sqlite as projection_sqlite
+from cruxible_core.indexes import mvcc as projection_mvcc
+from cruxible_core.indexes import typed_sqlite as projection_typed_sqlite
 from cruxible_core.ledger.git import GitLedger
 from cruxible_core.procedures.reference_binding import authored_procedure
 from cruxible_core.runtime import playbill_api
@@ -105,7 +106,7 @@ LINE = "cost-propose"
 CREATE = "cost-create"
 
 _DESCRIPTOR_ALIASES = ("/dev/fd", "/proc/self/fd")
-EXTRA = ("realpaths", "piece_bytes_hashed", "git_listed_names", "persistent_sets")
+EXTRA = ("realpaths", "mvcc_full_table_scans", "git_listed_names", "persistent_sets")
 ALL = (*COUNTERS, *EXTRA)
 RATIO = 1.5
 SLACK = {
@@ -121,7 +122,7 @@ SLACK = {
     "cas_body_reads": 2,
     "git_blob_reads": 4,
     "realpaths": 4,
-    "piece_bytes_hashed": 0,
+    "mvcc_full_table_scans": 0,
     "git_listed_names": 64,
     "persistent_sets": 256,
 }
@@ -263,28 +264,25 @@ def _extra_counters() -> Iterator[None]:
 
         patch.setattr(os.path, "realpath", counted_realpath)
 
-        physical = projection_sqlite.physical_file_digest
+        compute_sums = projection_mvcc.compute_mvcc_table_sums
+        compute_logical_sums = projection_typed_sqlite.compute_table_sums
 
-        def counted_physical(path: Path) -> Any:
+        def counted_mvcc_scan(*args: Any, **kwargs: Any) -> Any:
             window = _measuring()
             if window is not None:
-                window.counts["piece_bytes_hashed"] += path.stat().st_size
-                _caller("piece_bytes_hashed")
-            return physical(path)
+                window.counts["mvcc_full_table_scans"] += 1
+                _caller("mvcc_full_table_scans")
+            return compute_sums(*args, **kwargs)
 
-        patch.setattr(projection_sqlite, "physical_file_digest", counted_physical)
-        patch.setattr(assembler, "physical_file_digest", counted_physical)
-
-        descriptor_digest = projection_sqlite._descriptor_digest  # noqa: SLF001
-
-        def counted_descriptor(descriptor: int) -> str:
+        def counted_logical_scan(*args: Any, **kwargs: Any) -> Any:
             window = _measuring()
             if window is not None:
-                window.counts["piece_bytes_hashed"] += os.fstat(descriptor).st_size
-                _caller("piece_bytes_hashed")
-            return descriptor_digest(descriptor)
+                window.counts["mvcc_full_table_scans"] += 1
+                _caller("mvcc_full_table_scans")
+            return compute_logical_sums(*args, **kwargs)
 
-        patch.setattr(projection_sqlite, "_descriptor_digest", counted_descriptor)
+        patch.setattr(projection_mvcc, "compute_mvcc_table_sums", counted_mvcc_scan)
+        patch.setattr(projection_typed_sqlite, "compute_table_sums", counted_logical_scan)
 
         child_names = GitLedger.tree_child_names
 
@@ -369,8 +367,7 @@ ROUTES: dict[str, Callable[[World], object]] = {
 }
 
 #: route -> counter -> why it still grows (file:line): each is a strict xfail.
-# All four piece_bytes_hashed xfails passed once MVCC replaced per-generation
-# whole-piece hashing with incremental WAL commits and logical accumulators.
+# All routes use incremental MVCC WAL commits and accumulators (zero full-table scans).
 GROWS: dict[str, dict[str, str]] = {}
 
 
@@ -533,6 +530,7 @@ CEILINGS: dict[str, dict[str, int]] = {
 # ``cards/claims`` shards on a run where a random Claim ID opened a new shard, and
 # a flat directory such as ``cards/subjects/<kind>`` grows with the instance.
 for _route in ROUTES:
+    CEILINGS.setdefault(_route, {})["mvcc_full_table_scans"] = 0
     if _route != "tick.facts":
         CEILINGS.setdefault(_route, {})["git_listed_names"] = 0
 assert all(set(counters) <= set(ALL) for counters in CEILINGS.values())

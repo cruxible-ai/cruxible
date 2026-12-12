@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
-from typing import Annotated, Any, Final, Literal, Protocol, cast
+from typing import Any, Final, Literal, Protocol, cast
 
 from pydantic import Field, PrivateAttr, field_validator, model_validator
 
@@ -88,7 +87,6 @@ def verify_provisional_tree(
 # The typed projection's SQLite storage format. Any schema change moves it, so
 # an existing projection of another version rebuilds from authority once.
 PROJECTION_STORAGE_SCHEMA_VERSION: Final = 50
-_PIECE_RE = re.compile(r"^piece-[0-9a-f]{64}-[0-9]{4}\.sqlite$")
 
 
 class AssemblerRequest(_StrictProjectionModel):
@@ -146,26 +144,6 @@ class AssemblerRequest(_StrictProjectionModel):
         return self
 
 
-class ProjectionPiece(_StrictProjectionModel):
-    ordinal: int = Field(ge=0)
-    name: str
-    format: Literal["sqlite-v3"] = "sqlite-v3"
-    byte_length: int = Field(ge=1)
-    physical_digest: str
-
-    @field_validator("name")
-    @classmethod
-    def _name(cls, value: str) -> str:
-        if not _PIECE_RE.fullmatch(value):
-            raise ValueError("projection piece name is not canonical")
-        return value
-
-    @field_validator("physical_digest")
-    @classmethod
-    def _physical_digest(cls, value: str) -> str:
-        return _tagged_sha256(value, label="physical_digest")
-
-
 class MVCCProjectionPiece(_StrictProjectionModel):
     """Binding to one accepted generation inside the shared WAL MVCC database."""
 
@@ -184,12 +162,6 @@ class MVCCProjectionPiece(_StrictProjectionModel):
         return _tagged_sha256(value, label="stage_digest")
 
 
-AnyProjectionPiece = Annotated[
-    ProjectionPiece | MVCCProjectionPiece,
-    Field(discriminator="format"),
-]
-
-
 class ProjectionManifest(_StrictProjectionModel):
     """Atomic serving contract. It is a binding record, never ledger authority."""
 
@@ -203,7 +175,7 @@ class ProjectionManifest(_StrictProjectionModel):
     generation_root: str
     compiler_digest: str
     schema_version: Literal[1] = 1
-    pieces: tuple[AnyProjectionPiece, ...]
+    pieces: tuple[MVCCProjectionPiece, ...]
     logical_digest: str
     row_counts: dict[str, int]
 
@@ -372,10 +344,6 @@ def projection_manifest_name(request: AssemblerRequest | ProjectionManifest) -> 
     return f"projection-{projection_coordinate_key(request)}.json"
 
 
-def projection_piece_name(request: AssemblerRequest, ordinal: int = 0) -> str:
-    return f"piece-{projection_coordinate_key(request)}-{ordinal:04d}.sqlite"
-
-
 def render_projection_manifest(manifest: ProjectionManifest) -> bytes:
     return canonical_bytes(manifest.model_dump(mode="json")) + b"\n"
 
@@ -398,7 +366,6 @@ __all__ = [
     "AcceptedCoordinate",
     "AcceptedProjectionCoordinate",
     "CandidateGenerationProjectionCoordinate",
-    "AnyProjectionPiece",
     "AssemblerRequest",
     "AssemblerResult",
     "BuildInstrumentation",
@@ -406,11 +373,9 @@ __all__ = [
     "ProjectionBuildInputGuard",
     "ProjectionManifest",
     "ProjectionOrphan",
-    "ProjectionPiece",
     "ProvisionalProjectionCoordinate",
     "verify_provisional_tree",
     "projection_coordinate_key",
     "projection_manifest_name",
-    "projection_piece_name",
     "render_projection_manifest",
 ]

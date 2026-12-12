@@ -23,7 +23,6 @@ from cruxible_client.contracts.errors import ProjectionIntegrityError, Projectio
 from cruxible_client.contracts.types import CompilerCoordinate, GitObjectFormat
 from cruxible_core.indexes.mvcc import (
     commit_mvcc_delta,
-    is_mvcc_manifest,
     load_staged_mvcc_delta,
     mvcc_stage_dir_for_manifest,
 )
@@ -31,7 +30,6 @@ from cruxible_core.indexes.projection import (
     PROJECTION_STORAGE_SCHEMA_VERSION,
     AcceptedProjectionCoordinate,
     AssemblerResult,
-    MVCCProjectionPiece,
     ProjectionManifest,
     projection_manifest_name,
 )
@@ -62,71 +60,6 @@ class ServingPointerMoved(ProjectionIntegrityError):
 
 class ServingCrashHook(Protocol):
     def __call__(self, checkpoint: str) -> None: ...
-
-
-class ServingManifest(BaseModel):
-    """The only local admission pointer; immutable builds alone are not visible."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    tag: Literal["playbill-serving-manifest-v1"] = "playbill-serving-manifest-v1"
-    instance_id: str
-    git_object_format: GitObjectFormat
-    git_oid: str
-    semantic_root: str
-    generation_root: str
-    compiler_digest: str
-    schema_version: int
-    projection_manifest_name: str
-    projection_manifest_digest: str
-    logical_digest: str
-
-    @field_validator("git_oid")
-    @classmethod
-    def _git_oid(cls, value: str) -> str:
-        if not _OID_RE.fullmatch(value):
-            raise ValueError("serving Git OID is malformed")
-        return value
-
-    @field_validator("semantic_root")
-    @classmethod
-    def _semantic_root(cls, value: str) -> str:
-        SemanticRoot.from_tagged(value)
-        return value
-
-    @field_validator("generation_root")
-    @classmethod
-    def _generation_root(cls, value: str) -> str:
-        GenerationRoot.from_tagged(value)
-        return value
-
-    @field_validator("compiler_digest", "projection_manifest_digest")
-    @classmethod
-    def _sha256(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
-
-    @field_validator("logical_digest")
-    @classmethod
-    def _logical_digest(cls, value: str) -> str:
-        LogicalDigest.from_tagged(value)
-        return value
-
-    @field_validator("projection_manifest_name")
-    @classmethod
-    def _projection_manifest_name(cls, value: str) -> str:
-        if not _MANIFEST_RE.fullmatch(value):
-            raise ValueError("serving projection manifest name is malformed")
-        return value
-
-    @model_validator(mode="after")
-    def _oid_format(self) -> "ServingManifest":
-        expected = 40 if self.git_object_format == "sha1" else 64
-        if len(self.git_oid) != expected:
-            raise ValueError("serving Git OID differs from object format")
-        if self.schema_version != 1:
-            raise ValueError("serving projection schema version is unsupported")
-        return self
 
 
 class ServingManifestV2(BaseModel):
@@ -199,39 +132,21 @@ class ServingManifestV2(BaseModel):
         return self
 
 
-AnyServingManifest = ServingManifest | ServingManifestV2
-
-
 def _file_digest(path: Path) -> str:
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     return f"sha256:{digest}"
 
 
-def render_serving_manifest(manifest: AnyServingManifest) -> bytes:
+def render_serving_manifest(manifest: ServingManifestV2) -> bytes:
     return canonical_bytes(manifest.model_dump(mode="json")) + b"\n"
 
 
-def serving_manifest_for(result: AssemblerResult) -> AnyServingManifest:
+def serving_manifest_for(result: AssemblerResult) -> ServingManifestV2:
     manifest_path = Path(result.manifest_path)
     if manifest_path.name != projection_manifest_name(result.manifest):
         raise ProjectionPublicationError("projection result manifest path is inconsistent")
     piece = result.manifest.pieces[0]
-    if isinstance(piece, MVCCProjectionPiece):
-        return ServingManifestV2(
-            instance_id=result.manifest.instance_id,
-            git_object_format=result.manifest.git_object_format,
-            git_oid=result.manifest.git_oid,
-            semantic_root=result.manifest.semantic_root,
-            generation_root=result.manifest.generation_root,
-            compiler_digest=result.manifest.compiler_digest,
-            schema_version=result.manifest.schema_version,
-            storage_schema_version=result.manifest.storage_schema_version,
-            mvcc_gen=piece.mvcc_gen,
-            projection_manifest_name=manifest_path.name,
-            projection_manifest_digest=_file_digest(manifest_path),
-            logical_digest=result.manifest.logical_digest,
-        )
-    return ServingManifest(
+    return ServingManifestV2(
         instance_id=result.manifest.instance_id,
         git_object_format=result.manifest.git_object_format,
         git_oid=result.manifest.git_oid,
@@ -239,6 +154,8 @@ def serving_manifest_for(result: AssemblerResult) -> AnyServingManifest:
         generation_root=result.manifest.generation_root,
         compiler_digest=result.manifest.compiler_digest,
         schema_version=result.manifest.schema_version,
+        storage_schema_version=result.manifest.storage_schema_version,
+        mvcc_gen=piece.mvcc_gen,
         projection_manifest_name=manifest_path.name,
         projection_manifest_digest=_file_digest(manifest_path),
         logical_digest=result.manifest.logical_digest,
@@ -250,7 +167,7 @@ def publish_serving_manifest(
     result: AssemblerResult,
     *,
     crash_hook: ServingCrashHook | None = None,
-) -> AnyServingManifest:
+) -> ServingManifestV2:
     """Atomically make one prebuilt projection visible to future admissions."""
 
     refuse_write_while_previewing("projection serving manifest")
@@ -259,7 +176,7 @@ def publish_serving_manifest(
         crash_hook("before:serving.publication")
     built_stamp = result.source_authentication_stamp
     first_piece = result.manifest.pieces[0]
-    if isinstance(first_piece, MVCCProjectionPiece) and first_piece.stage_digest is not None:
+    if first_piece.stage_digest is not None:
         staged_path = Path(result.manifest_path)
         delta = result.mvcc_staged_delta
         if delta is None:
@@ -285,7 +202,10 @@ def publish_serving_manifest(
             compiler=CompilerCoordinate(rule_digest=sealed_manifest.compiler_digest),
         )
         built_stamp = record_source_built_mvcc(
-            directory, accepted=accepted_coord, manifest=sealed_manifest
+            directory,
+            accepted=accepted_coord,
+            manifest=sealed_manifest,
+            inventory=(delta.file_count, delta.byte_total),
         )
         result = result.model_copy(
             update={"manifest": sealed_manifest, "manifest_path": str(final_manifest_path)}
@@ -316,7 +236,7 @@ def publish_serving_manifest(
     return manifest
 
 
-def load_serving_manifest(publication_directory: Path) -> AnyServingManifest:
+def load_serving_manifest(publication_directory: Path) -> ServingManifestV2:
     import json
 
     path = publication_directory / SERVING_MANIFEST_FILE
@@ -326,13 +246,9 @@ def load_serving_manifest(publication_directory: Path) -> AnyServingManifest:
         content = path.read_bytes()
         raw = json.loads(content)
         tag = raw.get("tag") if isinstance(raw, dict) else None
-        manifest: AnyServingManifest
-        if tag == "playbill-serving-manifest-v2":
-            manifest = ServingManifestV2.model_validate(raw)
-        elif tag == "playbill-serving-manifest-v1":
-            manifest = ServingManifest.model_validate(raw)
-        else:
+        if tag != "playbill-serving-manifest-v2":
             raise ValueError("unknown serving manifest tag")
+        manifest = ServingManifestV2.model_validate(raw)
     except Exception as exc:
         raise ProjectionIntegrityError("canonical serving manifest is malformed") from exc
     if render_serving_manifest(manifest) != content:
@@ -341,7 +257,7 @@ def load_serving_manifest(publication_directory: Path) -> AnyServingManifest:
 
 
 def _serving_matches_coordinate(
-    manifest: AnyServingManifest,
+    manifest: ServingManifestV2,
     expected: AcceptedProjectionCoordinate,
 ) -> bool:
     return (
@@ -377,15 +293,10 @@ def bind_current_projection(
     if handle.manifest.logical_digest != serving.logical_digest:
         handle.close()
         raise ProjectionIntegrityError("serving logical digest differs from immutable manifest")
-    if isinstance(serving, ServingManifestV2):
-        piece = handle.manifest.pieces[0]
-        if (
-            not isinstance(piece, MVCCProjectionPiece)
-            or piece.stage_digest is not None
-            or piece.mvcc_gen != serving.mvcc_gen
-        ):
-            handle.close()
-            raise ProjectionIntegrityError("serving MVCC generation differs from manifest")
+    piece = handle.manifest.pieces[0]
+    if piece.stage_digest is not None or piece.mvcc_gen != serving.mvcc_gen:
+        handle.close()
+        raise ProjectionIntegrityError("serving MVCC generation differs from manifest")
     return handle
 
 
@@ -402,29 +313,21 @@ def remove_exact_projection_build(
     manifest_path = Path(result.manifest_path)
     if manifest_path.name != projection_manifest_name(expected):
         raise ProjectionPublicationError("loser cleanup manifest name is inconsistent")
-    if is_mvcc_manifest(expected):
-        first = expected.pieces[0]
-        if manifest_path.parent.name.startswith(".stage-mvcc-"):
-            parent_dir = manifest_path.parent.parent
-            shutil.rmtree(manifest_path.parent, ignore_errors=True)
-            _fsync_directory(parent_dir)
-        else:
-            manifest_path.unlink(missing_ok=True)
-            if isinstance(first, MVCCProjectionPiece) and first.stage_digest is not None:
-                stage_dir = mvcc_stage_dir_for_manifest(manifest_path.parent, manifest_path.name)
-                shutil.rmtree(stage_dir, ignore_errors=True)
-            _fsync_directory(manifest_path.parent)
-        return
-    manifest_path.unlink(missing_ok=True)
-    for piece in expected.pieces:
-        (manifest_path.parent / piece.name).unlink(missing_ok=True)
-    _fsync_directory(manifest_path.parent)
+    first = expected.pieces[0]
+    if manifest_path.parent.name.startswith(".stage-mvcc-"):
+        parent_dir = manifest_path.parent.parent
+        shutil.rmtree(manifest_path.parent, ignore_errors=True)
+        _fsync_directory(parent_dir)
+    else:
+        manifest_path.unlink(missing_ok=True)
+        if first.stage_digest is not None:
+            stage_dir = mvcc_stage_dir_for_manifest(manifest_path.parent, manifest_path.name)
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        _fsync_directory(manifest_path.parent)
 
 
 __all__ = [
     "SERVING_MANIFEST_FILE",
-    "AnyServingManifest",
-    "ServingManifest",
     "ServingManifestV2",
     "ServingPointerMoved",
     "bind_current_projection",

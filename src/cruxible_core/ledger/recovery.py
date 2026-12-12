@@ -46,6 +46,7 @@ from cruxible_client.contracts.types import (
 from cruxible_core.compiler.assembler import ProjectionAssembler
 from cruxible_core.compiler.upgrades import compiler_after_record
 from cruxible_core.derived.derived_state import row_values
+from cruxible_core.indexes.mvcc import remove_legacy_v1_pieces
 from cruxible_core.indexes.projection import (
     AcceptedCoordinate,
     AcceptedProjectionCoordinate,
@@ -53,7 +54,6 @@ from cruxible_core.indexes.projection import (
     BuildInstrumentation,
     ProjectionManifest,
     projection_manifest_name,
-    projection_piece_name,
 )
 from cruxible_core.indexes.serving import (
     SERVING_MANIFEST_FILE,
@@ -732,12 +732,22 @@ def _projection_for_head(
                 pass
             return _result_for_manifest(manifest_path, manifest)
         except ProjectionIntegrityError:
-            # The coordinate determines both exact v1 publication names. The
-            # projection is disposable, so a corrupt/torn copy is rebuilt.
+            # The projection is disposable, so a corrupt/torn copy is rebuilt
+            # straight into projection.sqlite3.
             refuse_write_while_previewing("instance recovery")
             manifest_path.unlink(missing_ok=True)
-            (publication_directory / projection_piece_name(request)).unlink(missing_ok=True)
     refuse_write_while_previewing("instance recovery")
+    # Rebuilding a fresh projection.sqlite3 replaces any older MVCC generations;
+    # clear stale projection manifests and any pre-0.7 legacy piece-*.sqlite files.
+    for entry in publication_directory.iterdir():
+        if (
+            entry.name.startswith("projection-")
+            and entry.name.endswith(".json")
+            and entry.is_file()
+            and not entry.is_symlink()
+        ):
+            entry.unlink(missing_ok=True)
+    remove_legacy_v1_pieces(publication_directory)
     with slow_step(
         "projection_rebuild", instance_id=coordinate.instance_id, git_oid=coordinate.git_oid
     ) as step:
@@ -901,12 +911,41 @@ def _clean_torn_projection_files(publication_directory: Path) -> None:
                 raise ProjectionIntegrityError("projection orphan cleanup target is unsafe")
             path.unlink()
         elif orphan.kind == "missing-piece":
-            raise ProjectionIntegrityError("accepted projection manifest names a missing piece")
+            manifest_name = orphan.detail.removeprefix("referenced by ")
+            manifest_path = publication_directory / manifest_name
+            if (
+                manifest_name == orphan.detail
+                or Path(manifest_name).name != manifest_name
+                or not manifest_name.startswith("projection-")
+                or not manifest_name.endswith(".json")
+                or manifest_path.is_symlink()
+                or not manifest_path.is_file()
+                or manifest_path.parent != publication_directory
+            ):
+                raise ProjectionIntegrityError("accepted projection manifest names a missing piece")
+            manifest_path.unlink()
     for path in publication_directory.glob(".serving-*.tmp"):
         if path.is_symlink() or not path.is_file() or path.parent != publication_directory:
             raise ProjectionIntegrityError("serving temporary cleanup target is unsafe")
         refuse_write_while_previewing("instance recovery")
         path.unlink()
+    if any(
+        entry.name.startswith("piece-") and entry.name.endswith(".sqlite") and entry.is_file()
+        for entry in publication_directory.iterdir()
+    ):
+        refuse_write_while_previewing("instance recovery")
+        remove_legacy_v1_pieces(publication_directory)
+
+
+def _is_legacy_v1_serving_manifest(serving_path: Path) -> bool:
+    """True when ``serving_path`` is a pre-0.7 single-piece serving pointer."""
+    if serving_path.is_symlink() or not serving_path.is_file():
+        return False
+    try:
+        raw = json.loads(serving_path.read_bytes())
+    except (OSError, ValueError):
+        return False
+    return isinstance(raw, dict) and raw.get("tag") == "playbill-serving-manifest-v1"
 
 
 def _repair_serving(
@@ -920,14 +959,16 @@ def _repair_serving(
         try:
             serving = load_serving_manifest(publication_directory)
         except ProjectionIntegrityError:
-            raise
-        # A storage-schema or logical-digest rebuild can publish a different
-        # manifest for the same accepted coordinate, even under the same name.
-        # Only a pointer to exactly this verified manifest is kept; any other
-        # is republished rather than reopening the retired projection.
-        if serving == serving_manifest_for(projection):
-            with bind_current_projection(publication_directory, expected=coordinate):
-                return
+            if not _is_legacy_v1_serving_manifest(serving_path):
+                raise
+        else:
+            # A storage-schema or logical-digest rebuild can publish a different
+            # manifest for the same accepted coordinate, even under the same name.
+            # Only a pointer to exactly this verified manifest is kept; any other
+            # is republished rather than reopening the retired projection.
+            if serving == serving_manifest_for(projection):
+                with bind_current_projection(publication_directory, expected=coordinate):
+                    return
     publish_serving_manifest(publication_directory, projection)
     with bind_current_projection(publication_directory, expected=coordinate):
         pass
