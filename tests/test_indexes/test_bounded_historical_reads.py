@@ -926,8 +926,10 @@ def test_shared_evicted_snapshot_enforces_c14_restricted_capture_withholding(
     assert list(_projections(instance).glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
 
 
+@pytest.mark.parametrize("subject_count", [4, 40])
 def test_line_derived_input_claim_digests_reconstruct_and_match_cold_oracle(
     tmp_path: Path,
+    subject_count: int,
 ) -> None:
     """Genuine derivation Claim with input_claim_digests matches cold oracle at evicted gen."""
     from cruxible_client.contracts.claim_types import (
@@ -946,7 +948,7 @@ def test_line_derived_input_claim_digests_reconstruct_and_match_cold_oracle(
     from tests.test_claims.test_claim_retirement import _accept_historical_derivation_tree
 
     instance, _owner = seed_write_surface(tmp_path)
-    instance.retention = RetentionSettings(generations=2)
+    assert instance.retention == DEFAULT_RETENTION
     # Allow derivation role on the title ClaimType so a genuine derivation Claim can be accepted.
     ct_path = claim_type_path(f"{KIND}.title")
     ct = parse_claim_type(
@@ -961,7 +963,12 @@ def test_line_derived_input_claim_digests_reconstruct_and_match_cold_oracle(
         }
     )
     accept_tree(instance, {ct_path: render_claim_type(ct_v2)}, name="allow-derivation-title")
-    _write(instance, _set(WI1, "title", "root-v1"), _set(f"{KIND}/wi-2", "title", "derived-v0"))
+    _write(
+        instance,
+        _set(WI1, "title", "root-v1"),
+        _set(f"{KIND}/wi-2", "title", "derived-v0"),
+        *(_set(f"{KIND}/wi-{idx}", "title", f"other-{idx}") for idx in range(3, subject_count + 1)),
+    )
 
     with instance.bind_accepted_projection(instance.accepted_coordinate()) as h:
         rows = h.typed.connection.execute(
@@ -999,7 +1006,7 @@ def test_line_derived_input_claim_digests_reconstruct_and_match_cold_oracle(
     _write(instance, _set(WI1, "title", "root-v2-superseding"))
     evicted_target = instance.accepted_coordinate()
 
-    for idx in range(6):
+    for idx in range(21):
         _write(instance, _set(WI1, "title", f"root-later-{idx}"))
     instance.evict_projection_pieces()
     assert evicted_target.git_oid not in _manifest_oids(instance)
