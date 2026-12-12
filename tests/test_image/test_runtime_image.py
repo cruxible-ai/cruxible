@@ -105,6 +105,20 @@ def test_hosted_runtime_image_includes_oras(runtime_image: str) -> None:
     assert "Version:        1.3.2" in completed.stdout
 
 
+def test_hosted_runtime_image_includes_pinned_uv(runtime_image: str) -> None:
+    path_uv = _docker(
+        ["run", "--rm", "--entrypoint", "uv", runtime_image, "--version"],
+        timeout=30,
+    )
+    usr_local_uv = _docker(
+        ["run", "--rm", "--entrypoint", "/usr/local/bin/uv", runtime_image, "--version"],
+        timeout=30,
+    )
+
+    assert path_uv.stdout.startswith("uv 0.13.7 "), path_uv.stdout
+    assert usr_local_uv.stdout.startswith("uv 0.13.7 "), usr_local_uv.stdout
+
+
 def test_hosted_runtime_image_requires_external_state_mount(runtime_image: str) -> None:
     completed = _docker(
         [

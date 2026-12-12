@@ -130,9 +130,9 @@ its revision and version labels, and runs `tests/test_image` against it — the
 same suite CI runs against a locally built image. Setting
 `CRUXIBLE_RUNTIME_IMAGE_REF` to an already-pulled reference makes the module
 fixture use that image instead of building one, so the published artifact is
-what gets checked for the non-root user, the bundled `oras` version, `/health`,
-and the external-state-mount contract. The variable requires the image to be in
-the local store already; the tests never pull it.
+what gets checked for the non-root user, the bundled `oras` and pinned `uv`
+versions, `/health`, and the external-state-mount contract. The variable
+requires the image to be in the local store already; the tests never pull it.
 
 The same override works locally:
 
