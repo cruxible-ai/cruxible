@@ -156,7 +156,26 @@ def _assert_uncertain_hold(
 
 def test_automate_state_skill_and_routine_coverage_example_guardrails(tmp_path: Path) -> None:
     """Skill stays concise, synced with the plugin, and its inline reducer executes fail-closed."""
-    from cruxible_provider_runtime import Declined
+    import base64
+    import hashlib
+
+    from cruxible_provider_runtime import CaptureView, Declined
+
+    def _raw_capture_view(raw: bytes) -> CaptureView:
+        return CaptureView(
+            {
+                "source_identity": "batch-feed",
+                "coordinate_type": "workspace.file.v1",
+                "coordinate": {"relative_path": "incoming/batch.json"},
+                "selector_type": "whole_file.v1",
+                "selector": {},
+                "replayability": "exact",
+                "observed_at": "2026-12-12T00:00:00Z",
+                "content_base64": base64.b64encode(raw).decode("ascii"),
+                "byte_length": len(raw),
+                "bytes_digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
+            }
+        )
 
     skill_text = SKILL_PATH.read_text(encoding="utf-8")
     example_text = EXAMPLE_PATH.read_text(encoding="utf-8")
@@ -178,7 +197,8 @@ def test_automate_state_skill_and_routine_coverage_example_guardrails(tmp_path: 
         assert token in example_text, token
 
     # The canonical reducer snippet in SKILL.md must import without NameError and fail closed
-    # on absent/non-boolean policy, paused policy, unexpected keys, and empty/blank records.
+    # on absent/non-boolean policy, paused policy, unreadable JSON captures, unexpected keys,
+    # and empty/blank records.
     module_name = "automate_state_skill_inline_reducer_mod"
     _path, mod = _load_source_module(tmp_path, module_name, _extract_skill_sync_batch_source())
     try:
@@ -194,6 +214,8 @@ def test_automate_state_skill_and_routine_coverage_example_guardrails(tmp_path: 
         for bad_feed, bad_policy in (
             ({"items": [{"id": "p1"}]}, {}),
             ({"items": [{"id": "p1"}]}, {"value": "no"}),
+            (_raw_capture_view(b""), ok_policy),
+            (_raw_capture_view(b"{not valid json"), ok_policy),
             ({"items": []}, ok_policy),
             ({"items": [{"id": "p1"}], "extra": 1}, ok_policy),
             ({"items": [{"id": "p1", "extra": 1}]}, ok_policy),
