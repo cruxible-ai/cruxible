@@ -5030,7 +5030,10 @@ class ProcedureExecutor:
             entries_bytes = render_source_read_manifest_entries(
                 [entry for _k, _ex, _rd, entry in readable]
             )
-            entries_digest = self.bodies.store(entries_bytes, journal_payload=True).digest
+            # Log the batched manifest entries body once in landings (best_effort=True,
+            # zero fsyncs, O(1) per glob) so PositionedBodies presence checks used by
+            # verify_accepted_capture, capture_read, and Claim citation see it as landed.
+            entries_digest = self.bodies.store(entries_bytes, best_effort=True).digest
             provider_input = normalize_canonical(
                 {
                     "logical_source": executed_glob.logical_source,
