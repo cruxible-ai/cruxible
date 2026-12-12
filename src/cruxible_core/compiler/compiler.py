@@ -1,15 +1,14 @@
 """The Cruxible compiler coordinates this release installs, and its registries.
 
 A new instance records the current coordinate at genesis and every accepted
-generation carries one. This release installs two: the current revision, and
-the revision 0.5.x released (73, ``retiring-query-traversal``), kept only as the
-source of the governed upgrade edge to the current one (``compiler/upgrades.py``).
-An instance whose head is still on revision 73 is served under revision 73's
-laws: what revision 74 newly admits (``based-on`` Claim pins, an observation
-settle grant carried across a pure provider build move) refuses there until the
-upgrade is activated. Accepted state under any other coordinate is refused
-(``ReseedRequired``): an earlier build's coordinates are not replayed, and a
-later one needs the release that installs it.
+generation carries one. This release installs the current revision (77,
+``grouped-claims-terminal``) together with earlier shipped revisions (73–76) as
+governed upgrade sources along the forward edges in ``compiler/upgrades.py``.
+An instance whose head sits on an earlier installed revision is served under
+that revision's laws until an upgrade proposal moves it forward. Accepted state
+under any other coordinate is refused (``ReseedRequired``): an uninstalled
+earlier build's coordinates are not replayed, and a later one needs the release
+that installs it.
 """
 
 from __future__ import annotations
