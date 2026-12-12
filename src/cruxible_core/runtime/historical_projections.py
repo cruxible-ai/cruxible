@@ -1,9 +1,10 @@
 """Bounded, shared, observable ephemeral historical projection coordinator.
 
 Reconstructs evicted historical coordinates on demand without mutating the
-retained MVCC database (``projection.sqlite3``) or retained manifests, and
-without coupling to the legacy retained piece stack scheduled for removal in
-0.8 (W1B).
+retained MVCC database (``projection.sqlite3``) or retained manifests. All
+ephemeral assembly and binding lives behind this module's coordinator boundary
+so 0.8 MVCC/W1B piece-stack retirement and direct ledger reads can replace the
+backend in one place without touching retained MVCC serving or retention.
 
 Design guarantees (``dev.law/bounded-historical-projection-builds``):
 - Build only for a previously verified accepted coordinate when retained state
@@ -11,13 +12,15 @@ Design guarantees (``dev.law/bounded-historical-projection-builds``):
 - Concurrent readers of the same compatible snapshot share one in-flight build
   and one materialized read-only ephemeral snapshot while preserving instance,
   compiler, trust and per-caller access boundaries.
-- Active distinct builds, waiter counts, wait duration, temporary bytes
-  (including staging), per-build memory/tree bytes and optional short-lived
-  idle cache bytes are bounded and accounted separately.
-- A single oversized build is refused mid-build and cannot bypass limits.
-- Temporary directories and associated in-process metadata (trusted stamps and
-  verified piece memos) are cleaned up on success, cancellation, timeout,
-  failure, eviction and shutdown.
+- Active distinct builds, waiter counts, wait duration, atomically reserved
+  temporary bytes (including staging, publication overhead, and in-flight
+  deletion), working-set memory (including history-dependent allocations) and
+  optional short-lived idle cache bytes are bounded and accounted separately.
+- A single oversized build is refused pre-read or mid-build and cannot bypass
+  limits.
+- Temporary directories, OS descriptors, piece holds and associated in-process
+  metadata (trusted stamps and verified piece memos) are cleaned up on success,
+  cancellation, timeout, failure, abandonment, eviction and shutdown.
 """
 
 from __future__ import annotations
@@ -30,9 +33,9 @@ import shutil
 import sqlite3
 import threading
 import time
-import weakref
 from collections import OrderedDict, deque
 from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -64,14 +67,37 @@ EPHEMERAL_LOCK_FILE = ".ephemeral.lock"
 #: Prefix of ephemeral historical projection directories under ``projections/``.
 EPHEMERAL_DIR_PREFIX = ".stage-ephemeral-"
 
-#: Conservative default ceiling on raw tree bytes relative to ``max_build_memory_bytes``.
-#: Measured small/large worlds allocate roughly ~8-16x raw registered tree bytes at
-#: peak during parse + SQLite load, while direct tree-byte checks stay deterministic
-#: across platforms and allocators.
-_DEFAULT_MEMORY_TO_TREE_DIVISOR = 1
+#: Private pre-rename creation prefix so ``.stage-ephemeral-*`` never exists unlocked.
+_INIT_DIR_PREFIX = ".init-ephemeral-"
+
+#: Grace period in seconds before an unlocked ``.init-ephemeral-*`` dir is treated as crashed.
+_INIT_ORPHAN_GRACE_SECONDS = 60.0
+
+#: Minimum SQLite page size assumed when validating sub-page budgets before opening SQLite.
+_MIN_SQLITE_PAGE_BYTES = 4096
+
+#: Reserved headroom per build for manifest JSON, source-authenticated.json, and lock metadata.
+_PUBLICATION_OVERHEAD_BYTES = 32 * 1024
+
+#: Minimum feasible temporary budget required to stage and publish any SQLite projection.
+_MIN_FEASIBLE_BUILD_BYTES = _PUBLICATION_OVERHEAD_BYTES + _MIN_SQLITE_PAGE_BYTES
+
+#: Empirically calibrated working-set memory multiplier over raw registered tree bytes.
+#: Two-size tracemalloc probes measured ~8.5-9x peak Python allocation relative to raw
+#: tree bytes during parse_normalize + sqlite_load; 10x provides a conservative upper bound.
+_TREE_MEMORY_AMPLIFICATION = 10
+
+#: Estimated working-set memory per generation for accepted-coordinate maps and history index.
+_PER_GENERATION_MEMORY_BYTES = 1024
+
+#: Base working-set overhead per build for SQLite schema compilation and Python runtime structures.
+_BASE_BUILD_MEMORY_BYTES = 2 * 1024 * 1024
 
 #: Maximum recent observability events retained in memory per coordinator.
 _MAX_RECENT_EVENTS = 64
+
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 
 @dataclass(frozen=True)
@@ -84,17 +110,18 @@ class HistoricalProjectionBudget:
     max_waiters: int = 16
     #: Maximum wall-clock seconds one reader may wait before typed refusal.
     wait_timeout_seconds: float = 30.0
-    #: Maximum total temporary bytes across active staging, active snapshots and idle cache.
+    #: Maximum total temporary bytes across reserved/active staging, active snapshots,
+    #: in-flight deletions, and short-lived idle cache.
     max_temp_bytes: int = 128 * 1024 * 1024
-    #: Hard single-build ceiling (staging + output SQLite + manifest).
+    #: Hard single-build ceiling (SQLite piece + staging + publication overhead).
     max_single_build_bytes: int = 64 * 1024 * 1024
-    #: Hard single-build in-memory tree/working-set byte limit checked before parsing.
-    max_build_memory_bytes: int = 128 * 1024 * 1024
+    #: Hard single-build working-set memory limit (base + amplified tree + history allocations).
+    max_build_memory_bytes: int = 512 * 1024 * 1024
     #: Short-lived idle cache byte cap across sequential pages/lookups (0 disables caching).
     cache_max_bytes: int = 64 * 1024 * 1024
     #: Short-lived idle cache entry cap (0 disables caching).
     cache_max_entries: int = 4
-    #: Idle time-to-live in seconds before a cached ephemeral snapshot is removed.
+    #: Idle time-to-live in seconds before a cached ephemeral snapshot is reaped.
     cache_ttl_seconds: float = 15.0
 
     def __post_init__(self) -> None:
@@ -126,6 +153,16 @@ class HistoricalProjectionBudget:
         if self.cache_max_bytes <= 0 or self.cache_max_entries <= 0 or self.cache_ttl_seconds <= 0:
             return 0
         return min(self.cache_max_bytes, self.max_temp_bytes)
+
+
+def estimate_build_memory_bytes(*, tree_bytes: int, history_generations: int) -> int:
+    """Deterministic working-set memory estimate including tree amplification and history."""
+
+    return (
+        _BASE_BUILD_MEMORY_BYTES
+        + max(0, tree_bytes) * _TREE_MEMORY_AMPLIFICATION
+        + max(0, history_generations) * _PER_GENERATION_MEMORY_BYTES
+    )
 
 
 @dataclass(frozen=True)
@@ -179,6 +216,7 @@ class HistoricalBuildEvent:
     outcome: str
     wall_ms: float
     tree_bytes: int
+    estimated_memory_bytes: int
     staging_peak_bytes: int
     piece_bytes: int
     active_builds: int
@@ -197,6 +235,8 @@ class HistoricalBuildStats:
     active_snapshots: int
     cached_snapshots: int
     active_staging_bytes: int
+    reserved_staging_bytes: int
+    deleting_temp_bytes: int
     active_snapshot_bytes: int
     cached_bytes: int
     total_temp_bytes: int
@@ -204,6 +244,7 @@ class HistoricalBuildStats:
     peak_staging_bytes: int
     peak_cache_bytes: int
     peak_build_tree_bytes: int
+    peak_estimated_memory_bytes: int
     builds_started: int
     builds_completed: int
     builds_failed: int
@@ -230,6 +271,7 @@ class _SnapshotEntry:
     lock_fd: int | None
     byte_size: int
     tree_bytes: int
+    estimated_memory_bytes: int
     created_monotonic: float
     last_used_monotonic: float
     refcount: int = 0
@@ -249,40 +291,58 @@ class _InFlightBuild:
     reason: str
     condition: threading.Condition
     waiters: int = 0
+    reserved_bytes: int = 0
     staging_bytes: int = 0
     peak_staging_bytes: int = 0
     tree_bytes: int = 0
+    estimated_memory_bytes: int = 0
     done: bool = False
     entry: _SnapshotEntry | None = None
     error: BaseException | None = None
-    cancelled: bool = False
+    invalidate_on_complete: bool = False
 
 
 def _directory_size(path: Path) -> int:
+    """Return total file bytes under ``path``; ignore only vanished staging entries."""
+
     total = 0
     try:
         for root, _dirs, files in os.walk(path):
             for name in files:
                 try:
                     total += os.path.getsize(os.path.join(root, name))
-                except OSError:
-                    pass
-    except OSError:
+                except FileNotFoundError:
+                    continue
+    except FileNotFoundError:
         return 0
     return total
 
 
-def _acquire_ephemeral_dir_lock(ephemeral_dir: Path) -> int:
-    """Take a shared flock on ``ephemeral_dir/.ephemeral.lock`` for liveness detection."""
+def _create_locked_ephemeral_dir(directory: Path, ephemeral_dir: Path) -> int:
+    """Atomically publish ``ephemeral_dir`` already holding ``LOCK_SH`` on ``.ephemeral.lock``.
 
-    lock_path = ephemeral_dir / EPHEMERAL_LOCK_FILE
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+    Creates a private ``.init-ephemeral-*`` directory first, acquires ``LOCK_SH`` on
+    its lock file using ``O_NOFOLLOW``, and renames it into ``ephemeral_dir``. No
+    ``.stage-ephemeral-*`` directory ever exists without an active liveness lock.
+    """
+
+    init_dir = directory / f"{_INIT_DIR_PREFIX}{secrets.token_hex(12)}"
+    init_dir.mkdir(mode=0o700)
+    fd: int | None = None
     try:
+        lock_path = init_dir / EPHEMERAL_LOCK_FILE
+        fd = os.open(
+            lock_path,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC,
+            0o600,
+        )
         fcntl.flock(fd, fcntl.LOCK_SH)
+        os.rename(init_dir, ephemeral_dir)
+        return fd
     except BaseException:
-        os.close(fd)
+        _close_fd(fd)
+        shutil.rmtree(init_dir, ignore_errors=True)
         raise
-    return fd
 
 
 def _close_fd(fd: int | None) -> None:
@@ -431,15 +491,23 @@ class HistoricalProjectionCoordinator:
     ) -> None:
         self._budget = budget or HistoricalProjectionBudget()
         self._clock = clock
+        self._use_real_timer = clock is time.monotonic
         self._lock = threading.Lock()
         self._slot_cond = threading.Condition(self._lock)
         self._inflight: dict[HistoricalSnapshotKey, _InFlightBuild] = {}
         # OrderedDict preserves LRU order for idle cached entries (oldest at front).
         self._ready: OrderedDict[HistoricalSnapshotKey, _SnapshotEntry] = OrderedDict()
-        # Every live unremoved entry (including invalidated ones still held by older
+        # Every live unremoved entry (including invalidated ones still held by active
         # readers after a replacement build took their key in _ready).
         self._entries: dict[int, _SnapshotEntry] = {}
         self._live_dirs: set[Path] = set()
+        # Lock-free queue for weakref GC finalizers when self._lock is already held
+        # by the collecting thread (prevents self-deadlock during cyclic GC).
+        self._pending_gc_releases: deque[_SnapshotEntry] = deque()
+        # Bytes belonging to directories currently undergoing physical deletion outside lock.
+        self._deleting_bytes = 0
+        self._closed = False
+        self._expiry_timer: threading.Timer | None = None
 
         # Observability counters (mutated under self._lock).
         self._active_waiters = 0
@@ -449,6 +517,7 @@ class HistoricalProjectionCoordinator:
         self._peak_staging_bytes = 0
         self._peak_cache_bytes = 0
         self._peak_build_tree_bytes = 0
+        self._peak_estimated_memory_bytes = 0
         self._builds_started = 0
         self._builds_completed = 0
         self._builds_failed = 0
@@ -471,10 +540,13 @@ class HistoricalProjectionCoordinator:
     def stats(self) -> HistoricalBuildStats:
         """Return a consistent snapshot of active/peak counters and recent events."""
 
-        to_clean: list[tuple[Path, int | None]] = []
+        to_clean: list[tuple[Path, int | None, int]] = []
         with self._lock:
-            to_clean.extend(self._sweep_expired_locked(self._clock()))
-            staging, active_snap, cached = self._byte_breakdown_locked()
+            self._drain_gc_releases_locked(to_clean)
+            now = self._clock()
+            self._drain_gc_releases_locked(to_clean)
+            to_clean.extend(self._sweep_expired_locked(now))
+            staging, reserved, deleting, active_snap, cached = self._byte_breakdown_locked()
             active_snaps = sum(
                 1 for e in self._entries.values() if e.refcount > 0 or e.pending_waiters > 0
             )
@@ -489,13 +561,16 @@ class HistoricalProjectionCoordinator:
                 active_snapshots=active_snaps,
                 cached_snapshots=cached_snaps,
                 active_staging_bytes=staging,
+                reserved_staging_bytes=reserved,
+                deleting_temp_bytes=deleting,
                 active_snapshot_bytes=active_snap,
                 cached_bytes=cached,
-                total_temp_bytes=staging + active_snap + cached,
+                total_temp_bytes=reserved + deleting + active_snap + cached,
                 peak_temp_bytes=self._peak_temp_bytes,
                 peak_staging_bytes=self._peak_staging_bytes,
                 peak_cache_bytes=self._peak_cache_bytes,
                 peak_build_tree_bytes=self._peak_build_tree_bytes,
+                peak_estimated_memory_bytes=self._peak_estimated_memory_bytes,
                 builds_started=self._builds_started,
                 builds_completed=self._builds_completed,
                 builds_failed=self._builds_failed,
@@ -511,8 +586,7 @@ class HistoricalProjectionCoordinator:
                 cache_evictions_explicit=self._cache_evictions_explicit,
                 recent_events=tuple(self._recent_events),
             )
-        for path, fd in to_clean:
-            _cleanup_ephemeral_directory(path, fd)
+        self._perform_cleanups(to_clean)
         return result
 
     def is_live_directory(self, path: Path) -> bool:
@@ -524,18 +598,22 @@ class HistoricalProjectionCoordinator:
     def sweep_expired(self) -> int:
         """Evict any idle cached ephemeral snapshots whose TTL has elapsed."""
 
+        to_clean: list[tuple[Path, int | None, int]] = []
         with self._lock:
-            to_clean = self._sweep_expired_locked(self._clock())
-        for path, fd in to_clean:
-            _cleanup_ephemeral_directory(path, fd)
+            self._drain_gc_releases_locked(to_clean)
+            now = self._clock()
+            self._drain_gc_releases_locked(to_clean)
+            to_clean.extend(self._sweep_expired_locked(now))
+            self._reschedule_expiry_timer_locked(now)
+        self._perform_cleanups(to_clean)
         return len(to_clean)
 
     def clear(self, *, publication_directory: Path | None = None) -> int:
         """Evict all idle cached ephemeral snapshots (optionally scoped to one directory).
 
-        Snapshots with active readers are marked invalidated so they are deleted
-        immediately once their last reader releases them rather than returning to
-        the idle cache.
+        Active snapshots and in-flight builds matching the scope are marked so
+        they delete immediately once their last active reader closes rather than
+        repopulating the idle cache.
         """
 
         pub_filter: str | None = None
@@ -544,8 +622,9 @@ class HistoricalProjectionCoordinator:
                 pub_filter = str(publication_directory.resolve(strict=True))
             except OSError:
                 pub_filter = str(publication_directory)
-        to_clean: list[tuple[Path, int | None]] = []
+        to_clean: list[tuple[Path, int | None, int]] = []
         with self._lock:
+            self._drain_gc_releases_locked(to_clean)
             for key, entry in list(self._ready.items()):
                 if pub_filter is not None and key.publication_directory != pub_filter:
                     continue
@@ -554,53 +633,68 @@ class HistoricalProjectionCoordinator:
                     self._cache_evictions_explicit += 1
                 else:
                     entry.invalidated = True
-        for path, fd in to_clean:
-            _cleanup_ephemeral_directory(path, fd)
+            for key, build in self._inflight.items():
+                if pub_filter is None or key.publication_directory == pub_filter:
+                    build.invalidate_on_complete = True
+            self._reschedule_expiry_timer_locked(self._clock())
+        self._perform_cleanups(to_clean)
         return len(to_clean)
 
     def close(self) -> None:
-        """Clean up all idle cached ephemeral snapshots on shutdown."""
+        """Shut down the coordinator: evict idle cache and forbid future cache population."""
 
-        self.clear()
+        to_clean: list[tuple[Path, int | None, int]] = []
+        with self._lock:
+            self._closed = True
+            self._cancel_expiry_timer_locked()
+            self._drain_gc_releases_locked(to_clean)
+            for key, entry in list(self._ready.items()):
+                if entry.refcount == 0 and entry.pending_waiters == 0:
+                    self._remove_ready_entry_locked(key, entry, to_clean)
+                    self._cache_evictions_explicit += 1
+                else:
+                    entry.invalidated = True
+            for build in self._inflight.values():
+                build.invalidate_on_complete = True
+            self._slot_cond.notify_all()
+        self._perform_cleanups(to_clean)
 
     def sweep_orphaned_ephemeral_dirs(self, directory: Path) -> int:
-        """Remove unowned, unlocked ``.stage-ephemeral-*`` directories left by crashed runs."""
+        """Remove unowned, unlocked ``.stage-ephemeral-*`` and stale ``.init-ephemeral-*`` dirs."""
 
         if not directory.is_dir():
             return 0
         removed = 0
+        wall_now = time.time()
         for entry in list(directory.iterdir()):
-            if not entry.name.startswith(EPHEMERAL_DIR_PREFIX) or entry.is_symlink():
+            if entry.is_symlink() or not entry.is_dir():
                 continue
-            if not entry.is_dir():
+            name = entry.name
+            if name.startswith(_INIT_DIR_PREFIX):
+                try:
+                    age = wall_now - entry.stat().st_mtime
+                except OSError:
+                    continue
+                if age < _INIT_ORPHAN_GRACE_SECONDS:
+                    continue
+                lock_path = entry / EPHEMERAL_LOCK_FILE
+                if self._try_lock_exclusive_and_remove(entry, lock_path):
+                    removed += 1
+                continue
+            if not name.startswith(EPHEMERAL_DIR_PREFIX):
                 continue
             if self.is_live_directory(entry):
                 continue
             lock_path = entry / EPHEMERAL_LOCK_FILE
             if lock_path.exists():
-                try:
-                    fd = os.open(lock_path, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
-                except OSError:
-                    continue
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError as exc:
-                    os.close(fd)
-                    if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
-                        continue
-                    continue
-                try:
-                    _cleanup_ephemeral_directory(entry, fd)
+                if self._try_lock_exclusive_and_remove(entry, lock_path):
                     removed += 1
-                except OSError:
-                    _close_fd(fd)
             else:
-                # Crashed before acquiring lock file (or legacy ephemeral dir): check if
-                # any piece inside is flock-held before cleaning up.
+                # Pre-patch legacy ephemeral dir without a lock file: verify no piece is held.
                 held = False
                 for child in entry.glob("piece-*.sqlite"):
                     try:
-                        pfd = os.open(child, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+                        pfd = os.open(child, os.O_RDONLY | _NOFOLLOW | _CLOEXEC)
                     except OSError:
                         continue
                     try:
@@ -616,6 +710,26 @@ class HistoricalProjectionCoordinator:
                     removed += 1
         return removed
 
+    @staticmethod
+    def _try_lock_exclusive_and_remove(entry: Path, lock_path: Path) -> bool:
+        try:
+            fd = os.open(lock_path, os.O_RDWR | _NOFOLLOW | _CLOEXEC)
+        except OSError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                return False
+            return False
+        try:
+            _cleanup_ephemeral_directory(entry, fd)
+            return True
+        except OSError:
+            _close_fd(fd)
+            return False
+
     def bind_historical_projection(
         self,
         *,
@@ -624,7 +738,9 @@ class HistoricalProjectionCoordinator:
         ledger: Any,
         bodies: Any,
         accepted_coordinates_by_sequence: Callable[[], dict[int, AcceptedCoordinate]],
-        history_reader_factory: Callable[[AcceptedCoordinate], Any] | None = None,
+        history_reader_factory: Callable[[AcceptedCoordinate], AbstractContextManager[Any]]
+        | None = None,
+        history_generations: int | None = None,
         reason: str = "evicted_historical_read",
         cancel_event: threading.Event | None = None,
     ) -> ProjectionHandle:
@@ -648,6 +764,7 @@ class HistoricalProjectionCoordinator:
                 bodies=bodies,
                 accepted_coordinates_by_sequence=accepted_coordinates_by_sequence,
                 history_reader_factory=history_reader_factory,
+                history_generations=history_generations,
                 reason=reason,
                 deadline=deadline,
                 cancel_event=cancel_event,
@@ -663,12 +780,12 @@ class HistoricalProjectionCoordinator:
                 self._release_entry(entry, invalidate=True)
                 raise
 
-            # Attach an idempotent once-release hook invoked when the handle really
-            # closes (or is garbage-collected if abandoned by a caller).
+            # Attach explicit and GC-safe release hooks onto the handle's shared
+            # _HandleResources owner (already wired to weakref.finalize in ProjectionHandle).
             released = False
             release_lock = threading.Lock()
 
-            def _release_once() -> None:
+            def _release_explicit() -> None:
                 nonlocal released
                 with release_lock:
                     if released:
@@ -676,8 +793,16 @@ class HistoricalProjectionCoordinator:
                     released = True
                 self._release_entry(entry, invalidate=False)
 
-            handle._ephemeral_release = _release_once
-            weakref.finalize(handle, _release_once)
+            def _release_from_gc() -> None:
+                nonlocal released
+                with release_lock:
+                    if released:
+                        return
+                    released = True
+                self._release_entry_from_gc(entry)
+
+            handle._ephemeral_release = _release_explicit
+            handle._ephemeral_gc_release = _release_from_gc
             return handle
 
         raise ProjectionEvicted("ephemeral historical projection vanished before binding")
@@ -691,18 +816,25 @@ class HistoricalProjectionCoordinator:
         ledger: Any,
         bodies: Any,
         accepted_coordinates_by_sequence: Callable[[], dict[int, AcceptedCoordinate]],
-        history_reader_factory: Callable[[AcceptedCoordinate], Any] | None,
+        history_reader_factory: Callable[[AcceptedCoordinate], AbstractContextManager[Any]] | None,
+        history_generations: int | None,
         reason: str,
         deadline: float,
         cancel_event: threading.Event | None,
     ) -> tuple[_SnapshotEntry, str]:
         while True:
-            to_clean: list[tuple[Path, int | None]] = []
+            to_clean: list[tuple[Path, int | None, int]] = []
             inflight_to_join: _InFlightBuild | None = None
             build_to_run: _InFlightBuild | None = None
+            raise_exc: BaseException | None = None
+            break_now = False
+            chosen_entry: _SnapshotEntry | None = None
+            chosen_via = ""
 
             with self._lock:
+                self._drain_gc_releases_locked(to_clean)
                 now = self._clock()
+                self._drain_gc_releases_locked(to_clean)
                 to_clean.extend(self._sweep_expired_locked(now))
 
                 # 1. Fast path: already materialized (active or short-lived cache hit).
@@ -725,6 +857,7 @@ class HistoricalProjectionCoordinator:
                         outcome=outcome,
                         wall_ms=0.0,
                         tree_bytes=existing.tree_bytes,
+                        estimated_memory_bytes=existing.estimated_memory_bytes,
                         staging_peak_bytes=0,
                         piece_bytes=existing.byte_size,
                     )
@@ -732,7 +865,6 @@ class HistoricalProjectionCoordinator:
                     chosen_via = outcome
                     break_now = True
                 else:
-                    break_now = False
                     # 2. In-flight single-flight join for the exact same snapshot key.
                     inflight = self._inflight.get(key)
                     if inflight is not None:
@@ -744,11 +876,12 @@ class HistoricalProjectionCoordinator:
                                 outcome="refused_busy",
                                 wall_ms=0.0,
                                 tree_bytes=0,
+                                estimated_memory_bytes=0,
                                 staging_peak_bytes=0,
                                 piece_bytes=0,
                                 detail="waiter queue saturated joining in-flight build",
                             )
-                            raise_exc: BaseException | None = _refusal_busy(
+                            raise_exc = _refusal_busy(
                                 active_builds=len(self._inflight),
                                 waiters=self._active_waiters,
                                 max_waiters=self._budget.max_waiters,
@@ -758,7 +891,6 @@ class HistoricalProjectionCoordinator:
                             self._active_waiters += 1
                             self._peak_waiters = max(self._peak_waiters, self._active_waiters)
                             inflight_to_join = inflight
-                            raise_exc = None
                     # 3. Active distinct builds cap: wait for a build slot (bounded).
                     elif len(self._inflight) >= self._budget.max_active_builds:
                         remaining = deadline - now
@@ -770,6 +902,7 @@ class HistoricalProjectionCoordinator:
                                 outcome="refused_timeout",
                                 wall_ms=0.0,
                                 tree_bytes=0,
+                                estimated_memory_bytes=0,
                                 staging_peak_bytes=0,
                                 piece_bytes=0,
                                 detail="timed out waiting for distinct build slot",
@@ -787,6 +920,7 @@ class HistoricalProjectionCoordinator:
                                 outcome="refused_busy",
                                 wall_ms=0.0,
                                 tree_bytes=0,
+                                estimated_memory_bytes=0,
                                 staging_peak_bytes=0,
                                 piece_bytes=0,
                                 detail="waiter queue saturated waiting for build slot",
@@ -800,25 +934,26 @@ class HistoricalProjectionCoordinator:
                             self._active_waiters += 1
                             self._peak_waiters = max(self._peak_waiters, self._active_waiters)
                             try:
-                                wait_slice = remaining
-                                if cancel_event is not None:
-                                    wait_slice = min(remaining, 0.05)
+                                wait_slice = (
+                                    min(remaining, 0.05) if cancel_event is not None else remaining
+                                )
                                 self._slot_cond.wait(timeout=wait_slice)
                             finally:
                                 self._active_waiters -= 1
+                                self._drain_gc_releases_locked(to_clean)
                             if cancel_event is not None and cancel_event.is_set():
+                                self._builds_refused_timeout += 1
                                 raise_exc = _refusal_wait_timeout(
                                     timeout_seconds=self._budget.wait_timeout_seconds,
                                     active_builds=len(self._inflight),
                                     stage="a historical build slot (cancelled)",
                                 )
-                            else:
-                                raise_exc = None
                     else:
-                        # 4. Pre-build temporary budget check (evict idle cache if needed).
-                        staging, active_snap, _cached = self._byte_breakdown_locked()
-                        non_evictable = staging + active_snap
-                        if non_evictable >= self._budget.max_temp_bytes:
+                        # 4. Atomic temporary-byte reservation:
+                        #    First evict idle cache entries if needed so their physical
+                        #    deletion completes before reserving space.
+                        single_limit = self._budget.effective_single_build_bytes
+                        if single_limit < _MIN_FEASIBLE_BUILD_BYTES:
                             self._builds_refused_temp_budget += 1
                             self._record_event_locked(
                                 reason=reason,
@@ -826,41 +961,101 @@ class HistoricalProjectionCoordinator:
                                 outcome="refused_temp_budget",
                                 wall_ms=0.0,
                                 tree_bytes=0,
+                                estimated_memory_bytes=0,
                                 staging_peak_bytes=0,
                                 piece_bytes=0,
-                                detail="active temporary bytes already at ceiling",
+                                detail=(
+                                    "single-build budget smaller than minimum SQLite page "
+                                    "and publication overhead"
+                                ),
                             )
                             raise_exc = _refusal_temp_budget(
-                                observed_bytes=non_evictable,
-                                limit_bytes=self._budget.max_temp_bytes,
-                                single_build=False,
-                                detail="active historical builds occupy the temporary byte budget",
+                                observed_bytes=_MIN_FEASIBLE_BUILD_BYTES,
+                                limit_bytes=single_limit,
+                                single_build=True,
+                                detail=(
+                                    "budget smaller than minimum SQLite page "
+                                    "and publication overhead"
+                                ),
                             )
                         else:
-                            # Reserve build slot.
-                            ephemeral_dir = (
-                                directory / f"{EPHEMERAL_DIR_PREFIX}{secrets.token_hex(12)}"
+                            _st, reserved, deleting, active_snap, cached = (
+                                self._byte_breakdown_locked()
                             )
-                            build_to_run = _InFlightBuild(
-                                key=key,
-                                ephemeral_dir=ephemeral_dir,
-                                lock_fd=None,
-                                started_monotonic=now,
-                                reason=reason,
-                                condition=threading.Condition(self._lock),
+                            available_now = (
+                                self._budget.max_temp_bytes
+                                - reserved
+                                - deleting
+                                - active_snap
+                                - cached
                             )
-                            self._inflight[key] = build_to_run
-                            self._live_dirs.add(ephemeral_dir)
-                            self._builds_started += 1
-                            self._peak_active_builds = max(
-                                self._peak_active_builds, len(self._inflight)
-                            )
-                            raise_exc = None
+                            if available_now < single_limit and cached > 0:
+                                # Evict idle cache entries and physically delete outside lock
+                                # before re-entering the loop to claim the freed capacity.
+                                self._evict_cache_for_bytes_locked(single_limit, to_clean)
+                            if not to_clean:
+                                available = (
+                                    self._budget.max_temp_bytes
+                                    - reserved
+                                    - deleting
+                                    - active_snap
+                                    - cached
+                                )
+                                reserve = min(single_limit, available)
+                                if reserve < _MIN_FEASIBLE_BUILD_BYTES:
+                                    self._builds_refused_temp_budget += 1
+                                    self._record_event_locked(
+                                        reason=reason,
+                                        key=key,
+                                        outcome="refused_temp_budget",
+                                        wall_ms=0.0,
+                                        tree_bytes=0,
+                                        estimated_memory_bytes=0,
+                                        staging_peak_bytes=0,
+                                        piece_bytes=0,
+                                        detail="insufficient unreserved temporary bytes",
+                                    )
+                                    raise_exc = _refusal_temp_budget(
+                                        observed_bytes=(
+                                            reserved
+                                            + deleting
+                                            + active_snap
+                                            + cached
+                                            + _MIN_FEASIBLE_BUILD_BYTES
+                                        ),
+                                        limit_bytes=self._budget.max_temp_bytes,
+                                        single_build=False,
+                                        detail=(
+                                            "active historical builds occupy the temporary "
+                                            "byte budget"
+                                        ),
+                                    )
+                                else:
+                                    ephemeral_dir = (
+                                        directory / f"{EPHEMERAL_DIR_PREFIX}{secrets.token_hex(12)}"
+                                    )
+                                    build_to_run = _InFlightBuild(
+                                        key=key,
+                                        ephemeral_dir=ephemeral_dir,
+                                        lock_fd=None,
+                                        started_monotonic=now,
+                                        reason=reason,
+                                        condition=threading.Condition(self._lock),
+                                        reserved_bytes=reserve,
+                                        invalidate_on_complete=self._closed,
+                                    )
+                                    self._inflight[key] = build_to_run
+                                    self._live_dirs.add(ephemeral_dir)
+                                    self._builds_started += 1
+                                    self._peak_active_builds = max(
+                                        self._peak_active_builds, len(self._inflight)
+                                    )
+                                    self._update_peaks_locked()
 
-            for path, fd in to_clean:
-                _cleanup_ephemeral_directory(path, fd)
+            self._perform_cleanups(to_clean)
 
             if break_now:
+                assert chosen_entry is not None
                 return chosen_entry, chosen_via
 
             if raise_exc is not None:
@@ -877,16 +1072,18 @@ class HistoricalProjectionCoordinator:
             if build_to_run is not None:
                 entry = self._execute_build(
                     build=build_to_run,
+                    directory=directory,
                     coordinate=coordinate,
                     ledger=ledger,
                     bodies=bodies,
                     accepted_coordinates_by_sequence=accepted_coordinates_by_sequence,
                     history_reader_factory=history_reader_factory,
+                    history_generations=history_generations,
                     cancel_event=cancel_event,
                 )
                 return entry, "built"
 
-            # Woke from slot wait; loop and re-check ready/inflight/slots.
+            # Woke from slot wait or completed physical cache eviction; re-check state.
 
     def _wait_for_inflight(
         self,
@@ -898,7 +1095,9 @@ class HistoricalProjectionCoordinator:
     ) -> tuple[_SnapshotEntry, str]:
         timed_out = False
         cancelled = False
-        to_clean: list[tuple[Path, int | None]] = []
+        handed_off = False
+        wait_succeeded = False
+        to_clean: list[tuple[Path, int | None, int]] = []
         started_wait = self._clock()
         try:
             with self._lock:
@@ -913,34 +1112,39 @@ class HistoricalProjectionCoordinator:
                             break
                         wait_slice = min(remaining, 0.05) if cancel_event is not None else remaining
                         inflight.condition.wait(timeout=wait_slice)
+                    wait_succeeded = True
                 finally:
                     inflight.waiters -= 1
                     self._active_waiters -= 1
+                    self._drain_gc_releases_locked(to_clean)
+                    entry = inflight.entry
+                    if entry is not None:
+                        # Always convert our pending_waiters slot even on BaseException
+                        # from Condition.wait() so no interrupted waiter can strand an entry.
+                        entry.pending_waiters = max(0, entry.pending_waiters - 1)
+                        if wait_succeeded and not timed_out and not cancelled and not entry.removed:
+                            entry.refcount += 1
+                            entry.last_used_monotonic = self._clock()
+                            if self._ready.get(entry.key) is entry:
+                                self._ready.move_to_end(entry.key)
+                            self._inflight_shares += 1
+                            self._record_event_locked(
+                                reason=reason,
+                                key=entry.key,
+                                outcome="inflight_shared",
+                                wall_ms=(self._clock() - started_wait) * 1000.0,
+                                tree_bytes=entry.tree_bytes,
+                                estimated_memory_bytes=entry.estimated_memory_bytes,
+                                staging_peak_bytes=0,
+                                piece_bytes=entry.byte_size,
+                            )
+                            handed_off = True
+                        elif entry.refcount == 0 and entry.pending_waiters == 0:
+                            self._maybe_retire_idle_entry_locked(entry, to_clean)
 
-                entry = inflight.entry
-                if entry is not None:
-                    # Convert our pending_waiters reservation atomically.
-                    entry.pending_waiters = max(0, entry.pending_waiters - 1)
-                    if not timed_out and not cancelled and not entry.removed:
-                        entry.refcount += 1
-                        entry.last_used_monotonic = self._clock()
-                        if self._ready.get(entry.key) is entry:
-                            self._ready.move_to_end(entry.key)
-                        self._inflight_shares += 1
-                        self._record_event_locked(
-                            reason=reason,
-                            key=entry.key,
-                            outcome="inflight_shared",
-                            wall_ms=(self._clock() - started_wait) * 1000.0,
-                            tree_bytes=entry.tree_bytes,
-                            staging_peak_bytes=0,
-                            piece_bytes=entry.byte_size,
-                        )
-                        return entry, "inflight_shared"
-                    # Waiter timed out or cancelled after builder already finished:
-                    # make sure entry is retired/cleaned if no other holder remains.
-                    if entry.refcount == 0 and entry.pending_waiters == 0:
-                        self._maybe_retire_idle_entry_locked(entry, to_clean)
+                if handed_off:
+                    assert inflight.entry is not None
+                    return inflight.entry, "inflight_shared"
 
                 if timed_out or cancelled:
                     self._builds_refused_timeout += 1
@@ -950,6 +1154,7 @@ class HistoricalProjectionCoordinator:
                         outcome="refused_timeout",
                         wall_ms=(self._clock() - started_wait) * 1000.0,
                         tree_bytes=0,
+                        estimated_memory_bytes=0,
                         staging_peak_bytes=0,
                         piece_bytes=0,
                         detail="cancelled waiting for in-flight build"
@@ -965,90 +1170,103 @@ class HistoricalProjectionCoordinator:
                 assert inflight.error is not None
                 raise inflight.error
         finally:
-            for path, fd in to_clean:
-                _cleanup_ephemeral_directory(path, fd)
+            self._perform_cleanups(to_clean)
 
     def _execute_build(
         self,
         *,
         build: _InFlightBuild,
+        directory: Path,
         coordinate: AcceptedProjectionCoordinate,
         ledger: Any,
         bodies: Any,
         accepted_coordinates_by_sequence: Callable[[], dict[int, AcceptedCoordinate]],
-        history_reader_factory: Callable[[AcceptedCoordinate], Any] | None,
+        history_reader_factory: Callable[[AcceptedCoordinate], AbstractContextManager[Any]] | None,
+        history_generations: int | None,
         cancel_event: threading.Event | None,
     ) -> _SnapshotEntry:
         ephemeral_dir = build.ephemeral_dir
         lock_fd: int | None = None
-        history_reader: Any = None
-        to_clean: list[tuple[Path, int | None]] = []
+        dir_created = False
+        reserved_budget = build.reserved_bytes
+        single_limit = self._budget.effective_single_build_bytes
+        max_db_bytes = reserved_budget - _PUBLICATION_OVERHEAD_BYTES
 
         try:
-            # 1. Pre-check declared Git tree bytes BEFORE creating temp dirs or reading blobs.
-            entries = ledger.list_tree_with_sizes(coordinate.git_oid)
-            declared_tree_bytes = sum(max(0, int(e.size or 0)) for e in entries)
-            memory_limit = self._budget.max_build_memory_bytes
-            with self._lock:
-                build.tree_bytes = declared_tree_bytes
-                self._peak_build_tree_bytes = max(self._peak_build_tree_bytes, declared_tree_bytes)
-            if declared_tree_bytes > memory_limit:
-                with self._lock:
-                    self._builds_refused_memory_budget += 1
-                raise _refusal_memory_budget(
-                    observed_bytes=declared_tree_bytes,
-                    limit_bytes=memory_limit,
-                    detail="registered historical tree bytes exceed build memory cap",
-                )
+            # 1. Pre-check declared Git tree + history-dependent working-set memory
+            #    BEFORE creating temp dirs, reading blobs, or copying coordinate maps.
             if cancel_event is not None and cancel_event.is_set():
                 raise _refusal_wait_timeout(
                     timeout_seconds=self._budget.wait_timeout_seconds,
                     active_builds=1,
                     stage="historical build start (cancelled)",
                 )
-
-            # 2. Compute hard SQLite max_database_bytes from remaining budget & single-build cap.
-            single_limit = self._budget.effective_single_build_bytes
+            entries = ledger.list_tree_with_sizes(coordinate.git_oid)
+            declared_tree_bytes = sum(max(0, int(e.size or 0)) for e in entries)
+            gen_count = max(0, int(history_generations or 0))
+            estimated_mem = estimate_build_memory_bytes(
+                tree_bytes=declared_tree_bytes, history_generations=gen_count
+            )
+            memory_limit = self._budget.max_build_memory_bytes
             with self._lock:
-                self._evict_cache_for_bytes_locked(single_limit, to_clean)
-                staging, active_snap, _cached = self._byte_breakdown_locked()
-                remaining_temp = self._budget.max_temp_bytes - (staging + active_snap)
-            for path, fd in to_clean:
-                _cleanup_ephemeral_directory(path, fd)
-            to_clean.clear()
-            if remaining_temp <= 0:
+                build.tree_bytes = declared_tree_bytes
+                build.estimated_memory_bytes = estimated_mem
+                self._peak_build_tree_bytes = max(self._peak_build_tree_bytes, declared_tree_bytes)
+                self._peak_estimated_memory_bytes = max(
+                    self._peak_estimated_memory_bytes, estimated_mem
+                )
+            if estimated_mem > memory_limit:
+                with self._lock:
+                    self._builds_refused_memory_budget += 1
+                raise _refusal_memory_budget(
+                    observed_bytes=estimated_mem,
+                    limit_bytes=memory_limit,
+                    detail=(
+                        f"estimated working set ({declared_tree_bytes} tree bytes * "
+                        f"{_TREE_MEMORY_AMPLIFICATION} + {gen_count} generations + base) "
+                        f"exceeds memory cap"
+                    ),
+                )
+
+            if max_db_bytes < _MIN_SQLITE_PAGE_BYTES:
                 with self._lock:
                     self._builds_refused_temp_budget += 1
                 raise _refusal_temp_budget(
-                    observed_bytes=self._budget.max_temp_bytes,
-                    limit_bytes=self._budget.max_temp_bytes,
-                    single_build=False,
-                    detail="no remaining temporary byte budget before build start",
+                    observed_bytes=_MIN_FEASIBLE_BUILD_BYTES,
+                    limit_bytes=reserved_budget,
+                    single_build=(reserved_budget == single_limit),
+                    detail="reserved budget smaller than SQLite page and publication overhead",
                 )
-            max_db_bytes = min(single_limit, remaining_temp)
 
-            # 3. Create ephemeral dir and acquire liveness lock.
-            ephemeral_dir.mkdir(mode=0o700)
-            lock_fd = _acquire_ephemeral_dir_lock(ephemeral_dir)
+            # 2. Materialize accepted coordinate map and check its length against memory cap.
+            coords_by_seq = accepted_coordinates_by_sequence()
+            actual_gen_count = max(gen_count, len(coords_by_seq))
+            if actual_gen_count != gen_count:
+                estimated_mem = estimate_build_memory_bytes(
+                    tree_bytes=declared_tree_bytes, history_generations=actual_gen_count
+                )
+                with self._lock:
+                    build.estimated_memory_bytes = estimated_mem
+                    self._peak_estimated_memory_bytes = max(
+                        self._peak_estimated_memory_bytes, estimated_mem
+                    )
+                if estimated_mem > memory_limit:
+                    with self._lock:
+                        self._builds_refused_memory_budget += 1
+                    raise _refusal_memory_budget(
+                        observed_bytes=estimated_mem,
+                        limit_bytes=memory_limit,
+                        detail=(
+                            f"history-dependent coordinate map ({actual_gen_count} "
+                            "generations) exceeds memory cap"
+                        ),
+                    )
+
+            # 3. Atomically create & lock ephemeral dir (never visible unlocked to orphan sweep).
+            lock_fd = _create_locked_ephemeral_dir(directory, ephemeral_dir)
+            dir_created = True
             with self._lock:
                 build.lock_fd = lock_fd
-
-            # 4. Cutoff-bound history digest resolver (avoids O(changesets) Git scans for
-            #    Line-derived / based_on Claims while strictly bounded to coordinate's sequence).
-            resolve_digest: Callable[[str], tuple[str, ...]] | None = None
-            if history_reader_factory is not None:
-                at_coord = AcceptedCoordinate.from_internal(coordinate)
-                history_reader = history_reader_factory(at_coord)
-                digest_memo: dict[str, tuple[str, ...]] = {}
-
-                def _resolve_digest(digest: str) -> tuple[str, ...]:
-                    found = digest_memo.get(digest)
-                    if found is None:
-                        found = history_reader.identities_for_digest(digest)
-                        digest_memo[digest] = found
-                    return found
-
-                resolve_digest = _resolve_digest
 
             def _check_progress(stage: str, observed_bytes: int) -> None:
                 if cancel_event is not None and cancel_event.is_set():
@@ -1058,103 +1276,126 @@ class HistoricalProjectionCoordinator:
                         stage=f"historical build {stage} (cancelled)",
                     )
                 if stage == "tree_loaded":
+                    loaded_est = estimate_build_memory_bytes(
+                        tree_bytes=observed_bytes, history_generations=actual_gen_count
+                    )
                     with self._lock:
                         build.tree_bytes = max(build.tree_bytes, observed_bytes)
+                        build.estimated_memory_bytes = max(build.estimated_memory_bytes, loaded_est)
                         self._peak_build_tree_bytes = max(
                             self._peak_build_tree_bytes, build.tree_bytes
                         )
-                    if observed_bytes > memory_limit:
+                        self._peak_estimated_memory_bytes = max(
+                            self._peak_estimated_memory_bytes, build.estimated_memory_bytes
+                        )
+                    if loaded_est > memory_limit:
                         with self._lock:
                             self._builds_refused_memory_budget += 1
                         raise _refusal_memory_budget(
-                            observed_bytes=observed_bytes,
+                            observed_bytes=loaded_est,
                             limit_bytes=memory_limit,
-                            detail="loaded historical tree bytes exceed build memory cap",
+                            detail="loaded historical tree working set exceeds memory cap",
                         )
                     return
 
-                # Staging / SQLite disk size check.
+                # Staging / SQLite disk size check against this build's atomic reservation.
                 current_dir_bytes = max(observed_bytes, _directory_size(ephemeral_dir))
-                evict_now: list[tuple[Path, int | None]] = []
-                refusal: ReadRefusalError | None = None
+                needed_for_stage = (
+                    current_dir_bytes + _PUBLICATION_OVERHEAD_BYTES
+                    if stage == "sqlite_loaded"
+                    else current_dir_bytes
+                )
                 with self._lock:
                     build.staging_bytes = current_dir_bytes
                     build.peak_staging_bytes = max(build.peak_staging_bytes, current_dir_bytes)
                     self._update_peaks_locked()
-                    if current_dir_bytes > single_limit:
-                        self._builds_refused_temp_budget += 1
-                        refusal = _refusal_temp_budget(
-                            observed_bytes=current_dir_bytes,
-                            limit_bytes=single_limit,
-                            single_build=True,
-                            detail=f"exceeded during {stage}",
-                        )
-                    else:
-                        # Evict idle cache if needed to make room for live staging.
-                        self._evict_cache_to_fit_total_locked(evict_now)
-                        staging_all, active_snap_all, cached_all = self._byte_breakdown_locked()
-                        total_all = staging_all + active_snap_all + cached_all
-                        if total_all > self._budget.max_temp_bytes:
-                            self._builds_refused_temp_budget += 1
-                            refusal = _refusal_temp_budget(
-                                observed_bytes=total_all,
-                                limit_bytes=self._budget.max_temp_bytes,
-                                single_build=False,
-                                detail=f"aggregate temporary bytes exceeded during {stage}",
-                            )
-                for path, fd in evict_now:
-                    _cleanup_ephemeral_directory(path, fd)
-                if refusal is not None:
-                    raise refusal
-
-            tree_limits = TreeReadLimits(
-                max_total_bytes=min(TreeReadLimits().max_total_bytes, memory_limit)
-            )
-            assembler = ProjectionAssembler(
-                ledger,
-                accepted=coordinate,
-                publication_directory=ephemeral_dir,
-                bodies=bodies,
-                accepted_coordinates_by_sequence=accepted_coordinates_by_sequence(),
-                resolve_claim_digest=resolve_digest,
-                max_database_bytes=max_db_bytes,
-                on_stage_progress=_check_progress,
-            )
-            request = assembler.request(
-                output_staging_directory=ephemeral_dir / ".stage-build"
-            ).model_copy(update={"limits": tree_limits})
-            try:
-                result = assembler.assemble(request)
-            except BaseException as exc:
-                if _is_sqlite_full(exc):
-                    observed = max(_directory_size(ephemeral_dir), max_db_bytes + 1)
+                if needed_for_stage > reserved_budget:
                     with self._lock:
                         self._builds_refused_temp_budget += 1
                     raise _refusal_temp_budget(
-                        observed_bytes=observed,
-                        limit_bytes=max_db_bytes,
-                        single_build=(max_db_bytes == single_limit),
-                        detail="SQLite max_page_count ceiling hit during assembly",
-                    ) from exc
-                if isinstance(exc, ProjectionFormatError) and "byte limit" in str(exc).lower():
-                    with self._lock:
-                        self._builds_refused_memory_budget += 1
-                    raise _refusal_memory_budget(
-                        observed_bytes=max(build.tree_bytes, memory_limit + 1),
-                        limit_bytes=memory_limit,
-                        detail=str(exc),
-                    ) from exc
-                raise
+                        observed_bytes=needed_for_stage,
+                        limit_bytes=reserved_budget,
+                        single_build=(reserved_budget == single_limit),
+                        detail=f"exceeded reserved temporary budget during {stage}",
+                    )
 
+            max_tree_allowed = max(
+                1,
+                (
+                    memory_limit
+                    - _BASE_BUILD_MEMORY_BYTES
+                    - actual_gen_count * _PER_GENERATION_MEMORY_BYTES
+                )
+                // _TREE_MEMORY_AMPLIFICATION,
+            )
+            tree_limits = TreeReadLimits(
+                max_total_bytes=min(TreeReadLimits().max_total_bytes, max_tree_allowed)
+            )
+
+            # 4. Enter cutoff-bounded history reader as a context manager AND exit it
+            #    (running its exit-time integrity checks) BEFORE publishing to waiters.
+            with ExitStack() as stack:
+                resolve_digest: Callable[[str], tuple[str, ...]] | None = None
+                if history_reader_factory is not None:
+                    at_coord = AcceptedCoordinate.from_internal(coordinate)
+                    history_reader = stack.enter_context(history_reader_factory(at_coord))
+                    digest_memo: dict[str, tuple[str, ...]] = {}
+
+                    def _resolve_digest(digest: str) -> tuple[str, ...]:
+                        found = digest_memo.get(digest)
+                        if found is None:
+                            found = history_reader.identities_for_digest(digest)
+                            digest_memo[digest] = found
+                        return found
+
+                    resolve_digest = _resolve_digest
+
+                assembler = ProjectionAssembler(
+                    ledger,
+                    accepted=coordinate,
+                    publication_directory=ephemeral_dir,
+                    bodies=bodies,
+                    accepted_coordinates_by_sequence=coords_by_seq,
+                    resolve_claim_digest=resolve_digest,
+                    max_database_bytes=max_db_bytes,
+                    on_stage_progress=_check_progress,
+                )
+                request = assembler.request(
+                    output_staging_directory=ephemeral_dir / ".stage-build"
+                ).model_copy(update={"limits": tree_limits})
+                try:
+                    result = assembler.assemble(request)
+                except BaseException as exc:
+                    if _is_sqlite_full(exc):
+                        observed = max(_directory_size(ephemeral_dir), max_db_bytes + 1)
+                        with self._lock:
+                            self._builds_refused_temp_budget += 1
+                        raise _refusal_temp_budget(
+                            observed_bytes=observed,
+                            limit_bytes=reserved_budget,
+                            single_build=(reserved_budget == single_limit),
+                            detail="SQLite max_page_count ceiling hit during assembly",
+                        ) from exc
+                    if isinstance(exc, ProjectionFormatError) and "byte limit" in str(exc).lower():
+                        with self._lock:
+                            self._builds_refused_memory_budget += 1
+                        raise _refusal_memory_budget(
+                            observed_bytes=max(build.estimated_memory_bytes, memory_limit + 1),
+                            limit_bytes=memory_limit,
+                            detail=str(exc),
+                        ) from exc
+                    raise
+
+            # History reader context has exited cleanly (integrity verified).
             final_bytes = _directory_size(ephemeral_dir)
-            if final_bytes > single_limit:
+            if final_bytes > reserved_budget:
                 with self._lock:
                     self._builds_refused_temp_budget += 1
                 raise _refusal_temp_budget(
                     observed_bytes=final_bytes,
-                    limit_bytes=single_limit,
-                    single_build=True,
-                    detail="completed build exceeded single-build temporary byte cap",
+                    limit_bytes=reserved_budget,
+                    single_build=(reserved_budget == single_limit),
+                    detail="completed build exceeded reserved temporary byte budget",
                 )
 
             now = self._clock()
@@ -1166,33 +1407,24 @@ class HistoricalProjectionCoordinator:
                 lock_fd=lock_fd,
                 byte_size=final_bytes,
                 tree_bytes=build.tree_bytes,
+                estimated_memory_bytes=build.estimated_memory_bytes,
                 created_monotonic=now,
                 last_used_monotonic=now,
                 refcount=1,
             )
 
             with self._lock:
-                # Re-check aggregate temp budget (evicting idle cache if needed).
                 self._inflight.pop(build.key, None)
-                self._evict_cache_for_bytes_locked(final_bytes, to_clean)
-                staging_all, active_snap_all, cached_all = self._byte_breakdown_locked()
-                total_after = staging_all + active_snap_all + cached_all + final_bytes
-                if total_after > self._budget.max_temp_bytes:
-                    # Put back into inflight temporarily so finally block cleans up properly.
-                    self._inflight[build.key] = build
-                    self._builds_refused_temp_budget += 1
-                    raise _refusal_temp_budget(
-                        observed_bytes=total_after,
-                        limit_bytes=self._budget.max_temp_bytes,
-                        single_build=False,
-                        detail="completed build exceeded aggregate temporary byte budget",
-                    )
-
                 # Transfer ownership of lock_fd to entry (prevent double close in except).
                 lock_fd = None
                 entry.pending_waiters = build.waiters
-                self._ready[build.key] = entry
-                self._ready.move_to_end(build.key)
+                if self._closed or build.invalidate_on_complete:
+                    # Shutdown or explicit clear occurred while building: serve active
+                    # holders cleanly without publishing into the reusable/idle cache.
+                    entry.invalidated = True
+                else:
+                    self._ready[build.key] = entry
+                    self._ready.move_to_end(build.key)
                 self._entries[id(entry)] = entry
                 self._builds_completed += 1
                 self._update_peaks_locked()
@@ -1202,6 +1434,7 @@ class HistoricalProjectionCoordinator:
                     outcome="built",
                     wall_ms=wall_ms,
                     tree_bytes=build.tree_bytes,
+                    estimated_memory_bytes=build.estimated_memory_bytes,
                     staging_peak_bytes=max(build.peak_staging_bytes, final_bytes),
                     piece_bytes=final_bytes,
                 )
@@ -1217,19 +1450,22 @@ class HistoricalProjectionCoordinator:
                 git_oid=build.key.git_oid[:12],
                 wall_ms=round(wall_ms, 1),
                 tree_bytes=build.tree_bytes,
+                estimated_memory_bytes=build.estimated_memory_bytes,
                 piece_bytes=final_bytes,
                 staging_peak_bytes=max(build.peak_staging_bytes, final_bytes),
             )
-            for path, fd in to_clean:
-                _cleanup_ephemeral_directory(path, fd)
             return entry
 
         except BaseException as exc:
             now = self._clock()
             wall_ms = (now - build.started_monotonic) * 1000.0
+            deleting_charge = 0
             with self._lock:
                 self._inflight.pop(build.key, None)
                 self._live_dirs.discard(ephemeral_dir)
+                if dir_created:
+                    deleting_charge = max(build.staging_bytes, build.reserved_bytes)
+                    self._deleting_bytes += deleting_charge
                 self._builds_failed += 1
                 self._record_event_locked(
                     reason=build.reason,
@@ -1237,6 +1473,7 @@ class HistoricalProjectionCoordinator:
                     outcome="failed",
                     wall_ms=wall_ms,
                     tree_bytes=build.tree_bytes,
+                    estimated_memory_bytes=build.estimated_memory_bytes,
                     staging_peak_bytes=build.peak_staging_bytes,
                     piece_bytes=0,
                     detail=getattr(exc, "error_code", exc.__class__.__name__),
@@ -1244,10 +1481,12 @@ class HistoricalProjectionCoordinator:
                 build.error = exc
                 build.done = True
                 build.condition.notify_all()
-                self._slot_cond.notify_all()
-            _cleanup_ephemeral_directory(ephemeral_dir, lock_fd)
-            for path, fd in to_clean:
-                _cleanup_ephemeral_directory(path, fd)
+                if not dir_created:
+                    self._slot_cond.notify_all()
+            if dir_created:
+                self._perform_cleanups([(ephemeral_dir, lock_fd, deleting_charge)])
+            else:
+                _close_fd(lock_fd)
             logger.warning(
                 "historical_projection_build_failed",
                 reason=build.reason,
@@ -1257,39 +1496,82 @@ class HistoricalProjectionCoordinator:
                 error=getattr(exc, "error_code", exc.__class__.__name__),
             )
             raise
-        finally:
-            if history_reader is not None:
-                try:
-                    history_reader.close()
-                except Exception:
-                    pass
 
     def _release_entry(self, entry: _SnapshotEntry, *, invalidate: bool) -> None:
-        to_clean: list[tuple[Path, int | None]] = []
+        to_clean: list[tuple[Path, int | None, int]] = []
         with self._lock:
-            entry.refcount = max(0, entry.refcount - 1)
-            if invalidate:
-                entry.invalidated = True
-            entry.last_used_monotonic = self._clock()
-            if entry.refcount == 0 and entry.pending_waiters == 0:
-                self._maybe_retire_idle_entry_locked(entry, to_clean)
-            to_clean.extend(self._sweep_expired_locked(self._clock()))
+            self._drain_gc_releases_locked(to_clean)
+            now = self._clock()
+            self._apply_release_locked(entry, invalidate=invalidate, now=now, to_clean=to_clean)
+            to_clean.extend(self._sweep_expired_locked(now))
+            self._reschedule_expiry_timer_locked(now)
             self._update_peaks_locked()
             self._slot_cond.notify_all()
-        for path, fd in to_clean:
-            _cleanup_ephemeral_directory(path, fd)
+        self._perform_cleanups(to_clean)
+
+    def _release_entry_from_gc(self, entry: _SnapshotEntry) -> None:
+        """Deadlock-free release hook invoked by weakref finalization on abandonment."""
+
+        if not self._lock.acquire(blocking=False):
+            # Current thread (or another thread) holds self._lock: enqueue atomically so
+            # the lock holder drains and cleans it before releasing the lock.
+            self._pending_gc_releases.append(entry)
+            return
+        to_clean: list[tuple[Path, int | None, int]] = []
+        try:
+            self._drain_gc_releases_locked(to_clean)
+            now = self._clock()
+            self._apply_release_locked(entry, invalidate=False, now=now, to_clean=to_clean)
+            to_clean.extend(self._sweep_expired_locked(now))
+            self._reschedule_expiry_timer_locked(now)
+            self._update_peaks_locked()
+            self._slot_cond.notify_all()
+        finally:
+            self._lock.release()
+        self._perform_cleanups(to_clean)
+
+    def _drain_gc_releases_locked(self, to_clean: list[tuple[Path, int | None, int]]) -> None:
+        while self._pending_gc_releases:
+            try:
+                entry = self._pending_gc_releases.popleft()
+            except IndexError:
+                return
+            self._apply_release_locked(
+                entry, invalidate=False, now=entry.last_used_monotonic, to_clean=to_clean
+            )
+
+    def _apply_release_locked(
+        self,
+        entry: _SnapshotEntry,
+        *,
+        invalidate: bool,
+        now: float,
+        to_clean: list[tuple[Path, int | None, int]],
+    ) -> None:
+        entry.refcount = max(0, entry.refcount - 1)
+        if invalidate or self._closed:
+            entry.invalidated = True
+        entry.last_used_monotonic = now
+        if entry.refcount == 0 and entry.pending_waiters == 0:
+            self._maybe_retire_idle_entry_locked(entry, to_clean)
 
     def _maybe_retire_idle_entry_locked(
         self,
         entry: _SnapshotEntry,
-        to_clean: list[tuple[Path, int | None]],
+        to_clean: list[tuple[Path, int | None, int]],
     ) -> None:
         """Decide whether an idle entry stays in the short-lived cache or is deleted now."""
 
         if entry.removed:
             return
         cache_cap = self._budget.effective_cache_bytes
-        if entry.invalidated or cache_cap <= 0 or entry.byte_size > cache_cap:
+        if (
+            self._closed
+            or entry.invalidated
+            or cache_cap <= 0
+            or entry.byte_size > cache_cap
+            or self._ready.get(entry.key) is not entry
+        ):
             self._remove_ready_entry_locked(entry.key, entry, to_clean)
             return
 
@@ -1299,7 +1581,7 @@ class HistoricalProjectionCoordinator:
 
     def _enforce_cache_bounds_locked(
         self,
-        to_clean: list[tuple[Path, int | None]],
+        to_clean: list[tuple[Path, int | None, int]],
         *,
         keep: HistoricalSnapshotKey | None = None,
     ) -> None:
@@ -1310,13 +1592,14 @@ class HistoricalProjectionCoordinator:
                 (k, e) for k, e in self._ready.items() if e.refcount == 0 and e.pending_waiters == 0
             ]
             cached_bytes = sum(e.byte_size for _k, e in idle_entries)
-            staging, active_snap, _ = self._byte_breakdown_locked()
+            _st, reserved, deleting, active_snap, _ = self._byte_breakdown_locked()
             over_cache_bytes = cached_bytes > cache_cap
             over_cache_count = len(idle_entries) > max_entries
-            over_total = (staging + active_snap + cached_bytes) > self._budget.max_temp_bytes
+            over_total = (
+                reserved + deleting + active_snap + cached_bytes
+            ) > self._budget.max_temp_bytes
             if not (over_cache_bytes or over_cache_count or over_total):
                 break
-            # Evict oldest idle entry (avoiding `keep` if another idle entry exists).
             victim = next(((k, e) for k, e in idle_entries if k != keep), None)
             if victim is None:
                 victim = idle_entries[0] if idle_entries else None
@@ -1329,13 +1612,15 @@ class HistoricalProjectionCoordinator:
     def _evict_cache_for_bytes_locked(
         self,
         needed_bytes: int,
-        to_clean: list[tuple[Path, int | None]],
+        to_clean: list[tuple[Path, int | None, int]],
     ) -> None:
         """Evict LRU idle cached entries until ``needed_bytes`` fits within ``max_temp_bytes``."""
 
         while True:
-            staging, active_snap, cached = self._byte_breakdown_locked()
-            if staging + active_snap + cached + needed_bytes <= self._budget.max_temp_bytes:
+            _st, reserved, deleting, active_snap, cached = self._byte_breakdown_locked()
+            if reserved + deleting + active_snap + cached + needed_bytes <= (
+                self._budget.max_temp_bytes
+            ):
                 return
             victim = next(
                 (
@@ -1351,14 +1636,8 @@ class HistoricalProjectionCoordinator:
             self._remove_ready_entry_locked(v_key, v_entry, to_clean)
             self._cache_evictions_lru += 1
 
-    def _evict_cache_to_fit_total_locked(
-        self,
-        to_clean: list[tuple[Path, int | None]],
-    ) -> None:
-        self._evict_cache_for_bytes_locked(0, to_clean)
-
-    def _sweep_expired_locked(self, now: float) -> list[tuple[Path, int | None]]:
-        to_clean: list[tuple[Path, int | None]] = []
+    def _sweep_expired_locked(self, now: float) -> list[tuple[Path, int | None, int]]:
+        to_clean: list[tuple[Path, int | None, int]] = []
         ttl = self._budget.cache_ttl_seconds
         for key, entry in list(self._ready.items()):
             if entry.refcount > 0 or entry.pending_waiters > 0:
@@ -1372,7 +1651,7 @@ class HistoricalProjectionCoordinator:
         self,
         key: HistoricalSnapshotKey,
         entry: _SnapshotEntry,
-        to_clean: list[tuple[Path, int | None]],
+        to_clean: list[tuple[Path, int | None, int]],
     ) -> None:
         if entry.removed:
             return
@@ -1383,10 +1662,62 @@ class HistoricalProjectionCoordinator:
         self._live_dirs.discard(entry.ephemeral_dir)
         fd = entry.lock_fd
         entry.lock_fd = None
-        to_clean.append((entry.ephemeral_dir, fd))
+        # Retain byte charge in _deleting_bytes until physical rmtree completes!
+        self._deleting_bytes += entry.byte_size
+        to_clean.append((entry.ephemeral_dir, fd, entry.byte_size))
 
-    def _byte_breakdown_locked(self) -> tuple[int, int, int]:
+    def _perform_cleanups(self, to_clean: list[tuple[Path, int | None, int]]) -> None:
+        if not to_clean:
+            return
+        freed_total = 0
+        try:
+            for path, fd, byte_charge in to_clean:
+                try:
+                    _cleanup_ephemeral_directory(path, fd)
+                finally:
+                    freed_total += byte_charge
+        finally:
+            if freed_total:
+                with self._lock:
+                    self._deleting_bytes = max(0, self._deleting_bytes - freed_total)
+                    self._slot_cond.notify_all()
+
+    def _cancel_expiry_timer_locked(self) -> None:
+        if self._expiry_timer is not None:
+            self._expiry_timer.cancel()
+            self._expiry_timer = None
+
+    def _reschedule_expiry_timer_locked(self, now: float) -> None:
+        if not self._use_real_timer or self._closed or self._budget.cache_ttl_seconds <= 0:
+            self._cancel_expiry_timer_locked()
+            return
+        earliest: float | None = None
+        ttl = self._budget.cache_ttl_seconds
+        for entry in self._ready.values():
+            if entry.refcount == 0 and entry.pending_waiters == 0:
+                expiry = entry.last_used_monotonic + ttl
+                if earliest is None or expiry < earliest:
+                    earliest = expiry
+        if earliest is None:
+            self._cancel_expiry_timer_locked()
+            return
+        self._cancel_expiry_timer_locked()
+        delay = max(0.01, earliest - now + 0.01)
+        timer = threading.Timer(delay, self._on_expiry_timer)
+        timer.daemon = True
+        timer.start()
+        self._expiry_timer = timer
+
+    def _on_expiry_timer(self) -> None:
+        try:
+            self.sweep_expired()
+        except Exception:
+            logger.exception("historical_projection_expiry_sweep_failed")
+
+    def _byte_breakdown_locked(self) -> tuple[int, int, int, int, int]:
         staging = sum(b.staging_bytes for b in self._inflight.values())
+        reserved = sum(max(b.reserved_bytes, b.staging_bytes) for b in self._inflight.values())
+        deleting = self._deleting_bytes
         active_snap = sum(
             e.byte_size for e in self._entries.values() if e.refcount > 0 or e.pending_waiters > 0
         )
@@ -1395,13 +1726,15 @@ class HistoricalProjectionCoordinator:
             for e in self._entries.values()
             if e.refcount == 0 and e.pending_waiters == 0
         )
-        return staging, active_snap, cached
+        return staging, reserved, deleting, active_snap, cached
 
     def _update_peaks_locked(self) -> None:
-        staging, active_snap, cached = self._byte_breakdown_locked()
+        staging, reserved, deleting, active_snap, cached = self._byte_breakdown_locked()
         self._peak_staging_bytes = max(self._peak_staging_bytes, staging)
         self._peak_cache_bytes = max(self._peak_cache_bytes, cached)
-        self._peak_temp_bytes = max(self._peak_temp_bytes, staging + active_snap + cached)
+        self._peak_temp_bytes = max(
+            self._peak_temp_bytes, reserved + deleting + active_snap + cached
+        )
 
     def _record_event_locked(
         self,
@@ -1411,11 +1744,12 @@ class HistoricalProjectionCoordinator:
         outcome: str,
         wall_ms: float,
         tree_bytes: int,
+        estimated_memory_bytes: int,
         staging_peak_bytes: int,
         piece_bytes: int,
         detail: str | None = None,
     ) -> None:
-        _staging, _active_snap, cached = self._byte_breakdown_locked()
+        _st, _res, _del, _act, cached = self._byte_breakdown_locked()
         self._recent_events.append(
             HistoricalBuildEvent(
                 reason=reason,
@@ -1424,6 +1758,7 @@ class HistoricalProjectionCoordinator:
                 outcome=outcome,
                 wall_ms=round(wall_ms, 2),
                 tree_bytes=tree_bytes,
+                estimated_memory_bytes=estimated_memory_bytes,
                 staging_peak_bytes=staging_peak_bytes,
                 piece_bytes=piece_bytes,
                 active_builds=len(self._inflight),
@@ -1456,10 +1791,20 @@ def set_default_historical_projection_coordinator(
     return previous
 
 
-def close_default_historical_projections() -> None:
-    """Clean up all idle cached ephemeral projections on shutdown."""
+def clear_default_historical_projections() -> int:
+    """Clear idle cached ephemeral projections without closing the default coordinator."""
 
-    get_default_historical_projection_coordinator().close()
+    return get_default_historical_projection_coordinator().clear()
+
+
+def close_default_historical_projections() -> None:
+    """Shut down the current default coordinator and replace it with a clean instance."""
+
+    global _DEFAULT_COORDINATOR
+    with _DEFAULT_COORDINATOR_LOCK:
+        old = _DEFAULT_COORDINATOR
+        _DEFAULT_COORDINATOR = HistoricalProjectionCoordinator(budget=old.budget)
+    old.close()
 
 
 __all__ = [
@@ -1470,7 +1815,9 @@ __all__ = [
     "HistoricalProjectionBudget",
     "HistoricalProjectionCoordinator",
     "HistoricalSnapshotKey",
+    "clear_default_historical_projections",
     "close_default_historical_projections",
+    "estimate_build_memory_bytes",
     "get_default_historical_projection_coordinator",
     "set_default_historical_projection_coordinator",
 ]

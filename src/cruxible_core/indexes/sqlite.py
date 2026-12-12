@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import stat
 import threading
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -896,6 +897,93 @@ def lock_piece_shared(piece: Path, manifest: Path) -> int:
     return descriptor
 
 
+class _HandleResources:
+    """Idempotent owner of a ``ProjectionHandle``'s OS descriptors, holds, and ephemeral release.
+
+    Kept separate from ``ProjectionHandle`` (with no back-reference to the handle)
+    so ``weakref.finalize`` releases every descriptor, piece hold, MVCC pin, and
+    coordinator reservation identically on explicit ``close()`` and on abandonment.
+    """
+
+    def __init__(
+        self,
+        *,
+        connection: sqlite3.Connection,
+        source_descriptor: int | None = None,
+        hold_descriptor: int | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._closed = False
+        self.connection: sqlite3.Connection = connection
+        self.source_descriptor: int | None = source_descriptor
+        self.hold_descriptor: int | None = hold_descriptor
+        self.hold_key: Path | None = None
+        self.mvcc_pin_key: tuple[str, int] | None = None
+        self.ephemeral_dir: Path | None = None
+        self.ephemeral_release: Callable[[], None] | None = None
+        self.ephemeral_gc_release: Callable[[], None] | None = None
+
+    def close(self, *, from_gc: bool = False) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            conn = self.connection
+            src_fd = self.source_descriptor
+            hold_fd = self.hold_descriptor
+            hold_key = self.hold_key
+            mvcc_pin = self.mvcc_pin_key
+            ephem_dir = self.ephemeral_dir
+            ephem_rel = (
+                self.ephemeral_gc_release
+                if (from_gc and self.ephemeral_gc_release is not None)
+                else self.ephemeral_release
+            )
+            self.source_descriptor = None
+            self.hold_descriptor = None
+            self.hold_key = None
+            self.mvcc_pin_key = None
+            self.ephemeral_dir = None
+            self.ephemeral_release = None
+            self.ephemeral_gc_release = None
+        try:
+            try:
+                conn.close()
+            except sqlite3.ProgrammingError:
+                # A raw sqlite3 connection bound on another thread refuses cross-thread
+                # close during foreign-thread GC; let C deallocation finish closing it
+                # while still releasing all OS descriptors, holds, and coordinator state.
+                if not from_gc:
+                    raise
+        finally:
+            try:
+                if src_fd is not None:
+                    os.close(src_fd)
+            finally:
+                try:
+                    if hold_fd is not None:
+                        os.close(hold_fd)
+                finally:
+                    try:
+                        if hold_key is not None:
+                            _HOLDS.dropped(hold_key)
+                    finally:
+                        try:
+                            if mvcc_pin is not None:
+                                from cruxible_core.indexes.mvcc import release_mvcc_pin
+
+                                release_mvcc_pin(mvcc_pin)
+                        finally:
+                            try:
+                                if ephem_dir is not None:
+                                    forget_ephemeral_directory_metadata(ephem_dir)
+                                    shutil.rmtree(ephem_dir, ignore_errors=True)
+                                    forget_ephemeral_directory_metadata(ephem_dir)
+                            finally:
+                                if ephem_rel is not None:
+                                    ephem_rel()
+
+
 class ProjectionHandle:
     """An immutable read handle whose complete build was verified exactly once."""
 
@@ -910,14 +998,12 @@ class ProjectionHandle:
         source_descriptor: int | None = None,
         hold_descriptor: int | None = None,
     ) -> None:
-        self._source_descriptor = source_descriptor
-        # The shared lock that keeps this piece from eviction while the handle
-        # lives, and its entry in this process's hold registry.
-        self._hold_descriptor = hold_descriptor
-        self._hold_key: Path | None = None
-        self._mvcc_pin_key: tuple[str, int] | None = None
-        self._ephemeral_dir: Path | None = None
-        self._ephemeral_release: Callable[[], None] | None = None
+        self._resources = _HandleResources(
+            connection=connection,
+            source_descriptor=source_descriptor,
+            hold_descriptor=hold_descriptor,
+        )
+        self._finalizer = weakref.finalize(self, self._resources.close, from_gc=True)
         self.manifest_path = manifest_path
         self.manifest = manifest
         self.piece_paths = piece_paths
@@ -933,6 +1019,62 @@ class ProjectionHandle:
         self.typed = TypedStateReader(
             connection, accepted, _source_repository(accepted.repository_path)
         )
+
+    @property
+    def _source_descriptor(self) -> int | None:
+        return self._resources.source_descriptor
+
+    @_source_descriptor.setter
+    def _source_descriptor(self, value: int | None) -> None:
+        self._resources.source_descriptor = value
+
+    @property
+    def _hold_descriptor(self) -> int | None:
+        return self._resources.hold_descriptor
+
+    @_hold_descriptor.setter
+    def _hold_descriptor(self, value: int | None) -> None:
+        self._resources.hold_descriptor = value
+
+    @property
+    def _hold_key(self) -> Path | None:
+        return self._resources.hold_key
+
+    @_hold_key.setter
+    def _hold_key(self, value: Path | None) -> None:
+        self._resources.hold_key = value
+
+    @property
+    def _mvcc_pin_key(self) -> tuple[str, int] | None:
+        return self._resources.mvcc_pin_key
+
+    @_mvcc_pin_key.setter
+    def _mvcc_pin_key(self, value: tuple[str, int] | None) -> None:
+        self._resources.mvcc_pin_key = value
+
+    @property
+    def _ephemeral_dir(self) -> Path | None:
+        return self._resources.ephemeral_dir
+
+    @_ephemeral_dir.setter
+    def _ephemeral_dir(self, value: Path | None) -> None:
+        self._resources.ephemeral_dir = value
+
+    @property
+    def _ephemeral_release(self) -> Callable[[], None] | None:
+        return self._resources.ephemeral_release
+
+    @_ephemeral_release.setter
+    def _ephemeral_release(self, value: Callable[[], None] | None) -> None:
+        self._resources.ephemeral_release = value
+
+    @property
+    def _ephemeral_gc_release(self) -> Callable[[], None] | None:
+        return self._resources.ephemeral_gc_release
+
+    @_ephemeral_gc_release.setter
+    def _ephemeral_gc_release(self, value: Callable[[], None] | None) -> None:
+        self._resources.ephemeral_gc_release = value
 
     def attach_sources(
         self,
@@ -1193,32 +1335,9 @@ class ProjectionHandle:
             return
         if not self._closed:
             try:
-                self._connection.close()
+                self._resources.close(from_gc=False)
             finally:
-                if self._source_descriptor is not None:
-                    os.close(self._source_descriptor)
-                    self._source_descriptor = None
-                if self._hold_descriptor is not None:
-                    os.close(self._hold_descriptor)
-                    self._hold_descriptor = None
-                if self._hold_key is not None:
-                    _HOLDS.dropped(self._hold_key)
-                    self._hold_key = None
-                if self._mvcc_pin_key is not None:
-                    from cruxible_core.indexes.mvcc import release_mvcc_pin
-
-                    release_mvcc_pin(self._mvcc_pin_key)
-                    self._mvcc_pin_key = None
-                if self._ephemeral_dir is not None:
-                    ephemeral_dir = self._ephemeral_dir
-                    self._ephemeral_dir = None
-                    forget_ephemeral_directory_metadata(ephemeral_dir)
-                    shutil.rmtree(ephemeral_dir, ignore_errors=True)
-                    forget_ephemeral_directory_metadata(ephemeral_dir)
-                if self._ephemeral_release is not None:
-                    release_ephemeral = self._ephemeral_release
-                    self._ephemeral_release = None
-                    release_ephemeral()
+                self._finalizer.detach()
                 self._closed = True
 
     def __enter__(self) -> "ProjectionHandle":

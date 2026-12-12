@@ -3654,6 +3654,8 @@ class PlaybillInstance:
             # accepted record/receipt. Under MVCC, delegate to the bounded
             # historical projection coordinator without mutating projection.sqlite3.
             if has_mvcc_database(directory):
+                with self._state_lock:
+                    history_generations = len(self._recovered.history)
                 handle = self.historical_projections.bind_historical_projection(
                     directory=directory,
                     coordinate=verified,
@@ -3663,6 +3665,7 @@ class PlaybillInstance:
                     history_reader_factory=lambda at_coord: self.accepted_history_reader(
                         at=at_coord
                     ),
+                    history_generations=history_generations,
                 )
                 return self._projection_sources(handle)
             rebuilt = False

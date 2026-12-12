@@ -843,12 +843,23 @@ def initialize(
     max_database_bytes: int | None = None,
     progress_check: Callable[[int], None] | None = None,
 ) -> dict[str, int]:
+    if max_database_bytes is not None and max_database_bytes < 4096:
+        raise sqlite3.OperationalError("database or disk is full (budget smaller than one page)")
     connection = sqlite3.connect(path)
     progress_error: list[BaseException] = []
     try:
         if max_database_bytes is not None:
             page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
-            max_pages = max(1, max_database_bytes // max(page_size, 512))
+            max_pages = max_database_bytes // max(page_size, 512)
+            if max_pages < 1:
+                raise sqlite3.OperationalError(
+                    "database or disk is full (budget smaller than one page)"
+                )
+            # Ephemeral staging builds live in a private disposable directory that is
+            # deleted whole on failure; keeping rollback journals and temp B-trees in
+            # memory prevents unbounded auxiliary disk files outside max_page_count.
+            connection.execute("PRAGMA journal_mode = MEMORY")
+            connection.execute("PRAGMA temp_store = MEMORY")
             connection.execute(f"PRAGMA max_page_count = {max_pages}")
         if progress_check is not None:
 
@@ -856,7 +867,7 @@ def initialize(
                 try:
                     try:
                         size = path.stat().st_size
-                    except OSError:
+                    except FileNotFoundError:
                         size = 0
                     progress_check(size)
                 except BaseException as exc:
@@ -864,13 +875,19 @@ def initialize(
                     return 1
                 return 0
 
-            connection.set_progress_handler(_progress, 25_000)
+            connection.set_progress_handler(_progress, 5_000)
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute(f"PRAGMA user_version={PROJECTION_STORAGE_SCHEMA_VERSION}")
         connection.executescript(complete_schema_sql())
         if max_database_bytes is not None:
             page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
-            max_pages = max(1, max_database_bytes // max(page_size, 512))
+            max_pages = max_database_bytes // max(page_size, 512)
+            if max_pages < 1:
+                raise sqlite3.OperationalError(
+                    "database or disk is full (budget smaller than one page)"
+                )
+            connection.execute("PRAGMA journal_mode = MEMORY")
+            connection.execute("PRAGMA temp_store = MEMORY")
             connection.execute(f"PRAGMA max_page_count = {max_pages}")
         from cruxible_core.indexes.provider_heads import cold_provider_source
 

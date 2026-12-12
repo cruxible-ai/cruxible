@@ -900,3 +900,543 @@ def test_shared_evicted_snapshot_enforces_c14_restricted_capture_withholding(
     assert mgr.stats().cache_hits == 1
     instance.clear_ephemeral_projections()
     assert list(_projections(instance).glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+
+def test_line_derived_input_claim_digests_reconstruct_and_match_cold_oracle(
+    tmp_path: Path,
+) -> None:
+    """Genuine derivation Claim with input_claim_digests matches cold oracle at evicted gen."""
+    from cruxible_client.contracts.claim_types import (
+        claim_type_digest,
+        claim_type_path,
+        parse_claim_type,
+        render_claim_type,
+    )
+    from cruxible_client.contracts.claims import (
+        claim_artifact_digest,
+        claim_path,
+        parse_claim,
+        render_claim,
+    )
+    from tests.core_support._identity_support import accept_tree
+    from tests.test_claims.test_claim_retirement import _accept_historical_derivation_tree
+
+    instance, _owner = seed_write_surface(tmp_path)
+    instance.retention = RetentionSettings(generations=2)
+    # Allow derivation role on the title ClaimType so a genuine derivation Claim can be accepted.
+    ct_path = claim_type_path(f"{KIND}.title")
+    ct = parse_claim_type(
+        instance.tree_at(instance.accepted_coordinate().git_oid)[ct_path], path=ct_path
+    )
+    ct_v2 = ct.model_copy(
+        update={
+            "permitted_roles": ("derivation", "observation"),
+            "lifecycle": ct.lifecycle.model_copy(
+                update={"predecessor_digest": claim_type_digest(ct).tagged}
+            ),
+        }
+    )
+    accept_tree(instance, {ct_path: render_claim_type(ct_v2)}, name="allow-derivation-title")
+    _write(instance, _set(WI1, "title", "root-v1"), _set(f"{KIND}/wi-2", "title", "derived-v0"))
+
+    with instance.bind_accepted_projection(instance.accepted_coordinate()) as h:
+        rows = h.typed.connection.execute(
+            "SELECT subject_path, identity FROM claims WHERE lifecycle='live' AND predicate=?",
+            (f"{KIND}.title",),
+        ).fetchall()
+        claims_by_subject = {str(r[0]): str(r[1]) for r in rows}
+    root_id = claims_by_subject[f"subjects/{KIND}/wi-1.json"].removeprefix("Claim:")
+    der_id = claims_by_subject[f"subjects/{KIND}/wi-2.json"].removeprefix("Claim:")
+
+    tree = dict(instance.tree_at(instance.accepted_coordinate().git_oid))
+    root_claim = parse_claim(tree[claim_path(root_id)], path=claim_path(root_id))
+    root_v1_digest = claim_artifact_digest(root_claim).tagged
+    der_path = claim_path(der_id)
+    der_claim = parse_claim(tree[der_path], path=der_path)
+    derived_v1 = der_claim.model_copy(
+        update={
+            "statement": der_claim.statement.model_copy(update={"role": "derivation"}),
+            "backing": der_claim.backing.model_copy(
+                update={
+                    "input_claim_digests": (root_v1_digest,),
+                    "reducer_digest": "sha256:" + "8" * 64,
+                }
+            ),
+            "lifecycle": der_claim.lifecycle.model_copy(
+                update={"predecessor_digest": claim_artifact_digest(der_claim).tagged}
+            ),
+        }
+    )
+    tree[der_path] = render_claim(derived_v1)
+    _accept_historical_derivation_tree(instance, tree)
+
+    # Revise upstream Claim so root_v1_digest is no longer in the live claims table at target!
+    # This forces typed_state to invoke resolve_digest(root_v1_digest) via accepted_history_reader.
+    _write(instance, _set(WI1, "title", "root-v2-superseding"))
+    evicted_target = instance.accepted_coordinate()
+
+    for idx in range(6):
+        _write(instance, _set(WI1, "title", f"root-later-{idx}"))
+    instance.evict_projection_pieces()
+    assert evicted_target.git_oid not in _manifest_oids(instance)
+
+    mgr = HistoricalProjectionCoordinator()
+    instance.set_historical_projection_coordinator(mgr)
+    cold_digest = _cold_logical_digest(instance, evicted_target, tmp_path / "cold-derived")
+    with instance.bind_accepted_projection(evicted_target) as handle:
+        assert handle.manifest.logical_digest == cold_digest
+        pin_rows = handle.typed.connection.execute(
+            "SELECT source_identity, edge_kind, ordinal, target_identity, target_digest, "
+            "resolution_status "
+            "FROM pins WHERE source_identity=? AND edge_kind='consumed_claim_input'",
+            (f"Claim:{der_id}",),
+        ).fetchall()
+        assert [(r[0], r[1], r[2], r[3], r[4], r[5]) for r in pin_rows] == [
+            (
+                f"Claim:{der_id}",
+                "consumed_claim_input",
+                0,
+                f"Claim:{root_id}",
+                root_v1_digest,
+                "resolved",
+            )
+        ]
+    instance.clear_ephemeral_projections()
+
+
+def test_concurrent_distinct_builds_cannot_double_spend_temp_byte_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two simultaneous distinct builds cannot both reserve the same max_temp_bytes budget."""
+    instance, evicted_1, evicted_2, _ret = _build_evicted_world(
+        tmp_path, subject_count=4, post_generations=21
+    )
+    proj_dir = _projections(instance)
+    # Budget fits 1 build, NOT 2 concurrent builds.
+    cap = 4 * 1024 * 1024
+    mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_active_builds=2,
+            max_temp_bytes=cap,
+            max_single_build_bytes=cap,
+            cache_max_bytes=0,
+        )
+    )
+    instance.set_historical_projection_coordinator(mgr)
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+
+    entered = threading.Event()
+    release = threading.Event()
+    orig_assemble = ProjectionAssembler.assemble
+
+    def _gated_assemble(self: ProjectionAssembler, req: Any, *args: Any, **kwargs: Any) -> Any:
+        if req.git_oid == evicted_1.git_oid:
+            entered.set()
+            assert release.wait(timeout=10.0)
+        return orig_assemble(self, req, *args, **kwargs)
+
+    monkeypatch.setattr(ProjectionAssembler, "assemble", _gated_assemble)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(
+            service_playbill_get,
+            instance,
+            request=GetRequest(ref=WI1, at=evicted_1.git_oid),
+            access=access,
+        )
+        assert entered.wait(timeout=10.0)
+        assert mgr.stats().reserved_staging_bytes == cap
+        # While Build 1 holds the atomic reservation, Build 2 cannot double-spend the budget.
+        with pytest.raises(ReadRefusalError) as exc:
+            service_playbill_get(
+                instance,
+                request=GetRequest(ref=WI1, at=evicted_2.git_oid),
+                access=access,
+            )
+        assert exc.value.error_code == "cruxible.read.historical_build_temp_budget_exceeded"
+        assert exc.value.context.get("single_build") is False
+        assert exc.value.context.get("retryable") is True
+        release.set()
+        res1 = f1.result(timeout=15.0)
+    assert isinstance(res1.card, GetSubjectCard)
+    assert mgr.stats().peak_temp_bytes <= cap
+    assert mgr.stats().total_temp_bytes == 0
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+
+def test_sub_page_budget_rejected_before_sqlite_and_publication_overhead_bounded(
+    tmp_path: Path,
+) -> None:
+    """Budgets below minimum page+overhead reject before creating directories or SQLite."""
+    instance, evicted_1, _evicted_2, _ret = _build_evicted_world(
+        tmp_path, subject_count=3, post_generations=21
+    )
+    proj_dir = _projections(instance)
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+
+    for tiny in (1024, 4096, 32 * 1024):
+        mgr = HistoricalProjectionCoordinator(
+            budget=HistoricalProjectionBudget(
+                max_single_build_bytes=tiny,
+                max_temp_bytes=10 * 1024 * 1024,
+            )
+        )
+        instance.set_historical_projection_coordinator(mgr)
+        with pytest.raises(ReadRefusalError) as exc:
+            service_playbill_get(
+                instance, request=GetRequest(ref=WI1, at=evicted_1.git_oid), access=access
+            )
+        assert exc.value.error_code == "cruxible.read.historical_build_temp_budget_exceeded"
+        assert exc.value.context.get("single_build") is True
+        assert mgr.stats().builds_started == 0
+        assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+
+def test_memory_bound_accounts_for_working_set_and_long_history(tmp_path: Path) -> None:
+    """Working-set amplification and long history length cannot bypass max_build_memory_bytes."""
+    instance, evicted_1, _evicted_2, _ret = _build_evicted_world(
+        tmp_path, subject_count=3, post_generations=21
+    )
+    proj_dir = _projections(instance)
+    paths = instance._validated_paths(instance.root, instance.descriptor.storage)
+    raw_tree_bytes = sum(
+        int(e.size or 0) for e in instance._ledger.list_tree_with_sizes(evicted_1.git_oid)
+    )
+    assert raw_tree_bytes > 0
+
+    # 1. Budget above raw_tree_bytes but below amplified working set -> refused pre-read!
+    amplified_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(max_build_memory_bytes=raw_tree_bytes + 512 * 1024)
+    )
+    with pytest.raises(ReadRefusalError) as amp_exc:
+        amplified_mgr.bind_historical_projection(
+            directory=proj_dir,
+            coordinate=evicted_1,
+            ledger=instance._ledger,
+            bodies=ContentAddressedBodyStore(paths["cas"]),
+            accepted_coordinates_by_sequence=instance._accepted_coordinates_by_sequence,
+            history_generations=25,
+        )
+    assert amp_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+    # 2. Small target tree with long subsequent history (50,000 generations -> ~50 MiB overhead)
+    #    refused cleanly even when amplified tree alone fits comfortably in 20 MiB!
+    long_hist_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(max_build_memory_bytes=20 * 1024 * 1024)
+    )
+    with pytest.raises(ReadRefusalError) as hist_exc:
+        long_hist_mgr.bind_historical_projection(
+            directory=proj_dir,
+            coordinate=evicted_1,
+            ledger=instance._ledger,
+            bodies=ContentAddressedBodyStore(paths["cas"]),
+            accepted_coordinates_by_sequence=instance._accepted_coordinates_by_sequence,
+            history_generations=50_000,
+        )
+    assert hist_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+
+def test_abandoned_handle_releases_fds_and_holds_and_gc_does_not_deadlock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Abandoned cyclic handle frees FDs + _HOLDS and never deadlocks if GC runs under lock."""
+    import errno as _errno
+
+    instance, evicted_1, _evicted_2, _ret = _build_evicted_world(
+        tmp_path, subject_count=3, post_generations=21
+    )
+    proj_dir = _projections(instance)
+    holds_before = dict(proj_sqlite._HOLDS.counts)
+
+    trigger_gc = [False]
+
+    def _gc_triggering_clock() -> float:
+        if trigger_gc[0]:
+            trigger_gc[0] = False
+            gc.collect()
+        return time.monotonic()
+
+    mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(cache_max_bytes=0),
+        clock=_gc_triggering_clock,
+    )
+    instance.set_historical_projection_coordinator(mgr)
+
+    handle = instance.bind_accepted_projection(evicted_1)
+    abandoned_dir = handle.manifest_path.parent
+    src_fd = handle._source_descriptor
+    hold_fd = handle._hold_descriptor
+    assert src_fd is not None and hold_fd is not None
+    # Create a reference cycle so only cyclic gc.collect() collects the handle!
+    cycle: list[Any] = [handle]
+    setattr(handle, "_test_cycle", cycle)
+    del handle, cycle
+
+    # Trigger cyclic GC *inside* mgr.stats() while mgr._lock is held -> must not deadlock!
+    trigger_gc[0] = True
+    done = threading.Event()
+    stats_box: list[Any] = []
+
+    def _call_stats() -> None:
+        stats_box.append(mgr.stats())
+        done.set()
+
+    t = threading.Thread(target=_call_stats, daemon=True)
+    t.start()
+    assert done.wait(timeout=5.0), "Deadlock detected when cyclic GC ran while holding lock!"
+    t.join(timeout=2.0)
+
+    # Descriptors, _HOLDS, and directory must all be released!
+    for fd in (src_fd, hold_fd):
+        with pytest.raises(OSError) as fd_exc:
+            os.fstat(fd)
+        assert fd_exc.value.errno == _errno.EBADF
+    assert dict(proj_sqlite._HOLDS.counts) == holds_before
+    assert not abandoned_dir.exists()
+    assert mgr.stats().total_temp_bytes == 0
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+    # Also verify failure inside attach_sources releases FDs, _HOLDS, and coordinator entry.
+    def _boom(*_args: Any, **_kwargs: Any) -> None:
+        raise ProjectionIntegrityError("simulated attach_sources failure")
+
+    monkeypatch.setattr(proj_sqlite.ProjectionHandle, "require_source_authentication", _boom)
+    with pytest.raises(ProjectionIntegrityError, match="simulated attach_sources failure"):
+        instance.bind_accepted_projection(evicted_1)
+    assert dict(proj_sqlite._HOLDS.counts) == holds_before
+    assert mgr.stats().total_temp_bytes == 0
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+
+def test_shutdown_close_forbids_cache_repopulation_and_timer_reaps_idle_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In-flight builds finishing after close() never cache; real TTL timer auto-reaps idle."""
+    instance, evicted_1, evicted_2, _ret = _build_evicted_world(
+        tmp_path, subject_count=3, post_generations=21
+    )
+    proj_dir = _projections(instance)
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+
+    # 1. Two gated in-flight builds finishing after close() leave 0 cached snapshots.
+    mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(max_active_builds=2, cache_ttl_seconds=30.0)
+    )
+    instance.set_historical_projection_coordinator(mgr)
+    both_entered = threading.Barrier(3)
+    release = threading.Event()
+    orig_assemble = ProjectionAssembler.assemble
+
+    def _gated(self: ProjectionAssembler, req: Any, *args: Any, **kwargs: Any) -> Any:
+        both_entered.wait(timeout=10.0)
+        assert release.wait(timeout=10.0)
+        return orig_assemble(self, req, *args, **kwargs)
+
+    monkeypatch.setattr(ProjectionAssembler, "assemble", _gated)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(
+            service_playbill_get,
+            instance,
+            request=GetRequest(ref=WI1, at=evicted_1.git_oid),
+            access=access,
+        )
+        f2 = pool.submit(
+            service_playbill_get,
+            instance,
+            request=GetRequest(ref=WI1, at=evicted_2.git_oid),
+            access=access,
+        )
+        both_entered.wait(timeout=10.0)
+        mgr.close()
+        release.set()
+        f1.result(timeout=15.0)
+        f2.result(timeout=15.0)
+
+    assert mgr.stats().cached_snapshots == 0
+    assert mgr.stats().total_temp_bytes == 0
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+    # 2. Real-clock automatic idle TTL expiry reaps directory without any further calls.
+    monkeypatch.setattr(ProjectionAssembler, "assemble", orig_assemble)
+    auto_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(cache_ttl_seconds=0.15)
+    )
+    instance.set_historical_projection_coordinator(auto_mgr)
+    with instance.bind_accepted_projection(evicted_1) as h:
+        auto_dir = h.manifest_path.parent
+    assert auto_dir.exists()
+    deadline = time.monotonic() + 3.0
+    while auto_dir.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not auto_dir.exists()
+    assert auto_mgr.stats().total_temp_bytes == 0
+    auto_mgr.close()
+
+
+def test_interrupted_waiter_and_midflight_cancel_do_not_strand_pending_waiters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An exception from Condition.wait() or mid-flight cancel never strands pending_waiters."""
+    instance, evicted_1, _evicted_2, _ret = _build_evicted_world(
+        tmp_path, subject_count=3, post_generations=21
+    )
+    proj_dir = _projections(instance)
+    paths = instance._validated_paths(instance.root, instance.descriptor.storage)
+    mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(cache_max_bytes=0, wait_timeout_seconds=10.0)
+    )
+    instance.set_historical_projection_coordinator(mgr)
+
+    entered = threading.Event()
+    release = threading.Event()
+    orig_assemble = ProjectionAssembler.assemble
+
+    def _gated(self: ProjectionAssembler, req: Any, *args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        assert release.wait(timeout=10.0)
+        return orig_assemble(self, req, *args, **kwargs)
+
+    monkeypatch.setattr(ProjectionAssembler, "assemble", _gated)
+
+    cancel_w2 = threading.Event()
+
+    def _run_builder() -> Path:
+        with mgr.bind_historical_projection(
+            directory=proj_dir,
+            coordinate=evicted_1,
+            ledger=instance._ledger,
+            bodies=ContentAddressedBodyStore(paths["cas"]),
+            accepted_coordinates_by_sequence=instance._accepted_coordinates_by_sequence,
+            history_reader_factory=lambda at_c: instance.accepted_history_reader(at=at_c),
+        ) as h:
+            return h.manifest_path.parent
+
+    def _run_cancelled_waiter() -> None:
+        mgr.bind_historical_projection(
+            directory=proj_dir,
+            coordinate=evicted_1,
+            ledger=instance._ledger,
+            bodies=ContentAddressedBodyStore(paths["cas"]),
+            accepted_coordinates_by_sequence=instance._accepted_coordinates_by_sequence,
+            cancel_event=cancel_w2,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fb = pool.submit(_run_builder)
+        assert entered.wait(timeout=10.0)
+        fw = pool.submit(_run_cancelled_waiter)
+        deadline = time.monotonic() + 5.0
+        while mgr.stats().active_waiters < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        cancel_w2.set()
+        with pytest.raises(ReadRefusalError) as c_exc:
+            fw.result(timeout=5.0)
+        assert c_exc.value.error_code == "cruxible.read.historical_build_wait_timeout"
+        release.set()
+        built_dir = fb.result(timeout=15.0)
+
+    assert not built_dir.exists()
+    assert mgr.stats().active_waiters == 0
+    assert mgr.stats().total_temp_bytes == 0
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+    # Now simulate Condition.wait() raising an exception AFTER the builder already published
+    # entry with pending_waiters=1, verifying the finally block releases pending_waiters.
+    entered.clear()
+    release.clear()
+    injected_error = RuntimeError("simulated waiter interruption")
+
+    class _InterruptingCondition:
+        def __init__(self, inner: threading.Condition) -> None:
+            self._inner = inner
+
+        def wait(self, timeout: float | None = None) -> bool:
+            self._inner.wait(timeout=timeout)
+            raise injected_error
+
+        def notify_all(self) -> None:
+            self._inner.notify_all()
+
+    orig_cond = threading.Condition
+
+    def _patched_cond(lock: Any = None) -> Any:
+        return _InterruptingCondition(orig_cond(lock))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fb2 = pool.submit(_run_builder)
+        assert entered.wait(timeout=10.0)
+        # Swap condition on the active in-flight build so the joining waiter raises on wakeup.
+        with mgr._lock:
+            inflight_obj = next(iter(mgr._inflight.values()))
+            inflight_obj.condition = _patched_cond(mgr._lock)
+        fw2 = pool.submit(
+            mgr.bind_historical_projection,
+            directory=proj_dir,
+            coordinate=evicted_1,
+            ledger=instance._ledger,
+            bodies=ContentAddressedBodyStore(paths["cas"]),
+            accepted_coordinates_by_sequence=instance._accepted_coordinates_by_sequence,
+        )
+        deadline = time.monotonic() + 5.0
+        while mgr.stats().active_waiters < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        release.set()
+        built_dir_2 = fb2.result(timeout=15.0)
+        with pytest.raises(RuntimeError, match="simulated waiter interruption"):
+            fw2.result(timeout=5.0)
+
+    assert not built_dir_2.exists()
+    assert mgr.stats().active_waiters == 0
+    assert mgr.stats().total_temp_bytes == 0
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+
+def test_delayed_or_evicted_cursor_pagination_rebuilds_cleanly_with_exact_parity(
+    tmp_path: Path,
+) -> None:
+    """If cache evicts between cursor pages, subsequent pages rebuild cleanly with exact parity."""
+    instance, evicted_1, evicted_2, _ret = _build_evicted_world(
+        tmp_path, subject_count=8, post_generations=21
+    )
+    mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(cache_max_entries=1, cache_ttl_seconds=30.0)
+    )
+    instance.set_historical_projection_coordinator(mgr)
+
+    # Uninterrupted reference pagination.
+    expected_ids: list[str] = []
+    cur: str | None = None
+    while True:
+        page = service_playbill_query(
+            instance, request=QueryRequest(kind=KIND, at=evicted_1.git_oid, limit=3, cursor=cur)
+        )
+        expected_ids.extend(str(r["subject"]) for r in page.rows)
+        if not page.truncated or page.next_cursor is None:
+            break
+        cur = page.next_cursor
+    assert mgr.stats().builds_started == 1
+
+    # Interleaved eviction between pages: page 1 -> read evicted_2 (evicts evicted_1) -> page 2+.
+    mgr.clear()
+    got_ids: list[str] = []
+    cur = None
+    page_num = 0
+    while True:
+        page = service_playbill_query(
+            instance, request=QueryRequest(kind=KIND, at=evicted_1.git_oid, limit=3, cursor=cur)
+        )
+        got_ids.extend(str(r["subject"]) for r in page.rows)
+        page_num += 1
+        if page_num == 1:
+            # Force LRU eviction of evicted_1 before page 2.
+            with instance.bind_accepted_projection(evicted_2):
+                pass
+        if not page.truncated or page.next_cursor is None:
+            break
+        cur = page.next_cursor
+
+    assert got_ids == expected_ids
+    mgr.clear()
+    assert list(_projections(instance).glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
