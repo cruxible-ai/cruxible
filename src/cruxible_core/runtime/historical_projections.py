@@ -365,19 +365,24 @@ def _cleanup_ephemeral_directory(ephemeral_dir: Path, lock_fd: int | None = None
 
 
 def _is_sqlite_full(exc: BaseException) -> bool:
-    if isinstance(exc, sqlite3.Error):
-        code = getattr(exc, "sqlite_errorcode", None)
-        if code == 13:  # SQLITE_FULL
+    # A failed savepoint rollback can mask SQLITE_FULL in __context__.
+    pending = [exc]
+    seen: set[int] = set()
+    while pending:
+        error = pending.pop()
+        if id(error) in seen:
+            continue
+        seen.add(id(error))
+        if isinstance(error, sqlite3.Error) and (
+            getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
+            or getattr(error, "sqlite_errorname", None) == "SQLITE_FULL"
+            or "database or disk is full" in str(error).lower()
+        ):
             return True
-        name = getattr(exc, "sqlite_errorname", None)
-        if name == "SQLITE_FULL":
-            return True
-        text = str(exc).lower()
-        if "database or disk is full" in text:
-            return True
-    cause = exc.__cause__
-    if cause is not None and cause is not exc:
-        return _is_sqlite_full(cause)
+        if error.__cause__ is not None:
+            pending.append(error.__cause__)
+        if error.__context__ is not None:
+            pending.append(error.__context__)
     return False
 
 

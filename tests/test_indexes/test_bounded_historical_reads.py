@@ -1440,3 +1440,28 @@ def test_delayed_or_evicted_cursor_pagination_rebuilds_cleanly_with_exact_parity
     assert got_ids == expected_ids
     mgr.clear()
     assert list(_projections(instance).glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+
+def test_sqlite_full_survives_secondary_savepoint_errors() -> None:
+    import sqlite3
+
+    from cruxible_core.runtime.historical_projections import _is_sqlite_full
+
+    # SQLite automatically rolls back the entire transaction on SQLITE_FULL.
+    # A later rollback to the now missing savepoint masks the original error.
+    db = sqlite3.connect(":memory:")
+    try:
+        db.execute("CREATE TABLE records (payload BLOB)")
+        db.execute("PRAGMA max_page_count=2")
+        db.execute("SAVEPOINT populate_citations")
+        with pytest.raises(sqlite3.Error, match="no such savepoint") as failure:
+            try:
+                db.execute("INSERT INTO records VALUES (zeroblob(1048576))")
+            except sqlite3.Error:
+                db.execute("ROLLBACK TO populate_citations")
+        assert _is_sqlite_full(failure.value)
+        unrelated = sqlite3.OperationalError("database is locked")
+        unrelated.__context__ = unrelated
+        assert not _is_sqlite_full(unrelated)
+    finally:
+        db.close()
