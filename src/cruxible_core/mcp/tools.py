@@ -13,10 +13,10 @@ from pydantic.json_schema import SkipJsonSchema, WithJsonSchema
 from typing_extensions import TypeAliasType
 
 from cruxible_client import contracts
-from cruxible_client.authoring.inputs import AuthoringInput, ClaimInput
 from cruxible_client.authoring.links import GuidanceLinkOutcome
 from cruxible_client.contracts._read_limits import PROPOSAL_REASON_CODE_HELP
 from cruxible_client.contracts.attestations import AnyApprovalAttestation
+from cruxible_client.contracts.authoring.inputs import AuthoringInput, ClaimInput
 from cruxible_client.contracts.authoring.models import (
     BlockDetachResult,
     SnapshotSelectionObservation,

@@ -17,7 +17,13 @@ from cruxible_client.authoring.examples import (
     authoring_example,
 )
 from cruxible_client.authoring.files import FileCatalogEditError, WorkspaceCatalog
-from cruxible_client.authoring.inputs import (
+from cruxible_client.authoring.section_read import SectionReadError, read_section
+from cruxible_client.authoring.source_file import (
+    SourceFileError,
+    source_add_for,
+    source_ingest_for,
+)
+from cruxible_client.contracts.authoring.inputs import (
     AuthoringInput,
     CapabilityInput,
     CaptureContractInput,
@@ -25,12 +31,6 @@ from cruxible_client.authoring.inputs import (
     ContractInput,
     ProcedureMandateInput,
     lower_authoring_input,
-)
-from cruxible_client.authoring.section_read import SectionReadError, read_section
-from cruxible_client.authoring.source_file import (
-    SourceFileError,
-    source_add_for,
-    source_ingest_for,
 )
 from cruxible_client.contracts.errors import WriteRefusalError
 from cruxible_client.contracts.write import (

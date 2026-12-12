@@ -8,8 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from cruxible_client.authoring.blocks import assert_independent_projection_evidence
-from cruxible_client.authoring.inputs import ClaimInput, lower_bound_claim_input
 from cruxible_client.authoring.selectors import WorkspaceFiles, source_content_for_observation
+from cruxible_client.contracts.authoring.inputs import ClaimInput, lower_bound_claim_input
 from cruxible_client.contracts.authoring.models import (
     ClaimAuthoringPayload,
     WorkingAnchorWindow,

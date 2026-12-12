@@ -11,7 +11,7 @@ import pytest
 from click.testing import CliRunner
 
 from cruxible_client import contracts
-from cruxible_client.authoring.world_stub import render_world_stub_for
+from cruxible_client.authoring.schema_stub import render_schema_stub_for
 from cruxible_core.cli.commands import playbill as playbill_commands
 from cruxible_core.cli.context import CliContextState, save_cli_context
 from cruxible_core.cli.main import MUTATING_COMMAND_TARGETS, cli
@@ -857,4 +857,4 @@ def test_the_world_stub_leaf_is_a_read_and_stays_out_of_the_mutating_inventory(
     assert "severity" in result.stdout and "sec.vulnerability" in result.stdout
     # The leaf reaches the client through the client package's own sanctioned
     # entry point, not through a private constructor.
-    assert render_world_stub_for is playbill_commands.render_world_stub_for
+    assert render_schema_stub_for is playbill_commands.render_schema_stub_for

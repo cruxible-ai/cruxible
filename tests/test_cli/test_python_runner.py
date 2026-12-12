@@ -15,7 +15,7 @@ from click.testing import CliRunner
 import cruxible_client
 import cruxible_core
 from cruxible_client.authoring.env_file import ENV_FILE_ENV
-from cruxible_client.authoring.world_stub_cache import CachedWorldStub
+from cruxible_client.authoring.schema_stub import CachedSchemaStub
 from cruxible_core.cli.commands import python_runner
 from cruxible_core.cli.main import cli
 from cruxible_core.cli.principal_settings import write_principal_settings
@@ -193,8 +193,8 @@ def test_check_without_pyright_refuses_with_the_install_repair(
     assert stub_reads == []
 
 
-def _real_stub(tmp_path: Path) -> Path:
-    """The compact schema.py rendered for a realistic vocabulary."""
+def _render_real_stub() -> Any:
+    """Render the compact schema.py (+ companion schema_types.py) for a realistic vocabulary."""
 
     from cruxible_client.authoring.schema_stub import render_schema_stub
     from cruxible_client.contracts.claim_type_inputs import (
@@ -214,15 +214,21 @@ def _real_stub(tmp_path: Path) -> Path:
             tree={},
         ).model_dump(mode="json")
     ]
+    return render_schema_stub(
+        envelopes,
+        subject_kinds=[OrientSubjectKind(kind="sec.vuln", rule="minted", keys=())],
+    )
+
+
+def _real_stub(tmp_path: Path) -> Path:
+    """Write schema.py (and companion schema_types.py) for a realistic vocabulary."""
+
+    rendered = _render_real_stub()
     stub = tmp_path / "stubs" / "schema.py"
     stub.parent.mkdir()
-    stub.write_text(
-        render_schema_stub(
-            envelopes,
-            subject_kinds=[OrientSubjectKind(kind="sec.vuln", rule="minted", keys=())],
-        ),
-        encoding="utf-8",
-    )
+    stub.write_text(rendered, encoding="utf-8")
+    if isinstance(rendered.types_text, str):
+        (stub.parent / "schema_types.py").write_text(rendered.types_text, encoding="utf-8")
     return stub
 
 
@@ -245,7 +251,7 @@ def test_check_passes_a_valid_script_and_names_a_bad_field_and_enum_member(
     monkeypatch.setattr(
         python_runner,
         "_stub_for_check",
-        lambda obj: CachedWorldStub("inst_world", stub, "reused", None),
+        lambda obj: CachedSchemaStub("inst_world", stub, "reused", None),
     )
     good = tmp_path / "good.py"
     good.write_text(_SCRIPT, encoding="utf-8")
@@ -281,18 +287,18 @@ def test_check_passes_a_valid_script_and_names_a_bad_field_and_enum_member(
 def test_check_reads_the_stub_through_the_per_instance_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cruxible_client.authoring import world_stub_cache
+    from cruxible_client.authoring import schema_stub
     from cruxible_core.cli.commands import _common
     from tests.test_client.test_world_stub_cache import _Client
 
-    rendered = _real_stub(tmp_path).read_text(encoding="utf-8")
+    rendered = _render_real_stub()
     renders: list[str] = []
 
-    def render(client: Any, instance_id: str, *, workspace: Any) -> str:
+    def render(client: Any, instance_id: str, *, workspace: Any) -> Any:
         renders.append(instance_id)
         return rendered
 
-    monkeypatch.setattr(world_stub_cache, "render_world_stub_for", render)
+    monkeypatch.setattr(schema_stub, "render_schema_stub_for", render)
     monkeypatch.setattr(_common, "_get_client", _Client)
     script = tmp_path / "good.py"
     script.write_text(_SCRIPT, encoding="utf-8")
@@ -301,7 +307,7 @@ def test_check_reads_the_stub_through_the_per_instance_cache(
     first = CliRunner().invoke(cli, args)
     second = CliRunner().invoke(cli, args)
 
-    cache = world_stub_cache.world_stub_cache_directory("inst_world") / "schema.py"
+    cache = schema_stub.schema_stub_cache_directory("inst_world") / "schema.py"
     assert first.exit_code == 0, first.output
     assert first.output.splitlines()[0] == f"stub: {cache} (rendered)"
     assert second.output.splitlines()[0] == f"stub: {cache} (reused)"

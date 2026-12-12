@@ -2,7 +2,6 @@
 
 import pytest
 
-from cruxible_client.authoring.inputs import lower_authoring_input
 from cruxible_client.authoring.procedures import (
     Handle,
     ProcedureCompositionError,
@@ -14,6 +13,7 @@ from cruxible_client.authoring.procedures import (
     lower_procedure_spec,
 )
 from cruxible_client.authoring.sdk import Cruxible
+from cruxible_client.contracts.authoring.inputs import lower_authoring_input
 from cruxible_client.contracts.capabilities import Capability
 from cruxible_client.contracts.procedures.authored import ProcedureSpecError
 from cruxible_client.contracts.procedures.slots import ProcedureSlot
@@ -269,8 +269,8 @@ def test_a_sequence_declares_hard_caps_only():
 def test_sdk_changeset_carries_procedure_line_and_mandate_together():
     from datetime import UTC, datetime
 
-    from cruxible_client.authoring.inputs import ProcedureMandateInput
     from cruxible_client.authoring.sdk import ChangeSetDraft
+    from cruxible_client.contracts.authoring.inputs import ProcedureMandateInput
     from cruxible_client.contracts.authoring.models import authoring_member_identity
 
     pb = object.__new__(Cruxible)  # These public builders do not require transport.

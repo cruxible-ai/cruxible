@@ -2406,9 +2406,7 @@ def _trigger_member(context: _MemberContext) -> _MemberVerdict:
             line_input = _line_trigger_input(target.line)
     runbook_live: bool | None = None
     if trigger.runbook is not None:
-        from cruxible_core.runbooks.law import candidate_runbook_live
-
-        runbook_live = candidate_runbook_live(context.candidate_tree, trigger.runbook.name)
+        runbook_live = _candidate_runbook_live(context.candidate_tree, trigger.runbook.name)
     law = evaluate_trigger_law(
         trigger,
         path=context.path,
@@ -2478,12 +2476,37 @@ def _procedure_runbook_dependents(context: _MemberContext, procedure: Any) -> tu
     return tuple(sorted(stranded, key=lambda item: item.encode("utf-8")))
 
 
+def _candidate_runbook_live(tree: Mapping[str, bytes], name: str) -> bool:
+    """Whether the candidate holds a live Runbook of this name: one path lookup."""
+
+    from cruxible_client.contracts.runbooks import RunbookFormatError, parse_runbook, runbook_path
+
+    try:
+        path = runbook_path(name)
+    except RunbookFormatError:
+        return False
+    content = tree.get(path)
+    if content is None:
+        return False
+    try:
+        return parse_runbook(content, path=path).lifecycle.state == "live"
+    except RunbookFormatError:
+        return False
+
+
 def _runbook_member(context: _MemberContext) -> _MemberVerdict:
     """Judge one Runbook: its succession, and the Lines, Procedures and actions it names."""
 
-    from cruxible_client.contracts.runbooks import parse_runbook
+    from cruxible_client.contracts.procedures.artifacts import ProcedureArtifact
+    from cruxible_client.contracts.runbooks import (
+        AcceptedRunbook,
+        RunbookLineState,
+        RunbookProcedureState,
+        evaluate_runbook_law,
+        parse_runbook,
+        runbook_digest,
+    )
     from cruxible_core.compiler.compiler import admits_revision_74
-    from cruxible_core.runbooks.law import judge_runbook_member
 
     parsed = parse_runbook(context.content, path=context.path)
     if (
@@ -2501,27 +2524,53 @@ def _runbook_member(context: _MemberContext) -> _MemberVerdict:
                 ),
             )
         )
-    verdict = judge_runbook_member(
-        context.content,
+    predecessor: AcceptedRunbook | None = None
+    if context.parent_content is not None:
+        previous = parse_runbook(context.parent_content, path=context.path)
+        predecessor = AcceptedRunbook(
+            path=context.path,
+            runbook=previous,
+            artifact_digest=runbook_digest(previous).tagged,
+        )
+    line_states: dict[str, RunbookLineState] = {}
+    procedure_states: dict[str, RunbookProcedureState] = {}
+    if parsed.lifecycle.state == "live":
+        for identity in parsed.lines:
+            accepted_line = context.resolved.lines.get(identity.qualified)
+            line = getattr(accepted_line, "line", None)
+            if isinstance(line, LineSpec):
+                line_states[identity.qualified] = RunbookLineState(
+                    live=line.lifecycle.state == "live",
+                    takes_event=line.trigger_input is not None,
+                )
+        for identity in parsed.procedures:
+            accepted_proc = context.resolved.procedures.get(identity.qualified)
+            procedure = getattr(accepted_proc, "procedure", None)
+            if isinstance(procedure, ProcedureArtifact):
+                procedure_states[identity.qualified] = RunbookProcedureState(
+                    live=procedure.lifecycle.state == "live"
+                )
+    law = evaluate_runbook_law(
+        parsed,
         path=context.path,
-        parent_content=context.parent_content,
-        lines=context.resolved.lines,
-        procedures=context.resolved.procedures,
+        predecessor=predecessor,
+        lines=line_states,
+        procedures=procedure_states,
     )
-    if verdict.verdict == "refused":
-        return _MemberVerdict(diagnostics=tuple(verdict.diagnostics))
-    if verdict.artifact_digest is None or verdict.required_tier is None:
+    if law.verdict == "refused":
+        return _MemberVerdict(diagnostics=tuple(law.diagnostics))
+    if law.artifact_digest is None or law.required_tier is None:
         raise ProposalIntegrityError("accepted Runbook law result is incomplete")
     return _accepted(
         context,
         _installed(context, "cruxible-runbook-v1"),
-        predecessor_artifact_digest=verdict.predecessor_digest,
-        candidate_artifact_digest=verdict.artifact_digest,
-        required_tier=verdict.required_tier,
+        predecessor_artifact_digest=None if predecessor is None else predecessor.artifact_digest,
+        candidate_artifact_digest=law.artifact_digest,
+        required_tier=law.required_tier,
         approval_scope=(),
         activation_policy="snapshot",
-        result={"artifact_digest": verdict.artifact_digest, "verdict": "accepted"},
-        retired=verdict.retired,
+        result={"artifact_digest": law.artifact_digest, "verdict": "accepted"},
+        retired=parsed.lifecycle.state == "retired",
     )
 
 

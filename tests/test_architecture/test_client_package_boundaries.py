@@ -23,7 +23,7 @@ LEGACY_CLIENT_SIGNING_BRIDGES = {"ledger/signing.py"}
 # nor signing. Keep the exception to this one module and these imports.
 WORKSPACE_OUTPUT_ADAPTER_IMPORTS = {
     ("consumers/floor.py", "cruxible_client.authoring.workspace"),
-    ("consumers/floor.py", "cruxible_client.authoring.world_stub"),
+    ("consumers/floor.py", "cruxible_client.authoring.schema_stub"),
 }
 LEGACY_ERROR_BRIDGES = {"errors.py", "server/errors.py"}
 

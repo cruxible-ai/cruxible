@@ -10,7 +10,7 @@ child through its environment only: never on its command line, never printed.
 
 ``--check`` type-checks instead of running, with pyright, against the instance's
 schema stub cached in the per-user Cruxible directory
-(`cruxible_client.authoring.world_stub_cache`), written as ``schema.py``; no
+(`cruxible_client.authoring.schema_stub`), written as ``schema.py``; no
 pyright configuration is needed.
 """
 
@@ -142,13 +142,13 @@ def _find_pyright() -> str:
 
 
 def _stub_for_check(obj: Mapping[str, Any]) -> Any:
-    from cruxible_client.authoring.world_stub_cache import cached_world_stub
+    from cruxible_client.authoring.schema_stub import cached_schema_stub
     from cruxible_core.cli.commands.playbill import _server_call
     from cruxible_core.cli.context import normalized_transport
 
     def read(client: Any, instance_id: str) -> Any:
         transport = normalized_transport(obj.get("server_url"), obj.get("server_socket"))
-        return cached_world_stub(client, instance_id, transport=transport)
+        return cached_schema_stub(client, instance_id, transport=transport)
 
     return _server_call(read, command_name="cruxible python --check")
 

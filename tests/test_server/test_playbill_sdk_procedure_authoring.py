@@ -6,8 +6,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cruxible_client import Cruxible
-from cruxible_client.authoring.inputs import ProcedureInput, QueryDefinitionInput
 from cruxible_client.contracts.artifacts import ArtifactIdentity
+from cruxible_client.contracts.authoring.inputs import ProcedureInput, QueryDefinitionInput
 from cruxible_client.contracts.get_reads import GetProcedureCard
 from cruxible_client.contracts.procedures.authored import ReadStep
 from cruxible_client.contracts.query.definitions import QueryDefinition, QueryEvaluationPolicy

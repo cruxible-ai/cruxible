@@ -6,13 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from cruxible_client.authoring.inputs import (
+from cruxible_client.contracts.artifacts import ArtifactIdentity
+from cruxible_client.contracts.authoring.inputs import (
     AuthoringInputError,
     ChangeSetInput,
     ClaimTypeSuccessionInput,
     lower_authoring_input,
 )
-from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.authoring.models import (
     ChangeSetAuthoringPayload,
     ClaimTypeSuccessionDependent,

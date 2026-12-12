@@ -18,17 +18,17 @@ from pathlib import Path
 from typing import Any, cast
 
 from cruxible_client import contracts
+from cruxible_client.authoring.schema_stub import (
+    render_schema_stub,
+    schema_vocabulary_digest,
+    write_schema_stub,
+)
 from cruxible_client.authoring.workspace import (
     WorkspaceError,
     configured_floor_output,
     ensure_workspace_directory,
     sync_floor_directory,
     write_projection_index_for_delta,
-)
-from cruxible_client.authoring.world_stub import (
-    render_vocabulary_stub,
-    stub_vocabulary_digest,
-    write_world_stub,
 )
 from cruxible_client.contracts.floor import (
     FLOOR_CHECKSUMS_PATH,
@@ -167,13 +167,13 @@ def _deliver_world_stub(instance: Any, render: FloorRender, root: Path) -> None:
         )
         with instance.bind_accepted_projection(at) as projection:
             subject_kinds = accepted_subject_kinds(projection.typed)
-        rendered = render_vocabulary_stub(
+        rendered = render_schema_stub(
             (claim_type.model_dump(mode="json") for claim_type in render.inputs.types.values()),
             coordinate=contracts.AcceptedCoordinate.model_validate(head.model_dump(mode="json")),
             subject_kinds=subject_kinds,
         )
-        write_world_stub(root, rendered)
-        digest = stub_vocabulary_digest(rendered) or ""
+        write_schema_stub(root, rendered)
+        digest = schema_vocabulary_digest(rendered) or ""
     with _STATE.open(instance) as connection:
         assert connection is not None
         connection.execute(

@@ -11,14 +11,14 @@ from fastapi.testclient import TestClient
 
 from cruxible_client import Cruxible
 from cruxible_client import contracts as api
+from cruxible_client.authoring.schema_stub import (
+    SCHEMA_HEADER_TAG,
+    render_schema_stub,
+    schema_vocabulary_digest,
+)
 from cruxible_client.authoring.sdk_types import (
     PendingClaimTypeRef,
     PendingSubjectRef,
-)
-from cruxible_client.authoring.world_stub import (
-    STUB_HEADER_TAG,
-    render_vocabulary_stub,
-    stub_vocabulary_digest,
 )
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactLifecycle
 from cruxible_client.contracts.attestations import ApprovalStatement
@@ -329,8 +329,8 @@ def test_the_cli_leaf_writes_a_vocabulary_stub_the_daemon_renders_identically(
 
     assert result.exit_code == 0, result.output
     rendered = out_path.read_text(encoding="utf-8")
-    assert rendered.startswith(f"# {STUB_HEADER_TAG}:")
-    assert stub_vocabulary_digest(rendered) is not None
+    assert rendered.startswith(f"# {SCHEMA_HEADER_TAG}:")
+    assert schema_vocabulary_digest(rendered) is not None
     assert playbill.coordinate.git_oid not in rendered
     assert "from cruxible_client import" in rendered
     assert "class Vulnerability(Subject):" in rendered
@@ -351,7 +351,7 @@ def test_the_cli_leaf_writes_a_vocabulary_stub_the_daemon_renders_identically(
         kinds = accepted_subject_kinds(projection.typed)
     assert kinds, "the vocabulary declares SubjectKinds, so the parity covers define()"
     assert (
-        render_vocabulary_stub(
+        render_schema_stub(
             (claim_type.model_dump(mode="json") for claim_type in held.values()),
             coordinate=playbill.coordinate,
             subject_kinds=kinds,

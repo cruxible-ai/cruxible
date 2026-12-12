@@ -25,8 +25,8 @@ from cruxible_client.authoring.examples import (
     subject_kind_example,
     trigger_example,
 )
-from cruxible_client.authoring.inputs import ChangeSetInput, ClaimTypeInput
 from cruxible_client.contracts.artifacts import ArtifactIdentity
+from cruxible_client.contracts.authoring.inputs import ChangeSetInput, ClaimTypeInput
 from cruxible_client.contracts.claim_types import ClaimType
 from cruxible_client.contracts.errors import CoreError
 from cruxible_client.contracts.policies import (

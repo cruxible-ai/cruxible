@@ -11,7 +11,7 @@ import pytest
 import cruxible_client
 from cruxible_client import Cruxible
 from cruxible_client import contracts as api
-from cruxible_client.authoring.world_stub import STUB_HEADER_TAG, stub_vocabulary_digest
+from cruxible_client.authoring.schema_stub import SCHEMA_HEADER_TAG, schema_vocabulary_digest
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from tests.support.claim_types import ClaimValueType, claim_type_changes
 from tests.test_client._read_fakes import ClaimTypeListing, ClaimTypeRead
@@ -488,7 +488,7 @@ def test_legacy_world_surface_is_removed_and_primary_surface_is_clean(tmp_path: 
         assert removed not in cruxible_client.__all__
 
     rendered = cx.stub()
-    assert STUB_HEADER_TAG in rendered
-    assert stub_vocabulary_digest(rendered) is not None
+    assert SCHEMA_HEADER_TAG in rendered
+    assert schema_vocabulary_digest(rendered) is not None
     assert "class Vulnerability(Subject):" in rendered
     compile(rendered, "schema.py", "exec")
