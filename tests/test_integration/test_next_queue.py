@@ -385,7 +385,7 @@ def test_unresolved_citation_predecessor_degrades_to_a_row_with_a_typed_note(
         )
     }
     monkeypatch.setattr(
-        "cruxible_core.service.discovery.next._historical_claim",
+        "cruxible_core.service.discovery.next._historical_claim_artifact",
         lambda *args, **kwargs: None,
     )
     monkeypatch.setattr(
