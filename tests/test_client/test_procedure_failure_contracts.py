@@ -156,6 +156,7 @@ def test_node_refusal_vocabulary_covers_every_executor_code() -> None:
         "terminal_authority_capped_by_mandate_grant",
         "provider_acquisition_plan_required",
         "provider_acquisition_plan_mismatch",
+        "provider_build_not_allowed",
         "workspace_file_read_refused",
         "provider_effect_declaration_mismatch",
         "unknown_extra",
