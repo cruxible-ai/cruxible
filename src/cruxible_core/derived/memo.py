@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import threading
 from collections import OrderedDict
+from collections.abc import Callable
 from typing import TypeVar
 
 _MEMO_LOCK = threading.Lock()
@@ -67,6 +68,19 @@ def memo_discard(memo: "OrderedDict[KeyT, ValueT]", key: KeyT) -> None:
         memo.pop(key, None)
 
 
+def memo_delete_where(
+    memo: "OrderedDict[KeyT, ValueT]",
+    predicate: Callable[[KeyT], bool],
+) -> int:
+    """Remove every entry whose key matches ``predicate`` and return how many were removed."""
+
+    with _MEMO_LOCK:
+        victims = [key for key in memo if predicate(key)]
+        for key in victims:
+            memo.pop(key, None)
+        return len(victims)
+
+
 def memo_clear(memo: "OrderedDict[KeyT, ValueT]") -> None:
     """Forget every entry."""
 
@@ -74,4 +88,4 @@ def memo_clear(memo: "OrderedDict[KeyT, ValueT]") -> None:
         memo.clear()
 
 
-__all__ = ["memo_clear", "memo_discard", "memo_get", "memo_put"]
+__all__ = ["memo_clear", "memo_delete_where", "memo_discard", "memo_get", "memo_put"]

@@ -234,11 +234,15 @@ def close_idle_connections() -> None:
 
     from cruxible_core.indexes.acquisition import close_idle_snapshots
     from cruxible_core.indexes.mvcc import close_idle_mvcc_connections
+    from cruxible_core.runtime.historical_projections import (
+        close_default_historical_projections,
+    )
 
     for owner in list(_OWNERS):
         owner.close_idle()
     close_idle_snapshots()
     close_idle_mvcc_connections()
+    close_default_historical_projections()
 
 
 def _after_fork_in_child() -> None:

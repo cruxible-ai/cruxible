@@ -228,6 +228,10 @@ from cruxible_core.proposals.settlement import (
     prepare_generation,
     render_generation_descriptor,
 )
+from cruxible_core.runtime.historical_projections import (
+    HistoricalProjectionCoordinator,
+    get_default_historical_projection_coordinator,
+)
 from cruxible_core.runtime.phase_timing import phase
 from cruxible_core.runtime.retention import DEFAULT_RETENTION, RetentionSettings
 from cruxible_core.startup_progress import slow_step
@@ -715,6 +719,9 @@ class PlaybillInstance:
         #: What rebuildable and raw operational state is kept (projection
         #: generations, raw-receipt days). Tests replace it here.
         self.retention: RetentionSettings = DEFAULT_RETENTION
+        #: Optional per-instance override for the historical projection coordinator;
+        #: defaults to the process-wide coordinator when None.
+        self._historical_projections: HistoricalProjectionCoordinator | None = None
         #: What creation's base kit add did (accepted, or proposed under
         #: independent approval), when this open ran it; ``None`` otherwise.
         self.base_kit_install: KitChangeResult | None = None
@@ -3539,6 +3546,27 @@ class PlaybillInstance:
             _PROJECTION_POOL.reset(token)
             pool.close()
 
+    @property
+    def historical_projections(self) -> HistoricalProjectionCoordinator:
+        """The bounded historical projection coordinator serving evicted coordinates."""
+
+        if self._historical_projections is not None:
+            return self._historical_projections
+        return get_default_historical_projection_coordinator()
+
+    def set_historical_projection_coordinator(
+        self, coordinator: HistoricalProjectionCoordinator | None
+    ) -> None:
+        """Bind a dedicated coordinator (or None to use the process default)."""
+
+        self._historical_projections = coordinator
+
+    def clear_ephemeral_projections(self) -> int:
+        """Evict all idle cached ephemeral historical projections for this instance."""
+
+        directory = self._validated_paths(self.root, self.descriptor.storage)["projections"]
+        return self.historical_projections.clear(publication_directory=directory)
+
     def bind_retained_accepted_projection(
         self,
         coordinate: AcceptedProjectionCoordinate,
@@ -3623,31 +3651,20 @@ class PlaybillInstance:
             # Only replay-proven coordinates reach this point. Rebuild a missing
             # historical projection (never built, or evicted past retention)
             # under its own compiler, without changing serving or rewriting the
-            # accepted record/receipt. Under MVCC, rebuild into a private
-            # ephemeral read-only DB on miss without mutating projection.sqlite3.
+            # accepted record/receipt. Under MVCC, delegate to the bounded
+            # historical projection coordinator without mutating projection.sqlite3.
             if has_mvcc_database(directory):
-                ephemeral_dir = directory / f".stage-ephemeral-{secrets.token_hex(12)}"
-                ephemeral_dir.mkdir(mode=0o700)
-                try:
-                    ephemeral_assembler = ProjectionAssembler(
-                        self._ledger,
-                        accepted=verified,
-                        publication_directory=ephemeral_dir,
-                        bodies=ContentAddressedBodyStore(paths["cas"]),
-                        accepted_coordinates_by_sequence=(self._accepted_coordinates_by_sequence()),
-                    )
-                    ephemeral_request = ephemeral_assembler.request(
-                        output_staging_directory=ephemeral_dir / ".stage-build"
-                    )
-                    ephemeral_result = ephemeral_assembler.assemble(ephemeral_request)
-                    handle = bind_projection(
-                        Path(ephemeral_result.manifest_path), expected=verified
-                    )
-                    handle._ephemeral_dir = ephemeral_dir
-                    return self._projection_sources(handle)
-                except BaseException:
-                    shutil.rmtree(ephemeral_dir, ignore_errors=True)
-                    raise
+                handle = self.historical_projections.bind_historical_projection(
+                    directory=directory,
+                    coordinate=verified,
+                    ledger=self._ledger,
+                    bodies=ContentAddressedBodyStore(paths["cas"]),
+                    accepted_coordinates_by_sequence=self._accepted_coordinates_by_sequence,
+                    history_reader_factory=lambda at_coord: self.accepted_history_reader(
+                        at=at_coord
+                    ),
+                )
+                return self._projection_sources(handle)
             rebuilt = False
             with retention_lock(directory):
                 if not manifest_path.exists():
@@ -3798,6 +3815,9 @@ class PlaybillInstance:
                 compact_mvcc_retired_rows(directory)
             if self._evicted_through is None or cutoff > self._evicted_through:
                 self._evicted_through = cutoff
+        self.historical_projections.sweep_expired()
+        if first_pass:
+            self.historical_projections.sweep_orphaned_ephemeral_dirs(directory)
         return tuple(evicted)
 
     def _evict_after_request(self) -> None:

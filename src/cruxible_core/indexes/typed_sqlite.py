@@ -840,12 +840,38 @@ def initialize(
     assembler_implementation: str,
     resolve_digest: Callable[[str], Iterable[str]] | None = None,
     bodies: Any = None,
+    max_database_bytes: int | None = None,
+    progress_check: Callable[[int], None] | None = None,
 ) -> dict[str, int]:
     connection = sqlite3.connect(path)
+    progress_error: list[BaseException] = []
     try:
+        if max_database_bytes is not None:
+            page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
+            max_pages = max(1, max_database_bytes // max(page_size, 512))
+            connection.execute(f"PRAGMA max_page_count = {max_pages}")
+        if progress_check is not None:
+
+            def _progress() -> int:
+                try:
+                    try:
+                        size = path.stat().st_size
+                    except OSError:
+                        size = 0
+                    progress_check(size)
+                except BaseException as exc:
+                    progress_error.append(exc)
+                    return 1
+                return 0
+
+            connection.set_progress_handler(_progress, 25_000)
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute(f"PRAGMA user_version={PROJECTION_STORAGE_SCHEMA_VERSION}")
         connection.executescript(complete_schema_sql())
+        if max_database_bytes is not None:
+            page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
+            max_pages = max(1, max_database_bytes // max(page_size, 512))
+            connection.execute(f"PRAGMA max_page_count = {max_pages}")
         from cruxible_core.indexes.provider_heads import cold_provider_source
 
         replace_rows(
@@ -885,7 +911,16 @@ def initialize(
         connection.commit()
         verify_schema(connection)
         return row_counts(connection)
+    except sqlite3.Error:
+        if progress_error:
+            raise progress_error[0] from None
+        raise
     finally:
+        if progress_check is not None:
+            try:
+                connection.set_progress_handler(None, 0)
+            except sqlite3.Error:
+                pass
         connection.close()
 
 

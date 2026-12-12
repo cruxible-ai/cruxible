@@ -27,7 +27,12 @@ from cruxible_client.contracts.canonical import (
 from cruxible_client.contracts.errors import ProjectionIntegrityError
 from cruxible_client.contracts.semantic import SemanticAddress
 from cruxible_core.compiler.projection_artifacts import ArtifactEnvelopeRow, ParsedProjectionTree
-from cruxible_core.derived.memo import memo_clear, memo_get, memo_put
+from cruxible_core.derived.memo import (
+    memo_clear,
+    memo_delete_where,
+    memo_get,
+    memo_put,
+)
 from cruxible_core.documents.projection_documents import (
     DocumentProjectionView,
     document_projection_view,
@@ -401,6 +406,28 @@ def record_source_built_mvcc(
     return _authentication_stamp(accepted, manifest)
 
 
+def forget_ephemeral_directory_metadata(directory: Path) -> None:
+    """Scrub in-process trusted-stamp and verified-piece metadata for one ephemeral dir."""
+
+    keys = {str(directory), str(Path(os.path.abspath(directory)))}
+    try:
+        keys.add(str(directory.resolve(strict=True)))
+    except OSError:
+        pass
+    prefixes = tuple(k.rstrip(os.sep) + os.sep for k in keys)
+    with _TRUSTED_STAMPS_LOCK:
+        for key in keys:
+            _TRUSTED_STAMPS.pop(key, None)
+    memo_delete_where(
+        _VERIFIED_PIECES,
+        lambda identity: (
+            bool(identity)
+            and isinstance(identity[0], str)
+            and (identity[0] in keys or identity[0].startswith(prefixes))
+        ),
+    )
+
+
 def reset_projection_verification_memo() -> None:
     """Forget every in-process piece verification.
 
@@ -483,6 +510,8 @@ def initialize_projection_database(
     repository: Any = None,
     bodies: Any = None,
     resolve_digest: Callable[[str], tuple[str, ...]] | None = None,
+    max_database_bytes: int | None = None,
+    progress_check: Callable[[int], None] | None = None,
 ) -> dict[str, int]:
     """Create and populate the complete PB-B one-piece SQLite projection."""
 
@@ -504,6 +533,8 @@ def initialize_projection_database(
         assembler_implementation=assembler_implementation,
         bodies=bodies,
         resolve_digest=resolve_digest,
+        max_database_bytes=max_database_bytes,
+        progress_check=progress_check,
     )
 
 
@@ -886,6 +917,7 @@ class ProjectionHandle:
         self._hold_key: Path | None = None
         self._mvcc_pin_key: tuple[str, int] | None = None
         self._ephemeral_dir: Path | None = None
+        self._ephemeral_release: Callable[[], None] | None = None
         self.manifest_path = manifest_path
         self.manifest = manifest
         self.piece_paths = piece_paths
@@ -1178,8 +1210,15 @@ class ProjectionHandle:
                     release_mvcc_pin(self._mvcc_pin_key)
                     self._mvcc_pin_key = None
                 if self._ephemeral_dir is not None:
-                    shutil.rmtree(self._ephemeral_dir, ignore_errors=True)
+                    ephemeral_dir = self._ephemeral_dir
                     self._ephemeral_dir = None
+                    forget_ephemeral_directory_metadata(ephemeral_dir)
+                    shutil.rmtree(ephemeral_dir, ignore_errors=True)
+                    forget_ephemeral_directory_metadata(ephemeral_dir)
+                if self._ephemeral_release is not None:
+                    release_ephemeral = self._ephemeral_release
+                    self._ephemeral_release = None
+                    release_ephemeral()
                 self._closed = True
 
     def __enter__(self) -> "ProjectionHandle":
@@ -1721,6 +1760,7 @@ __all__ = [
     "bind_projection",
     "canonical_logical_export",
     "detect_projection_orphans",
+    "forget_ephemeral_directory_metadata",
     "held_here",
     "initialize_projection_database",
     "load_projection_manifest",
