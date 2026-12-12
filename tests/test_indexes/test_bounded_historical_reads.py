@@ -1670,3 +1670,531 @@ def test_cyclic_gc_finalizer_never_deadlocks_under_held_locks_and_drains_without
         assert fd_exc.value.errno == _errno.EBADF
     assert dict(proj_sqlite._HOLDS.counts) == holds_before
     assert mgr.stats().total_temp_bytes == 0
+
+
+def test_oversized_cas_promotion_output_refused_before_read_and_matches_oracle_within_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Small Git tree pointing to large CAS promotion output refuses before read/parse."""
+    from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactPin
+    from cruxible_client.contracts.canonical import canonical_bytes
+    from cruxible_core.exhaust import (
+        PROCEDURE_EXHAUST_JOURNAL_FAMILY,
+        ExhaustPromotionV1,
+        ExhaustReceiptSetManifestV1,
+        JournalStreamIdentityV1,
+        LocalJournalBackend,
+        ProcedureExhaustWriter,
+        exhaust_promotion_path,
+        exhaust_receipt_set_manifest_digest,
+        render_exhaust_promotion,
+    )
+    from cruxible_core.service.procedures.procedures import (
+        ExhaustReducerRegistry,
+        LocalExhaustPromotionVerifier,
+    )
+    from tests.core_support._support import initialize_local
+    from tests.support.procedures import procedure_members
+    from tests.support.queries import subject_query_members
+    from tests.test_indexes.test_resolution_contracts import (
+        NOW,
+        _accept_tree,
+        _accepted,
+        _actor,
+        _digest,
+    )
+
+    payload_text = "p" * 260_000
+
+    class _LargeOutputReducer:
+        reducer_digest = _digest("large-promo-reducer")
+
+        def reduce(self, records: Any) -> dict[str, Any]:
+            return {
+                "event_count": len(records),
+                "events": [item.event_kind for item in records],
+                "payload": payload_text,
+            }
+
+    from cruxible_client.contracts.procedures.artifacts import (
+        AcceptedProcedure,
+        procedure_artifact_digest,
+    )
+    from cruxible_core.procedures.reference_binding import authored_procedure
+
+    instance, owner = initialize_local(tmp_path)
+    instance.retention = RetentionSettings(generations=2)
+    base_procedure = authored_procedure(_accepted())
+    accepted_procedure = AcceptedProcedure(
+        path="procedures/measured-procedure.json",
+        procedure=base_procedure,
+        artifact_digest=procedure_artifact_digest(base_procedure).tagged,
+    )
+    _accept_tree(
+        instance,
+        owner,
+        {
+            **instance.tree_at(instance.accepted_coordinate().git_oid),
+            **procedure_members(base_procedure),
+            **subject_query_members(
+                "state", "measure-arm-health", "measure-node-health", "measure-unit-health"
+            ),
+        },
+        timestamp="2026-08-17T15:00:00.000000Z",
+        proposal_name="promotion-procedure",
+    )
+
+    journal_root = tmp_path / "promotion-journal"
+    journal_root.mkdir()
+    journal = LocalJournalBackend(journal_root)
+    bodies = instance.body_store()
+    stream = JournalStreamIdentityV1(
+        instance_id=instance.descriptor.instance_id,
+        journal_family=PROCEDURE_EXHAUST_JOURNAL_FAMILY,
+        stream_id="procedures",
+    )
+    journal.activate_writer(
+        stream,
+        "runs",
+        fencing_token="writer",
+        expected_head=journal.read_head(stream, "runs"),
+    )
+    writer = ProcedureExhaustWriter(journal=journal, bodies=bodies, fencing_token="writer")
+    coord_now = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+    for index in range(2):
+        writer.append(
+            stream=stream,
+            partition_id="runs",
+            event_kind="node_fired",
+            accepted_coordinate=coord_now,
+            procedure_artifact_digest=accepted_procedure.artifact_digest,
+            definition_digest=accepted_procedure.procedure.definition_digest,
+            actor_context=_actor(),
+            recorded_at=NOW,
+            payload={"node_id": f"node-{index}", "verdict": "succeeded"},
+            run_id="run-big",
+            admission_binding_digest=_digest("admission"),
+        )
+    records = journal.all_records(stream, "runs")
+    manifest = ExhaustReceiptSetManifestV1(
+        stream_id=stream.stream_id,
+        partition_id="runs",
+        first_sequence=1,
+        last_sequence=2,
+        record_digests=tuple(item.record_digest for item in records),
+        payload_digests=tuple(item.record.payload_digest for item in records),
+    )
+    reducer = _LargeOutputReducer()
+    output = {
+        "event_count": len(records),
+        "events": [item.record.event_kind for item in records],
+        "payload": payload_text,
+    }
+    output_bytes = canonical_bytes(output)
+    assert len(output_bytes) > 250_000
+    output_digest = bodies.store(output_bytes).digest
+    manifest_digest = exhaust_receipt_set_manifest_digest(manifest)
+    bodies.store(canonical_bytes(manifest.model_dump(mode="json")))
+    pins = tuple(
+        sorted(
+            (
+                ArtifactPin(
+                    role="procedure",
+                    target=ArtifactIdentity(
+                        kind="Procedure", name=accepted_procedure.procedure.identity.name
+                    ),
+                    artifact_digest=accepted_procedure.artifact_digest,
+                ),
+                ArtifactPin(
+                    role="reducer",
+                    target=ArtifactIdentity(kind="ExhaustReducer", name="large-output"),
+                    artifact_digest=reducer.reducer_digest,
+                ),
+                ArtifactPin(
+                    role="receipt-set-manifest",
+                    target=ArtifactIdentity(kind="ReceiptSetManifest", name="run-big"),
+                    artifact_digest=manifest_digest,
+                ),
+            ),
+            key=lambda pin: (
+                pin.role.encode(),
+                pin.target.qualified.encode(),
+                pin.artifact_digest.encode(),
+            ),
+        )
+    )
+    promotion = ExhaustPromotionV1(
+        identity=ArtifactIdentity(kind="ExhaustPromotion", name="run-big"),
+        stream_id=stream.stream_id,
+        partition_id="runs",
+        first_sequence=1,
+        last_sequence=2,
+        chain_head_digest=records[-1].record_digest,
+        receipt_set_manifest_digest=manifest_digest,
+        reducer_digest=reducer.reducer_digest,
+        output_digest=output_digest,
+        bound_generation_digests=(coord_now.generation_root,),
+        pins=pins,
+    )
+    verifier = LocalExhaustPromotionVerifier(
+        instance_id=instance.descriptor.instance_id,
+        journal=journal,
+        bodies=bodies,
+        reducers=ExhaustReducerRegistry({reducer.reducer_digest: reducer}),
+    )
+    instance = PlaybillInstance.open(
+        instance.root,
+        trust_root=instance.trust_root,
+        promotion_verifier=verifier,
+    )
+    instance.retention = RetentionSettings(generations=2)
+    _accept_tree(
+        instance,
+        owner,
+        {
+            **instance.tree_at(instance.accepted_coordinate().git_oid),
+            exhaust_promotion_path(promotion.identity.name): render_exhaust_promotion(promotion),
+        },
+        timestamp="2026-08-17T16:00:00.000000Z",
+        proposal_name="run-big-promotion",
+    )
+    evicted_promo = instance.accepted_coordinate()
+
+    # Advance past retention so evicted_promo is evicted from MVCC storage.
+    for step in range(4):
+        _accept_tree(
+            instance,
+            owner,
+            {
+                **instance.tree_at(instance.accepted_coordinate().git_oid),
+                **subject_query_members(f"advance-query-{step}"),
+            },
+            timestamp=f"2026-08-17T17:0{step}:00.000000Z",
+            proposal_name=f"advance-{step}",
+        )
+    instance.evict_projection_pieces()
+    assert evicted_promo.git_oid not in _manifest_oids(instance)
+    proj_dir = _projections(instance)
+    stamps_before = len(proj_sqlite._TRUSTED_STAMPS)
+
+    read_digests: list[str] = []
+    orig_read = ContentAddressedBodyStore.read
+
+    def _spy_read(self: ContentAddressedBodyStore, digest: str, *, access: Any) -> bytes:
+        read_digests.append(digest)
+        return orig_read(self, digest, access=access)
+
+    monkeypatch.setattr(ContentAddressedBodyStore, "read", _spy_read)
+
+    # 1. Explicit per-input bound refuses BEFORE reading/parsing promotion output.
+    per_input_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_promotion_output_bytes=64 * 1024,
+            cache_max_bytes=0,
+        )
+    )
+    instance.set_historical_projection_coordinator(per_input_mgr)
+    with pytest.raises(ReadRefusalError) as input_exc:
+        instance.bind_accepted_projection(evicted_promo)
+    assert input_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+    assert input_exc.value.http_status == 503
+    assert input_exc.value.context.get("limit_kind") == "max_promotion_output_bytes"
+    assert input_exc.value.context.get("retryable") is False
+    assert output_digest not in read_digests
+    assert per_input_mgr.stats().builds_refused_memory_budget == 1
+    assert per_input_mgr.stats().total_temp_bytes == 0
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+    assert len(proj_sqlite._TRUSTED_STAMPS) == stamps_before
+
+    # 2. Cumulative working-set memory bound also refuses BEFORE reading/parsing even
+    #    when per-input max_promotion_output_bytes allows the 260 KiB payload.
+    from cruxible_core.runtime import historical_projections as hp
+
+    read_digests.clear()
+    tree_bytes = sum(
+        int(e.size or 0) for e in instance._ledger.list_tree_with_sizes(evicted_promo.git_oid)
+    )
+    assert tree_bytes < len(output_bytes)  # Git tree is smaller than the external CAS body
+    gen_count = len(instance._accepted_coordinates_by_sequence())
+    tree_only_est = hp.estimate_build_memory_bytes(
+        tree_bytes=tree_bytes, history_generations=gen_count
+    )
+    with_promo_est = hp.estimate_build_memory_bytes(
+        tree_bytes=tree_bytes,
+        history_generations=gen_count,
+        promotion_output_bytes=len(output_bytes),
+    )
+    assert with_promo_est > tree_only_est + 2 * 1024 * 1024
+    tight_mem_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_build_memory_bytes=(tree_only_est + with_promo_est) // 2,
+            max_promotion_output_bytes=16 * 1024 * 1024,
+            cache_max_bytes=0,
+        )
+    )
+    instance.set_historical_projection_coordinator(tight_mem_mgr)
+    with pytest.raises(ReadRefusalError) as mem_exc:
+        instance.bind_accepted_projection(evicted_promo)
+    assert mem_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+    assert mem_exc.value.context.get("limit_kind") == "max_build_memory_bytes"
+    assert output_digest not in read_digests
+    assert tight_mem_mgr.stats().builds_refused_memory_budget == 1
+    assert tight_mem_mgr.stats().total_temp_bytes == 0
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+    # 3. Within budget: reconstructs cleanly, matches cold oracle, and distinguishes
+    #    estimated working memory from measured process RSS in diagnostics.
+    read_digests.clear()
+    ok_mgr = HistoricalProjectionCoordinator(budget=HistoricalProjectionBudget(cache_max_bytes=0))
+    instance.set_historical_projection_coordinator(ok_mgr)
+    cold_digest = _cold_logical_digest(instance, evicted_promo, tmp_path / "cold-promo")
+    read_digests.clear()
+    with instance.bind_accepted_projection(evicted_promo) as handle:
+        assert read_digests.count(output_digest) == 1
+        assert handle.manifest.logical_digest == cold_digest
+        facts = handle.typed.facts(
+            "cruxible.procedure.track_record",
+            identity=accepted_procedure.procedure.identity.qualified,
+        )
+        assert len(facts) == 1
+        assert facts[0].value["output"] == output
+    stats = ok_mgr.stats()
+    assert stats.peak_promotion_output_bytes >= len(output_bytes)
+    assert stats.peak_estimated_memory_bytes > stats.peak_estimated_sqlite_memory_bytes > 0
+    built_event = next(e for e in stats.recent_events if e.outcome == "built")
+    assert built_event.promotion_output_bytes == len(output_bytes)
+    assert built_event.estimated_memory_bytes > built_event.estimated_sqlite_memory_bytes > 0
+    # Estimated working memory and OS measured process RSS are tracked separately.
+    assert built_event.measured_process_rss_bytes == stats.last_measured_process_rss_bytes
+    assert built_event.measured_process_rss_bytes is None or (
+        built_event.measured_process_rss_bytes > 0
+    )
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+
+def test_many_distinct_citation_envelopes_bounded_without_duplicate_reads_and_match_oracle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bound per-envelope and cumulative retained citations; avoid duplicate CAS reads."""
+    from cruxible_client.contracts.captures import (
+        capture_contract_path,
+        foreign_source_capture_contract,
+        render_capture_contract,
+    )
+    from cruxible_client.contracts.write import SectionEvidence, SetChange, WriteRequest
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from tests.core_support._identity_support import accept_tree
+    from tests.core_support._write_support import caller
+    from tests.test_service.test_notes import SOURCE, observed
+
+    instance, _owner = seed_write_surface(tmp_path)
+    instance.retention = RetentionSettings(generations=2)
+    contract = foreign_source_capture_contract(SOURCE)
+    accept_tree(
+        instance,
+        {capture_contract_path(contract.identity.name): render_capture_contract(contract)},
+        name="workspace-citations-contract",
+    )
+
+    # Create 16 distinct small Capture envelopes cited by 16 Claims in one generation.
+    changes = []
+    for idx in range(16):
+        heading = f"Section-{idx}"
+        body = f"# {heading}\nEvidence payload {idx} {'a' * 120}\n".encode()
+        changes.append(
+            SetChange(
+                subject=f"{KIND}/wi-cit-{idx}",
+                field="title",
+                value=f"cited-{idx}",
+                evidence=SectionEvidence(
+                    file=SOURCE,
+                    section=(heading,),
+                    observation=observed(body, (heading,)),
+                ),
+            )
+        )
+    res_write = service_playbill_write(
+        instance,
+        request=WriteRequest(because="16 distinct cited sections", changes=tuple(changes)),
+        caller=caller(),
+    )
+    assert res_write.status == "accepted", res_write
+    evicted_cited = instance.accepted_coordinate()
+
+    for idx in range(5):
+        _write(instance, _set(WI1, "title", f"later-cit-{idx}"))
+    instance.evict_projection_pieces()
+    assert evicted_cited.git_oid not in _manifest_oids(instance)
+    proj_dir = _projections(instance)
+    stamps_before = len(proj_sqlite._TRUSTED_STAMPS)
+
+    read_counts: dict[str, int] = {}
+    orig_read = ContentAddressedBodyStore.read
+
+    def _counting_read(self: ContentAddressedBodyStore, digest: str, *, access: Any) -> bytes:
+        read_counts[digest] = read_counts.get(digest, 0) + 1
+        return orig_read(self, digest, access=access)
+
+    monkeypatch.setattr(ContentAddressedBodyStore, "read", _counting_read)
+
+    # 1. Single oversized Capture envelope refused BEFORE reading/parsing.
+    single_env_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_citation_envelope_bytes=128,
+            cache_max_bytes=0,
+        )
+    )
+    instance.set_historical_projection_coordinator(single_env_mgr)
+    with pytest.raises(ReadRefusalError) as env_exc:
+        instance.bind_accepted_projection(evicted_cited)
+    assert env_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+    assert env_exc.value.context.get("limit_kind") == "max_citation_envelope_bytes"
+    assert read_counts == {}
+    assert single_env_mgr.stats().builds_refused_memory_budget == 1
+    assert single_env_mgr.stats().total_temp_bytes == 0
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+    assert len(proj_sqlite._TRUSTED_STAMPS) == stamps_before
+
+    # 2. Individually small Capture envelopes accumulating past max_retained_citation_bytes
+    #    refuse cleanly before scanning all 16 envelopes, with full cleanup.
+    read_counts.clear()
+    retained_cap_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_citation_envelope_bytes=4 * 1024 * 1024,
+            max_retained_citation_bytes=12 * 1024,
+            cache_max_bytes=0,
+        )
+    )
+    instance.set_historical_projection_coordinator(retained_cap_mgr)
+    with pytest.raises(ReadRefusalError) as ret_exc:
+        instance.bind_accepted_projection(evicted_cited)
+    assert ret_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+    assert ret_exc.value.context.get("limit_kind") == "max_retained_citation_bytes"
+    assert 0 < len(read_counts) < 16
+    assert retained_cap_mgr.stats().builds_refused_memory_budget == 1
+    assert retained_cap_mgr.stats().total_temp_bytes == 0
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+    assert len(proj_sqlite._TRUSTED_STAMPS) == stamps_before
+
+    # 3. Within budget: exact parity with cold oracle AND every Capture envelope is read
+    #    at most once across populate_citations + refresh_backlinks (zero duplicate reads).
+    read_counts.clear()
+    ok_mgr = HistoricalProjectionCoordinator(budget=HistoricalProjectionBudget(cache_max_bytes=0))
+    instance.set_historical_projection_coordinator(ok_mgr)
+    with instance.bind_accepted_projection(evicted_cited) as handle:
+        ephemeral_digest = handle.manifest.logical_digest
+        backlink_count = handle.typed.connection.execute(
+            "SELECT COUNT(*) FROM backlinks WHERE relation='cites'"
+        ).fetchone()[0]
+    assert backlink_count == 16
+    assert len(read_counts) >= 16
+    assert all(count == 1 for count in read_counts.values()), f"duplicate CAS reads: {read_counts}"
+    stats = ok_mgr.stats()
+    assert stats.peak_retained_citation_bytes >= 16 * 2048
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+    monkeypatch.setattr(ContentAddressedBodyStore, "read", orig_read)
+    cold_digest = _cold_logical_digest(instance, evicted_cited, tmp_path / "cold-cited")
+    assert ephemeral_digest == cold_digest
+
+
+def test_sqlite_memory_journal_and_temp_work_included_in_admission_and_midbuild_estimates(
+    tmp_path: Path,
+) -> None:
+    """SQLite in-memory journal/temp/cache estimates gate admission and mid-build DB growth."""
+    from cruxible_core.runtime import historical_projections as hp
+
+    instance, evicted_1, _evicted_2, _ret = _build_evicted_world(
+        tmp_path, subject_count=6, post_generations=21
+    )
+    proj_dir = _projections(instance)
+    paths = instance._validated_paths(instance.root, instance.descriptor.storage)
+    raw_tree_bytes = sum(
+        int(e.size or 0) for e in instance._ledger.list_tree_with_sizes(evicted_1.git_oid)
+    )
+    gen_count = len(instance._accepted_coordinates_by_sequence())
+    non_sqlite_est = (
+        hp._BASE_BUILD_MEMORY_BYTES
+        + raw_tree_bytes * hp._TREE_MEMORY_AMPLIFICATION
+        + gen_count * hp._PER_GENERATION_MEMORY_BYTES
+    )
+    admission_est = hp.estimate_build_memory_bytes(
+        tree_bytes=raw_tree_bytes, history_generations=gen_count
+    )
+    sqlite_est = hp.estimate_sqlite_memory_bytes(tree_bytes=raw_tree_bytes)
+    assert admission_est == non_sqlite_est + sqlite_est
+    assert sqlite_est >= 3 * 1024 * 1024
+
+    # 1. Budget above non-SQLite working set (base + amplified tree + history) but below
+    #    admission estimate including SQLite memory journal/temp/cache -> refused pre-read!
+    sqlite_admit_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_build_memory_bytes=non_sqlite_est + 512 * 1024,
+            cache_max_bytes=0,
+        )
+    )
+    with pytest.raises(ReadRefusalError) as admit_exc:
+        sqlite_admit_mgr.bind_historical_projection(
+            directory=proj_dir,
+            coordinate=evicted_1,
+            ledger=instance._ledger,
+            bodies=ContentAddressedBodyStore(paths["cas"]),
+            accepted_coordinates_by_sequence=instance._accepted_coordinates_by_sequence,
+            history_generations=gen_count,
+        )
+    assert admit_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+    assert "sqlite" in str(admit_exc.value).lower()
+    assert sqlite_admit_mgr.stats().builds_refused_memory_budget == 1
+    assert sqlite_admit_mgr.stats().peak_estimated_sqlite_memory_bytes == sqlite_est
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+    # 2. Measure the actual SQLite piece size and verify mid-build SQLite DB/temp/journal
+    #    growth refuses cleanly when admission passes but actual DB size pushes the
+    #    SQLite working-set estimate above max_build_memory_bytes.
+    probe_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(cache_max_bytes=0)
+    )
+    instance.set_historical_projection_coordinator(probe_mgr)
+    with instance.bind_accepted_projection(evicted_1) as handle:
+        actual_piece_bytes = handle.piece_paths[0].stat().st_size
+    probe_stats = probe_mgr.stats()
+    # Compute the working-set estimate right before SQLite's actual DB pages push
+    # SQLite memory journal/temp accounting past the budget (accounting for any
+    # seed citations already present at evicted_1).
+    pre_db_est = (
+        hp.estimate_build_memory_bytes(
+            tree_bytes=raw_tree_bytes,
+            history_generations=gen_count,
+            retained_citation_bytes=probe_stats.peak_retained_citation_bytes,
+        )
+        + 64 * 1024
+    )
+    full_db_est = hp.estimate_build_memory_bytes(
+        tree_bytes=raw_tree_bytes,
+        history_generations=gen_count,
+        retained_citation_bytes=probe_stats.peak_retained_citation_bytes,
+        sqlite_db_bytes=actual_piece_bytes,
+    )
+    assert full_db_est > pre_db_est
+
+    mid_budget = (pre_db_est + full_db_est) // 2
+    mid_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_build_memory_bytes=mid_budget,
+            cache_max_bytes=0,
+        )
+    )
+    with pytest.raises(ReadRefusalError) as mid_exc:
+        mid_mgr.bind_historical_projection(
+            directory=proj_dir,
+            coordinate=evicted_1,
+            ledger=instance._ledger,
+            bodies=ContentAddressedBodyStore(paths["cas"]),
+            accepted_coordinates_by_sequence=instance._accepted_coordinates_by_sequence,
+            history_generations=gen_count,
+        )
+    assert mid_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+    assert "sqlite" in str(mid_exc.value).lower()
+    assert mid_mgr.stats().builds_refused_memory_budget == 1
+    assert mid_mgr.stats().total_temp_bytes == 0
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []

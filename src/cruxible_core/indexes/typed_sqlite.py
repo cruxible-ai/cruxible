@@ -37,7 +37,11 @@ from cruxible_core.indexes.logical_digest import (
     store_table_sums,
     stored_table_sums,
 )
-from cruxible_core.indexes.projection import PROJECTION_STORAGE_SCHEMA_VERSION, AssemblerRequest
+from cruxible_core.indexes.projection import (
+    PROJECTION_STORAGE_SCHEMA_VERSION,
+    AssemblerRequest,
+    ProjectionBuildInputGuard,
+)
 from cruxible_core.indexes.sql_batch import execute_in, insert_rows, select_in
 from cruxible_core.indexes.typed_state import (
     OWNER_CODECS,
@@ -412,6 +416,7 @@ def replace_rows(
     bodies: Any = None,
     whole_checks: bool = True,
     historical_provider_source: Callable[[str, int], bytes | None] | None = None,
+    input_guard: ProjectionBuildInputGuard | None = None,
 ) -> None:
     from cruxible_core.indexes.claim_units import refresh_claim_units
     from cruxible_core.indexes.pair_units import ClaimState, refresh_pair_index
@@ -655,6 +660,10 @@ def replace_rows(
             changed_kinds=key_kinds,
         )
         refresh_stale_based_on_pins(connection, changed_claims=evidence_claims | incoming_claims)
+    capture_sections: dict[str, tuple[str, tuple[str, ...], str] | None] | None = (
+        {} if bodies is not None else None
+    )
+    capture_observed_at: dict[str, int] | None = {} if bodies is not None else None
     if bodies is not None:
         published = {
             "Claim": {
@@ -679,9 +688,21 @@ def replace_rows(
             sources,
             bodies=bodies,
             owner_exists=lambda kind, identity: identity in published[kind],
+            input_guard=input_guard,
+            capture_sections=capture_sections,
+            capture_observed_at=capture_observed_at,
         )
     # After the citation index: a Claim's section citations are read from it.
-    refresh_backlinks(connection, parsed=parsed, sources=sources, replaced=replaced, bodies=bodies)
+    refresh_backlinks(
+        connection,
+        parsed=parsed,
+        sources=sources,
+        replaced=replaced,
+        bodies=bodies,
+        input_guard=input_guard,
+        capture_sections=capture_sections,
+        capture_observed_at=capture_observed_at,
+    )
     if not changed:
         rebuild_evidence_counts(connection)
     else:
@@ -842,6 +863,7 @@ def initialize(
     bodies: Any = None,
     max_database_bytes: int | None = None,
     progress_check: Callable[[int], None] | None = None,
+    input_guard: ProjectionBuildInputGuard | None = None,
 ) -> dict[str, int]:
     if max_database_bytes is not None and max_database_bytes < 4096:
         raise sqlite3.OperationalError("database or disk is full (budget smaller than one page)")
@@ -857,13 +879,18 @@ def initialize(
                 )
             # Ephemeral staging builds live in a private disposable directory that is
             # deleted whole on failure; keeping rollback journals and temp B-trees in
-            # memory prevents unbounded auxiliary disk files outside max_page_count.
+            # memory prevents unbounded auxiliary disk files outside max_page_count,
+            # while cache_size caps SQLite's per-connection page cache at 2 MiB to
+            # match the historical coordinator's conservative SQLite memory estimate.
             connection.execute("PRAGMA journal_mode = MEMORY")
             connection.execute("PRAGMA temp_store = MEMORY")
+            connection.execute("PRAGMA cache_size = -2048")
             connection.execute(f"PRAGMA max_page_count = {max_pages}")
         if progress_check is not None:
 
             def _progress() -> int:
+                if progress_error:
+                    return 0
                 try:
                     try:
                         size = path.stat().st_size
@@ -888,6 +915,7 @@ def initialize(
                 )
             connection.execute("PRAGMA journal_mode = MEMORY")
             connection.execute("PRAGMA temp_store = MEMORY")
+            connection.execute("PRAGMA cache_size = -2048")
             connection.execute(f"PRAGMA max_page_count = {max_pages}")
         from cruxible_core.indexes.provider_heads import cold_provider_source
 
@@ -899,7 +927,16 @@ def initialize(
             sources=sources,
             resolve_digest=resolve_digest,
             bodies=bodies,
+            input_guard=input_guard,
         )
+        if progress_check is not None:
+            page_count = int(connection.execute("PRAGMA page_count").fetchone()[0])
+            page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
+            try:
+                disk_size = path.stat().st_size
+            except FileNotFoundError:
+                disk_size = 0
+            progress_check(max(disk_size, page_count * page_size))
         connection.execute(
             "INSERT INTO compiler_coordinates VALUES (1,?,?)",
             (request.schema_version, request.compiler_digest),

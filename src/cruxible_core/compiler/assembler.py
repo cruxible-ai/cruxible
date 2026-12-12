@@ -24,6 +24,7 @@ from cruxible_core.indexes.projection import (
     AssemblerResult,
     BuildInstrumentation,
     CandidateGenerationProjectionCoordinate,
+    ProjectionBuildInputGuard,
     ProjectionManifest,
     ProjectionPiece,
     projection_manifest_name,
@@ -152,6 +153,7 @@ class ProjectionAssembler:
         resolve_claim_digest: Callable[[str], tuple[str, ...]] | None = None,
         max_database_bytes: int | None = None,
         on_stage_progress: Callable[[str, int], None] | None = None,
+        input_guard: ProjectionBuildInputGuard | None = None,
     ) -> None:
         if publication_directory.is_symlink() or not publication_directory.is_dir():
             raise ProjectionPublicationError(
@@ -166,6 +168,7 @@ class ProjectionAssembler:
         self.resolve_claim_digest = resolve_claim_digest
         self.max_database_bytes = max_database_bytes
         self.on_stage_progress = on_stage_progress
+        self.input_guard = input_guard
 
     def request(self, *, output_staging_directory: Path) -> AssemblerRequest:
         """Create the exact serializable request for this verified coordinate."""
@@ -419,6 +422,7 @@ class ProjectionAssembler:
                 bodies=self.bodies,
                 coordinate=request,
                 accepted_coordinates_by_sequence=self.accepted_coordinates_by_sequence,
+                input_guard=self.input_guard,
             ),
         )
         parsed = _timed(timings, "sort", lambda: _sorted_projection_tree(parsed))
@@ -452,6 +456,7 @@ class ProjectionAssembler:
                 resolve_digest=resolver,
                 max_database_bytes=self.max_database_bytes,
                 progress_check=progress_cb,
+                input_guard=self.input_guard,
             ),
         )
         if self.on_stage_progress is not None:

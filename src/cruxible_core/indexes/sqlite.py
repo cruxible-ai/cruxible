@@ -59,6 +59,7 @@ from cruxible_core.indexes.projection import (
     AcceptedProjectionCoordinate,
     AssemblerRequest,
     MVCCProjectionPiece,
+    ProjectionBuildInputGuard,
     ProjectionManifest,
     ProjectionOrphan,
     projection_manifest_name,
@@ -515,6 +516,7 @@ def initialize_projection_database(
     resolve_digest: Callable[[str], tuple[str, ...]] | None = None,
     max_database_bytes: int | None = None,
     progress_check: Callable[[int], None] | None = None,
+    input_guard: ProjectionBuildInputGuard | None = None,
 ) -> dict[str, int]:
     """Create and populate the complete PB-B one-piece SQLite projection."""
 
@@ -538,6 +540,7 @@ def initialize_projection_database(
         resolve_digest=resolve_digest,
         max_database_bytes=max_database_bytes,
         progress_check=progress_check,
+        input_guard=input_guard,
     )
 
 

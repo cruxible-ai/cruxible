@@ -14,8 +14,12 @@ Design guarantees (``dev.law/bounded-historical-projection-builds``):
   compiler, trust and per-caller access boundaries.
 - Active distinct builds, waiter counts, wait duration, atomically reserved
   temporary bytes (including staging, publication overhead, and in-flight
-  deletion), working-set memory (including history-dependent allocations) and
-  optional short-lived idle cache bytes are bounded and accounted separately.
+  deletion), conservative working-set estimates (base + amplified tree +
+  history + CAS promotion outputs + retained citation envelopes + SQLite
+  in-memory journal/temp/cache) with explicit per-input bounds, and optional
+  short-lived idle cache bytes are bounded and accounted separately. The
+  working-set estimate is a conservative admission and mid-build bound, not a
+  hard ceiling on process RSS; measured process RSS is reported separately.
 - A single oversized build is refused pre-read or mid-build and cannot bypass
   limits.
 - Temporary directories, OS descriptors, piece holds and associated in-process
@@ -87,11 +91,33 @@ _MIN_FEASIBLE_BUILD_BYTES = _PUBLICATION_OVERHEAD_BYTES + _MIN_SQLITE_PAGE_BYTES
 #: tree bytes during parse_normalize + sqlite_load; 10x provides a conservative upper bound.
 _TREE_MEMORY_AMPLIFICATION = 10
 
+#: Conservative JSON parse + canonical normalization multiplier for CAS-backed payloads
+#: (promotion outputs and transient Capture envelope parsing).
+_CAS_JSON_MEMORY_AMPLIFICATION = 10
+
 #: Estimated working-set memory per generation for accepted-coordinate maps and history index.
 _PER_GENERATION_MEMORY_BYTES = 1024
 
 #: Base working-set overhead per build for SQLite schema compilation and Python runtime structures.
 _BASE_BUILD_MEMORY_BYTES = 2 * 1024 * 1024
+
+#: Fixed per-envelope retained metadata overhead (summary tuple, conflict groups, SQLite index
+#: entries, and optional section/timestamp backlink cache) across distinct Capture envelopes.
+_PER_CITATION_ENVELOPE_OVERHEAD_BYTES = 2048
+
+#: Per-connection SQLite page cache ceiling enforced via ``PRAGMA cache_size = -2048`` (2 MiB).
+_SQLITE_PAGE_CACHE_BYTES = 2 * 1024 * 1024
+
+#: Minimum baseline SQLite database footprint for the compiled schema tables and indexes.
+_MIN_SQLITE_DB_BASE_BYTES = 512 * 1024
+
+#: Conservative SQLite database expansion ratios relative to raw tree and retained citation bytes.
+_SQLITE_DB_TREE_MULTIPLIER = 2
+_SQLITE_DB_CITATION_MULTIPLIER = 2
+
+#: Conservative multiplier over SQLite database bytes for ``PRAGMA journal_mode = MEMORY``
+#: (rollback journal, ~1x) plus ``PRAGMA temp_store = MEMORY`` (temp B-trees/sorts, ~1x).
+_SQLITE_TEMP_AND_JOURNAL_MULTIPLIER = 2
 
 #: Maximum recent observability events retained in memory per coordinator.
 _MAX_RECENT_EVENTS = 64
@@ -115,8 +141,19 @@ class HistoricalProjectionBudget:
     max_temp_bytes: int = 128 * 1024 * 1024
     #: Hard single-build ceiling (SQLite piece + staging + publication overhead).
     max_single_build_bytes: int = 64 * 1024 * 1024
-    #: Hard single-build working-set memory limit (base + amplified tree + history allocations).
+    #: Conservative single-build working-set memory estimate ceiling (base + amplified tree +
+    #: history + CAS promotion outputs + retained citation data + SQLite memory journal/temp/cache).
+    #: This is a conservative admission/mid-build estimate, not a hard process RSS ceiling.
     max_build_memory_bytes: int = 512 * 1024 * 1024
+    #: Explicit per-input byte limit for a single CAS-backed ExhaustPromotion output checked
+    #: before reading or parsing the body.
+    max_promotion_output_bytes: int = 16 * 1024 * 1024
+    #: Explicit per-input byte limit for a single CAS Capture envelope checked before reading
+    #: or parsing the envelope.
+    max_citation_envelope_bytes: int = 4 * 1024 * 1024
+    #: Explicit ceiling on cumulative retained citation data accumulated across distinct
+    #: Capture envelopes within one build.
+    max_retained_citation_bytes: int = 32 * 1024 * 1024
     #: Short-lived idle cache byte cap across sequential pages/lookups (0 disables caching).
     cache_max_bytes: int = 64 * 1024 * 1024
     #: Short-lived idle cache entry cap (0 disables caching).
@@ -137,6 +174,12 @@ class HistoricalProjectionBudget:
             raise ValueError("max_single_build_bytes must be >= 1")
         if self.max_build_memory_bytes < 1:
             raise ValueError("max_build_memory_bytes must be >= 1")
+        if self.max_promotion_output_bytes < 1:
+            raise ValueError("max_promotion_output_bytes must be >= 1")
+        if self.max_citation_envelope_bytes < 1:
+            raise ValueError("max_citation_envelope_bytes must be >= 1")
+        if self.max_retained_citation_bytes < 1:
+            raise ValueError("max_retained_citation_bytes must be >= 1")
         if self.cache_max_bytes < 0:
             raise ValueError("cache_max_bytes must be >= 0")
         if self.cache_max_entries < 0:
@@ -155,13 +198,54 @@ class HistoricalProjectionBudget:
         return min(self.cache_max_bytes, self.max_temp_bytes)
 
 
-def estimate_build_memory_bytes(*, tree_bytes: int, history_generations: int) -> int:
-    """Deterministic working-set memory estimate including tree amplification and history."""
+def estimate_sqlite_memory_bytes(
+    *,
+    tree_bytes: int,
+    promotion_output_bytes: int = 0,
+    retained_citation_bytes: int = 0,
+    sqlite_db_bytes: int = 0,
+) -> int:
+    """Conservative estimate of SQLite page cache, memory journal, and temp B-tree memory."""
 
+    estimated_db_bytes = max(
+        _MIN_SQLITE_DB_BASE_BYTES,
+        max(0, tree_bytes) * _SQLITE_DB_TREE_MULTIPLIER
+        + max(0, retained_citation_bytes) * _SQLITE_DB_CITATION_MULTIPLIER
+        + max(0, promotion_output_bytes),
+        max(0, sqlite_db_bytes),
+    )
+    return _SQLITE_PAGE_CACHE_BYTES + estimated_db_bytes * _SQLITE_TEMP_AND_JOURNAL_MULTIPLIER
+
+
+def estimate_build_memory_bytes(
+    *,
+    tree_bytes: int,
+    history_generations: int,
+    promotion_output_bytes: int = 0,
+    retained_citation_bytes: int = 0,
+    sqlite_db_bytes: int = 0,
+) -> int:
+    """Conservative working-set memory estimate for admission and mid-build gating.
+
+    Accounts for base runtime overhead, amplified Git tree parsing, history
+    coordinate maps, CAS-backed promotion outputs, retained citation data across
+    distinct Capture envelopes, and SQLite's in-memory rollback journal, temp
+    store, and page cache. This is a conservative estimate, not a hard RSS limit.
+    """
+
+    sqlite_mem = estimate_sqlite_memory_bytes(
+        tree_bytes=tree_bytes,
+        promotion_output_bytes=promotion_output_bytes,
+        retained_citation_bytes=retained_citation_bytes,
+        sqlite_db_bytes=sqlite_db_bytes,
+    )
     return (
         _BASE_BUILD_MEMORY_BYTES
         + max(0, tree_bytes) * _TREE_MEMORY_AMPLIFICATION
         + max(0, history_generations) * _PER_GENERATION_MEMORY_BYTES
+        + max(0, promotion_output_bytes) * _CAS_JSON_MEMORY_AMPLIFICATION
+        + max(0, retained_citation_bytes)
+        + sqlite_mem
     )
 
 
@@ -208,7 +292,12 @@ class HistoricalSnapshotKey:
 
 @dataclass(frozen=True)
 class HistoricalBuildEvent:
-    """One observable historical projection build or reuse record."""
+    """One observable historical projection build or reuse record.
+
+    ``estimated_memory_bytes`` and ``estimated_sqlite_memory_bytes`` report the
+    conservative admission/mid-build estimate, strictly distinct from
+    ``measured_process_rss_bytes`` (an OS process high-water mark observation).
+    """
 
     reason: str
     instance_id: str
@@ -222,6 +311,10 @@ class HistoricalBuildEvent:
     active_builds: int
     cached_bytes: int
     detail: str | None = None
+    promotion_output_bytes: int = 0
+    retained_citation_bytes: int = 0
+    estimated_sqlite_memory_bytes: int = 0
+    measured_process_rss_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -259,6 +352,10 @@ class HistoricalBuildStats:
     cache_evictions_lru: int
     cache_evictions_explicit: int
     recent_events: tuple[HistoricalBuildEvent, ...]
+    peak_promotion_output_bytes: int = 0
+    peak_retained_citation_bytes: int = 0
+    peak_estimated_sqlite_memory_bytes: int = 0
+    last_measured_process_rss_bytes: int | None = None
 
 
 @dataclass
@@ -274,6 +371,9 @@ class _SnapshotEntry:
     estimated_memory_bytes: int
     created_monotonic: float
     last_used_monotonic: float
+    promotion_output_bytes: int = 0
+    retained_citation_bytes: int = 0
+    estimated_sqlite_memory_bytes: int = 0
     refcount: int = 0
     pending_waiters: int = 0
     invalidated: bool = False
@@ -295,6 +395,9 @@ class _InFlightBuild:
     staging_bytes: int = 0
     peak_staging_bytes: int = 0
     tree_bytes: int = 0
+    promotion_output_bytes: int = 0
+    retained_citation_bytes: int = 0
+    estimated_sqlite_memory_bytes: int = 0
     estimated_memory_bytes: int = 0
     done: bool = False
     entry: _SnapshotEntry | None = None
@@ -472,25 +575,360 @@ def _refusal_memory_budget(
     *,
     observed_bytes: int,
     limit_bytes: int,
+    limit_kind: str = "max_build_memory_bytes",
     detail: str | None = None,
 ) -> ReadRefusalError:
     suffix = f" ({detail})" if detail else ""
     return ReadRefusalError(
         "cruxible.read.historical_build_memory_budget_exceeded",
-        f"historical projection build exceeded the memory budget "
+        f"historical projection build exceeded the estimated memory or input budget "
         f"({observed_bytes} bytes > {limit_bytes} bytes){suffix}",
         http_status=503,
         repair_line=(
             "Use a retained or current head coordinate, or raise the historical build "
-            "memory budget for this instance"
+            "memory or input budget for this instance"
         ),
         context={
             "retryable": False,
-            "limit_kind": "max_build_memory_bytes",
+            "limit_kind": limit_kind,
             "observed_bytes": observed_bytes,
+            "estimated_bytes": observed_bytes,
             "limit_bytes": limit_bytes,
         },
     )
+
+
+def _stat_cas_size(digest: str, bodies: Any) -> int | None:
+    """Return on-disk CAS byte length via stat without reading or hashing bytes, if supported."""
+
+    file_identity_fn = getattr(bodies, "file_identity", None)
+    if not callable(file_identity_fn):
+        return None
+    ident = file_identity_fn(digest)
+    if ident is None:
+        return None
+    return max(0, int(ident[2]))
+
+
+class _HistoricalBuildInputGuard:
+    """Enforces per-input and cumulative CAS/citation working-set limits for one build."""
+
+    def __init__(
+        self,
+        coordinator: HistoricalProjectionCoordinator,
+        build: _InFlightBuild,
+        *,
+        history_generations: int,
+    ) -> None:
+        self._coordinator = coordinator
+        self._build = build
+        self._budget = coordinator.budget
+        self._history_generations = history_generations
+        self._promotion_output_bytes = 0
+        self._retained_citation_bytes = 0
+        self._seen_citation_digests: set[str] = set()
+
+    @property
+    def promotion_output_bytes(self) -> int:
+        return self._promotion_output_bytes
+
+    @property
+    def retained_citation_bytes(self) -> int:
+        return self._retained_citation_bytes
+
+    def _record_estimates(
+        self,
+        *,
+        promotion_output_bytes: int,
+        retained_citation_bytes: int,
+        sqlite_est: int,
+        mem_est: int,
+    ) -> None:
+        with self._coordinator._lock:
+            self._build.promotion_output_bytes = max(
+                self._build.promotion_output_bytes, promotion_output_bytes
+            )
+            self._build.retained_citation_bytes = max(
+                self._build.retained_citation_bytes, retained_citation_bytes
+            )
+            self._build.estimated_sqlite_memory_bytes = max(
+                self._build.estimated_sqlite_memory_bytes, sqlite_est
+            )
+            self._build.estimated_memory_bytes = max(self._build.estimated_memory_bytes, mem_est)
+            self._coordinator._peak_promotion_output_bytes = max(
+                self._coordinator._peak_promotion_output_bytes,
+                self._build.promotion_output_bytes,
+            )
+            self._coordinator._peak_retained_citation_bytes = max(
+                self._coordinator._peak_retained_citation_bytes,
+                self._build.retained_citation_bytes,
+            )
+            self._coordinator._peak_estimated_sqlite_memory_bytes = max(
+                self._coordinator._peak_estimated_sqlite_memory_bytes,
+                self._build.estimated_sqlite_memory_bytes,
+            )
+            self._coordinator._peak_estimated_memory_bytes = max(
+                self._coordinator._peak_estimated_memory_bytes,
+                self._build.estimated_memory_bytes,
+            )
+
+    def _refuse(
+        self,
+        *,
+        observed_bytes: int,
+        limit_bytes: int,
+        limit_kind: str,
+        detail: str,
+    ) -> None:
+        with self._coordinator._lock:
+            self._coordinator._builds_refused_memory_budget += 1
+        raise _refusal_memory_budget(
+            observed_bytes=observed_bytes,
+            limit_bytes=limit_bytes,
+            limit_kind=limit_kind,
+            detail=detail,
+        )
+
+    def before_document_metadata(self, digest: str, bodies: Any) -> None:
+        file_identity_fn = getattr(bodies, "file_identity", None)
+        if not callable(file_identity_fn):
+            return
+        ident = file_identity_fn(digest)
+        if ident is None:
+            return
+        verified_identity_fn = getattr(bodies, "verified_identity", None)
+        if callable(verified_identity_fn) and verified_identity_fn(digest) == ident:
+            return
+        byte_length = max(0, int(ident[2]))
+        base_est = estimate_build_memory_bytes(
+            tree_bytes=self._build.tree_bytes,
+            history_generations=self._history_generations,
+            promotion_output_bytes=self._promotion_output_bytes,
+            retained_citation_bytes=self._retained_citation_bytes,
+        )
+        projected_mem = base_est + byte_length
+        sqlite_est = estimate_sqlite_memory_bytes(
+            tree_bytes=self._build.tree_bytes,
+            promotion_output_bytes=self._promotion_output_bytes,
+            retained_citation_bytes=self._retained_citation_bytes,
+        )
+        self._record_estimates(
+            promotion_output_bytes=self._promotion_output_bytes,
+            retained_citation_bytes=self._retained_citation_bytes,
+            sqlite_est=sqlite_est,
+            mem_est=projected_mem,
+        )
+        if projected_mem > self._budget.max_build_memory_bytes:
+            self._refuse(
+                observed_bytes=projected_mem,
+                limit_bytes=self._budget.max_build_memory_bytes,
+                limit_kind="max_build_memory_bytes",
+                detail=(
+                    f"unverified Document body ({byte_length} bytes) would push estimated "
+                    "working memory over cap during metadata verification"
+                ),
+            )
+
+    def before_promotion_output(self, digest: str, bodies: Any) -> None:
+        byte_length = _stat_cas_size(digest, bodies)
+        if byte_length is None:
+            return
+        if byte_length > self._budget.max_promotion_output_bytes:
+            self._refuse(
+                observed_bytes=byte_length,
+                limit_bytes=self._budget.max_promotion_output_bytes,
+                limit_kind="max_promotion_output_bytes",
+                detail=(
+                    f"CAS promotion output {digest[:19]} ({byte_length} bytes) exceeds "
+                    "per-input limit before read/parse"
+                ),
+            )
+        projected_promo = self._promotion_output_bytes + byte_length
+        sqlite_est = estimate_sqlite_memory_bytes(
+            tree_bytes=self._build.tree_bytes,
+            promotion_output_bytes=projected_promo,
+            retained_citation_bytes=self._retained_citation_bytes,
+        )
+        projected_mem = estimate_build_memory_bytes(
+            tree_bytes=self._build.tree_bytes,
+            history_generations=self._history_generations,
+            promotion_output_bytes=projected_promo,
+            retained_citation_bytes=self._retained_citation_bytes,
+        )
+        self._record_estimates(
+            promotion_output_bytes=projected_promo,
+            retained_citation_bytes=self._retained_citation_bytes,
+            sqlite_est=sqlite_est,
+            mem_est=projected_mem,
+        )
+        if projected_mem > self._budget.max_build_memory_bytes:
+            self._refuse(
+                observed_bytes=projected_mem,
+                limit_bytes=self._budget.max_build_memory_bytes,
+                limit_kind="max_build_memory_bytes",
+                detail=(
+                    f"CAS promotion output {digest[:19]} ({byte_length} bytes) pushes "
+                    "estimated working memory over cap before read/parse"
+                ),
+            )
+
+    def after_promotion_output_read(self, digest: str, byte_length: int) -> None:
+        size = max(0, int(byte_length))
+        if size > self._budget.max_promotion_output_bytes:
+            self._refuse(
+                observed_bytes=size,
+                limit_bytes=self._budget.max_promotion_output_bytes,
+                limit_kind="max_promotion_output_bytes",
+                detail=(
+                    f"CAS promotion output {digest[:19]} ({size} bytes) exceeds "
+                    "per-input limit before parse"
+                ),
+            )
+        self._promotion_output_bytes += size
+        sqlite_est = estimate_sqlite_memory_bytes(
+            tree_bytes=self._build.tree_bytes,
+            promotion_output_bytes=self._promotion_output_bytes,
+            retained_citation_bytes=self._retained_citation_bytes,
+        )
+        mem_est = estimate_build_memory_bytes(
+            tree_bytes=self._build.tree_bytes,
+            history_generations=self._history_generations,
+            promotion_output_bytes=self._promotion_output_bytes,
+            retained_citation_bytes=self._retained_citation_bytes,
+        )
+        self._record_estimates(
+            promotion_output_bytes=self._promotion_output_bytes,
+            retained_citation_bytes=self._retained_citation_bytes,
+            sqlite_est=sqlite_est,
+            mem_est=mem_est,
+        )
+        if mem_est > self._budget.max_build_memory_bytes:
+            self._refuse(
+                observed_bytes=mem_est,
+                limit_bytes=self._budget.max_build_memory_bytes,
+                limit_kind="max_build_memory_bytes",
+                detail=(
+                    f"CAS promotion output {digest[:19]} ({size} bytes) pushes "
+                    "estimated working memory over cap before parse"
+                ),
+            )
+
+    def before_citation_envelope(self, digest: str, bodies: Any) -> None:
+        byte_length = _stat_cas_size(digest, bodies)
+        if byte_length is None:
+            return
+        if byte_length > self._budget.max_citation_envelope_bytes:
+            self._refuse(
+                observed_bytes=byte_length,
+                limit_bytes=self._budget.max_citation_envelope_bytes,
+                limit_kind="max_citation_envelope_bytes",
+                detail=(
+                    f"CAS capture envelope {digest[:19]} ({byte_length} bytes) exceeds "
+                    "per-input limit before read/parse"
+                ),
+            )
+        added = (
+            0
+            if digest in self._seen_citation_digests
+            else byte_length + _PER_CITATION_ENVELOPE_OVERHEAD_BYTES
+        )
+        projected_retained = self._retained_citation_bytes + added
+        sqlite_est = estimate_sqlite_memory_bytes(
+            tree_bytes=self._build.tree_bytes,
+            promotion_output_bytes=self._promotion_output_bytes,
+            retained_citation_bytes=projected_retained,
+        )
+        projected_mem = (
+            estimate_build_memory_bytes(
+                tree_bytes=self._build.tree_bytes,
+                history_generations=self._history_generations,
+                promotion_output_bytes=self._promotion_output_bytes,
+                retained_citation_bytes=projected_retained,
+            )
+            + byte_length * _CAS_JSON_MEMORY_AMPLIFICATION
+        )
+        self._record_estimates(
+            promotion_output_bytes=self._promotion_output_bytes,
+            retained_citation_bytes=projected_retained,
+            sqlite_est=sqlite_est,
+            mem_est=projected_mem,
+        )
+        if projected_retained > self._budget.max_retained_citation_bytes:
+            self._refuse(
+                observed_bytes=projected_retained,
+                limit_bytes=self._budget.max_retained_citation_bytes,
+                limit_kind="max_retained_citation_bytes",
+                detail=(
+                    f"retained citation data across {len(self._seen_citation_digests) + 1} "
+                    "distinct Capture envelopes exceeds retained citation limit before read/parse"
+                ),
+            )
+        if projected_mem > self._budget.max_build_memory_bytes:
+            self._refuse(
+                observed_bytes=projected_mem,
+                limit_bytes=self._budget.max_build_memory_bytes,
+                limit_kind="max_build_memory_bytes",
+                detail=(
+                    f"CAS capture envelope {digest[:19]} ({byte_length} bytes) pushes "
+                    "estimated working memory over cap before read/parse"
+                ),
+            )
+
+    def record_retained_citation_envelope(self, digest: str, byte_length: int) -> None:
+        size = max(0, int(byte_length))
+        if size > self._budget.max_citation_envelope_bytes:
+            self._refuse(
+                observed_bytes=size,
+                limit_bytes=self._budget.max_citation_envelope_bytes,
+                limit_kind="max_citation_envelope_bytes",
+                detail=(
+                    f"CAS capture envelope {digest[:19]} ({size} bytes) exceeds "
+                    "per-input limit before parse"
+                ),
+            )
+        if digest not in self._seen_citation_digests:
+            self._seen_citation_digests.add(digest)
+            self._retained_citation_bytes += size + _PER_CITATION_ENVELOPE_OVERHEAD_BYTES
+        sqlite_est = estimate_sqlite_memory_bytes(
+            tree_bytes=self._build.tree_bytes,
+            promotion_output_bytes=self._promotion_output_bytes,
+            retained_citation_bytes=self._retained_citation_bytes,
+        )
+        mem_est = (
+            estimate_build_memory_bytes(
+                tree_bytes=self._build.tree_bytes,
+                history_generations=self._history_generations,
+                promotion_output_bytes=self._promotion_output_bytes,
+                retained_citation_bytes=self._retained_citation_bytes,
+            )
+            + size * _CAS_JSON_MEMORY_AMPLIFICATION
+        )
+        self._record_estimates(
+            promotion_output_bytes=self._promotion_output_bytes,
+            retained_citation_bytes=self._retained_citation_bytes,
+            sqlite_est=sqlite_est,
+            mem_est=mem_est,
+        )
+        if self._retained_citation_bytes > self._budget.max_retained_citation_bytes:
+            self._refuse(
+                observed_bytes=self._retained_citation_bytes,
+                limit_bytes=self._budget.max_retained_citation_bytes,
+                limit_kind="max_retained_citation_bytes",
+                detail=(
+                    f"retained citation data across {len(self._seen_citation_digests)} "
+                    "distinct Capture envelopes exceeds retained citation limit"
+                ),
+            )
+        if mem_est > self._budget.max_build_memory_bytes:
+            self._refuse(
+                observed_bytes=mem_est,
+                limit_bytes=self._budget.max_build_memory_bytes,
+                limit_kind="max_build_memory_bytes",
+                detail=(
+                    f"retained citation data ({self._retained_citation_bytes} bytes) pushes "
+                    "estimated working memory over cap"
+                ),
+            )
 
 
 class HistoricalProjectionCoordinator:
@@ -528,7 +966,11 @@ class HistoricalProjectionCoordinator:
         self._peak_staging_bytes = 0
         self._peak_cache_bytes = 0
         self._peak_build_tree_bytes = 0
+        self._peak_promotion_output_bytes = 0
+        self._peak_retained_citation_bytes = 0
+        self._peak_estimated_sqlite_memory_bytes = 0
         self._peak_estimated_memory_bytes = 0
+        self._last_measured_process_rss_bytes: int | None = None
         self._builds_started = 0
         self._builds_completed = 0
         self._builds_failed = 0
@@ -580,6 +1022,10 @@ class HistoricalProjectionCoordinator:
                 peak_cache_bytes=self._peak_cache_bytes,
                 peak_build_tree_bytes=self._peak_build_tree_bytes,
                 peak_estimated_memory_bytes=self._peak_estimated_memory_bytes,
+                peak_promotion_output_bytes=self._peak_promotion_output_bytes,
+                peak_retained_citation_bytes=self._peak_retained_citation_bytes,
+                peak_estimated_sqlite_memory_bytes=self._peak_estimated_sqlite_memory_bytes,
+                last_measured_process_rss_bytes=self._last_measured_process_rss_bytes,
                 builds_started=self._builds_started,
                 builds_completed=self._builds_completed,
                 builds_failed=self._builds_failed,
@@ -856,6 +1302,9 @@ class HistoricalProjectionCoordinator:
                         estimated_memory_bytes=existing.estimated_memory_bytes,
                         staging_peak_bytes=0,
                         piece_bytes=existing.byte_size,
+                        promotion_output_bytes=existing.promotion_output_bytes,
+                        retained_citation_bytes=existing.retained_citation_bytes,
+                        estimated_sqlite_memory_bytes=existing.estimated_sqlite_memory_bytes,
                     )
                     chosen_entry = existing
                     chosen_via = outcome
@@ -1138,6 +1587,9 @@ class HistoricalProjectionCoordinator:
                                 estimated_memory_bytes=entry.estimated_memory_bytes,
                                 staging_peak_bytes=0,
                                 piece_bytes=entry.byte_size,
+                                promotion_output_bytes=entry.promotion_output_bytes,
+                                retained_citation_bytes=entry.retained_citation_bytes,
+                                estimated_sqlite_memory_bytes=entry.estimated_sqlite_memory_bytes,
                             )
                             handed_off = True
                         elif entry.refcount == 0 and entry.pending_waiters == 0:
@@ -1205,14 +1657,19 @@ class HistoricalProjectionCoordinator:
             entries = ledger.list_tree_with_sizes(coordinate.git_oid)
             declared_tree_bytes = sum(max(0, int(e.size or 0)) for e in entries)
             gen_count = max(0, int(history_generations or 0))
+            estimated_sqlite = estimate_sqlite_memory_bytes(tree_bytes=declared_tree_bytes)
             estimated_mem = estimate_build_memory_bytes(
                 tree_bytes=declared_tree_bytes, history_generations=gen_count
             )
             memory_limit = self._budget.max_build_memory_bytes
             with self._lock:
                 build.tree_bytes = declared_tree_bytes
+                build.estimated_sqlite_memory_bytes = estimated_sqlite
                 build.estimated_memory_bytes = estimated_mem
                 self._peak_build_tree_bytes = max(self._peak_build_tree_bytes, declared_tree_bytes)
+                self._peak_estimated_sqlite_memory_bytes = max(
+                    self._peak_estimated_sqlite_memory_bytes, estimated_sqlite
+                )
                 self._peak_estimated_memory_bytes = max(
                     self._peak_estimated_memory_bytes, estimated_mem
                 )
@@ -1224,7 +1681,8 @@ class HistoricalProjectionCoordinator:
                     limit_bytes=memory_limit,
                     detail=(
                         f"estimated working set ({declared_tree_bytes} tree bytes * "
-                        f"{_TREE_MEMORY_AMPLIFICATION} + {gen_count} generations + base) "
+                        f"{_TREE_MEMORY_AMPLIFICATION} + {gen_count} generations + "
+                        f"{estimated_sqlite} SQLite journal/temp/cache + base) "
                         f"exceeds memory cap"
                     ),
                 )
@@ -1269,6 +1727,10 @@ class HistoricalProjectionCoordinator:
             with self._lock:
                 build.lock_fd = lock_fd
 
+            input_guard = _HistoricalBuildInputGuard(
+                self, build, history_generations=actual_gen_count
+            )
+
             def _check_progress(stage: str, observed_bytes: int) -> None:
                 if cancel_event is not None and cancel_event.is_set():
                     raise _refusal_wait_timeout(
@@ -1277,14 +1739,22 @@ class HistoricalProjectionCoordinator:
                         stage=f"historical build {stage} (cancelled)",
                     )
                 if stage == "tree_loaded":
+                    loaded_sqlite = estimate_sqlite_memory_bytes(tree_bytes=observed_bytes)
                     loaded_est = estimate_build_memory_bytes(
                         tree_bytes=observed_bytes, history_generations=actual_gen_count
                     )
                     with self._lock:
                         build.tree_bytes = max(build.tree_bytes, observed_bytes)
+                        build.estimated_sqlite_memory_bytes = max(
+                            build.estimated_sqlite_memory_bytes, loaded_sqlite
+                        )
                         build.estimated_memory_bytes = max(build.estimated_memory_bytes, loaded_est)
                         self._peak_build_tree_bytes = max(
                             self._peak_build_tree_bytes, build.tree_bytes
+                        )
+                        self._peak_estimated_sqlite_memory_bytes = max(
+                            self._peak_estimated_sqlite_memory_bytes,
+                            build.estimated_sqlite_memory_bytes,
                         )
                         self._peak_estimated_memory_bytes = max(
                             self._peak_estimated_memory_bytes, build.estimated_memory_bytes
@@ -1320,15 +1790,60 @@ class HistoricalProjectionCoordinator:
                         detail=f"exceeded reserved temporary budget during {stage}",
                     )
 
-            max_tree_allowed = max(
-                1,
-                (
-                    memory_limit
-                    - _BASE_BUILD_MEMORY_BYTES
-                    - actual_gen_count * _PER_GENERATION_MEMORY_BYTES
+                # SQLite memory journal + temp B-tree + page cache working-set check.
+                sqlite_est = estimate_sqlite_memory_bytes(
+                    tree_bytes=build.tree_bytes,
+                    promotion_output_bytes=input_guard.promotion_output_bytes,
+                    retained_citation_bytes=input_guard.retained_citation_bytes,
+                    sqlite_db_bytes=observed_bytes,
                 )
-                // _TREE_MEMORY_AMPLIFICATION,
+                mem_est = estimate_build_memory_bytes(
+                    tree_bytes=build.tree_bytes,
+                    history_generations=actual_gen_count,
+                    promotion_output_bytes=input_guard.promotion_output_bytes,
+                    retained_citation_bytes=input_guard.retained_citation_bytes,
+                    sqlite_db_bytes=observed_bytes,
+                )
+                with self._lock:
+                    build.estimated_sqlite_memory_bytes = max(
+                        build.estimated_sqlite_memory_bytes, sqlite_est
+                    )
+                    build.estimated_memory_bytes = max(build.estimated_memory_bytes, mem_est)
+                    self._peak_estimated_sqlite_memory_bytes = max(
+                        self._peak_estimated_sqlite_memory_bytes,
+                        build.estimated_sqlite_memory_bytes,
+                    )
+                    self._peak_estimated_memory_bytes = max(
+                        self._peak_estimated_memory_bytes, build.estimated_memory_bytes
+                    )
+                if mem_est > memory_limit:
+                    with self._lock:
+                        self._builds_refused_memory_budget += 1
+                    raise _refusal_memory_budget(
+                        observed_bytes=mem_est,
+                        limit_bytes=memory_limit,
+                        detail=(
+                            f"SQLite memory journal and temp working set ({sqlite_est} bytes "
+                            f"for {observed_bytes}-byte DB) pushed estimated working memory "
+                            f"over cap during {stage}"
+                        ),
+                    )
+
+            fixed_overhead = (
+                _BASE_BUILD_MEMORY_BYTES
+                + actual_gen_count * _PER_GENERATION_MEMORY_BYTES
+                + _SQLITE_PAGE_CACHE_BYTES
             )
+            tree_cap_small = (
+                memory_limit
+                - fixed_overhead
+                - _MIN_SQLITE_DB_BASE_BYTES * _SQLITE_TEMP_AND_JOURNAL_MULTIPLIER
+            ) // _TREE_MEMORY_AMPLIFICATION
+            tree_cap_large = (memory_limit - fixed_overhead) // (
+                _TREE_MEMORY_AMPLIFICATION
+                + _SQLITE_DB_TREE_MULTIPLIER * _SQLITE_TEMP_AND_JOURNAL_MULTIPLIER
+            )
+            max_tree_allowed = max(1, min(tree_cap_small, tree_cap_large))
             tree_limits = TreeReadLimits(
                 max_total_bytes=min(TreeReadLimits().max_total_bytes, max_tree_allowed)
             )
@@ -1360,6 +1875,7 @@ class HistoricalProjectionCoordinator:
                     resolve_claim_digest=resolve_digest,
                     max_database_bytes=max_db_bytes,
                     on_stage_progress=_check_progress,
+                    input_guard=input_guard,
                 )
                 request = assembler.request(
                     output_staging_directory=ephemeral_dir / ".stage-build"
@@ -1401,6 +1917,7 @@ class HistoricalProjectionCoordinator:
 
             now = self._clock()
             wall_ms = (now - build.started_monotonic) * 1000.0
+            measured_rss = result.instrumentation.high_water_memory_bytes
             entry = _SnapshotEntry(
                 key=build.key,
                 ephemeral_dir=ephemeral_dir,
@@ -1409,6 +1926,9 @@ class HistoricalProjectionCoordinator:
                 byte_size=final_bytes,
                 tree_bytes=build.tree_bytes,
                 estimated_memory_bytes=build.estimated_memory_bytes,
+                promotion_output_bytes=build.promotion_output_bytes,
+                retained_citation_bytes=build.retained_citation_bytes,
+                estimated_sqlite_memory_bytes=build.estimated_sqlite_memory_bytes,
                 created_monotonic=now,
                 last_used_monotonic=now,
                 refcount=1,
@@ -1428,6 +1948,8 @@ class HistoricalProjectionCoordinator:
                     self._ready.move_to_end(build.key)
                 self._entries[id(entry)] = entry
                 self._builds_completed += 1
+                if measured_rss is not None:
+                    self._last_measured_process_rss_bytes = measured_rss
                 self._update_peaks_locked()
                 self._record_event_locked(
                     reason=build.reason,
@@ -1438,6 +1960,10 @@ class HistoricalProjectionCoordinator:
                     estimated_memory_bytes=build.estimated_memory_bytes,
                     staging_peak_bytes=max(build.peak_staging_bytes, final_bytes),
                     piece_bytes=final_bytes,
+                    promotion_output_bytes=build.promotion_output_bytes,
+                    retained_citation_bytes=build.retained_citation_bytes,
+                    estimated_sqlite_memory_bytes=build.estimated_sqlite_memory_bytes,
+                    measured_process_rss_bytes=measured_rss,
                 )
                 build.entry = entry
                 build.done = True
@@ -1451,7 +1977,11 @@ class HistoricalProjectionCoordinator:
                 git_oid=build.key.git_oid[:12],
                 wall_ms=round(wall_ms, 1),
                 tree_bytes=build.tree_bytes,
+                promotion_output_bytes=build.promotion_output_bytes,
+                retained_citation_bytes=build.retained_citation_bytes,
+                estimated_sqlite_memory_bytes=build.estimated_sqlite_memory_bytes,
                 estimated_memory_bytes=build.estimated_memory_bytes,
+                measured_process_rss_bytes=measured_rss,
                 piece_bytes=final_bytes,
                 staging_peak_bytes=max(build.peak_staging_bytes, final_bytes),
             )
@@ -1478,6 +2008,9 @@ class HistoricalProjectionCoordinator:
                     staging_peak_bytes=build.peak_staging_bytes,
                     piece_bytes=0,
                     detail=getattr(exc, "error_code", exc.__class__.__name__),
+                    promotion_output_bytes=build.promotion_output_bytes,
+                    retained_citation_bytes=build.retained_citation_bytes,
+                    estimated_sqlite_memory_bytes=build.estimated_sqlite_memory_bytes,
                 )
                 build.error = exc
                 build.done = True
@@ -1733,6 +2266,10 @@ class HistoricalProjectionCoordinator:
         staging_peak_bytes: int,
         piece_bytes: int,
         detail: str | None = None,
+        promotion_output_bytes: int = 0,
+        retained_citation_bytes: int = 0,
+        estimated_sqlite_memory_bytes: int = 0,
+        measured_process_rss_bytes: int | None = None,
     ) -> None:
         _st, _res, _del, _act, cached = self._byte_breakdown_locked()
         self._recent_events.append(
@@ -1749,6 +2286,10 @@ class HistoricalProjectionCoordinator:
                 active_builds=len(self._inflight),
                 cached_bytes=cached,
                 detail=detail,
+                promotion_output_bytes=promotion_output_bytes,
+                retained_citation_bytes=retained_citation_bytes,
+                estimated_sqlite_memory_bytes=estimated_sqlite_memory_bytes,
+                measured_process_rss_bytes=measured_process_rss_bytes,
             )
         )
 
@@ -1803,6 +2344,7 @@ __all__ = [
     "clear_default_historical_projections",
     "close_default_historical_projections",
     "estimate_build_memory_bytes",
+    "estimate_sqlite_memory_bytes",
     "get_default_historical_projection_coordinator",
     "set_default_historical_projection_coordinator",
 ]
