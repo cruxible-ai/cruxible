@@ -289,12 +289,19 @@ def test_observation_settlement_replays_into_existing_fold_and_survives_change(t
     assert _retained_activations(instance) == (activation.model_dump(mode="json"),)
     journal, stream = _journal(instance)
     partition_id = resolution_contract_partition_id(activation)
+    records_at = tuple(
+        stored
+        for stored in journal.all_records(stream, partition_id)
+        if stored.record.recorded_at <= RECORDED_AT
+    )
     book = ProcedureResolutionBook((activation,))
-    book.replay(journal.all_records(stream, partition_id), bodies=instance.body_store())
+    book.replay(records_at, bodies=instance.body_store())
     replayed_resolutions = book.resolutions[activation.contract_id]
     assert len(replayed_resolutions) == 1
-    assert isinstance(replayed_resolutions[0], ProcedureResolutionV2)
-    assert build_settled_outcome_relation(activation, replayed_resolutions[0]) == relation
+    latest = book.latest_non_overturned(activation.contract_id)
+    assert isinstance(latest, ProcedureResolutionV2)
+    assert latest == relation.resolution
+    assert build_settled_outcome_relation(activation, latest) == relation
     assert not (instance.root / instance.descriptor.storage.exhaust / "predictions").exists()
     # A later proposal cannot reinterpret the already retained settlement.
     _accept_payload(
