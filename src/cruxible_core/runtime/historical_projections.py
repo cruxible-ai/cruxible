@@ -1209,7 +1209,8 @@ class HistoricalProjectionCoordinator:
         for _bind_attempt in range(2):
             entry, acquired_via = self._acquire_snapshot(
                 key=key,
-                directory=directory,
+                # Cleanup retries and scoped clear must use the same physical path.
+                directory=Path(key.publication_directory),
                 coordinate=coordinate,
                 ledger=ledger,
                 bodies=bodies,
@@ -1375,7 +1376,9 @@ class HistoricalProjectionCoordinator:
                                 waiters=self._active_waiters,
                                 max_waiters=self._budget.max_waiters,
                             )
-                        else:
+                        elif not to_clean:
+                            # Pending deletions run outside the lock below. Drain them
+                            # and retry admission before sleeping on a busy slot.
                             self._active_waiters += 1
                             self._peak_waiters = max(self._peak_waiters, self._active_waiters)
                             try:
@@ -1383,16 +1386,9 @@ class HistoricalProjectionCoordinator:
                                     min(remaining, 0.05) if cancel_event is not None else remaining
                                 )
                                 self._slot_cond.wait(timeout=wait_slice)
-                            except BaseException as exc:
-                                # Run pending deletions outside the lock before propagating.
-                                raise_exc = exc
                             finally:
                                 self._active_waiters -= 1
-                            if (
-                                raise_exc is None
-                                and cancel_event is not None
-                                and cancel_event.is_set()
-                            ):
+                            if cancel_event is not None and cancel_event.is_set():
                                 self._builds_refused_timeout += 1
                                 raise_exc = _refusal_wait_timeout(
                                     timeout_seconds=self._budget.wait_timeout_seconds,
@@ -2193,9 +2189,11 @@ class HistoricalProjectionCoordinator:
             except OSError:
                 deleted = False
             with self._lock:
+                # A failed build has freed its slot even when the directory
+                # remains charged and needs a later deletion attempt.
+                self._slot_cond.notify_all()
                 if deleted:
                     self._deleting_bytes -= byte_charge
-                    self._slot_cond.notify_all()
                     continue
                 self._failed_cleanups[path] = byte_charge
             logger.warning("historical_projection_cleanup_pending", directory=str(path))

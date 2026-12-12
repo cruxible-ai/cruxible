@@ -429,10 +429,14 @@ def test_distinct_build_cap_bounded_waiting_and_concurrent_cheap_head_reads(
         expired.mkdir()
 
         def expire_one(now: float) -> list[tuple[Path, int | None, int]]:
+            if not expired.exists():
+                return []
             coord_mgr._deleting_bytes += 100
             return [(expired, None, 100)]
 
         def interrupt(timeout: float) -> None:
+            assert not expired.exists()
+            assert coord_mgr._deleting_bytes == 0
             raise KeyboardInterrupt
 
         with monkeypatch.context() as patch:
@@ -2198,3 +2202,71 @@ def test_sqlite_memory_journal_and_temp_work_included_in_admission_and_midbuild_
     assert mid_mgr.stats().builds_refused_memory_budget == 1
     assert mid_mgr.stats().total_temp_bytes == 0
     assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+
+def test_failed_cleanup_wakes_slot_waiter_and_scoped_clear_retries_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_core.runtime import historical_projections as hp
+
+    instance, first, second, _ = _build_evicted_world(tmp_path)
+    mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_active_builds=1, max_single_build_bytes=16 << 20, wait_timeout_seconds=10
+        )
+    )
+    instance.set_historical_projection_coordinator(mgr)
+    directory = _projections(instance)
+    alias = tmp_path / "publication-alias"
+    alias.symlink_to(directory, target_is_directory=True)
+    entered, waiting = threading.Event(), threading.Event()
+    assemble = ProjectionAssembler.assemble
+    wait = mgr._slot_cond.wait
+    cleanup = hp._cleanup_ephemeral_directory
+    failed: list[Path] = []
+
+    def fail_first(self: ProjectionAssembler, req: Any, *args: Any, **kwargs: Any) -> Any:
+        if req.git_oid == first.git_oid:
+            entered.set()
+            assert waiting.wait(5)
+            raise RuntimeError("injected build failure")
+        return assemble(self, req, *args, **kwargs)
+
+    def observe_wait(timeout: float) -> bool:
+        waiting.set()
+        assert wait(timeout=min(timeout, 3)), "slot freed without notifying its waiter"
+        return True
+
+    def fail_once(path: Path, fd: int | None = None) -> bool:
+        if not failed:
+            hp._close_fd(fd)
+            failed.append(path)
+            return False
+        return cleanup(path, fd)
+
+    def build_first() -> None:
+        with mgr.bind_historical_projection(
+            directory=alias,
+            coordinate=first,
+            ledger=instance._ledger,
+            bodies=instance.body_store(),
+            accepted_coordinates_by_sequence=instance._accepted_coordinates_by_sequence,
+        ):
+            pytest.fail("injected failure was lost")
+
+    monkeypatch.setattr(ProjectionAssembler, "assemble", fail_first)
+    monkeypatch.setattr(mgr._slot_cond, "wait", observe_wait)
+    monkeypatch.setattr(hp, "_cleanup_ephemeral_directory", fail_once)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        builder = pool.submit(build_first)
+        assert entered.wait(5)
+        with instance.bind_accepted_projection(second):
+            with pytest.raises(RuntimeError, match="injected build failure"):
+                builder.result(timeout=5)
+            assert failed[0].exists() and mgr.stats().deleting_temp_bytes > 0
+            mgr.clear(publication_directory=tmp_path)
+            assert failed[0].exists()
+            mgr.clear(publication_directory=directory)
+            assert not failed[0].exists()
+            assert mgr.stats().deleting_temp_bytes == 0
+    assert mgr.stats().total_temp_bytes == 0
