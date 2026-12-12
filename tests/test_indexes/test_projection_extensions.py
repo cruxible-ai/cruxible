@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 import sqlite3
 from datetime import datetime, timezone
@@ -21,7 +22,6 @@ from cruxible_client.contracts.projection_extensions import (
 from cruxible_core.compiler.assembler import ProjectionAssembler
 from cruxible_core.indexes.sqlite import (
     canonical_logical_export,
-    physical_file_digest,
     projection_logical_digest,
 )
 from tests.core_support._projection_support import (
@@ -175,7 +175,10 @@ def test_logical_export_is_independent_of_sqlite_page_layout(tmp_path: Path) -> 
     finally:
         connection.close()
 
-    assert physical_file_digest(original) != physical_file_digest(repacked)
+    assert (
+        hashlib.sha256(original.read_bytes()).hexdigest()
+        != hashlib.sha256(repacked.read_bytes()).hexdigest()
+    )
     assert canonical_logical_export(original) == canonical_logical_export(repacked)
     assert projection_logical_digest(original) == projection_logical_digest(repacked)
 

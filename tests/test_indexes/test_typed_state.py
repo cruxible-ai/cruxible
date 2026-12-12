@@ -3,10 +3,11 @@
 import sqlite3
 
 from cruxible_core.compiler.assembler import PYTHON_REFERENCE_ASSEMBLER
+from cruxible_core.indexes.mvcc import initialize_mvcc_database
 from cruxible_core.indexes.projection import PROJECTION_STORAGE_SCHEMA_VERSION, AssemblerRequest
 from cruxible_core.indexes.sqlite import (
+    bind_projection,
     canonical_logical_export,
-    initialize_projection_database,
     projection_logical_digest,
 )
 from cruxible_core.indexes.typed_state import TypedStateReader, schema_sql
@@ -19,50 +20,62 @@ def test_typed_claim_source_parity_and_no_builtin_payload_copy(tmp_path):
     parsed, original = _parse(instance)
     request = AssemblerRequest(**original.model_dump(exclude={"tag"}))
     assert request.compiler_digest == original.compiler_digest
-    path = tmp_path / "typed.sqlite"
-    initialize_projection_database(
-        path,
+    pub = tmp_path / "typed-pub"
+    pub.mkdir()
+    manifest, manifest_path = initialize_mvcc_database(
+        pub,
         request=request,
         parsed=parsed,
+        sources=instance.tree_at(request.git_oid),
+        repository=instance._ledger,
         assembler_implementation=PYTHON_REFERENCE_ASSEMBLER,
         bodies=instance.body_store(),
     )
-    connection = sqlite3.connect(path)
-    connection.row_factory = sqlite3.Row
-    reader = TypedStateReader(
-        connection, instance.accepted_coordinate(), instance._ledger, bodies=instance.body_store()
-    )
-    identity = f"Claim:{claim_id}"
-    row = reader.envelope(identity)
-    assert row == next(row for row in parsed.envelopes if row.identity == identity)
-    actual = reader.facts(identity=identity)
-    expected = tuple(f for f in parsed.semantic_facts if f.subject_identity == identity)
-    assert actual == expected
-    assert reader.source(identity).identity.qualified == identity
-    names = {
-        row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
-    }
-    assert (
-        not {
-            "artifact_envelopes",
-            "live_identities",
-            "fixtures",
-            "semantic_facts",
-            "presentation_facts",
-            "projection_fact_schemas",
-            "presentation_fact_schemas",
+    db_path = pub / manifest.pieces[0].name
+    with bind_projection(manifest_path, expected=instance.accepted_coordinate()) as handle:
+        connection = handle._connection
+        reader = TypedStateReader(
+            connection,
+            instance.accepted_coordinate(),
+            instance._ledger,
+            bodies=instance.body_store(),
+        )
+        identity = f"Claim:{claim_id}"
+        row = reader.envelope(identity)
+        assert row == next(row for row in parsed.envelopes if row.identity == identity)
+        actual = reader.facts(identity=identity)
+        expected = tuple(f for f in parsed.semantic_facts if f.subject_identity == identity)
+        assert actual == expected
+        assert reader.source(identity).identity.qualified == identity
+        names = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
+            )
         }
-        & names
-    )
-    assert connection.execute(
-        "SELECT subject_selector_scheme,subject_selector_value FROM claims"
-    ).fetchone()[:] == ("artifact-v1", "")
-    assert reader.principal("owner", active=True).principal_id == "owner"
-    assert reader.principal_registry().semantic_root == instance.accepted_coordinate().semantic_root
-    exported = canonical_logical_export(path)
+        assert (
+            not {
+                "artifact_envelopes",
+                "live_identities",
+                "fixtures",
+                "semantic_facts",
+                "presentation_facts",
+                "projection_fact_schemas",
+                "presentation_fact_schemas",
+            }
+            & names
+        )
+        assert connection.execute(
+            "SELECT subject_selector_scheme,subject_selector_value FROM claims"
+        ).fetchone()[:] == ("artifact-v1", "")
+        assert reader.principal("owner", active=True).principal_id == "owner"
+        assert (
+            reader.principal_registry().semantic_root
+            == instance.accepted_coordinate().semantic_root
+        )
+    exported = canonical_logical_export(db_path)
     assert exported["storage_schema_version"] == PROJECTION_STORAGE_SCHEMA_VERSION
-    assert projection_logical_digest(path) == projection_logical_digest(path)
-    connection.close()
+    assert projection_logical_digest(db_path) == projection_logical_digest(db_path)
 
 
 def test_typed_reverse_and_full_address_indexes_are_present():

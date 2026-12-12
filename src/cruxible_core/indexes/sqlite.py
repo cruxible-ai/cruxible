@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import errno
 import fcntl
-import hashlib
 import json
 import os
 import queue
@@ -16,19 +15,18 @@ import stat
 import sys
 import threading
 import weakref
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from cruxible_client.contracts.canonical import (
     LogicalDigest,
-    Sha256Value,
     canonical_bytes,
 )
 from cruxible_client.contracts.errors import ProjectionIntegrityError
 from cruxible_client.contracts.semantic import SemanticAddress
-from cruxible_core.compiler.projection_artifacts import ArtifactEnvelopeRow, ParsedProjectionTree
+from cruxible_core.compiler.projection_artifacts import ArtifactEnvelopeRow
 from cruxible_core.documents.projection_documents import (
     DocumentProjectionView,
     document_projection_view,
@@ -44,8 +42,6 @@ from cruxible_core.indexes.claims.projection_subjects import (
 from cruxible_core.indexes.projection import (
     PROJECTION_STORAGE_SCHEMA_VERSION,
     AcceptedProjectionCoordinate,
-    AssemblerRequest,
-    ProjectionBuildInputGuard,
     ProjectionManifest,
     ProjectionOrphan,
     projection_manifest_name,
@@ -345,63 +341,6 @@ def projection_tree_inventory(handle: ProjectionHandle) -> tuple[int, int]:
     return int(row[0]), int(row[1])
 
 
-def initialize_projection_database(
-    path: Path,
-    *,
-    request: AssemblerRequest,
-    parsed: ParsedProjectionTree,
-    assembler_implementation: str,
-    sources: Mapping[str, bytes] | None = None,
-    repository: Any = None,
-    bodies: Any = None,
-    resolve_digest: Callable[[str], tuple[str, ...]] | None = None,
-    max_database_bytes: int | None = None,
-    progress_check: Callable[[int], None] | None = None,
-    input_guard: ProjectionBuildInputGuard | None = None,
-) -> dict[str, int]:
-    """Create and populate the complete PB-B one-piece SQLite projection."""
-
-    from cruxible_client.contracts.types import CompilerCoordinate
-    from cruxible_core.compiler.compiler import require_installed_compiler
-    from cruxible_core.indexes.typed_sqlite import initialize
-
-    require_installed_compiler(CompilerCoordinate(rule_digest=request.compiler_digest))
-    if repository is None:
-        repository = _source_repository(request.repository_path)
-    if sources is None:
-        sources = repository.read_tree(request.git_oid)
-    return initialize(
-        path,
-        request=request,
-        parsed=parsed,
-        sources=sources,
-        repository=repository,
-        assembler_implementation=assembler_implementation,
-        bodies=bodies,
-        resolve_digest=resolve_digest,
-        max_database_bytes=max_database_bytes,
-        progress_check=progress_check,
-        input_guard=input_guard,
-    )
-
-
-def _verify_projection_schema(connection: sqlite3.Connection) -> None:
-    if connection.execute("PRAGMA user_version").fetchone()[0] != (
-        PROJECTION_STORAGE_SCHEMA_VERSION
-    ):
-        raise ProjectionIntegrityError("projection SQLite schema version is unsupported")
-    from cruxible_core.indexes.typed_sqlite import verify_schema
-
-    verify_schema(connection)
-
-
-def _canonical_connection_export(connection: sqlite3.Connection) -> dict[str, object]:
-    _verify_projection_schema(connection)
-    from cruxible_core.indexes.typed_sqlite import logical_export
-
-    return logical_export(connection)
-
-
 def _mvcc_canonical_export(raw: sqlite3.Connection, *, install_views: bool) -> dict[str, object]:
     from cruxible_core.indexes.mvcc import (
         _install_temp_views,
@@ -430,13 +369,6 @@ def _mvcc_canonical_export(raw: sqlite3.Connection, *, install_views: bool) -> d
     }
 
 
-def _is_mvcc_sqlite(connection: sqlite3.Connection) -> bool:
-    from cruxible_core.indexes.mvcc import MVCC_APPLICATION_ID
-
-    row = connection.execute("PRAGMA main.application_id").fetchone()
-    return row is not None and int(row[0]) == MVCC_APPLICATION_ID
-
-
 def canonical_logical_export(source: Path | Any) -> dict[str, object]:
     """Export logical tables independent of page layout and binding metadata."""
     from cruxible_core.indexes.mvcc import MVCCReadConnection
@@ -445,14 +377,10 @@ def canonical_logical_export(source: Path | Any) -> dict[str, object]:
         if isinstance(source, MVCCReadConnection):
             return _mvcc_canonical_export(source.raw_connection, install_views=False)
         if isinstance(source, sqlite3.Connection):
-            if _is_mvcc_sqlite(source):
-                return _mvcc_canonical_export(source, install_views=True)
-            return _canonical_connection_export(source)
+            return _mvcc_canonical_export(source, install_views=True)
         connection = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
         try:
-            if _is_mvcc_sqlite(connection):
-                return _mvcc_canonical_export(connection, install_views=True)
-            return _canonical_connection_export(connection)
+            return _mvcc_canonical_export(connection, install_views=True)
         finally:
             connection.close()
     except (OSError, sqlite3.DatabaseError) as exc:
@@ -467,11 +395,6 @@ def projection_logical_digest(source: Path | Any, *, recompute: bool = True) -> 
     ``recompute=False`` reads the sums the build maintained; only the builder
     that just wrote them uses it. Binding always recomputes and cross-checks.
     """
-    from cruxible_core.indexes.logical_digest import (
-        compute_table_sums,
-        logical_digest_from_sums,
-        stored_table_sums,
-    )
     from cruxible_core.indexes.mvcc import (
         MVCCReadConnection,
         _install_temp_views,
@@ -482,22 +405,18 @@ def projection_logical_digest(source: Path | Any, *, recompute: bool = True) -> 
     )
 
     def digest(connection: sqlite3.Connection) -> LogicalDigest:
-        if _is_mvcc_sqlite(connection):
-            verify_mvcc_schema(connection)
-            if recompute:
-                state = connection.execute(
-                    "SELECT head_gen FROM main.mvcc_state WHERE singleton = 1"
-                ).fetchone()
-                if state is None:
-                    raise ProjectionIntegrityError("MVCC projection database lacks mvcc_state")
-                _install_temp_views(connection, mvcc_gen=int(state[0]), head_fast_path=True)
-                sums = compute_mvcc_table_sums(connection)
-            else:
-                sums = read_mvcc_accumulators(connection)
-            return mvcc_logical_digest_from_sums(sums)
-        _verify_projection_schema(connection)
-        sums = compute_table_sums(connection) if recompute else stored_table_sums(connection)
-        return logical_digest_from_sums(connection, sums)
+        verify_mvcc_schema(connection)
+        if recompute:
+            state = connection.execute(
+                "SELECT head_gen FROM main.mvcc_state WHERE singleton = 1"
+            ).fetchone()
+            if state is None:
+                raise ProjectionIntegrityError("MVCC projection database lacks mvcc_state")
+            _install_temp_views(connection, mvcc_gen=int(state[0]), head_fast_path=True)
+            sums = compute_mvcc_table_sums(connection)
+        else:
+            sums = read_mvcc_accumulators(connection)
+        return mvcc_logical_digest_from_sums(sums)
 
     try:
         if isinstance(source, MVCCReadConnection):
@@ -548,17 +467,6 @@ def claim_list_query(
     if clauses:
         sql += " WHERE " + " AND ".join(clauses)
     return sql + " ORDER BY identity", values
-
-
-def physical_file_digest(path: Path) -> Sha256Value:
-    digest = hashlib.sha256()
-    try:
-        with path.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(chunk)
-    except OSError as exc:
-        raise ProjectionIntegrityError("projection piece cannot be read") from exc
-    return Sha256Value(digest.hexdigest())
 
 
 def load_projection_manifest(path: Path) -> ProjectionManifest:
@@ -1362,9 +1270,7 @@ __all__ = [
     "canonical_logical_export",
     "detect_projection_orphans",
     "forget_ephemeral_directory_metadata",
-    "initialize_projection_database",
     "load_projection_manifest",
-    "physical_file_digest",
     "projection_logical_digest",
     "reset_projection_verification_memo",
 ]

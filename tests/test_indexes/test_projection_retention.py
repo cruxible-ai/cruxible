@@ -447,21 +447,30 @@ def test_eviction_deletes_the_manifest_before_its_piece(
 def test_an_activation_hashes_its_new_piece_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cruxible_core.indexes import sqlite
+    from cruxible_core.indexes import mvcc as mvcc_module
+    from cruxible_core.ledger import activation as activation_module
 
     instance, _owner = seed_write_surface(tmp_path)
-    hashed: list[Any] = []
-    digest = sqlite.physical_file_digest
+    full_scans: list[int] = []
+    cold_stages: list[int] = []
+    orig_scan = mvcc_module.compute_mvcc_table_sums
+    orig_cold = activation_module.stage_mvcc_cold_successor
 
-    def counted(path: Path) -> Any:
-        hashed.append(path)
-        return digest(path)
+    def counted_scan(*args: Any, **kwargs: Any) -> Any:
+        full_scans.append(1)
+        return orig_scan(*args, **kwargs)
 
-    monkeypatch.setattr(sqlite, "physical_file_digest", counted)
+    def counted_cold(*args: Any, **kwargs: Any) -> Any:
+        cold_stages.append(1)
+        return orig_cold(*args, **kwargs)
+
+    monkeypatch.setattr(mvcc_module, "compute_mvcc_table_sums", counted_scan)
+    monkeypatch.setattr(activation_module, "stage_mvcc_cold_successor", counted_cold)
     _write(instance, _set(WI1, "status", "ready"))
     # Under MVCC, incremental activation commits a WAL delta with incremental
-    # logical accumulators and performs zero full-file physical SHA-256 hashes.
-    assert len(hashed) == 0
+    # logical accumulators and performs zero full-table scans or cold rebuilds.
+    assert full_scans == []
+    assert cold_stages == []
 
 
 def test_a_manifest_read_that_found_it_evicted_rebinds_even_once_rebuilt(

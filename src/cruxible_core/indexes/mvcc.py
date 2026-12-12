@@ -1586,11 +1586,6 @@ def _observe_stamp_waiting_for_writer(
             _WRITER_COND.wait(timeout=remaining)
 
 
-def _is_known_stamp(directory: Path, stamp: MVCCFileStamp | None) -> bool:
-    known, _epoch = _check_stamp_and_epoch(directory, stamp)
-    return known
-
-
 def _mvcc_verification_key(
     db_path: Path,
     st_dev: int,
@@ -3423,8 +3418,8 @@ def _write_fresh_mvcc_database(
             except sqlite3.Error:
                 pass
         dst.close()
-    if tmp_db.exists():
-        os.chmod(tmp_db, 0o600)
+        if tmp_db.exists():
+            os.chmod(tmp_db, 0o600)
 
 
 def initialize_mvcc_database(
@@ -4236,40 +4231,6 @@ def commit_mvcc_delta(
     return sealed_manifest, final_manifest_path
 
 
-def mvcc_generation_for_coordinate(
-    publication_directory: Path, coordinate: AcceptedProjectionCoordinate
-) -> int | None:
-    """Return retained ``mvcc_gen`` for ``coordinate`` if present and accepted, else None."""
-    db_path = mvcc_database_path(publication_directory)
-    if not db_path.is_file() or db_path.is_symlink():
-        return None
-    raw = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
-    try:
-        row = raw.execute(
-            "SELECT g.mvcc_gen FROM main.generations g, main.mvcc_state s "
-            "WHERE s.singleton = 1 AND g.status = 'accepted' "
-            "AND g.mvcc_gen >= s.min_retained_gen "
-            "AND g.instance_id = ? AND g.git_object_format = ? "
-            "AND g.git_oid = ? AND g.semantic_root = ? "
-            "AND g.generation_root = ? AND g.compiler_digest = ? "
-            "AND g.schema_version = ?",
-            (
-                coordinate.instance_id,
-                coordinate.git_object_format,
-                coordinate.git_oid,
-                coordinate.semantic_root,
-                coordinate.generation_root,
-                coordinate.compiler.rule_digest,
-                coordinate.compiler.schema_version,
-            ),
-        ).fetchone()
-        return None if row is None else int(row[0])
-    except sqlite3.DatabaseError:
-        return None
-    finally:
-        raw.close()
-
-
 def mvcc_retained_info(publication_directory: Path) -> dict[str, Any] | None:
     """Return ``head_gen``, ``min_retained_gen``, and accepted ``generations`` list."""
     db_path = mvcc_database_path(publication_directory)
@@ -4390,21 +4351,6 @@ def mvcc_generations_beyond_with_gens(
         )
         found[mname] = (seq, int(gen))
     return found
-
-
-def mvcc_generations_beyond(
-    publication_directory: Path,
-    *,
-    cutoff_sequence: int,
-    by_oid: Mapping[str, int] | None = None,
-) -> dict[str, int]:
-    """Return ``manifest_name -> sequence`` for retained MVCC rows at or before cutoff."""
-    return {
-        name: seq
-        for name, (seq, _gen) in mvcc_generations_beyond_with_gens(
-            publication_directory, cutoff_sequence=cutoff_sequence, by_oid=by_oid
-        ).items()
-    }
 
 
 def mvcc_generation_for_manifest_name(
@@ -4869,61 +4815,6 @@ def compact_mvcc_retired_rows(
     return deleted_total
 
 
-def evict_mvcc_past_retention(
-    publication_directory: Path,
-    *,
-    head_sequence: int,
-    retain_generations: int,
-    vacuum_pages: int = MVCC_VACUUM_PAGES,
-) -> tuple[tuple[str, ...], int]:
-    """Direct MVCC eviction pass for callers/tests operating on a publication directory."""
-    directory = publication_directory.resolve(strict=True)
-    db_path = mvcc_database_path(directory)
-    if not db_path.is_file() or db_path.is_symlink():
-        return (), 0
-    cutoff = head_sequence - max(retain_generations, 2)
-    raw = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
-    try:
-        due = raw.execute(
-            "SELECT mvcc_gen, sequence, instance_id, git_object_format, git_oid, "
-            "semantic_root, generation_root, compiler_digest, schema_version "
-            "FROM main.generations WHERE status = 'accepted' "
-            "AND sequence IS NOT NULL AND sequence <= ? ORDER BY mvcc_gen",
-            (cutoff,),
-        ).fetchall()
-    finally:
-        raw.close()
-    evicted: list[str] = []
-    for (
-        gen,
-        seq,
-        inst_id,
-        fmt,
-        oid,
-        sem_root,
-        gen_root,
-        comp_digest,
-        schema_ver,
-    ) in due:
-        req = AssemblerRequest(
-            instance_id=str(inst_id),
-            repository_path=str(directory),
-            git_object_format=cast(Any, str(fmt)),
-            git_oid=str(oid),
-            semantic_root=str(sem_root),
-            generation_root=str(gen_root),
-            compiler_digest=str(comp_digest),
-            schema_version=cast(Any, int(schema_ver)),
-            output_staging_directory=str(directory),
-        )
-        mname = projection_manifest_name(req)
-        outcome = evict_mvcc_generation(directory, mname, int(seq), mvcc_gen=int(gen))
-        if outcome == "evicted":
-            evicted.append(mname)
-    removed_rows = compact_mvcc_retired_rows(directory, vacuum_pages=vacuum_pages)
-    return tuple(evicted), removed_rows
-
-
 def release_mvcc_pin(pin_key: tuple[str, int]) -> None:
     _MVCC_PINS.release(pin_key)
 
@@ -5001,16 +4892,6 @@ def mvcc_generation_count_and_dict_size(publication_directory: Path) -> tuple[in
         raw.close()
 
 
-def _is_pin_or_mvcc_file(name: str) -> bool:
-    if name in (
-        MVCC_DATABASE_FILE,
-        f"{MVCC_DATABASE_FILE}-wal",
-        f"{MVCC_DATABASE_FILE}-shm",
-    ):
-        return True
-    return name.startswith(_PIN_PREFIX) and name.endswith(_PIN_SUFFIX)
-
-
 __all__ = [
     "MVCC_APPLICATION_ID",
     "MVCC_DATABASE_FILE",
@@ -5028,7 +4909,6 @@ __all__ = [
     "commit_mvcc_delta",
     "compute_mvcc_table_sums",
     "evict_mvcc_generation",
-    "evict_mvcc_past_retention",
     "forget_ephemeral_mvcc_directory",
     "has_mvcc_database",
     "initialize_mvcc_database",
@@ -5038,9 +4918,7 @@ __all__ = [
     "mvcc_database_path",
     "mvcc_file_stamp",
     "mvcc_generation_count_and_dict_size",
-    "mvcc_generation_for_coordinate",
     "mvcc_generation_for_manifest_name",
-    "mvcc_generations_beyond",
     "mvcc_is_source_authenticated",
     "mvcc_logical_digest_from_sums",
     "mvcc_pin_count",

@@ -27,7 +27,7 @@ _CLASSES = frozenset({"Connection", "Cursor"})
 
 #: Reviewed exceptions: (path relative to the repository, rule) -> why it is allowed.
 ALLOWED: dict[tuple[str, str], str] = {
-    ("src/cruxible_core/indexes/typed_sqlite.py", "calls set_progress_handler"): (
+    ("src/cruxible_core/indexes/mvcc.py", "calls set_progress_handler"): (
         "Historical builds enforce their time and storage budgets during SQLite work. "
         "TracedConnection composes this callback with counting and keeps counting on removal. "
         "The sqlite3 base-class setter remains forbidden."
