@@ -8595,7 +8595,7 @@ carry explicit coordinates and remain pinned. Mixed-coordinate Claim batches
 refuse rather than silently moving a reference.
 
 Use `snapshot = cx.at(coordinate)` (or `Cruxible.connect(..., at=coordinate)`)
-for a fixed context. `snapshot.get(...)`, `snapshot.list(...)`, and `snapshot.sql(...)` stay at that coordinate.
+for a fixed context. `snapshot.get(...)` and `snapshot.list(...)` stay at that coordinate.
 `refresh()` on a pinned context refreshes that same snapshot.
 Borrowed contexts share the original connection's lifetime; closing one does not
 close the original transport.

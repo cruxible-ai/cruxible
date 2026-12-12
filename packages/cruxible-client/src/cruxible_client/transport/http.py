@@ -136,7 +136,7 @@ _READ_POST_ROUTE = re.compile(
     r"|[^/]+/(?:projections/check|projections/sync-backing|blocks/observe"
     r"|floor/deliver-now|floor/export|floor/delta|captures/read|files/check"
     r"|predictions/query|claims/read-batch|claims/backings|backlinks|get|get-batch"
-    r"|query|sql|next|since|duplicates|audit|coverage/resolve"
+    r"|query|next|since|duplicates|audit|coverage/resolve"
     r"|proposals/[^/]+/review|procedures/[^/]+/readings))$"
 )
 
