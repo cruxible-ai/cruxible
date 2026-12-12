@@ -248,16 +248,20 @@ def test_sequential_writes_and_stale_slot_refusal(
 
 
 def test_the_schema_stub_types_subject_fields_with_enum_literals(pb: Cruxible) -> None:
+    from cruxible_client.authoring.schema_stub import RenderedSchemaStub
+
     stub = pb.stub()
     ast.parse(stub)
     assert "class WorkItem(Subject):" in stub
-    assert "class WorkItemPatch(TypedDict, total=False):" in stub
+    assert isinstance(stub, RenderedSchemaStub) and stub.types_text is not None
+    ast.parse(stub.types_text)
+    assert "class WorkItemPatch(TypedDict, total=False):" in stub.types_text
     assert (
         "Literal['blocked', 'done', 'ready']" in stub
         or 'Literal["blocked", "done", "ready"]' in stub
     )
-    assert "governs: list[Ref[WorkItem]]" in stub
-    assert "ruling: str" in stub
+    assert "governs: list[Ref[WorkItem]]" in stub.types_text
+    assert "ruling: str" in stub.types_text
 
 
 def test_incoming_reads_the_edges_pointing_at_a_subject_over_http_and_the_sdk(
