@@ -721,16 +721,16 @@ def test_posts_whose_terminal_record_fails_to_append_still_count_and_need_attent
     from cruxible_core.exhaust.backends import LocalJournalBackend
 
     instance, root, line = inbox_world(tmp_path)
-    original = LocalJournalBackend.append
+    original = LocalJournalBackend.append_many
     refused: list[str] = []
 
-    def refuse_terminal_record(self: Any, draft: Any, **kwargs: Any) -> Any:
-        if draft.event_kind == "terminal_egress" and not refused:
-            refused.append(draft.event_kind)
+    def refuse_terminal_record(self: Any, drafts: Any, **kwargs: Any) -> Any:
+        if not refused and any(draft.event_kind == "terminal_egress" for draft in drafts):
+            refused.append("terminal_egress")
             raise getattr(contract_errors, error)("terminal record refused after the post")
-        return original(self, draft, **kwargs)
+        return original(self, drafts, **kwargs)
 
-    monkeypatch.setattr(LocalJournalBackend, "append", refuse_terminal_record)
+    monkeypatch.setattr(LocalJournalBackend, "append_many", refuse_terminal_record)
     state = manual_run(instance, line, at=NOW, root=root)
 
     assert refused == ["terminal_egress"]
