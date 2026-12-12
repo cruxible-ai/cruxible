@@ -32,11 +32,9 @@ from cruxible_core.indexes.projection import (
 )
 from cruxible_core.indexes.serving import (
     SERVING_MANIFEST_FILE,
-    ServingManifest,
     ServingManifestV2,
     bind_current_projection,
     load_serving_manifest,
-    render_serving_manifest,
 )
 from cruxible_core.indexes.sqlite import (
     detect_projection_orphans,
@@ -411,28 +409,42 @@ def test_legacy_v1_directory_and_corrupt_mvcc_db_auto_rebuild(tmp_path: Path) ->
             or item.name.startswith(".mvcc-pin-")
         ):
             item.unlink()
-    legacy_piece_name = built.manifest.pieces[0].name
-    (directory / legacy_piece_name).write_bytes((legacy_dir / legacy_piece_name).read_bytes())
+    import hashlib
+
+    legacy_piece_bytes = b"legacy-v1-piece-payload"
+    legacy_piece_name = f"piece-{'a' * 64}-0000.sqlite"
+    (directory / legacy_piece_name).write_bytes(legacy_piece_bytes)
     raw_manifest = json.loads(Path(built.manifest_path).read_bytes())
     raw_manifest["storage_schema_version"] = 43
+    raw_manifest["pieces"] = [
+        {
+            "ordinal": 0,
+            "name": legacy_piece_name,
+            "format": "sqlite-v3",
+            "byte_length": len(legacy_piece_bytes),
+            "physical_digest": "sha256:" + hashlib.sha256(legacy_piece_bytes).hexdigest(),
+        }
+    ]
     legacy_manifest_name = Path(built.manifest_path).name
     legacy_manifest_bytes = json.dumps(raw_manifest, sort_keys=True, separators=(",", ":")).encode()
     (directory / legacy_manifest_name).write_bytes(legacy_manifest_bytes)
-    import hashlib
 
-    v1_serving = ServingManifest(
-        instance_id=head.instance_id,
-        git_object_format=head.git_object_format,
-        git_oid=head.git_oid,
-        semantic_root=head.semantic_root,
-        generation_root=head.generation_root,
-        compiler_digest=head.compiler.rule_digest,
-        schema_version=head.compiler.schema_version,
-        projection_manifest_name=legacy_manifest_name,
-        projection_manifest_digest="sha256:" + hashlib.sha256(legacy_manifest_bytes).hexdigest(),
-        logical_digest=built.logical_digest,
+    v1_serving_payload = {
+        "tag": "playbill-serving-manifest-v1",
+        "instance_id": head.instance_id,
+        "git_object_format": head.git_object_format,
+        "git_oid": head.git_oid,
+        "semantic_root": head.semantic_root,
+        "generation_root": head.generation_root,
+        "compiler_digest": head.compiler.rule_digest,
+        "schema_version": head.compiler.schema_version,
+        "projection_manifest_name": legacy_manifest_name,
+        "projection_manifest_digest": "sha256:" + hashlib.sha256(legacy_manifest_bytes).hexdigest(),
+        "logical_digest": built.logical_digest,
+    }
+    (directory / SERVING_MANIFEST_FILE).write_bytes(
+        json.dumps(v1_serving_payload, sort_keys=True, separators=(",", ":")).encode() + b"\n"
     )
-    (directory / SERVING_MANIFEST_FILE).write_bytes(render_serving_manifest(v1_serving))
     assert not mvcc_database_path(directory).exists()
 
     upgraded = PlaybillInstance.open(instance.root, trust_root=instance.trust_root)

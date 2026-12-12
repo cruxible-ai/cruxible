@@ -1144,19 +1144,22 @@ class HistoricalProjectionCoordinator:
                 if self._try_lock_exclusive_and_remove(entry, lock_path):
                     removed += 1
             else:
-                # Pre-patch legacy ephemeral dir without a lock file: verify no piece is held.
+                # Pre-patch legacy ephemeral dir without a lock file: verify no pin/piece is held.
                 held = False
-                for child in entry.glob("piece-*.sqlite"):
-                    try:
-                        pfd = os.open(child, os.O_RDONLY | _NOFOLLOW | _CLOEXEC)
-                    except OSError:
-                        continue
-                    try:
-                        fcntl.flock(pfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except OSError:
-                        held = True
-                    finally:
-                        os.close(pfd)
+                for pattern in (".mvcc-pin-*.lock", "piece-*.sqlite"):
+                    for child in entry.glob(pattern):
+                        try:
+                            pfd = os.open(child, os.O_RDONLY | _NOFOLLOW | _CLOEXEC)
+                        except OSError:
+                            continue
+                        try:
+                            fcntl.flock(pfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except OSError:
+                            held = True
+                        finally:
+                            os.close(pfd)
+                        if held:
+                            break
                     if held:
                         break
                 if not held and _cleanup_ephemeral_directory(entry):

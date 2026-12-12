@@ -411,7 +411,8 @@ def record_source_built_mvcc(
 
 
 def forget_ephemeral_directory_metadata(directory: Path) -> None:
-    """Scrub in-process trusted-stamp and verified-piece metadata for one ephemeral dir."""
+    """Scrub in-process trusted-stamp and MVCC metadata for one ephemeral dir."""
+    from cruxible_core.indexes.mvcc import forget_ephemeral_mvcc_directory
 
     keys = {str(directory), str(Path(os.path.abspath(directory)))}
     try:
@@ -430,6 +431,7 @@ def forget_ephemeral_directory_metadata(directory: Path) -> None:
             and (identity[0] in keys or identity[0].startswith(prefixes))
         ),
     )
+    forget_ephemeral_mvcc_directory(directory)
 
 
 def reset_projection_verification_memo() -> None:
@@ -561,33 +563,56 @@ def _canonical_connection_export(connection: sqlite3.Connection) -> dict[str, ob
     return logical_export(connection)
 
 
+def _mvcc_canonical_export(raw: sqlite3.Connection, *, install_views: bool) -> dict[str, object]:
+    from cruxible_core.indexes.mvcc import (
+        _install_temp_views,
+        mvcc_schema_specs,
+        verify_mvcc_schema,
+    )
+    from cruxible_core.indexes.typed_sqlite import _reference_schema_objects
+
+    verify_mvcc_schema(raw)
+    if install_views:
+        state = raw.execute("SELECT head_gen FROM main.mvcc_state WHERE singleton = 1").fetchone()
+        if state is None:
+            raise ProjectionIntegrityError("MVCC projection database lacks mvcc_state")
+        _install_temp_views(raw, mvcc_gen=int(state[0]), head_fast_path=True)
+    specs, _by_name, _lookup, _names = mvcc_schema_specs()
+    tables = []
+    for spec in specs:
+        rows = raw.execute(
+            f"SELECT * FROM temp.{spec.name} ORDER BY {','.join(spec.pk_columns)}"
+        ).fetchall()
+        tables.append({"name": spec.name, "sql": spec.logical_sql, "rows": [list(r) for r in rows]})
+    return {
+        "storage_schema_version": PROJECTION_STORAGE_SCHEMA_VERSION,
+        "schema": [list(row) for row in _reference_schema_objects()],
+        "tables": tables,
+    }
+
+
+def _is_mvcc_sqlite(connection: sqlite3.Connection) -> bool:
+    from cruxible_core.indexes.mvcc import MVCC_APPLICATION_ID
+
+    row = connection.execute("PRAGMA main.application_id").fetchone()
+    return row is not None and int(row[0]) == MVCC_APPLICATION_ID
+
+
 def canonical_logical_export(source: Path | Any) -> dict[str, object]:
     """Export logical tables independent of page layout and binding metadata."""
-    from cruxible_core.indexes.mvcc import MVCCReadConnection, mvcc_schema_specs, verify_mvcc_schema
+    from cruxible_core.indexes.mvcc import MVCCReadConnection
 
     try:
         if isinstance(source, MVCCReadConnection):
-            verify_mvcc_schema(source.raw_connection)
-            specs, _by_name, _lookup, _names = mvcc_schema_specs()
-            from cruxible_core.indexes.typed_sqlite import _reference_schema_objects
-
-            tables = []
-            for spec in specs:
-                rows = source.execute(
-                    f"SELECT * FROM temp.{spec.name} ORDER BY {','.join(spec.pk_columns)}"
-                ).fetchall()
-                tables.append(
-                    {"name": spec.name, "sql": spec.logical_sql, "rows": [list(r) for r in rows]}
-                )
-            return {
-                "storage_schema_version": PROJECTION_STORAGE_SCHEMA_VERSION,
-                "schema": [list(row) for row in _reference_schema_objects()],
-                "tables": tables,
-            }
+            return _mvcc_canonical_export(source.raw_connection, install_views=False)
         if isinstance(source, sqlite3.Connection):
+            if _is_mvcc_sqlite(source):
+                return _mvcc_canonical_export(source, install_views=True)
             return _canonical_connection_export(source)
-        connection = sqlite3.connect(f"{source.as_uri()}?mode=ro&immutable=1", uri=True)
+        connection = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
         try:
+            if _is_mvcc_sqlite(connection):
+                return _mvcc_canonical_export(connection, install_views=True)
             return _canonical_connection_export(connection)
         finally:
             connection.close()
@@ -610,6 +635,7 @@ def projection_logical_digest(source: Path | Any, *, recompute: bool = True) -> 
     )
     from cruxible_core.indexes.mvcc import (
         MVCCReadConnection,
+        _install_temp_views,
         compute_mvcc_table_sums,
         mvcc_logical_digest_from_sums,
         read_mvcc_accumulators,
@@ -617,6 +643,19 @@ def projection_logical_digest(source: Path | Any, *, recompute: bool = True) -> 
     )
 
     def digest(connection: sqlite3.Connection) -> LogicalDigest:
+        if _is_mvcc_sqlite(connection):
+            verify_mvcc_schema(connection)
+            if recompute:
+                state = connection.execute(
+                    "SELECT head_gen FROM main.mvcc_state WHERE singleton = 1"
+                ).fetchone()
+                if state is None:
+                    raise ProjectionIntegrityError("MVCC projection database lacks mvcc_state")
+                _install_temp_views(connection, mvcc_gen=int(state[0]), head_fast_path=True)
+                sums = compute_mvcc_table_sums(connection)
+            else:
+                sums = read_mvcc_accumulators(connection)
+            return mvcc_logical_digest_from_sums(sums)
         _verify_projection_schema(connection)
         sums = compute_table_sums(connection) if recompute else stored_table_sums(connection)
         return logical_digest_from_sums(connection, sums)
@@ -632,7 +671,7 @@ def projection_logical_digest(source: Path | Any, *, recompute: bool = True) -> 
             return mvcc_logical_digest_from_sums(sums)
         if isinstance(source, sqlite3.Connection):
             return digest(source)
-        connection = sqlite3.connect(f"{source.as_uri()}?mode=ro&immutable=1", uri=True)
+        connection = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
         try:
             return digest(connection)
         finally:

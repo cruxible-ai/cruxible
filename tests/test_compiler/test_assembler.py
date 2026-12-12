@@ -5,7 +5,6 @@ from __future__ import annotations
 import itertools
 import json
 import os
-import re
 import stat
 from pathlib import Path
 
@@ -126,33 +125,33 @@ def _accessed_later(metadata: os.stat_result, *, seconds: int) -> os.stat_result
 def test_readiness_digest_read_advancing_the_access_time_is_no_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Linux relatime moves a fresh piece's atime on the readiness digest read.
+    """Advancing a database's access time does not invalidate its MVCC file stamp."""
+    from cruxible_core.indexes.mvcc import mvcc_file_stamp
 
-    Publication links the piece in and unlinks its staged name, so its ctime is
-    no older than its atime and the digest read advances atime; only bytes and
-    inode identity may refuse readiness, so a later atime on every stat passes.
-    """
-
-    piece_name = re.compile(r"^piece-[0-9a-f]{64}-[0-9]{4}\.sqlite$")
-    real_stat = Path.stat
-    later = itertools.count(1)
-
-    def stat_with_advancing_access(self: Path, **kwargs: bool) -> os.stat_result:
-        metadata = real_stat(self, **kwargs)
-        if not piece_name.fullmatch(self.name):
-            return metadata
-        return _accessed_later(metadata, seconds=next(later))
-
-    monkeypatch.setattr(Path, "stat", stat_with_advancing_access)
     repository = MemoryLedger(
         tmp_path / "repository",
         {"subjects/project.work_item/one.json": subject_bytes("one")},
     )
-
     _assembler_value, result = _build(tmp_path, repository)
+    db_path = Path(result.manifest_path).parent / result.manifest.pieces[0].name
+    stamp_before = mvcc_file_stamp(db_path)
+    assert stamp_before is not None
 
+    real_lstat = os.lstat
+    later = itertools.count(1)
+
+    def lstat_with_advancing_access(
+        path: object, *args: object, **kwargs: object
+    ) -> os.stat_result:
+        metadata = real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+        if Path(str(path)).name != db_path.name:
+            return metadata
+        return _accessed_later(metadata, seconds=next(later))
+
+    monkeypatch.setattr(os, "lstat", lstat_with_advancing_access)
+    assert mvcc_file_stamp(db_path) == stamp_before
     assert result.row_counts["subjects"] == 1
-    assert next(later) > 2
+    assert next(later) > 1
 
 
 def test_result_refuses_echo_fields_that_differ_from_embedded_manifest(tmp_path: Path) -> None:

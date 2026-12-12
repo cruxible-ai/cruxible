@@ -851,6 +851,40 @@ def _row_counts_from_sums(
     return dict(sorted(counts.items()))
 
 
+def populate_logical_connection(
+    connection: sqlite3.Connection,
+    *,
+    request: AssemblerRequest,
+    parsed: ParsedProjectionTree,
+    sources: Mapping[str, bytes],
+    repository: Any,
+    resolve_digest: Callable[[str], Iterable[str]] | None = None,
+    bodies: Any = None,
+    input_guard: ProjectionBuildInputGuard | None = None,
+) -> dict[str, tuple[int, int]]:
+    """Populate all logical projection tables into ``connection`` and return table sums."""
+    from cruxible_core.indexes.provider_heads import cold_provider_source
+
+    connection.execute("PRAGMA foreign_keys=ON")
+    connection.execute(f"PRAGMA user_version={PROJECTION_STORAGE_SCHEMA_VERSION}")
+    connection.executescript(complete_schema_sql())
+    replace_rows(
+        connection,
+        historical_provider_source=cold_provider_source(repository, request.git_oid, sources),
+        request=request,
+        parsed=parsed,
+        sources=sources,
+        resolve_digest=resolve_digest,
+        bodies=bodies,
+        input_guard=input_guard,
+    )
+    connection.execute(
+        "INSERT INTO compiler_coordinates VALUES (1,?,?)",
+        (request.schema_version, request.compiler_digest),
+    )
+    return compute_table_sums(connection)
+
+
 def initialize(
     path: Path,
     *,

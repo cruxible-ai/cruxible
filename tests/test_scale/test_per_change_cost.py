@@ -74,7 +74,6 @@ from cruxible_client.contracts.procedures.line_specs import (
     line_spec_path,
     render_line_spec,
 )
-from cruxible_core.compiler import assembler
 from cruxible_core.governance.keys import generate_client_principal_key
 from cruxible_core.indexes import sqlite as projection_sqlite
 from cruxible_core.ledger.git import GitLedger
@@ -273,7 +272,6 @@ def _extra_counters() -> Iterator[None]:
             return physical(path)
 
         patch.setattr(projection_sqlite, "physical_file_digest", counted_physical)
-        patch.setattr(assembler, "physical_file_digest", counted_physical)
 
         descriptor_digest = projection_sqlite._descriptor_digest  # noqa: SLF001
 

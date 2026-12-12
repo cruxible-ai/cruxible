@@ -441,7 +441,6 @@ def test_eviction_deletes_the_manifest_before_its_piece(
 def test_an_activation_hashes_its_new_piece_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cruxible_core.compiler import assembler
     from cruxible_core.indexes import sqlite
 
     instance, _owner = seed_write_surface(tmp_path)
@@ -452,7 +451,6 @@ def test_an_activation_hashes_its_new_piece_once(
         hashed.append(path)
         return digest(path)
 
-    monkeypatch.setattr(assembler, "physical_file_digest", counted)
     monkeypatch.setattr(sqlite, "physical_file_digest", counted)
     _write(instance, _set(WI1, "status", "ready"))
     # Under MVCC, incremental activation commits a WAL delta with incremental

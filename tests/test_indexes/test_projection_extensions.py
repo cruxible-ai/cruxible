@@ -188,12 +188,12 @@ def test_assembler_implementation_is_nonlogical_build_metadata(tmp_path: Path) -
         oid_seed="assembler-metadata",
     )
     original = Path(result.manifest_path).parent / result.manifest.pieces[0].name
-    alternate = tmp_path / "alternate-assembler.sqlite"
+    alternate = tmp_path / "alternate-assembler.sqlite3"
     shutil.copyfile(original, alternate)
     connection = sqlite3.connect(alternate)
     try:
         connection.execute(
-            "UPDATE assembler_metadata SET implementation = 'rust-parity' WHERE singleton = 1"
+            "UPDATE generations SET assembler_implementation = 'rust-parity' WHERE mvcc_gen = 0"
         )
         connection.commit()
     finally:
@@ -207,7 +207,7 @@ def test_assembler_implementation_is_nonlogical_build_metadata(tmp_path: Path) -
     assert all(table["name"] != "assembler_metadata" for table in exported["tables"])
     assert canonical_logical_export(alternate) == exported
     assert projection_logical_digest(alternate) == projection_logical_digest(original)
-    assert physical_file_digest(alternate) != physical_file_digest(original)
+    assert original.read_bytes() != alternate.read_bytes()
 
 
 @pytest.mark.parametrize(

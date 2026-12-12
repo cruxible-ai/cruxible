@@ -3,26 +3,42 @@
 from __future__ import annotations
 
 import secrets
-from collections.abc import Callable, Mapping
+import time
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import Final, Protocol
 
-from cruxible_client.contracts.errors import SettlementIntegrityError
+from cruxible_client.contracts.canonical import is_candidate_card_path
+from cruxible_client.contracts.errors import ProjectionIntegrityError, SettlementIntegrityError
 from cruxible_client.contracts.types import GenesisCoordinate
-from cruxible_core.compiler.assembler import ProjectionAssembler, ProjectionCrashHook
+from cruxible_core.compiler.assembler import (
+    ProjectionAssembler,
+    ProjectionCrashHook,
+    _sorted_projection_tree,
+)
+from cruxible_core.compiler.projection_artifacts import parse_projection_tree
+from cruxible_core.compiler.projection_tree import read_registered_delta, read_registered_tree
 from cruxible_core.compiler.upgrades import compiler_after_record
+from cruxible_core.indexes.mvcc import (
+    stage_mvcc_cold_successor,
+    stage_mvcc_successor,
+)
 from cruxible_core.indexes.projection import (
     AcceptedCoordinate,
     AcceptedProjectionCoordinate,
+    AssemblerRequest,
     AssemblerResult,
+    BuildInstrumentation,
+    projection_manifest_name,
 )
 from cruxible_core.indexes.serving import (
     publish_serving_manifest,
     remove_exact_projection_build,
 )
-from cruxible_core.indexes.sqlite import bind_projection
+from cruxible_core.indexes.sqlite import bind_projection, projection_tree_inventory
+from cruxible_core.indexes.typed_sqlite import cold_claim_digest_resolver
 from cruxible_core.ledger.checkpoints import (
     DEFAULT_CHECKPOINT_INTERVAL,
     ReplayCheckpointBodyV3,
@@ -32,6 +48,7 @@ from cruxible_core.ledger.checkpoints import (
 from cruxible_core.ledger.git import GitLedger
 from cruxible_core.ledger.witness import WitnessRecord, WitnessSink
 from cruxible_core.proposals.settlement import (
+    ChangeSetRecord,
     VerifiedGenerationBundle,
     render_generation_descriptor,
 )
@@ -53,8 +70,43 @@ ACTIVATION_CRASH_POINTS: Final = (
     ORPHAN_CLEANUP,
 )
 
-if TYPE_CHECKING:
-    from cruxible_core.compiler.projection_delta import MemberHistory
+# These compilers emit rows owned by their artifact identity, derived from the
+# artifact and its own change-set history alone. Rows another owner reads are
+# keyed back to their source: an ExhaustPromotion's track-record rows live in
+# promotion_subjects under the promotion, an attestation's citations under its
+# envelope, and a SubjectKind change re-derives subject_keys for its kind
+# (replace_rows). A compiler upgrade changes the compiler, which the gate below
+# always rebuilds cold.
+_LOCAL_KINDS = frozenset(
+    {
+        "attestation",
+        "capability",
+        "contract",
+        "exhaust-promotion",
+        "resolution-contract",
+        "subject-kind",
+        "trigger",
+        "note",
+        "runbook",
+        "source",
+        "document",
+        "capture-contract",
+        "claim",
+        "subject",
+        "claim-type",
+        "procedure",
+        "line",
+        "query-definition",
+        "provider",
+        "procedure-mandate",
+        "approval-policy",
+        "procedure-runtime-policy",
+        "principal",
+    }
+)
+
+# The verified change-set records that touched each of these paths, at the base.
+MemberHistory = Callable[[Sequence[str]], tuple[tuple[str, ChangeSetRecord], ...]]
 
 
 class ActivationCrashHook(Protocol):
@@ -142,19 +194,175 @@ class ActivationPublisher:
             accepted_coordinates_by_sequence=accepted_coordinates,
             resolve_claim_digest=self.resolve_claim_digest,
         )
-        stage = self.publication_directory / f".stage-{secrets.token_hex(12)}"
-        from cruxible_core.compiler.projection_delta import GenerationDelta
+        request = assembler.request(
+            output_staging_directory=self.publication_directory
+            / f".stage-mvcc-req-{secrets.token_hex(8)}"
+        )
+        assembler._verify_request(request)
+        timings: dict[str, int] = {
+            "git_traversal": 0,
+            "parse_normalize": 0,
+            "sort": 0,
+            "sqlite_load": 0,
+            "logical_export_digest": 0,
+            "fsync": 0,
+            "publication": 0,
+        }
 
-        delta = (
-            GenerationDelta(base, bundle, self.member_history)
-            if self.member_history is not None and coordinate.compiler == base.compiler
-            else None
+        if (
+            self.member_history is not None
+            and coordinate.compiler == base.compiler
+            and isinstance(bundle.record, ChangeSetRecord)
+            and all(member.artifact_kind in _LOCAL_KINDS for member in bundle.record.members)
+            and isinstance(self.ledger, GitLedger)
+        ):
+            parent_request = AssemblerRequest(
+                instance_id=base.instance_id,
+                repository_path=base.repository_path,
+                git_object_format=base.git_object_format,
+                git_oid=base.git_oid,
+                semantic_root=base.semantic_root,
+                generation_root=base.generation_root,
+                compiler_digest=base.compiler.rule_digest,
+                schema_version=base.compiler.schema_version,
+                output_staging_directory=str(self.publication_directory / ".parent"),
+                limits=request.limits,
+            )
+            parent_manifest = self.publication_directory / projection_manifest_name(parent_request)
+            if parent_manifest.is_file():
+                members = frozenset(member.path for member in bundle.record.members)
+                with bind_projection(parent_manifest, expected=base) as parent:
+                    parent.require_source_authentication(repository=self.ledger)
+                    t0 = time.perf_counter_ns()
+                    changes = self.ledger.changed_entries(base.git_oid, request.git_oid)
+                    changed = {change.path for change in changes}
+                    extra = {p for p in changed - members if not is_candidate_card_path(p)}
+                    if extra != {bundle.record_path}:
+                        raise ProjectionIntegrityError(
+                            "Git successor differs outside its changeset"
+                        )
+                    blobs, inventory = read_registered_delta(
+                        self.ledger,
+                        changes,
+                        base_oid=base.git_oid,
+                        head_oid=request.git_oid,
+                        parent_inventory=projection_tree_inventory(parent),
+                        limits=request.limits,
+                        include_paths=members | {bundle.record_path},
+                    )
+                    inputs = {blob.path: blob.content for blob in blobs}
+                    if bundle.record_path not in inputs:
+                        raise ProjectionIntegrityError("verified successor changeset is absent")
+                    timings["git_traversal"] += time.perf_counter_ns() - t0
+                prior = self.member_history(tuple(sorted(members)))
+                if any(record.sequence >= bundle.record.sequence for _path, record in prior):
+                    raise ProjectionIntegrityError(
+                        "derived-index member history is not before the delta"
+                    )
+                records = (*prior, (bundle.record_path, bundle.record))
+                t1 = time.perf_counter_ns()
+                parsed = parse_projection_tree(
+                    {p: body for p, body in inputs.items() if p in members},
+                    bodies=self.bodies,
+                    coordinate=request,
+                    accepted_coordinates_by_sequence=accepted_coordinates,
+                    selected_member_history=records,
+                    carry_members=True,
+                )
+                timings["parse_normalize"] += time.perf_counter_ns() - t1
+                envelope_by_path = {row.path: row for row in parsed.envelopes}
+                for member in bundle.record.members:
+                    row = envelope_by_path.get(member.path)
+                    if row is not None and row.artifact_digest != getattr(
+                        member, "candidate_artifact_digest", None
+                    ):
+                        raise ProjectionIntegrityError(
+                            "compiled delta member differs from its changeset"
+                        )
+                t2 = time.perf_counter_ns()
+                staged_out = stage_mvcc_successor(
+                    self.publication_directory,
+                    base=base,
+                    request=request,
+                    parsed=parsed,
+                    changed_paths=members,
+                    sources=inputs,
+                    inventory=inventory,
+                    sequence=bundle.record.sequence,
+                    bodies=self.bodies,
+                    resolve_digest=self.resolve_claim_digest,
+                    crash_hook=crash_hook,
+                )
+                timings["sqlite_load"] += time.perf_counter_ns() - t2
+                if staged_out is not None:
+                    manifest, manifest_path, staged = staged_out
+                    return AssemblerResult(
+                        manifest_path=str(manifest_path),
+                        manifest=manifest,
+                        git_oid=manifest.git_oid,
+                        semantic_root=manifest.semantic_root,
+                        generation_root=manifest.generation_root,
+                        logical_digest=manifest.logical_digest,
+                        row_counts=manifest.row_counts,
+                        instrumentation=BuildInstrumentation(
+                            phase_nanoseconds=timings,
+                            high_water_memory_bytes=None,
+                        ),
+                    ).with_mvcc_staged_delta(staged)
+
+        t0 = time.perf_counter_ns()
+        tree_blobs = read_registered_tree(
+            self.ledger,
+            request.git_oid,
+            limits=request.limits,
         )
-        return assembler.assemble(
-            assembler.request(output_staging_directory=stage),
+        blob_map = {blob.path: blob.content for blob in tree_blobs}
+        timings["git_traversal"] += time.perf_counter_ns() - t0
+        t1 = time.perf_counter_ns()
+        parsed_full = parse_projection_tree(
+            blob_map,
+            bodies=self.bodies,
+            coordinate=request,
+            accepted_coordinates_by_sequence=accepted_coordinates,
+        )
+        timings["parse_normalize"] += time.perf_counter_ns() - t1
+        t_sort = time.perf_counter_ns()
+        parsed_full = _sorted_projection_tree(parsed_full)
+        timings["sort"] += time.perf_counter_ns() - t_sort
+        resolver = self.resolve_claim_digest
+        if resolver is None:
+            resolver = cold_claim_digest_resolver(
+                blob_map,
+                repository=self.ledger,
+                head_oid=request.git_oid,
+                coordinates=accepted_coordinates,
+            )
+        t2 = time.perf_counter_ns()
+        manifest, manifest_path, staged = stage_mvcc_cold_successor(
+            self.publication_directory,
+            request=request,
+            parsed=parsed_full,
+            sources=blob_map,
+            repository=self.ledger,
+            sequence=bundle.record.sequence,
+            bodies=self.bodies,
+            resolve_digest=resolver,
             crash_hook=crash_hook,
-            delta=delta,
         )
+        timings["sqlite_load"] += time.perf_counter_ns() - t2
+        return AssemblerResult(
+            manifest_path=str(manifest_path),
+            manifest=manifest,
+            git_oid=manifest.git_oid,
+            semantic_root=manifest.semantic_root,
+            generation_root=manifest.generation_root,
+            logical_digest=manifest.logical_digest,
+            row_counts=manifest.row_counts,
+            instrumentation=BuildInstrumentation(
+                phase_nanoseconds=timings,
+                high_water_memory_bytes=None,
+            ),
+        ).with_mvcc_staged_delta(staged)
 
     @timed_phase("publish")
     def activate(

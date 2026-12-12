@@ -331,9 +331,11 @@ def test_two_candidates_from_one_base_leave_one_winner_and_no_loser_projection(
     )
     first_projection = publisher.prebuild(first_bundle, base=base)
     second_projection = publisher.prebuild(second_bundle, base=base)
-    loser_piece_paths = tuple(
-        Path(second_projection.manifest_path).parent / piece.name
-        for piece in second_projection.manifest.pieces
+    from cruxible_core.indexes.mvcc import mvcc_stage_dir_for_manifest
+    from cruxible_core.indexes.sqlite import detect_projection_orphans
+
+    loser_stage_dir = mvcc_stage_dir_for_manifest(
+        publication, Path(second_projection.manifest_path).name
     )
 
     winner = publisher.activate(first_bundle, first_projection, base=base)
@@ -345,7 +347,9 @@ def test_two_candidates_from_one_base_leave_one_winner_and_no_loser_projection(
     assert instance._ledger.read_generation_note(second_bundle.oid) is None
     assert not instance._ledger.object_exists(second_bundle.oid)
     assert not Path(second_projection.manifest_path).exists()
-    assert all(not path.exists() for path in loser_piece_paths)
+    assert not loser_stage_dir.exists()
+    assert (publication / "projection.sqlite3").is_file()
+    assert detect_projection_orphans(publication) == ()
     assert [record.head_oid for record in witness.records] == [first_bundle.oid]
 
 

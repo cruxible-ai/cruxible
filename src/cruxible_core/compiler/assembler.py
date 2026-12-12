@@ -1,24 +1,23 @@
-"""Instrumented Python reference assembler and crash-safe immutable publication."""
+"""Instrumented Python reference assembler and crash-safe immutable MVCC publication."""
 
 from __future__ import annotations
 
-import os
 import sys
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Protocol, TypeVar
+from typing import Final, Protocol, TypeVar
 
 from cruxible_client.contracts.errors import (
     PrincipalIntegrityError,
     ProjectionCoordinateError,
-    ProjectionIntegrityError,
     ProjectionPublicationError,
 )
 from cruxible_client.contracts.principals import parse_principal_record
 from cruxible_core.compiler.compiler import require_installed_compiler
 from cruxible_core.compiler.projection_artifacts import ParsedProjectionTree, parse_projection_tree
 from cruxible_core.compiler.projection_tree import read_registered_tree
+from cruxible_core.indexes.mvcc import initialize_mvcc_database
 from cruxible_core.indexes.projection import (
     AcceptedCoordinate,
     AcceptedProjectionCoordinate,
@@ -27,25 +26,10 @@ from cruxible_core.indexes.projection import (
     BuildInstrumentation,
     CandidateGenerationProjectionCoordinate,
     ProjectionBuildInputGuard,
-    ProjectionManifest,
-    ProjectionPiece,
-    projection_manifest_name,
-    projection_piece_name,
-    render_projection_manifest,
 )
-from cruxible_core.indexes.sqlite import (
-    initialize_projection_database,
-    physical_file_digest,
-    piece_content_identity,
-    projection_logical_digest,
-    record_source_built_piece,
-)
+from cruxible_core.indexes.sqlite import record_source_built_mvcc
 from cruxible_core.ledger.protocols import LedgerRepositoryProtocol
-from cruxible_core.storage import fsync_directory as _fsync_directory
 from cruxible_core.storage.cas import BodyProjectionProtocol
-
-if TYPE_CHECKING:
-    from cruxible_core.compiler.projection_delta import GenerationDelta
 
 try:  # `resource` is absent on Windows; instrumentation is optional there.
     import resource as _resource
@@ -85,49 +69,12 @@ class ProjectionCrashHook(Protocol):
     def __call__(self, checkpoint: str) -> None: ...
 
 
-def _checkpoint(point: str, phase: str, hook: ProjectionCrashHook | None) -> None:
-    if point not in PROJECTION_CRASH_POINTS:
-        raise ProjectionPublicationError(f"unknown projection crash point: {point}")
-    if phase not in {"before", "after"}:
-        raise ProjectionPublicationError(f"unknown projection crash phase: {phase}")
-    if hook is not None:
-        hook(f"{phase}:{point}")
-
-
 def _timed(timings: dict[str, int], phase: str, operation: Callable[[], T]) -> T:
     started = time.perf_counter_ns()
     try:
         return operation()
     finally:
         timings[phase] += time.perf_counter_ns() - started
-
-
-def _write_all(descriptor: int, content: bytes) -> None:
-    view = memoryview(content)
-    while view:
-        written = os.write(descriptor, view)
-        if written <= 0:  # pragma: no cover - defensive OS contract
-            raise ProjectionPublicationError("projection write made no progress")
-        view = view[written:]
-
-
-def _fsync_file(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
-def _exclusive_durable_write(path: Path, content: bytes) -> None:
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
-    try:
-        _write_all(descriptor, content)
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-    os.chmod(path, 0o400)
-    _fsync_directory(path.parent)
 
 
 def _high_water_memory_bytes() -> int | None:
@@ -284,152 +231,28 @@ class ProjectionAssembler:
             )
         return self._repository.verify_commit(oid)
 
+    def _sequence_for_request(self, request: AssemblerRequest) -> int:
+        for seq, coord in self.accepted_coordinates_by_sequence.items():
+            if (
+                coord.git_oid == request.git_oid
+                and coord.semantic_root == request.semantic_root
+                and coord.generation_root == request.generation_root
+                and coord.compiler_digest == request.compiler_digest
+            ):
+                return seq
+        return 0
+
     def assemble(
         self,
         request: AssemblerRequest,
         *,
         crash_hook: ProjectionCrashHook | None = None,
-        delta: GenerationDelta | None = None,
     ) -> AssemblerResult:
-        """Build, verify, and publish a complete one-piece projection manifest."""
+        """Build, verify, and publish directly into ``projection.sqlite3`` (MVCC)."""
 
         # This comparison is deliberately complete and precedes list_tree/read_blob.
         staging = self._verify_request(request)
         timings = {phase: 0 for phase in _PHASES}
-        _checkpoint(PROJECTION_PREBUILD, "before", crash_hook)
-        staging.mkdir(mode=0o700)
-        os.chmod(staging, 0o700)
-        _fsync_directory(self.publication_directory)
-        _checkpoint(PROJECTION_PREBUILD, "after", crash_hook)
-
-        piece_name = projection_piece_name(request)
-        staged_piece = staging / piece_name
-        row_counts = self._populate_database(request, staged_piece, timings, delta)
-        os.chmod(staged_piece, 0o400)
-
-        def fsync_piece() -> None:
-            _checkpoint(PROJECTION_PIECE_FILE_FSYNC, "before", crash_hook)
-            _fsync_file(staged_piece)
-            _checkpoint(PROJECTION_PIECE_FILE_FSYNC, "after", crash_hook)
-
-        _timed(timings, "fsync", fsync_piece)
-        logical = _timed(
-            timings,
-            "logical_export_digest",
-            # The build just wrote and cross-checked these sums; binding
-            # elsewhere recomputes them from every row.
-            lambda: projection_logical_digest(staged_piece, recompute=False),
-        )
-        # The one read of the piece's bytes: readiness publication checks the
-        # published inode against this stat instead of hashing it again.
-        written = staged_piece.stat()
-        physical = physical_file_digest(staged_piece)
-        hashed = staged_piece.stat()
-        if piece_content_identity(written) != piece_content_identity(hashed):
-            raise ProjectionIntegrityError("projection piece changed while it was hashed")
-        byte_length = hashed.st_size
-
-        final_piece = self.publication_directory / piece_name
-
-        def publish_piece() -> None:
-            _checkpoint(PROJECTION_PIECE_DIRECTORY_FSYNC, "before", crash_hook)
-            try:
-                os.link(staged_piece, final_piece)
-            except FileExistsError as exc:
-                raise ProjectionPublicationError(
-                    "immutable projection piece already exists for this coordinate"
-                ) from exc
-            _fsync_directory(self.publication_directory)
-            _checkpoint(PROJECTION_PIECE_DIRECTORY_FSYNC, "after", crash_hook)
-
-        _timed(timings, "fsync", publish_piece)
-        manifest = ProjectionManifest(
-            instance_id=request.instance_id,
-            git_object_format=request.git_object_format,
-            git_oid=request.git_oid,
-            semantic_root=request.semantic_root,
-            generation_root=request.generation_root,
-            compiler_digest=request.compiler_digest,
-            schema_version=request.schema_version,
-            pieces=(
-                ProjectionPiece(
-                    ordinal=0,
-                    name=piece_name,
-                    byte_length=byte_length,
-                    physical_digest=physical.tagged,
-                ),
-            ),
-            logical_digest=logical.tagged,
-            row_counts=row_counts,
-        )
-        manifest_name = projection_manifest_name(request)
-        staged_manifest = staging / manifest_name
-        final_manifest = self.publication_directory / manifest_name
-
-        def write_manifest() -> None:
-            _checkpoint(PROJECTION_MANIFEST_WRITE, "before", crash_hook)
-            _exclusive_durable_write(staged_manifest, render_projection_manifest(manifest))
-            _checkpoint(PROJECTION_MANIFEST_WRITE, "after", crash_hook)
-
-        _timed(timings, "publication", write_manifest)
-
-        def publish_manifest() -> None:
-            _checkpoint(PROJECTION_MANIFEST_PUBLICATION, "before", crash_hook)
-            try:
-                os.link(staged_manifest, final_manifest)
-            except FileExistsError as exc:
-                raise ProjectionPublicationError(
-                    "immutable projection manifest already exists for this coordinate"
-                ) from exc
-            _fsync_directory(self.publication_directory)
-            _checkpoint(PROJECTION_MANIFEST_PUBLICATION, "after", crash_hook)
-
-        _timed(timings, "publication", publish_manifest)
-
-        # Successful-build temporary names are not retention candidates. On every
-        # failure the stage and any unreferenced piece remain for explicit detection.
-        staged_manifest.unlink()
-        staged_piece.unlink()
-        staging.rmdir()
-        _fsync_directory(self.publication_directory)
-
-        stamp = record_source_built_piece(
-            final_piece, accepted=self.accepted, manifest=manifest, hashed=hashed
-        )
-
-        return AssemblerResult(
-            manifest_path=str(final_manifest),
-            manifest=manifest,
-            git_oid=request.git_oid,
-            semantic_root=request.semantic_root,
-            generation_root=request.generation_root,
-            logical_digest=logical.tagged,
-            row_counts=row_counts,
-            instrumentation=BuildInstrumentation(
-                phase_nanoseconds=timings,
-                high_water_memory_bytes=_high_water_memory_bytes(),
-            ),
-        ).with_source_authentication_stamp(stamp)
-
-    def _populate_database(
-        self,
-        request: AssemblerRequest,
-        staged_piece: Path,
-        timings: dict[str, int],
-        delta: GenerationDelta | None,
-    ) -> dict[str, int]:
-        if delta is not None:
-            from cruxible_core.compiler.projection_delta import populate_successor
-
-            result = populate_successor(
-                self,
-                request=request,
-                destination=staged_piece,
-                delta=delta,
-                timings=timings,
-            )
-            if result is not None:
-                return result
         blobs = _timed(
             timings,
             "git_traversal",
@@ -472,30 +295,47 @@ class ProjectionAssembler:
             if self.on_stage_progress is not None
             else None
         )
-        row_counts = _timed(
-            timings,
-            "sqlite_load",
-            lambda: initialize_projection_database(
-                staged_piece,
-                request=request,
-                parsed=parsed,
-                assembler_implementation=PYTHON_REFERENCE_ASSEMBLER,
-                sources=blob_map,
-                repository=self._repository,
-                bodies=self.bodies,
-                resolve_digest=resolver,
-                max_database_bytes=self.max_database_bytes,
-                progress_check=progress_cb,
-                input_guard=self.input_guard,
-            ),
+        loaded_cb = (
+            (lambda size: self.on_stage_progress("sqlite_loaded", size))
+            if self.on_stage_progress is not None
+            else None
         )
-        if self.on_stage_progress is not None:
-            try:
-                staged_size = staged_piece.stat().st_size
-            except OSError:
-                staged_size = 0
-            self.on_stage_progress("sqlite_loaded", staged_size)
-        return row_counts
+        manifest, final_manifest = initialize_mvcc_database(
+            self.publication_directory,
+            request=request,
+            parsed=parsed,
+            sources=blob_map,
+            repository=self._repository,
+            sequence=self._sequence_for_request(request),
+            assembler_implementation=PYTHON_REFERENCE_ASSEMBLER,
+            bodies=self.bodies,
+            resolve_digest=resolver,
+            staging_directory=staging,
+            max_database_bytes=self.max_database_bytes,
+            progress_check=progress_cb,
+            on_sqlite_loaded=loaded_cb,
+            input_guard=self.input_guard,
+            crash_hook=crash_hook,
+            timings=timings,
+        )
+        stamp = record_source_built_mvcc(
+            self.publication_directory,
+            accepted=self.accepted,
+            manifest=manifest,
+        )
+        return AssemblerResult(
+            manifest_path=str(final_manifest),
+            manifest=manifest,
+            git_oid=request.git_oid,
+            semantic_root=request.semantic_root,
+            generation_root=request.generation_root,
+            logical_digest=manifest.logical_digest,
+            row_counts=manifest.row_counts,
+            instrumentation=BuildInstrumentation(
+                phase_nanoseconds=timings,
+                high_water_memory_bytes=_high_water_memory_bytes(),
+            ),
+        ).with_source_authentication_stamp(stamp)
 
 
 def _sorted_projection_tree(parsed: ParsedProjectionTree) -> ParsedProjectionTree:

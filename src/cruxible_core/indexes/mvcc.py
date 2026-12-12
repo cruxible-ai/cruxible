@@ -56,7 +56,7 @@ from cruxible_client.contracts.canonical import LogicalDigest, Sha256Value, cano
 from cruxible_client.contracts.errors import ProjectionIntegrityError, ProjectionPublicationError
 from cruxible_client.contracts.primitives import canonical_json
 from cruxible_core.compiler.projection_artifacts import ParsedProjectionTree
-from cruxible_core.derived.memo import memo_clear, memo_get, memo_put
+from cruxible_core.derived.memo import memo_clear, memo_delete_where, memo_get, memo_put
 from cruxible_core.indexes.logical_digest import (
     NON_LOGICAL_TABLES,
     TableSums,
@@ -68,6 +68,7 @@ from cruxible_core.indexes.projection import (
     AcceptedProjectionCoordinate,
     AssemblerRequest,
     MVCCProjectionPiece,
+    ProjectionBuildInputGuard,
     ProjectionManifest,
     projection_manifest_name,
     render_projection_manifest,
@@ -1640,6 +1641,35 @@ def reset_mvcc_verification_memo() -> None:
     _READER_POOL.clear()
 
 
+def forget_ephemeral_mvcc_directory(directory: Path) -> None:
+    """Close idle readers and scrub in-process MVCC metadata for one ephemeral directory."""
+    keys = {os.path.abspath(directory)}
+    try:
+        keys.add(str(directory.resolve(strict=True)))
+    except OSError:
+        pass
+    prefixes = tuple(k.rstrip(os.sep) + os.sep for k in keys)
+    _READER_POOL.clear(directory)
+    for key in keys:
+        _READER_POOL.clear(Path(key))
+    with _KNOWN_STAMPS_LOCK:
+        for key in keys:
+            _KNOWN_STAMPS.pop(key, None)
+            _TRUST_EPOCHS.pop(key, None)
+            _WRITER_SEQ.pop(key, None)
+    with _MVCC_PINS._lock:
+        for key in keys:
+            _MVCC_PINS._released.pop(key, None)
+    memo_delete_where(
+        _VERIFIED_MVCC_GENS,
+        lambda identity: (
+            bool(identity)
+            and isinstance(identity[0], str)
+            and (identity[0] in keys or identity[0].startswith(prefixes))
+        ),
+    )
+
+
 _INHERITED_CONNECTIONS: list[sqlite3.Connection] = []
 
 
@@ -3206,6 +3236,14 @@ def _write_canonical_file(path: Path, content: bytes, *, mode: int = 0o400) -> N
     _fsync_directory(path.parent)
 
 
+def _fsync_file(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def _checkpoint_nonblocking(connection: sqlite3.Connection, *, vacuum_pages: int = 0) -> None:
     """Truncate the WAL when no reader pins it, without stalling on busy_timeout."""
     prev_timeout = connection.execute("PRAGMA busy_timeout").fetchone()[0]
@@ -3220,66 +3258,94 @@ def _checkpoint_nonblocking(connection: sqlite3.Connection, *, vacuum_pages: int
         connection.execute(f"PRAGMA busy_timeout = {int(prev_timeout)}")
 
 
-def build_mvcc_from_piece(
-    publication_directory: Path,
+def _write_fresh_mvcc_database(
+    tmp_db: Path,
     *,
-    piece_path: Path,
-    manifest: ProjectionManifest,
-    sequence: int,
-    assembler_implementation: str = "python-reference",
-) -> tuple[ProjectionManifest, Path]:
-    """Create a fresh ``projection.sqlite3`` seeded from a verified single-piece DB.
-
-    Used once on cold start or automatic migration from a legacy v1 projection
-    directory. Builds into a temporary database file and swaps it atomically
-    with ``os.replace`` so a mid-build crash never leaves a half-written DB.
-    """
-    directory = publication_directory.resolve(strict=True)
+    mvcc_gen: int,
+    sequence: int | None,
+    instance_id: str,
+    git_object_format: str,
+    git_oid: str,
+    semantic_root: str,
+    generation_root: str,
+    compiler_digest: str,
+    schema_version: int,
+    assembler_implementation: str,
+    contract_version: int,
+    file_count: int,
+    byte_total: int,
+    prepare_rows: Callable[
+        [],
+        tuple[
+            TableSums,
+            str,
+            Mapping[str, int],
+            Callable[[TableSpec], Sequence[tuple[Any, ...]]],
+            Callable[[], None] | None,
+        ],
+    ],
+    max_database_bytes: int | None = None,
+    progress_check: Callable[[int], None] | None = None,
+    before_commit: Callable[[], None] | None = None,
+    timings: dict[str, int] | None = None,
+) -> tuple[str, dict[str, int]]:
+    """Populate a brand-new ``projection.sqlite3`` file directly from decoded logical rows."""
+    if max_database_bytes is not None and max_database_bytes < 4096:
+        raise sqlite3.OperationalError("database or disk is full (budget smaller than one page)")
     specs, _by_name, _lookup, _names = mvcc_schema_specs()
-    stage_dir = directory / f".stage-mvcc-init-{secrets.token_hex(8)}"
-    stage_dir.mkdir(mode=0o700)
-    tmp_db = stage_dir / MVCC_DATABASE_FILE
-    final_db = mvcc_database_path(directory)
-    mvcc_gen = max(0, int(sequence))
-
-    src = sqlite3.connect(f"{piece_path.as_uri()}?mode=ro&immutable=1", uri=True)
     dst = sqlite3.connect(tmp_db)
+    progress_error: list[BaseException] = []
+    cleanup_rows: Callable[[], None] | None = None
     try:
-        _configure_writer_pragmas(dst, creating=True)
-        dst.executescript(mvcc_complete_schema_sql())
-        _seed_stat1(dst)
-        inv_row = src.execute(
-            "SELECT file_count, byte_total FROM main.tree_inventory WHERE singleton = 1"
-        ).fetchone()
-        if inv_row is None:
-            raise ProjectionIntegrityError("source projection piece lacks tree_inventory")
-        file_count, byte_total = int(inv_row[0]), int(inv_row[1])
-        asm_row = src.execute(
-            "SELECT implementation, contract_version "
-            "FROM main.assembler_metadata WHERE singleton = 1"
-        ).fetchone()
-        if asm_row is not None:
-            assembler_implementation = str(asm_row[0])
-            contract_version = int(asm_row[1])
+        dst.execute("PRAGMA auto_vacuum = INCREMENTAL")
+        dst.execute(f"PRAGMA user_version = {PROJECTION_STORAGE_SCHEMA_VERSION}")
+        dst.execute(f"PRAGMA application_id = {MVCC_APPLICATION_ID}")
+        max_pages: int | None = None
+        if max_database_bytes is not None:
+            page_size = int(dst.execute("PRAGMA page_size").fetchone()[0])
+            max_pages = max_database_bytes // max(page_size, 512)
+            if max_pages < 1:
+                raise sqlite3.OperationalError(
+                    "database or disk is full (budget smaller than one page)"
+                )
+            dst.execute("PRAGMA journal_mode = MEMORY")
+            dst.execute("PRAGMA temp_store = MEMORY")
+            dst.execute("PRAGMA cache_size = -2048")
+            dst.execute(f"PRAGMA max_page_count = {max_pages}")
         else:
-            contract_version = 1
+            _configure_writer_pragmas(dst, creating=True)
+        if progress_check is not None:
 
-        sums: TableSums = {
-            str(name): (int(cnt), int.from_bytes(blob, "little"))
-            for name, cnt, blob in src.execute(
-                "SELECT table_name, row_count, row_sum FROM main.logical_accumulators"
-            )
-        }
-        logical = mvcc_logical_digest_from_sums(sums).tagged
-        if logical != manifest.logical_digest:
-            raise ProjectionIntegrityError(
-                "source piece logical digest differs from canonical reference digest"
-            )
+            def _dst_progress() -> int:
+                if progress_error:
+                    return 0
+                try:
+                    try:
+                        size = tmp_db.stat().st_size
+                    except FileNotFoundError:
+                        size = 0
+                    progress_check(size)
+                except BaseException as exc:
+                    progress_error.append(exc)
+                    return 1
+                return 0
 
+            dst.set_progress_handler(_dst_progress, 5_000)
+
+        dst.executescript(mvcc_complete_schema_sql())
+        if max_pages is not None:
+            dst.execute("PRAGMA journal_mode = MEMORY")
+            dst.execute("PRAGMA temp_store = MEMORY")
+            dst.execute("PRAGMA cache_size = -2048")
+            dst.execute(f"PRAGMA max_page_count = {max_pages}")
+        _seed_stat1(dst)
+
+        sums, logical_digest, row_counts, rows_for_spec, cleanup_rows = prepare_rows()
+        t_write = time.perf_counter_ns()
         dst.execute("BEGIN IMMEDIATE")
         interner = _DictInterner(dst)
         for spec in specs:
-            rows = [tuple(r) for r in src.execute(f"SELECT * FROM main.{spec.name}")]
+            rows = rows_for_spec(spec)
             if not rows:
                 continue
             if spec.dict_indices:
@@ -3288,28 +3354,31 @@ def build_mvcc_from_piece(
                 )
             encoded = [_encode_row_for_insert(spec, r, interner, mvcc_gen) for r in rows]
             insert_rows(dst, f"main.{spec.backing}", encoded)
+        if cleanup_rows is not None:
+            cleanup_rows()
+            cleanup_rows = None
         interner.flush_increments()
         write_mvcc_accumulators(dst, sums)
-        counts = _row_counts_from_mvcc_sums(sums)
+        counts_dict = dict(row_counts)
         dst.execute(
             "INSERT INTO main.generations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 mvcc_gen,
-                int(sequence),
-                manifest.instance_id,
-                manifest.git_object_format,
-                manifest.git_oid,
-                manifest.semantic_root,
-                manifest.generation_root,
-                manifest.compiler_digest,
-                manifest.schema_version,
+                sequence,
+                instance_id,
+                git_object_format,
+                git_oid,
+                semantic_root,
+                generation_root,
+                compiler_digest,
+                schema_version,
                 PROJECTION_STORAGE_SCHEMA_VERSION,
                 assembler_implementation,
                 contract_version,
                 file_count,
                 byte_total,
-                logical,
-                canonical_bytes(counts).decode("utf-8"),
+                logical_digest,
+                canonical_bytes(counts_dict).decode("utf-8"),
                 "accepted",
                 1,
             ),
@@ -3319,49 +3388,47 @@ def build_mvcc_from_piece(
             (
                 MVCC_FORMAT_VERSION,
                 PROJECTION_STORAGE_SCHEMA_VERSION,
-                manifest.instance_id,
-                manifest.git_object_format,
+                instance_id,
+                git_object_format,
                 mvcc_gen,
                 mvcc_gen,
             ),
         )
+        if before_commit is not None:
+            before_commit()
         dst.commit()
+        if progress_check is not None:
+            page_count = int(dst.execute("PRAGMA page_count").fetchone()[0])
+            page_size = int(dst.execute("PRAGMA page_size").fetchone()[0])
+            try:
+                disk_size = tmp_db.stat().st_size
+            except FileNotFoundError:
+                disk_size = 0
+            progress_check(max(disk_size, page_count * page_size))
         verify_mvcc_schema(dst)
+        if max_database_bytes is not None:
+            dst.execute("PRAGMA journal_mode = WAL")
+            dst.execute("PRAGMA synchronous = FULL")
+            dst.execute(f"PRAGMA journal_size_limit = {MVCC_JOURNAL_SIZE_LIMIT}")
         dst.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    except BaseException:
-        dst.close()
-        src.close()
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        if timings is not None:
+            timings["sqlite_load"] += time.perf_counter_ns() - t_write
+        return logical_digest, counts_dict
+    except sqlite3.Error:
+        if progress_error:
+            raise progress_error[0] from None
         raise
-    dst.close()
-    src.close()
-
-    close_idle_mvcc_connections(directory)
-    # Remove any stale WAL/SHM sidecars of a replaced corrupt DB before swapping.
-    Path(f"{final_db}-wal").unlink(missing_ok=True)
-    Path(f"{final_db}-shm").unlink(missing_ok=True)
-    os.replace(tmp_db, final_db)
-    _fsync_directory(directory)
-    shutil.rmtree(stage_dir, ignore_errors=True)
-
-    mvcc_manifest = ProjectionManifest(
-        instance_id=manifest.instance_id,
-        git_object_format=manifest.git_object_format,
-        git_oid=manifest.git_oid,
-        semantic_root=manifest.semantic_root,
-        generation_root=manifest.generation_root,
-        compiler_digest=manifest.compiler_digest,
-        schema_version=manifest.schema_version,
-        pieces=(MVCCProjectionPiece(ordinal=0, mvcc_gen=mvcc_gen),),
-        logical_digest=logical,
-        row_counts=counts,
-    )
-    manifest_path = directory / projection_manifest_name(mvcc_manifest)
-    _write_canonical_file(manifest_path, render_projection_manifest(mvcc_manifest))
-    _invalidate_directory_trust(directory)
-    stamp = mvcc_file_stamp(final_db)
-    _record_known_stamp(directory, stamp)
-    return mvcc_manifest, manifest_path
+    finally:
+        if cleanup_rows is not None:
+            cleanup_rows()
+        if progress_check is not None:
+            try:
+                dst.set_progress_handler(None, 0)
+            except sqlite3.Error:
+                pass
+        dst.close()
+    if tmp_db.exists():
+        os.chmod(tmp_db, 0o600)
 
 
 def initialize_mvcc_database(
@@ -3371,54 +3438,191 @@ def initialize_mvcc_database(
     parsed: ParsedProjectionTree,
     sources: Mapping[str, bytes],
     repository: Any,
-    sequence: int,
+    sequence: int = 0,
     assembler_implementation: str = "python-reference",
     bodies: Any = None,
     resolve_digest: Callable[[str], Iterable[str]] | None = None,
+    staging_directory: Path | None = None,
+    max_database_bytes: int | None = None,
+    progress_check: Callable[[int], None] | None = None,
+    on_sqlite_loaded: Callable[[int], None] | None = None,
+    input_guard: ProjectionBuildInputGuard | None = None,
+    crash_hook: Callable[[str], None] | None = None,
+    timings: dict[str, int] | None = None,
 ) -> tuple[ProjectionManifest, Path]:
     """Cold-build ``projection.sqlite3`` directly from an accepted Git tree."""
-    from cruxible_core.indexes.typed_sqlite import initialize
+    from cruxible_core.indexes.typed_sqlite import populate_logical_connection
+
+    if max_database_bytes is not None and max_database_bytes < 4096:
+        raise sqlite3.OperationalError("database or disk is full (budget smaller than one page)")
 
     directory = publication_directory.resolve(strict=True)
-    stage = directory / f".stage-mvcc-cold-{secrets.token_hex(8)}"
-    stage.mkdir(mode=0o700)
-    tmp_piece = stage / "cold.sqlite"
-    try:
-        counts = initialize(
-            tmp_piece,
-            request=request,
-            parsed=parsed,
-            sources=sources,
-            repository=repository,
-            assembler_implementation=assembler_implementation,
-            bodies=bodies,
-            resolve_digest=resolve_digest,
-        )
-        from cruxible_core.indexes.sqlite import physical_file_digest, projection_logical_digest
+    mvcc_gen = max(0, int(sequence))
+    manifest_name = projection_manifest_name(request)
+    final_manifest = directory / manifest_name
+    final_db = mvcc_database_path(directory)
+    stage_dir = (
+        staging_directory
+        if staging_directory is not None
+        else directory / f".stage-mvcc-init-{secrets.token_hex(8)}"
+    )
 
-        logical = projection_logical_digest(tmp_piece, recompute=False).tagged
-        piece_manifest = ProjectionManifest(
-            instance_id=request.instance_id,
-            git_object_format=request.git_object_format,
-            git_oid=request.git_oid,
-            semantic_root=request.semantic_root,
-            generation_root=request.generation_root,
-            compiler_digest=request.compiler_digest,
-            schema_version=request.schema_version,
-            pieces=(MVCCProjectionPiece(ordinal=0, mvcc_gen=max(0, int(sequence))),),
-            logical_digest=logical,
-            row_counts=counts,
+    _emit_prebuild_checkpoint(crash_hook, "before", "projection.prebuild")
+    stage_dir.mkdir(mode=0o700)
+    os.chmod(stage_dir, 0o700)
+    _fsync_directory(directory)
+    _emit_prebuild_checkpoint(crash_hook, "after", "projection.prebuild")
+
+    tmp_db = stage_dir / MVCC_DATABASE_FILE
+    file_count = len(sources)
+    byte_total = sum(len(content) for content in sources.values())
+
+    def _prepare_rows() -> tuple[
+        TableSums,
+        str,
+        dict[str, int],
+        Callable[[TableSpec], list[tuple[Any, ...]]],
+        Callable[[], None],
+    ]:
+        t_load = time.perf_counter_ns()
+        mem = sqlite3.connect(":memory:")
+        mem_progress_error: list[BaseException] = []
+        try:
+            if max_database_bytes is not None:
+                mem.execute("PRAGMA temp_store = MEMORY")
+                mem.execute("PRAGMA cache_size = -2048")
+            if progress_check is not None:
+
+                def _mem_progress() -> int:
+                    if mem_progress_error:
+                        return 0
+                    try:
+                        progress_check(0)
+                    except BaseException as exc:
+                        mem_progress_error.append(exc)
+                        return 1
+                    return 0
+
+                mem.set_progress_handler(_mem_progress, 5_000)
+            try:
+                sums = populate_logical_connection(
+                    mem,
+                    request=request,
+                    parsed=parsed,
+                    sources=sources,
+                    repository=repository,
+                    resolve_digest=resolve_digest,
+                    bodies=bodies,
+                    input_guard=input_guard,
+                )
+            except sqlite3.Error:
+                if mem_progress_error:
+                    raise mem_progress_error[0] from None
+                raise
+            if progress_check is not None:
+                try:
+                    mem.set_progress_handler(None, 0)
+                except sqlite3.Error:
+                    pass
+            if timings is not None:
+                timings["sqlite_load"] += time.perf_counter_ns() - t_load
+            t_digest = time.perf_counter_ns()
+            logical = mvcc_logical_digest_from_sums(sums).tagged
+            counts = _row_counts_from_mvcc_sums(sums)
+            if timings is not None:
+                timings["logical_export_digest"] += time.perf_counter_ns() - t_digest
+            return (
+                sums,
+                logical,
+                counts,
+                lambda spec: [tuple(r) for r in mem.execute(f"SELECT * FROM main.{spec.name}")],
+                mem.close,
+            )
+        except BaseException:
+            mem.close()
+            raise
+
+    logical, counts = _write_fresh_mvcc_database(
+        tmp_db,
+        mvcc_gen=mvcc_gen,
+        sequence=int(sequence),
+        instance_id=request.instance_id,
+        git_object_format=request.git_object_format,
+        git_oid=request.git_oid,
+        semantic_root=request.semantic_root,
+        generation_root=request.generation_root,
+        compiler_digest=request.compiler_digest,
+        schema_version=request.schema_version,
+        assembler_implementation=assembler_implementation,
+        contract_version=request.contract_version,
+        file_count=file_count,
+        byte_total=byte_total,
+        prepare_rows=_prepare_rows,
+        max_database_bytes=max_database_bytes,
+        progress_check=progress_check,
+        timings=timings,
+    )
+
+    if on_sqlite_loaded is not None:
+        try:
+            staged_size = tmp_db.stat().st_size
+        except OSError:
+            staged_size = 0
+        on_sqlite_loaded(staged_size)
+
+    t_fsync = time.perf_counter_ns()
+    _emit_prebuild_checkpoint(crash_hook, "before", "projection.piece_file_fsync")
+    _fsync_file(tmp_db)
+    _emit_prebuild_checkpoint(crash_hook, "after", "projection.piece_file_fsync")
+    if final_manifest.exists():
+        raise ProjectionPublicationError(
+            "immutable projection manifest already exists for this coordinate"
         )
-        del physical_file_digest
-        return build_mvcc_from_piece(
-            directory,
-            piece_path=tmp_piece,
-            manifest=piece_manifest,
-            sequence=sequence,
-            assembler_implementation=assembler_implementation,
-        )
-    finally:
-        shutil.rmtree(stage, ignore_errors=True)
+    _emit_prebuild_checkpoint(crash_hook, "before", "projection.piece_directory_fsync")
+    close_idle_mvcc_connections(directory)
+    Path(f"{final_db}-wal").unlink(missing_ok=True)
+    Path(f"{final_db}-shm").unlink(missing_ok=True)
+    os.replace(tmp_db, final_db)
+    _fsync_directory(directory)
+    _invalidate_directory_trust(directory)
+    _record_known_stamp(directory, mvcc_file_stamp(final_db))
+    _emit_prebuild_checkpoint(crash_hook, "after", "projection.piece_directory_fsync")
+    if timings is not None:
+        timings["fsync"] += time.perf_counter_ns() - t_fsync
+
+    mvcc_manifest = ProjectionManifest(
+        instance_id=request.instance_id,
+        git_object_format=request.git_object_format,
+        git_oid=request.git_oid,
+        semantic_root=request.semantic_root,
+        generation_root=request.generation_root,
+        compiler_digest=request.compiler_digest,
+        schema_version=request.schema_version,
+        pieces=(MVCCProjectionPiece(ordinal=0, mvcc_gen=mvcc_gen),),
+        logical_digest=logical,
+        row_counts=counts,
+    )
+    staged_manifest = stage_dir / manifest_name
+    t_pub = time.perf_counter_ns()
+    _emit_prebuild_checkpoint(crash_hook, "before", "projection.manifest_write")
+    _write_canonical_file(staged_manifest, render_projection_manifest(mvcc_manifest))
+    _emit_prebuild_checkpoint(crash_hook, "after", "projection.manifest_write")
+    _emit_prebuild_checkpoint(crash_hook, "before", "projection.manifest_publication")
+    try:
+        os.link(staged_manifest, final_manifest)
+    except FileExistsError as exc:
+        raise ProjectionPublicationError(
+            "immutable projection manifest already exists for this coordinate"
+        ) from exc
+    _fsync_directory(directory)
+    _emit_prebuild_checkpoint(crash_hook, "after", "projection.manifest_publication")
+    if timings is not None:
+        timings["publication"] += time.perf_counter_ns() - t_pub
+
+    staged_manifest.unlink(missing_ok=True)
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    _fsync_directory(directory)
+    return mvcc_manifest, final_manifest
 
 
 def stage_mvcc_successor(
@@ -3608,133 +3812,119 @@ def stage_mvcc_cold_successor(
     bodies: Any = None,
     resolve_digest: Callable[[str], Iterable[str]] | None = None,
     crash_hook: Callable[[str], None] | None = None,
-) -> tuple[ProjectionManifest, Path, StagedMVCCDelta] | None:
-    """Build a full-reset staged MVCC generation (e.g. compiler upgrade or non-local kind)."""
-    from cruxible_core.indexes.typed_sqlite import initialize
+) -> tuple[ProjectionManifest, Path, StagedMVCCDelta]:
+    """Build a full-reset staged MVCC generation directly in memory (no temp piece DB)."""
+    from cruxible_core.indexes.typed_sqlite import populate_logical_connection
 
     directory = publication_directory.resolve(strict=True)
     db_path = mvcc_database_path(directory)
-    if not db_path.is_file() or db_path.is_symlink():
-        return None
-    raw = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
-    try:
-        state = raw.execute("SELECT head_gen FROM main.mvcc_state WHERE singleton = 1").fetchone()
-        if state is None:
-            return None
-        head_gen = int(state[0])
-    finally:
-        raw.close()
+    base_gen: int | None = None
+    if db_path.is_file() and not db_path.is_symlink():
+        raw = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+        try:
+            state = raw.execute(
+                "SELECT head_gen FROM main.mvcc_state WHERE singleton = 1"
+            ).fetchone()
+            if state is not None:
+                base_gen = int(state[0])
+        finally:
+            raw.close()
+    new_gen = base_gen + 1 if base_gen is not None else max(0, int(sequence))
 
     manifest_name = projection_manifest_name(request)
     stage_dir = mvcc_stage_dir_for_manifest(directory, manifest_name)
     _emit_prebuild_checkpoint(crash_hook, "before", "projection.prebuild")
     stage_dir.mkdir(mode=0o700, exist_ok=False)
-    tmp_piece = stage_dir / "cold.sqlite"
+    specs, _by_name, _lookup, _names = mvcc_schema_specs()
+    mem = sqlite3.connect(":memory:")
     try:
-        initialize(
-            tmp_piece,
+        sums = populate_logical_connection(
+            mem,
             request=request,
             parsed=parsed,
             sources=sources,
             repository=repository,
-            assembler_implementation=assembler_implementation,
-            bodies=bodies,
             resolve_digest=resolve_digest,
+            bodies=bodies,
         )
-        specs, _by_name, _lookup, _names = mvcc_schema_specs()
-        src = sqlite3.connect(f"{tmp_piece.as_uri()}?mode=ro&immutable=1", uri=True)
-        try:
-            inserted: dict[str, tuple[tuple[Any, ...], ...]] = {}
-            for spec in specs:
-                rows = tuple(tuple(r) for r in src.execute(f"SELECT * FROM main.{spec.name}"))
-                if rows:
-                    inserted[spec.name] = rows
-            sums: TableSums = {
-                str(name): (int(cnt), int.from_bytes(blob, "little"))
-                for name, cnt, blob in src.execute(
-                    "SELECT table_name, row_count, row_sum FROM main.logical_accumulators"
-                )
-            }
-            inv_row = src.execute(
-                "SELECT file_count, byte_total FROM main.tree_inventory WHERE singleton = 1"
-            ).fetchone()
-            assert inv_row is not None
-            file_count, byte_total = int(inv_row[0]), int(inv_row[1])
-        finally:
-            src.close()
-        tmp_piece.unlink(missing_ok=True)
-        new_gen = head_gen + 1
-        logical = mvcc_logical_digest_from_sums(sums).tagged
-        counts = _row_counts_from_mvcc_sums(sums)
-        staged = StagedMVCCDelta(
-            base_gen=head_gen,
-            new_gen=new_gen,
-            sequence=sequence,
-            instance_id=request.instance_id,
-            git_object_format=request.git_object_format,
-            git_oid=request.git_oid,
-            semantic_root=request.semantic_root,
-            generation_root=request.generation_root,
-            compiler_digest=request.compiler_digest,
-            schema_version=request.schema_version,
-            assembler_implementation=assembler_implementation,
-            contract_version=request.contract_version,
-            file_count=file_count,
-            byte_total=byte_total,
-            logical_digest=logical,
-            row_counts=counts,
-            deleted_pks={},
-            inserted_rows=inserted,
-            updated_sums=sums,
-            full_reset=True,
-        )
-        delta_bytes = staged.to_bytes()
-        delta_digest = Sha256Value(hashlib.sha256(delta_bytes).hexdigest()).tagged
-        _emit_prebuild_checkpoint(crash_hook, "after", "projection.prebuild")
-        _emit_prebuild_checkpoint(crash_hook, "before", "projection.piece_file_fsync")
-        _write_canonical_file(stage_dir / MVCC_STAGE_DELTA_FILE, delta_bytes, mode=0o600)
-        _emit_prebuild_checkpoint(crash_hook, "after", "projection.piece_file_fsync")
-        _emit_prebuild_checkpoint(crash_hook, "before", "projection.piece_directory_fsync")
-        _fsync_directory(stage_dir)
-        _emit_prebuild_checkpoint(crash_hook, "after", "projection.piece_directory_fsync")
-        manifest = ProjectionManifest(
-            instance_id=request.instance_id,
-            git_object_format=request.git_object_format,
-            git_oid=request.git_oid,
-            semantic_root=request.semantic_root,
-            generation_root=request.generation_root,
-            compiler_digest=request.compiler_digest,
-            schema_version=request.schema_version,
-            pieces=(
-                MVCCProjectionPiece(
-                    ordinal=0,
-                    mvcc_gen=new_gen,
-                    byte_length=len(delta_bytes),
-                    stage_digest=delta_digest,
-                ),
+        inserted: dict[str, tuple[tuple[Any, ...], ...]] = {}
+        for spec in specs:
+            rows = tuple(tuple(r) for r in mem.execute(f"SELECT * FROM main.{spec.name}"))
+            if rows:
+                inserted[spec.name] = rows
+    finally:
+        mem.close()
+
+    file_count = len(sources)
+    byte_total = sum(len(content) for content in sources.values())
+    logical = mvcc_logical_digest_from_sums(sums).tagged
+    counts = _row_counts_from_mvcc_sums(sums)
+    staged = StagedMVCCDelta(
+        base_gen=base_gen,
+        new_gen=new_gen,
+        sequence=sequence,
+        instance_id=request.instance_id,
+        git_object_format=request.git_object_format,
+        git_oid=request.git_oid,
+        semantic_root=request.semantic_root,
+        generation_root=request.generation_root,
+        compiler_digest=request.compiler_digest,
+        schema_version=request.schema_version,
+        assembler_implementation=assembler_implementation,
+        contract_version=request.contract_version,
+        file_count=file_count,
+        byte_total=byte_total,
+        logical_digest=logical,
+        row_counts=counts,
+        deleted_pks={},
+        inserted_rows=inserted,
+        updated_sums=sums,
+        full_reset=True,
+    )
+    delta_bytes = staged.to_bytes()
+    delta_digest = Sha256Value(hashlib.sha256(delta_bytes).hexdigest()).tagged
+    _emit_prebuild_checkpoint(crash_hook, "after", "projection.prebuild")
+    _emit_prebuild_checkpoint(crash_hook, "before", "projection.piece_file_fsync")
+    _write_canonical_file(stage_dir / MVCC_STAGE_DELTA_FILE, delta_bytes, mode=0o600)
+    _emit_prebuild_checkpoint(crash_hook, "after", "projection.piece_file_fsync")
+    _emit_prebuild_checkpoint(crash_hook, "before", "projection.piece_directory_fsync")
+    _fsync_directory(stage_dir)
+    _emit_prebuild_checkpoint(crash_hook, "after", "projection.piece_directory_fsync")
+    manifest = ProjectionManifest(
+        instance_id=request.instance_id,
+        git_object_format=request.git_object_format,
+        git_oid=request.git_oid,
+        semantic_root=request.semantic_root,
+        generation_root=request.generation_root,
+        compiler_digest=request.compiler_digest,
+        schema_version=request.schema_version,
+        pieces=(
+            MVCCProjectionPiece(
+                ordinal=0,
+                mvcc_gen=new_gen,
+                byte_length=len(delta_bytes),
+                stage_digest=delta_digest,
             ),
-            logical_digest=logical,
-            row_counts=counts,
-        )
-        staged_manifest = stage_dir / manifest_name
-        final_manifest = directory / manifest_name
-        _emit_prebuild_checkpoint(crash_hook, "before", "projection.manifest_write")
-        _write_canonical_file(staged_manifest, render_projection_manifest(manifest))
-        _emit_prebuild_checkpoint(crash_hook, "after", "projection.manifest_write")
-        _emit_prebuild_checkpoint(crash_hook, "before", "projection.manifest_publication")
-        try:
-            os.link(staged_manifest, final_manifest)
-        except FileExistsError as exc:
-            raise ProjectionPublicationError(
-                "immutable projection manifest already exists for this coordinate"
-            ) from exc
-        _fsync_directory(directory)
-        staged_manifest.unlink(missing_ok=True)
-        _emit_prebuild_checkpoint(crash_hook, "after", "projection.manifest_publication")
-        return manifest, final_manifest, staged
-    except BaseException:
-        tmp_piece.unlink(missing_ok=True)
-        raise
+        ),
+        logical_digest=logical,
+        row_counts=counts,
+    )
+    staged_manifest = stage_dir / manifest_name
+    final_manifest = directory / manifest_name
+    _emit_prebuild_checkpoint(crash_hook, "before", "projection.manifest_write")
+    _write_canonical_file(staged_manifest, render_projection_manifest(manifest))
+    _emit_prebuild_checkpoint(crash_hook, "after", "projection.manifest_write")
+    _emit_prebuild_checkpoint(crash_hook, "before", "projection.manifest_publication")
+    try:
+        os.link(staged_manifest, final_manifest)
+    except FileExistsError as exc:
+        raise ProjectionPublicationError(
+            "immutable projection manifest already exists for this coordinate"
+        ) from exc
+    _fsync_directory(directory)
+    staged_manifest.unlink(missing_ok=True)
+    _emit_prebuild_checkpoint(crash_hook, "after", "projection.manifest_publication")
+    return manifest, final_manifest, staged
 
 
 def load_staged_mvcc_delta(manifest_path: Path, manifest: ProjectionManifest) -> StagedMVCCDelta:
@@ -3780,6 +3970,79 @@ def commit_mvcc_delta(
     directory = publication_directory.resolve(strict=True)
     db_path = mvcc_database_path(directory)
     if not db_path.is_file() or db_path.is_symlink():
+        if delta.base_gen is None and delta.full_reset:
+            commit_stage = (
+                stage_dir
+                if stage_dir is not None and stage_dir.is_dir()
+                else directory / f".stage-mvcc-commit-{secrets.token_hex(8)}"
+            )
+            created_commit_stage = not commit_stage.exists()
+            if created_commit_stage:
+                commit_stage.mkdir(mode=0o700)
+            tmp_db = commit_stage / f".{MVCC_DATABASE_FILE}.{secrets.token_hex(8)}.tmp"
+            try:
+                _write_fresh_mvcc_database(
+                    tmp_db,
+                    mvcc_gen=delta.new_gen,
+                    sequence=delta.sequence,
+                    instance_id=delta.instance_id,
+                    git_object_format=delta.git_object_format,
+                    git_oid=delta.git_oid,
+                    semantic_root=delta.semantic_root,
+                    generation_root=delta.generation_root,
+                    compiler_digest=delta.compiler_digest,
+                    schema_version=delta.schema_version,
+                    assembler_implementation=delta.assembler_implementation,
+                    contract_version=delta.contract_version,
+                    file_count=delta.file_count,
+                    byte_total=delta.byte_total,
+                    prepare_rows=lambda: (
+                        dict(delta.updated_sums),
+                        delta.logical_digest,
+                        delta.row_counts,
+                        lambda spec: delta.inserted_rows.get(spec.name, ()),
+                        None,
+                    ),
+                    before_commit=(
+                        None if crash_hook is None else lambda: crash_hook("before:mvcc.commit")
+                    ),
+                )
+                _fsync_file(tmp_db)
+                close_idle_mvcc_connections(directory)
+                Path(f"{db_path}-wal").unlink(missing_ok=True)
+                Path(f"{db_path}-shm").unlink(missing_ok=True)
+                os.replace(tmp_db, db_path)
+                _fsync_directory(directory)
+                _invalidate_directory_trust(directory)
+                _record_known_stamp(directory, mvcc_file_stamp(db_path))
+                if crash_hook is not None:
+                    crash_hook("after:mvcc.commit")
+            except BaseException:
+                tmp_db.unlink(missing_ok=True)
+                if created_commit_stage:
+                    shutil.rmtree(commit_stage, ignore_errors=True)
+                raise
+            finally:
+                if created_commit_stage:
+                    shutil.rmtree(commit_stage, ignore_errors=True)
+            committed_gen = delta.new_gen
+            sealed_manifest = ProjectionManifest(
+                instance_id=delta.instance_id,
+                git_object_format=cast(Any, delta.git_object_format),
+                git_oid=delta.git_oid,
+                semantic_root=delta.semantic_root,
+                generation_root=delta.generation_root,
+                compiler_digest=delta.compiler_digest,
+                schema_version=cast(Any, delta.schema_version),
+                pieces=(MVCCProjectionPiece(ordinal=0, mvcc_gen=committed_gen),),
+                logical_digest=delta.logical_digest,
+                row_counts=delta.row_counts,
+            )
+            final_manifest_path = directory / projection_manifest_name(sealed_manifest)
+            _write_canonical_file(final_manifest_path, render_projection_manifest(sealed_manifest))
+            if stage_dir is not None and stage_dir.name.startswith(".stage-mvcc-"):
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            return sealed_manifest, final_manifest_path
         raise ProjectionPublicationError("MVCC projection database is absent")
 
     specs, by_name, _lookup, _names = mvcc_schema_specs()
@@ -3823,7 +4086,7 @@ def commit_mvcc_delta(
                         f"expected {delta.base_gen}, found {head_gen}"
                     )
                 new_gen = head_gen + 1
-                if new_gen != delta.new_gen:
+                if delta.base_gen is not None and new_gen != delta.new_gen:
                     raise ProjectionPublicationError(
                         "MVCC generation sequence mismatch: "
                         f"expected {new_gen}, got {delta.new_gen}"
@@ -4763,7 +5026,6 @@ __all__ = [
     "StagedMVCCDelta",
     "TableSpec",
     "bind_mvcc_generation",
-    "build_mvcc_from_piece",
     "check_staged_mvcc_bind",
     "close_idle_mvcc_connections",
     "compact_mvcc_retired_rows",
@@ -4771,6 +5033,7 @@ __all__ = [
     "compute_mvcc_table_sums",
     "evict_mvcc_generation",
     "evict_mvcc_past_retention",
+    "forget_ephemeral_mvcc_directory",
     "has_mvcc_database",
     "initialize_mvcc_database",
     "is_mvcc_manifest",

@@ -36,13 +36,12 @@ def delta_kinds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> set[str]:
     """The member kinds of every delta-built successor, each checked against a cold build."""
     from cruxible_core.indexes.projection import AcceptedCoordinate
     from cruxible_core.ledger import activation as activation_module
-    from cruxible_core.runtime import instance as instance_module
 
     kinds: set[str] = set()
     pending: dict[str, tuple[frozenset[str], object, object, object, dict[int, object]]] = {}
     staged_hits = [0]
-    stage = instance_module.stage_mvcc_successor
-    prebuild = instance_module._MVCCActivationPublisher.prebuild
+    stage = activation_module.stage_mvcc_successor
+    prebuild = activation_module.ActivationPublisher.prebuild
     publish = activation_module.publish_serving_manifest
     counter = [0]
 
@@ -114,8 +113,8 @@ def delta_kinds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> set[str]:
         kinds.update(member_kinds)
         return serving
 
-    monkeypatch.setattr(instance_module, "stage_mvcc_successor", counted_stage)
-    monkeypatch.setattr(instance_module._MVCCActivationPublisher, "prebuild", checked_prebuild)
+    monkeypatch.setattr(activation_module, "stage_mvcc_successor", counted_stage)
+    monkeypatch.setattr(activation_module.ActivationPublisher, "prebuild", checked_prebuild)
     monkeypatch.setattr(activation_module, "publish_serving_manifest", checked_publish)
     return kinds
 
