@@ -23,6 +23,8 @@ from datetime import datetime, timedelta
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+from pydantic import ValidationError
+
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.canonical import Sha256Value, typed_digest
 from cruxible_client.contracts.capture_reads import CaptureReadRequest
@@ -544,6 +546,12 @@ def service_admit_source_capture(
                 derived_request_digest=derived_req_digest,
                 read_at=evaluation_time,
             )
+        except ValidationError as exc:
+            raise RequestRefusedError(
+                "cruxible.source.invalid_workspace",
+                f"Workspace Source {source_id!r} request is invalid: {exc}",
+                repair="Pass a valid authorized workspace name without path separators.",
+            ) from exc
         except WorkspaceFileReadRefused as exc:
             if exc.path_class == "size_budget":
                 raise RequestRefusedError(
@@ -577,6 +585,9 @@ def service_admit_source_capture(
         )
         extra_coord["workspace_root"] = source.spec.root
         extra_coord["workspace_path"] = source.spec.path
+        extra_coord["workspace"] = executed_ws_req.workspace
+        extra_coord["workspace_binding_digest"] = read.receipt.workspace_binding_digest
+        extra_coord["relative_path"] = read.receipt.relative_path
 
     else:
         assert isinstance(source.spec, RemoteSourceSpec)
