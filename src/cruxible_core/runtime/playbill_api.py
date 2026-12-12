@@ -1535,6 +1535,12 @@ def playbill_orient(
         identity: contracts.WhoAmI | None = playbill_whoami(instance_id)
     except AuthenticationError:
         identity = None
+    actor = _actor_context()
+    access = BodyAccessContext(
+        principal_id="anonymous" if actor is None else actor.actor_id,
+        can_read_body=_permits("cruxible_body_read", instance_id=instance_id),
+        can_read_restricted=_permits("cruxible_body_read_restricted", instance_id=instance_id),
+    )
     lane_state, lane_code, lane_detail = (
         get_playbill_manager().provider_runtime_operator().lane_status()
     )
@@ -1565,6 +1571,7 @@ def playbill_orient(
         consumers_running=get_playbill_manager().consumer_runner.running,
         vocabulary_at=vocabulary_at,
         full_ids=full_ids,
+        access=access,
     )
 
 
