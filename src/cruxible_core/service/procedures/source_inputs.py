@@ -532,7 +532,7 @@ def service_admit_source_capture(
             derived_req_digest = typed_digest(
                 Sha256Value,
                 "cruxible-source-workspace-read-request-v1",
-                executed_ws_req.model_dump(mode="json"),
+                {"request": executed_ws_req.model_dump(mode="json")},
             ).tagged
             read = workspace_file_reader.read(
                 executed_ws_req,
@@ -545,9 +545,16 @@ def service_admit_source_capture(
                 read_at=evaluation_time,
             )
         except WorkspaceFileReadRefused as exc:
+            if exc.path_class == "size_budget":
+                raise RequestRefusedError(
+                    "cruxible.source.over_budget",
+                    f"Workspace Source {source_id!r} exceeds "
+                    f"CaptureContract max_bytes={max_bytes}.",
+                    repair="Raise CaptureContract selection_budget.max_bytes or narrow the file.",
+                ) from exc
             raise RequestRefusedError(
                 "cruxible.source.workspace_read_refused",
-                str(exc),
+                f"{exc} ({exc.path_class})",
                 repair="Ensure the Source path is a regular file inside an authorized root.",
             ) from exc
         assert isinstance(read.provider_input, Mapping)
@@ -561,9 +568,13 @@ def service_admit_source_capture(
                 repair="Raise CaptureContract selection_budget.max_bytes or narrow the file.",
             )
         stored_body = bodies.store(raw)
+        if stored_body.digest != read.receipt.bytes_digest or len(raw) != read.receipt.byte_length:
+            raise CasError("Workspace source CAS digest did not match read receipt")
         body_digest = stored_body.digest
         raw_len = len(raw)
-        observed_at = request.observed_at if request.observed_at is not None else evaluation_time
+        observed_at = (
+            ensure_utc(request.observed_at) if request.observed_at is not None else evaluation_time
+        )
         extra_coord["workspace_root"] = source.spec.root
         extra_coord["workspace_path"] = source.spec.path
 
