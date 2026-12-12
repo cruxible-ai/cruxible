@@ -531,7 +531,9 @@ def test_ambiguous_key_holders_refuse_safely(
     assert cx.get(HintAdvisory, rows[1].ref).status == "second"
 
 
+@pytest.mark.parametrize("raw_owner", [False, True], ids=["typed", "raw"])
 def test_restaged_existing_key_endpoint_reconciles_optional_and_many_removals(
+    raw_owner: bool,
     playbill_http: tuple[TestClient, str, Path],  # noqa: F811
     tmp_path: Path,
 ) -> None:
@@ -575,8 +577,11 @@ def test_restaged_existing_key_endpoint_reconciles_optional_and_many_removals(
     # Re-stage the existing owner in the same tx as updating the composite record to clear note,
     # drop "beta" from tags, and keep o1 while dropping o2 from reviewers.
     with cx.tx(because="Re-stage existing owner and clear optional/many fields on pair") as tx:
-        owner_row = cx.get(KeyOwner, "own-1")
-        o1_again = tx.put(KeyOwner(**dict(owner_row.to_dict(), name="Alice-2")))
+        if raw_owner:
+            o1_again = tx.put_raw(KeyOwner.kind, create_key={"id": "OWN-1"}, name="Alice-2")
+        else:
+            owner_row = cx.get(KeyOwner, "own-1")
+            o1_again = tx.put(KeyOwner(**dict(owner_row.to_dict(), name="Alice-2")))
         tx.put(
             OwnedSlot(
                 **dict(

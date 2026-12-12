@@ -1874,6 +1874,12 @@ class Tx:
             pending_snapshot=pending_snapshot,
             label_counter=label_counter,
         )
+        if create_key is not None:
+            # A typed dependent can refer to this raw label. Resolve it only after
+            # staging succeeds, so rollback cannot leave an alias for a reused label.
+            existing_sid = self._resolve_existing_subject_id(kind, None, key_parts)
+            if existing_sid is not None:
+                self._existing_label_targets[label] = f"{kind}/{existing_sid}"
         return out_ref
 
     def put_raw(
