@@ -219,9 +219,10 @@ def test_an_existing_exclusion_gains_the_catalog_lock_on_the_next_config_write(
 
     assert exclude.read_bytes() == (
         older
-        + b"/.cruxible/schema.py\n"
+        + b"/.cruxible/schema.py\n/.cruxible/schema_types.py\n"
         + b"/.cruxible/files.local.yaml\n/.cruxible/files.yaml.lock\n"
         + b"/.cruxible/floor-index.cache.json\n"
+        + b"/.cruxible/floor/\n/.cruxible/inspect/\n/.cruxible/.ignore\n"
     )
 
 

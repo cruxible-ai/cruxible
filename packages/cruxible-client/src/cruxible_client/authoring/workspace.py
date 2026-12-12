@@ -563,6 +563,7 @@ def record_floor_output(
     server_url: str | None = None,
     server_socket: str | None = None,
     include: Sequence[contracts.FloorExportPart] = (),
+    _exclusions_written: bool = False,
 ) -> Path:
     """Record the fixed floor output and its opt-in parts, keeping safe coverage fields.
 
@@ -575,16 +576,19 @@ def record_floor_output(
     desired_output = _floor_output(include)
     existing = _read_workspace_config(path)
     if existing is None:
-        written = write_workspace_config(
+        path, config, _ = _planned_workspace_config(
             root,
             instance_id=instance_id,
             server_url=server_url,
             server_socket=server_socket,
         )
-        current = _read_workspace_config(written)
-        if current is not None and current.get("floor_output") != desired_output:
-            _atomic_write_workspace_config(written, {**current, "floor_output": desired_output})
-        return written
+        assert config is not None
+        # Local projection output already updated Git via a held directory
+        # descriptor. Never reopen that path after it may have been replaced.
+        if not _exclusions_written:
+            _ensure_workspace_config_ignored(root)
+        _atomic_write_workspace_config(path, {**config, "floor_output": desired_output})
+        return path
     tag = existing.get("tag")
     if tag not in {
         "playbill-coverage-workspace-config-v1",
@@ -1605,6 +1609,7 @@ def write_workspace_floor_delta(
     if (root / _CONFIG_PATH).exists() or server_url is not None or server_socket is not None:
         record_floor_output(
             workspace,
+            _exclusions_written=delivered is None,
             instance_id=instance_id,
             server_url=server_url,
             server_socket=server_socket,
@@ -1648,6 +1653,7 @@ def write_workspace_floor(
     ):
         record_floor_output(
             workspace,
+            _exclusions_written=delivered is None,
             instance_id=instance_id,
             server_url=server_url,
             server_socket=server_socket,
