@@ -204,8 +204,9 @@ def estimate_sqlite_memory_bytes(
     promotion_output_bytes: int = 0,
     retained_citation_bytes: int = 0,
     sqlite_db_bytes: int = 0,
+    extra_sqlite_memory_bytes: int = 0,
 ) -> int:
-    """Conservative estimate of SQLite page cache, memory journal, and temp B-tree memory."""
+    """Conservative estimate of SQLite page cache, memory journal, temp B-tree, and staging."""
 
     estimated_db_bytes = max(
         _MIN_SQLITE_DB_BASE_BYTES,
@@ -214,7 +215,11 @@ def estimate_sqlite_memory_bytes(
         + max(0, promotion_output_bytes),
         max(0, sqlite_db_bytes),
     )
-    return _SQLITE_PAGE_CACHE_BYTES + estimated_db_bytes * _SQLITE_TEMP_AND_JOURNAL_MULTIPLIER
+    return (
+        _SQLITE_PAGE_CACHE_BYTES
+        + estimated_db_bytes * _SQLITE_TEMP_AND_JOURNAL_MULTIPLIER
+        + max(0, extra_sqlite_memory_bytes)
+    )
 
 
 def estimate_build_memory_bytes(
@@ -224,13 +229,15 @@ def estimate_build_memory_bytes(
     promotion_output_bytes: int = 0,
     retained_citation_bytes: int = 0,
     sqlite_db_bytes: int = 0,
+    extra_sqlite_memory_bytes: int = 0,
 ) -> int:
     """Conservative working-set memory estimate for admission and mid-build gating.
 
     Accounts for base runtime overhead, amplified Git tree parsing, history
     coordinate maps, CAS-backed promotion outputs, retained citation data across
-    distinct Capture envelopes, and SQLite's in-memory rollback journal, temp
-    store, and page cache. This is a conservative estimate, not a hard RSS limit.
+    distinct Capture envelopes, SQLite's in-memory rollback journal, temp store,
+    page cache, and any concurrently resident in-memory logical staging database
+    and row copies. This is a conservative estimate, not a hard RSS limit.
     """
 
     sqlite_mem = estimate_sqlite_memory_bytes(
@@ -238,6 +245,7 @@ def estimate_build_memory_bytes(
         promotion_output_bytes=promotion_output_bytes,
         retained_citation_bytes=retained_citation_bytes,
         sqlite_db_bytes=sqlite_db_bytes,
+        extra_sqlite_memory_bytes=extra_sqlite_memory_bytes,
     )
     return (
         _BASE_BUILD_MEMORY_BYTES
@@ -1729,8 +1737,10 @@ class HistoricalProjectionCoordinator:
             input_guard = _HistoricalBuildInputGuard(
                 self, build, history_generations=actual_gen_count
             )
+            peak_extra_sqlite_memory = 0
 
             def _check_progress(stage: str, observed_bytes: int) -> None:
+                nonlocal peak_extra_sqlite_memory
                 if cancel_event is not None and cancel_event.is_set():
                     raise _refusal_wait_timeout(
                         timeout_seconds=self._budget.wait_timeout_seconds,
@@ -1768,6 +1778,47 @@ class HistoricalProjectionCoordinator:
                         )
                     return
 
+                if stage == "sqlite_memory":
+                    peak_extra_sqlite_memory = max(peak_extra_sqlite_memory, max(0, observed_bytes))
+                    sqlite_est = estimate_sqlite_memory_bytes(
+                        tree_bytes=build.tree_bytes,
+                        promotion_output_bytes=input_guard.promotion_output_bytes,
+                        retained_citation_bytes=input_guard.retained_citation_bytes,
+                        extra_sqlite_memory_bytes=peak_extra_sqlite_memory,
+                    )
+                    mem_est = estimate_build_memory_bytes(
+                        tree_bytes=build.tree_bytes,
+                        history_generations=actual_gen_count,
+                        promotion_output_bytes=input_guard.promotion_output_bytes,
+                        retained_citation_bytes=input_guard.retained_citation_bytes,
+                        extra_sqlite_memory_bytes=peak_extra_sqlite_memory,
+                    )
+                    with self._lock:
+                        build.estimated_sqlite_memory_bytes = max(
+                            build.estimated_sqlite_memory_bytes, sqlite_est
+                        )
+                        build.estimated_memory_bytes = max(build.estimated_memory_bytes, mem_est)
+                        self._peak_estimated_sqlite_memory_bytes = max(
+                            self._peak_estimated_sqlite_memory_bytes,
+                            build.estimated_sqlite_memory_bytes,
+                        )
+                        self._peak_estimated_memory_bytes = max(
+                            self._peak_estimated_memory_bytes, build.estimated_memory_bytes
+                        )
+                    if mem_est > memory_limit:
+                        with self._lock:
+                            self._builds_refused_memory_budget += 1
+                        raise _refusal_memory_budget(
+                            observed_bytes=mem_est,
+                            limit_bytes=memory_limit,
+                            detail=(
+                                f"in-memory SQLite logical staging database and row copies "
+                                f"({peak_extra_sqlite_memory} bytes) pushed estimated working "
+                                f"memory over cap during {stage}"
+                            ),
+                        )
+                    return
+
                 # Staging / SQLite disk size check against this build's atomic reservation.
                 current_dir_bytes = max(observed_bytes, _directory_size(ephemeral_dir))
                 needed_for_stage = (
@@ -1789,12 +1840,13 @@ class HistoricalProjectionCoordinator:
                         detail=f"exceeded reserved temporary budget during {stage}",
                     )
 
-                # SQLite memory journal + temp B-tree + page cache working-set check.
+                # SQLite memory journal + temp B-tree + page cache + resident logical DB check.
                 sqlite_est = estimate_sqlite_memory_bytes(
                     tree_bytes=build.tree_bytes,
                     promotion_output_bytes=input_guard.promotion_output_bytes,
                     retained_citation_bytes=input_guard.retained_citation_bytes,
                     sqlite_db_bytes=observed_bytes,
+                    extra_sqlite_memory_bytes=peak_extra_sqlite_memory,
                 )
                 mem_est = estimate_build_memory_bytes(
                     tree_bytes=build.tree_bytes,
@@ -1802,6 +1854,7 @@ class HistoricalProjectionCoordinator:
                     promotion_output_bytes=input_guard.promotion_output_bytes,
                     retained_citation_bytes=input_guard.retained_citation_bytes,
                     sqlite_db_bytes=observed_bytes,
+                    extra_sqlite_memory_bytes=peak_extra_sqlite_memory,
                 )
                 with self._lock:
                     build.estimated_sqlite_memory_bytes = max(

@@ -814,13 +814,22 @@ def populate_logical_connection(
     resolve_digest: Callable[[str], Iterable[str]] | None = None,
     bodies: Any = None,
     input_guard: ProjectionBuildInputGuard | None = None,
+    on_memory_check: Callable[[int], None] | None = None,
 ) -> dict[str, tuple[int, int]]:
     """Populate all logical projection tables into ``connection`` and return table sums."""
     from cruxible_core.indexes.provider_heads import cold_provider_source
 
+    def _report_memory() -> None:
+        if on_memory_check is None:
+            return
+        pages = int(connection.execute("PRAGMA page_count").fetchone()[0])
+        page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
+        on_memory_check(pages * page_size)
+
     connection.execute("PRAGMA foreign_keys=ON")
     connection.execute(f"PRAGMA user_version={PROJECTION_STORAGE_SCHEMA_VERSION}")
     connection.executescript(complete_schema_sql())
+    _report_memory()
     replace_rows(
         connection,
         historical_provider_source=cold_provider_source(repository, request.git_oid, sources),
@@ -831,8 +840,10 @@ def populate_logical_connection(
         bodies=bodies,
         input_guard=input_guard,
     )
+    _report_memory()
     connection.execute(
         "INSERT INTO compiler_coordinates VALUES (1,?,?)",
         (request.schema_version, request.compiler_digest),
     )
+    _report_memory()
     return compute_table_sums(connection)

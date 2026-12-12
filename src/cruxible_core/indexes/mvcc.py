@@ -3249,6 +3249,24 @@ def _checkpoint_nonblocking(connection: sqlite3.Connection, *, vacuum_pages: int
         connection.execute(f"PRAGMA busy_timeout = {int(prev_timeout)}")
 
 
+_MVCC_COPY_BATCH_ROWS = 512
+
+
+def _estimate_rows_bytes(rows: Sequence[tuple[Any, ...]]) -> int:
+    """Conservative byte estimate for in-memory Python row copies."""
+    total = 0
+    for row in rows:
+        total += 64 + len(row) * 8
+        for value in row:
+            if isinstance(value, str):
+                total += 48 + len(value.encode("utf-8"))
+            elif isinstance(value, (bytes, bytearray, memoryview)):
+                total += 32 + len(value)
+            elif value is not None:
+                total += 28
+    return total
+
+
 def _write_fresh_mvcc_database(
     tmp_db: Path,
     *,
@@ -3271,7 +3289,7 @@ def _write_fresh_mvcc_database(
             TableSums,
             str,
             Mapping[str, int],
-            Callable[[TableSpec], Sequence[tuple[Any, ...]]],
+            Callable[[TableSpec], Iterable[Sequence[tuple[Any, ...]]]],
             Callable[[], None] | None,
         ],
     ],
@@ -3331,20 +3349,23 @@ def _write_fresh_mvcc_database(
             dst.execute(f"PRAGMA max_page_count = {max_pages}")
         _seed_stat1(dst)
 
-        sums, logical_digest, row_counts, rows_for_spec, cleanup_rows = prepare_rows()
+        sums, logical_digest, row_counts, iter_row_batches, cleanup_rows = prepare_rows()
         t_write = time.perf_counter_ns()
         dst.execute("BEGIN IMMEDIATE")
         interner = _DictInterner(dst)
         for spec in specs:
-            rows = rows_for_spec(spec)
-            if not rows:
-                continue
-            if spec.dict_indices:
-                interner.preload(
-                    str(r[idx]) for r in rows for idx in spec.dict_indices if r[idx] is not None
-                )
-            encoded = [_encode_row_for_insert(spec, r, interner, mvcc_gen) for r in rows]
-            insert_rows(dst, f"main.{spec.backing}", encoded)
+            for batch in iter_row_batches(spec):
+                if not batch:
+                    continue
+                if spec.dict_indices:
+                    interner.preload(
+                        str(r[idx])
+                        for r in batch
+                        for idx in spec.dict_indices
+                        if r[idx] is not None
+                    )
+                encoded = [_encode_row_for_insert(spec, r, interner, mvcc_gen) for r in batch]
+                insert_rows(dst, f"main.{spec.backing}", encoded)
         if cleanup_rows is not None:
             cleanup_rows()
             cleanup_rows = None
@@ -3436,6 +3457,7 @@ def initialize_mvcc_database(
     staging_directory: Path | None = None,
     max_database_bytes: int | None = None,
     progress_check: Callable[[int], None] | None = None,
+    memory_progress_check: Callable[[int], None] | None = None,
     on_sqlite_loaded: Callable[[int], None] | None = None,
     input_guard: ProjectionBuildInputGuard | None = None,
     crash_hook: Callable[[str], None] | None = None,
@@ -3472,7 +3494,7 @@ def initialize_mvcc_database(
         TableSums,
         str,
         dict[str, int],
-        Callable[[TableSpec], list[tuple[Any, ...]]],
+        Callable[[TableSpec], Iterable[Sequence[tuple[Any, ...]]]],
         Callable[[], None],
     ]:
         t_load = time.perf_counter_ns()
@@ -3480,8 +3502,15 @@ def initialize_mvcc_database(
         mem_progress_error: list[BaseException] = []
         try:
             if max_database_bytes is not None:
+                mem_page_size = int(mem.execute("PRAGMA page_size").fetchone()[0])
+                mem_max_pages = max_database_bytes // max(mem_page_size, 512)
+                if mem_max_pages < 1:
+                    raise sqlite3.OperationalError(
+                        "database or disk is full (budget smaller than one page)"
+                    )
                 mem.execute("PRAGMA temp_store = MEMORY")
                 mem.execute("PRAGMA cache_size = -2048")
+                mem.execute(f"PRAGMA max_page_count = {mem_max_pages}")
             if progress_check is not None:
 
                 def _mem_progress() -> int:
@@ -3505,6 +3534,7 @@ def initialize_mvcc_database(
                     resolve_digest=resolve_digest,
                     bodies=bodies,
                     input_guard=input_guard,
+                    on_memory_check=memory_progress_check,
                 )
             except sqlite3.Error:
                 if mem_progress_error:
@@ -3515,6 +3545,11 @@ def initialize_mvcc_database(
                     mem.set_progress_handler(None, 0)
                 except sqlite3.Error:
                     pass
+            mem_page_count = int(mem.execute("PRAGMA page_count").fetchone()[0])
+            mem_page_size = int(mem.execute("PRAGMA page_size").fetchone()[0])
+            mem_db_bytes = mem_page_count * mem_page_size
+            if memory_progress_check is not None:
+                memory_progress_check(mem_db_bytes)
             if timings is not None:
                 timings["sqlite_load"] += time.perf_counter_ns() - t_load
             t_digest = time.perf_counter_ns()
@@ -3522,11 +3557,23 @@ def initialize_mvcc_database(
             counts = _row_counts_from_mvcc_sums(sums)
             if timings is not None:
                 timings["logical_export_digest"] += time.perf_counter_ns() - t_digest
+
+            def _iter_row_batches(spec: TableSpec) -> Iterable[Sequence[tuple[Any, ...]]]:
+                cursor = mem.execute(f"SELECT * FROM main.{spec.name}")
+                while True:
+                    chunk = cursor.fetchmany(_MVCC_COPY_BATCH_ROWS)
+                    if not chunk:
+                        break
+                    batch = [tuple(r) for r in chunk]
+                    if memory_progress_check is not None:
+                        memory_progress_check(mem_db_bytes + _estimate_rows_bytes(batch))
+                    yield batch
+
             return (
                 sums,
                 logical,
                 counts,
-                lambda spec: [tuple(r) for r in mem.execute(f"SELECT * FROM main.{spec.name}")],
+                _iter_row_batches,
                 mem.close,
             )
         except BaseException:
@@ -3991,7 +4038,9 @@ def commit_mvcc_delta(
                         dict(delta.updated_sums),
                         delta.logical_digest,
                         delta.row_counts,
-                        lambda spec: delta.inserted_rows.get(spec.name, ()),
+                        lambda spec: (
+                            (rows,) if (rows := delta.inserted_rows.get(spec.name, ())) else ()
+                        ),
                         None,
                     ),
                     before_commit=(

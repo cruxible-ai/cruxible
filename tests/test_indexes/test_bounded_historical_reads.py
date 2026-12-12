@@ -2339,3 +2339,116 @@ def test_direct_historical_named_query_reuses_one_build_without_idle_cache(tmp_p
     assert actual.result == expected.result
     assert mgr.stats().builds_started == 1
     assert mgr.stats().total_temp_bytes == 0
+
+
+def test_in_memory_logical_db_and_row_copies_accounted_in_memory_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In-memory logical staging DB pages and row-copy batches are capped and budgeted."""
+    from cruxible_core.compiler import assembler as assembler_mod
+    from cruxible_core.runtime import historical_projections as hp
+
+    instance, evicted_1, _evicted_2, _ret = _build_evicted_world(
+        tmp_path, subject_count=12, post_generations=21
+    )
+    proj_dir = _projections(instance)
+    paths = instance._validated_paths(instance.root, instance.descriptor.storage)
+    raw_tree_bytes = sum(
+        int(e.size or 0) for e in instance._ledger.list_tree_with_sizes(evicted_1.git_oid)
+    )
+    gen_count = len(instance._accepted_coordinates_by_sequence())
+
+    # 1. Probe one build and capture the reported sqlite_memory samples alongside
+    #    the persisted piece size.
+    observed_mem_samples: list[int] = []
+    orig_init = assembler_mod.initialize_mvcc_database
+
+    def spy_init(*args: Any, **kwargs: Any) -> Any:
+        cb = kwargs.get("memory_progress_check")
+        if cb is not None:
+
+            def wrapped_cb(size: int) -> None:
+                observed_mem_samples.append(size)
+                cb(size)
+
+            kwargs["memory_progress_check"] = wrapped_cb
+        return orig_init(*args, **kwargs)
+
+    monkeypatch.setattr(assembler_mod, "initialize_mvcc_database", spy_init)
+    probe_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(cache_max_bytes=0)
+    )
+    instance.set_historical_projection_coordinator(probe_mgr)
+    with instance.bind_accepted_projection(evicted_1) as handle:
+        actual_piece_bytes = handle.piece_paths[0].stat().st_size
+    monkeypatch.undo()
+
+    assert observed_mem_samples, "expected sqlite_memory samples during cold MVCC build"
+    peak_mem_sample = max(observed_mem_samples)
+    assert peak_mem_sample > 0
+
+    probe_stats = probe_mgr.stats()
+    est_without_mem_db = hp.estimate_build_memory_bytes(
+        tree_bytes=raw_tree_bytes,
+        history_generations=gen_count,
+        retained_citation_bytes=probe_stats.peak_retained_citation_bytes,
+        sqlite_db_bytes=actual_piece_bytes,
+    )
+    est_with_mem_db = hp.estimate_build_memory_bytes(
+        tree_bytes=raw_tree_bytes,
+        history_generations=gen_count,
+        retained_citation_bytes=probe_stats.peak_retained_citation_bytes,
+        extra_sqlite_memory_bytes=peak_mem_sample,
+    )
+    assert probe_stats.peak_estimated_memory_bytes >= est_with_mem_db
+    assert probe_stats.peak_estimated_memory_bytes > est_without_mem_db
+
+    # 2. A tight budget strictly above the disk-only estimate (which would have
+    #    passed without :memory: DB + row-copy accounting) must refuse cleanly.
+    tight_budget = (
+        est_without_mem_db + (probe_stats.peak_estimated_memory_bytes - est_without_mem_db) // 2
+    )
+    assert est_without_mem_db < tight_budget < probe_stats.peak_estimated_memory_bytes
+    tight_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_build_memory_bytes=tight_budget,
+            cache_max_bytes=0,
+        )
+    )
+    with pytest.raises(ReadRefusalError) as mem_exc:
+        tight_mgr.bind_historical_projection(
+            directory=proj_dir,
+            coordinate=evicted_1,
+            ledger=instance._ledger,
+            bodies=ContentAddressedBodyStore(paths["cas"]),
+            accepted_coordinates_by_sequence=instance._accepted_coordinates_by_sequence,
+            history_generations=gen_count,
+        )
+    assert mem_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+    assert "sqlite" in str(mem_exc.value).lower()
+    assert tight_mgr.stats().builds_refused_memory_budget == 1
+    assert tight_mgr.stats().total_temp_bytes == 0
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+    # 3. Verify the :memory: logical DB itself honors PRAGMA max_page_count when
+    #    max_database_bytes is too small to hold the logical tables.
+    small_disk_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_single_build_bytes=hp._PUBLICATION_OVERHEAD_BYTES + 16 * 1024,
+            cache_max_bytes=0,
+        )
+    )
+    with pytest.raises(ReadRefusalError) as disk_exc:
+        small_disk_mgr.bind_historical_projection(
+            directory=proj_dir,
+            coordinate=evicted_1,
+            ledger=instance._ledger,
+            bodies=ContentAddressedBodyStore(paths["cas"]),
+            accepted_coordinates_by_sequence=instance._accepted_coordinates_by_sequence,
+            history_generations=gen_count,
+        )
+    assert disk_exc.value.error_code == "cruxible.read.historical_build_temp_budget_exceeded"
+    assert "max_page_count" in str(disk_exc.value).lower()
+    assert small_disk_mgr.stats().builds_refused_temp_budget == 1
+    assert small_disk_mgr.stats().total_temp_bytes == 0
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []

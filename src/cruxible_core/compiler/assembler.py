@@ -295,6 +295,11 @@ class ProjectionAssembler:
             if self.on_stage_progress is not None
             else None
         )
+        memory_progress_cb = (
+            (lambda size: self.on_stage_progress("sqlite_memory", size))
+            if self.on_stage_progress is not None
+            else None
+        )
         loaded_cb = (
             (lambda size: self.on_stage_progress("sqlite_loaded", size))
             if self.on_stage_progress is not None
@@ -313,6 +318,7 @@ class ProjectionAssembler:
             staging_directory=staging,
             max_database_bytes=self.max_database_bytes,
             progress_check=progress_cb,
+            memory_progress_check=memory_progress_cb,
             on_sqlite_loaded=loaded_cb,
             input_guard=self.input_guard,
             crash_hook=crash_hook,
