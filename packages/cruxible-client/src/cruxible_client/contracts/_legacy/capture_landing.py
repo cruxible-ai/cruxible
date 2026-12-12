@@ -267,6 +267,18 @@ def build_capture_landing_event(
     return provisional.model_copy(update={"event_id": capture_landing_event_id(provisional)})
 
 
+def _envelope_receipt_digest(envelope: CaptureEnvelopeAny) -> str:
+    if isinstance(envelope, CaptureEnvelope):
+        return envelope.producer_receipt_digest
+    return envelope.run_receipt_digest
+
+
+def _event_receipt_digest(event: CaptureLandingEventAny) -> str:
+    if isinstance(event, CaptureLandingEvent):
+        return event.producer_receipt_digest
+    return event.run_receipt_digest
+
+
 def verify_capture_landing_replay(
     events: Sequence[CaptureLandingEventAny],
     *,
@@ -275,11 +287,30 @@ def verify_capture_landing_replay(
     """Verify a mixed v1/v2 Capture landing chain from genesis against its exact envelopes."""
 
     partitions: dict[str, list[CaptureLandingEventAny]] = {}
+    by_idempotency_key: dict[str, CaptureLandingEventAny] = {}
     replayed: list[CaptureLandingEventAny] = []
     for event in events:
         envelope = envelopes.get(event.capture_digest)
         if envelope is None or capture_digest(envelope).tagged != event.capture_digest:
             raise CaptureJournalError("Capture landing replay lacks its exact envelope")
+        expected_key = capture_landing_idempotency_key(
+            instance_id=event.instance_id,
+            envelope=envelope,
+        )
+        if event.idempotency_key != expected_key:
+            raise CaptureJournalError("landing idempotency key does not match its exact preimage")
+        existing = by_idempotency_key.get(event.idempotency_key)
+        if existing is not None:
+            if (
+                existing.capture_digest != capture_digest(envelope).tagged
+                or existing.run_coordinate != envelope.run_coordinate
+                or _event_receipt_digest(existing) != _envelope_receipt_digest(envelope)
+                or existing.producer_binding_digest != envelope.producer_binding_digest
+            ):
+                raise CaptureJournalError("landing retry reuses a key with a different payload")
+            if existing != event:
+                raise CaptureJournalError("Capture landing replay changed an event object")
+            continue
         partition_id = capture_partition_id(instance_id=event.instance_id, envelope=envelope)
         partition = partitions.setdefault(partition_id, [])
         previous = partition[-1].event_id if partition else None
@@ -299,6 +330,7 @@ def verify_capture_landing_replay(
         ):
             raise CaptureJournalError("Capture landing partition chain is corrupt")
         partition.append(rebuilt)
+        by_idempotency_key[rebuilt.idempotency_key] = rebuilt
         replayed.append(rebuilt)
     return tuple(replayed)
 

@@ -103,3 +103,37 @@ def test_partitions_have_independent_sequences(tmp_path: Path) -> None:
         )
         == events
     )
+
+
+def test_replay_deduplicates_exact_retries_and_refuses_fresh_sequence_key_reuse(
+    tmp_path: Path,
+) -> None:
+    envelope = _capture(tmp_path)
+    key = capture_landing_idempotency_key(
+        instance_id="inst-journal",
+        envelope=envelope,
+    )
+    first = build_capture_landing_event(
+        instance_id="inst-journal",
+        envelope=envelope,
+        sequence=0,
+        previous_event_digest=None,
+        landed_at=NOW,
+        idempotency_key=key,
+    )
+    envelopes = {first.capture_digest: envelope}
+
+    # Exact duplicate event in the replay stream deduplicates cleanly.
+    assert verify_capture_landing_replay((first, first), envelopes=envelopes) == (first,)
+
+    # Reusing the same idempotency key at a fresh sequence with a valid chain digest refuses.
+    repeated_fresh = build_capture_landing_event(
+        instance_id="inst-journal",
+        envelope=envelope,
+        sequence=1,
+        previous_event_digest=first.event_id,
+        landed_at=NOW,
+        idempotency_key=key,
+    )
+    with pytest.raises(CaptureJournalError, match="changed an event object"):
+        verify_capture_landing_replay((first, repeated_fresh), envelopes=envelopes)
