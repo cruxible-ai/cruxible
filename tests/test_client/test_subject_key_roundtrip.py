@@ -171,10 +171,22 @@ def test_subject_class_key_declarations_and_instance_key_accessor_unit() -> None
         PriceTuple(ticker="AAPL", date="2026-12-11", amount=1, key={"ticker": "AAPL"})
     with pytest.raises(TypeError, match="minted"):
         MintedTicket(key="x", title="bad")
-    with pytest.raises(TypeError, match="expected str or None"):
-        Advisory(key=123, status="open")
+    with pytest.raises(TypeError, match="expected str, int, bool, or None"):
+        Advisory(key=1.5, status="open")
+    with pytest.raises(TypeError, match="expected str, int, bool, or None"):
+        Advisory(key=["bad"], status="open")
     with pytest.raises(ValueError, match="non-empty string"):
         Advisory(key="", status="open")
+    # Native scalar int/bool default keys preserve type and falsy values (0 vs False).
+    zero_key = Advisory(key=0, status="open")
+    false_key = Advisory(key=False, status="open")
+    assert zero_key.key == 0 and type(zero_key.key) is int
+    assert false_key.key is False and type(false_key.key) is bool
+    assert zero_key != false_key
+    assert zero_key.to_dict()["key"] == 0 and type(zero_key.to_dict()["key"]) is int
+    assert false_key.to_dict()["key"] is False and type(false_key.to_dict()["key"]) is bool
+    assert Advisory(**zero_key.to_dict()) == zero_key
+    assert Advisory(**false_key.to_dict()) == false_key
     with pytest.raises(SchemaDefinitionError, match=r"tuple of field name strings"):
 
         class _BadKey(Subject):
@@ -517,3 +529,173 @@ def test_ambiguous_key_holders_refuse_safely(
         tx.update(HintAdvisory, rows[0].ref, status="updated-first")
     assert cx.get(HintAdvisory, rows[0].ref).status == "updated-first"
     assert cx.get(HintAdvisory, rows[1].ref).status == "second"
+
+
+def test_restaged_existing_key_endpoint_reconciles_optional_and_many_removals(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """Re-staging an existing Subject key endpoint still reconciles note=None and list removals."""
+
+    class KeyOwner(Subject):
+        kind: ClassVar[str] = "sk.key_owner"
+        name: str
+
+    class OwnedSlot(Subject):
+        kind: ClassVar[str] = "sk.owned_slot"
+        key: ClassVar[tuple[str, ...]] = ("owner", "code")
+        owner: Ref[KeyOwner]
+        code: str
+        note: str | None = None
+        tags: list[str] = []
+        reviewers: list[Ref[KeyOwner]] = []
+
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+
+    with cx.tx(because="Seed owner and composite owned slot") as tx:
+        tx.schema(KeyOwner, OwnedSlot)
+        o1 = tx.put(KeyOwner(id="OWN-1", name="Alice"))
+        o2 = tx.put(KeyOwner(id="OWN-2", name="Bob"))
+        tx.put(
+            OwnedSlot(
+                owner=o1,
+                code="C-1",
+                note="keep-until-cleared",
+                tags=["alpha", "beta"],
+                reviewers=[o1, o2],
+            )
+        )
+
+    (before,) = cx.list(OwnedSlot)
+    assert before.note == "keep-until-cleared"
+    assert sorted(before.tags) == ["alpha", "beta"]
+    assert {r.id for r in before.reviewers} == {"own-1", "own-2"}
+
+    # Re-stage the existing owner in the same tx as updating the composite record to clear note,
+    # drop "beta" from tags, and keep o1 while dropping o2 from reviewers.
+    with cx.tx(because="Re-stage existing owner and clear optional/many fields on pair") as tx:
+        owner_row = cx.get(KeyOwner, "own-1")
+        o1_again = tx.put(KeyOwner(**dict(owner_row.to_dict(), name="Alice-2")))
+        tx.put(
+            OwnedSlot(
+                **dict(
+                    before.to_dict(),
+                    owner=o1_again,
+                    note=None,
+                    tags=["alpha"],
+                    reviewers=[o1_again],
+                )
+            )
+        )
+
+    (after,) = cx.list(OwnedSlot)
+    assert after.id == before.id
+    assert after.note is None
+    assert after.tags == ["alpha"]
+    assert [r.id for r in after.reviewers] == ["own-1"]
+    assert cx.get(KeyOwner, "own-1").name == "Alice-2"
+
+
+def test_native_int_and_bool_implicit_id_schemas_roundtrip(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """Existing implicit .id schemas typed as int or bool round-trip falsy and truthy keys."""
+    from cruxible_client.contracts.authoring.inputs import (
+        ClaimTypeInput,
+        SubjectKindInput,
+    )
+    from cruxible_client.contracts.claim_type_inputs import (
+        ClaimTypeInputRecord,
+        lower_claim_type_input,
+    )
+    from cruxible_client.contracts.shapes import BoolType, IntType
+
+    class IntKeyed(Subject):
+        kind: ClassVar[str] = "sk.int_keyed"
+        label: str
+
+    class BoolKeyed(Subject):
+        kind: ClassVar[str] = "sk.bool_keyed"
+        label: str
+
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+
+    with cx.tx(because="Seed int and bool implicit .id schemas") as tx:
+        tx.add_definitions(
+            ClaimTypeInput(
+                kind="claim_type",
+                claim_type=lower_claim_type_input(
+                    ClaimTypeInputRecord(
+                        predicate="sk.int_keyed.id",
+                        cardinality="one",
+                        allowed_subject_kinds=("sk.int_keyed",),
+                        value=IntType(),
+                        evidence_requirement="none",
+                    ),
+                    tree={},
+                ),
+            ),
+            SubjectKindInput(
+                kind="subject_kind",
+                name="sk.int_keyed",
+                keys=("sk.int_keyed.id",),
+                uniqueness="unique",
+            ),
+            ClaimTypeInput(
+                kind="claim_type",
+                claim_type=lower_claim_type_input(
+                    ClaimTypeInputRecord(
+                        predicate="sk.bool_keyed.id",
+                        cardinality="one",
+                        allowed_subject_kinds=("sk.bool_keyed",),
+                        value=BoolType(),
+                        evidence_requirement="none",
+                    ),
+                    tree={},
+                ),
+            ),
+            SubjectKindInput(
+                kind="subject_kind",
+                name="sk.bool_keyed",
+                keys=("sk.bool_keyed.id",),
+                uniqueness="unique",
+            ),
+        )
+    with cx.tx(because="Add label fields onto existing int/bool .id schemas") as tx:
+        tx.schema(IntKeyed, BoolKeyed)
+
+    with cx.tx(because="Write falsy and truthy native scalar keys") as tx:
+        r_zero = tx.put(IntKeyed(key=0, label="zero"))
+        r_42 = tx.put(IntKeyed(key=42, label="forty-two"))
+        r_false = tx.put(BoolKeyed(key=False, label="no"))
+        r_true = tx.put(BoolKeyed(key=True, label="yes"))
+
+    int_rows = {r.key: r for r in cx.list(IntKeyed)}
+    assert set(int_rows) == {0, 42}
+    assert type(int_rows[0].key) is int and int_rows[0].id == r_zero.id
+    assert type(int_rows[42].key) is int and int_rows[42].id == r_42.id
+
+    bool_rows = {r.key: r for r in cx.list(BoolKeyed)}
+    assert set(bool_rows) == {False, True}
+    assert type(bool_rows[False].key) is bool and bool_rows[False].id == r_false.id
+    assert type(bool_rows[True].key) is bool and bool_rows[True].id == r_true.id
+
+    # Round-trip and update via to_dict() preserving identity and native scalar keys.
+    with cx.tx(because="Round-trip native int and bool keys") as tx:
+        tx.put(IntKeyed(**dict(int_rows[0].to_dict(), label="zero-v2")))
+        tx.put(IntKeyed(**int_rows[42].to_dict()))
+        tx.put(BoolKeyed(**dict(bool_rows[False].to_dict(), label="no-v2")))
+        tx.put(BoolKeyed(**bool_rows[True].to_dict()))
+
+    int_after = {r.key: r for r in cx.list(IntKeyed)}
+    assert len(int_after) == 2
+    assert int_after[0].id == r_zero.id and int_after[0].label == "zero-v2"
+    assert int_after[42].id == r_42.id and int_after[42].label == "forty-two"
+
+    bool_after = {r.key: r for r in cx.list(BoolKeyed)}
+    assert len(bool_after) == 2
+    assert bool_after[False].id == r_false.id and bool_after[False].label == "no-v2"
+    assert bool_after[True].id == r_true.id and bool_after[True].label == "yes"

@@ -994,11 +994,12 @@ class Subject(metaclass=_SubjectMeta):
             if key is not None:
                 raise TypeError(f"{cls.__name__}() is minted and does not accept an authored key")
         elif key is not None:
-            if not isinstance(key, str):
+            if not isinstance(key, (str, int, bool)):
                 raise TypeError(
-                    f"{cls.__name__}.key: expected str or None, got {type(key).__name__}"
+                    f"{cls.__name__}.key: expected str, int, bool, or None, "
+                    f"got {type(key).__name__}"
                 )
-            if not key:
+            if isinstance(key, str) and not key:
                 raise ValueError(f"{cls.__name__}.key must be a non-empty string")
             cx_key = key
         else:
@@ -1154,7 +1155,7 @@ class Subject(metaclass=_SubjectMeta):
             cx_key = object.__getattribute__(self, "_cx_key")
             if key_conflict:
                 parts.append(f"key=<contended:{len(key_conflict)}>")
-            elif cx_key is not None and cx_key != self.id:
+            elif cx_key is not None and (not isinstance(cx_key, str) or cx_key != self.id):
                 parts.append(f"key={cx_key!r}")
         conflicts = object.__getattribute__(self, "_cx_conflicts")
         values = object.__getattribute__(self, "_cx_values")
@@ -1168,10 +1169,12 @@ class Subject(metaclass=_SubjectMeta):
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Subject) or type(self) is not type(other):
             return NotImplemented
+        self_key = object.__getattribute__(self, "_cx_key")
+        other_key = object.__getattribute__(other, "_cx_key")
         return bool(
             self.id == other.id
-            and object.__getattribute__(self, "_cx_key")
-            == object.__getattribute__(other, "_cx_key")
+            and type(self_key) is type(other_key)
+            and self_key == other_key
             and object.__getattribute__(self, "_cx_values")
             == object.__getattribute__(other, "_cx_values")
             and object.__getattribute__(self, "_cx_conflicts")

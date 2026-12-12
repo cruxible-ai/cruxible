@@ -660,7 +660,8 @@ class Tx:
         self._label_counter = 0
         self._active_labels: set[str] = set()
         self._created_labels: dict[tuple[str, str], str] = {}
-        self._created_key_labels: dict[tuple[str, str, str], str] = {}
+        self._created_key_labels: dict[tuple[str, str, type[Any], Any], str] = {}
+        self._existing_label_targets: dict[str, str] = {}
         self._freshly_created: set[tuple[str, str]] = set()
         self._pending_refs: dict[str, CreatedSubject] = {}
         self._minted_ref_objects: list[tuple[str, Ref[Any]]] = []
@@ -717,7 +718,8 @@ class Tx:
         minted_len: int | None = None,
         active_labels_snapshot: set[str] | None = None,
         created_snapshot: dict[tuple[str, str], str] | None = None,
-        created_key_snapshot: dict[tuple[str, str, str], str] | None = None,
+        created_key_snapshot: dict[tuple[str, str, type[Any], Any], str] | None = None,
+        existing_label_snapshot: dict[str, str] | None = None,
         freshly_snapshot: set[tuple[str, str]] | None = None,
         pending_snapshot: dict[str, CreatedSubject] | None = None,
         label_counter: int | None = None,
@@ -737,6 +739,8 @@ class Tx:
                     self._created_labels = created_snapshot
                 if created_key_snapshot is not None:
                     self._created_key_labels = created_key_snapshot
+                if existing_label_snapshot is not None:
+                    self._existing_label_targets = existing_label_snapshot
                 if freshly_snapshot is not None:
                     self._freshly_created = freshly_snapshot
                 if pending_snapshot is not None:
@@ -914,11 +918,17 @@ class Tx:
     ) -> str | None:
         """Resolve an existing accepted Subject ID for ``tx.put()`` slot reconciliation."""
         if key_parts:
-            if any(isinstance(kp.value, CreatedSubject) for kp in key_parts):
-                return None
             if kind in self._declared_kinds and self._accepted_kinds.get(kind) is None:
                 return None
-            filters = [{"field": kp.predicate, "eq": kp.value} for kp in key_parts]
+            filters: list[dict[str, Any]] = []
+            for kp in key_parts:
+                val: Any = kp.value
+                if isinstance(val, CreatedSubject):
+                    existing_ref = self._existing_label_targets.get(val.created)
+                    if existing_ref is None:
+                        return None
+                    val = existing_ref
+                filters.append({"field": kp.predicate, "eq": val})
             try:
                 result = self._cx.query(kind, where=filters, limit=2)
             except (ReadRefusalError, CruxibleError):
@@ -1040,6 +1050,10 @@ class Tx:
             if key in desired_keys:
                 continue
             desired_keys.add(key)
+            if isinstance(wire_val, CreatedSubject):
+                existing_ref = self._existing_label_targets.get(wire_val.created)
+                if existing_ref is not None:
+                    desired_keys.add(repr(existing_ref))
             self._changes.append(
                 AddChange(
                     subject=target,
@@ -1076,6 +1090,7 @@ class Tx:
         active_labels_snapshot = set(self._active_labels)
         created_snapshot = dict(self._created_labels)
         created_key_snapshot = dict(self._created_key_labels)
+        existing_label_snapshot = dict(self._existing_label_targets)
         freshly_snapshot = set(self._freshly_created)
         pending_snapshot = dict(self._pending_refs)
         label_counter = self._label_counter
@@ -1101,10 +1116,12 @@ class Tx:
         target: SubjectTarget
         returned_ref: Ref[S]
         resolved_sid: str | None = record.id or None
-        default_key: str | None = None
+        default_key: str | int | bool | None = None
         if not key_infos and not is_minted:
             authored_key = record.key
-            if isinstance(authored_key, str) and authored_key:
+            if isinstance(authored_key, (bool, int)):
+                default_key = authored_key
+            elif isinstance(authored_key, str) and authored_key:
                 default_key = authored_key
         existing_sid: str | None = None
         skip_key_preds: set[str] = set()
@@ -1131,6 +1148,7 @@ class Tx:
             skip_key_preds = {kf.predicate for kf in key_infos}
             if existing_sid is not None:
                 self._created_labels[(kind, existing_sid)] = label
+                self._existing_label_targets[label] = f"{kind}/{existing_sid}"
                 returned_ref = Ref(
                     kind, existing_sid, target=created_target, owner_tx_id=self._tx_id
                 )
@@ -1146,8 +1164,9 @@ class Tx:
             target = f"{kind}/{resolved_sid}"
             returned_ref = Ref(kind, resolved_sid)
         elif not is_minted and (default_key is not None or resolved_sid is not None):
-            key_value = default_key if default_key is not None else resolved_sid
-            assert key_value is not None
+            key_value: str | int | bool = (
+                default_key if default_key is not None else str(resolved_sid)
+            )
             if (
                 kind_info is not None
                 and kind_info.rule == "keys"
@@ -1159,7 +1178,7 @@ class Tx:
                 key_pred = f"{kind}.id"
             single_key = (CreateKeyPart(predicate=key_pred, value=key_value),)
             existing_sid = self._resolve_existing_subject_id(kind, None, single_key)
-            key_cache_id = (kind, key_pred, key_value)
+            key_cache_id = (kind, key_pred, type(key_value), key_value)
             if key_cache_id in self._created_key_labels:
                 label = self._created_key_labels[key_cache_id]
                 created_target = CreatedSubject(created=label)
@@ -1176,12 +1195,15 @@ class Tx:
                 self._created_key_labels[key_cache_id] = label
                 if existing_sid is not None:
                     self._created_labels[(kind, existing_sid)] = label
+                    self._existing_label_targets[label] = f"{kind}/{existing_sid}"
                 else:
                     is_newly_declared = (
                         kind in self._declared_kinds and self._accepted_kinds.get(kind) is None
                     )
-                    if (kind, key_value) not in self._created_labels and (
-                        is_newly_declared or not self._existing_claims(kind, key_value)
+                    if (
+                        isinstance(key_value, str)
+                        and (kind, key_value) not in self._created_labels
+                        and (is_newly_declared or not self._existing_claims(kind, key_value))
                     ):
                         self._created_labels[(kind, key_value)] = label
                         self._freshly_created.add((kind, key_value))
@@ -1253,6 +1275,7 @@ class Tx:
             active_labels_snapshot=active_labels_snapshot,
             created_snapshot=created_snapshot,
             created_key_snapshot=created_key_snapshot,
+            existing_label_snapshot=existing_label_snapshot,
             freshly_snapshot=freshly_snapshot,
             pending_snapshot=pending_snapshot,
             label_counter=label_counter,
