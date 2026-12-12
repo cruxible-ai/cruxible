@@ -1019,6 +1019,8 @@ def query_spec_from_definition(query: QueryDefinition) -> QuerySpecInput:
 
     if not isinstance(query.entry, QueryEntry):
         raise ValueError("artifact queries retain their typed definition form")
+    if query.entry.live_subjects_only:
+        raise ValueError("live-only Subject entry requires the explicit typed definition")
     if (
         query.result_binding != query.entry.binding
         or query.result_cardinality != "many"

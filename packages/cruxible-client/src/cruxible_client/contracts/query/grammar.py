@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, get_args, get_origin
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 from cruxible_client.contracts.canonical import canonical_bytes, normalize_canonical
 from cruxible_client.contracts.claim_type_structure import ClaimRole
@@ -630,6 +630,7 @@ class QueryEntry(_StrictQueryModel):
     binding: str
     subject_kinds: tuple[str, ...]
     subject_id: QueryParameterRef | None = None
+    live_subjects_only: StrictBool = Field(default=False, exclude_if=lambda value: value is False)
 
     @field_validator("binding")
     @classmethod

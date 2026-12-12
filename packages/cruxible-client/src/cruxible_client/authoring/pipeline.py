@@ -2278,7 +2278,7 @@ def _hydrate_model_state_input(
     model_fields = model.subject_fields()
     field_names = inp.fields if inp.fields is not None else tuple(model_fields.keys())
     limit = inp.all if inp.all is not None else default_limit
-    read_at: AcceptedCoordinate | str | None = cx.coordinate if cx._pinned else None
+    read_at: AcceptedCoordinate | str | None = cx._read_at(None) if cx._pinned else None
 
     subject_ids: list[str] = []
     seen_sids: set[str] = set()
@@ -2298,9 +2298,16 @@ def _hydrate_model_state_input(
             if exc.error_code == "cruxible.query.unknown_ref":
                 return []
             raise
-        pinned_coord = res.page.receipt.coordinate.git_oid
-        if res.rows:
-            subject_ids.append(inp.subject)
+        if pinned_coord is None:
+            pinned_coord = res.page.receipt.coordinate
+        for qrow in res.rows:
+            raw_sid = qrow.get("subject_id") or qrow.get("subject")
+            if not isinstance(raw_sid, str) or not raw_sid:
+                continue
+            bare = raw_sid.removeprefix("Subject:").removeprefix(f"{model_kind}/")
+            if bare not in seen_sids:
+                seen_sids.add(bare)
+                subject_ids.append(bare)
     else:
         cursor: str | None = None
         while len(subject_ids) < limit:
@@ -2990,6 +2997,7 @@ class PipelineDraft:
                             if uses_subject_filter
                             else None
                         ),
+                        live_subjects_only=True,
                     )
                     q_params = (
                         (

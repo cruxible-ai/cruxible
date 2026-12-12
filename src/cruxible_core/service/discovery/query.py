@@ -41,7 +41,7 @@ from cruxible_client.contracts.errors import (
 from cruxible_client.contracts.identity_normalizers import KeyNormalizer
 from cruxible_client.contracts.procedures.reads import ProcedureReadCeiling
 from cruxible_client.contracts.query.definitions import AcceptedQueryDefinition
-from cruxible_client.contracts.query.grammar import QueryArtifactsEntry, QueryBudgets
+from cruxible_client.contracts.query.grammar import QueryArtifactsEntry, QueryBudgets, QueryEntry
 from cruxible_client.contracts.query.results import (
     ClaimQueryResult,
     QueryArtifactDefinition,
@@ -1170,6 +1170,9 @@ def evaluate_accepted_query(
             budgets=budgets,
             procedure_read=procedure_read,
         )
+    entry_live_only = live_subjects_only or (
+        isinstance(definition.query.entry, QueryEntry) and definition.query.entry.live_subjects_only
+    )
     selection = None
     canonical_forms = None
     key_normalizers: dict[str, KeyNormalizer] | None = None
@@ -1220,7 +1223,7 @@ def evaluate_accepted_query(
                 parameters=parameters,
                 budgets=budgets,
                 source=tree,
-                live_subjects_only=live_subjects_only,
+                live_subjects_only=entry_live_only,
                 operands=_operand_probe(
                     definition,
                     parameters=parameters,
@@ -1248,16 +1251,6 @@ def evaluate_accepted_query(
             shared_cache=shared_cache,
         )
     )
-    if live_subjects_only:
-        accepted_facts = accepted_facts.model_copy(
-            update={
-                "subjects": tuple(
-                    subject
-                    for subject in accepted_facts.subjects
-                    if subject.shell.lifecycle.state != "retired"
-                )
-            }
-        )
     return evaluate_claim_query(
         definition,
         resolve_reference=reference_resolver(
@@ -1274,6 +1267,7 @@ def evaluate_accepted_query(
         procedure_read=procedure_read,
         key_normalizers=key_normalizers,
         enum_types=enum_types,
+        live_subjects_only=entry_live_only,
     )
 
 

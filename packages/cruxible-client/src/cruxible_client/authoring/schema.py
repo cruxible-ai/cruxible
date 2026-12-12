@@ -669,8 +669,32 @@ _RESERVED_CLASS_ATTRS = frozenset(
     {"kind", "id_prefix", "key", "description", "uniqueness", "minted"}
 )
 _INTERNAL_INSTANCE_ATTRS = frozenset(
-    {"_cx_values", "_cx_claims", "_cx_conflicts", "_cx_coordinate", "_cx_set_fields", "id"}
+    {
+        "_cx_values",
+        "_cx_claims",
+        "_cx_conflicts",
+        "_cx_coordinate",
+        "_cx_set_fields",
+        "_cx_key",
+        "_cx_key_conflict",
+        "id",
+    }
 )
+
+
+class _SubjectKeyDescriptor:
+    """Class ``Model.key`` returns key field names; instance ``row.key`` returns authored key."""
+
+    def __init__(self, declared: tuple[str, ...] = ()) -> None:
+        self.declared = declared
+
+    def __get__(self, instance: Subject | None, owner: type[Subject] | None = None) -> Any:
+        if instance is None:
+            return self.declared
+        return instance._instance_key()  # noqa: SLF001
+
+    def __set__(self, instance: Subject, value: Any) -> None:
+        raise AttributeError(f"{type(instance).__name__}.key is read-only")
 
 
 def _is_classvar(annotation: Any) -> bool:
@@ -703,13 +727,17 @@ class Subject(metaclass=_SubjectMeta):
 
     kind: ClassVar[str]
     id_prefix: ClassVar[str] = ""
-    key: ClassVar[tuple[str, ...]] = ()
+    if TYPE_CHECKING:
+        key: ClassVar[Any]
+    else:
+        key = _SubjectKeyDescriptor()
     uniqueness: ClassVar[Literal["unique", "hint"] | None] = None
     minted: ClassVar[bool] = False
     description: ClassVar[str | None] = None
 
     __subject_fields_cache__: ClassVar[dict[str, SubjectFieldInfo] | None] = None
     __subject_kind_name__: ClassVar[str] = ""
+    __subject_key_names__: ClassVar[tuple[str, ...]] = ()
     __subject_raw_defaults__: ClassVar[dict[str, Any]] = {}
 
     id: str = ""
@@ -738,6 +766,29 @@ class Subject(metaclass=_SubjectMeta):
             kind_name = inherited_kind or _camel_to_snake(cls.__name__)
         cls.__subject_kind_name__ = kind_name
         cls.__subject_fields_cache__ = None
+
+        raw_key = cls.__dict__.get("key", _MISSING)
+        if raw_key is not _MISSING:
+            if isinstance(raw_key, _SubjectKeyDescriptor):
+                declared_key = raw_key.declared
+            elif isinstance(raw_key, tuple) and all(isinstance(k, str) for k in raw_key):
+                declared_key = raw_key
+            else:
+                raise SchemaDefinitionError(
+                    f"{cls.__name__}.key must be a tuple of field name strings, got {raw_key!r}"
+                )
+            cls.__subject_key_names__ = declared_key
+            setattr(cls, "key", _SubjectKeyDescriptor(declared_key))
+        else:
+            inherited_key = next(
+                (
+                    base.__subject_key_names__
+                    for base in cls.__mro__[1:]
+                    if base is not Subject and issubclass(base, Subject)
+                ),
+                (),
+            )
+            cls.__subject_key_names__ = inherited_key
 
         raw_defaults: dict[str, Any] = {}
         for base in reversed(cls.__mro__[1:]):
@@ -913,23 +964,49 @@ class Subject(metaclass=_SubjectMeta):
             records=records,
         )
 
-    def __init__(self, *, id: str = "", **kwargs: Any) -> None:
-        fields = type(self).subject_fields()
+    def __init__(self, *, id: str = "", key: Any = None, **kwargs: Any) -> None:
+        cls = type(self)
+        fields = cls.subject_fields()
         unknown = set(kwargs) - set(fields)
         if unknown:
             names = ", ".join(sorted(unknown))
-            raise TypeError(f"{type(self).__name__}() got unexpected field(s): {names}")
+            raise TypeError(f"{cls.__name__}() got unexpected field(s): {names}")
         values: dict[str, Any] = {}
         set_fields: set[str] = set()
         for name, info in fields.items():
             if name in kwargs:
-                values[name] = _coerce_field_value(info, kwargs[name], owner=type(self))
+                values[name] = _coerce_field_value(info, kwargs[name], owner=cls)
                 set_fields.add(name)
             elif info.has_default:
                 values[name] = info.make_default()
             else:
-                raise TypeError(f"{type(self).__name__}() missing required field: {name!r}")
+                raise TypeError(f"{cls.__name__}() missing required field: {name!r}")
+        key_fields = cls.key_fields()
+        cx_key: Any = None
+        if key_fields:
+            if key is not None:
+                key_names = ", ".join(kf.name for kf in key_fields)
+                raise TypeError(
+                    f"{cls.__name__}() declares key field(s) {key_names}; "
+                    "pass those field(s) instead of key="
+                )
+        elif cls.minted:
+            if key is not None:
+                raise TypeError(f"{cls.__name__}() is minted and does not accept an authored key")
+        elif key is not None:
+            if not isinstance(key, (str, int, bool)):
+                raise TypeError(
+                    f"{cls.__name__}.key: expected str, int, bool, or None, "
+                    f"got {type(key).__name__}"
+                )
+            if isinstance(key, str) and not key:
+                raise ValueError(f"{cls.__name__}.key must be a non-empty string")
+            cx_key = key
+        else:
+            cx_key = id or None
         object.__setattr__(self, "id", id)
+        object.__setattr__(self, "_cx_key", cx_key)
+        object.__setattr__(self, "_cx_key_conflict", ())
         object.__setattr__(self, "_cx_values", values)
         object.__setattr__(self, "_cx_claims", {})
         object.__setattr__(self, "_cx_conflicts", {})
@@ -945,9 +1022,13 @@ class Subject(metaclass=_SubjectMeta):
         claims_by_field: Mapping[str, tuple[Any, ...]],
         conflicts_by_field: Mapping[str, tuple[Any, ...]],
         coordinate: Any = None,
+        default_key: Any = None,
+        default_key_conflict: tuple[Any, ...] = (),
     ) -> Self:
         instance = cls.__new__(cls)
         object.__setattr__(instance, "id", subject_id)
+        object.__setattr__(instance, "_cx_key", default_key)
+        object.__setattr__(instance, "_cx_key_conflict", tuple(default_key_conflict))
         object.__setattr__(instance, "_cx_values", dict(values))
         object.__setattr__(
             instance, "_cx_claims", {k: tuple(v) for k, v in claims_by_field.items()}
@@ -958,6 +1039,21 @@ class Subject(metaclass=_SubjectMeta):
         object.__setattr__(instance, "_cx_coordinate", coordinate)
         object.__setattr__(instance, "_cx_set_fields", frozenset(values))
         return instance
+
+    def _instance_key(self) -> Any:
+        cls = type(self)
+        key_fields = cls.key_fields()
+        if len(key_fields) == 1:
+            return getattr(self, key_fields[0].name)
+        if len(key_fields) > 1:
+            return {kf.name: getattr(self, kf.name) for kf in key_fields}
+        if cls.minted:
+            return None
+        key_conflict = object.__getattribute__(self, "_cx_key_conflict")
+        if key_conflict:
+            sid = object.__getattribute__(self, "id")
+            raise ContendedClaimError(f"{cls.subject_kind()}/{sid}", "id", key_conflict)
+        return object.__getattribute__(self, "_cx_key")
 
     if not TYPE_CHECKING:
 
@@ -1038,28 +1134,47 @@ class Subject(metaclass=_SubjectMeta):
         return items
 
     def to_dict(self) -> dict[str, Any]:
-        """Return plain field values (including ``id``); raises on contended fields."""
+        """Return plain field values (including ``id`` and authored default ``key``);
+        raises on contended fields.
+        """
         out: dict[str, Any] = {"id": self.id}
-        for name in type(self).subject_fields():
+        cls = type(self)
+        if not cls.minted and not cls.key_fields():
+            authored_key = self._instance_key()
+            if authored_key is not None:
+                out["key"] = authored_key
+        for name in cls.subject_fields():
             out[name] = getattr(self, name)
         return out
 
     def __repr__(self) -> str:
         parts = [f"id={self.id!r}"] if self.id else []
+        cls = type(self)
+        if not cls.minted and not cls.key_fields():
+            key_conflict = object.__getattribute__(self, "_cx_key_conflict")
+            cx_key = object.__getattribute__(self, "_cx_key")
+            if key_conflict:
+                parts.append(f"key=<contended:{len(key_conflict)}>")
+            elif cx_key is not None and (not isinstance(cx_key, str) or cx_key != self.id):
+                parts.append(f"key={cx_key!r}")
         conflicts = object.__getattribute__(self, "_cx_conflicts")
         values = object.__getattribute__(self, "_cx_values")
-        for name in type(self).subject_fields():
+        for name in cls.subject_fields():
             if name in conflicts:
                 parts.append(f"{name}=<contended:{len(conflicts[name])}>")
             elif name in values:
                 parts.append(f"{name}={values[name]!r}")
-        return f"{type(self).__name__}({', '.join(parts)})"
+        return f"{cls.__name__}({', '.join(parts)})"
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Subject) or type(self) is not type(other):
             return NotImplemented
+        self_key = object.__getattribute__(self, "_cx_key")
+        other_key = object.__getattribute__(other, "_cx_key")
         return bool(
             self.id == other.id
+            and type(self_key) is type(other_key)
+            and self_key == other_key
             and object.__getattribute__(self, "_cx_values")
             == object.__getattribute__(other, "_cx_values")
             and object.__getattribute__(self, "_cx_conflicts")

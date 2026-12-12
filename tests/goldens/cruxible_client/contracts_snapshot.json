@@ -13718,6 +13718,11 @@
                 "title": "Binding",
                 "type": "string"
               },
+              "live_subjects_only": {
+                "default": false,
+                "title": "Live Subjects Only",
+                "type": "boolean"
+              },
               "subject_id": {
                 "anyOf": [
                   {
@@ -99807,6 +99812,11 @@
               "binding": {
                 "title": "Binding",
                 "type": "string"
+              },
+              "live_subjects_only": {
+                "default": false,
+                "title": "Live Subjects Only",
+                "type": "boolean"
               },
               "subject_id": {
                 "anyOf": [
