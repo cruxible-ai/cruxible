@@ -43,6 +43,7 @@ from cruxible_client.contracts.claims import (
 from cruxible_client.contracts.content_memo import artifact_request
 from cruxible_client.contracts.errors import (
     BootstrapError,
+    CasError,
     FormatError,
     InstanceDecommissioned,
     PrincipalIntegrityError,
@@ -3938,6 +3939,17 @@ class PlaybillInstance:
         self._recovered = _ensure_mvcc_projection(paths["projections"], self._recovered)
         return self.accepted_coordinate()
 
+    def _resolve_glob_manifest_entries(self, run_id: str, receipt_digest: str) -> str | None:
+        """Resolve a batched ``workspace.files`` glob Capture's manifest entries CAS digest."""
+
+        resolved = self.capture_verification_context().producer_receipt(
+            receipt_digest, run_id=run_id
+        )
+        if resolved is None:
+            raise CasError("accepted glob manifest entries are unavailable")
+        manifest = getattr(resolved, "source_read_manifest", None)
+        return None if manifest is None else str(manifest.entries_digest)
+
     def activation_publisher(
         self,
         *,
@@ -3960,6 +3972,7 @@ class PlaybillInstance:
             defer_checkpoint=(
                 None if self._quiet_checkpoints is None else self._quiet_checkpoints.defer
             ),
+            resolve_manifest_entries=self._resolve_glob_manifest_entries,
         )
 
     def defer_replay_checkpoints(self, *, quiet_seconds: float) -> None:

@@ -371,3 +371,117 @@ def test_batched_glob_lands_manifest_entries_once_and_reuses_without_extra_landi
         second.source_observations[0].source_read_manifest.entries_digest == manifest.entries_digest
     )
     assert landings.head() == head_after_first
+
+
+def test_acceptance_durability_barrier_flushes_glob_manifest_entries_before_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Acceptance flushes the shared glob manifest entries CAS body once before main
+    moves even on the per-file os.fsync fallback (filesystem-wide syncfs disabled)."""
+
+    import os
+    import stat
+    from collections import Counter
+
+    from cruxible_core.ledger.git import GitLedger
+    from cruxible_core.storage import cas
+    from cruxible_core.storage.cas import ContentAddressedBodyStore
+
+    instance, root = _glob_runbook_world(tmp_path, glob="batch/*.json", max_files=10)
+    batch_dir = root / "batch"
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    (batch_dir / "a.json").write_bytes(b'{"entries":[],"count":0,"f":"a"}\n')
+    (batch_dir / "b.json").write_bytes(b'{"entries":[],"count":0,"f":"b"}\n')
+
+    state = _run_glob(instance, root, minutes=1)
+    digests = tuple(state.result["documents"])
+    assert len(digests) == 2
+    manifest = state.source_observations[0].source_read_manifest
+    assert manifest is not None
+    entries_digest = manifest.entries_digest
+
+    store = instance.body_store()
+    # Glob execution writes entries best-effort (no non-acceptance fsync).
+    assert entries_digest not in store._durable  # noqa: SLF001
+
+    created = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            because="Create subjects for glob acceptance barrier test",
+            changes=(
+                CreateChange(label="c1", subject_kind=COMPONENT, key={"purl": "pkg:pypi/c1@1"}),
+                CreateChange(label="c2", subject_kind=COMPONENT, key={"purl": "pkg:pypi/c2@1"}),
+                CreateChange(label="v1", subject_kind=KIND, key={"cve_id": "CVE-2026-0001"}),
+            ),
+            accept="if_allowed",
+        ),
+        caller=OWNER_CALLER,
+    )
+    assert created.status == "accepted", created
+    sub_c1, sub_c2, sub_v1 = [change.subject for change in created.changes]
+
+    flushed_inodes: Counter[tuple[int, int]] = Counter()
+    covered_digests: set[str] = set()
+    observations: list[tuple[bool, int]] = []
+    real_fsync = os.fsync
+    real_barrier = ContentAddressedBodyStore.flush_cited
+    real_main = GitLedger.compare_and_set_main
+    in_barrier = False
+
+    def spy_fsync(fd: int) -> None:
+        if in_barrier:
+            meta = os.fstat(fd)
+            if stat.S_ISREG(meta.st_mode):
+                flushed_inodes[(meta.st_dev, meta.st_ino)] += 1
+        real_fsync(fd)
+
+    def spy_barrier(self: Any, to_flush: Any, **kwargs: Any) -> Any:
+        nonlocal in_barrier
+        covered_digests.update(to_flush)
+        in_barrier = True
+        try:
+            return real_barrier(self, to_flush, **kwargs)
+        finally:
+            in_barrier = False
+
+    def spy_main(self: Any, oid: str, *, expected_oid: str) -> bool:
+        entries_stat = _cas_path(instance, entries_digest).stat()
+        observations.append(
+            (
+                entries_digest in store._durable,  # noqa: SLF001
+                flushed_inodes[(entries_stat.st_dev, entries_stat.st_ino)],
+            )
+        )
+        return real_main(self, oid, expected_oid=expected_oid)
+
+    monkeypatch.setattr(cas, "_sync_filesystem", lambda _fd: False)
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+    monkeypatch.setattr(ContentAddressedBodyStore, "flush_cited", spy_barrier)
+    monkeypatch.setattr(GitLedger, "compare_and_set_main", spy_main)
+
+    cited = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            because="Cite two glob Captures from one batched manifest",
+            changes=(
+                AddChange(
+                    subject=sub_c1,
+                    field=AFFECTED,
+                    value=sub_v1,
+                    evidence=CaptureEvidence(capture=digests[0]),
+                ),
+                AddChange(
+                    subject=sub_c2,
+                    field=AFFECTED,
+                    value=sub_v1,
+                    evidence=CaptureEvidence(capture=digests[1]),
+                ),
+            ),
+            accept="if_allowed",
+        ),
+        caller=OWNER_CALLER,
+    )
+    assert cited.status == "accepted", cited
+    assert entries_digest in covered_digests
+    # Before main moved: entries_digest was marked durable and fsynced exactly once.
+    assert observations == [(True, 1)]

@@ -92,6 +92,7 @@ class ActivationPublisher:
         member_history: MemberHistory | None = None,
         resolve_claim_digest: Callable[[str], tuple[str, ...]] | None = None,
         defer_checkpoint: Callable[[Callable[[], None]], None] | None = None,
+        resolve_manifest_entries: Callable[[str, str], str | None] | None = None,
     ) -> None:
         if checkpoint_interval < 1:
             raise SettlementIntegrityError("checkpoint interval must be at least one generation")
@@ -106,6 +107,7 @@ class ActivationPublisher:
         self.member_history = member_history
         self.resolve_claim_digest = resolve_claim_digest
         self.defer_checkpoint = defer_checkpoint
+        self.resolve_manifest_entries = resolve_manifest_entries
 
     @timed_phase("projection")
     def prebuild(
@@ -237,7 +239,15 @@ class ActivationPublisher:
         ) as publish_note:
             _checkpoint(MAIN_CAS, "before", crash_hook)
             if isinstance(self.bodies, ContentAddressedBodyStore):
-                flush_acceptance(bundle.record, bundle.tree, self.bodies)
+                if self.resolve_manifest_entries is None:
+                    flush_acceptance(bundle.record, bundle.tree, self.bodies)
+                else:
+                    flush_acceptance(
+                        bundle.record,
+                        bundle.tree,
+                        self.bodies,
+                        self.resolve_manifest_entries,
+                    )
             won = self.ledger.compare_and_set_main(
                 bundle.oid,
                 expected_oid=bundle.settlement.base_oid,
