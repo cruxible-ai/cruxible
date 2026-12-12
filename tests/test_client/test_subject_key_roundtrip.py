@@ -708,3 +708,360 @@ def test_native_int_and_bool_implicit_id_schemas_roundtrip(
     assert len(bool_after) == 2
     assert bool_after[False].id == r_false.id and bool_after[False].label == "no-v2"
     assert bool_after[True].id == r_true.id and bool_after[True].label == "yes"
+
+
+@pytest.mark.parametrize(
+    "target_form",
+    ["authored", "qualified_authored", "canonical", "ref_canonical", "ref_authored"],
+)
+def test_tx_update_reconciles_authored_keys_clears_and_collections(
+    target_form: str,
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """tx.update resolves authored/canonical/Ref targets once for mixed and removal-only writes."""
+
+    class Reviewer(Subject):
+        kind: ClassVar[str] = "sk.upd_reviewer"
+        name: str
+
+    class Case(Subject):
+        kind: ClassVar[str] = "sk.upd_case"
+        status: str
+        note: str | None = None
+        tags: list[str] = []
+        reviewers: list[Ref[Reviewer]] = []
+
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+
+    with cx.tx(because="Seed case and reviewers for update reconciliation") as tx:
+        tx.schema(Reviewer, Case)
+        r1 = tx.put(Reviewer(id="REV-1", name="Alice"))
+        r2 = tx.put(Reviewer(id="REV-2", name="Bob"))
+        tx.put(
+            Case(
+                id="ADV-004",
+                status="open",
+                note="old",
+                tags=["x", "y"],
+                reviewers=[r1, r2],
+            )
+        )
+        tx.put(Case(id="OTHER", status="open", tags=["x"]))
+
+    before = cx.get(Case, "adv-004")
+    before_tag_x_id = next(c.claim_id for c in before.claims("tags") if c.value == "x")
+    before_rev_1_id = next(
+        c.claim_id
+        for c in before.claims("reviewers")
+        if str(c.value).endswith("/rev-1.json") or c.value == "sk.upd_reviewer/rev-1"
+    )
+
+    if target_form == "authored":
+        target_arg: str | Ref[Case] = "ADV-004"
+    elif target_form == "qualified_authored":
+        target_arg = "sk.upd_case/ADV-004"
+    elif target_form == "canonical":
+        target_arg = "adv-004"
+    elif target_form == "ref_canonical":
+        target_arg = before.ref
+    else:
+        target_arg = Ref("sk.upd_case", "ADV-004")
+
+    # Mixed update: scalar set + optional scalar clear + scalar & ref collection removals.
+    # Also pass an authored-key Ref for the retained reviewer to verify ref-item resolution.
+    with cx.tx(because="Clear note, remove tag and reviewer, mark reviewed") as tx:
+        updated_ref = tx.update(
+            Case,
+            target_arg,
+            status="reviewed",
+            note=None,
+            tags=["x"],
+            reviewers=[ref(Reviewer, "REV-1")],
+        )
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+    assert updated_ref == Ref("sk.upd_case", "adv-004")
+
+    after = cx.get(Case, "adv-004")
+    assert after.status == "reviewed"
+    assert after.note is None
+    assert after.tags == ["x"]
+    assert after.reviewers == [r1]
+    # Surviving collection members keep their original Claim identities unchanged.
+    assert [c.claim_id for c in after.claims("tags")] == [before_tag_x_id]
+    assert [c.claim_id for c in after.claims("reviewers")] == [before_rev_1_id]
+
+    # Removal-only writes via authored key: scalar clear alone, scalar list clear, ref list clear.
+    with cx.tx(because="Restore note to test solo optional clear via authored key") as tx:
+        tx.update(Case, "ADV-004", note="temp")
+    assert cx.get(Case, "adv-004").note == "temp"
+
+    with cx.tx(because="Solo optional clear via authored key") as tx:
+        tx.update(Case, "ADV-004", note=None)
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+    assert cx.get(Case, "adv-004").note is None
+
+    # Repeat solo clear on now-empty slot via authored key -> unchanged.
+    with cx.tx(because="Repeat solo clear on empty slot via authored key") as tx:
+        tx.update(Case, "ADV-004", note=None)
+    assert tx.receipt is not None and tx.receipt.status == "unchanged"
+
+    with cx.tx(because="Solo scalar collection removal via authored key") as tx:
+        tx.update(Case, "ADV-004", tags=[])
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+    assert cx.get(Case, "adv-004").tags == []
+
+    with cx.tx(because="Solo ref collection removal via authored key") as tx:
+        tx.update(Case, "ADV-004", reviewers=[])
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+    assert cx.get(Case, "adv-004").reviewers == []
+
+    # Missing Subject refuses instead of silently returning unchanged on removal-only writes.
+    with pytest.raises(TxRefusalError):
+        with cx.tx(because="Clear note on missing subject") as tx:
+            tx.update(Case, "DOES-NOT-EXIST", note=None)
+    with pytest.raises(TxRefusalError) as missing_exc:
+        with cx.tx(because="Clear tags on missing subject") as tx:
+            tx.update(Case, "DOES-NOT-EXIST", tags=[])
+    assert missing_exc.value.error_code == "cruxible.write.subject_not_found"
+
+
+def test_tx_update_collisions_ambiguity_survivor_staged_refs_and_no_scans(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """tx.update preserves literal IDs, survivors, staged refs, ambiguity refusal, and no scans."""
+    from cruxible_client.contracts.write import AddChange
+
+    class Member(Subject):
+        kind: ClassVar[str] = "sk.upd_member"
+        name: str
+
+    class Case(Subject):
+        kind: ClassVar[str] = "sk.upd_prec_case"
+        status: str
+        note: str | None = None
+        tags: list[str] = []
+        members: list[Ref[Member]] = []
+
+    class HintCase(Subject):
+        kind: ClassVar[str] = "sk.upd_hint_case"
+        uniqueness: ClassVar[str] = "hint"  # type: ignore[assignment]
+        status: str
+        note: str | None = None
+        tags: list[str] = []
+
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+
+    with cx.tx(because="Seed colliding cases, members, and hint cases") as tx:
+        tx.schema(Member, Case, HintCase)
+        m1 = tx.put(Member(id="MEM-1", name="One"))
+        m2 = tx.put(Member(id="MEM-2", name="Two"))
+        upper_ref = tx.put(
+            Case(
+                id="ADV-004", status="upper", note="upper-note", tags=["u1", "u2"], members=[m1, m2]
+            )
+        )
+        # Seed extra subjects so any hidden scan would stand out.
+        for idx in range(5):
+            tx.put(Case(id=f"FILL-{idx}", status="open", tags=["f"]))
+
+    assert upper_ref == Ref("sk.upd_prec_case", "adv-004")
+
+    # 1. Colliding lowercase key gets a suffixed canonical ID; literal "adv-004" stays upper_ref.
+    with cx.tx(because="Create colliding lowercase adv-004 while updating literal adv-004") as tx:
+        lower_ref = tx.put(
+            Case(
+                id="adv-004", status="lower", note="lower-note", tags=["l1", "l2"], members=[m1, m2]
+            )
+        )
+        # Same-tx literal canonical ID "adv-004" MUST still target existing upper_ref!
+        tx.update(Case, "adv-004", status="upper-same-tx", note=None, tags=["u1"])
+    assert lower_ref.id != "adv-004" and lower_ref.id.startswith("adv-004-")
+    upper_after_same_tx = cx.get(Case, "adv-004")
+    lower_after_same_tx = cx.get(Case, lower_ref)
+    assert upper_after_same_tx.status == "upper-same-tx"
+    assert upper_after_same_tx.note is None
+    assert upper_after_same_tx.tags == ["u1"]
+    assert lower_after_same_tx.status == "lower"
+    assert lower_after_same_tx.note == "lower-note"
+    assert sorted(lower_after_same_tx.tags) == ["l1", "l2"]
+
+    # Subsequent update by authored "ADV-004" targets upper_ref; by lower_ref targets lower_ref.
+    with cx.tx(because="Restore upper note") as tx:
+        tx.update(Case, "ADV-004", note="upper-restored", tags=["u1", "u2"])
+    with cx.tx(because="Update colliding lower via returned Ref") as tx:
+        tx.update(Case, lower_ref, status="lower-updated", note=None, tags=["l1"], members=[m2])
+    assert cx.get(Case, "adv-004").note == "upper-restored"
+    assert sorted(cx.get(Case, "adv-004").tags) == ["u1", "u2"]
+    lower_final = cx.get(Case, lower_ref)
+    assert lower_final.status == "lower-updated"
+    assert lower_final.note is None
+    assert lower_final.tags == ["l1"]
+    assert lower_final.members == [m2]
+
+    # 2. Same-tx staged Refs: freshly created and re-staged existing Subject.
+    with cx.tx(because="Fresh staged Ref and re-staged existing Ref updates") as tx:
+        fresh_ref = tx.put(Case(id="NEW-CASE", status="draft"))
+        tx.update(Case, fresh_ref, note="created", tags=["t1", "t2"])
+        restaged_ref = tx.put_raw(Case.kind, "ADV-004", status="restaged")
+        tx.update(Case, restaged_ref, note=None, tags=["u1"], members=[m1])
+    fresh_row = cx.get(Case, fresh_ref)
+    assert fresh_row.status == "draft" and fresh_row.note == "created"
+    assert sorted(fresh_row.tags) == ["t1", "t2"]
+    upper_restaged = cx.get(Case, "adv-004")
+    assert upper_restaged.status == "restaged"
+    assert upper_restaged.note is None
+    assert upper_restaged.tags == ["u1"]
+    assert upper_restaged.members == [m1]
+
+    # 3. Survivor identity (merge: retire old with_claims=False + semantic.alias on survivor).
+    with cx.tx(because="Seed old and survivor cases for merge") as tx:
+        old_ref = tx.put(
+            Case(id="OLD-1", status="old", note="old-note", tags=["old1", "old2"], members=[m1, m2])
+        )
+        surv_ref = tx.put(
+            Case(id="SURV-1", status="live", note="surv-note", tags=["s1", "s2"], members=[m1, m2])
+        )
+    surv_before = cx.get(Case, surv_ref)
+    surv_s1_id = next(c.claim_id for c in surv_before.claims("tags") if c.value == "s1")
+    surv_m1_id = next(
+        c.claim_id
+        for c in surv_before.claims("members")
+        if str(c.value).endswith("/mem-1.json") or c.value == "sk.upd_member/mem-1"
+    )
+    # Alias old ID onto survivor and retire old Subject so old_ref resolves to survivor.
+    merge_res = cx._client.write(  # noqa: SLF001
+        instance_id,
+        request=WriteRequest(
+            because="Merge OLD-1 into SURV-1 via semantic.alias",
+            changes=(
+                AddChange(
+                    subject=f"sk.upd_prec_case/{surv_ref.id}",
+                    field="semantic.alias",
+                    value=old_ref.id,
+                ),
+            ),
+        ),
+    )
+    assert merge_res.status == "accepted", merge_res
+    with cx.tx(because="Retire merged source subject so alias resolves to survivor") as tx:
+        tx.retire(Case, old_ref.id, with_claims=True, reason="superseded")
+
+    with cx.tx(because="Update retired old_ref ID resolves to survivor") as tx:
+        returned_surv = tx.update(
+            Case, old_ref.id, status="merged-reviewed", note=None, tags=["s1"], members=[m1]
+        )
+    assert returned_surv == surv_ref
+    surv_after = cx.get(Case, surv_ref)
+    assert surv_after.status == "merged-reviewed"
+    assert surv_after.note is None
+    assert surv_after.tags == ["s1"]
+    assert surv_after.members == [m1]
+    assert [c.claim_id for c in surv_after.claims("tags")] == [surv_s1_id]
+    assert [c.claim_id for c in surv_after.claims("members")] == [surv_m1_id]
+
+    # 4. Ambiguous hint key holders refuse atomically (both mixed and removal-only updates).
+    with cx.tx(because="Seed first hint holder") as tx:
+        h1 = tx.put(HintCase(id="DUP-1", status="first", note="n1", tags=["a", "b"]))
+    raw = cx._client.write(  # noqa: SLF001
+        instance_id,
+        request=WriteRequest(
+            because="Seed second hint holder of DUP-1",
+            changes=(
+                CreateChange(
+                    subject_kind="sk.upd_hint_case",
+                    label="second_holder",
+                    key=(CreateKeyPart(predicate="sk.upd_hint_case.id", value="DUP-1"),),
+                    create_new=True,
+                ),
+                SetChange(
+                    subject={"created": "second_holder"},  # type: ignore[arg-type]
+                    field="sk.upd_hint_case.status",
+                    value="second",
+                ),
+                SetChange(
+                    subject={"created": "second_holder"},  # type: ignore[arg-type]
+                    field="sk.upd_hint_case.note",
+                    value="n2",
+                ),
+            ),
+        ),
+    )
+    assert raw.status == "accepted", raw
+
+    for kwargs in (
+        {"status": "bad", "note": None, "tags": ["a"]},
+        {"note": None},
+        {"tags": ["a"]},
+    ):
+        with pytest.raises(TxRefusalError) as amb_exc:
+            with cx.tx(because="Attempt ambiguous key update") as tx:
+                tx.update(HintCase, "DUP-1", **kwargs)
+        assert "ambiguous" in amb_exc.value.error_code
+        assert amb_exc.value.candidates
+
+    # Neither holder was partially modified.
+    assert cx.get(HintCase, h1).status == "first"
+    assert cx.get(HintCase, h1).note == "n1"
+    assert sorted(cx.get(HintCase, h1).tags) == ["a", "b"]
+
+    # 5. No-scan & bounded-RPC verification: 1 get_batch (subject_suggestions=False),
+    # at most 1 predicate-scoped read_claim_batch, 0 query/orient calls.
+    get_batch_calls: list[object] = []
+    claim_batch_calls: list[object] = []
+    scan_calls: list[str] = []
+    orig_get_batch = cx._client.get_batch  # noqa: SLF001
+    orig_read_claims = cx._client.read_claim_batch  # noqa: SLF001
+    orig_query = cx._client.query  # noqa: SLF001
+    orig_orient = cx._client.orient  # noqa: SLF001
+
+    def _spy_get_batch(inst: str, *, request: object) -> object:
+        get_batch_calls.append(request)
+        return orig_get_batch(inst, request=request)  # type: ignore[arg-type]
+
+    def _spy_read_claims(inst: str, *, request: object) -> object:
+        claim_batch_calls.append(request)
+        return orig_read_claims(inst, request=request)  # type: ignore[arg-type]
+
+    def _forbid_scan(name: str) -> object:
+        scan_calls.append(name)
+        raise AssertionError(f"unexpected scan call: {name}")
+
+    cx._client.get_batch = _spy_get_batch  # type: ignore[method-assign]  # noqa: SLF001
+    cx._client.read_claim_batch = _spy_read_claims  # type: ignore[method-assign]  # noqa: SLF001
+    cx._client.query = lambda *a, **kw: _forbid_scan("query")  # type: ignore[method-assign]  # noqa: SLF001
+    cx._client.orient = lambda *a, **kw: _forbid_scan("orient")  # type: ignore[method-assign]  # noqa: SLF001
+    try:
+        # Scalar-set-only update: 1 get_batch, 0 read_claim_batch, 0 scans.
+        with cx.tx(because="Scalar-only update spy check") as tx:
+            tx.update(Case, "ADV-004", status="spied")
+        assert len(get_batch_calls) == 1
+        assert getattr(get_batch_calls[0], "subject_suggestions") is False
+        assert len(claim_batch_calls) == 0
+        assert scan_calls == []
+
+        # Mixed clear + collection update: 1 get_batch (target + ref item), 1 scoped claim read.
+        get_batch_calls.clear()
+        claim_batch_calls.clear()
+        with cx.tx(because="Mixed clear and collection update spy check") as tx:
+            tx.update(Case, "ADV-004", note=None, tags=["u1"], members=[ref(Member, "MEM-1")])
+        assert len(get_batch_calls) == 1
+        assert getattr(get_batch_calls[0], "subject_suggestions") is False
+        assert len(claim_batch_calls) == 1
+        assert getattr(claim_batch_calls[0], "subject_paths") == (
+            "subjects/sk.upd_prec_case/adv-004.json",
+        )
+        assert sorted(getattr(claim_batch_calls[0], "predicates")) == [
+            "sk.upd_prec_case.members",
+            "sk.upd_prec_case.note",
+            "sk.upd_prec_case.tags",
+        ]
+        assert scan_calls == []
+    finally:
+        cx._client.get_batch = orig_get_batch  # type: ignore[method-assign]  # noqa: SLF001
+        cx._client.read_claim_batch = orig_read_claims  # type: ignore[method-assign]  # noqa: SLF001
+        cx._client.query = orig_query  # type: ignore[method-assign]  # noqa: SLF001
+        cx._client.orient = orig_orient  # type: ignore[method-assign]  # noqa: SLF001
