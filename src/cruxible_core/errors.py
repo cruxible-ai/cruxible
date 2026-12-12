@@ -13,6 +13,7 @@ credential errors shared by the daemon, CLI and MCP boundaries.
     ├── CustomerCodeExecutionUnsupportedError (hosted profile refuses customer code)
     ├── HostedProfileUnknownError (unknown hosted server profile)
     ├── IsolatedExecutorDiscoveryError (advertised isolated executor failed to load)
+    ├── ProviderSecretResolverDiscoveryError (advertised secret resolver failed to load)
     ├── InstanceNotFoundError (instance registry lookup)
     ├── InstanceLocationRefusedError (registry row outside the daemon's state root)
     ├── RuntimeCredentialNotFoundError (server credential store lookup)
@@ -227,6 +228,46 @@ class IsolatedExecutorDiscoveryError(CoreError):
         )
         super().__init__(
             f"Isolated executor entry point {name!r} = {entry_point!r} in group {group!r}, "
+            f"advertised by {advertised}, could not be registered: {detail}; "
+            f"repair: {repair}, then start the daemon again."
+        )
+
+
+class ProviderSecretResolverDiscoveryError(CoreError):
+    """An advertised provider secret resolver could not be loaded or registered.
+
+    Fails CLOSED at daemon start and all-or-nothing so a broken resolver package
+    never leaves the daemon partially configured or silently falling back.
+    """
+
+    error_code = "provider_secret_resolver_discovery_failed"
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        entry_point: str,
+        distribution: str | None,
+        group: str,
+        detail: str,
+    ) -> None:
+        self.name = name
+        self.entry_point = entry_point
+        self.distribution = distribution
+        self.group = group
+        self.detail = detail
+        advertised = (
+            f"distribution {distribution!r}"
+            if distribution is not None
+            else "an unknown distribution"
+        )
+        repair = (
+            f"remove or repair {distribution!r}"
+            if distribution is not None
+            else "remove or repair the distribution that advertises it"
+        )
+        super().__init__(
+            f"Provider secret resolver entry point {name!r} = {entry_point!r} in group {group!r}, "
             f"advertised by {advertised}, could not be registered: {detail}; "
             f"repair: {repair}, then start the daemon again."
         )

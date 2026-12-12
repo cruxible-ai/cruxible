@@ -20,6 +20,7 @@ from cruxible_client.contracts.types import PrincipalKind, PrincipalRecord
 
 DAEMON_PRIVATE_KEY_FILE = "daemon_ed25519"
 DAEMON_PUBLIC_KEY_FILE = "daemon_ed25519.pub"
+DAEMON_STAGED_DIR = "staged"
 ALLOWED_SIGNERS_FILE = "allowed_signers"
 
 
@@ -350,14 +351,18 @@ def _generate_key_material(
     )
 
 
+def _allowed_signers_content(public_bytes: bytes) -> bytes:
+    public_fields = public_bytes.split()
+    if len(public_fields) < 2:
+        raise SigningKeyError("generated daemon public key is malformed")
+    return b"daemon " + b" ".join(public_fields[:2]) + b"\n"
+
+
 def generate_daemon_key(credentials_directory: Path) -> GeneratedKeyMaterial:
     """Generate the one instance-specific Git signing key in managed custody."""
 
     def _allowed_signers_entry(public_bytes: bytes) -> Sequence[tuple[str, bytes, int]]:
-        public_fields = public_bytes.split()
-        if len(public_fields) < 2:
-            raise SigningKeyError("generated daemon public key is malformed")
-        return ((ALLOWED_SIGNERS_FILE, b"daemon " + b" ".join(public_fields[:2]) + b"\n", 0o600),)
+        return ((ALLOWED_SIGNERS_FILE, _allowed_signers_content(public_bytes), 0o600),)
 
     return _generate_key_material(
         credentials_directory,
@@ -367,6 +372,235 @@ def generate_daemon_key(credentials_directory: Path) -> GeneratedKeyMaterial:
         public_filename=DAEMON_PUBLIC_KEY_FILE,
         extra_files=_allowed_signers_entry,
     )
+
+
+def _staged_daemon_filenames(public_key_hex: str) -> tuple[str, str]:
+    normalized = public_key_hex.strip().lower()
+    if len(normalized) != 64 or any(c not in "0123456789abcdef" for c in normalized):
+        raise SigningKeyError("staged daemon public key must be 32 bytes of lowercase hex")
+    return f"{normalized}.ed25519", f"{normalized}.ed25519.pub"
+
+
+def _atomic_replace_at(
+    dir_fd: int,
+    filename: str,
+    content: bytes,
+    mode: int,
+) -> None:
+    """Atomically write ``filename`` under ``dir_fd`` via temp file + fsync + replace."""
+
+    import secrets as _secrets
+
+    tmp_name = f".{filename}.tmp-{os.getpid()}-{_secrets.token_hex(8)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(tmp_name, flags, mode, dir_fd=dir_fd)
+    identity: tuple[int, int] | None = None
+    try:
+        try:
+            st = os.fstat(descriptor)
+            identity = (st.st_dev, st.st_ino)
+            os.fchmod(descriptor, mode)
+            view = memoryview(content)
+            while view:
+                written = os.write(descriptor, view)
+                view = view[written:]
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        _unlink_at(dir_fd, tmp_name, expected_identity=identity)
+        raise
+
+
+def stage_daemon_successor_key(credentials_directory: Path) -> GeneratedKeyMaterial:
+    """Generate and stage a fresh Ed25519 successor daemon key inside managed custody."""
+
+    staged_dir = credentials_directory / DAEMON_STAGED_DIR
+    with _open_secure_directory(credentials_directory, create=False) as creds_fd:
+        with _open_secure_directory(staged_dir, create=True) as dir_fd:
+            private_key = Ed25519PrivateKey.generate()
+            pub_hex = _public_key_hex(private_key)
+            priv_name, pub_name = _staged_daemon_filenames(pub_hex)
+            private_path = staged_dir / priv_name
+            public_path = staged_dir / pub_name
+            if _exists_or_symlink_at(dir_fd, priv_name) or _exists_or_symlink_at(dir_fd, pub_name):
+                raise SigningKeyError("refusing to overwrite existing staged daemon key material")
+            public_bytes = _serialize_public(private_key, "daemon")
+            created: list[tuple[str, tuple[int, int]]] = []
+            try:
+                priv_id = _exclusive_write(
+                    private_path, _serialize_private(private_key), 0o600, dir_fd=dir_fd
+                )
+                created.append((priv_name, priv_id))
+                pub_id = _exclusive_write(public_path, public_bytes, 0o644, dir_fd=dir_fd)
+                created.append((pub_name, pub_id))
+            except BaseException:
+                for filename, identity in reversed(created):
+                    _unlink_at(dir_fd, filename, expected_identity=identity)
+                raise
+            os.fsync(dir_fd)
+        os.fsync(creds_fd)
+    return GeneratedKeyMaterial(
+        principal=PrincipalRecord(
+            principal_id="daemon",
+            algorithm="ed25519-v1",
+            public_key=pub_hex,
+            kind="daemon",
+            status="active",
+        ),
+        private_key_path=private_path,
+        public_key_path=public_path,
+        created_file_identities=tuple((name, dev, ino) for name, (dev, ino) in created),
+    )
+
+
+def remove_staged_daemon_key(credentials_directory: Path, public_key_hex: str) -> None:
+    """Best-effort removal of one staged successor daemon key pair."""
+
+    staged_dir = credentials_directory / DAEMON_STAGED_DIR
+    if not staged_dir.exists() or staged_dir.is_symlink():
+        return
+    priv_name, pub_name = _staged_daemon_filenames(public_key_hex)
+    remove_client_principal_key_files(staged_dir, (priv_name, pub_name))
+
+
+def verify_staged_daemon_key(
+    credentials_directory: Path, public_key_hex: str
+) -> tuple[bytes, bytes]:
+    """Read and verify a staged successor daemon key pair matches ``public_key_hex``."""
+
+    staged_dir = credentials_directory / DAEMON_STAGED_DIR
+    priv_name, pub_name = _staged_daemon_filenames(public_key_hex)
+    missing = f"staged daemon successor key for {public_key_hex[:12]} is missing or invalid"
+    if not staged_dir.exists():
+        raise SigningKeyError(missing)
+    with _open_secure_directory(staged_dir, create=False) as dir_fd:
+        private_bytes = _read_regular_file_at(
+            dir_fd,
+            priv_name,
+            display_path=staged_dir / priv_name,
+            require_private_mode=True,
+            missing_message=missing,
+        )
+        public_bytes = _read_regular_file_at(
+            dir_fd,
+            pub_name,
+            display_path=staged_dir / pub_name,
+            require_private_mode=False,
+            missing_message=missing,
+        )
+    if public_key_hex_from_private_bytes(private_bytes) != public_key_hex:
+        raise SigningKeyError("staged daemon private key does not match its expected public key")
+    if raw_public_key_hex_from_openssh(public_bytes) != public_key_hex:
+        raise SigningKeyError("staged daemon public key does not match its expected public key")
+    return private_bytes, public_bytes
+
+
+def has_any_staged_daemon_keys(credentials_directory: Path) -> bool:
+    """Whether ``credentials/staged`` exists and contains any staged daemon key entries."""
+
+    staged_dir = credentials_directory / DAEMON_STAGED_DIR
+    try:
+        if staged_dir.is_symlink() or not staged_dir.is_dir():
+            return False
+        with os.scandir(staged_dir) as entries:
+            return any(True for _ in entries)
+    except OSError:
+        return False
+
+
+def has_staged_daemon_key(credentials_directory: Path, public_key_hex: str) -> bool:
+    """Whether a valid staged successor daemon key matching ``public_key_hex`` is present."""
+
+    try:
+        verify_staged_daemon_key(credentials_directory, public_key_hex)
+    except SigningKeyError:
+        return False
+    return True
+
+
+def daemon_private_public_key_hex(credentials_directory: Path) -> str:
+    """Return the raw Ed25519 public key hex derived from the active daemon private key."""
+
+    private_key_path = credentials_directory / DAEMON_PRIVATE_KEY_FILE
+    with _open_secure_directory(credentials_directory, create=False) as dir_fd:
+        private_bytes = _read_regular_file_at(
+            dir_fd,
+            DAEMON_PRIVATE_KEY_FILE,
+            display_path=private_key_path,
+            require_private_mode=True,
+            missing_message="managed daemon private key must be a regular file",
+        )
+    return public_key_hex_from_private_bytes(private_bytes)
+
+
+def validate_daemon_key_files(credentials_directory: Path) -> str:
+    """Validate managed daemon key files (nonsymlink, 0600 private, matching public key)."""
+
+    private_key_path = credentials_directory / DAEMON_PRIVATE_KEY_FILE
+    public_key_path = credentials_directory / DAEMON_PUBLIC_KEY_FILE
+    allowed_signers_path = credentials_directory / ALLOWED_SIGNERS_FILE
+    with _open_secure_directory(credentials_directory, create=False) as dir_fd:
+        private_bytes = _read_regular_file_at(
+            dir_fd,
+            DAEMON_PRIVATE_KEY_FILE,
+            display_path=private_key_path,
+            require_private_mode=True,
+            missing_message="managed daemon private key must be a regular file",
+        )
+        public_bytes = _read_regular_file_at(
+            dir_fd,
+            DAEMON_PUBLIC_KEY_FILE,
+            display_path=public_key_path,
+            require_private_mode=False,
+            missing_message="managed daemon public key must be a regular file",
+        )
+        allowed_bytes = _read_regular_file_at(
+            dir_fd,
+            ALLOWED_SIGNERS_FILE,
+            display_path=allowed_signers_path,
+            require_private_mode=False,
+            missing_message="managed allowed signers must be a regular file",
+        )
+    priv_pub_hex = public_key_hex_from_private_bytes(private_bytes)
+    pub_hex = raw_public_key_hex_from_openssh(public_bytes)
+    if priv_pub_hex != pub_hex:
+        raise SigningKeyError("daemon private key does not match daemon public key")
+    matches = [
+        b" ".join(fields[1:3])
+        for line in allowed_bytes.splitlines()
+        if len(fields := line.split()) >= 3 and fields[0] == b"daemon"
+    ]
+    if len(matches) != 1 or raw_public_key_hex_from_openssh(matches[0]) != pub_hex:
+        raise SigningKeyError("allowed signers does not match the managed daemon public key")
+    return pub_hex
+
+
+def promote_staged_daemon_key(credentials_directory: Path, expected_public_key_hex: str) -> None:
+    """Atomically promote a staged successor daemon key to active custody.
+
+    Idempotent: if active custody already holds ``expected_public_key_hex``,
+    any leftover staged copy for it is removed and the call returns cleanly.
+    """
+
+    try:
+        active_hex = validate_daemon_key_files(credentials_directory)
+    except SigningKeyError:
+        active_hex = ""
+    if active_hex == expected_public_key_hex:
+        remove_staged_daemon_key(credentials_directory, expected_public_key_hex)
+        return
+    private_bytes, public_bytes = verify_staged_daemon_key(
+        credentials_directory, expected_public_key_hex
+    )
+    allowed_bytes = _allowed_signers_content(public_bytes)
+    with _open_secure_directory(credentials_directory, create=False) as dir_fd:
+        _atomic_replace_at(dir_fd, DAEMON_PRIVATE_KEY_FILE, private_bytes, 0o600)
+        _atomic_replace_at(dir_fd, DAEMON_PUBLIC_KEY_FILE, public_bytes, 0o644)
+        _atomic_replace_at(dir_fd, ALLOWED_SIGNERS_FILE, allowed_bytes, 0o600)
+        os.fsync(dir_fd)
+    remove_staged_daemon_key(credentials_directory, expected_public_key_hex)
 
 
 def generate_client_principal_key(
@@ -591,16 +825,24 @@ __all__ = [
     "ALLOWED_SIGNERS_FILE",
     "DAEMON_PRIVATE_KEY_FILE",
     "DAEMON_PUBLIC_KEY_FILE",
+    "DAEMON_STAGED_DIR",
     "GeneratedKeyMaterial",
     "ClientPrincipalKeyTarget",
     "adopt_client_principal_key",
     "assert_outside_roots",
     "generate_client_principal_key",
     "generate_daemon_key",
+    "has_any_staged_daemon_keys",
+    "has_staged_daemon_key",
     "preview_client_principal",
+    "promote_staged_daemon_key",
     "public_key_hex_from_private_bytes",
     "public_key_hex_from_private_file",
     "raw_public_key_hex_from_openssh",
     "remove_client_principal_key_files",
+    "remove_staged_daemon_key",
+    "stage_daemon_successor_key",
     "validate_client_principal_key_target",
+    "validate_daemon_key_files",
+    "verify_staged_daemon_key",
 ]

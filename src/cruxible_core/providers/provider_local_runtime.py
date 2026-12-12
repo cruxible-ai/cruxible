@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import secrets as py_secrets
 import select
 import selectors
@@ -27,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol, cast
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from cruxible_client.contracts.canonical import (
     Sha256Value,
@@ -79,6 +80,50 @@ from cruxible_core.runtime.execution_policy import (
 )
 
 _READ_CHUNK = 65_536
+AllowedProviderBuildKey = tuple[str, str, str, str]
+
+
+def provider_build_identity_tuple(provider: object) -> AllowedProviderBuildKey | None:
+    """Return exact ``(package, version, wheel_sha256, lock_sha256)`` for a packaged Provider."""
+
+    if not isinstance(provider, ProviderV2):
+        return None
+    local_env = provider.runtime_artifact.local_env
+    if local_env is None:
+        return None
+    dist = provider.runtime_artifact.distribution
+    return (dist.name, dist.version, dist.sha256, local_env.lock_sha256)
+
+
+def require_provider_build_allowed_for_runtime(
+    provider: object,
+    allowed_provider_builds: frozenset[AllowedProviderBuildKey] | None,
+) -> None:
+    """Enforce daemon ``allowed_provider_builds`` fail-closed at admission and bind."""
+
+    if allowed_provider_builds is None:
+        return
+    key = provider_build_identity_tuple(provider)
+    if key is not None and key in allowed_provider_builds:
+        return
+    if key is None:
+        raise ProviderLocalRuntimeRefused(
+            "provider_build_not_allowed",
+            "provider build lacks exact distribution and lock identity required by "
+            "allowed_provider_builds",
+        )
+    package, version, wheel_sha256, lock_sha256 = key
+    raise ProviderLocalRuntimeRefused(
+        "provider_build_not_allowed",
+        f"provider build {package}=={version} (wheel {wheel_sha256[:19]}, "
+        f"lock {lock_sha256[:19]}) is not permitted by daemon allowed_provider_builds",
+        details={
+            "package": package,
+            "version": version,
+            "wheel_sha256": wheel_sha256,
+            "lock_sha256": lock_sha256,
+        },
+    )
 
 
 def _sha256(content: bytes) -> str:
@@ -2479,36 +2524,151 @@ class FileProviderSecretStore:
             os.close(root_fd)
 
 
-class ProviderSecretResolverRegistry:
-    def __init__(self, resolvers: tuple[ProviderSecretResolverProtocol, ...]) -> None:
-        self._resolvers = {resolver.resolver_kind: resolver for resolver in resolvers}
+_SECRET_RESOLVER_KIND_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
+_BUILTIN_SECRET_RESOLVER_ORDER: tuple[str, ...] = ("file", "environment")
+_BUILTIN_SECRET_RESOLVER_KINDS: frozenset[str] = frozenset(_BUILTIN_SECRET_RESOLVER_ORDER)
+_ALLOWED_PLUGGABLE_SECRET_REFUSAL_CODES: frozenset[str] = frozenset(
+    {
+        "secret_epoch_unavailable",
+        "secret_reference_invalid",
+        "secret_resolver_not_installed",
+        "secret_bundle_too_large",
+    }
+)
 
-    def resolve_binding(
+
+class ProviderSecretResolverRegistry:
+    def __init__(
         self,
+        resolvers: tuple[ProviderSecretResolverProtocol, ...],
+        *,
+        default_order: tuple[str, ...] | None = None,
+    ) -> None:
+        indexed: dict[str, ProviderSecretResolverProtocol] = {}
+        for resolver in resolvers:
+            kind = resolver.resolver_kind
+            if not isinstance(kind, str) or _SECRET_RESOLVER_KIND_RE.fullmatch(kind) is None:
+                raise ValueError(
+                    f"secret resolver_kind {kind!r} is not a canonical lowercase identifier"
+                )
+            if kind in indexed:
+                raise ValueError(f"duplicate provider secret resolver_kind {kind!r}")
+            indexed[kind] = resolver
+        self._resolvers = indexed
+        if default_order is not None:
+            if len(default_order) != len(set(default_order)):
+                raise ValueError("default_order secret resolver kinds must be unique")
+            for kind in default_order:
+                if not isinstance(kind, str) or _SECRET_RESOLVER_KIND_RE.fullmatch(kind) is None:
+                    raise ValueError(
+                        f"secret resolver_kind {kind!r} is not a canonical lowercase identifier"
+                    )
+            self._default_order: tuple[str, ...] | None = tuple(default_order)
+        else:
+            self._default_order = None
+
+    def _portable_order(self, *, secret_ref: str) -> tuple[str, ...]:
+        """Dispatch order for portable ``resolver_kind=None`` references.
+
+        When no explicit ``default_order`` is set, registered pluggable resolvers
+        run first (in registration order) ahead of built-in ``("file", "environment")``,
+        preserving the local default when no pluggable resolver is registered.
+        """
+
+        if self._default_order is not None:
+            for kind in self._default_order:
+                if kind not in self._resolvers:
+                    raise ProviderLocalRuntimeRefused(
+                        "secret_resolver_not_installed",
+                        f"secret resolver {kind!r} is not installed",
+                        details={"secret_ref": secret_ref, "resolver_kind": kind},
+                    )
+            return self._default_order
+        pluggable = tuple(
+            kind for kind in self._resolvers if kind not in _BUILTIN_SECRET_RESOLVER_ORDER
+        )
+        builtins = tuple(kind for kind in _BUILTIN_SECRET_RESOLVER_ORDER if kind in self._resolvers)
+        return pluggable + builtins
+
+    @staticmethod
+    def _sanitize_resolver_refusal(
+        exc: ProviderLocalRuntimeRefused,
+        *,
+        kind: str,
+        secret_ref: str | None = None,
+        epoch: str | None = None,
+    ) -> ProviderLocalRuntimeRefused:
+        """Pass built-in refusals intact; redact arbitrary pluggable refusal text/details."""
+
+        if kind in _BUILTIN_SECRET_RESOLVER_KINDS:
+            return exc
+        code = (
+            exc.code
+            if exc.code in _ALLOWED_PLUGGABLE_SECRET_REFUSAL_CODES
+            else "secret_epoch_unavailable"
+        )
+        details: dict[str, Any] = {"resolver_kind": kind}
+        if secret_ref is not None:
+            details["secret_ref"] = secret_ref
+        if epoch is not None:
+            details["epoch"] = epoch
+        subject = f" for {secret_ref}" if secret_ref is not None else ""
+        return ProviderLocalRuntimeRefused(
+            code,
+            f"secret custody refusal from {kind}{subject} ({code})",
+            details=details,
+        )
+
+    @classmethod
+    def _active_epoch(
+        cls,
+        resolver: ProviderSecretResolverProtocol,
         realm: str,
         name: str,
         *,
-        resolver_kind: Literal["file", "environment"] | None = None,
-        purpose: str = "",
-    ) -> ProviderSecretReference:
-        """Resolve logical ``(realm, name)`` to an active custody epoch without reading bytes."""
-
-        if resolver_kind is not None:
-            resolver = self._resolvers.get(resolver_kind)
-            if resolver is None:
-                raise ProviderLocalRuntimeRefused(
-                    "secret_resolver_not_installed",
-                    f"secret resolver {resolver_kind!r} is not installed",
-                    details={"secret_ref": f"{realm}/{name}", "resolver_kind": resolver_kind},
-                )
+        kind: str,
+    ) -> str | None:
+        secret_ref = f"{realm}/{name}"
+        try:
             active_fn = getattr(resolver, "active_epoch", None)
-            epoch = None if active_fn is None else active_fn(realm, name)
-            if epoch is None:
-                raise ProviderLocalRuntimeRefused(
-                    "secret_epoch_unavailable",
-                    f"secret {realm}/{name} has no active epoch in {resolver_kind} custody",
-                    details={"secret_ref": f"{realm}/{name}", "resolver_kind": resolver_kind},
-                )
+            if active_fn is None:
+                return None
+            epoch = active_fn(realm, name)
+        except ProviderLocalRuntimeRefused as exc:
+            if kind in _BUILTIN_SECRET_RESOLVER_KINDS:
+                raise
+            raise cls._sanitize_resolver_refusal(exc, kind=kind, secret_ref=secret_ref) from None
+        except Exception as exc:  # noqa: BLE001 - never leak foreign secret/token text
+            raise ProviderLocalRuntimeRefused(
+                "secret_epoch_unavailable",
+                f"secret {secret_ref} metadata lookup failed in {kind} "
+                f"custody ({type(exc).__name__})",
+                details={
+                    "secret_ref": secret_ref,
+                    "resolver_kind": kind,
+                },
+            ) from None
+        if epoch is not None and not isinstance(epoch, str):
+            raise ProviderLocalRuntimeRefused(
+                "secret_reference_invalid",
+                f"secret {secret_ref} returned a non-string epoch from {kind} custody",
+                details={
+                    "secret_ref": secret_ref,
+                    "resolver_kind": kind,
+                },
+            )
+        return epoch
+
+    @staticmethod
+    def _build_reference(
+        *,
+        realm: str,
+        name: str,
+        epoch: str,
+        purpose: str,
+        resolver_kind: str,
+    ) -> ProviderSecretReference:
+        try:
             return ProviderSecretReference(
                 realm=realm,
                 name=name,
@@ -2516,20 +2676,58 @@ class ProviderSecretResolverRegistry:
                 purpose=purpose,
                 resolver_kind=resolver_kind,
             )
-        order: tuple[Literal["file", "environment"], ...] = ("file", "environment")
-        installed = [kind for kind in order if kind in self._resolvers]
+        except ValidationError:
+            raise ProviderLocalRuntimeRefused(
+                "secret_reference_invalid",
+                f"secret {realm}/{name} returned an invalid epoch from {resolver_kind} custody",
+                details={"secret_ref": f"{realm}/{name}", "resolver_kind": resolver_kind},
+            ) from None
+
+    def resolve_binding(
+        self,
+        realm: str,
+        name: str,
+        *,
+        resolver_kind: str | None = None,
+        purpose: str = "",
+    ) -> ProviderSecretReference:
+        """Resolve logical ``(realm, name)`` to an active custody epoch without reading bytes."""
+
+        secret_ref = f"{realm}/{name}"
+        if resolver_kind is not None:
+            resolver = self._resolvers.get(resolver_kind)
+            if resolver is None:
+                raise ProviderLocalRuntimeRefused(
+                    "secret_resolver_not_installed",
+                    f"secret resolver {resolver_kind!r} is not installed",
+                    details={"secret_ref": secret_ref, "resolver_kind": resolver_kind},
+                )
+            epoch = self._active_epoch(resolver, realm, name, kind=resolver_kind)
+            if epoch is None:
+                raise ProviderLocalRuntimeRefused(
+                    "secret_epoch_unavailable",
+                    f"secret {secret_ref} has no active epoch in {resolver_kind} custody",
+                    details={"secret_ref": secret_ref, "resolver_kind": resolver_kind},
+                )
+            return self._build_reference(
+                realm=realm,
+                name=name,
+                epoch=epoch,
+                purpose=purpose,
+                resolver_kind=resolver_kind,
+            )
+        installed = self._portable_order(secret_ref=secret_ref)
         if not installed:
             raise ProviderLocalRuntimeRefused(
                 "secret_resolver_not_installed",
-                "no local secret resolver is installed",
-                details={"secret_ref": f"{realm}/{name}"},
+                "no secret resolver is installed",
+                details={"secret_ref": secret_ref},
             )
         for kind in installed:
             resolver = self._resolvers[kind]
-            active_fn = getattr(resolver, "active_epoch", None)
-            epoch = None if active_fn is None else active_fn(realm, name)
+            epoch = self._active_epoch(resolver, realm, name, kind=kind)
             if epoch is not None:
-                return ProviderSecretReference(
+                return self._build_reference(
                     realm=realm,
                     name=name,
                     epoch=epoch,
@@ -2538,9 +2736,9 @@ class ProviderSecretResolverRegistry:
                 )
         raise ProviderLocalRuntimeRefused(
             "secret_epoch_unavailable",
-            f"secret {realm}/{name} is not configured in local custody; "
-            f"run `cruxible secret set {realm}/{name}`",
-            details={"secret_ref": f"{realm}/{name}"},
+            f"secret {secret_ref} is not configured in local custody; "
+            f"run `cruxible secret set {secret_ref}`",
+            details={"secret_ref": secret_ref},
         )
 
     def build_plan(
@@ -2552,7 +2750,7 @@ class ProviderSecretResolverRegistry:
         if not slot_secrets:
             return ProviderSecretResolutionPlan()
         by_custody: dict[tuple[str, str], ProviderSecretReference] = {}
-        pinned_kinds: dict[tuple[str, str], Literal["file", "environment"] | None] = {}
+        pinned_kinds: dict[tuple[str, str], str | None] = {}
         slot_bindings: dict[str, str] = {}
         for secret_slot, line_ref in sorted(
             slot_secrets.items(), key=lambda item: item[0].encode("utf-8")
@@ -2615,13 +2813,71 @@ class ProviderSecretResolverRegistry:
         self.validate_plan(plan, check_availability=True)
         return plan
 
-    def validate_plan(
+    @classmethod
+    def _resolver_accepts(
+        cls,
+        resolver: ProviderSecretResolverProtocol,
+        reference: ProviderSecretReference,
+        *,
+        kind: str,
+    ) -> bool:
+        try:
+            accepts_fn = getattr(resolver, "accepts_reference", None)
+            if not callable(accepts_fn):
+                return True
+            return bool(accepts_fn(reference))
+        except ProviderLocalRuntimeRefused as exc:
+            if kind in _BUILTIN_SECRET_RESOLVER_KINDS:
+                raise
+            raise cls._sanitize_resolver_refusal(
+                exc, kind=kind, secret_ref=reference.ref, epoch=reference.epoch
+            ) from None
+        except Exception as exc:  # noqa: BLE001 - never leak foreign secret/token text
+            raise ProviderLocalRuntimeRefused(
+                "secret_epoch_unavailable",
+                f"secret {reference.ref} reference check failed in {kind} custody "
+                f"({type(exc).__name__})",
+                details={"secret_ref": reference.ref, "resolver_kind": kind},
+            ) from None
+
+    @classmethod
+    def _resolver_exists(
+        cls,
+        resolver: ProviderSecretResolverProtocol,
+        reference: ProviderSecretReference,
+        *,
+        kind: str,
+    ) -> bool | None:
+        try:
+            exists_fn = getattr(resolver, "exists", None)
+            if not callable(exists_fn):
+                return None
+            return bool(exists_fn(reference))
+        except ProviderLocalRuntimeRefused as exc:
+            if kind in _BUILTIN_SECRET_RESOLVER_KINDS:
+                raise
+            raise cls._sanitize_resolver_refusal(
+                exc, kind=kind, secret_ref=reference.ref, epoch=reference.epoch
+            ) from None
+        except Exception as exc:  # noqa: BLE001 - never leak foreign secret/token text
+            raise ProviderLocalRuntimeRefused(
+                "secret_epoch_unavailable",
+                f"secret {reference.ref} availability check failed in {kind} custody "
+                f"({type(exc).__name__})",
+                details={
+                    "secret_ref": reference.ref,
+                    "epoch": reference.epoch,
+                    "resolver_kind": kind,
+                },
+            ) from None
+
+    def _select_resolver_for_reference(
         self,
-        plan: ProviderSecretResolutionPlan,
+        reference: ProviderSecretReference,
         *,
         check_availability: bool = False,
-    ) -> None:
-        for reference in plan.references:
+    ) -> tuple[str, ProviderSecretResolverProtocol]:
+        if reference.resolver_kind is not None:
             resolver = self._resolvers.get(reference.resolver_kind)
             if resolver is None:
                 raise ProviderLocalRuntimeRefused(
@@ -2632,9 +2888,19 @@ class ProviderSecretResolverRegistry:
                         "resolver_kind": reference.resolver_kind,
                     },
                 )
+            if not self._resolver_accepts(resolver, reference, kind=reference.resolver_kind):
+                raise ProviderLocalRuntimeRefused(
+                    "secret_reference_invalid",
+                    f"secret resolver {reference.resolver_kind!r} refused reference "
+                    f"{reference.ref!r}",
+                    details={
+                        "secret_ref": reference.ref,
+                        "resolver_kind": reference.resolver_kind,
+                    },
+                )
             if check_availability:
-                exists_fn = getattr(resolver, "exists", None)
-                if exists_fn is not None and not exists_fn(reference):
+                exists = self._resolver_exists(resolver, reference, kind=reference.resolver_kind)
+                if exists is False:
                     raise ProviderLocalRuntimeRefused(
                         "secret_epoch_unavailable",
                         f"secret {reference.ref} epoch {reference.epoch!r} is unavailable in "
@@ -2645,13 +2911,127 @@ class ProviderSecretResolverRegistry:
                             "resolver_kind": reference.resolver_kind,
                         },
                     )
+            return reference.resolver_kind, resolver
+
+        order = self._portable_order(secret_ref=reference.ref)
+        if not order:
+            raise ProviderLocalRuntimeRefused(
+                "secret_resolver_not_installed",
+                "no secret resolver is installed",
+                details={"secret_ref": reference.ref},
+            )
+        for kind in order:
+            resolver = self._resolvers[kind]
+            if not self._resolver_accepts(resolver, reference, kind=kind):
+                continue
+            bound_ref = reference.model_copy(update={"resolver_kind": kind})
+            exists = self._resolver_exists(resolver, bound_ref, kind=kind)
+            if exists is not None:
+                if exists:
+                    return kind, resolver
+                continue
+            return kind, resolver
+        raise ProviderLocalRuntimeRefused(
+            "secret_epoch_unavailable",
+            f"secret {reference.ref} epoch {reference.epoch!r} is unavailable in installed custody",
+            details={"secret_ref": reference.ref, "epoch": reference.epoch},
+        )
+
+    def validate_plan(
+        self,
+        plan: ProviderSecretResolutionPlan,
+        *,
+        check_availability: bool = False,
+    ) -> None:
+        for reference in plan.references:
+            self._select_resolver_for_reference(
+                reference,
+                check_availability=check_availability,
+            )
 
     def resolve(self, plan: ProviderSecretResolutionPlan) -> dict[str, str]:
-        self.validate_plan(plan)
-        result = {
-            reference.ref: self._resolvers[reference.resolver_kind].resolve(reference)
-            for reference in plan.references
-        }
+        grouped: dict[
+            str, tuple[ProviderSecretResolverProtocol, list[ProviderSecretReference]]
+        ] = {}
+        for reference in plan.references:
+            kind, resolver = self._select_resolver_for_reference(reference)
+            if kind not in grouped:
+                grouped[kind] = (resolver, [])
+            grouped[kind][1].append(reference)
+
+        result: dict[str, str] = {}
+        for kind, (resolver, refs) in grouped.items():
+            has_resolve_many = False
+            materialized_batch: dict[Any, Any] | None = None
+            try:
+                resolve_many_fn = getattr(resolver, "resolve_many", None)
+                if callable(resolve_many_fn):
+                    has_resolve_many = True
+                    raw_batch = resolve_many_fn(tuple(refs))
+                    if isinstance(raw_batch, Mapping):
+                        materialized_batch = dict(raw_batch.items())
+            except ProviderLocalRuntimeRefused as exc:
+                if kind in _BUILTIN_SECRET_RESOLVER_KINDS:
+                    raise
+                raise self._sanitize_resolver_refusal(exc, kind=kind) from None
+            except Exception as exc:  # noqa: BLE001 - never leak secret values
+                raise ProviderLocalRuntimeRefused(
+                    "secret_epoch_unavailable",
+                    f"secret resolution failed in {kind} custody ({type(exc).__name__})",
+                    details={"resolver_kind": kind},
+                ) from None
+            if has_resolve_many:
+                expected_keys = {ref.ref for ref in refs}
+                if (
+                    materialized_batch is None
+                    or set(materialized_batch.keys()) != expected_keys
+                    or any(not isinstance(value, str) for value in materialized_batch.values())
+                ):
+                    raise ProviderLocalRuntimeRefused(
+                        "secret_epoch_unavailable",
+                        f"secret resolver {kind!r} returned an invalid batch result",
+                        details={"resolver_kind": kind},
+                    )
+                for ref in refs:
+                    result[ref.ref] = materialized_batch[ref.ref]
+                continue
+
+            for reference in refs:
+                call_ref = (
+                    reference
+                    if reference.resolver_kind is not None
+                    else reference.model_copy(update={"resolver_kind": kind})
+                )
+                try:
+                    value = resolver.resolve(call_ref)
+                except ProviderLocalRuntimeRefused as exc:
+                    if kind in _BUILTIN_SECRET_RESOLVER_KINDS:
+                        raise
+                    raise self._sanitize_resolver_refusal(
+                        exc,
+                        kind=kind,
+                        secret_ref=reference.ref,
+                        epoch=reference.epoch,
+                    ) from None
+                except Exception as exc:  # noqa: BLE001 - never leak secret values
+                    raise ProviderLocalRuntimeRefused(
+                        "secret_epoch_unavailable",
+                        f"secret {reference.ref} could not be resolved by {kind} custody "
+                        f"({type(exc).__name__})",
+                        details={
+                            "secret_ref": reference.ref,
+                            "epoch": reference.epoch,
+                            "resolver_kind": kind,
+                        },
+                    ) from None
+                if not isinstance(value, str):
+                    raise ProviderLocalRuntimeRefused(
+                        "secret_epoch_unavailable",
+                        f"secret resolver {kind!r} returned a non-string value",
+                        details={"secret_ref": reference.ref, "resolver_kind": kind},
+                    )
+                result[reference.ref] = value
+
         delivered = (
             {slot: result[custody_ref] for slot, custody_ref in plan.slot_bindings.items()}
             if plan.slot_bindings
@@ -2677,12 +3057,14 @@ class ProviderLocalRuntimeInvoker:
         secret_resolvers: ProviderSecretResolverRegistry,
         process_leases: ProviderProcessLeaseStore,
         driver: LocalProviderExecutionDriver | None = None,
+        allowed_provider_builds: frozenset[AllowedProviderBuildKey] | None = None,
     ) -> None:
         self._deployments = dict(deployments_by_digest)
         self._accepted_providers = dict(accepted_providers_by_digest)
         self._secret_resolvers = secret_resolvers
         self._process_leases = process_leases
         self._driver = driver or LocalProviderExecutionDriver()
+        self._allowed_provider_builds = allowed_provider_builds
 
     def bind_provider(
         self,
@@ -2715,6 +3097,7 @@ class ProviderLocalRuntimeInvoker:
             occurrence.operation,
             occurrence.implementation_digest,
             deployment,
+            allowed_provider_builds=self._allowed_provider_builds,
         )
         if bound.binding != occurrence.local_execution:
             raise ProviderLocalRuntimeRefused(
@@ -2857,12 +3240,17 @@ class LocalProviderExecutionDriver:
         operation: DeclaredOperation,
         implementation_digest: str,
         deployment: LocalProviderDeploymentV1,
+        *,
+        allowed_provider_builds: frozenset[AllowedProviderBuildKey] | None = None,
     ) -> BoundLocalProviderV1:
         provider = accepted_provider.provider
         if not isinstance(provider, ProviderV2):
+            if allowed_provider_builds is not None:
+                require_provider_build_allowed_for_runtime(provider, allowed_provider_builds)
             raise ProviderLocalRuntimeRefused(
                 "unaccepted_provider", "local execution requires an accepted Provider v2"
             )
+        require_provider_build_allowed_for_runtime(provider, allowed_provider_builds)
         if provider.runtime_artifact.status != "accepted":
             raise ProviderLocalRuntimeRefused(
                 "acceptance_divergence", "Provider runtime artifact is not accepted"
@@ -4012,6 +4400,7 @@ finally:
 
 
 __all__ = [
+    "AllowedProviderBuildKey",
     "BoundLocalProviderV1",
     "EnvironmentProviderSecretResolver",
     "FileProviderSecretStore",
@@ -4024,6 +4413,8 @@ __all__ = [
     "ProviderMaterializationSealV2",
     "ProviderSecretResolverRegistry",
     "ProviderSpawnDeadline",
+    "provider_build_identity_tuple",
     "provider_environment_secret_key",
+    "require_provider_build_allowed_for_runtime",
     "translate_provider_budget",
 ]

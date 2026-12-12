@@ -17,6 +17,7 @@ from cruxible_client.contracts.attestations import (
     ApprovalStatement,
     approval_digest,
     approval_statement_bytes,
+    parse_approval_attestation,
 )
 from cruxible_client.contracts.candidates import (
     CandidateMemberLawEvidence,
@@ -31,6 +32,7 @@ from cruxible_client.contracts.errors import (
 )
 from cruxible_client.contracts.repair_spelling import render_repair
 from cruxible_client.contracts.types import PrincipalRecord
+from cruxible_client.contracts.webauthn import verify_webauthn_es256_assertion
 
 if TYPE_CHECKING:
     from cruxible_client.authoring.sdk import Cruxible
@@ -295,12 +297,34 @@ def approve_reviewed(
     # Capture immutable expectations before invoking arbitrary caller-owned code.
     signed = signer.sign(statement)
     try:
-        attestation = ApprovalAttestation.model_validate(signed.model_dump(mode="json"))
+        attestation = parse_approval_attestation(signed.model_dump(mode="json"))
         if approval_statement_bytes(attestation.statement) != expected:
             raise ApprovalReviewMismatch("Signer returned a different approval statement")
-        Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key)).verify(
-            bytes.fromhex(attestation.sig), expected
-        )
+        if isinstance(attestation, ApprovalAttestation):
+            if principal.algorithm != "ed25519-v1":
+                raise ApprovalReviewMismatch("Signer returned a v1 envelope for a non-Ed25519 key")
+            Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key)).verify(
+                bytes.fromhex(attestation.sig), expected
+            )
+        else:
+            if attestation.algorithm != principal.algorithm:
+                raise ApprovalReviewMismatch("Signer returned an envelope for another algorithm")
+            if attestation.algorithm == "ed25519-v1":
+                Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key)).verify(
+                    bytes.fromhex(attestation.signature), expected
+                )
+            elif attestation.algorithm == "webauthn-es256-v1":
+                if principal.webauthn is None or attestation.webauthn is None:
+                    raise ApprovalReviewMismatch("WebAuthn approval is missing credential metadata")
+                verify_webauthn_es256_assertion(
+                    statement_bytes=expected,
+                    signature_b64url=attestation.signature,
+                    evidence=attestation.webauthn,
+                    public_key_hex=principal.public_key,
+                    binding=principal.webauthn,
+                )
+            else:
+                raise ApprovalReviewMismatch("Signer returned an unsupported approval algorithm")
     except (ValueError, InvalidSignature, AttributeError) as exc:
         raise ApprovalReviewMismatch("Signer returned an invalid or substituted approval") from exc
     expected_digest = approval_digest(attestation).tagged

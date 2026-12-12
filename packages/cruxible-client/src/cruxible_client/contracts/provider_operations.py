@@ -145,9 +145,10 @@ def validate_slot_name(value: str) -> str:
 
 
 _SECRET_SLOT_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_SECRET_RESOLVER_KIND_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 _MAX_BINDING_SECRETS = 16
 
-LineSecretResolverKind = Literal["file", "environment"]
+LineSecretResolverKind = str
 
 
 class LineSecretRef(_Strict):
@@ -178,6 +179,15 @@ class LineSecretRef(_Strict):
             raise ValueError("secret reference components must be plain nonempty names")
         if unicodedata.normalize("NFC", value) != value:
             raise ValueError("secret reference components must be Unicode NFC-normalized")
+        return value
+
+    @field_validator("resolver_kind")
+    @classmethod
+    def _resolver_kind(cls, value: str | None) -> str | None:
+        if value is not None and _SECRET_RESOLVER_KIND_RE.fullmatch(value) is None:
+            raise ValueError(
+                f"secret resolver_kind {value!r} is not a canonical lowercase identifier"
+            )
         return value
 
     @property

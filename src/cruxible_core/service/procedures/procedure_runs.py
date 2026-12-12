@@ -2485,7 +2485,11 @@ def _provider_admission_terminal(
             retryable=True,
             repair=served_repair_for_refusal(op_code),
         )
-    if exc.code in {"secret_bundle_too_large", "secret_reference_invalid"}:
+    if exc.code in {
+        "secret_bundle_too_large",
+        "secret_reference_invalid",
+        "provider_build_not_allowed",
+    }:
         refusal_code = cast(ProcedureNodeRefusalCode, exc.code)
         return "node_refused", ProcedureNodeRefusal(
             code=refusal_code,

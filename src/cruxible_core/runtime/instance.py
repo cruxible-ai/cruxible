@@ -7,7 +7,6 @@ import json
 import os
 import secrets
 import shutil
-import stat
 import threading
 import time
 from collections import OrderedDict
@@ -45,6 +44,7 @@ from cruxible_client.contracts.errors import (
     BootstrapError,
     CasError,
     FormatError,
+    GitError,
     InstanceDecommissioned,
     PrincipalIntegrityError,
     ProjectionIntegrityError,
@@ -117,10 +117,16 @@ from cruxible_core.exhaust.producer_receipts import (
 from cruxible_core.governance.keys import (
     ALLOWED_SIGNERS_FILE,
     DAEMON_PRIVATE_KEY_FILE,
-    DAEMON_PUBLIC_KEY_FILE,
+    GeneratedKeyMaterial,
+    daemon_private_public_key_hex,
     generate_daemon_key,
-    public_key_hex_from_private_file,
-    raw_public_key_hex_from_openssh,
+    has_any_staged_daemon_keys,
+    has_staged_daemon_key,
+    promote_staged_daemon_key,
+    remove_staged_daemon_key,
+    stage_daemon_successor_key,
+    validate_daemon_key_files,
+    verify_staged_daemon_key,
 )
 from cruxible_core.indexes.evaluated_state import EvaluationProofs, derive_indexed_state
 from cruxible_core.indexes.history.history_index import (
@@ -1436,25 +1442,7 @@ class PlaybillInstance:
 
         paths = cls._validated_paths(managed_root, descriptor.storage)
         private_key_path = paths["credentials"] / DAEMON_PRIVATE_KEY_FILE
-        public_key_path = paths["credentials"] / DAEMON_PUBLIC_KEY_FILE
         allowed_signers_path = paths["credentials"] / ALLOWED_SIGNERS_FILE
-        for name, path in (
-            ("daemon private key", private_key_path),
-            ("daemon public key", public_key_path),
-            ("allowed signers", allowed_signers_path),
-        ):
-            if path.is_symlink() or not path.is_file():
-                raise SigningKeyError(f"managed {name} must be a regular file")
-        if public_key_hex_from_private_file(private_key_path) != trust_root.daemon_public_key:
-            raise SigningKeyError("daemon private key does not match the trust root")
-        if (
-            raw_public_key_hex_from_openssh(public_key_path.read_bytes())
-            != trust_root.daemon_public_key
-        ):
-            raise SigningKeyError("daemon public key does not match the trust root")
-        private_mode = stat.S_IMODE(private_key_path.stat().st_mode)
-        if private_mode & 0o077:
-            raise SigningKeyError("daemon private key permissions expose group/world access")
 
         ledger = GitLedger(
             paths["ledger"],
@@ -1499,6 +1487,44 @@ class PlaybillInstance:
             query_facts_builder=cls._accepted_query_facts,
             checkpoint_directory=cls._checkpoint_directory(managed_root),
         )
+        head_daemon = recovered.head.principals.require_active("daemon")
+        try:
+            on_disk_daemon_key: str | None = validate_daemon_key_files(paths["credentials"])
+        except SigningKeyError:
+            on_disk_daemon_key = None
+        if on_disk_daemon_key == head_daemon.public_key:
+            if not is_previewing():
+                remove_staged_daemon_key(paths["credentials"], head_daemon.public_key)
+        elif has_staged_daemon_key(paths["credentials"], head_daemon.public_key):
+            # Crash recovery: ledger advanced to a rotated daemon key before or
+            # midway through custody promotion. Confine the historical daemon key
+            # walk strictly to this recovery branch, verifying the existing private
+            # key belongs to a governed historical or head daemon key before
+            # completing atomic promotion.
+            historical_daemon_keys = {
+                gen.principals.require_active("daemon").public_key for gen in recovered.history
+            }
+            priv_pub_hex = daemon_private_public_key_hex(paths["credentials"])
+            if priv_pub_hex not in historical_daemon_keys | {head_daemon.public_key}:
+                raise SigningKeyError(
+                    "daemon private key does not match any governed daemon principal"
+                )
+            if not is_previewing():
+                promote_staged_daemon_key(paths["credentials"], head_daemon.public_key)
+        elif on_disk_daemon_key is not None:
+            raise SigningKeyError("daemon private key does not match the active daemon principal")
+        else:
+            try:
+                allowed_daemon_key = ledger.allowed_signer_public_key_hex("daemon")
+            except (GitError, SigningKeyError, OSError) as exc:
+                raise BootstrapError("allowed daemon signer is missing or invalid") from exc
+            if allowed_daemon_key != head_daemon.public_key:
+                raise BootstrapError("allowed daemon signer differs from active daemon key")
+            active_daemon_key = validate_daemon_key_files(paths["credentials"])
+            if active_daemon_key != head_daemon.public_key:
+                raise SigningKeyError(
+                    "daemon private key does not match the active daemon principal"
+                )
         recovered = _ensure_mvcc_projection(paths["projections"], recovered)
         instance = cls(
             managed_root,
@@ -2889,22 +2915,35 @@ class PlaybillInstance:
                 return False
             with evidence.index.read(evidence) as connection:
                 rows = connection.execute(
-                    "SELECT withdrawal_path, accepted_sequence, admission_path "
+                    "SELECT proposal_id, withdrawal_path, accepted_sequence, admission_path "
                     "FROM proposals WHERE candidate_digest=?",
                     (candidate_digest,),
                 ).fetchall()
-            if not rows or any(row[1] is not None or row[0] is None for row in rows):
+            if not rows or any(row[2] is not None or row[1] is None for row in rows):
                 return False
+            closed_ids = tuple(str(row[0]) for row in rows)
+            first_candidate_commit_oid: str | None = None
             for row in rows:
-                admission_rel = row[2]
+                admission_rel = row[3]
                 if admission_rel is None:
                     continue
                 try:
                     raw_admission = (evidence.root / str(admission_rel)).read_bytes()
-                    if json.loads(raw_admission).get("procedure_operation") is not None:
+                    parsed_admission = json.loads(raw_admission)
+                    if parsed_admission.get("procedure_operation") is not None:
                         return False
+                    if first_candidate_commit_oid is None:
+                        commit_oid = parsed_admission.get("candidate_commit_oid")
+                        if isinstance(commit_oid, str):
+                            first_candidate_commit_oid = commit_oid
                 except (OSError, ValueError, TypeError):
                     return False
+            staged_daemon_key_to_discard = self._staged_daemon_key_for_closing_candidate(
+                evidence,
+                candidate_digest=candidate_digest,
+                closed_proposal_ids=closed_ids,
+                candidate_commit_oid=first_candidate_commit_oid,
+            )
             summary = evidence.read_candidate_review_summary_if_present(candidate_digest)
             if summary is None:
                 return False
@@ -2915,7 +2954,56 @@ class PlaybillInstance:
                 parent_semantic_root=summary.parent_semantic_root,
             )
             candidate_removed, _approvals_removed = evidence.retire_settled_candidate(locator)
+            if staged_daemon_key_to_discard is not None:
+                self.discard_staged_daemon_key(staged_daemon_key_to_discard)
         return candidate_removed
+
+    def _staged_daemon_key_for_closing_candidate(
+        self,
+        evidence: ProposalEvidenceStore,
+        *,
+        candidate_digest: str,
+        closed_proposal_ids: Sequence[str],
+        candidate_commit_oid: str | None,
+    ) -> str | None:
+        """Return the staged daemon key to discard when a daemon-rotation candidate closes."""
+
+        if candidate_commit_oid is None or evidence.index is None:
+            return None
+        paths = self._validated_paths(self.root, self.descriptor.storage)
+        if not has_any_staged_daemon_keys(paths["credentials"]):
+            return None
+        try:
+            candidate = evidence.read_candidate(candidate_digest)
+        except (OSError, ValueError, FormatError, ProposalIntegrityError):
+            return None
+        if candidate.candidate.scope != ("principals/daemon.json",):
+            return None
+        if closed_proposal_ids:
+            placeholders = ",".join("?" for _ in closed_proposal_ids)
+            with evidence.index.read(evidence) as connection:
+                readmitted = connection.execute(
+                    f"SELECT 1 FROM proposal_readmissions "
+                    f"WHERE source_proposal_id IN ({placeholders}) LIMIT 1",
+                    tuple(closed_proposal_ids),
+                ).fetchone()
+            if readmitted is not None:
+                return None
+        try:
+            raw_daemon = self._ledger.blobs_at(
+                candidate_commit_oid, ("principals/daemon.json",)
+            ).get("principals/daemon.json")
+            if raw_daemon is None:
+                return None
+            proposed_daemon = parse_principal_record(raw_daemon, path="principals/daemon.json")
+        except (GitError, PrincipalIntegrityError, ValueError):
+            return None
+        if proposed_daemon.principal_id != "daemon":
+            return None
+        head_daemon = self._recovered.head.principals.require_active("daemon")
+        if proposed_daemon.public_key == head_daemon.public_key:
+            return None
+        return proposed_daemon.public_key
 
     def refusal_index(self) -> RefusalIndex:
         """The derived index of earlier refusals (retired Claims, rejected proposals).
@@ -3952,7 +4040,32 @@ class PlaybillInstance:
             checkpoint_directory=self._checkpoint_directory(self.root),
         )
         self._recovered = _ensure_mvcc_projection(paths["projections"], self._recovered)
+        head_daemon = self._recovered.head.principals.require_active("daemon")
+        if not is_previewing() and has_staged_daemon_key(
+            paths["credentials"], head_daemon.public_key
+        ):
+            promote_staged_daemon_key(paths["credentials"], head_daemon.public_key)
         return self.accepted_coordinate()
+
+    def stage_daemon_key(self) -> GeneratedKeyMaterial:
+        """Generate and stage a fresh successor Ed25519 key in managed daemon custody."""
+
+        self.require_writable()
+        refuse_write_while_previewing("daemon key staging")
+        paths = self._validated_paths(self.root, self.descriptor.storage)
+        return stage_daemon_successor_key(paths["credentials"])
+
+    def discard_staged_daemon_key(self, public_key_hex: str) -> None:
+        """Remove a staged successor daemon key after a refused or abandoned proposal."""
+
+        paths = self._validated_paths(self.root, self.descriptor.storage)
+        remove_staged_daemon_key(paths["credentials"], public_key_hex)
+
+    def require_staged_daemon_key(self, public_key_hex: str) -> None:
+        """Refuse daemon key rotation unless the daemon holds the staged private key."""
+
+        paths = self._validated_paths(self.root, self.descriptor.storage)
+        verify_staged_daemon_key(paths["credentials"], public_key_hex)
 
     def _resolve_glob_manifest_entries(self, run_id: str, receipt_digest: str) -> str | None:
         """Resolve a batched ``workspace.files`` glob Capture's manifest entries CAS digest."""
@@ -4098,6 +4211,14 @@ class PlaybillInstance:
         """
         with self._state_lock, self._ledger.generation_attempt():
             previous = self._recovered
+            if "principals/daemon.json" in candidate.candidate.scope:
+                raw_daemon = candidate_tree.get("principals/daemon.json")
+                if raw_daemon is None:
+                    raise SettlementIntegrityError(
+                        "daemon rotation candidate is missing principals/daemon.json"
+                    )
+                proposed_daemon = parse_principal_record(raw_daemon, path="principals/daemon.json")
+                self.require_staged_daemon_key(proposed_daemon.public_key)
             if commit_guard is not None and previous.coordinate == base:
                 with commit_guard(base):
                     pass
@@ -4192,6 +4313,13 @@ class PlaybillInstance:
                     projection=installed_projection,
                 )
                 self._recovered = advanced
+                previous_daemon = previous.head.principals.require_active("daemon")
+                successor_daemon = successor.principals.require_active("daemon")
+                if successor_daemon.public_key != previous_daemon.public_key:
+                    cred_paths = self._validated_paths(self.root, self.descriptor.storage)
+                    promote_staged_daemon_key(
+                        cred_paths["credentials"], successor_daemon.public_key
+                    )
                 # Only the winning, verified publication owns these roots.
                 # An adoption changes interpretation and deliberately stays cold.
                 self._accepted_evaluation_proofs = (

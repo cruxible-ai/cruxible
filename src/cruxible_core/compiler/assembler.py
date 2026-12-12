@@ -10,10 +10,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol, TypeVar
 
 from cruxible_client.contracts.errors import (
+    PrincipalIntegrityError,
     ProjectionCoordinateError,
     ProjectionIntegrityError,
     ProjectionPublicationError,
 )
+from cruxible_client.contracts.principals import parse_principal_record
 from cruxible_core.compiler.compiler import require_installed_compiler
 from cruxible_core.compiler.projection_artifacts import ParsedProjectionTree, parse_projection_tree
 from cruxible_core.compiler.projection_tree import read_registered_tree
@@ -250,9 +252,37 @@ class ProjectionAssembler:
                 raise ProjectionCoordinateError(
                     "candidate generation parent differs from its verified base"
                 )
-        if not self._repository.verify_commit(request.git_oid):
+        if not self._verify_generation_commit(request.git_oid):
             raise ProjectionCoordinateError("requested generation commit signature does not verify")
         return staging
+
+    def _verify_generation_commit(self, oid: str) -> bool:
+        """Verify ``oid`` against the exact daemon key active in its parent generation."""
+
+        verify_with_key = getattr(self._repository, "verify_commit_with_public_key", None)
+        blobs_at = getattr(self._repository, "blobs_at", None)
+        if callable(verify_with_key) and callable(blobs_at):
+            parent_oid = self._repository.parent_of(oid)
+            signer_tree_oid = parent_oid if parent_oid is not None else oid
+            raw = blobs_at(signer_tree_oid, ("principals/daemon.json",)).get(
+                "principals/daemon.json"
+            )
+            if raw is None:
+                return False
+            try:
+                daemon = parse_principal_record(raw, path="principals/daemon.json")
+            except PrincipalIntegrityError:
+                return False
+            if daemon.kind != "daemon" or daemon.status != "active":
+                return False
+            return bool(
+                verify_with_key(
+                    oid,
+                    principal_id="daemon",
+                    public_key_hex=daemon.public_key,
+                )
+            )
+        return self._repository.verify_commit(oid)
 
     def assemble(
         self,

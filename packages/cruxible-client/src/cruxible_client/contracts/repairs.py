@@ -165,8 +165,8 @@ DECLARED_HAND_EDIT_CHANGES: Mapping[str, str] = {
         "<realm>/<name>`, or provide the environment secret key before retrying."
     ),
     "secret_resolver_not_installed": (
-        "Bind the secret slot to an installed local custody resolver ('file' or 'environment') "
-        "or leave resolver_kind unset."
+        "Bind the secret slot to an installed secret resolver ('file', 'environment', "
+        "or a registered runtime resolver) or leave resolver_kind unset."
     ),
     "secret_reference_invalid": (
         "Bind each secret slot to a valid '<realm>/<name>' custody reference without "
@@ -174,6 +174,11 @@ DECLARED_HAND_EDIT_CHANGES: Mapping[str, str] = {
     ),
     "secret_bundle_too_large": (
         "Reduce the size or number of credentials bound to this Provider invocation."
+    ),
+    "provider_build_not_allowed": (
+        "Add the exact {package, version, wheel_sha256, lock_sha256} entry to "
+        "allowed_provider_builds in daemon/provider-runtime.json, or move the Line "
+        "to an allowlisted provider build."
     ),
     "state_tap_refused": "restore_the_accepted_state_query_backend",
     "read_ceiling_exceeded": "raise_the_procedure_max_read_rows_or_narrow_the_query",

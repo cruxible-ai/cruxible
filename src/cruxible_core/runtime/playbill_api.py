@@ -22,7 +22,7 @@ from cruxible_client.contracts.attestation_evidence import (
     ClaimAttestationEvidenceRequest,
     ClaimAttestationEvidenceResult,
 )
-from cruxible_client.contracts.attestations import ApprovalAttestation
+from cruxible_client.contracts.attestations import AnyApprovalAttestation
 from cruxible_client.contracts.authoring.inputs import AuthoringInput
 from cruxible_client.contracts.authoring.models import (
     AuthoringExpectation,
@@ -159,6 +159,7 @@ from cruxible_core.governance.actor_context import GovernedActorContext
 from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProjectionCoordinate
 from cruxible_core.ledger.ledger_mirror import LedgerMirrorStateV1
 from cruxible_core.proposals.proposals import AuthenticatedActor
+from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
 from cruxible_core.runtime.execution_policy import (
     enforce_customer_code_execution_supported,
 )
@@ -189,6 +190,7 @@ from cruxible_core.service.authoring.documents import (
 )
 from cruxible_core.service.authoring.documents import (
     service_activate_playbill_proposal,
+    service_propose_daemon_key_rotation,
     service_propose_playbill_document,
     service_propose_playbill_principal_change,
     service_store_playbill_body,
@@ -976,6 +978,17 @@ def playbill_kit_status(instance_id: str, kit_id: str | None = None) -> KitStatu
 
 def playbill_kit_add(instance_id: str, request: KitAddRequest) -> KitChangeResult:
     check_permission("cruxible_kit_add", instance_id=instance_id)
+    manager = get_playbill_manager()
+    operator = manager.provider_runtime_operator()
+    try:
+        allowed_provider_builds = (
+            operator.require_operational_config().allowed_provider_build_keys()
+        )
+    except ProviderLocalRuntimeRefused:
+        from cruxible_core.service.procedures.provider_installation import _refuse_unavailable_lane
+
+        _refuse_unavailable_lane(operator)
+        raise
 
     def install(
         request: ProviderInstallRequest, *, expected_build: ExpectedProviderBuild | None = None
@@ -984,10 +997,9 @@ def playbill_kit_add(instance_id: str, request: KitAddRequest) -> KitChangeResul
         # hosted-execution gate as provider install.
         check_permission("cruxible_provider_install", instance_id=instance_id)
         enforce_customer_code_execution_supported()
-        manager = get_playbill_manager()
         return service_install_provider(
             manager.get(instance_id),
-            operator=manager.provider_runtime_operator(),
+            operator=operator,
             request=request,
             actor_id=_attributed_actor_id(instance_id),
             timestamp=canonical_candidate_timestamp(utc_now()),
@@ -998,12 +1010,13 @@ def playbill_kit_add(instance_id: str, request: KitAddRequest) -> KitChangeResul
         return _proposal_validation_boundary(
             "kit add",
             lambda: service_add_kit(
-                get_playbill_manager().get(instance_id),
+                manager.get(instance_id),
                 request,
                 actor_id=_attributed_actor_id(instance_id),
                 timestamp=canonical_candidate_timestamp(utc_now()),
                 install_provider=install,
                 may_activate=_permits("cruxible_proposal_activate", instance_id=instance_id),
+                allowed_provider_builds=allowed_provider_builds,
             ),
         )
 
@@ -1373,6 +1386,31 @@ def playbill_propose_principal_change(
         return contracts.ProposalInspection.model_validate(result.model_dump(mode="json"))
 
 
+def playbill_propose_daemon_key_rotation(
+    instance_id: str,
+    *,
+    proposal_name: str,
+    base: AcceptedCoordinate | None = None,
+    dry_run: bool | None = None,
+    at: str | None = None,
+) -> contracts.ProposalInspection:
+    check_permission("cruxible_principal_change", instance_id=instance_id)
+    with change_entry(dry_run, "direct"):
+        result = _proposal_validation_boundary(
+            "principal",
+            lambda: service_propose_daemon_key_rotation(
+                get_playbill_manager().get(instance_id),
+                actor_id=_attributed_actor_id(instance_id),
+                proposal_name=proposal_name,
+                timestamp=canonical_candidate_timestamp(utc_now()),
+                base=base,
+                dry_run=dry_run,
+                at=at,
+            ),
+        )
+        return contracts.ProposalInspection.model_validate(result.model_dump(mode="json"))
+
+
 def playbill_list_proposals(
     instance_id: str,
     *,
@@ -1690,7 +1728,7 @@ def playbill_submit_approval(
     instance_id: str,
     proposal_id: str,
     *,
-    attestation: ApprovalAttestation,
+    attestation: AnyApprovalAttestation,
     hold: bool = False,
     reviewed_candidate_digest: str | None = None,
     workspace_observation: dict[str, Any] | None = None,

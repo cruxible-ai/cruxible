@@ -605,6 +605,10 @@ def verify_claim_attestation_v2_principal(
         raise ClaimAttestationError("V2 ClaimAttestationV1 signer must be an ordinary principal")
     if principal.status != "active":
         raise ClaimAttestationError("V2 ClaimAttestationV1 signer must be active")
+    if principal.algorithm != "ed25519-v1":
+        raise ClaimAttestationError(
+            f"V2 ClaimAttestationV1 requires an ed25519-v1 principal, not {principal.algorithm!r}"
+        )
     if principal.principal_id != statement.attesting_principal_id:
         raise ClaimAttestationError("V2 ClaimAttestationV1 signer identity differs")
     if principal.public_key_digest != statement.signing_key_digest:

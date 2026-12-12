@@ -1159,7 +1159,7 @@ def test_a_transferred_wheel_resolves_registry_dependencies_from_the_default_ind
         raise Stop
 
     monkeypatch.setattr(service, "prepare_provider_package", prepare)
-    monkeypatch.setattr(service, "_source_files", lambda *args: (tmp_path, tmp_path, ()))
+    monkeypatch.setattr(service, "_source_files", lambda *args, **kwargs: (tmp_path, tmp_path, ()))
     monkeypatch.setattr(service, "_repository_fingerprint", lambda *args: None)
 
     def operator(configured: tuple[str, ...]) -> Any:
@@ -1170,6 +1170,7 @@ def test_a_transferred_wheel_resolves_registry_dependencies_from_the_default_ind
             config = Config
             state_root = tmp_path
             process_leases = object()  # the lane holds; this test is about index resolution
+            unavailable_reason = None
 
         return Operator()
 

@@ -65,7 +65,10 @@ from cruxible_client.authoring.workspace import (
 )
 from cruxible_client.compatibility import check_daemon_compatibility
 from cruxible_client.contracts.artifacts import parse_artifact_identity
-from cruxible_client.contracts.attestations import ApprovalAttestation, ApprovalStatement
+from cruxible_client.contracts.attestations import (
+    ApprovalStatement,
+    parse_approval_attestation,
+)
 from cruxible_client.contracts.authoring.models import BlockDetachResult, BlockSyncResult
 from cruxible_client.contracts.authoring_landing import (
     AuthoringAccept,
@@ -685,7 +688,7 @@ def handle_playbill_submit_approval(
 ) -> contracts.ProposalApprovalResult:
     from cruxible_client.contracts.errors import ProposalStale
 
-    public_attestation = ApprovalAttestation.model_validate(attestation)
+    public_attestation = parse_approval_attestation(attestation)
     attestation_payload = public_attestation.model_dump(mode="json")
 
     def _submit(client: CruxibleClient) -> contracts.ProposalApprovalResult:

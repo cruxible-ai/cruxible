@@ -320,6 +320,17 @@ def _resume(instance: PlaybillInstance, kit_id: str) -> KitChangeResult | None:
         )
         return None
     try:
+        from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
+        from cruxible_core.service.procedures.provider_installation import (
+            _resolve_operator_for_instance,
+        )
+
+        operator = _resolve_operator_for_instance(instance)
+        allowed_provider_builds = (
+            None
+            if operator is None
+            else operator.require_operational_config().allowed_provider_build_keys()
+        )
         with _resuming():
             result = service_add_kit(
                 instance,
@@ -327,8 +338,9 @@ def _resume(instance: PlaybillInstance, kit_id: str) -> KitChangeResult | None:
                 actor_id=actor_id,
                 timestamp=canonical_candidate_timestamp(utc_now()),
                 install_provider=None,
+                allowed_provider_builds=allowed_provider_builds,
             )
-    except CoreError as exc:
+    except (CoreError, ProviderLocalRuntimeRefused) as exc:
         _settle(instance, kit_id, state="blocked", detail=str(exc))
         return None
     if result.status == "unchanged":

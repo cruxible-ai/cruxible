@@ -385,6 +385,7 @@ def test_public_registration_catalogs_are_playbill_only() -> None:
         "propose_document",
         "propose_compiler_upgrade",
         "propose_principal_change",
+        "propose_daemon_key_rotation",
         "review_proposal",
         "prepare_approval",
         "submit_approval",

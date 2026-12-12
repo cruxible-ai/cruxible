@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypeAlias
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
 from cruxible_client.contracts.candidates import (
     CandidateRecord,
@@ -25,6 +25,13 @@ from cruxible_client.contracts.canonical import (
 from cruxible_client.contracts.errors import ApprovalIntegrityError, PrincipalIntegrityError
 from cruxible_client.contracts.governance import governance_identifier
 from cruxible_client.contracts.principals import PrincipalRegistrySnapshot
+from cruxible_client.contracts.types import PrincipalAlgorithm
+from cruxible_client.contracts.webauthn import (
+    WebAuthnAssertionEvidence,
+    validate_p256_der_signature_b64url,
+    verify_webauthn_es256_assertion,
+    webauthn_challenge,
+)
 
 _SIGNATURE_RE = re.compile(r"^[0-9a-f]{128}$")
 ApprovalPurpose = Literal["ordinary-artifact", "principal-lifecycle"]
@@ -68,8 +75,9 @@ class ApprovalStatement(_StrictAttestationModel):
 
 
 class ApprovalAttestation(ApprovalStatement):
-    """One public Ed25519 approval envelope; it contains no private material."""
+    """One frozen v1 public Ed25519 approval envelope; it contains no private material."""
 
+    tag: Literal["playbill-attest-v1"] = "playbill-attest-v1"
     sig: str
 
     @field_validator("sig")
@@ -88,12 +96,78 @@ class ApprovalAttestation(ApprovalStatement):
         )
 
 
+class ApprovalAttestationV2(_StrictAttestationModel):
+    """Explicit-algorithm v2 public approval envelope (Ed25519 or offline WebAuthn ES256)."""
+
+    tag: Literal["cruxible-attest-v2"] = "cruxible-attest-v2"
+    signer_id: str
+    signing_semantic_root: str
+    payload_digest: str
+    algorithm: PrincipalAlgorithm
+    signature: str
+    webauthn: WebAuthnAssertionEvidence | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+
+    @field_validator("signer_id")
+    @classmethod
+    def _signer_id(cls, value: str) -> str:
+        return governance_identifier(value, label="approval signer_id")
+
+    @field_validator("signing_semantic_root")
+    @classmethod
+    def _signing_semantic_root(cls, value: str) -> str:
+        SemanticRoot.from_tagged(value)
+        return value
+
+    @field_validator("payload_digest")
+    @classmethod
+    def _payload_digest(cls, value: str) -> str:
+        CandidateDigest.from_tagged(value)
+        return value
+
+    @model_validator(mode="after")
+    def _validate_algorithm_payload(self) -> ApprovalAttestationV2:
+        if self.algorithm == "ed25519-v1":
+            if not _SIGNATURE_RE.fullmatch(self.signature):
+                raise ValueError("ed25519-v1 approval signature must be 64 bytes of lowercase hex")
+            if self.webauthn is not None:
+                raise ValueError("ed25519-v1 approval envelope must not carry webauthn evidence")
+        elif self.algorithm == "webauthn-es256-v1":
+            if self.webauthn is None:
+                raise ValueError("webauthn-es256-v1 approval envelope requires webauthn evidence")
+            validate_p256_der_signature_b64url(self.signature)
+        return self
+
+    @property
+    def statement(self) -> ApprovalStatement:
+        return ApprovalStatement(
+            signer_id=self.signer_id,
+            signing_semantic_root=self.signing_semantic_root,
+            payload_digest=self.payload_digest,
+        )
+
+
+AnyApprovalAttestation: TypeAlias = ApprovalAttestationV2 | ApprovalAttestation
+
+_ANY_APPROVAL_ATTESTATION_ADAPTER: TypeAdapter[AnyApprovalAttestation] = TypeAdapter(
+    AnyApprovalAttestation
+)
+
+
+def parse_approval_attestation(payload: object) -> AnyApprovalAttestation:
+    """Validate either a frozen v1 or explicit-algorithm v2 approval envelope."""
+
+    return _ANY_APPROVAL_ATTESTATION_ADAPTER.validate_python(payload)
+
+
 class ApprovalSubmission(_StrictAttestationModel):
     """Authentication context recorded separately from cryptographic signer authority."""
 
     tag: str = "playbill-approval-submission-v1"
     submitted_by: str
-    attestation: ApprovalAttestation
+    attestation: AnyApprovalAttestation
 
     @field_validator("tag")
     @classmethod
@@ -108,17 +182,31 @@ class ApprovalSubmission(_StrictAttestationModel):
         return governance_identifier(value, label="authenticated approval submitter")
 
 
-def approval_statement_bytes(statement: ApprovalStatement | ApprovalAttestation) -> bytes:
+def approval_statement_bytes(
+    statement: ApprovalStatement | AnyApprovalAttestation,
+) -> bytes:
     """Return exactly the four-field canonical statement signed by the client."""
 
-    unsigned = statement.statement if isinstance(statement, ApprovalAttestation) else statement
+    unsigned = (
+        statement.statement
+        if isinstance(statement, (ApprovalAttestation, ApprovalAttestationV2))
+        else statement
+    )
     return canonical_bytes(unsigned.model_dump(mode="json"))
 
 
-def approval_digest(attestation: ApprovalAttestation) -> ApprovalDigest:
+def webauthn_approval_challenge(
+    statement: ApprovalStatement | AnyApprovalAttestation,
+) -> str:
+    """Return the deterministic unpadded base64url WebAuthn challenge for an approval statement."""
+
+    return webauthn_challenge(approval_statement_bytes(statement))
+
+
+def approval_digest(attestation: AnyApprovalAttestation) -> ApprovalDigest:
     payload = attestation.model_dump(mode="json")
-    payload.pop("tag")
-    return typed_digest(ApprovalDigest, "playbill-attest-v1", payload)
+    tag = payload.pop("tag")
+    return typed_digest(ApprovalDigest, tag, payload)
 
 
 @dataclass(frozen=True)
@@ -163,14 +251,51 @@ def verify_approval(
         raise ApprovalIntegrityError("the daemon principal cannot provide client approval")
     if purpose == "ordinary-artifact" and principal.kind == "recovery":
         raise ApprovalIntegrityError("recovery principals cannot approve ordinary artifacts")
-    try:
-        public_key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(principal.public_key))
-        public_key.verify(
-            bytes.fromhex(attestation.sig),
-            approval_statement_bytes(attestation),
-        )
-    except (InvalidSignature, ValueError) as exc:
-        raise ApprovalIntegrityError("approval Ed25519 signature does not verify") from exc
+    statement_bytes = approval_statement_bytes(attestation)
+    if isinstance(attestation, ApprovalAttestation):
+        if principal.algorithm != "ed25519-v1":
+            raise ApprovalIntegrityError(
+                f"v1 approval envelope requires an ed25519-v1 principal, "
+                f"not {principal.algorithm!r}"
+            )
+        try:
+            public_key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(principal.public_key))
+            public_key.verify(bytes.fromhex(attestation.sig), statement_bytes)
+        except (InvalidSignature, ValueError) as exc:
+            raise ApprovalIntegrityError("approval Ed25519 signature does not verify") from exc
+    else:
+        if attestation.algorithm != principal.algorithm:
+            raise ApprovalIntegrityError(
+                f"approval algorithm {attestation.algorithm!r} does not match "
+                f"principal algorithm {principal.algorithm!r}"
+            )
+        if attestation.algorithm == "ed25519-v1":
+            try:
+                public_key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(principal.public_key))
+                public_key.verify(bytes.fromhex(attestation.signature), statement_bytes)
+            except (InvalidSignature, ValueError) as exc:
+                raise ApprovalIntegrityError("approval Ed25519 signature does not verify") from exc
+        elif attestation.algorithm == "webauthn-es256-v1":
+            if principal.webauthn is None or attestation.webauthn is None:
+                raise ApprovalIntegrityError(
+                    "webauthn-es256-v1 approval requires governed principal and assertion metadata"
+                )
+            try:
+                verify_webauthn_es256_assertion(
+                    statement_bytes=statement_bytes,
+                    signature_b64url=attestation.signature,
+                    evidence=attestation.webauthn,
+                    public_key_hex=principal.public_key,
+                    binding=principal.webauthn,
+                )
+            except ValueError as exc:
+                raise ApprovalIntegrityError(
+                    f"approval WebAuthn ES256 signature does not verify: {exc}"
+                ) from exc
+        else:  # pragma: no cover - closed PrincipalAlgorithm union
+            raise ApprovalIntegrityError(
+                f"unsupported approval algorithm: {attestation.algorithm!r}"
+            )
     return VerifiedApproval(
         submission=submission,
         digest=approval_digest(attestation),
@@ -260,7 +385,9 @@ def approval_requirements_satisfied(
 
 
 __all__ = [
+    "AnyApprovalAttestation",
     "ApprovalAttestation",
+    "ApprovalAttestationV2",
     "ApprovalStatement",
     "ApprovalSubmission",
     "ApprovalPurpose",
@@ -268,6 +395,8 @@ __all__ = [
     "approval_digest",
     "approval_statement_bytes",
     "approval_requirements_satisfied",
+    "parse_approval_attestation",
     "verify_approval",
     "verify_candidate_approvals",
+    "webauthn_approval_challenge",
 ]

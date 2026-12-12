@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from cruxible_client import contracts
 from cruxible_client.contracts.change_control import DryRun, PreviewAt
-from cruxible_client.contracts.runtime_credentials import RuntimeCredentialPrincipalProof
+from cruxible_client.contracts.runtime_credentials import AnyRuntimeCredentialPrincipalProof
 from cruxible_core.server.playbill_request_models import (  # noqa: F401
     ApprovalChallengeRequest,
     ApprovalRequest,
@@ -50,7 +50,7 @@ class RuntimeCredentialCreateRequest(_StrictHostRequest):
     permission_mode: contracts.RuntimeCredentialPermissionMode
     # A description only (default: the principal ID); it never decides who acts.
     label: str | None = Field(default=None, min_length=1, max_length=256)
-    principal_proof: RuntimeCredentialPrincipalProof | None = None
+    principal_proof: AnyRuntimeCredentialPrincipalProof | None = None
     dry_run: DryRun = None
     at: PreviewAt = None
 
@@ -58,7 +58,7 @@ class RuntimeCredentialCreateRequest(_StrictHostRequest):
 class RuntimeCredentialRotateRequest(_StrictHostRequest):
     # The bound principal's signed consent to the replacement's exact terms;
     # needed unless the request already acts as that principal.
-    principal_proof: RuntimeCredentialPrincipalProof | None = None
+    principal_proof: AnyRuntimeCredentialPrincipalProof | None = None
     #: Rotating revokes the old token, which cannot be undone: it previews by
     #: default and commits only with ``at``.
     dry_run: DryRun = None

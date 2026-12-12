@@ -483,7 +483,7 @@ class CruxibleClient:
         principal_id: str,
         permission_mode: contracts.RuntimeCredentialPermissionMode,
         label: str | None = None,
-        principal_proof: _t.RuntimeCredentialPrincipalProof | None = None,
+        principal_proof: _t.AnyRuntimeCredentialPrincipalProof | None = None,
         dry_run: bool | None = None,
         at: str | None = None,
     ) -> contracts.RuntimeCredentialResult:
@@ -533,7 +533,7 @@ class CruxibleClient:
         instance_id: str,
         credential_id: str,
         *,
-        principal_proof: _t.RuntimeCredentialPrincipalProof | None = None,
+        principal_proof: _t.AnyRuntimeCredentialPrincipalProof | None = None,
         dry_run: bool | None = None,
         at: str | None = None,
     ) -> contracts.RuntimeCredentialResult:
@@ -1042,6 +1042,30 @@ class CruxibleClient:
                 base.model_dump(mode="json") if isinstance(base, BaseModel) else dict(base)
             )
         response = self._client.post(f"/api/v1/{instance_id}/principals/proposals", json=payload)
+        return self._parse_model(response, contracts.ProposalInspection)
+
+    def propose_daemon_key_rotation(
+        self,
+        instance_id: str,
+        *,
+        proposal_name: str,
+        base: contracts.AcceptedCoordinate | Mapping[str, Any] | None = None,
+        dry_run: bool | None = None,
+        at: str | None = None,
+    ) -> contracts.ProposalInspection:
+        """Ask the daemon to stage a fresh Ed25519 key in managed custody and propose succession."""
+
+        payload: dict[str, Any] = {
+            "proposal_name": proposal_name,
+            **_change_control(dry_run, at),
+        }
+        if base is not None:
+            payload["base"] = (
+                base.model_dump(mode="json") if isinstance(base, BaseModel) else dict(base)
+            )
+        response = self._client.post(
+            f"/api/v1/{instance_id}/principals/daemon/rotate", json=payload
+        )
         return self._parse_model(response, contracts.ProposalInspection)
 
     def whoami(self, instance_id: str) -> contracts.WhoAmI:

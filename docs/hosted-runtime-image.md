@@ -130,9 +130,9 @@ its revision and version labels, and runs `tests/test_image` against it — the
 same suite CI runs against a locally built image. Setting
 `CRUXIBLE_RUNTIME_IMAGE_REF` to an already-pulled reference makes the module
 fixture use that image instead of building one, so the published artifact is
-what gets checked for the non-root user, the bundled `oras` version, `/health`,
-and the external-state-mount contract. The variable requires the image to be in
-the local store already; the tests never pull it.
+what gets checked for the non-root user, the bundled `oras` and pinned `uv`
+versions, `/health`, and the external-state-mount contract. The variable
+requires the image to be in the local store already; the tests never pull it.
 
 The same override works locally:
 
@@ -266,6 +266,58 @@ reach HTTP as `403` and reconstruct as their typed client classes.
 Runtimes that must execute Provider code run without
 `CRUXIBLE_HOSTED_SERVER_PROFILE` set: that is the ordinary single-tenant
 profile, and it is unchanged.
+
+## Provider Build Allowlist
+
+Operators who restrict a daemon to an approved set of published provider builds
+configure `allowed_provider_builds` in `<state-root>/daemon/provider-runtime.json`:
+
+```json
+{
+  "allowed_provider_builds": [
+    {
+      "package": "cruxible-provider-security",
+      "version": "0.7.0",
+      "wheel_sha256": "sha256:<64 hex chars>",
+      "lock_sha256": "sha256:<64 hex chars>"
+    }
+  ]
+}
+```
+
+Unset (`null`), the daemon keeps the local unrestricted default. When set
+(including `[]`), the daemon fails closed at provider install (index, wheel
+transfer, repository, and already-prepared/already-installed reuse), kit add
+(including already-installed or reused stand-in providers), and runtime
+admission/bind unless all four exact fields match an entry. Built-in providers
+(`workspace.file`, `workspace.files`) run in-process without a package build
+and remain available.
+
+## Pluggable Provider Secret Resolvers
+
+By default the daemon resolves Provider secret slots through built-in `file`
+and `environment` custody. A hosted runtime image that stores secrets in an
+external secret manager advertises a trusted resolver under the entry-point
+group `cruxible.provider_secret_resolvers`:
+
+```toml
+[project.entry-points."cruxible.provider_secret_resolvers"]
+my_secret_backend = "my_runtime_package:build_secret_resolver"
+```
+
+The daemon discovers this group once at startup (`discover_provider_secret_resolvers()`),
+all-or-nothing and fail-closed (`provider_secret_resolver_discovery_failed`).
+An entry point may advertise a resolver instance, a zero-argument class, or a
+zero-argument factory returning an object with canonical `resolver_kind: str`
+(never `"file"` or `"environment"`), `active_epoch(realm, name) -> str | None`,
+and `resolve(reference) -> str` (plus optional `resolve_many(references)` and
+`accepts_reference(reference)`). Embedded hosts may also call
+`register_provider_secret_resolver()`.
+
+Portable `LineSecretRef` bindings (`resolver_kind=None`) dispatch to registered
+pluggable resolvers first, then built-in `file` and `environment` custody,
+preserving the exact active `epoch` / version in the admitted plan and
+delivering resolved secret bytes strictly over anonymous OS pipe FDs.
 
 ## Evidence Uploads
 

@@ -2,6 +2,14 @@
 
 This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
 
+## How to end each answer
+
+End every answer with a concrete recommendation for the next action, a
+project-state change, or both. When suggesting a state change, name the
+affected item and the proposed change. Distinguish recommendations from
+accepted decisions. If the work is complete, suggest what to verify or
+monitor next without inventing new scope.
+
 ## Project Overview
 
 **GitHub:** https://github.com/cruxible-ai/cruxible
