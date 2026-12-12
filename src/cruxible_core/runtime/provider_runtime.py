@@ -43,6 +43,7 @@ from cruxible_core.providers.provider_local_runtime import (
     LocalProviderExecutionDriver,
     ProviderInstallationVerification,
     ProviderLocalRuntimeInvoker,
+    ProviderSecretResolverProtocol,
     ProviderSecretResolverRegistry,
     require_provider_build_allowed_for_runtime,
     verification_format_upgrade,
@@ -65,6 +66,13 @@ from cruxible_core.providers.provider_process_leases import (
     ProviderProcessRecoveryResultV1,
 )
 from cruxible_core.runtime.instance import PlaybillInstance
+from cruxible_core.runtime.secret_resolvers import (
+    PROVIDER_SECRET_RESOLVER_ENTRY_POINT_GROUP,
+    discover_provider_secret_resolvers,
+    provider_secret_resolver_registry_generation,
+    register_provider_secret_resolver,
+    registered_provider_secret_resolvers,
+)
 from cruxible_core.storage.preview_fence import refuse_write_while_previewing
 
 PROVIDER_RUNTIME_CONFIG_PATH = Path("daemon/provider-runtime.json")
@@ -369,8 +377,13 @@ def pinned_provider_catalogs(
 class ProviderRuntimeOperator:
     """One daemon process's local custody, leases, and installed deployments."""
 
-    def __init__(self, state_root: Path) -> None:
-        self._initialize_degraded(state_root)
+    def __init__(
+        self,
+        state_root: Path,
+        *,
+        extra_secret_resolvers: Sequence[ProviderSecretResolverProtocol] = (),
+    ) -> None:
+        self._initialize_degraded(state_root, extra_secret_resolvers=extra_secret_resolvers)
         if not self._initialize_state_root():
             self._pending_construction_stages.update(_FILESYSTEM_CONSTRUCTION_STAGES)
             return
@@ -385,7 +398,12 @@ class ProviderRuntimeOperator:
         operator.mark_unavailable("provider_runtime_recovery_failed", message, retryable=True)
         return operator
 
-    def _initialize_degraded(self, state_root: Path) -> None:
+    def _initialize_degraded(
+        self,
+        state_root: Path,
+        *,
+        extra_secret_resolvers: Sequence[ProviderSecretResolverProtocol] = (),
+    ) -> None:
         """Initialize every field needed by refusal and status paths without filesystem I/O."""
 
         self.state_root = state_root
@@ -421,11 +439,42 @@ class ProviderRuntimeOperator:
         self.config = ProviderRuntimeOperationalConfigV1()
         self.process_leases: ProviderProcessLeaseStore | None = None
         self.secret_store: FileProviderSecretStore | None = None
-        self.secret_resolvers = ProviderSecretResolverRegistry(
-            (EnvironmentProviderSecretResolver(),)
+        self._env_secret_resolver = EnvironmentProviderSecretResolver()
+        self._extra_secret_resolvers: tuple[ProviderSecretResolverProtocol, ...] = tuple(
+            extra_secret_resolvers
         )
+        self._secret_resolvers_override: ProviderSecretResolverRegistry | None = None
+        self._secret_resolvers_generation = -1
+        self._secret_resolvers = self._build_secret_resolver_registry_locked()
         self.driver = LocalProviderExecutionDriver()
         self.deployments: dict[str, LocalProviderDeploymentV1] = {}
+
+    def _build_secret_resolver_registry_locked(self) -> ProviderSecretResolverRegistry:
+        registered = registered_provider_secret_resolvers()
+        generation = provider_secret_resolver_registry_generation()
+        ordered: list[ProviderSecretResolverProtocol] = list(registered.values())
+        ordered.extend(self._extra_secret_resolvers)
+        ordered.append(self._env_secret_resolver)
+        if self.secret_store is not None:
+            ordered.append(self.secret_store)
+        registry = ProviderSecretResolverRegistry(tuple(ordered))
+        self._secret_resolvers_generation = generation
+        return registry
+
+    @property
+    def secret_resolvers(self) -> ProviderSecretResolverRegistry:
+        with self._lock:
+            if self._secret_resolvers_override is not None:
+                return self._secret_resolvers_override
+            if self._secret_resolvers_generation != provider_secret_resolver_registry_generation():
+                self._secret_resolvers = self._build_secret_resolver_registry_locked()
+            return self._secret_resolvers
+
+    @secret_resolvers.setter
+    def secret_resolvers(self, value: ProviderSecretResolverRegistry) -> None:
+        with self._lock:
+            self._secret_resolvers_override = value
+            self._secret_resolvers = value
 
     def _initialize_state_root(self) -> bool:
         try:
@@ -495,10 +544,10 @@ class ProviderRuntimeOperator:
                     self.state_root / "daemon" / "provider-secrets",
                     anchor=self.state_root,
                 )
-                self.secret_store = secret_store
-                self.secret_resolvers = ProviderSecretResolverRegistry(
-                    (EnvironmentProviderSecretResolver(), secret_store)
-                )
+                with self._lock:
+                    self.secret_store = secret_store
+                    if self._secret_resolvers_override is None:
+                        self._secret_resolvers = self._build_secret_resolver_registry_locked()
             except (OSError, ProviderLocalRuntimeRefused) as exc:
                 self._mark_construction_failure("secret store", exc)
             else:
@@ -1119,8 +1168,12 @@ class _UnavailableProviderRuntimeInvoker:
 __all__ = [
     "AllowedProviderBuildV1",
     "PROVIDER_RUNTIME_CONFIG_PATH",
+    "PROVIDER_SECRET_RESOLVER_ENTRY_POINT_GROUP",
     "ProviderDeploymentConfigV1",
     "ProviderRuntimeOperationalConfigV1",
     "ProviderRuntimeOperator",
     "ProviderRecoveryFoldDisposition",
+    "discover_provider_secret_resolvers",
+    "register_provider_secret_resolver",
+    "registered_provider_secret_resolvers",
 ]

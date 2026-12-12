@@ -165,8 +165,8 @@ DECLARED_HAND_EDIT_CHANGES: Mapping[str, str] = {
         "<realm>/<name>`, or provide the environment secret key before retrying."
     ),
     "secret_resolver_not_installed": (
-        "Bind the secret slot to an installed local custody resolver ('file' or 'environment') "
-        "or leave resolver_kind unset."
+        "Bind the secret slot to an installed secret resolver ('file', 'environment', "
+        "or a registered runtime resolver) or leave resolver_kind unset."
     ),
     "secret_reference_invalid": (
         "Bind each secret slot to a valid '<realm>/<name>' custody reference without "

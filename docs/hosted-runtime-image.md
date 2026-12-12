@@ -293,6 +293,32 @@ admission/bind unless all four exact fields match an entry. Core built-ins
 (`workspace.file`, `workspace.files`) run in-process without a package build
 and remain available.
 
+## Pluggable Provider Secret Resolvers
+
+By default the daemon resolves Provider secret slots through built-in `file`
+and `environment` custody. A hosted runtime image that stores secrets in an
+external secret manager advertises a trusted resolver under the entry-point
+group `cruxible.provider_secret_resolvers`:
+
+```toml
+[project.entry-points."cruxible.provider_secret_resolvers"]
+my_secret_backend = "my_runtime_package:build_secret_resolver"
+```
+
+The daemon discovers this group once at startup (`discover_provider_secret_resolvers()`),
+all-or-nothing and fail-closed (`provider_secret_resolver_discovery_failed`).
+An entry point may advertise a resolver instance, a zero-argument class, or a
+zero-argument factory returning an object with canonical `resolver_kind: str`
+(never `"file"` or `"environment"`), `active_epoch(realm, name) -> str | None`,
+and `resolve(reference) -> str` (plus optional `resolve_many(references)` and
+`accepts_reference(reference)`). Embedded hosts may also call
+`register_provider_secret_resolver()`.
+
+Portable `LineSecretRef` bindings (`resolver_kind=None`) dispatch to registered
+pluggable resolvers first, then built-in `file` and `environment` custody,
+preserving the exact active `epoch` / version in the admitted plan and
+delivering resolved secret bytes strictly over anonymous OS pipe FDs.
+
 ## Evidence Uploads
 
 A hosted runtime has no workspace mounts, so a scan or log reaches it as an

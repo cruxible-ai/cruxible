@@ -34,13 +34,16 @@ def _digest(value: str | None) -> str | None:
     return value
 
 
+_SECRET_RESOLVER_KIND_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
+
+
 class ProviderSecretReference(_StrictProviderExecutionModel):
     tag: Literal["playbill-provider-secret-reference-v1"] = "playbill-provider-secret-reference-v1"
     realm: str
     name: str
     epoch: str
     purpose: str = ""
-    resolver_kind: Literal["file", "environment"]
+    resolver_kind: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("realm", "name", "epoch")
     @classmethod
@@ -57,6 +60,15 @@ class ProviderSecretReference(_StrictProviderExecutionModel):
             raise ValueError("secret reference components must be plain nonempty names")
         if unicodedata.normalize("NFC", value) != value:
             raise ValueError("secret reference components must be Unicode NFC-normalized")
+        return value
+
+    @field_validator("resolver_kind")
+    @classmethod
+    def _resolver_kind(cls, value: str | None) -> str | None:
+        if value is not None and _SECRET_RESOLVER_KIND_RE.fullmatch(value) is None:
+            raise ValueError(
+                f"secret resolver_kind {value!r} is not a canonical lowercase identifier"
+            )
         return value
 
     @property

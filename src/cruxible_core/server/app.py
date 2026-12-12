@@ -41,6 +41,7 @@ from cruxible_core.ledger.checkpoints import QUIET_CHECKPOINT_SECONDS
 from cruxible_core.runtime.execution_policy import discover_isolated_executors
 from cruxible_core.runtime.permissions import init_permissions
 from cruxible_core.runtime.playbill_manager import get_playbill_manager
+from cruxible_core.runtime.secret_resolvers import discover_provider_secret_resolvers
 from cruxible_core.server.auth import token_auth_middleware
 from cruxible_core.server.bootstrap_secret import prepare_bootstrap_secret
 from cruxible_core.server.config import (
@@ -126,6 +127,12 @@ def create_app() -> FastAPI:
         _log.info(
             "isolated_executors_registered",
             backend_ids=[item.backend_id for item in registrations],
+        )
+    secret_resolver_kinds = discover_provider_secret_resolvers()
+    if secret_resolver_kinds:
+        _log.info(
+            "provider_secret_resolvers_registered",
+            resolver_kinds=list(secret_resolver_kinds),
         )
     manager = get_playbill_manager()
     try:
