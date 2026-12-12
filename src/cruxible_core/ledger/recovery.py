@@ -911,7 +911,19 @@ def _clean_torn_projection_files(publication_directory: Path) -> None:
                 raise ProjectionIntegrityError("projection orphan cleanup target is unsafe")
             path.unlink()
         elif orphan.kind == "missing-piece":
-            raise ProjectionIntegrityError("accepted projection manifest names a missing piece")
+            manifest_name = orphan.detail.removeprefix("referenced by ")
+            manifest_path = publication_directory / manifest_name
+            if (
+                manifest_name == orphan.detail
+                or Path(manifest_name).name != manifest_name
+                or not manifest_name.startswith("projection-")
+                or not manifest_name.endswith(".json")
+                or manifest_path.is_symlink()
+                or not manifest_path.is_file()
+                or manifest_path.parent != publication_directory
+            ):
+                raise ProjectionIntegrityError("accepted projection manifest names a missing piece")
+            manifest_path.unlink()
     for path in publication_directory.glob(".serving-*.tmp"):
         if path.is_symlink() or not path.is_file() or path.parent != publication_directory:
             raise ProjectionIntegrityError("serving temporary cleanup target is unsafe")

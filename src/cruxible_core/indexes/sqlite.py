@@ -1298,7 +1298,7 @@ def detect_projection_orphans(publication_directory: Path) -> tuple[ProjectionOr
                     )
                 )
     for path in sorted(publication_directory.iterdir(), key=lambda item: item.name.encode("utf-8")):
-        if path.name.startswith(".stage-"):
+        if path.name.startswith(".stage-") and not path.name.startswith(".stage-ephemeral-"):
             orphans.append(
                 ProjectionOrphan(
                     kind="staging-build",
