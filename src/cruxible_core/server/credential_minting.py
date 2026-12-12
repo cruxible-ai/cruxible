@@ -18,11 +18,13 @@ from __future__ import annotations
 import hashlib
 from datetime import timedelta
 
+from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.placeholders import placeholder
 from cruxible_client.contracts.repairs import RepairOperation
 from cruxible_client.contracts.runtime_credentials import (
     RUNTIME_CREDENTIAL_PROOF_MAX_SKEW_SECONDS,
     AnyRuntimeCredentialPrincipalProof,
+    RuntimeCredentialPrincipalProof,
     runtime_credential_mint_statement_bytes,
     verify_runtime_credential_proof,
 )
@@ -105,7 +107,7 @@ def _proof_invalid(
     )
 
 
-def _verified_proof_digest(
+def _verified_proof_digests(
     proof: AnyRuntimeCredentialPrincipalProof,
     *,
     instance_id: str,
@@ -114,7 +116,7 @@ def _verified_proof_digest(
     permission_mode: str,
     label: str,
     rotating: str | None = None,
-) -> str:
+) -> tuple[str, str | None]:
     statement = proof.statement
     if (
         statement.instance_id != instance_id
@@ -139,7 +141,7 @@ def _verified_proof_digest(
             "the signature is not the principal's registered key",
             rotating,
         )
-    return _proof_digest(proof)
+    return _proof_digest(proof), _legacy_v1_proof_digest(proof)
 
 
 def _proof_digest(proof: AnyRuntimeCredentialPrincipalProof) -> str:
@@ -153,6 +155,23 @@ def _proof_digest(proof: AnyRuntimeCredentialPrincipalProof) -> str:
     return (
         "sha256:"
         + hashlib.sha256(runtime_credential_mint_statement_bytes(proof.statement)).hexdigest()
+    )
+
+
+def _legacy_v1_proof_digest(proof: AnyRuntimeCredentialPrincipalProof) -> str | None:
+    """Reconstructed pre-v2 envelope digest for Ed25519 proofs across upgrade."""
+
+    if isinstance(proof, RuntimeCredentialPrincipalProof):
+        legacy_v1 = proof
+    elif proof.algorithm == "ed25519-v1":
+        legacy_v1 = RuntimeCredentialPrincipalProof(
+            statement=proof.statement,
+            signature=proof.signature,
+        )
+    else:
+        return None
+    return (
+        "sha256:" + hashlib.sha256(canonical_bytes(legacy_v1.model_dump(mode="json"))).hexdigest()
     )
 
 
@@ -177,12 +196,13 @@ def _principal_authority(
     principal_proof: AnyRuntimeCredentialPrincipalProof | None,
     auth_context: ResolvedAuthContext | None,
     rotating: str | None = None,
-) -> str | None:
+) -> tuple[str | None, str | None]:
     """Require ``principal_id``'s authority for a credential in its name.
 
-    Returns the digest of the consent this spends, or None when the request
-    already acts as the principal. Refuses unless the principal is an active,
-    ordinary principal and one of the two holds.
+    Returns ``(proof_digest, legacy_proof_digest)`` for the consent this spends,
+    or ``(None, None)`` when the request already acts as the principal. Refuses
+    unless the principal is an active, ordinary principal and one of the two
+    holds.
     """
 
     instance = get_playbill_manager().get(instance_id)
@@ -207,7 +227,7 @@ def _principal_authority(
             ),
         )
     if principal_proof is not None:
-        return _verified_proof_digest(
+        return _verified_proof_digests(
             principal_proof,
             instance_id=instance_id,
             principal_id=principal_id,
@@ -217,7 +237,7 @@ def _principal_authority(
             rotating=rotating,
         )
     if auth_context is not None and auth_context.principal_id == principal_id:
-        return None
+        return None, None
     raise _authority_required(principal_id, mode_name, rotating)
 
 
@@ -239,7 +259,7 @@ def mint_principal_credential(
 
     _require_auth_on()
     description = label or principal_id
-    proof_digest = _principal_authority(
+    proof_digest, legacy_proof_digest = _principal_authority(
         instance_id=instance_id,
         principal_id=principal_id,
         mode_name=permission_mode.name.lower(),
@@ -258,12 +278,19 @@ def mint_principal_credential(
     if is_previewing():
         # R12: everything a mint checks has passed; nothing is stored, and the
         # prepared token is discarded by the caller.
-        if proof_digest is not None and store.proof_spent(proof_digest):
+        if proof_digest is not None and store.proof_spent(
+            proof_digest, legacy_proof_digest=legacy_proof_digest
+        ):
             raise _proof_replayed()
         if observe is not None:
             observe(store.mint_state(prepared.record))
         return prepared
-    return store.commit_prepared_credential(prepared, proof_digest=proof_digest, observe=observe)
+    return store.commit_prepared_credential(
+        prepared,
+        proof_digest=proof_digest,
+        legacy_proof_digest=legacy_proof_digest,
+        observe=observe,
+    )
 
 
 def rotate_principal_credential(
@@ -290,8 +317,9 @@ def rotate_principal_credential(
     if existing is None or existing.instance_id != instance_id or existing.revoked_at:
         raise RuntimeCredentialNotFoundError(credential_id)
     proof_digest: str | None = None
+    legacy_proof_digest: str | None = None
     if existing.principal_id is not None:
-        proof_digest = _principal_authority(
+        proof_digest, legacy_proof_digest = _principal_authority(
             instance_id=instance_id,
             principal_id=existing.principal_id,
             mode_name=existing.permission_mode.name.lower(),
@@ -306,7 +334,9 @@ def rotate_principal_credential(
         rotated_by=None if auth_context is None else auth_context.credential_id,
     )
     if is_previewing():
-        if proof_digest is not None and store.proof_spent(proof_digest):
+        if proof_digest is not None and store.proof_spent(
+            proof_digest, legacy_proof_digest=legacy_proof_digest
+        ):
             raise _proof_replayed()
         if observe is not None:
             observe(store.credential_state(credential_id))
@@ -316,6 +346,7 @@ def rotate_principal_credential(
         instance_id=instance_id,
         credential_id=credential_id,
         proof_digest=proof_digest,
+        legacy_proof_digest=legacy_proof_digest,
         observe=observe,
     )
 

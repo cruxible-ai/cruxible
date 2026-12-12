@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Annotated, Literal, TypeAlias
+from typing import Literal, TypeAlias
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -149,10 +149,7 @@ class ApprovalAttestationV2(_StrictAttestationModel):
         )
 
 
-AnyApprovalAttestation: TypeAlias = Annotated[
-    ApprovalAttestation | ApprovalAttestationV2,
-    Field(discriminator="tag"),
-]
+AnyApprovalAttestation: TypeAlias = ApprovalAttestationV2 | ApprovalAttestation
 
 _ANY_APPROVAL_ATTESTATION_ADAPTER: TypeAdapter[AnyApprovalAttestation] = TypeAdapter(
     AnyApprovalAttestation

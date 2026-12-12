@@ -583,3 +583,50 @@ def test_sqlite_principals_table_relaxes_algorithm_check_and_round_trips_webauth
         ),
     )
     assert len(trust_root.principals) == 2
+
+
+def test_webauthn_non_ascii_client_data_raises_value_error_not_type_error() -> None:
+    private = ec.generate_private_key(ec.SECP256R1())
+    pub_hex = p256_public_key_hex_from_public_key(private.public_key())
+    cred_id = b64url_encode(b"non-ascii-cred-id")
+    binding = WebAuthnCredentialBinding(
+        rp_id="app.cruxible.ai",
+        origin="https://app.cruxible.ai",
+        credential_id=cred_id,
+    )
+    statement_bytes = b'{"tag":"playbill-attest-v1","signer_id":"alice"}'
+
+    bad_origin_ev, bad_origin_sig = _make_webauthn_assertion(
+        private_key=private,
+        statement_bytes=statement_bytes,
+        origin="https://app.cruxibl\u00e9.ai",
+        credential_id=cred_id,
+    )
+    with pytest.raises(ValueError, match="origin"):
+        verify_webauthn_es256_assertion(
+            statement_bytes=statement_bytes,
+            signature_b64url=bad_origin_sig,
+            evidence=bad_origin_ev,
+            public_key_hex=pub_hex,
+            binding=binding,
+        )
+
+    bad_challenge_ev, bad_challenge_sig = _make_webauthn_assertion(
+        private_key=private,
+        statement_bytes=statement_bytes,
+        credential_id=cred_id,
+        client_data_override={
+            "type": "webauthn.get",
+            "challenge": "not-ascii-\u2603",
+            "origin": "https://app.cruxible.ai",
+            "crossOrigin": False,
+        },
+    )
+    with pytest.raises(ValueError, match="challenge"):
+        verify_webauthn_es256_assertion(
+            statement_bytes=statement_bytes,
+            signature_b64url=bad_challenge_sig,
+            evidence=bad_challenge_ev,
+            public_key_hex=pub_hex,
+            binding=binding,
+        )

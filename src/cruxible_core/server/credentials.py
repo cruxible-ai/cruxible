@@ -257,14 +257,17 @@ class RuntimeCredentialStore:
         *,
         reason: str = "runtime_credential_created",
         proof_digest: str | None = None,
+        legacy_proof_digest: str | None = None,
         observe: StateObserver | None = None,
     ) -> CreatedRuntimeCredential:
         """Commit a prepared credential after caller-side materialization succeeds.
 
         ``proof_digest`` names the principal's signed consent this credential
         consumed; recording it in the same transaction makes that consent
-        single-use. ``observe`` sees the state the mint adds to
-        (`mint_state`), inside that transaction.
+        single-use. ``legacy_proof_digest`` (when supplied for Ed25519 proofs)
+        is checked atomically alongside ``proof_digest`` so proofs spent on
+        pre-v2 daemons remain unreplayable across upgrade. ``observe`` sees the
+        state the mint adds to (`mint_state`), inside that transaction.
         """
         refuse_write_while_previewing("runtime credential store")
         _validate_governed_instance_id(created.record.instance_id)
@@ -274,7 +277,12 @@ class RuntimeCredentialStore:
                 if observe is not None:
                     observe(self.mint_state_conn(conn, created.record))
                 if proof_digest is not None:
-                    self._spend_proof_conn(conn, proof_digest, created.record)
+                    self._spend_proof_conn(
+                        conn,
+                        proof_digest,
+                        created.record,
+                        legacy_proof_digest=legacy_proof_digest,
+                    )
                 self._mark_auth_required_conn(
                     conn,
                     updated_at=created.record.created_at,
@@ -335,11 +343,18 @@ class RuntimeCredentialStore:
             ).fetchone()
         return credential_state(credential_id, row)
 
-    def proof_spent(self, proof_digest: str) -> bool:
+    def proof_spent(self, proof_digest: str, *, legacy_proof_digest: str | None = None) -> bool:
         """Whether this signed consent already minted a credential (a read)."""
+        digests = (
+            (proof_digest, legacy_proof_digest)
+            if legacy_proof_digest is not None and legacy_proof_digest != proof_digest
+            else (proof_digest,)
+        )
+        placeholders = ", ".join("?" for _ in digests)
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT 1 FROM runtime_credential_proofs WHERE proof_digest = ?", (proof_digest,)
+                f"SELECT 1 FROM runtime_credential_proofs WHERE proof_digest IN ({placeholders})",
+                digests,
             ).fetchone()
         return row is not None
 
@@ -704,6 +719,7 @@ class RuntimeCredentialStore:
         instance_id: str,
         credential_id: str,
         proof_digest: str | None = None,
+        legacy_proof_digest: str | None = None,
         observe: StateObserver | None = None,
     ) -> CreatedRuntimeCredential:
         """Revoke an active credential and commit a prepared replacement.
@@ -720,6 +736,7 @@ class RuntimeCredentialStore:
                 instance_id=instance_id,
                 credential_id=credential_id,
                 proof_digest=proof_digest,
+                legacy_proof_digest=legacy_proof_digest,
                 observe=observe,
             )
         except sqlite3.IntegrityError as exc:
@@ -734,6 +751,7 @@ class RuntimeCredentialStore:
         instance_id: str,
         credential_id: str,
         proof_digest: str | None,
+        legacy_proof_digest: str | None,
         observe: StateObserver | None,
     ) -> CreatedRuntimeCredential:
         with self._connect() as conn:
@@ -744,7 +762,12 @@ class RuntimeCredentialStore:
             if observe is not None:
                 observe(credential_state(credential_id, existing))
             if proof_digest is not None:
-                self._spend_proof_conn(conn, proof_digest, created.record)
+                self._spend_proof_conn(
+                    conn,
+                    proof_digest,
+                    created.record,
+                    legacy_proof_digest=legacy_proof_digest,
+                )
 
             self._mark_auth_required_conn(
                 conn,
@@ -969,11 +992,23 @@ class RuntimeCredentialStore:
 
     @classmethod
     def _spend_proof_conn(
-        cls, conn: sqlite3.Connection, proof_digest: str, record: RuntimeCredentialRecord
+        cls,
+        conn: sqlite3.Connection,
+        proof_digest: str,
+        record: RuntimeCredentialRecord,
+        *,
+        legacy_proof_digest: str | None = None,
     ) -> None:
         """Record one signed consent as spent; a second spend raises IntegrityError."""
 
         cls._prune_spent_proofs_conn(conn, now=record.created_at)
+        if legacy_proof_digest is not None and legacy_proof_digest != proof_digest:
+            prior = conn.execute(
+                "SELECT 1 FROM runtime_credential_proofs WHERE proof_digest = ?",
+                (legacy_proof_digest,),
+            ).fetchone()
+            if prior is not None:
+                raise sqlite3.IntegrityError("legacy credential proof already spent")
         conn.execute(
             """
             INSERT INTO runtime_credential_proofs(proof_digest, credential_id, used_at)

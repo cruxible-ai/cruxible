@@ -294,7 +294,11 @@ def verify_webauthn_es256_assertion(
     Raises ``ValueError`` with a specific diagnostic on any verification failure.
     """
 
-    if not hmac.compare_digest(evidence.credential_id, binding.credential_id):
+    if (
+        not isinstance(evidence.credential_id, str)
+        or not evidence.credential_id.isascii()
+        or not hmac.compare_digest(evidence.credential_id, binding.credential_id)
+    ):
         raise ValueError("WebAuthn credential_id differs from the governed principal credential")
 
     auth_data = b64url_decode_strict(
@@ -332,7 +336,7 @@ def verify_webauthn_es256_assertion(
     )
     try:
         client_data = json.loads(client_data_raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, RecursionError) as exc:
         raise ValueError("WebAuthn clientDataJSON is not valid UTF-8 JSON") from exc
     if not isinstance(client_data, dict):
         raise ValueError("WebAuthn clientDataJSON must be a JSON object")
@@ -340,13 +344,21 @@ def verify_webauthn_es256_assertion(
     if client_data.get("type") != "webauthn.get":
         raise ValueError("WebAuthn clientDataJSON.type must be 'webauthn.get'")
     origin = client_data.get("origin")
-    if not isinstance(origin, str) or not hmac.compare_digest(origin, binding.origin):
+    if (
+        not isinstance(origin, str)
+        or not origin.isascii()
+        or not hmac.compare_digest(origin, binding.origin)
+    ):
         raise ValueError(
             "WebAuthn clientDataJSON.origin differs from the governed principal origin"
         )
     challenge = client_data.get("challenge")
     expected_challenge = webauthn_challenge(statement_bytes)
-    if not isinstance(challenge, str) or not hmac.compare_digest(challenge, expected_challenge):
+    if (
+        not isinstance(challenge, str)
+        or not challenge.isascii()
+        or not hmac.compare_digest(challenge, expected_challenge)
+    ):
         raise ValueError("WebAuthn clientDataJSON.challenge does not match the signed statement")
     if "crossOrigin" in client_data and client_data["crossOrigin"] is not False:
         raise ValueError("WebAuthn cross-origin assertions are forbidden")

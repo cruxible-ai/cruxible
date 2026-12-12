@@ -671,8 +671,68 @@ def test_runtime_credential_mint_and_rotate_v1_v2_webauthn_and_replay_protection
                 at=preview.coordinate.digest,
             )
             assert rotated.status == "rotated"
+
+            # 5. Cross-upgrade replay guard: a v1 Ed25519 proof previously spent under
+            #    0.7.3 (keyed by canonical v1 envelope digest) cannot be replayed on mint,
+            #    dry-run mint, or rotation using either v1 or its equivalent v2 envelope.
+            legacy_v1_proof = sign_runtime_credential_mint(
+                instance_id=instance_id,
+                principal_id="alice",
+                permission_mode="governed_write",
+                label="alice-legacy",
+                private_key_path=alice.private_key_path,
+                forbidden_roots=(),
+            )
+            legacy_v2_equiv = RuntimeCredentialPrincipalProofV2(
+                statement=legacy_v1_proof.statement,
+                algorithm="ed25519-v1",
+                signature=legacy_v1_proof.signature,
+            )
+            legacy_envelope_digest = (
+                "sha256:"
+                + hashlib.sha256(
+                    canonical_bytes(legacy_v1_proof.model_dump(mode="json"))
+                ).hexdigest()
+            )
+            with store._connect() as conn:
+                conn.execute(
+                    "INSERT INTO runtime_credential_proofs(proof_digest, credential_id, used_at) "
+                    "VALUES (?, ?, ?)",
+                    (legacy_envelope_digest, "cred_pre_upgrade_073", issued_at),
+                )
+            for replayed_proof in (legacy_v1_proof, legacy_v2_equiv):
+                with pytest.raises(Exception, match="already used|replay"):
+                    client.create_runtime_credential(
+                        instance_id,
+                        principal_id="alice",
+                        permission_mode="governed_write",
+                        label="alice-legacy",
+                        principal_proof=replayed_proof,
+                        dry_run=True,
+                    )
+                with pytest.raises(Exception, match="already used|replay"):
+                    client.create_runtime_credential(
+                        instance_id,
+                        principal_id="alice",
+                        permission_mode="governed_write",
+                        label="alice-legacy",
+                        principal_proof=replayed_proof,
+                    )
     finally:
         reset_runtime_credential_store()
         reset_permissions()
         get_playbill_manager().clear()
         reset_registry()
+
+
+def test_tagless_v1_approval_attestation_parses_through_any_approval_union() -> None:
+    parsed = parse_approval_attestation(
+        {
+            "signer_id": "alice",
+            "signing_semantic_root": f"sha256:{'1' * 64}",
+            "payload_digest": f"sha256:{'2' * 64}",
+            "sig": "3" * 128,
+        }
+    )
+    assert isinstance(parsed, ApprovalAttestation)
+    assert parsed.tag == "playbill-attest-v1"

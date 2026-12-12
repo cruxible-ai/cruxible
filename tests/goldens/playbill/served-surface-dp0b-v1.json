@@ -3,7 +3,7 @@
   "succession": {
     "ratified_by": "maintainer",
     "register_entry": "2026-12-12:core-071-signature-agility-webauthn-and-daemon-key",
-    "surface_digest": "sha256:b0d9c12c10100886675c19650ba7ccdb55e1a64ee7e463b58b2c90d3dc7c5fde"
+    "surface_digest": "sha256:c411e1df3c2d7abc5ec2fff29642d085a834773931977bc4d213e0d385016da7"
   },
   "surface": {
     "cli_leaves": [
@@ -1962,7 +1962,7 @@
         "method": "POST",
         "path": "/api/v1/{instance_id}/proposals/{proposal_id}/approvals",
         "request_model": "cruxible_core.server.playbill_request_models.ApprovalRequest",
-        "request_schema_digest": "sha256:ebc4d68f85856f72a9eb4956ba8fba31b26eadf84cc8425acbad09656866aab6",
+        "request_schema_digest": "sha256:7a9391e0ffd3415e3697af1bb51a21e2673e9804aa249acc140b23225f686a3c",
         "response_model": "types.UnionType[cruxible_client.contracts.ApprovalReceipt,cruxible_client.contracts.ActivationReceipt,cruxible_client.contracts.recompilation.ProposalRecompiled]",
         "response_schema_digest": "sha256:f86905d863745aead5496cdd0ac266ab2635369d8573d180b2358d3134f2d3db"
       },
@@ -2922,7 +2922,7 @@
           "submit_approval"
         ],
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_submit_approval",
-        "input_schema_digest": "sha256:98df803c69c21fc13fb7c3c334443baa4d733da29fe801bdc3c08c4ed1c4c79e",
+        "input_schema_digest": "sha256:c5803b3814e0b5caea71691fb6b646eb2d769501bd6f8508015363bb8198c30c",
         "name": "cruxible_proposal_approve_submit",
         "output_schema_digest": "sha256:75f55df3544da9b85be54469e7cda1ac43f57990930e6b3f39f45447e8f9e26d",
         "permission": "GRAPH_WRITE"
