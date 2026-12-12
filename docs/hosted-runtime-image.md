@@ -289,7 +289,7 @@ Unset (`null`), the daemon keeps the local unrestricted default. When set
 (including `[]`), the daemon fails closed at provider install (index, wheel
 transfer, repository, and already-prepared/already-installed reuse), kit add
 (including already-installed or reused stand-in providers), and runtime
-admission/bind unless all four exact fields match an entry. Core built-ins
+admission/bind unless all four exact fields match an entry. Built-in providers
 (`workspace.file`, `workspace.files`) run in-process without a package build
 and remain available.
 
