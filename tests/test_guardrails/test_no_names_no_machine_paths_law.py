@@ -204,36 +204,34 @@ def _extract_github_noreply_handle(email: str) -> str | None:
     return local.strip() or None
 
 
-def _is_distinctive_personal_handle(handle: str) -> bool:
-    """Return True only for handles that cannot collide with ordinary code identifiers.
+_ATTRIBUTION_PREFIX_RE = (
+    r"(?i:\b(?:ruling|decided|approved|authored|signed|reviewed|"
+    r"confirmed|requested|suggested|co-authored)\s+by)\s+@?"
+)
 
-    Accepts:
-    - Personal compound handles separated by ``.``, ``_``, or ``-`` where every
-      segment is at least 2 characters and none is a generic technical/role token.
-    - Alphanumeric handles of length >= 6 that start with a letter and mix
-      letters and digits, excluding generic prefixes (e.g. ``user123``, ``runner1``).
-    """
+
+def _is_attribution_handle_candidate(handle: str) -> bool:
+    """Return True for non-bot, non-generic handles checked only in attribution prose."""
 
     cleaned = handle.strip().lower()
-    if not cleaned or cleaned in _GENERIC_HANDLE_TOKENS:
+    if len(cleaned) < 3 or cleaned in _GENERIC_HANDLE_TOKENS:
         return False
-    segments = [seg for seg in re.split(r"[._-]+", cleaned) if seg]
-    if len(segments) >= 2:
-        return all(len(seg) >= 2 and seg not in _GENERIC_HANDLE_TOKENS for seg in segments)
-    if len(cleaned) >= 6 and cleaned[0].isalpha():
-        has_digit = any(ch.isdigit() for ch in cleaned)
-        alpha_prefix = re.match(r"^[a-z]+", cleaned)
-        if has_digit and (
-            alpha_prefix is None or alpha_prefix.group(0) not in _GENERIC_HANDLE_TOKENS
-        ):
-            return True
-    return False
+    if _is_bot_identity(cleaned, ""):
+        return False
+    return bool(re.fullmatch(r"[a-z0-9][a-z0-9._-]{2,}", cleaned))
 
 
 def build_personal_name_patterns(
     identities: Sequence[tuple[str, str]],
 ) -> tuple[re.Pattern[str], ...]:
-    """Derive deterministic, fork-safe regexes from contributor metadata."""
+    """Derive deterministic, fork-safe regexes from contributor metadata.
+
+    Only multi-word personal names and exact full email addresses are matched
+    repository-wide; single-token handles (including email locals and GitHub
+    noreply handles) are matched strictly in attribution prose so ordinary code
+    tokens (such as ``sha256``, ``read-only``, or ``@property``) can never
+    trigger false positives across forks or contributors.
+    """
 
     patterns: list[re.Pattern[str]] = []
     seen: set[str] = set()
@@ -242,6 +240,10 @@ def build_personal_name_patterns(
         if raw_regex not in seen:
             seen.add(raw_regex)
             patterns.append(re.compile(raw_regex, re.IGNORECASE))
+
+    def add_attribution_handle(handle: str) -> None:
+        if _is_attribution_handle_candidate(handle):
+            add(_ATTRIBUTION_PREFIX_RE + re.escape(handle.strip()) + r"\b")
 
     for name, email in identities:
         if _is_bot_identity(name, email):
@@ -259,28 +261,18 @@ def build_personal_name_patterns(
             if len(joined) >= 6 and joined not in _GENERIC_HANDLE_TOKENS:
                 add(r"\b" + re.escape(joined) + r"\b")
         elif len(parts) == 1:
-            single = parts[0]
-            if _is_distinctive_personal_handle(single):
-                add(r"\b" + re.escape(single) + r"\b")
+            add_attribution_handle(parts[0])
 
         cleaned_email = email.strip()
         if not cleaned_email:
             continue
         noreply_handle = _extract_github_noreply_handle(cleaned_email)
         if noreply_handle is not None:
-            if (
-                len(noreply_handle) >= 3
-                and noreply_handle not in _GENERIC_HANDLE_TOKENS
-                and not _is_bot_identity(noreply_handle, "")
-            ):
-                add(r"(?<![A-Za-z0-9_])@" + re.escape(noreply_handle) + r"\b")
-            if _is_distinctive_personal_handle(noreply_handle):
-                add(r"\b" + re.escape(noreply_handle) + r"\b")
+            add_attribution_handle(noreply_handle)
         else:
             add(re.escape(cleaned_email))
             local = cleaned_email.split("@", 1)[0].strip()
-            if _is_distinctive_personal_handle(local):
-                add(r"\b" + re.escape(local) + r"\b")
+            add_attribution_handle(local)
     return tuple(patterns)
 
 
@@ -361,7 +353,7 @@ def test_scanner_catches_machine_paths_personal_emails_and_names() -> None:
     assert [
         cat
         for _, cat, _ in find_personal_leaks_in_text(
-            "Recorded ruling by Ada Lovelace (adalovelace / ada.lovelace).\n",
+            "Recorded ruling by Ada Lovelace (adalovelace), approved by ada.lovelace.\n",
             name_patterns=patterns,
         )
     ] == ["personal_name", "personal_name", "personal_name"]
@@ -376,25 +368,35 @@ def test_scanner_catches_machine_paths_personal_emails_and_names() -> None:
 
 
 def test_contributor_identity_rules_are_fork_bot_and_noreply_safe() -> None:
-    # A fork contributor with a generic email local part must ban the full email
-    # without banning ordinary code words like "runner".
-    fork_patterns = build_personal_name_patterns(
-        (("CI Runner", "runner@company.example"),),
+    # Synthetic fork/contributor emails whose locals are ordinary code tokens
+    # must never match code words or Python decorators like @property.
+    tricky_patterns = build_personal_name_patterns(
+        (
+            ("CI Runner", "runner@company.example"),
+            ("sha256", "sha256@company.example"),
+            ("read-only", "read-only@company.example"),
+            ("property", "12345+property@users.noreply.github.com"),
+        ),
     )
-    assert (
-        find_personal_leaks_in_text(
-            "runner = CliRunner()\n",
-            name_patterns=fork_patterns,
-        )
-        == []
+    ordinary_code = (
+        "runner = CliRunner()\n"
+        "digest = hashlib.sha256(b'ok').hexdigest()\n"
+        "mode = 'read-only'  # keyed by sha256\n"
+        "@property\n"
+        "def value(self) -> str:\n"
+        "    return 'ok'\n"
     )
+    assert find_personal_leaks_in_text(ordinary_code, name_patterns=tricky_patterns) == []
     assert [
         cat
         for _, cat, _ in find_personal_leaks_in_text(
-            "owner = 'runner@company.example'\n",
-            name_patterns=fork_patterns,
+            "owner = 'runner@company.example'\n"
+            "contact = 'sha256@company.example'\n"
+            "approved by read-only\n"
+            "reviewed by @property\n",
+            name_patterns=tricky_patterns,
         )
-    ] == ["personal_name"]
+    ] == ["personal_name", "personal_name", "personal_name", "personal_name"]
 
     # Bot identities produce zero banned patterns.
     bot_patterns = build_personal_name_patterns(
@@ -405,8 +407,8 @@ def test_contributor_identity_rules_are_fork_bot_and_noreply_safe() -> None:
     )
     assert bot_patterns == ()
 
-    # Single-name GitHub noreply contributors are caught in @mention form and,
-    # when distinctive (digits or compound handle), as bare identifiers too.
+    # Single-name GitHub noreply contributors are caught in attribution prose
+    # without matching bare code identifiers.
     noreply_patterns = build_personal_name_patterns(
         (
             ("octocat", "12345+octocat@users.noreply.github.com"),
@@ -416,13 +418,13 @@ def test_contributor_identity_rules_are_fork_bot_and_noreply_safe() -> None:
     assert [
         cat
         for _, cat, _ in find_personal_leaks_in_text(
-            "Reviewed by @octocat and jdoe42.\n",
+            "Reviewed by @octocat and approved by jdoe42.\n",
             name_patterns=noreply_patterns,
         )
     ] == ["personal_name", "personal_name"]
     assert (
         find_personal_leaks_in_text(
-            "octocat_fixture = 'ok'\n",
+            "octocat_fixture = 'ok'\njdoe42_id = 'ok'\n",
             name_patterns=noreply_patterns,
         )
         == []
