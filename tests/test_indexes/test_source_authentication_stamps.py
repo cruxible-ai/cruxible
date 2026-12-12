@@ -165,7 +165,11 @@ def test_a_piece_replaced_after_startup_is_authenticated_before_it_is_served(
     (directory / SERVING_MANIFEST_FILE).write_bytes(render_serving_manifest(serving))
     (directory / playbill_projection.SOURCE_AUTHENTICATION_STAMPS).write_text(
         json.dumps(
-            [playbill_projection._authentication_stamp(live.accepted_coordinate(), replaced)]
+            [
+                playbill_projection._authentication_stamp(
+                    live.accepted_coordinate(), replaced, directory=directory
+                )
+            ]
         )
     )
 

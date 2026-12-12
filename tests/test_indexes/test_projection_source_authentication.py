@@ -88,11 +88,6 @@ def test_self_consistent_forged_rows_and_manifest_refuse_source_authentication(t
     os.chmod(manifest_path, 0o600)
     manifest_path.write_bytes(render_projection_manifest(manifest))
     os.chmod(manifest_path, 0o400)
-    if mutation.startswith("UPDATE generations"):
-        # Non-logical generations metadata (file_count/byte_total) is outside
-        # logical_digest; clear the prior build's stamp to test source-row
-        # authentication of tree_inventory on an unrecognized MVCC database.
-        (manifest_path.parent / storage.SOURCE_AUTHENTICATION_STAMPS).unlink()
     storage.reset_projection_verification_memo()
     with storage.bind_projection(manifest_path, expected=coordinate) as projection:
         with pytest.raises(ProjectionIntegrityError, match="differ from accepted source"):
@@ -118,6 +113,26 @@ def test_full_build_is_ready_and_unknown_persisted_piece_authenticates_once(tmp_
     with storage.bind_projection(manifest, expected=coordinate) as projection:
         projection.require_source_authentication(repository=repository)
     assert repository.list_calls == 1
+    # A legacy mvcc:v2 stamp without tree_inventory is invalidated and triggers
+    # full re-authentication once, upgrading the persisted stamp to v3.
+    piece = result.manifest.pieces[0]
+    legacy_stamp = storage._authentication_stamp(coordinate, result.manifest)
+    legacy_stamp.pop("tree_inventory", None)
+    legacy_stamp["physical_digest"] = (
+        f"mvcc:v2:gen={piece.mvcc_gen}:{result.manifest.logical_digest}"
+    )
+    (manifest.parent / storage.SOURCE_AUTHENTICATION_STAMPS).write_text(json.dumps([legacy_stamp]))
+    repository.list_calls = repository.read_calls = 0
+    storage.reset_projection_verification_memo()
+    with storage.bind_projection(manifest, expected=coordinate) as projection:
+        projection.require_source_authentication(repository=repository)
+    assert repository.list_calls == 1
+    upgraded = json.loads((manifest.parent / storage.SOURCE_AUTHENTICATION_STAMPS).read_text())
+    assert any(
+        str(item.get("physical_digest", "")).startswith("mvcc:v3:")
+        and isinstance(item.get("tree_inventory"), list)
+        for item in upgraded
+    )
     assert repository.read_calls == 1  # One bulk source read covers the complete inventory.
     repository.list_calls = repository.read_calls = 0
     with storage.bind_projection(manifest, expected=coordinate) as projection:

@@ -96,10 +96,10 @@ class _World:
             self.earlier_manifest = handle.manifest
             self.earlier_manifest_path = handle.manifest_path
         self.first_stamp = playbill_projection._authentication_stamp(
-            self.first_head, self.first_manifest
+            self.first_head, self.first_manifest, directory=self.directory
         )
         self.earlier_stamp = playbill_projection._authentication_stamp(
-            self.earlier, self.earlier_manifest
+            self.earlier, self.earlier_manifest, directory=self.directory
         )
 
     def activate_earlier(self) -> None:
@@ -131,7 +131,7 @@ def test_a_head_read_after_many_older_reads_does_not_reauthenticate(
     with instance.bind_accepted_projection(head) as handle:
         directory = handle.index_path.parent
         manifest = handle.manifest
-    head_stamp = playbill_projection._authentication_stamp(head, manifest)
+    head_stamp = playbill_projection._authentication_stamp(head, manifest, directory=directory)
 
     _older_coordinate_reads(directory, head, manifest, _RING + 3)
 
@@ -282,7 +282,9 @@ def test_a_build_keeps_its_stamp_through_any_number_of_writes_before_publication
     built = assembler.assemble(request)
     stamp = built.source_authentication_stamp
     assert stamp is not None
-    assert stamp == playbill_projection._authentication_stamp(world.earlier, built.manifest)
+    assert stamp == playbill_projection._authentication_stamp(
+        world.earlier, built.manifest, directory=world.directory
+    )
 
     writes = playbill_projection._TRUSTED_STAMPS_RETAINED + 3
     _older_coordinate_reads(world.directory, world.first_head, world.first_manifest, writes)

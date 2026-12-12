@@ -60,16 +60,60 @@ _SOURCE_AUTHENTICATOR = "playbill-typed-source-authentication-v1"
 _SOURCE_AUTHENTICATION_STAMPS_RETAINED = 8
 
 
-def _piece_digest_token(manifest: ProjectionManifest) -> str:
+def _mvcc_generation_inventory(
+    directory: Path, manifest: ProjectionManifest
+) -> tuple[int, int] | None:
+    """Read persisted ``(file_count, byte_total)`` for one MVCC generation."""
+
+    from cruxible_core.indexes.mvcc import mvcc_database_path
+
+    db_path = mvcc_database_path(directory)
+    if db_path.is_symlink() or not db_path.is_file():
+        return None
     piece = manifest.pieces[0]
-    return f"mvcc:v2:gen={piece.mvcc_gen}:{manifest.logical_digest}"
+    connection = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+    try:
+        row = connection.execute(
+            "SELECT file_count, byte_total FROM main.generations WHERE mvcc_gen = ?",
+            (piece.mvcc_gen,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        connection.close()
+    if row is None:
+        return None
+    return (int(row[0]), int(row[1]))
 
 
-def _authentication_stamp(accepted: Any, manifest: ProjectionManifest) -> dict[str, object]:
-    return {
+def _piece_digest_token(
+    manifest: ProjectionManifest, *, inventory: tuple[int, int] | None = None
+) -> str:
+    piece = manifest.pieces[0]
+    if inventory is None:
+        return f"mvcc:v3:gen={piece.mvcc_gen}:{manifest.logical_digest}"
+    return (
+        f"mvcc:v3:gen={piece.mvcc_gen}:{manifest.logical_digest}"
+        f":files={inventory[0]}:bytes={inventory[1]}"
+    )
+
+
+def _authentication_stamp(
+    accepted: Any,
+    manifest: ProjectionManifest,
+    *,
+    inventory: tuple[int, int] | None = None,
+    directory: Path | None = None,
+) -> dict[str, object]:
+    resolved_inventory = (
+        inventory
+        if inventory is not None
+        else (None if directory is None else _mvcc_generation_inventory(directory, manifest))
+    )
+    stamp: dict[str, object] = {
         "authenticator": _SOURCE_AUTHENTICATOR,
         "storage_schema_version": PROJECTION_STORAGE_SCHEMA_VERSION,
-        "physical_digest": _piece_digest_token(manifest),
+        "physical_digest": _piece_digest_token(manifest, inventory=resolved_inventory),
         "logical_digest": manifest.logical_digest,
         # The coordinate fields a piece's verification identity binds, which
         # the assembler's and a reader's coordinate both carry.
@@ -83,6 +127,9 @@ def _authentication_stamp(accepted: Any, manifest: ProjectionManifest) -> dict[s
             accepted.compiler.schema_version,
         ],
     }
+    if resolved_inventory is not None:
+        stamp["tree_inventory"] = [resolved_inventory[0], resolved_inventory[1]]
+    return stamp
 
 
 def _authentication_stamps(directory: Path) -> list[dict[str, object]]:
@@ -174,7 +221,10 @@ def _head_stamp(
         (
             item
             for item in stamps
-            if item.get("coordinate") == coordinate and item.get("logical_digest") == logical_digest
+            if item.get("coordinate") == coordinate
+            and item.get("logical_digest") == logical_digest
+            and isinstance(item.get("tree_inventory"), list)
+            and str(item.get("physical_digest", "")).startswith("mvcc:v3:")
         ),
         None,
     )
@@ -232,9 +282,13 @@ def _write_stamp_ring_locked(directory: Path, stamps: list[dict[str, object]]) -
 
 
 def _record_authentication_stamp(
-    directory: Path, accepted: Any, manifest: ProjectionManifest
-) -> None:
-    stamp = _authentication_stamp(accepted, manifest)
+    directory: Path,
+    accepted: Any,
+    manifest: ProjectionManifest,
+    *,
+    inventory: tuple[int, int] | None = None,
+) -> dict[str, object]:
+    stamp = _authentication_stamp(accepted, manifest, inventory=inventory, directory=directory)
     with stamp_ring_guard(directory):
         # Read the pointer and the ring under the guard, so the ring written
         # here is merged from the latest of both.
@@ -246,6 +300,7 @@ def _record_authentication_stamp(
             head,
         )
         _write_stamp_ring_locked(directory, retained)
+    return stamp
 
 
 def retain_serving_head_stamp_locked(
@@ -281,7 +336,11 @@ def retain_serving_head_stamp_locked(
 
 
 def record_source_built_mvcc(
-    directory: Path, *, accepted: Any, manifest: ProjectionManifest
+    directory: Path,
+    *,
+    accepted: Any,
+    manifest: ProjectionManifest,
+    inventory: tuple[int, int] | None = None,
 ) -> dict[str, object]:
     """Mark one freshly committed MVCC generation ready and source-authenticated."""
     from cruxible_core.indexes.mvcc import mark_mvcc_generation_authenticated
@@ -293,8 +352,7 @@ def record_source_built_mvcc(
         expected=accepted,
         logical_digest=manifest.logical_digest,
     )
-    _record_authentication_stamp(directory, accepted, manifest)
-    return _authentication_stamp(accepted, manifest)
+    return _record_authentication_stamp(directory, accepted, manifest, inventory=inventory)
 
 
 def forget_ephemeral_directory_metadata(directory: Path) -> None:
@@ -785,14 +843,17 @@ class ProjectionHandle:
             raise ProjectionIntegrityError("bound typed projection file identity changed")
         if mvcc_is_source_authenticated(self._verification_identity):
             return
-        if _authentication_stamp(self.accepted, self.manifest) in _trusted_stamps(directory):
+        inventory = projection_tree_inventory(self)
+        if _authentication_stamp(
+            self.accepted, self.manifest, inventory=inventory
+        ) in _trusted_stamps(directory):
             record_verified_mvcc_gen(self._verification_identity, source_authenticated=True)
             return
         from cruxible_core.indexes.typed_sqlite import authenticate_source_rows
 
         authenticate_source_rows(self, repository=repository or self.typed.repository)
         record_verified_mvcc_gen(self._verification_identity, source_authenticated=True)
-        _record_authentication_stamp(directory, self.accepted, self.manifest)
+        _record_authentication_stamp(directory, self.accepted, self.manifest, inventory=inventory)
 
     @property
     def citations(self) -> Any:
