@@ -1769,6 +1769,7 @@ class Tx:
         target: SubjectTarget
         out_ref: Ref[Any]
         skip_key_preds: set[str] = set()
+        key_parts: tuple[CreateKeyPart, ...] = ()
         if create_key is not None:
             label = self._next_label(f"{kind}_{subject_id or 'raw'}")
             key_parts = tuple(
@@ -1815,12 +1816,9 @@ class Tx:
                 if kind_info is not None and kind_info.rule == "keys" and len(kind_info.keys) == 1:
                     key_pred = kind_info.keys[0]
                     label = self._next_label(f"{kind}_{sid}")
+                    key_parts = (CreateKeyPart(predicate=key_pred, value=sid),)
                     self._changes.append(
-                        CreateChange(
-                            subject_kind=kind,
-                            label=label,
-                            key=(CreateKeyPart(predicate=key_pred, value=sid),),
-                        )
+                        CreateChange(subject_kind=kind, label=label, key=key_parts)
                     )
                     created = CreatedSubject(created=label)
                     self._created_labels[(kind, sid)] = label
@@ -1874,7 +1872,7 @@ class Tx:
             pending_snapshot=pending_snapshot,
             label_counter=label_counter,
         )
-        if create_key is not None:
+        if key_parts:
             # A typed dependent can refer to this raw label. Resolve it only after
             # staging succeeds, so rollback cannot leave an alias for a reused label.
             existing_sid = self._resolve_existing_subject_id(kind, None, key_parts)

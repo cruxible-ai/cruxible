@@ -531,9 +531,9 @@ def test_ambiguous_key_holders_refuse_safely(
     assert cx.get(HintAdvisory, rows[1].ref).status == "second"
 
 
-@pytest.mark.parametrize("raw_owner", [False, True], ids=["typed", "raw"])
+@pytest.mark.parametrize("owner_form", ["typed", "raw_key", "raw_positional"])
 def test_restaged_existing_key_endpoint_reconciles_optional_and_many_removals(
-    raw_owner: bool,
+    owner_form: str,
     playbill_http: tuple[TestClient, str, Path],  # noqa: F811
     tmp_path: Path,
 ) -> None:
@@ -577,7 +577,9 @@ def test_restaged_existing_key_endpoint_reconciles_optional_and_many_removals(
     # Re-stage the existing owner in the same tx as updating the composite record to clear note,
     # drop "beta" from tags, and keep o1 while dropping o2 from reviewers.
     with cx.tx(because="Re-stage existing owner and clear optional/many fields on pair") as tx:
-        if raw_owner:
+        if owner_form == "raw_positional":
+            o1_again = tx.put_raw(KeyOwner.kind, "OWN-1", name="Alice-2")
+        elif owner_form == "raw_key":
             o1_again = tx.put_raw(KeyOwner.kind, create_key={"id": "OWN-1"}, name="Alice-2")
         else:
             owner_row = cx.get(KeyOwner, "own-1")
@@ -599,6 +601,8 @@ def test_restaged_existing_key_endpoint_reconciles_optional_and_many_removals(
     assert after.note is None
     assert after.tags == ["alpha"]
     assert [r.id for r in after.reviewers] == ["own-1"]
+    (retained,) = after.claims("reviewers")
+    assert retained.claim_id in {claim.claim_id for claim in before.claims("reviewers")}
     assert cx.get(KeyOwner, "own-1").name == "Alice-2"
 
 
