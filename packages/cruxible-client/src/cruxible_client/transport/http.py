@@ -483,7 +483,7 @@ class CruxibleClient:
         principal_id: str,
         permission_mode: contracts.RuntimeCredentialPermissionMode,
         label: str | None = None,
-        principal_proof: _t.RuntimeCredentialPrincipalProof | None = None,
+        principal_proof: _t.AnyRuntimeCredentialPrincipalProof | None = None,
         dry_run: bool | None = None,
         at: str | None = None,
     ) -> contracts.RuntimeCredentialResult:
@@ -533,7 +533,7 @@ class CruxibleClient:
         instance_id: str,
         credential_id: str,
         *,
-        principal_proof: _t.RuntimeCredentialPrincipalProof | None = None,
+        principal_proof: _t.AnyRuntimeCredentialPrincipalProof | None = None,
         dry_run: bool | None = None,
         at: str | None = None,
     ) -> contracts.RuntimeCredentialResult:

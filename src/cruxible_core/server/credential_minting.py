@@ -18,15 +18,16 @@ from __future__ import annotations
 import hashlib
 from datetime import timedelta
 
-from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.placeholders import placeholder
 from cruxible_client.contracts.repairs import RepairOperation
 from cruxible_client.contracts.runtime_credentials import (
     RUNTIME_CREDENTIAL_PROOF_MAX_SKEW_SECONDS,
-    RuntimeCredentialPrincipalProof,
+    AnyRuntimeCredentialPrincipalProof,
+    runtime_credential_mint_statement_bytes,
     verify_runtime_credential_proof,
 )
 from cruxible_client.contracts.temporal import parse_datetime, utc_now
+from cruxible_client.contracts.types import PrincipalRecord
 from cruxible_core.errors import (
     PrincipalRefusedError,
     RuntimeCredentialNotFoundError,
@@ -105,11 +106,11 @@ def _proof_invalid(
 
 
 def _verified_proof_digest(
-    proof: RuntimeCredentialPrincipalProof,
+    proof: AnyRuntimeCredentialPrincipalProof,
     *,
     instance_id: str,
     principal_id: str,
-    public_key: str,
+    principal: PrincipalRecord,
     permission_mode: str,
     label: str,
     rotating: str | None = None,
@@ -131,7 +132,7 @@ def _verified_proof_digest(
     assert issued_at is not None  # the statement model refuses anything else
     if abs(utc_now() - issued_at) > timedelta(seconds=RUNTIME_CREDENTIAL_PROOF_MAX_SKEW_SECONDS):
         raise _proof_invalid(principal_id, permission_mode, "it was not signed just now", rotating)
-    if not verify_runtime_credential_proof(proof, public_key=public_key):
+    if not verify_runtime_credential_proof(proof, principal=principal):
         raise _proof_invalid(
             principal_id,
             permission_mode,
@@ -141,10 +142,18 @@ def _verified_proof_digest(
     return _proof_digest(proof)
 
 
-def _proof_digest(proof: RuntimeCredentialPrincipalProof) -> str:
-    """The single-use identity of one signed consent."""
+def _proof_digest(proof: AnyRuntimeCredentialPrincipalProof) -> str:
+    """The single-use identity of one signed consent statement.
 
-    return "sha256:" + hashlib.sha256(canonical_bytes(proof.model_dump(mode="json"))).hexdigest()
+    Hashing the canonical statement (which carries the single-use nonce and
+    timestamp) prevents replaying the same signed statement across v1/v2
+    envelopes or ECDSA signature malleability.
+    """
+
+    return (
+        "sha256:"
+        + hashlib.sha256(runtime_credential_mint_statement_bytes(proof.statement)).hexdigest()
+    )
 
 
 def _require_auth_on() -> None:
@@ -165,7 +174,7 @@ def _principal_authority(
     principal_id: str,
     mode_name: str,
     label: str,
-    principal_proof: RuntimeCredentialPrincipalProof | None,
+    principal_proof: AnyRuntimeCredentialPrincipalProof | None,
     auth_context: ResolvedAuthContext | None,
     rotating: str | None = None,
 ) -> str | None:
@@ -202,7 +211,7 @@ def _principal_authority(
             principal_proof,
             instance_id=instance_id,
             principal_id=principal_id,
-            public_key=registered.public_key,
+            principal=registered,
             permission_mode=mode_name,
             label=label,
             rotating=rotating,
@@ -218,7 +227,7 @@ def mint_principal_credential(
     principal_id: str,
     permission_mode: PermissionMode,
     label: str | None,
-    principal_proof: RuntimeCredentialPrincipalProof | None,
+    principal_proof: AnyRuntimeCredentialPrincipalProof | None,
     auth_context: ResolvedAuthContext | None,
     observe: StateObserver | None = None,
 ) -> CreatedRuntimeCredential:
@@ -261,7 +270,7 @@ def rotate_principal_credential(
     *,
     instance_id: str,
     credential_id: str,
-    principal_proof: RuntimeCredentialPrincipalProof | None,
+    principal_proof: AnyRuntimeCredentialPrincipalProof | None,
     auth_context: ResolvedAuthContext | None,
     observe: StateObserver | None = None,
 ) -> CreatedRuntimeCredential:

@@ -113,6 +113,9 @@ if TYPE_CHECKING:
         RunbookRunResult as RunbookRunResult,
     )
     from cruxible_client.contracts.runtime_credentials import (
+        AnyRuntimeCredentialPrincipalProof as AnyRuntimeCredentialPrincipalProof,
+    )
+    from cruxible_client.contracts.runtime_credentials import (
         RuntimeCredentialPrincipalProof as RuntimeCredentialPrincipalProof,
     )
     from cruxible_client.contracts.types import (
@@ -225,6 +228,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "RetireRequest": ("cruxible_client.contracts.write", "RetireRequest"),
     "RunbookPreview": ("cruxible_client.contracts.runbooks", "RunbookPreview"),
     "RunbookRunResult": ("cruxible_client.contracts.runbooks", "RunbookRunResult"),
+    "AnyRuntimeCredentialPrincipalProof": (
+        "cruxible_client.contracts.runtime_credentials",
+        "AnyRuntimeCredentialPrincipalProof",
+    ),
     "RuntimeCredentialPrincipalProof": (
         "cruxible_client.contracts.runtime_credentials",
         "RuntimeCredentialPrincipalProof",

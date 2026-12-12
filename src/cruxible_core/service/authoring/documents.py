@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from cruxible_client.contracts.actor_types import TransportCapability
 from cruxible_client.contracts.attestations import (
-    ApprovalAttestation,
+    AnyApprovalAttestation,
     ApprovalSubmission,
     VerifiedApproval,
     verify_approval,
@@ -384,7 +384,7 @@ def service_submit_playbill_approval(
     instance: PlaybillInstance,
     *,
     proposal_id: str,
-    attestation: ApprovalAttestation,
+    attestation: AnyApprovalAttestation,
     authenticated_submitter: str,
     activate_when_complete: bool = False,
     may_activate: bool = False,
@@ -442,7 +442,7 @@ def _service_submit_playbill_approval_inner(
     instance: PlaybillInstance,
     *,
     proposal_id: str,
-    attestation: ApprovalAttestation,
+    attestation: AnyApprovalAttestation,
     authenticated_submitter: str,
     activate_when_complete: bool = False,
     may_activate: bool = False,

@@ -12,7 +12,7 @@ from cruxible_client.contracts import (
     NEXT_MAX_LIMIT,
     FloorExportPart,
 )
-from cruxible_client.contracts.attestations import ApprovalAttestation
+from cruxible_client.contracts.attestations import AnyApprovalAttestation
 from cruxible_client.contracts.authoring.inputs import AuthoringInput
 from cruxible_client.contracts.authoring_landing import AuthoringAccept
 from cruxible_client.contracts.builtin_claim_types import BuiltinClaimTypeName
@@ -148,7 +148,7 @@ class ProposePrincipalRequest(_StrictPlaybillRequest):
 
 
 class ApprovalRequest(_StrictPlaybillRequest):
-    attestation: ApprovalAttestation
+    attestation: AnyApprovalAttestation
     #: Sign only: leave activating a now-complete candidate to someone else.
     hold: bool = False
     #: The candidate digest the signer reviewed: the approval then settles that

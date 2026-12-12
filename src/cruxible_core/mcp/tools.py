@@ -16,7 +16,7 @@ from cruxible_client import contracts
 from cruxible_client.authoring.inputs import AuthoringInput, ClaimInput
 from cruxible_client.authoring.links import GuidanceLinkOutcome
 from cruxible_client.contracts._read_limits import PROPOSAL_REASON_CODE_HELP
-from cruxible_client.contracts.attestations import ApprovalAttestation
+from cruxible_client.contracts.attestations import AnyApprovalAttestation
 from cruxible_client.contracts.authoring.models import (
     BlockDetachResult,
     SnapshotSelectionObservation,
@@ -771,7 +771,7 @@ def register_tools(
         instance_id: InstanceId = None,
         *,
         proposal_id: str,
-        attestation: ApprovalAttestation,
+        attestation: AnyApprovalAttestation,
         hold: Annotated[bool, Field(description=_HOLD_DESCRIPTION)] = False,
     ) -> contracts.ProposalApprovalResult:
         """Submit an approval; stale lowering origins return a fresh proposal to review."""

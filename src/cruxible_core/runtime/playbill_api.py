@@ -22,7 +22,7 @@ from cruxible_client.contracts.attestation_evidence import (
     ClaimAttestationEvidenceRequest,
     ClaimAttestationEvidenceResult,
 )
-from cruxible_client.contracts.attestations import ApprovalAttestation
+from cruxible_client.contracts.attestations import AnyApprovalAttestation
 from cruxible_client.contracts.authoring.inputs import AuthoringInput
 from cruxible_client.contracts.authoring.models import (
     AuthoringExpectation,
@@ -1690,7 +1690,7 @@ def playbill_submit_approval(
     instance_id: str,
     proposal_id: str,
     *,
-    attestation: ApprovalAttestation,
+    attestation: AnyApprovalAttestation,
     hold: bool = False,
     reviewed_candidate_digest: str | None = None,
     workspace_observation: dict[str, Any] | None = None,
