@@ -49,7 +49,7 @@ only its client.
       "command": "uvx",
       "args": ["cruxible", "mcp"],
       "env": {
-        "CRUXIBLE_SERVER_SOCKET": "/home/me/.cruxible/run/daemon.sock",
+        "CRUXIBLE_SERVER_SOCKET": "/path/to/.cruxible/run/daemon.sock",
         "CRUXIBLE_INSTANCE_ID": "inst_…",
         "CRUXIBLE_PRINCIPAL_ID": "agent-b"
       }
