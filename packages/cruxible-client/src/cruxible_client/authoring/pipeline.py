@@ -2997,6 +2997,7 @@ class PipelineDraft:
                             if uses_subject_filter
                             else None
                         ),
+                        live_subjects_only=True,
                     )
                     q_params = (
                         (

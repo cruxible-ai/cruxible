@@ -1284,7 +1284,6 @@ def service_run_playbill_query(
     receipt_journal: PlaybillQueryReceiptJournal | None = None,
     procedure_read: ProcedureReadCeiling | None = None,
     shared_cache: SharedQueryReadCache | None = None,
-    live_subjects_only: bool = False,
 ) -> PlaybillQueryRunV1:
     """Execute one accepted QueryDefinition at one accepted coordinate.
 
@@ -1306,7 +1305,6 @@ def service_run_playbill_query(
             evaluation_time=evaluation_time,
             parameters=parameters,
             budgets=budgets,
-            live_subjects_only=live_subjects_only,
             external_readers=external_readers,
             procedure_read=procedure_read,
             shared_cache=shared_cache,
