@@ -31,8 +31,9 @@ state root, which the scale guard's tracing does not see), plus four of this
 file's, each counted on the measuring thread inside the window:
 
 - ``realpaths``: calls of ``os.path.realpath``;
-- ``mvcc_full_table_scans``: calls to ``mvcc.compute_mvcc_table_sums``
-  (full-table logical recomputation on an incremental route);
+- ``mvcc_full_table_scans``: calls to ``mvcc.compute_mvcc_table_sums`` or
+  ``typed_sqlite.compute_table_sums`` (full-table logical recomputation or
+  cold-rebuild fallback on an incremental route);
 - ``git_listed_names``: names ledger directory listings returned
   (``GitLedger.tree_child_names``);
 - ``persistent_sets``: ``PersistentMap.set`` calls.
@@ -76,6 +77,7 @@ from cruxible_client.contracts.procedures.line_specs import (
 )
 from cruxible_core.governance.keys import generate_client_principal_key
 from cruxible_core.indexes import mvcc as projection_mvcc
+from cruxible_core.indexes import typed_sqlite as projection_typed_sqlite
 from cruxible_core.ledger.git import GitLedger
 from cruxible_core.procedures.reference_binding import authored_procedure
 from cruxible_core.runtime import playbill_api
@@ -263,6 +265,7 @@ def _extra_counters() -> Iterator[None]:
         patch.setattr(os.path, "realpath", counted_realpath)
 
         compute_sums = projection_mvcc.compute_mvcc_table_sums
+        compute_logical_sums = projection_typed_sqlite.compute_table_sums
 
         def counted_mvcc_scan(*args: Any, **kwargs: Any) -> Any:
             window = _measuring()
@@ -271,7 +274,15 @@ def _extra_counters() -> Iterator[None]:
                 _caller("mvcc_full_table_scans")
             return compute_sums(*args, **kwargs)
 
+        def counted_logical_scan(*args: Any, **kwargs: Any) -> Any:
+            window = _measuring()
+            if window is not None:
+                window.counts["mvcc_full_table_scans"] += 1
+                _caller("mvcc_full_table_scans")
+            return compute_logical_sums(*args, **kwargs)
+
         patch.setattr(projection_mvcc, "compute_mvcc_table_sums", counted_mvcc_scan)
+        patch.setattr(projection_typed_sqlite, "compute_table_sums", counted_logical_scan)
 
         child_names = GitLedger.tree_child_names
 
@@ -519,6 +530,7 @@ CEILINGS: dict[str, dict[str, int]] = {
 # ``cards/claims`` shards on a run where a random Claim ID opened a new shard, and
 # a flat directory such as ``cards/subjects/<kind>`` grows with the instance.
 for _route in ROUTES:
+    CEILINGS.setdefault(_route, {})["mvcc_full_table_scans"] = 0
     if _route != "tick.facts":
         CEILINGS.setdefault(_route, {})["git_listed_names"] = 0
 assert all(set(counters) <= set(ALL) for counters in CEILINGS.values())
