@@ -446,7 +446,7 @@ def _attributed_writes() -> dict[str, dict[str, Callable[[], object]]]:
         ProviderRetireRequest,
     )
     from cruxible_core.runtime import playbill_api as api
-    from cruxible_core.service.discovery.curation import PlaybillBlockObserveRequestV1
+    from cruxible_core.service.discovery.block_observations import PlaybillBlockObserveRequestV1
     from cruxible_core.service.procedures.procedure_runs import LineRunRequest, ProcedureRunRequest
 
     preview = {"dry_run": True}

@@ -1,1 +1,0 @@
-"""Curation package."""

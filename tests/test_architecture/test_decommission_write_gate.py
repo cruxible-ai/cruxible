@@ -143,15 +143,6 @@ DECLARED_WRITE_GATES: dict[str, frozenset[str]] = {
     "cruxible_core/service/discovery/block_observations.py": frozenset(
         {"service_observe_playbill_blocks"}
     ),
-    # Curation is served by no surface in 0.5.0; its rulings stay gated in the tree.
-    "cruxible_core/service/discovery/curation.py": frozenset(
-        {
-            "service_overrule_playbill_curation",
-            "service_suppress_playbill_curation",
-            "service_unsuppress_playbill_curation",
-            "service_accept_fixed_playbill_curation",
-        }
-    ),
     "cruxible_core/service/procedures/measurements.py": frozenset(
         {"service_measure_playbill_procedure"}
     ),

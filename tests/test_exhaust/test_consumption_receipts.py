@@ -11,7 +11,6 @@ import pytest
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.canonical import Sha256Value, typed_digest
 from cruxible_client.contracts.projection import AcceptedCoordinate
-from cruxible_core.curation.review_operational import ReviewOperationalStoreError
 from cruxible_core.exhaust.consumption import (
     QUALIFYING_CONSUMPTION_OPERATIONS,
     ConsumptionContextV1,
@@ -21,6 +20,7 @@ from cruxible_core.exhaust.consumption import (
     consumption_artifacts_for_dependency_closure,
     record_consumption,
 )
+from cruxible_core.exhaust.review_operational import ReviewOperationalStoreError
 from cruxible_core.governance.actor_context import GovernedActorContext
 from tests.core_support._support import initialize_local
 
@@ -239,11 +239,9 @@ def test_consumption_checks_the_complete_coordinate_before_writing(tmp_path: Pat
     assert instance.review_operational_store().head().initialized is False
 
 
-def test_a_local_daemon_records_no_receipts_and_dead_vocabulary_stands_down(
+def test_a_local_daemon_records_no_receipts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cruxible_core.curation.curation_detectors import _dead_vocabulary
-
     monkeypatch.delenv("CRUXIBLE_CONSUMPTION_RECEIPTS")
     instance, _owner = initialize_local(tmp_path)
     coordinate = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
@@ -258,14 +256,6 @@ def test_a_local_daemon_records_no_receipts_and_dead_vocabulary_stands_down(
         == ()
     )
     assert instance.review_operational_store().head().initialized is False
-    detections, coverage = _dead_vocabulary(
-        instance=instance,
-        tree=instance.tree_at(coordinate.git_oid),
-        generation=0,
-        operational_head_digest="sha256:" + "0" * 64,
-    )
-    assert detections == ()
-    assert [item.reason for item in coverage.omissions] == ["consumption_receipts_off"]
 
 
 def test_an_unknown_receipt_setting_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -323,7 +313,6 @@ def test_a_historical_first_read_cannot_backdate_resumed_observation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from cruxible_core.claims.closure import dependency_artifacts
-    from cruxible_core.curation import curation_detectors as detectors
     from cruxible_core.exhaust import consumption
     from tests.core_support._knowledge_loop_support import seed_claims
 
@@ -365,11 +354,3 @@ def test_a_historical_first_read_cannot_backdate_resumed_observation(
     # The receipt describes what it read; observation resumed at the head.
     assert receipt.accepted_coordinate == historical
     assert consumption_aggregate(instance).observed_since_generation == generation
-    monkeypatch.setattr(detectors, "DEAD_VOCABULARY_MINIMUM_ZERO_TOUCH_GENERATIONS", 1)
-    detections, _coverage = detectors._dead_vocabulary(
-        instance=instance,
-        tree=tree,
-        generation=generation,
-        operational_head_digest="sha256:" + "0" * 64,
-    )
-    assert vocabulary.identity not in {item.subject for item in detections}

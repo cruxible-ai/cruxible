@@ -123,14 +123,6 @@ from cruxible_core.claims.claim_type_migrations import ClaimTypeMigrationRequest
 from cruxible_core.coverage.adapter import WorkingSourceObservation
 from cruxible_core.coverage.contracts import CoverageAccessProfile, CoverageCardBudget
 from cruxible_core.coverage.indexes import CoverageScanBudget
-from cruxible_core.curation.curation_calibration import (
-    AUDIT_BUDGET_DEFAULT_MAX_BYTES,
-    AUDIT_BUDGET_DEFAULT_MAX_ROWS,
-    AUDIT_BUDGET_MAX_MAX_BYTES,
-    AUDIT_BUDGET_MAX_MAX_ROWS,
-    AUDIT_BUDGET_MIN_MAX_BYTES,
-    AUDIT_BUDGET_MIN_MAX_ROWS,
-)
 from cruxible_core.mcp import handlers
 from cruxible_core.mcp.results import (
     McpConsoleResult,
@@ -140,6 +132,14 @@ from cruxible_core.mcp.results import (
 )
 from cruxible_core.mcp.target import MCP_INSTANCE_ENV, require_instance_id
 from cruxible_core.mcp.tool_prompts import tool_description
+from cruxible_core.query.audit_calibration import (
+    AUDIT_BUDGET_DEFAULT_MAX_BYTES,
+    AUDIT_BUDGET_DEFAULT_MAX_ROWS,
+    AUDIT_BUDGET_MAX_MAX_BYTES,
+    AUDIT_BUDGET_MAX_MAX_ROWS,
+    AUDIT_BUDGET_MIN_MAX_BYTES,
+    AUDIT_BUDGET_MIN_MAX_ROWS,
+)
 
 
 class McpBlockQuery(BaseModel):

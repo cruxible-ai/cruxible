@@ -11,7 +11,7 @@ import pytest
 
 from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.projection import AcceptedCoordinate
-from cruxible_core.curation.review_operational import (
+from cruxible_core.exhaust.review_operational import (
     PlaybillReviewOperationalEventV1,
     ReviewOperationalConcurrentChangeError,
     ReviewOperationalPartitionHeadV1,
@@ -348,7 +348,7 @@ def _curation_append(store: ReviewOperationalStore, coordinate, partition: str, 
 def test_a_reader_rereads_only_the_sequences_written_since_it_last_looked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cruxible_core.curation.review_operational import reset_review_operational_replays
+    from cruxible_core.exhaust.review_operational import reset_review_operational_replays
 
     instance, _owner = initialize_local(tmp_path)
     coordinate = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
@@ -422,7 +422,7 @@ def _filtered(store: ReviewOperationalStore, lower: int, upper: int) -> list[str
 def test_a_generation_window_read_matches_the_filtered_family_and_tracks_every_change(
     tmp_path: Path,
 ) -> None:
-    from cruxible_core.curation.review_operational import reset_review_operational_replays
+    from cruxible_core.exhaust.review_operational import reset_review_operational_replays
 
     instance, _owner = initialize_local(tmp_path)
     coordinate = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
@@ -479,7 +479,7 @@ def test_a_generation_window_read_does_not_grow_with_history_outside_the_window(
 def test_has_events_answers_from_the_index_without_loading_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cruxible_core.curation.review_operational import reset_review_operational_replays
+    from cruxible_core.exhaust.review_operational import reset_review_operational_replays
 
     instance, _owner = initialize_local(tmp_path)
     coordinate = AcceptedCoordinate.from_internal(instance.accepted_coordinate())

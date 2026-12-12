@@ -38,7 +38,6 @@ SCAN_ROOTS = (
             "proposals",
             "governance",
             "providers",
-            "curation",
             "query",
             "derived",
             "exhaust",
