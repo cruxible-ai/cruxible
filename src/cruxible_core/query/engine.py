@@ -1439,6 +1439,12 @@ def evaluate_artifact_query(
     )
 
 
+def _entry_live_subjects_only(query: QueryDefinition, live_subjects_only: bool) -> bool:
+    return live_subjects_only or (
+        isinstance(query.entry, QueryEntry) and query.entry.live_subjects_only
+    )
+
+
 def _entry_rows(
     query: QueryDefinition,
     backend: ClaimQueryBackendV1,
@@ -1447,6 +1453,7 @@ def _entry_rows(
     live_subjects_only: bool = False,
 ) -> list[_Row]:
     assert isinstance(query.entry, QueryEntry)
+    entry_live_only = _entry_live_subjects_only(query, live_subjects_only)
     subject_id: str | None = None
     if query.entry.subject_id is not None:
         supplied = parameters.get(query.entry.subject_id.parameter)
@@ -1458,7 +1465,7 @@ def _entry_rows(
         subject_id = supplied
     rows: list[_Row] = []
     for path in backend.subjects(query.entry.subject_kinds, subject_id=subject_id):
-        if live_subjects_only:
+        if entry_live_only:
             subject = backend.subject(path)
             if subject is None or subject.shell.lifecycle.state != "live":
                 continue
@@ -1671,15 +1678,15 @@ def _evaluate(
     )
     clipped: set[QueryClippedBudget] = set()
 
+    entry_live_only = _entry_live_subjects_only(query, live_subjects_only)
+
     if entry_paths is None:
-        initial_rows = _entry_rows(
-            query, backend, parameters, live_subjects_only=live_subjects_only
-        )
+        initial_rows = _entry_rows(query, backend, parameters, live_subjects_only=entry_live_only)
     else:
         initial_rows = [
             _Row(bindings={query.entry.binding: path})
             for path in entry_paths
-            if not live_subjects_only
+            if not entry_live_only
             or (
                 (subject := backend.subject(path)) is not None
                 and subject.shell.lifecycle.state == "live"

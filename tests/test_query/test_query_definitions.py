@@ -1131,3 +1131,72 @@ def test_explicit_path_specs_still_receive_the_path_budget_defaults():
         assert budget.max_paths == 20000
         assert budget.max_paths_per_result == 100
         assert budget.max_traversal_depth == len(defaulted.traversal)
+
+
+def test_query_entry_live_subjects_only_wire_digest_and_compat() -> None:
+    from cruxible_client.contracts.query.authored import query_spec_from_definition
+
+    default_query = active_work_query()
+    assert isinstance(default_query.entry, QueryEntry)
+    assert default_query.entry.live_subjects_only is False
+    assert "live_subjects_only" not in default_query.model_dump(mode="json")["entry"]
+    assert "live_subjects_only" not in query_definition_wire(default_query)["entry"]
+
+    live_query = active_work_query(
+        entry=QueryEntry(
+            binding="item",
+            subject_kinds=("project.work_item",),
+            live_subjects_only=True,
+        )
+    )
+    assert live_query.artifact_format == "cruxible-query-definition-v3"
+    assert live_query.entry.live_subjects_only is True
+    assert live_query.model_dump(mode="json")["entry"]["live_subjects_only"] is True
+    assert query_definition_wire(live_query)["entry"]["live_subjects_only"] is True
+    assert query_definition_digest(live_query) != query_definition_digest(default_query)
+
+    rendered_live = render_query_definition(live_query)
+    assert parse_query_definition(rendered_live, path=QUERY_PATH) == live_query
+
+    # Explicit false is non-canonical on the wire: default omission keeps one wire form per meaning.
+    non_canonical = json.loads(render_query_definition(default_query))
+    non_canonical["entry"]["live_subjects_only"] = False
+    with pytest.raises(QueryDefinitionFormatError, match="canonical wire form"):
+        parse_query_definition(
+            (json.dumps(non_canonical, indent=2, sort_keys=True) + "\n").encode(),
+            path=QUERY_PATH,
+        )
+
+    # StrictBool refuses coerced truthy/falsy scalars.
+    for bad in (1, 0, "true", "false"):
+        with pytest.raises(ValidationError):
+            QueryEntry.model_validate(
+                {
+                    "binding": "item",
+                    "subject_kinds": ["project.work_item"],
+                    "live_subjects_only": bad,
+                }
+            )
+
+    # Authored compact DSL refuses rather than silently dropping live_subjects_only=True.
+    simple_live = QueryDefinition(
+        identity=ArtifactIdentity(kind="QueryDefinition", name="project.live_items"),
+        entry=QueryEntry(
+            binding="item",
+            subject_kinds=("project.work_item",),
+            live_subjects_only=True,
+        ),
+        result_binding="item",
+        result_shape="subject",
+        result_cardinality="many",
+        dedupe="subject",
+        evaluation_policy=QueryEvaluationPolicy(
+            visible_verdicts=("supported",),
+            visible_currency=("current",),
+            conflict_behavior="surface_conflicts",
+        ),
+        default_budgets=QueryBudgets(max_results=100, max_traversal_depth=1),
+        maximum_budgets=QueryBudgets(max_results=1000, max_traversal_depth=1),
+    )
+    with pytest.raises(ValueError, match="explicit typed definition"):
+        query_spec_from_definition(simple_live)
