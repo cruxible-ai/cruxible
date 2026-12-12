@@ -598,6 +598,7 @@ has tag `cruxible-provider-runtime-operational-config-v1` and these entries:
 | `deployments` | `[]` | Digest-keyed local Provider deployment records. |
 | `provider_repository` | `null` | Operator-configured provider repository used by `provider list` and name-based installs. |
 | `provider_index_urls` | `[]` | Explicit allowed package indexes and download origins, in lookup order. Without these, an install by name and a transferred wheel resolve from PyPI, and a repository install must supply locked dependency wheels. |
+| `allowed_provider_builds` | `null` | Optional daemon-wide provider-build allowlist of exact `{package, version, wheel_sha256, lock_sha256}` entries. Unset (`null`) keeps the local unrestricted default; set (including `[]`) fails closed at install, kit reuse, and runtime bind for every non-builtin provider not listed with all four exact values. |
 | `workspace_allowed_roots` | `[]` | Canonical absolute roots that widen `workspace.file` beyond an attached workspace; these are daemon-local authority and never come from an environment variable. The daemon state root, its trust, custody, Provider-secret, and instance substrate stay refused inside any allowed root. |
 | `upload_root` | `null` | A daemon-owned directory where evidence uploads are staged; it must not overlap the state, registry, instance or trust directories. Unset, uploads are refused as not configured. |
 | `upload_max_bytes` | `16777216` | The largest file one evidence upload may carry (at most 1 GiB). |

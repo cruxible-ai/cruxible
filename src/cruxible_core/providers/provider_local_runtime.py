@@ -79,6 +79,50 @@ from cruxible_core.runtime.execution_policy import (
 )
 
 _READ_CHUNK = 65_536
+AllowedProviderBuildKey = tuple[str, str, str, str]
+
+
+def provider_build_identity_tuple(provider: object) -> AllowedProviderBuildKey | None:
+    """Return exact ``(package, version, wheel_sha256, lock_sha256)`` for a packaged Provider."""
+
+    if not isinstance(provider, ProviderV2):
+        return None
+    local_env = provider.runtime_artifact.local_env
+    if local_env is None:
+        return None
+    dist = provider.runtime_artifact.distribution
+    return (dist.name, dist.version, dist.sha256, local_env.lock_sha256)
+
+
+def require_provider_build_allowed_for_runtime(
+    provider: object,
+    allowed_provider_builds: frozenset[AllowedProviderBuildKey] | None,
+) -> None:
+    """Enforce daemon ``allowed_provider_builds`` fail-closed at admission and bind."""
+
+    if allowed_provider_builds is None:
+        return
+    key = provider_build_identity_tuple(provider)
+    if key is not None and key in allowed_provider_builds:
+        return
+    if key is None:
+        raise ProviderLocalRuntimeRefused(
+            "provider_build_not_allowed",
+            "provider build lacks exact distribution and lock identity required by "
+            "allowed_provider_builds",
+        )
+    package, version, wheel_sha256, lock_sha256 = key
+    raise ProviderLocalRuntimeRefused(
+        "provider_build_not_allowed",
+        f"provider build {package}=={version} (wheel {wheel_sha256[:19]}, "
+        f"lock {lock_sha256[:19]}) is not permitted by daemon allowed_provider_builds",
+        details={
+            "package": package,
+            "version": version,
+            "wheel_sha256": wheel_sha256,
+            "lock_sha256": lock_sha256,
+        },
+    )
 
 
 def _sha256(content: bytes) -> str:
@@ -2677,12 +2721,14 @@ class ProviderLocalRuntimeInvoker:
         secret_resolvers: ProviderSecretResolverRegistry,
         process_leases: ProviderProcessLeaseStore,
         driver: LocalProviderExecutionDriver | None = None,
+        allowed_provider_builds: frozenset[AllowedProviderBuildKey] | None = None,
     ) -> None:
         self._deployments = dict(deployments_by_digest)
         self._accepted_providers = dict(accepted_providers_by_digest)
         self._secret_resolvers = secret_resolvers
         self._process_leases = process_leases
         self._driver = driver or LocalProviderExecutionDriver()
+        self._allowed_provider_builds = allowed_provider_builds
 
     def bind_provider(
         self,
@@ -2715,6 +2761,7 @@ class ProviderLocalRuntimeInvoker:
             occurrence.operation,
             occurrence.implementation_digest,
             deployment,
+            allowed_provider_builds=self._allowed_provider_builds,
         )
         if bound.binding != occurrence.local_execution:
             raise ProviderLocalRuntimeRefused(
@@ -2857,12 +2904,17 @@ class LocalProviderExecutionDriver:
         operation: DeclaredOperation,
         implementation_digest: str,
         deployment: LocalProviderDeploymentV1,
+        *,
+        allowed_provider_builds: frozenset[AllowedProviderBuildKey] | None = None,
     ) -> BoundLocalProviderV1:
         provider = accepted_provider.provider
         if not isinstance(provider, ProviderV2):
+            if allowed_provider_builds is not None:
+                require_provider_build_allowed_for_runtime(provider, allowed_provider_builds)
             raise ProviderLocalRuntimeRefused(
                 "unaccepted_provider", "local execution requires an accepted Provider v2"
             )
+        require_provider_build_allowed_for_runtime(provider, allowed_provider_builds)
         if provider.runtime_artifact.status != "accepted":
             raise ProviderLocalRuntimeRefused(
                 "acceptance_divergence", "Provider runtime artifact is not accepted"
@@ -4012,6 +4064,7 @@ finally:
 
 
 __all__ = [
+    "AllowedProviderBuildKey",
     "BoundLocalProviderV1",
     "EnvironmentProviderSecretResolver",
     "FileProviderSecretStore",
@@ -4024,6 +4077,8 @@ __all__ = [
     "ProviderMaterializationSealV2",
     "ProviderSecretResolverRegistry",
     "ProviderSpawnDeadline",
+    "provider_build_identity_tuple",
     "provider_environment_secret_key",
+    "require_provider_build_allowed_for_runtime",
     "translate_provider_budget",
 ]

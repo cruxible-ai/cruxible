@@ -159,6 +159,7 @@ from cruxible_core.governance.actor_context import GovernedActorContext
 from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProjectionCoordinate
 from cruxible_core.ledger.ledger_mirror import LedgerMirrorStateV1
 from cruxible_core.proposals.proposals import AuthenticatedActor
+from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
 from cruxible_core.runtime.execution_policy import (
     enforce_customer_code_execution_supported,
 )
@@ -976,6 +977,17 @@ def playbill_kit_status(instance_id: str, kit_id: str | None = None) -> KitStatu
 
 def playbill_kit_add(instance_id: str, request: KitAddRequest) -> KitChangeResult:
     check_permission("cruxible_kit_add", instance_id=instance_id)
+    manager = get_playbill_manager()
+    operator = manager.provider_runtime_operator()
+    try:
+        allowed_provider_builds = (
+            operator.require_operational_config().allowed_provider_build_keys()
+        )
+    except ProviderLocalRuntimeRefused:
+        from cruxible_core.service.procedures.provider_installation import _refuse_unavailable_lane
+
+        _refuse_unavailable_lane(operator)
+        raise
 
     def install(
         request: ProviderInstallRequest, *, expected_build: ExpectedProviderBuild | None = None
@@ -984,10 +996,9 @@ def playbill_kit_add(instance_id: str, request: KitAddRequest) -> KitChangeResul
         # hosted-execution gate as provider install.
         check_permission("cruxible_provider_install", instance_id=instance_id)
         enforce_customer_code_execution_supported()
-        manager = get_playbill_manager()
         return service_install_provider(
             manager.get(instance_id),
-            operator=manager.provider_runtime_operator(),
+            operator=operator,
             request=request,
             actor_id=_attributed_actor_id(instance_id),
             timestamp=canonical_candidate_timestamp(utc_now()),
@@ -998,12 +1009,13 @@ def playbill_kit_add(instance_id: str, request: KitAddRequest) -> KitChangeResul
         return _proposal_validation_boundary(
             "kit add",
             lambda: service_add_kit(
-                get_playbill_manager().get(instance_id),
+                manager.get(instance_id),
                 request,
                 actor_id=_attributed_actor_id(instance_id),
                 timestamp=canonical_candidate_timestamp(utc_now()),
                 install_provider=install,
                 may_activate=_permits("cruxible_proposal_activate", instance_id=instance_id),
+                allowed_provider_builds=allowed_provider_builds,
             ),
         )
 

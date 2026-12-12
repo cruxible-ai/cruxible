@@ -267,6 +267,32 @@ Runtimes that must execute Provider code run without
 `CRUXIBLE_HOSTED_SERVER_PROFILE` set: that is the ordinary single-tenant
 profile, and it is unchanged.
 
+## Provider Build Allowlist
+
+Operators who restrict a daemon to an approved set of published provider builds
+configure `allowed_provider_builds` in `<state-root>/daemon/provider-runtime.json`:
+
+```json
+{
+  "allowed_provider_builds": [
+    {
+      "package": "cruxible-provider-security",
+      "version": "0.7.0",
+      "wheel_sha256": "sha256:<64 hex chars>",
+      "lock_sha256": "sha256:<64 hex chars>"
+    }
+  ]
+}
+```
+
+Unset (`null`), the daemon keeps the local unrestricted default. When set
+(including `[]`), the daemon fails closed at provider install (index, wheel
+transfer, repository, and already-prepared/already-installed reuse), kit add
+(including already-installed or reused stand-in providers), and runtime
+admission/bind unless all four exact fields match an entry. Core built-ins
+(`workspace.file`, `workspace.files`) run in-process without a package build
+and remain available.
+
 ## Evidence Uploads
 
 A hosted runtime has no workspace mounts, so a scan or log reaches it as an
