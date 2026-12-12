@@ -123,16 +123,18 @@ def accept_blueprint(instance, owner, blueprint):
 
 
 def payloads(instance, run_id):
+    from cruxible_core.procedures.terminal_payloads import join_admission_bound_read
+
     access = BodyAccessContext(principal_id="test", can_read_body=True)
-    return [
-        (
-            row.record.event_kind,
-            parse_journal_payload(
-                instance.body_store().read(row.record.payload_digest, access=access)
-            ),
-        )
-        for row in _records_for_run(instance, run_id)
-    ]
+    bodies = instance.body_store()
+    results = []
+    for row in _records_for_run(instance, run_id):
+        kind = row.record.event_kind
+        value = parse_journal_payload(bodies.read(row.record.payload_digest, access=access))
+        if kind == "admission_bound":
+            value = join_admission_bound_read(value, bodies, access=access)
+        results.append((kind, value))
+    return results
 
 
 @pytest.mark.parametrize("positive", [True, False])
@@ -180,9 +182,9 @@ def test_child_occurrences_have_exact_bindings_and_replay_without_execution(
         if kind == "child_invocation" and value["verdict"] == "completed"
     ]
     assert len(children) == (2 if positive else 1)
-    # Per child: its two verified records and its consumption, a run-free body
-    # its completion cites (version 2).
-    assert len(verification_reads) == 3 * len(children)
+    # Each child verifies the two records and its consumption, plus the
+    # two split admission bodies. Count the actual CAS reads across children.
+    assert len(verification_reads) == 5 * len(children)
     assert len({item["receipt"]["run_id"] for item in children}) == len(children)
     for child_record in children:
         child_payloads = payloads(instance, child_record["receipt"]["run_id"])
