@@ -785,3 +785,253 @@ def test_cli_principal_rotate_daemon_and_add_webauthn(
         reset_permissions()
         get_playbill_manager().clear()
         reset_registry()
+
+
+def test_staged_daemon_key_cleaned_on_withdraw_and_reject_and_preserved_on_readmit(
+    tmp_path: Path,
+) -> None:
+    from cruxible_core.governance.keys import has_staged_daemon_key
+    from cruxible_core.service.proposals.proposals import (
+        service_readmit_playbill_proposal,
+        service_reject_playbill_proposal,
+        service_withdraw_playbill_proposal,
+    )
+
+    keys_dir = tmp_path / "client-keys"
+    owner = generate_client_principal_key(
+        keys_dir,
+        principal_id="owner",
+        kind="ordinary",
+        forbidden_roots=(),
+    )
+    reviewer = generate_client_principal_key(
+        keys_dir,
+        principal_id="reviewer",
+        kind="ordinary",
+        forbidden_roots=(),
+    )
+    instance_root = tmp_path / "managed-instance"
+    instance = PlaybillInstance.initialize(
+        instance_root,
+        instance_id="inst_daemon_cleanup",
+        client_principals=(owner.principal, reviewer.principal),
+        workspace_roots=(),
+        require_independent_approval=True,
+        install_base_kit=False,
+    )
+    cred_dir = instance_root / instance.descriptor.storage.credentials
+    staged_dir = cred_dir / DAEMON_STAGED_DIR
+
+    def _staged_pubkey() -> str:
+        pubs = sorted(staged_dir.glob("*.ed25519.pub"))
+        assert len(pubs) == 1
+        return pubs[0].name.removesuffix(".ed25519.pub")
+
+    # 1. Propose daemon rotation P1: dry-run withdraw keeps staged key; real withdraw removes it.
+    rot1 = service_propose_daemon_key_rotation(
+        instance,
+        actor_id="owner",
+        proposal_name="rot-withdraw",
+        timestamp=_TS,
+    )
+    rot1_id = str(rot1.proposal.admission.proposal_id)
+    k1 = _staged_pubkey()
+    assert has_staged_daemon_key(cred_dir, k1)
+
+    dry_w = service_withdraw_playbill_proposal(
+        instance,
+        proposal_id=rot1_id,
+        actor_id="owner",
+        reason="dry run withdraw",
+        withdrawn_at=_TS,
+        dry_run=True,
+    )
+    assert dry_w.status == "would_withdraw"
+    assert has_staged_daemon_key(cred_dir, k1)
+
+    real_w = service_withdraw_playbill_proposal(
+        instance,
+        proposal_id=rot1_id,
+        actor_id="owner",
+        reason="superseded by operator plan",
+        withdrawn_at=_TS,
+    )
+    assert real_w.status == "withdrawn"
+    assert not has_staged_daemon_key(cred_dir, k1)
+    assert list(staged_dir.iterdir()) == []
+
+    # Discarded key can no longer be proposed via raw principal change.
+    with pytest.raises(SigningKeyError):
+        service_propose_playbill_principal_change(
+            instance,
+            principal=PrincipalRecord(
+                principal_id="daemon",
+                algorithm="ed25519-v1",
+                public_key=k1,
+                kind="daemon",
+                status="active",
+            ),
+            actor_id="owner",
+            proposal_name="repropose-discarded",
+            timestamp=_TS,
+        )
+
+    # 2. Propose daemon rotation P2 -> dry-run reject keeps staged key -> real reject removes it.
+    rot2 = service_propose_daemon_key_rotation(
+        instance,
+        actor_id="owner",
+        proposal_name="rot-reject",
+        timestamp=_TS,
+    )
+    rot2_id = str(rot2.proposal.admission.proposal_id)
+    k2 = _staged_pubkey()
+    assert has_staged_daemon_key(cred_dir, k2)
+
+    dry_r = service_reject_playbill_proposal(
+        instance,
+        proposal_id=rot2_id,
+        actor_id="reviewer",
+        reason="dry run reject",
+        rejected_at=_TS,
+        dry_run=True,
+    )
+    assert dry_r.status == "would_reject"
+    assert has_staged_daemon_key(cred_dir, k2)
+
+    real_r = service_reject_playbill_proposal(
+        instance,
+        proposal_id=rot2_id,
+        actor_id="reviewer",
+        reason="do not rotate now",
+        rejected_at=_TS,
+    )
+    assert real_r.status == "rejected"
+    assert not has_staged_daemon_key(cred_dir, k2)
+    assert list(staged_dir.iterdir()) == []
+
+    # 3. Propose daemon rotation P3, advance head with an unrelated doc, readmit P3 -> K3 survives
+    #    and promotes cleanly on activation.
+    rot3 = service_propose_daemon_key_rotation(
+        instance,
+        actor_id="owner",
+        proposal_name="rot-readmit",
+        timestamp=_TS,
+    )
+    rot3_id = str(rot3.proposal.admission.proposal_id)
+    k3 = _staged_pubkey()
+    assert has_staged_daemon_key(cred_dir, k3)
+
+    doc_id = _propose_doc(instance, name="advance-head", actor_id="owner")
+    doc_res = _approve_ed25519(
+        instance,
+        proposal_id=doc_id,
+        signer_id="reviewer",
+        private_key_path=reviewer.private_key_path,
+        activate=True,
+    )
+    assert doc_res.activation is not None and doc_res.activation.status == "accepted"
+
+    readmitted = service_readmit_playbill_proposal(
+        instance,
+        proposal_id=rot3_id,
+        actor_id="owner",
+    )
+    assert readmitted.proposal is not None
+    rot3_re_id = str(readmitted.proposal.proposal.admission.proposal_id)
+    assert has_staged_daemon_key(cred_dir, k3)
+
+    _approve_ed25519(
+        instance,
+        proposal_id=rot3_re_id,
+        signer_id="owner",
+        private_key_path=owner.private_key_path,
+        activate=False,
+    )
+    rot3_res = _approve_ed25519(
+        instance,
+        proposal_id=rot3_re_id,
+        signer_id="reviewer",
+        private_key_path=reviewer.private_key_path,
+        activate=True,
+    )
+    assert rot3_res.activation is not None and rot3_res.activation.status == "accepted"
+    assert validate_daemon_key_files(cred_dir) == k3
+    assert not has_staged_daemon_key(cred_dir, k3)
+
+
+def test_clean_open_confines_historical_daemon_key_walk_to_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cruxible_core.runtime.instance as instance_mod
+
+    keys_dir = tmp_path / "client-keys"
+    owner = generate_client_principal_key(
+        keys_dir,
+        principal_id="owner",
+        kind="ordinary",
+        forbidden_roots=(),
+    )
+    reviewer = generate_client_principal_key(
+        keys_dir,
+        principal_id="reviewer",
+        kind="ordinary",
+        forbidden_roots=(),
+    )
+    instance_root = tmp_path / "managed-instance"
+    instance = PlaybillInstance.initialize(
+        instance_root,
+        instance_id="inst_clean_open_no_walk",
+        client_principals=(owner.principal, reviewer.principal),
+        workspace_roots=(),
+        require_independent_approval=True,
+        install_base_kit=False,
+    )
+    for idx in range(3):
+        doc_id = _propose_doc(instance, name=f"doc-{idx}", actor_id="owner")
+        res = _approve_ed25519(
+            instance,
+            proposal_id=doc_id,
+            signer_id="reviewer",
+            private_key_path=reviewer.private_key_path,
+            activate=True,
+        )
+        assert res.activation is not None and res.activation.status == "accepted"
+
+    real_recover = instance_mod.recover_instance
+    historical_daemon_lookups = 0
+
+    class _CountingPrincipals:
+        def __init__(self, inner: object, *, is_historical: bool) -> None:
+            self._inner = inner
+            self._is_historical = is_historical
+
+        def require_active(self, principal_id: str) -> PrincipalRecord:
+            nonlocal historical_daemon_lookups
+            if self._is_historical and principal_id == "daemon":
+                historical_daemon_lookups += 1
+            return self._inner.require_active(principal_id)  # type: ignore[attr-defined,no-any-return]
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._inner, name)
+
+    def _wrapped_recover(*args: object, **kwargs: object) -> object:
+        recovered = real_recover(*args, **kwargs)  # type: ignore[arg-type]
+        wrapped_history = tuple(
+            gen
+            if gen is recovered.head
+            else type(gen)(
+                **{
+                    **gen.__dict__,
+                    "principals": _CountingPrincipals(gen.principals, is_historical=True),
+                }
+            )
+            for gen in recovered.history
+        )
+        object.__setattr__(recovered, "history", wrapped_history)
+        return recovered
+
+    monkeypatch.setattr(instance_mod, "recover_instance", _wrapped_recover)
+    reopened = PlaybillInstance.open(instance_root, trust_root=instance.trust_root)
+    assert reopened.accepted_coordinate().git_oid == instance.accepted_coordinate().git_oid
+    assert historical_daemon_lookups == 0

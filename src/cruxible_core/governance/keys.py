@@ -497,6 +497,19 @@ def verify_staged_daemon_key(
     return private_bytes, public_bytes
 
 
+def has_any_staged_daemon_keys(credentials_directory: Path) -> bool:
+    """Whether ``credentials/staged`` exists and contains any staged daemon key entries."""
+
+    staged_dir = credentials_directory / DAEMON_STAGED_DIR
+    try:
+        if staged_dir.is_symlink() or not staged_dir.is_dir():
+            return False
+        with os.scandir(staged_dir) as entries:
+            return any(True for _ in entries)
+    except OSError:
+        return False
+
+
 def has_staged_daemon_key(credentials_directory: Path, public_key_hex: str) -> bool:
     """Whether a valid staged successor daemon key matching ``public_key_hex`` is present."""
 
@@ -819,6 +832,7 @@ __all__ = [
     "assert_outside_roots",
     "generate_client_principal_key",
     "generate_daemon_key",
+    "has_any_staged_daemon_keys",
     "has_staged_daemon_key",
     "preview_client_principal",
     "promote_staged_daemon_key",

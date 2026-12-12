@@ -120,6 +120,7 @@ from cruxible_core.governance.keys import (
     GeneratedKeyMaterial,
     daemon_private_public_key_hex,
     generate_daemon_key,
+    has_any_staged_daemon_keys,
     has_staged_daemon_key,
     promote_staged_daemon_key,
     remove_staged_daemon_key,
@@ -1487,9 +1488,6 @@ class PlaybillInstance:
             checkpoint_directory=cls._checkpoint_directory(managed_root),
         )
         head_daemon = recovered.head.principals.require_active("daemon")
-        historical_daemon_keys = {
-            gen.principals.require_active("daemon").public_key for gen in recovered.history
-        }
         try:
             on_disk_daemon_key: str | None = validate_daemon_key_files(paths["credentials"])
         except SigningKeyError:
@@ -1499,9 +1497,13 @@ class PlaybillInstance:
                 remove_staged_daemon_key(paths["credentials"], head_daemon.public_key)
         elif has_staged_daemon_key(paths["credentials"], head_daemon.public_key):
             # Crash recovery: ledger advanced to a rotated daemon key before or
-            # midway through custody promotion. Verify the existing private key
-            # belongs to a governed historical or head daemon key before
+            # midway through custody promotion. Confine the historical daemon key
+            # walk strictly to this recovery branch, verifying the existing private
+            # key belongs to a governed historical or head daemon key before
             # completing atomic promotion.
+            historical_daemon_keys = {
+                gen.principals.require_active("daemon").public_key for gen in recovered.history
+            }
             priv_pub_hex = daemon_private_public_key_hex(paths["credentials"])
             if priv_pub_hex not in historical_daemon_keys | {head_daemon.public_key}:
                 raise SigningKeyError(
@@ -2913,22 +2915,35 @@ class PlaybillInstance:
                 return False
             with evidence.index.read(evidence) as connection:
                 rows = connection.execute(
-                    "SELECT withdrawal_path, accepted_sequence, admission_path "
+                    "SELECT proposal_id, withdrawal_path, accepted_sequence, admission_path "
                     "FROM proposals WHERE candidate_digest=?",
                     (candidate_digest,),
                 ).fetchall()
-            if not rows or any(row[1] is not None or row[0] is None for row in rows):
+            if not rows or any(row[2] is not None or row[1] is None for row in rows):
                 return False
+            closed_ids = tuple(str(row[0]) for row in rows)
+            first_candidate_commit_oid: str | None = None
             for row in rows:
-                admission_rel = row[2]
+                admission_rel = row[3]
                 if admission_rel is None:
                     continue
                 try:
                     raw_admission = (evidence.root / str(admission_rel)).read_bytes()
-                    if json.loads(raw_admission).get("procedure_operation") is not None:
+                    parsed_admission = json.loads(raw_admission)
+                    if parsed_admission.get("procedure_operation") is not None:
                         return False
+                    if first_candidate_commit_oid is None:
+                        commit_oid = parsed_admission.get("candidate_commit_oid")
+                        if isinstance(commit_oid, str):
+                            first_candidate_commit_oid = commit_oid
                 except (OSError, ValueError, TypeError):
                     return False
+            staged_daemon_key_to_discard = self._staged_daemon_key_for_closing_candidate(
+                evidence,
+                candidate_digest=candidate_digest,
+                closed_proposal_ids=closed_ids,
+                candidate_commit_oid=first_candidate_commit_oid,
+            )
             summary = evidence.read_candidate_review_summary_if_present(candidate_digest)
             if summary is None:
                 return False
@@ -2939,7 +2954,56 @@ class PlaybillInstance:
                 parent_semantic_root=summary.parent_semantic_root,
             )
             candidate_removed, _approvals_removed = evidence.retire_settled_candidate(locator)
+            if staged_daemon_key_to_discard is not None:
+                self.discard_staged_daemon_key(staged_daemon_key_to_discard)
         return candidate_removed
+
+    def _staged_daemon_key_for_closing_candidate(
+        self,
+        evidence: ProposalEvidenceStore,
+        *,
+        candidate_digest: str,
+        closed_proposal_ids: Sequence[str],
+        candidate_commit_oid: str | None,
+    ) -> str | None:
+        """Return the staged daemon key to discard when a daemon-rotation candidate closes."""
+
+        if candidate_commit_oid is None or evidence.index is None:
+            return None
+        paths = self._validated_paths(self.root, self.descriptor.storage)
+        if not has_any_staged_daemon_keys(paths["credentials"]):
+            return None
+        try:
+            candidate = evidence.read_candidate(candidate_digest)
+        except (OSError, ValueError, FormatError, ProposalIntegrityError):
+            return None
+        if candidate.candidate.scope != ("principals/daemon.json",):
+            return None
+        if closed_proposal_ids:
+            placeholders = ",".join("?" for _ in closed_proposal_ids)
+            with evidence.index.read(evidence) as connection:
+                readmitted = connection.execute(
+                    f"SELECT 1 FROM proposal_readmissions "
+                    f"WHERE source_proposal_id IN ({placeholders}) LIMIT 1",
+                    tuple(closed_proposal_ids),
+                ).fetchone()
+            if readmitted is not None:
+                return None
+        try:
+            raw_daemon = self._ledger.blobs_at(
+                candidate_commit_oid, ("principals/daemon.json",)
+            ).get("principals/daemon.json")
+            if raw_daemon is None:
+                return None
+            proposed_daemon = parse_principal_record(raw_daemon, path="principals/daemon.json")
+        except (GitError, PrincipalIntegrityError, ValueError):
+            return None
+        if proposed_daemon.principal_id != "daemon":
+            return None
+        head_daemon = self._recovered.head.principals.require_active("daemon")
+        if proposed_daemon.public_key == head_daemon.public_key:
+            return None
+        return proposed_daemon.public_key
 
     def refusal_index(self) -> RefusalIndex:
         """The derived index of earlier refusals (retired Claims, rejected proposals).
