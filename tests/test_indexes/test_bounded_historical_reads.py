@@ -2452,3 +2452,146 @@ def test_in_memory_logical_db_and_row_copies_accounted_in_memory_budget(
     assert small_disk_mgr.stats().builds_refused_temp_budget == 1
     assert small_disk_mgr.stats().total_temp_bytes == 0
     assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+
+def test_citation_pre_read_memory_budget_includes_resident_logical_sqlite_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Citation pre-read/pre-parse memory checks include concurrently resident :memory: DB pages."""
+    from cruxible_client.contracts.captures import (
+        capture_contract_path,
+        foreign_source_capture_contract,
+        render_capture_contract,
+    )
+    from cruxible_client.contracts.write import SectionEvidence, SetChange, WriteRequest
+    from cruxible_core.runtime import historical_projections as hp
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from tests.core_support._identity_support import accept_tree
+    from tests.core_support._write_support import caller
+    from tests.test_service.test_notes import SOURCE, observed
+
+    instance, _owner = seed_write_surface(tmp_path)
+    instance.retention = RetentionSettings(generations=2)
+    contract = foreign_source_capture_contract(SOURCE)
+    accept_tree(
+        instance,
+        {capture_contract_path(contract.identity.name): render_capture_contract(contract)},
+        name="workspace-citations-combined-budget",
+    )
+    changes = []
+    for idx in range(16):
+        heading = f"CombinedSection-{idx}"
+        body = f"# {heading}\nCombined budget payload {idx} {'c' * 4096}\n".encode()
+        changes.append(
+            SetChange(
+                subject=f"{KIND}/wi-cit-comb-{idx}",
+                field="title",
+                value=f"cited-comb-{idx}",
+                evidence=SectionEvidence(
+                    file=SOURCE,
+                    section=(heading,),
+                    observation=observed(body, (heading,)),
+                ),
+            )
+        )
+    res_write = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            because="16 cited sections for combined budget", changes=tuple(changes)
+        ),
+        caller=caller(),
+    )
+    assert res_write.status == "accepted", res_write
+    evicted_cited = instance.accepted_coordinate()
+    for idx in range(5):
+        _write(instance, _set(WI1, "title", f"later-comb-{idx}"))
+    instance.evict_projection_pieces()
+    assert evicted_cited.git_oid not in _manifest_oids(instance)
+    proj_dir = _projections(instance)
+
+    raw_tree_bytes = sum(
+        int(e.size or 0) for e in instance._ledger.list_tree_with_sizes(evicted_cited.git_oid)
+    )
+    gen_count = len(instance._accepted_coordinates_by_sequence())
+
+    # Capture the live extra_sqlite_memory_bytes observed by input_guard at citation time
+    # and the total citation envelope bytes read.
+    seen_extra_at_citation: list[int] = []
+    seen_envelope_sizes: list[int] = []
+    orig_before_cit = hp._HistoricalBuildInputGuard.before_citation_envelope
+
+    def spy_before_cit(self: hp._HistoricalBuildInputGuard, digest: str, bodies: Any) -> None:
+        seen_extra_at_citation.append(self.extra_sqlite_memory_bytes)
+        size = hp._stat_cas_size(digest, bodies)
+        if size is not None:
+            seen_envelope_sizes.append(size)
+        orig_before_cit(self, digest, bodies)
+
+    monkeypatch.setattr(hp._HistoricalBuildInputGuard, "before_citation_envelope", spy_before_cit)
+    probe_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(cache_max_bytes=0)
+    )
+    instance.set_historical_projection_coordinator(probe_mgr)
+    with instance.bind_accepted_projection(evicted_cited):
+        pass
+    monkeypatch.undo()
+
+    assert seen_extra_at_citation and max(seen_extra_at_citation) > 0
+    assert seen_envelope_sizes
+    pre_citation_mem_db_bytes = max(seen_extra_at_citation)
+    peak_retained_citations = probe_mgr.stats().peak_retained_citation_bytes
+    max_envelope_bytes = max(seen_envelope_sizes)
+
+    # Budget above BOTH standalone estimates (citations alone without :memory: pages, AND
+    # :memory: pages alone without citations) yet strictly below their combined peak at citation
+    # pre-read time.
+    citations_only_est = (
+        hp.estimate_build_memory_bytes(
+            tree_bytes=raw_tree_bytes,
+            history_generations=gen_count,
+            retained_citation_bytes=peak_retained_citations,
+        )
+        + max_envelope_bytes * hp._CAS_JSON_MEMORY_AMPLIFICATION
+    )
+    mem_db_only_est = hp.estimate_build_memory_bytes(
+        tree_bytes=raw_tree_bytes,
+        history_generations=gen_count,
+        extra_sqlite_memory_bytes=pre_citation_mem_db_bytes,
+    )
+    combined_est = (
+        hp.estimate_build_memory_bytes(
+            tree_bytes=raw_tree_bytes,
+            history_generations=gen_count,
+            retained_citation_bytes=peak_retained_citations,
+            extra_sqlite_memory_bytes=pre_citation_mem_db_bytes,
+        )
+        + max_envelope_bytes * hp._CAS_JSON_MEMORY_AMPLIFICATION
+    )
+    standalone_max = max(citations_only_est, mem_db_only_est)
+    assert combined_est > standalone_max
+    tight_budget = standalone_max + (combined_est - standalone_max) // 2
+
+    read_counts: dict[str, int] = {}
+    orig_read = ContentAddressedBodyStore.read
+
+    def counting_read(self: ContentAddressedBodyStore, digest: str, *, access: Any) -> bytes:
+        read_counts[digest] = read_counts.get(digest, 0) + 1
+        return orig_read(self, digest, access=access)
+
+    monkeypatch.setattr(ContentAddressedBodyStore, "read", counting_read)
+    tight_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_build_memory_bytes=tight_budget,
+            cache_max_bytes=0,
+        )
+    )
+    instance.set_historical_projection_coordinator(tight_mgr)
+    with pytest.raises(ReadRefusalError) as exc:
+        instance.bind_accepted_projection(evicted_cited)
+    assert exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+    assert "capture envelope" in str(exc.value).lower()
+    assert "in-memory sqlite staging" in str(exc.value).lower()
+    assert len(read_counts) < len(seen_envelope_sizes)
+    assert tight_mgr.stats().builds_refused_memory_budget == 1
+    assert tight_mgr.stats().total_temp_bytes == 0
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []

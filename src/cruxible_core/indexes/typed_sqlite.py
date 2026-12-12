@@ -379,6 +379,7 @@ def replace_rows(
     whole_checks: bool = True,
     historical_provider_source: Callable[[str, int], bytes | None] | None = None,
     input_guard: ProjectionBuildInputGuard | None = None,
+    on_memory_check: Callable[[int], None] | None = None,
 ) -> None:
     from cruxible_core.indexes.claim_units import refresh_claim_units
     from cruxible_core.indexes.pair_units import ClaimState, refresh_pair_index
@@ -622,6 +623,10 @@ def replace_rows(
             changed_kinds=key_kinds,
         )
         refresh_stale_based_on_pins(connection, changed_claims=evidence_claims | incoming_claims)
+    if on_memory_check is not None:
+        pages = int(connection.execute("PRAGMA page_count").fetchone()[0])
+        page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
+        on_memory_check(pages * page_size)
     capture_sections: dict[str, tuple[str, tuple[str, ...], str] | None] | None = (
         {} if bodies is not None else None
     )
@@ -839,6 +844,7 @@ def populate_logical_connection(
         resolve_digest=resolve_digest,
         bodies=bodies,
         input_guard=input_guard,
+        on_memory_check=on_memory_check,
     )
     _report_memory()
     connection.execute(
