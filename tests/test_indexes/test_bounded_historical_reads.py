@@ -1650,8 +1650,9 @@ def test_cyclic_gc_finalizer_never_deadlocks_under_held_locks_and_drains_without
             with pytest.raises(OSError) as fd_exc:
                 os.fstat(fd)
             assert fd_exc.value.errno == _errno.EBADF
-        # Confirm coordinator accounting and metadata also drained.
-        assert mgr.stats().total_temp_bytes == 0
+        # The reaper removes the directory before publishing the accounting
+        # change under the coordinator lock. stats() is a read-only snapshot.
+        _wait_until(lambda: mgr.stats().total_temp_bytes == 0, f"{label}: accounting drain")
         assert not any(
             isinstance(k[0], str) and str(abandoned_dir) in k[0]
             for k in list(proj_sqlite._VERIFIED_PIECES.keys())

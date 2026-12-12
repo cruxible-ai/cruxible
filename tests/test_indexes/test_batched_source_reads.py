@@ -53,6 +53,8 @@ def test_bulk_claims_share_sources_and_records_preserving_selected_order(instanc
 
     monkeypatch.setattr(instance._ledger, "read_blobs", read)
     instance.verified_change_set_records.clear()
+    instance.verified_record_facts.clear()
+    instance._blob_bytes_memo.clear()
     # Compiled facts are kept per version; clear them to measure a cold read.
     instance._owner_facts.clear()
     with instance.bind_accepted_projection(coordinate) as projection:
@@ -93,6 +95,8 @@ def test_query_facts_match_source_replay_and_read_each_record_once(instance, mon
 
     monkeypatch.setattr(instance, "blob_at", read)
     instance.verified_change_set_records.clear()
+    instance.verified_record_facts.clear()
+    instance._blob_bytes_memo.clear()
     assert build_accepted_query_facts(instance, coordinate=coordinate) == expected
     assert len(reads) == 2
     assert set(reads.values()) == {1}
