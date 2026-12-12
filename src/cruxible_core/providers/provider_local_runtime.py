@@ -2625,13 +2625,14 @@ class ProviderSecretResolverRegistry:
         resolver: ProviderSecretResolverProtocol,
         realm: str,
         name: str,
+        *,
+        kind: str,
     ) -> str | None:
-        active_fn = getattr(resolver, "active_epoch", None)
-        if active_fn is None:
-            return None
-        kind = resolver.resolver_kind
         secret_ref = f"{realm}/{name}"
         try:
+            active_fn = getattr(resolver, "active_epoch", None)
+            if active_fn is None:
+                return None
             epoch = active_fn(realm, name)
         except ProviderLocalRuntimeRefused as exc:
             if kind in _BUILTIN_SECRET_RESOLVER_KINDS:
@@ -2701,7 +2702,7 @@ class ProviderSecretResolverRegistry:
                     f"secret resolver {resolver_kind!r} is not installed",
                     details={"secret_ref": secret_ref, "resolver_kind": resolver_kind},
                 )
-            epoch = self._active_epoch(resolver, realm, name)
+            epoch = self._active_epoch(resolver, realm, name, kind=resolver_kind)
             if epoch is None:
                 raise ProviderLocalRuntimeRefused(
                     "secret_epoch_unavailable",
@@ -2724,7 +2725,7 @@ class ProviderSecretResolverRegistry:
             )
         for kind in installed:
             resolver = self._resolvers[kind]
-            epoch = self._active_epoch(resolver, realm, name)
+            epoch = self._active_epoch(resolver, realm, name, kind=kind)
             if epoch is not None:
                 return self._build_reference(
                     realm=realm,
@@ -2820,10 +2821,10 @@ class ProviderSecretResolverRegistry:
         *,
         kind: str,
     ) -> bool:
-        accepts_fn = getattr(resolver, "accepts_reference", None)
-        if not callable(accepts_fn):
-            return True
         try:
+            accepts_fn = getattr(resolver, "accepts_reference", None)
+            if not callable(accepts_fn):
+                return True
             return bool(accepts_fn(reference))
         except ProviderLocalRuntimeRefused as exc:
             if kind in _BUILTIN_SECRET_RESOLVER_KINDS:
@@ -2847,10 +2848,10 @@ class ProviderSecretResolverRegistry:
         *,
         kind: str,
     ) -> bool | None:
-        exists_fn = getattr(resolver, "exists", None)
-        if not callable(exists_fn):
-            return None
         try:
+            exists_fn = getattr(resolver, "exists", None)
+            if not callable(exists_fn):
+                return None
             return bool(exists_fn(reference))
         except ProviderLocalRuntimeRefused as exc:
             if kind in _BUILTIN_SECRET_RESOLVER_KINDS:
@@ -2960,25 +2961,31 @@ class ProviderSecretResolverRegistry:
 
         result: dict[str, str] = {}
         for kind, (resolver, refs) in grouped.items():
-            resolve_many_fn = getattr(resolver, "resolve_many", None)
-            if callable(resolve_many_fn):
-                try:
-                    batch = resolve_many_fn(tuple(refs))
-                except ProviderLocalRuntimeRefused as exc:
-                    if kind in _BUILTIN_SECRET_RESOLVER_KINDS:
-                        raise
-                    raise self._sanitize_resolver_refusal(exc, kind=kind) from None
-                except Exception as exc:  # noqa: BLE001 - never leak secret values
-                    raise ProviderLocalRuntimeRefused(
-                        "secret_epoch_unavailable",
-                        f"secret resolution failed in {kind} custody ({type(exc).__name__})",
-                        details={"resolver_kind": kind},
-                    ) from None
+            has_resolve_many = False
+            materialized_batch: dict[Any, Any] | None = None
+            try:
+                resolve_many_fn = getattr(resolver, "resolve_many", None)
+                if callable(resolve_many_fn):
+                    has_resolve_many = True
+                    raw_batch = resolve_many_fn(tuple(refs))
+                    if isinstance(raw_batch, Mapping):
+                        materialized_batch = dict(raw_batch.items())
+            except ProviderLocalRuntimeRefused as exc:
+                if kind in _BUILTIN_SECRET_RESOLVER_KINDS:
+                    raise
+                raise self._sanitize_resolver_refusal(exc, kind=kind) from None
+            except Exception as exc:  # noqa: BLE001 - never leak secret values
+                raise ProviderLocalRuntimeRefused(
+                    "secret_epoch_unavailable",
+                    f"secret resolution failed in {kind} custody ({type(exc).__name__})",
+                    details={"resolver_kind": kind},
+                ) from None
+            if has_resolve_many:
                 expected_keys = {ref.ref for ref in refs}
                 if (
-                    not isinstance(batch, Mapping)
-                    or set(batch.keys()) != expected_keys
-                    or any(not isinstance(value, str) for value in batch.values())
+                    materialized_batch is None
+                    or set(materialized_batch.keys()) != expected_keys
+                    or any(not isinstance(value, str) for value in materialized_batch.values())
                 ):
                     raise ProviderLocalRuntimeRefused(
                         "secret_epoch_unavailable",
@@ -2986,7 +2993,7 @@ class ProviderSecretResolverRegistry:
                         details={"resolver_kind": kind},
                     )
                 for ref in refs:
-                    result[ref.ref] = batch[ref.ref]
+                    result[ref.ref] = materialized_batch[ref.ref]
                 continue
 
             for reference in refs:

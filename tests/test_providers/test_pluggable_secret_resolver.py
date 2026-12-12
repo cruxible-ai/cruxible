@@ -1088,3 +1088,122 @@ def test_operator_secret_resolver_snapshot_never_misses_concurrent_registration(
         second_reg = operator.secret_resolvers
         assert "aws_secrets_manager" in second_reg._resolvers
         assert "custom.vault" in second_reg._resolvers
+
+
+def test_pluggable_resolver_raising_property_and_lazy_batch_mapping_are_redacted() -> None:
+    import traceback
+
+    from cruxible_core.service.procedures.procedure_runs import _provider_admission_terminal
+
+    leaked_msg = "LEAKED_LAZY_PROP_TOKEN_321"
+    leaked_detail = "LEAKED_LAZY_DETAIL_654"
+
+    class _RaisingAcceptsPropResolver:
+        resolver_kind = "custom.prop_accepts"
+
+        @property
+        def accepts_reference(self) -> object:
+            raise ProviderLocalRuntimeRefused(
+                "secret_reference_invalid",
+                f"accepts property leaked {leaked_msg}",
+                details={"raw": leaked_detail},
+            )
+
+        def active_epoch(self, realm: str, name: str) -> str | None:
+            return "v1"
+
+        def resolve(self, reference: ProviderSecretReference) -> str:
+            return "never"
+
+    class _RaisingExistsPropResolver:
+        resolver_kind = "custom.prop_exists"
+
+        @property
+        def exists(self) -> object:
+            raise RuntimeError(f"exists property leaked {leaked_msg}")
+
+        def active_epoch(self, realm: str, name: str) -> str | None:
+            return "v1"
+
+        def resolve(self, reference: ProviderSecretReference) -> str:
+            return "never"
+
+    class _RaisingResolveManyPropResolver:
+        resolver_kind = "custom.prop_resolve_many"
+
+        @property
+        def resolve_many(self) -> object:
+            raise ProviderLocalRuntimeRefused(
+                "secret_epoch_unavailable",
+                f"resolve_many property leaked {leaked_msg}",
+                details={"raw": leaked_detail},
+            )
+
+        def active_epoch(self, realm: str, name: str) -> str | None:
+            return "v1"
+
+        def resolve(self, reference: ProviderSecretReference) -> str:
+            return "never"
+
+    class _LazyFailingMapping(Mapping[str, str]):
+        def __getitem__(self, key: str) -> str:
+            raise ProviderLocalRuntimeRefused(
+                "secret_epoch_unavailable",
+                f"lazy mapping leaked {leaked_msg}",
+                details={"raw": leaked_detail},
+            )
+
+        def __iter__(self) -> Iterator[str]:
+            yield "prod/k"
+
+        def __len__(self) -> int:
+            return 1
+
+    class _LazyBatchResolver:
+        resolver_kind = "custom.lazy_batch"
+
+        def active_epoch(self, realm: str, name: str) -> str | None:
+            return "v1"
+
+        def resolve(self, reference: ProviderSecretReference) -> str:
+            return "never"
+
+        def resolve_many(self, references: Sequence[ProviderSecretReference]) -> Mapping[str, str]:
+            return _LazyFailingMapping()
+
+    def _assert_redacted(exc: ProviderLocalRuntimeRefused) -> None:
+        formatted = "".join(traceback.format_exception(exc))
+        assert leaked_msg not in str(exc)
+        assert leaked_detail not in str(exc)
+        assert leaked_msg not in repr(exc.details)
+        assert leaked_detail not in repr(exc.details)
+        assert leaked_msg not in formatted
+        assert exc.__cause__ is None
+        _status, terminal = _provider_admission_terminal(exc, message=str(exc), node_id="node-1")
+        dumped = repr(terminal.model_dump(mode="json"))
+        assert leaked_msg not in dumped
+        assert leaked_detail not in dumped
+
+    for kind, resolver_obj, mode in (
+        ("custom.prop_accepts", _RaisingAcceptsPropResolver(), "validate"),
+        ("custom.prop_exists", _RaisingExistsPropResolver(), "validate"),
+        ("custom.prop_resolve_many", _RaisingResolveManyPropResolver(), "resolve"),
+        ("custom.lazy_batch", _LazyBatchResolver(), "resolve"),
+    ):
+        ref = ProviderSecretReference(realm="prod", name="k", epoch="v1", resolver_kind=kind)
+        plan = ProviderSecretResolutionPlan(
+            references=(ref,),
+            binding_identity_digests=(
+                provider_secret_binding_identity_digest(
+                    ProviderSecretBindingIdentity(realm="prod", name="k")
+                ),
+            ),
+            slot_bindings={"api": "prod/k"},
+        )
+        reg = ProviderSecretResolverRegistry((resolver_obj,))  # type: ignore[arg-type]
+        with pytest.raises(ProviderLocalRuntimeRefused) as err:
+            if mode == "validate":
+                reg.validate_plan(plan, check_availability=True)
+            else:
+                reg.resolve(plan)
+        _assert_redacted(err.value)
