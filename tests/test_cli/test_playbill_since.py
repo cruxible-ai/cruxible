@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import httpx
@@ -56,7 +57,7 @@ def test_cli_since_calls_the_frozen_client_operation(monkeypatch) -> None:  # ty
 
     assert result.exit_code == 0, result.output
     assert calls == [("inst_since", 3)]
-    assert '"tag": "playbill-since-result-v1"' in result.output
+    assert json.loads(result.stdout)["tag"] == "playbill-since-result-v1"
 
 
 @pytest.mark.parametrize(
