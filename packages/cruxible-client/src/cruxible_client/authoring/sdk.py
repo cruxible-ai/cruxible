@@ -4888,6 +4888,7 @@ class Cruxible:
             dry_run=dry_run,
             accept=accept,
             at=self._write_at(at),
+            _default_at=isinstance(at, _Unset) and not self._pinned,
         )
 
     def target(

@@ -1035,12 +1035,11 @@ def test_tx_update_collisions_ambiguity_survivor_staged_refs_and_no_scans(
     cx._client.query = lambda *a, **kw: _forbid_scan("query")  # type: ignore[method-assign]  # noqa: SLF001
     cx._client.orient = lambda *a, **kw: _forbid_scan("orient")  # type: ignore[method-assign]  # noqa: SLF001
     try:
-        # Scalar-set-only update: 1 get_batch, 0 read_claim_batch, 0 scans.
+        # Pure scalar sets still need no client reads.
         with cx.tx(because="Scalar-only update spy check") as tx:
             tx.update(Case, "ADV-004", status="spied")
-        assert len(get_batch_calls) == 1
-        assert getattr(get_batch_calls[0], "subject_suggestions") is False
-        assert len(claim_batch_calls) == 0
+        assert not get_batch_calls
+        assert not claim_batch_calls
         assert scan_calls == []
 
         # Mixed clear + collection update: 1 get_batch (target + ref item), 1 scoped claim read.
@@ -1065,3 +1064,33 @@ def test_tx_update_collisions_ambiguity_survivor_staged_refs_and_no_scans(
         cx._client.read_claim_batch = orig_read_claims  # type: ignore[method-assign]  # noqa: SLF001
         cx._client.query = orig_query  # type: ignore[method-assign]  # noqa: SLF001
         cx._client.orient = orig_orient  # type: ignore[method-assign]  # noqa: SLF001
+
+
+def test_update_explicit_pin_matches_cached_coordinate_after_concurrent_clear(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """An explicit at= must survive a second writer advancing the daemon head."""
+    from cruxible_client.contracts.write import RetireChange
+
+    class Case(Subject):
+        kind: ClassVar[str] = "sk.pinned_case"
+        note: str | None = None
+        tags: list[str] = []
+
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "first")
+    with cx.tx(because="Seed two slots at the original coordinate") as tx:
+        tx.schema(Case)
+        tx.put(Case(id="ADV-004", note="old", tags=["x", "y"]))
+    original = cx.coordinate
+
+    other = _make_sdk(client, instance_id, tmp_path / "second")
+    with other.tx(because="Remove both slots concurrently") as tx:
+        tx.update(Case, "adv-004", note=None, tags=["x"])
+    assert cx.coordinate.git_oid == original.git_oid != other.coordinate.git_oid
+
+    for at in (original, original.git_oid, original.git_oid[:12]):
+        pinned = cx.tx(because="Reconcile as seen by the first reader", at=at, dry_run=True)
+        pinned.update(Case, "ADV-004", note=None, tags=["x"])
+        assert sum(isinstance(ch, RetireChange) for ch in pinned._changes) == 2  # noqa: SLF001

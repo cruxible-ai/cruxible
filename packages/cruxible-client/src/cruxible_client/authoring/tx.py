@@ -639,6 +639,7 @@ class Tx:
         dry_run: bool = False,
         accept: WriteAccept | bool = "if_allowed",
         at: Any = None,
+        _default_at: bool = False,
     ) -> None:
         if not because or not because.strip():
             raise ValueError("tx(because=...) requires a non-empty rationale string")
@@ -648,6 +649,9 @@ class Tx:
         self._accept: WriteAccept = write_accept(accept)
         self._at = at
         self._observed_clear_at: AcceptedCoordinate | None = None
+        # The default write coordinate is an optimistic concurrency guard.
+        # Only explicit pins also select the revision to read for reconciliation.
+        self._default_at = _default_at
         self._reconcile_head_at: AcceptedCoordinate | None = None
         self._auto_input_capture_contracts: dict[str, str] = {}
         self._definitions: list[WriteDefinitionInput] = []
@@ -873,21 +877,6 @@ class Tx:
         rows = claims_map.get(path, [])
         self._existing_claims_cache[path] = rows
         return rows
-
-    def _is_explicit_historical_pin(self) -> bool:
-        if self._at is None or self._at == "head":
-            return False
-        if self._cx._pinned:
-            return True
-        cx_coord = getattr(self._cx, "_coordinate", None)
-        if cx_coord is None:
-            return True
-        at_oid = (
-            self._at.git_oid
-            if isinstance(self._at, AcceptedCoordinate)
-            else getattr(self._at, "git_oid", str(self._at))
-        )
-        return not cx_coord.git_oid.startswith(at_oid)
 
     def _resolve_subject_refs_at(
         self,
@@ -1358,7 +1347,6 @@ class Tx:
         start_len = len(self._changes)
         docs_len = len(self._docs)
         active_labels_snapshot = set(self._active_labels)
-        observed_clear_snapshot = self._observed_clear_at
         if not (isinstance(model, type) and issubclass(model, Subject) and model is not Subject):
             raise TypeError(f"tx.update() expects a Subject subclass, got {model!r}")
         merged: dict[str, Any] = {}
@@ -1420,11 +1408,20 @@ class Tx:
                 target = CreatedSubject(created=self._created_labels[(kind, raw_sid)])
                 sid = raw_sid
                 out_ref = Ref(kind, raw_sid)
+            elif all(
+                info.cardinality != "many" and value is not None
+                for info, value in coerced_fields.values()
+            ):
+                # A pure set has no existing slots to diff. Keep target resolution
+                # in the daemon, including its ambiguity and stale-write checks.
+                label = self._created_labels.get((kind, raw_sid))
+                target = CreatedSubject(created=label) if label else f"{kind}/{raw_sid}"
+                out_ref = Ref(kind, raw_sid)
             else:
                 needs_target_resolution = True
 
         unpinned = self._at is None or self._at == "head"
-        explicit_pin = self._is_explicit_historical_pin()
+        explicit_pin = not unpinned and not self._default_at
         pin_at: AcceptedCoordinate | str | None
         if explicit_pin:
             pin_at = self._at
@@ -1542,13 +1539,6 @@ class Tx:
                     slot_coord = fetched_coord
                     if not explicit_pin and not unpinned and self._reconcile_head_at is None:
                         self._reconcile_head_at = fetched_coord
-                if (
-                    many_predicates
-                    and unpinned
-                    and self._observed_clear_at is None
-                    and slot_coord is not None
-                ):
-                    self._observed_clear_at = slot_coord
 
         evidence = self._resolve_evidence(cite)
         pins = _normalize_based_on(
@@ -1559,7 +1549,11 @@ class Tx:
             owner_tx_id=self._tx_id,
         )
 
-        already_retired = {ch.target for ch in self._changes if isinstance(ch, RetireChange)}
+        already_retired = (
+            {ch.target for ch in self._changes if isinstance(ch, RetireChange)}
+            if clear_predicates
+            else set()
+        )
         for info, coerced in coerced_fields.values():
             raw_role = role if role is not None else info.spec.role
             effective_role: WriteRole | None = None if raw_role == "derivation" else raw_role
@@ -1577,9 +1571,6 @@ class Tx:
                     resolved_refs=resolved_ref_targets or None,
                     existing_views=existing_views if target_exists else None,
                 )
-                already_retired = {
-                    ch.target for ch in self._changes if isinstance(ch, RetireChange)
-                }
             elif coerced is None:
                 if sid is not None and (kind, sid) not in self._freshly_created:
                     has_pending_set = any(
@@ -1604,8 +1595,6 @@ class Tx:
                                 RetireChange(target=retire_target, reason="was-rescinded")
                             )
                             already_retired.add(retire_target)
-                    elif unpinned and self._observed_clear_at is None and slot_coord is not None:
-                        self._observed_clear_at = slot_coord
             else:
                 self._changes.append(
                     SetChange(
@@ -1626,21 +1615,18 @@ class Tx:
         ):
             del self._docs[docs_len:]
             self._active_labels = active_labels_snapshot
-            self._observed_clear_at = observed_clear_snapshot
             raise TxRefusalError(
                 "cruxible.write.subject_not_found",
                 f"Subject {kind}/{sid} does not exist.",
                 field_path="subject",
             )
-        try:
-            self._ensure_claim_because_for_new_changes(
-                start_len,
-                docs_len=docs_len,
-                active_labels_snapshot=active_labels_snapshot,
-            )
-        except TxRefusalError:
-            self._observed_clear_at = observed_clear_snapshot
-            raise
+        self._ensure_claim_because_for_new_changes(
+            start_len,
+            docs_len=docs_len,
+            active_labels_snapshot=active_labels_snapshot,
+        )
+        if unpinned and self._observed_clear_at is None and slot_coord is not None:
+            self._observed_clear_at = slot_coord
         return out_ref
 
     if TYPE_CHECKING:
