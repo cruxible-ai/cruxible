@@ -79,7 +79,15 @@ def _verify_cold_replay(instance: PlaybillInstance, tmp_path: Path) -> None:
         instance.root,
         replay_root,
         ignore=shutil.ignore_patterns(
-            "projections", "leases", "exhaust", "*-journal", "*-wal", "*-shm"
+            # Temporary Git pack pins can disappear once the ref is durable.
+            # Copy the pack and its index, never the writer's transient pin.
+            "projections",
+            "leases",
+            "exhaust",
+            "*-journal",
+            "*-wal",
+            "*-shm",
+            "pack-*.keep",
         ),
     )
     (replay_root / "projections").mkdir(exist_ok=True)
