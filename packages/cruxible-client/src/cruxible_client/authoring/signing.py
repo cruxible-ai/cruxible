@@ -14,7 +14,9 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from cruxible_client.contracts.attestations import (
+    AnyApprovalAttestation,
     ApprovalAttestation,
+    ApprovalAttestationV2,
     ApprovalStatement,
     approval_statement_bytes,
 )
@@ -23,6 +25,7 @@ from cruxible_client.contracts.runtime_credentials import (
     RuntimeCredentialMintStatement,
     RuntimeCredentialPermissionMode,
     RuntimeCredentialPrincipalProof,
+    RuntimeCredentialPrincipalProofV2,
     runtime_credential_mint_statement_bytes,
 )
 from cruxible_client.contracts.temporal import format_datetime, utc_now
@@ -59,7 +62,7 @@ class ApprovalSigner(Protocol):
     @property
     def public_key(self) -> str: ...
 
-    def sign(self, statement: ApprovalStatement) -> ApprovalAttestation: ...
+    def sign(self, statement: ApprovalStatement) -> AnyApprovalAttestation: ...
 
 
 @dataclass(frozen=True)
@@ -122,6 +125,23 @@ class LocalEd25519ApprovalSigner:
         signature = private_key.sign(approval_statement_bytes(statement)).hex()
         return ApprovalAttestation(**statement.model_dump(mode="json"), sig=signature)
 
+    def sign_v2(self, statement: ApprovalStatement) -> ApprovalAttestationV2:
+        """Sign one approval statement into the explicit-algorithm v2 Ed25519 envelope."""
+
+        if statement.signer_id != self.signer_id:
+            raise SigningKeyError("approval statement names a different signer")
+        private_key = _load_private_key(self.private_key_path)
+        if private_key.public_key().public_bytes_raw().hex() != self.public_key:
+            raise SigningKeyError("approval key changed after signer initialization")
+        signature = private_key.sign(approval_statement_bytes(statement)).hex()
+        return ApprovalAttestationV2(
+            signer_id=statement.signer_id,
+            signing_semantic_root=statement.signing_semantic_root,
+            payload_digest=statement.payload_digest,
+            algorithm="ed25519-v1",
+            signature=signature,
+        )
+
 
 def sign_runtime_credential_mint(
     *,
@@ -152,6 +172,32 @@ def sign_runtime_credential_mint(
     )
     signature = private_key.sign(runtime_credential_mint_statement_bytes(statement)).hex()
     return RuntimeCredentialPrincipalProof(statement=statement, signature=signature)
+
+
+def sign_runtime_credential_mint_v2(
+    *,
+    instance_id: str,
+    principal_id: str,
+    permission_mode: RuntimeCredentialPermissionMode,
+    label: str,
+    private_key_path: Path,
+    forbidden_roots: Sequence[Path],
+) -> RuntimeCredentialPrincipalProofV2:
+    """Sign one single-use credential mint consent into a v2 Ed25519 envelope."""
+
+    v1 = sign_runtime_credential_mint(
+        instance_id=instance_id,
+        principal_id=principal_id,
+        permission_mode=permission_mode,
+        label=label,
+        private_key_path=private_key_path,
+        forbidden_roots=forbidden_roots,
+    )
+    return RuntimeCredentialPrincipalProofV2(
+        statement=v1.statement,
+        algorithm="ed25519-v1",
+        signature=v1.signature,
+    )
 
 
 def _load_private_key(
@@ -202,4 +248,9 @@ def _load_private_key(
     return private_key
 
 
-__all__ = ["ApprovalSigner", "LocalEd25519ApprovalSigner"]
+__all__ = [
+    "ApprovalSigner",
+    "LocalEd25519ApprovalSigner",
+    "sign_runtime_credential_mint",
+    "sign_runtime_credential_mint_v2",
+]

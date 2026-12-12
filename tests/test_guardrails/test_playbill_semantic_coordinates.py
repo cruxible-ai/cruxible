@@ -164,8 +164,8 @@ LAW_COORDINATES: tuple[
         PRINCIPAL_LIFECYCLE_ACCEPTANCE_LAW,
         "playbill.principal-lifecycle.v1",
         "playbill-principal-v1",
-        6,
-        "sha256:21fcbf048960ddf7d9fc9ca51dfdb45e0a0e994708be32f81e946e18cc92eeb3",
+        7,
+        "sha256:6b7a67c634bab0a4e029fc3e550d95ade5a1301322f56c9f4ed684e5e4300293",
     ),
     (
         SUBJECT_ACCEPTANCE_LAW,
@@ -381,7 +381,11 @@ def test_playbill_acceptance_law_coordinates_are_exact() -> None:
         (
             "playbill.document.v1",
             "sha256:1723c5d87c29634c6732091104bc93416fbfb2248165ec05b710d4aa20587ea8",
-        )
+        ),
+        (
+            "playbill.principal-lifecycle.v1",
+            "sha256:21fcbf048960ddf7d9fc9ca51dfdb45e0a0e994708be32f81e946e18cc92eeb3",
+        ),
     }
 
 

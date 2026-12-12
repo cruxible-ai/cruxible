@@ -131,7 +131,7 @@ from cruxible_client.contracts.laws import (
     ACCEPTANCE_LAWS,
     APPROVAL_POLICY_ACCEPTANCE_LAW,
     DOCUMENT_LAW_V3,
-    PRINCIPAL_LIFECYCLE_ACCEPTANCE_LAW,
+    PRINCIPAL_LIFECYCLE_LAW_V6,
     PROCEDURE_RUNTIME_POLICY_ACCEPTANCE_LAW,
     AcceptanceLawRegistry,
     InstalledAcceptanceLaw,
@@ -4540,6 +4540,8 @@ def _principal_member(context: _MemberContext) -> _MemberVerdict:
 
     if context.scope != (context.path,):
         return _MemberVerdict(diagnostics=(_unregistered(context.path),))
+    installed = _installed(context, "playbill-principal-v1")
+    allow_v7 = installed.coordinate != PRINCIPAL_LIFECYCLE_LAW_V6
     lifecycle = evaluate_principal_lifecycle(
         candidate_content=context.content,
         parent_content=context.parent_content,
@@ -4548,6 +4550,8 @@ def _principal_member(context: _MemberContext) -> _MemberVerdict:
         current=context.current,
         path=context.path,
         actor_id=context.actor_id,
+        allow_daemon_rotation=allow_v7,
+        allow_webauthn=allow_v7,
     )
     if lifecycle.action is None:
         return _MemberVerdict(
@@ -4561,7 +4565,7 @@ def _principal_member(context: _MemberContext) -> _MemberVerdict:
         )
     return _accepted(
         context,
-        PRINCIPAL_LIFECYCLE_ACCEPTANCE_LAW,
+        installed,
         predecessor_artifact_digest=(
             None if context.parent_content is None else file_digest(context.parent_content).tagged
         ),

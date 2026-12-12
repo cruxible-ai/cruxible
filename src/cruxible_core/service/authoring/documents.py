@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from cruxible_client.contracts.actor_types import TransportCapability
 from cruxible_client.contracts.attestations import (
-    ApprovalAttestation,
+    AnyApprovalAttestation,
     ApprovalSubmission,
     VerifiedApproval,
     verify_approval,
@@ -311,6 +311,8 @@ def service_propose_playbill_principal_change(
     """Use the distinct principal-lifecycle law; never the ordinary Document path."""
 
     proposed_base = accepted_coordinate_at(instance, base)
+    if principal.principal_id == "daemon" and not dry_run:
+        instance.require_staged_daemon_key(principal.public_key)
     candidate_tree = instance.immutable_tree_at(proposed_base.git_oid).fork()
     candidate_tree[f"principals/{principal.principal_id}.json"] = render_principal(principal)
     ref_name = canonical_playbill_proposal_name(proposal_name, family="principal")
@@ -329,6 +331,63 @@ def service_propose_playbill_principal_change(
         candidate_tree=candidate_tree,
         timestamp=timestamp,
     )
+
+
+def service_propose_daemon_key_rotation(
+    instance: PlaybillInstance,
+    *,
+    actor_id: str,
+    proposal_name: str,
+    timestamp: str,
+    base: AcceptedCoordinate | None = None,
+    dry_run: bool | None = None,
+    at: str | None = None,
+) -> ProposalInspection:
+    """Stage a fresh daemon Ed25519 key in managed custody and propose governed succession."""
+
+    if dry_run:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        ephemeral = Ed25519PrivateKey.generate().public_key().public_bytes_raw().hex()
+        preview_principal = PrincipalRecord(
+            principal_id="daemon",
+            algorithm="ed25519-v1",
+            public_key=ephemeral,
+            kind="daemon",
+            status="active",
+        )
+        return service_propose_playbill_principal_change(
+            instance,
+            principal=preview_principal,
+            actor_id=actor_id,
+            proposal_name=proposal_name,
+            timestamp=timestamp,
+            base=base,
+            dry_run=True,
+            at=at,
+        )
+
+    staged = instance.stage_daemon_key()
+    try:
+        inspection = service_propose_playbill_principal_change(
+            instance,
+            principal=staged.principal,
+            actor_id=actor_id,
+            proposal_name=proposal_name,
+            timestamp=timestamp,
+            base=base,
+            dry_run=dry_run,
+            at=at,
+        )
+    except BaseException:
+        instance.discard_staged_daemon_key(staged.principal.public_key)
+        raise
+    if (
+        isinstance(inspection.proposal, ProposalResult)
+        and inspection.proposal.evaluation.verdict != "candidate"
+    ):
+        instance.discard_staged_daemon_key(staged.principal.public_key)
+    return inspection
 
 
 def service_inspect_playbill_proposal(
@@ -384,7 +443,7 @@ def service_submit_playbill_approval(
     instance: PlaybillInstance,
     *,
     proposal_id: str,
-    attestation: ApprovalAttestation,
+    attestation: AnyApprovalAttestation,
     authenticated_submitter: str,
     activate_when_complete: bool = False,
     may_activate: bool = False,
@@ -442,7 +501,7 @@ def _service_submit_playbill_approval_inner(
     instance: PlaybillInstance,
     *,
     proposal_id: str,
-    attestation: ApprovalAttestation,
+    attestation: AnyApprovalAttestation,
     authenticated_submitter: str,
     activate_when_complete: bool = False,
     may_activate: bool = False,
@@ -1892,6 +1951,7 @@ __all__ = [
     "service_playbill_document_history",
     "service_propose_compiler_upgrade",
     "service_propose_playbill_document",
+    "service_propose_daemon_key_rotation",
     "service_propose_playbill_principal_change",
     "admit_proposal",
     "service_store_playbill_body",

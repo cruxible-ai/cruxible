@@ -88,6 +88,7 @@ DECLARED_WRITE_GATES: dict[str, frozenset[str]] = {
             "PlaybillInstance.decommission",
             "PlaybillInstance.store_document_body",
             "PlaybillInstance.prepare_generation",
+            "PlaybillInstance.stage_daemon_key",
             # Binding a mirror is operational rather than governed, but it
             # WRITES the descriptor and then publishes, and a decommissioned
             # instance accepts neither. Publishing itself stays open: it copies

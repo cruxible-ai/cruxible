@@ -12,9 +12,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from cruxible_client.contracts.approval_policy import ApprovalPolicyMode
 from cruxible_client.contracts.canonical import Sha256Value
 from cruxible_client.contracts.ledger_mirror import validate_mirror_url
+from cruxible_client.contracts.webauthn import (
+    WebAuthnCredentialBinding,
+    validate_p256_public_key_hex,
+)
 
 GitObjectFormat = Literal["sha1", "sha256"]
 AuthorityMode = Literal["legacy", "ledger", "inactive"]
+PrincipalAlgorithm = Literal["ed25519-v1", "webauthn-es256-v1"]
 PrincipalKind = Literal["ordinary", "recovery", "daemon"]
 OperatingProfile = Literal["local", "cloud"]
 RecoveryPosture = Literal["narrowed-no-recovery", "recovery-configured"]
@@ -29,14 +34,20 @@ class StrictModel(BaseModel):
 
 
 class PrincipalRecord(StrictModel):
-    """One public principal record stored in the signed genesis tree."""
+    """One public principal record stored in the signed ledger tree."""
 
     tag: Literal["playbill-principal-v1"] = "playbill-principal-v1"
     principal_id: str
-    algorithm: Literal["ed25519-v1"] = "ed25519-v1"
+    algorithm: PrincipalAlgorithm = "ed25519-v1"
     public_key: str
     kind: PrincipalKind
     status: Literal["active", "revoked"] = "active"
+    # Absent on every ed25519-v1 principal, and excluded when None so frozen v1
+    # Ed25519 principal records render byte-identically.
+    webauthn: WebAuthnCredentialBinding | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
 
     @field_validator("principal_id")
     @classmethod
@@ -45,12 +56,22 @@ class PrincipalRecord(StrictModel):
             raise ValueError("principal_id must be a canonical lowercase identifier")
         return value
 
-    @field_validator("public_key")
-    @classmethod
-    def _public_key(cls, value: str) -> str:
-        if not _LOWER_HEX_32_RE.fullmatch(value):
-            raise ValueError("public_key must contain 32 bytes of lowercase Ed25519 hex")
-        return value
+    @model_validator(mode="after")
+    def _validate_algorithm_key_and_binding(self) -> "PrincipalRecord":
+        if self.algorithm == "ed25519-v1":
+            if not _LOWER_HEX_32_RE.fullmatch(self.public_key):
+                raise ValueError("public_key must contain 32 bytes of lowercase Ed25519 hex")
+            if self.webauthn is not None:
+                raise ValueError("ed25519-v1 principals must not carry webauthn metadata")
+        elif self.algorithm == "webauthn-es256-v1":
+            if self.kind == "daemon":
+                raise ValueError("daemon principals currently require algorithm 'ed25519-v1'")
+            validate_p256_public_key_hex(self.public_key)
+            if self.webauthn is None:
+                raise ValueError(
+                    "webauthn-es256-v1 principals require webauthn credential metadata"
+                )
+        return self
 
     @property
     def public_key_digest(self) -> str:
@@ -89,6 +110,8 @@ class TrustRoot(StrictModel):
         daemon = [record for record in self.principals if record.principal_id == "daemon"]
         if len(daemon) != 1:
             raise ValueError("trust root must contain exactly one daemon principal")
+        if daemon[0].algorithm != "ed25519-v1":
+            raise ValueError("daemon principal must use algorithm ed25519-v1")
         if daemon[0].public_key != self.daemon_public_key:
             raise ValueError("daemon principal differs from daemon_public_key")
         if daemon[0].kind != "daemon":
@@ -379,10 +402,12 @@ __all__ = [
     "Descriptor",
     "Inspection",
     "TrustRoot",
+    "PrincipalAlgorithm",
     "PrincipalInspection",
     "PrincipalRecord",
     "PrincipalKind",
     "RecoveryPosture",
     "StorageLayout",
+    "WebAuthnCredentialBinding",
     "initial_authority_matrix",
 ]

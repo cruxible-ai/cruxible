@@ -195,6 +195,9 @@
   "/api/v1/{instance_id}/predictions/{prediction_id}/settlements": {
     "POST": "SettleResult"
   },
+  "/api/v1/{instance_id}/principals/daemon/rotate": {
+    "POST": "ProposalInspection"
+  },
   "/api/v1/{instance_id}/principals/proposals": {
     "POST": "ProposalInspection"
   },

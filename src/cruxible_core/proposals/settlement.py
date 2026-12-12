@@ -660,7 +660,12 @@ def prepare_generation(
         extends_tree=candidate_tree_oid,
         extends_rows=candidate_tree if candidate_tree_oid is not None else None,
     )
-    if ledger.parent_of(oid) != binding.base_oid or not ledger.verify_commit(oid):
+    parent_daemon = principals.require_active("daemon")
+    if ledger.parent_of(oid) != binding.base_oid or not ledger.verify_commit_with_public_key(
+        oid,
+        principal_id="daemon",
+        public_key_hex=parent_daemon.public_key,
+    ):
         raise SettlementIntegrityError("generation parent or daemon signature failed")
     stored_tree = ledger.read_tree_delta(base.git_oid, oid, parent_tree=base_tree)
     if stored_tree != generation_tree:
