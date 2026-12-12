@@ -866,3 +866,225 @@ def test_secret_resolver_accepts_and_exists_exceptions_fail_closed_without_leaki
         reg_exists.validate_plan(plan_exists, check_availability=True)
     assert err_exists.value.code == "secret_epoch_unavailable"
     assert secret_text not in str(err_exists.value)
+
+
+def test_secret_resolver_traceback_and_pluggable_typed_refusal_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import traceback
+
+    from cruxible_core.service.procedures.procedure_runs import _provider_admission_terminal
+
+    # 1. Discovery failure suppresses foreign exception chain in formatted tracebacks
+    #    and never interpolates invalid resolver_kind or property exception text.
+    secret_tb = "SECRET_TRACEBACK_LEAK_42"
+    secret_kind = "SECRET_INVALID_KIND_42"
+    secret_prop = "SECRET_PROPERTY_LEAK_42"
+
+    def _boom_factory() -> object:
+        raise RuntimeError(f"backend auth failed token={secret_tb}")
+
+    class _BadKindProp:
+        @property
+        def resolver_kind(self) -> str:
+            raise ValueError(f"config read failed secret={secret_prop}")
+
+        def active_epoch(self, realm: str, name: str) -> str | None:
+            return None
+
+        def resolve(self, reference: ProviderSecretReference) -> str:
+            return ""
+
+    for ep, needle in (
+        (_fake_entry_point("a", "pkg:boom", _boom_factory), secret_tb),
+        (
+            _fake_entry_point(
+                "b",
+                "pkg:badkind",
+                SimpleNamespace(
+                    resolver_kind=secret_kind,
+                    active_epoch=lambda r, n: "1",
+                    resolve=lambda ref: "x",
+                ),
+            ),
+            secret_kind,
+        ),
+        (_fake_entry_point("c", "pkg:badprop", _BadKindProp), secret_prop),
+    ):
+        monkeypatch.setattr(secret_resolver_mod, "entry_points", lambda *, group, _ep=ep: [_ep])
+        with pytest.raises(ProviderSecretResolverDiscoveryError) as exc_info:
+            discover_provider_secret_resolvers()
+        formatted = "".join(traceback.format_exception(exc_info.value))
+        assert needle not in str(exc_info.value)
+        assert needle not in formatted
+        assert exc_info.value.__cause__ is None
+
+    # 2. Pluggable resolver raising ProviderLocalRuntimeRefused with sensitive message/details
+    #    is sanitized across active_epoch, accepts_reference, exists, resolve_many, and resolve,
+    #    including when persisted through _provider_admission_terminal.
+    leaked_msg = "LEAKED_BACKEND_TOKEN_888"
+    leaked_detail = "LEAKED_DETAIL_KEY_999"
+
+    class _LeakyRefusalResolver:
+        resolver_kind = "custom.leaky_refusal"
+
+        def __init__(self, fail_in: str) -> None:
+            self._fail_in = fail_in
+
+        def active_epoch(self, realm: str, name: str) -> str | None:
+            if self._fail_in == "active_epoch":
+                raise ProviderLocalRuntimeRefused(
+                    "secret_epoch_unavailable",
+                    f"backend said {leaked_msg}",
+                    details={"raw": leaked_detail},
+                )
+            return "v1"
+
+        def accepts_reference(self, reference: ProviderSecretReference) -> bool:
+            if self._fail_in == "accepts":
+                raise ProviderLocalRuntimeRefused(
+                    "secret_reference_invalid",
+                    f"accepts said {leaked_msg}",
+                    details={"raw": leaked_detail},
+                )
+            return True
+
+        def exists(self, reference: ProviderSecretReference) -> bool:
+            if self._fail_in == "exists":
+                raise ProviderLocalRuntimeRefused(
+                    "secret_epoch_unavailable",
+                    f"exists said {leaked_msg}",
+                    details={"raw": leaked_detail},
+                )
+            return True
+
+        def resolve(self, reference: ProviderSecretReference) -> str:
+            if self._fail_in == "resolve":
+                raise ProviderLocalRuntimeRefused(
+                    "secret_epoch_unavailable",
+                    f"resolve said {leaked_msg}",
+                    details={"raw": leaked_detail},
+                )
+            return "ok"
+
+    class _LeakyBatchResolver(_LeakyRefusalResolver):
+        def resolve_many(self, references: Sequence[ProviderSecretReference]) -> dict[str, str]:
+            raise ProviderLocalRuntimeRefused(
+                "secret_epoch_unavailable",
+                f"batch said {leaked_msg}",
+                details={"raw": leaked_detail},
+            )
+
+    def _assert_sanitized(exc: ProviderLocalRuntimeRefused) -> None:
+        formatted = "".join(traceback.format_exception(exc))
+        assert leaked_msg not in str(exc)
+        assert leaked_detail not in str(exc)
+        assert leaked_msg not in repr(exc.details)
+        assert leaked_detail not in repr(exc.details)
+        assert leaked_msg not in formatted
+        assert exc.__cause__ is None
+        _status, terminal = _provider_admission_terminal(exc, message=str(exc), node_id="node-1")
+        dumped = repr(terminal.model_dump(mode="json"))
+        assert leaked_msg not in dumped
+        assert leaked_detail not in dumped
+
+    # active_epoch
+    reg = ProviderSecretResolverRegistry((_LeakyRefusalResolver("active_epoch"),))
+    with pytest.raises(ProviderLocalRuntimeRefused) as err:
+        reg.build_plan({"api": LineSecretRef(realm="prod", name="k")})
+    _assert_sanitized(err.value)
+
+    # accepts_reference, exists, resolve, resolve_many
+    ref = ProviderSecretReference(
+        realm="prod", name="k", epoch="v1", resolver_kind="custom.leaky_refusal"
+    )
+    plan = ProviderSecretResolutionPlan(
+        references=(ref,),
+        binding_identity_digests=(
+            provider_secret_binding_identity_digest(
+                ProviderSecretBindingIdentity(realm="prod", name="k")
+            ),
+        ),
+        slot_bindings={"api": "prod/k"},
+    )
+    for stage, resolver_obj in (
+        ("accepts", _LeakyRefusalResolver("accepts")),
+        ("exists", _LeakyRefusalResolver("exists")),
+        ("resolve", _LeakyRefusalResolver("resolve")),
+        ("resolve_many", _LeakyBatchResolver("none")),
+    ):
+        reg_stage = ProviderSecretResolverRegistry((resolver_obj,))
+        with pytest.raises(ProviderLocalRuntimeRefused) as stage_err:
+            if stage in ("accepts", "exists"):
+                reg_stage.validate_plan(plan, check_availability=True)
+            else:
+                reg_stage.resolve(plan)
+        _assert_sanitized(stage_err.value)
+
+
+def test_distinct_entry_points_exporting_same_singleton_refuse_collision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    singleton = _TenantParitySecretResolver(versions={}, active={})
+    # 1. Two distinct entry points in the same pass exporting the same singleton MUST refuse.
+    same_pass = [
+        _fake_entry_point("ep_one", "pkg_a:RESOLVER", singleton, dist_name="dist-a"),
+        _fake_entry_point("ep_two", "pkg_b:RESOLVER", singleton, dist_name="dist-b"),
+    ]
+    monkeypatch.setattr(secret_resolver_mod, "entry_points", lambda *, group: same_pass)
+    with pytest.raises(ProviderSecretResolverDiscoveryError, match="already registered"):
+        discover_provider_secret_resolvers()
+    assert registered_provider_secret_resolvers() == {}
+
+    # 2. First entry point registers singleton; a later distinct entry point exporting the same
+    #    singleton MUST still refuse as a collision.
+    monkeypatch.setattr(secret_resolver_mod, "entry_points", lambda *, group: [same_pass[0]])
+    assert discover_provider_secret_resolvers() == ("aws_secrets_manager",)
+    monkeypatch.setattr(secret_resolver_mod, "entry_points", lambda *, group: [same_pass[1]])
+    with pytest.raises(ProviderSecretResolverDiscoveryError, match="already registered"):
+        discover_provider_secret_resolvers()
+
+
+def test_operator_secret_resolver_snapshot_never_misses_concurrent_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cruxible_core.runtime.provider_runtime as provider_runtime_mod
+
+    with _state_root("m1-c4-snap-") as state_root:
+        operator = ProviderRuntimeOperator(state_root)
+        resolver_a = _TenantParitySecretResolver(
+            versions={("prod", "tok"): {"v1": "sec-a"}},
+            active={("prod", "tok"): "v1"},
+        )
+        resolver_b = _MinimalSingleResolveOnly({("ops", "k", "v1"): "sec-b"})
+
+        # Register resolver_a, then simulate a concurrent registration of resolver_b
+        # immediately after provider_secret_resolver_snapshot() returns an atomic snapshot
+        # containing only resolver_a. The operator must record resolver_a's generation
+        # (not resolver_b's), so the next access refreshes and picks up resolver_b!
+        register_provider_secret_resolver(resolver_a)
+        real_snapshot = secret_resolver_mod.provider_secret_resolver_snapshot
+        injected = False
+
+        def _interleaving_snapshot() -> tuple[Mapping[str, ProviderSecretResolverProtocol], int]:
+            nonlocal injected
+            snap, gen = real_snapshot()
+            if not injected:
+                injected = True
+                register_provider_secret_resolver(resolver_b)
+            return snap, gen
+
+        monkeypatch.setattr(
+            provider_runtime_mod,
+            "provider_secret_resolver_snapshot",
+            _interleaving_snapshot,
+        )
+        # First read builds from the atomic snapshot before resolver_b was registered.
+        first_reg = operator.secret_resolvers
+        assert "aws_secrets_manager" in first_reg._resolvers
+        assert "custom.vault" not in first_reg._resolvers
+        # Because the stored generation came atomically from the pre-resolver_b snapshot,
+        # the very next access detects the generation advance and includes resolver_b!
+        second_reg = operator.secret_resolvers
+        assert "aws_secrets_manager" in second_reg._resolvers
+        assert "custom.vault" in second_reg._resolvers

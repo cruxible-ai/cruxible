@@ -38,19 +38,29 @@ _REGISTRY_GENERATION = 0
 
 def _validate_resolver_kind(kind: object) -> str:
     if not isinstance(kind, str) or _RESOLVER_KIND_RE.fullmatch(kind) is None:
-        raise ValueError(
-            f"provider secret resolver_kind {kind!r} must be a canonical lowercase identifier"
-        )
+        raise ValueError("provider secret resolver_kind must be a canonical lowercase identifier")
     if kind in BUILTIN_SECRET_RESOLVER_KINDS:
         raise ValueError(f"provider secret resolver_kind {kind!r} is reserved for built-in custody")
     return kind
 
 
-def _validate_trusted_resolver(resolver: object) -> tuple[str, ProviderSecretResolverProtocol]:
-    kind = _validate_resolver_kind(getattr(resolver, "resolver_kind", None))
-    if not callable(getattr(resolver, "resolve", None)):
+def _validate_trusted_resolver(
+    resolver: object,
+    *,
+    raw_kind: object = None,
+    raw_resolve: object = None,
+    raw_active_epoch: object = None,
+    pre_extracted: bool = False,
+) -> tuple[str, ProviderSecretResolverProtocol]:
+    kind_val = raw_kind if pre_extracted else getattr(resolver, "resolver_kind", None)
+    resolve_val = raw_resolve if pre_extracted else getattr(resolver, "resolve", None)
+    active_epoch_val = (
+        raw_active_epoch if pre_extracted else getattr(resolver, "active_epoch", None)
+    )
+    kind = _validate_resolver_kind(kind_val)
+    if not callable(resolve_val):
         raise TypeError(f"{type(resolver).__name__} does not implement callable resolve(reference)")
-    if not callable(getattr(resolver, "active_epoch", None)):
+    if not callable(active_epoch_val):
         raise TypeError(
             f"{type(resolver).__name__} does not implement callable active_epoch(realm, name)"
         )
@@ -97,6 +107,13 @@ def provider_secret_resolver_registry_generation() -> int:
 
     with _LOCK:
         return _REGISTRY_GENERATION
+
+
+def provider_secret_resolver_snapshot() -> tuple[Mapping[str, ProviderSecretResolverProtocol], int]:
+    """Atomically return registered secret resolvers and their registry generation."""
+
+    with _LOCK:
+        return dict(_REGISTERED_SECRET_RESOLVERS), _REGISTRY_GENERATION
 
 
 def _looks_like_resolver_instance(obj: object) -> bool:
@@ -151,10 +168,39 @@ def _reusable_discovered_locked(
     return None
 
 
+def _refuse_discovery_collision_locked(
+    kind: str,
+    resolver: ProviderSecretResolverProtocol,
+    *,
+    source: _EntryPointSource,
+    staged: Mapping[str, ProviderSecretResolverProtocol],
+) -> None:
+    """Enforce fail-closed discovery collision rules under ``_LOCK``.
+
+    Duplicate kinds within one discovery pass are always refused regardless of
+    object identity. Against already-registered resolvers, repeat discovery is
+    permitted only when the recorded entry-point source matches (or when a
+    manually registered in-process singleton is identical).
+    """
+
+    if kind in staged:
+        raise ValueError(f"provider secret resolver {kind!r} is already registered")
+    existing = _REGISTERED_SECRET_RESOLVERS.get(kind)
+    if existing is None:
+        return
+    recorded = _DISCOVERED_SECRET_RESOLVER_SOURCES.get(kind)
+    if recorded == (source, existing):
+        return
+    if recorded is None and existing is resolver:
+        return
+    raise ValueError(f"provider secret resolver {kind!r} is already registered")
+
+
 def _stage_entry_point(
     entry_point: EntryPoint,
     *,
     group: str,
+    source: _EntryPointSource,
     staged: Mapping[str, ProviderSecretResolverProtocol],
 ) -> tuple[str, ProviderSecretResolverProtocol]:
     try:
@@ -165,23 +211,28 @@ def _stage_entry_point(
             candidate = loaded()
         else:
             candidate = loaded
+        raw_kind = getattr(candidate, "resolver_kind", None)
+        raw_resolve = getattr(candidate, "resolve", None)
+        raw_active_epoch = getattr(candidate, "active_epoch", None)
     except Exception as exc:  # noqa: BLE001 - fail closed without leaking credentials
         raise _discovery_refusal(
             entry_point,
             group=group,
             detail=f"{type(exc).__name__} while loading provider secret resolver",
-        ) from exc
+        ) from None
 
     try:
-        kind, validated = _validate_trusted_resolver(candidate)
+        kind, validated = _validate_trusted_resolver(
+            candidate,
+            raw_kind=raw_kind,
+            raw_resolve=raw_resolve,
+            raw_active_epoch=raw_active_epoch,
+            pre_extracted=True,
+        )
         with _LOCK:
-            _refuse_resolver_collision(
-                kind,
-                validated,
-                against={**_REGISTERED_SECRET_RESOLVERS, **staged},
-            )
+            _refuse_discovery_collision_locked(kind, validated, source=source, staged=staged)
     except (TypeError, ValueError) as exc:
-        raise _discovery_refusal(entry_point, group=group, detail=str(exc)) from exc
+        raise _discovery_refusal(entry_point, group=group, detail=str(exc)) from None
     return kind, validated
 
 
@@ -221,7 +272,9 @@ def discover_provider_secret_resolvers(
             seen_kinds[kind] = resolver
             ordered.append(kind)
             continue
-        kind, resolver = _stage_entry_point(entry_point, group=group, staged=seen_kinds)
+        kind, resolver = _stage_entry_point(
+            entry_point, group=group, source=source, staged=seen_kinds
+        )
         seen_kinds[kind] = resolver
         staged_new[kind] = (resolver, source, entry_point)
         ordered.append(kind)
@@ -232,9 +285,10 @@ def discover_provider_secret_resolvers(
             for kind, (resolver, source, entry_point) in staged_new.items():
                 existing = _REGISTERED_SECRET_RESOLVERS.get(kind)
                 if existing is not None:
-                    if existing is resolver:
+                    recorded = _DISCOVERED_SECRET_RESOLVER_SOURCES.get(kind)
+                    if recorded == (source, existing):
                         continue
-                    if _DISCOVERED_SECRET_RESOLVER_SOURCES.get(kind) == (source, existing):
+                    if recorded is None and existing is resolver:
                         continue
                     raise _discovery_refusal(
                         entry_point,
@@ -255,6 +309,7 @@ __all__ = [
     "PROVIDER_SECRET_RESOLVER_ENTRY_POINT_GROUP",
     "discover_provider_secret_resolvers",
     "provider_secret_resolver_registry_generation",
+    "provider_secret_resolver_snapshot",
     "register_provider_secret_resolver",
     "registered_provider_secret_resolvers",
 ]

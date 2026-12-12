@@ -2526,6 +2526,15 @@ class FileProviderSecretStore:
 
 _SECRET_RESOLVER_KIND_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 _BUILTIN_SECRET_RESOLVER_ORDER: tuple[str, ...] = ("file", "environment")
+_BUILTIN_SECRET_RESOLVER_KINDS: frozenset[str] = frozenset(_BUILTIN_SECRET_RESOLVER_ORDER)
+_ALLOWED_PLUGGABLE_SECRET_REFUSAL_CODES: frozenset[str] = frozenset(
+    {
+        "secret_epoch_unavailable",
+        "secret_reference_invalid",
+        "secret_resolver_not_installed",
+        "secret_bundle_too_large",
+    }
+)
 
 
 class ProviderSecretResolverRegistry:
@@ -2582,7 +2591,37 @@ class ProviderSecretResolverRegistry:
         return pluggable + builtins
 
     @staticmethod
+    def _sanitize_resolver_refusal(
+        exc: ProviderLocalRuntimeRefused,
+        *,
+        kind: str,
+        secret_ref: str | None = None,
+        epoch: str | None = None,
+    ) -> ProviderLocalRuntimeRefused:
+        """Pass built-in refusals intact; redact arbitrary pluggable refusal text/details."""
+
+        if kind in _BUILTIN_SECRET_RESOLVER_KINDS:
+            return exc
+        code = (
+            exc.code
+            if exc.code in _ALLOWED_PLUGGABLE_SECRET_REFUSAL_CODES
+            else "secret_epoch_unavailable"
+        )
+        details: dict[str, Any] = {"resolver_kind": kind}
+        if secret_ref is not None:
+            details["secret_ref"] = secret_ref
+        if epoch is not None:
+            details["epoch"] = epoch
+        subject = f" for {secret_ref}" if secret_ref is not None else ""
+        return ProviderLocalRuntimeRefused(
+            code,
+            f"secret custody refusal from {kind}{subject} ({code})",
+            details=details,
+        )
+
+    @classmethod
     def _active_epoch(
+        cls,
         resolver: ProviderSecretResolverProtocol,
         realm: str,
         name: str,
@@ -2590,28 +2629,31 @@ class ProviderSecretResolverRegistry:
         active_fn = getattr(resolver, "active_epoch", None)
         if active_fn is None:
             return None
+        kind = resolver.resolver_kind
+        secret_ref = f"{realm}/{name}"
         try:
             epoch = active_fn(realm, name)
-        except ProviderLocalRuntimeRefused:
-            raise
+        except ProviderLocalRuntimeRefused as exc:
+            if kind in _BUILTIN_SECRET_RESOLVER_KINDS:
+                raise
+            raise cls._sanitize_resolver_refusal(exc, kind=kind, secret_ref=secret_ref) from None
         except Exception as exc:  # noqa: BLE001 - never leak foreign secret/token text
             raise ProviderLocalRuntimeRefused(
                 "secret_epoch_unavailable",
-                f"secret {realm}/{name} metadata lookup failed in {resolver.resolver_kind} "
+                f"secret {secret_ref} metadata lookup failed in {kind} "
                 f"custody ({type(exc).__name__})",
                 details={
-                    "secret_ref": f"{realm}/{name}",
-                    "resolver_kind": resolver.resolver_kind,
+                    "secret_ref": secret_ref,
+                    "resolver_kind": kind,
                 },
             ) from None
         if epoch is not None and not isinstance(epoch, str):
             raise ProviderLocalRuntimeRefused(
                 "secret_reference_invalid",
-                f"secret {realm}/{name} returned a non-string epoch from "
-                f"{resolver.resolver_kind} custody",
+                f"secret {secret_ref} returned a non-string epoch from {kind} custody",
                 details={
-                    "secret_ref": f"{realm}/{name}",
-                    "resolver_kind": resolver.resolver_kind,
+                    "secret_ref": secret_ref,
+                    "resolver_kind": kind,
                 },
             )
         return epoch
@@ -2770,8 +2812,9 @@ class ProviderSecretResolverRegistry:
         self.validate_plan(plan, check_availability=True)
         return plan
 
-    @staticmethod
+    @classmethod
     def _resolver_accepts(
+        cls,
         resolver: ProviderSecretResolverProtocol,
         reference: ProviderSecretReference,
         *,
@@ -2782,8 +2825,12 @@ class ProviderSecretResolverRegistry:
             return True
         try:
             return bool(accepts_fn(reference))
-        except ProviderLocalRuntimeRefused:
-            raise
+        except ProviderLocalRuntimeRefused as exc:
+            if kind in _BUILTIN_SECRET_RESOLVER_KINDS:
+                raise
+            raise cls._sanitize_resolver_refusal(
+                exc, kind=kind, secret_ref=reference.ref, epoch=reference.epoch
+            ) from None
         except Exception as exc:  # noqa: BLE001 - never leak foreign secret/token text
             raise ProviderLocalRuntimeRefused(
                 "secret_epoch_unavailable",
@@ -2792,8 +2839,9 @@ class ProviderSecretResolverRegistry:
                 details={"secret_ref": reference.ref, "resolver_kind": kind},
             ) from None
 
-    @staticmethod
+    @classmethod
     def _resolver_exists(
+        cls,
         resolver: ProviderSecretResolverProtocol,
         reference: ProviderSecretReference,
         *,
@@ -2804,8 +2852,12 @@ class ProviderSecretResolverRegistry:
             return None
         try:
             return bool(exists_fn(reference))
-        except ProviderLocalRuntimeRefused:
-            raise
+        except ProviderLocalRuntimeRefused as exc:
+            if kind in _BUILTIN_SECRET_RESOLVER_KINDS:
+                raise
+            raise cls._sanitize_resolver_refusal(
+                exc, kind=kind, secret_ref=reference.ref, epoch=reference.epoch
+            ) from None
         except Exception as exc:  # noqa: BLE001 - never leak foreign secret/token text
             raise ProviderLocalRuntimeRefused(
                 "secret_epoch_unavailable",
@@ -2912,8 +2964,10 @@ class ProviderSecretResolverRegistry:
             if callable(resolve_many_fn):
                 try:
                     batch = resolve_many_fn(tuple(refs))
-                except ProviderLocalRuntimeRefused:
-                    raise
+                except ProviderLocalRuntimeRefused as exc:
+                    if kind in _BUILTIN_SECRET_RESOLVER_KINDS:
+                        raise
+                    raise self._sanitize_resolver_refusal(exc, kind=kind) from None
                 except Exception as exc:  # noqa: BLE001 - never leak secret values
                     raise ProviderLocalRuntimeRefused(
                         "secret_epoch_unavailable",
@@ -2943,8 +2997,15 @@ class ProviderSecretResolverRegistry:
                 )
                 try:
                     value = resolver.resolve(call_ref)
-                except ProviderLocalRuntimeRefused:
-                    raise
+                except ProviderLocalRuntimeRefused as exc:
+                    if kind in _BUILTIN_SECRET_RESOLVER_KINDS:
+                        raise
+                    raise self._sanitize_resolver_refusal(
+                        exc,
+                        kind=kind,
+                        secret_ref=reference.ref,
+                        epoch=reference.epoch,
+                    ) from None
                 except Exception as exc:  # noqa: BLE001 - never leak secret values
                     raise ProviderLocalRuntimeRefused(
                         "secret_epoch_unavailable",

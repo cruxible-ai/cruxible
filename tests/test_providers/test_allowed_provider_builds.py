@@ -968,3 +968,22 @@ def test_kit_add_enforces_allowlist_for_already_installed_and_reused_providers(
             allowed_provider_builds=frozenset(),
         )
     assert exc.value.error_code == "cruxible.provider.build_not_allowed"
+
+
+def test_degraded_operator_never_exposes_unrestricted_default_allowlist(tmp_path: Path) -> None:
+    state_root = tmp_path / "degraded-state"
+    (state_root / "daemon").mkdir(parents=True)
+    (state_root / "daemon" / "provider-runtime.json").write_text(
+        json.dumps(
+            {
+                "tag": "cruxible-provider-runtime-config-v1",
+                "allowed_provider_builds": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    degraded = ProviderRuntimeOperator.degraded(state_root, message="construction boom")
+    with pytest.raises(ProviderLocalRuntimeRefused) as err:
+        degraded.require_operational_config()
+    assert err.value.code == "provider_unavailable"
+    assert "construction boom" in (degraded.unavailable_reason or "")

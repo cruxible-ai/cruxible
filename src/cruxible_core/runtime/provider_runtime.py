@@ -71,6 +71,7 @@ from cruxible_core.runtime.secret_resolvers import (
     PROVIDER_SECRET_RESOLVER_ENTRY_POINT_GROUP,
     discover_provider_secret_resolvers,
     provider_secret_resolver_registry_generation,
+    provider_secret_resolver_snapshot,
     register_provider_secret_resolver,
     registered_provider_secret_resolvers,
 )
@@ -438,6 +439,7 @@ class ProviderRuntimeOperator:
             str | None,
         ] = _inapplicable_lane_status() or ("available", None, None)
         self.config = ProviderRuntimeOperationalConfigV1()
+        self._operational_config_loaded = False
         self.process_leases: ProviderProcessLeaseStore | None = None
         self.secret_store: FileProviderSecretStore | None = None
         self._env_secret_resolver = EnvironmentProviderSecretResolver()
@@ -451,8 +453,7 @@ class ProviderRuntimeOperator:
         self.deployments: dict[str, LocalProviderDeploymentV1] = {}
 
     def _build_secret_resolver_registry_locked(self) -> ProviderSecretResolverRegistry:
-        registered = registered_provider_secret_resolvers()
-        generation = provider_secret_resolver_registry_generation()
+        registered, generation = provider_secret_resolver_snapshot()
         ordered: list[ProviderSecretResolverProtocol] = list(registered.values())
         ordered.extend(self._extra_secret_resolvers)
         ordered.append(self._env_secret_resolver)
@@ -496,8 +497,10 @@ class ProviderRuntimeOperator:
             try:
                 self.config = self._load_config()
             except (OSError, ProviderLocalRuntimeRefused) as exc:
+                self._operational_config_loaded = False
                 self._mark_construction_failure("operational config", exc)
             else:
+                self._operational_config_loaded = True
                 self._clear_construction_failure("operational config")
         if "process lease store" in selected:
             try:
@@ -867,7 +870,8 @@ class ProviderRuntimeOperator:
         with self._lock:
             self._lazy_rearm_locked()
             if (
-                "operational config" in self._construction_failures
+                not self._operational_config_loaded
+                or "operational config" in self._construction_failures
                 or "state root" in self._construction_failures
             ):
                 raise self.lane_refusal()
