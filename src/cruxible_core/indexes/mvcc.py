@@ -3202,10 +3202,6 @@ def has_mvcc_database(publication_directory: Path) -> bool:
     return path.is_file() and not path.is_symlink()
 
 
-def is_mvcc_manifest(manifest: ProjectionManifest) -> bool:
-    return bool(manifest.pieces) and manifest.pieces[0].format == "mvcc-sqlite-v2"
-
-
 def mvcc_stage_dir_for_manifest(publication_directory: Path, manifest_name: str) -> Path:
     stem = manifest_name.removesuffix(".json").removeprefix("projection-")
     return publication_directory / f".stage-mvcc-{stem}"
@@ -5036,7 +5032,6 @@ __all__ = [
     "forget_ephemeral_mvcc_directory",
     "has_mvcc_database",
     "initialize_mvcc_database",
-    "is_mvcc_manifest",
     "load_staged_mvcc_delta",
     "mark_mvcc_generation_authenticated",
     "mvcc_complete_schema_sql",

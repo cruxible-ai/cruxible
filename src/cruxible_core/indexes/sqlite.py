@@ -16,7 +16,6 @@ import stat
 import sys
 import threading
 import weakref
-from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -30,21 +29,9 @@ from cruxible_client.contracts.canonical import (
 from cruxible_client.contracts.errors import ProjectionIntegrityError
 from cruxible_client.contracts.semantic import SemanticAddress
 from cruxible_core.compiler.projection_artifacts import ArtifactEnvelopeRow, ParsedProjectionTree
-from cruxible_core.derived.memo import (
-    memo_clear,
-    memo_delete_where,
-    memo_get,
-    memo_put,
-)
 from cruxible_core.documents.projection_documents import (
     DocumentProjectionView,
     document_projection_view,
-)
-from cruxible_core.indexes.acquisition import (
-    ACQUISITION_ATTEMPTS,
-    DatabasePathChangedError,
-    guard_database_path,
-    pause_before_acquisition_retry,
 )
 from cruxible_core.indexes.claims.projection_claims import (
     ClaimProjectionView,
@@ -58,7 +45,6 @@ from cruxible_core.indexes.projection import (
     PROJECTION_STORAGE_SCHEMA_VERSION,
     AcceptedProjectionCoordinate,
     AssemblerRequest,
-    MVCCProjectionPiece,
     ProjectionBuildInputGuard,
     ProjectionManifest,
     ProjectionOrphan,
@@ -67,66 +53,12 @@ from cruxible_core.indexes.projection import (
 )
 from cruxible_core.storage import fsync_directory as _fsync_directory
 from cruxible_core.storage.cas import BodyAccessContext
-from cruxible_core.storage.file_clone import clone_file
 
-# A bound piece is verified whole — a physical SHA-256 over the file, a
-# ``PRAGMA integrity_check`` page scan and a canonical logical re-export — and
-# that cost is paid per bind, not per generation. The identity below names the
-# exact bytes that were verified: same device and inode, same size, same
-# modification and inode-change timestamps, under the same accepted coordinate
-# and the same manifest digests. Any write to the piece moves st_mtime_ns and
-# st_ctime_ns, so a tampered file misses the memo and is verified again.
-_VERIFIED_PIECE_CAPACITY = 8
-_VERIFIED_PIECES: "OrderedDict[tuple[object, ...], str]" = OrderedDict()
-
-
-def _verified_piece_identity(
-    piece_path: Path,
-    metadata: "os.stat_result",
-    *,
-    expected: AcceptedProjectionCoordinate,
-    manifest: ProjectionManifest,
-    physical_digest: str,
-) -> tuple[object, ...]:
-    return (
-        str(piece_path),
-        metadata.st_dev,
-        metadata.st_ino,
-        metadata.st_size,
-        metadata.st_mtime_ns,
-        metadata.st_ctime_ns,
-        expected.instance_id,
-        expected.git_object_format,
-        expected.git_oid,
-        expected.semantic_root,
-        expected.generation_root,
-        expected.compiler.rule_digest,
-        expected.compiler.schema_version,
-        manifest.logical_digest,
-        physical_digest,
-    )
-
-
-def _piece_already_verified(identity: tuple[object, ...]) -> bool:
-    return memo_get(_VERIFIED_PIECES, identity) is not None
-
-
-def _record_verified_piece(
-    identity: tuple[object, ...], *, source_authenticated: bool = False
-) -> None:
-    previous = memo_get(_VERIFIED_PIECES, identity)
-    value = (
-        "source-authenticated"
-        if source_authenticated or previous == "source-authenticated"
-        else "verified"
-    )
-    memo_put(_VERIFIED_PIECES, identity, value, capacity=_VERIFIED_PIECE_CAPACITY)
-
-
-# Source authentication re-derives every typed row from accepted sources. A
-# piece that passed it -- or that the assembler built from verified sources --
-# is recorded here by its physical digest and coordinate, so a later process
-# that has re-hashed the piece against its manifest need not re-derive it.
+# Source authentication re-derives every typed row from accepted sources. An
+# MVCC generation that passed it -- or that the assembler built from verified
+# sources -- is recorded here by its generation/logical-digest token and
+# coordinate, so a later process that verified the database need not re-derive
+# it.
 SOURCE_AUTHENTICATION_STAMPS = "source-authenticated.json"
 _SOURCE_AUTHENTICATOR = "playbill-typed-source-authentication-v1"
 _SOURCE_AUTHENTICATION_STAMPS_RETAINED = 8
@@ -134,9 +66,7 @@ _SOURCE_AUTHENTICATION_STAMPS_RETAINED = 8
 
 def _piece_digest_token(manifest: ProjectionManifest) -> str:
     piece = manifest.pieces[0]
-    if isinstance(piece, MVCCProjectionPiece):
-        return f"mvcc:v2:gen={piece.mvcc_gen}:{manifest.logical_digest}"
-    return piece.physical_digest
+    return f"mvcc:v2:gen={piece.mvcc_gen}:{manifest.logical_digest}"
 
 
 def _authentication_stamp(accepted: Any, manifest: ProjectionManifest) -> dict[str, object]:
@@ -354,43 +284,6 @@ def retain_serving_head_stamp_locked(
     )
 
 
-def piece_content_identity(metadata: os.stat_result) -> tuple[int, int, int, int]:
-    """A piece's inode and bytes as a stat names them: device, inode, size, mtime.
-
-    Linking a staged piece into place and unlinking its staged name move only
-    its ctime, so this survives publication and still moves with any write.
-    """
-    return (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns)
-
-
-def record_source_built_piece(
-    path: Path, *, accepted: Any, manifest: ProjectionManifest, hashed: os.stat_result
-) -> dict[str, object]:
-    """Mark only the assembler's completed exact source-derived output ready.
-
-    ``hashed`` is the piece's stat when the assembler took the manifest's
-    physical digest from its staged name: the published inode must be that
-    one, unwritten since, so the bytes are not read a second time. Returns the
-    stamp recorded for it, which the assembler carries on its result to
-    serving publication.
-    """
-    after = path.stat()
-    piece = manifest.pieces[0]
-    if isinstance(piece, MVCCProjectionPiece):
-        raise ProjectionIntegrityError("MVCC manifest must use record_source_built_mvcc")
-    digest = piece.physical_digest
-    if piece_content_identity(hashed) != piece_content_identity(after):
-        raise ProjectionIntegrityError(
-            "source-built projection changed before readiness publication"
-        )
-    identity = _verified_piece_identity(
-        path, after, expected=accepted, manifest=manifest, physical_digest=digest
-    )
-    _record_verified_piece(identity, source_authenticated=True)
-    _record_authentication_stamp(path.parent, accepted, manifest)
-    return _authentication_stamp(accepted, manifest)
-
-
 def record_source_built_mvcc(
     directory: Path, *, accepted: Any, manifest: ProjectionManifest
 ) -> dict[str, object]:
@@ -398,8 +291,6 @@ def record_source_built_mvcc(
     from cruxible_core.indexes.mvcc import mark_mvcc_generation_authenticated
 
     piece = manifest.pieces[0]
-    if not isinstance(piece, MVCCProjectionPiece):
-        raise ProjectionIntegrityError("expected an MVCC projection manifest")
     mark_mvcc_generation_authenticated(
         directory,
         mvcc_gen=piece.mvcc_gen,
@@ -419,31 +310,21 @@ def forget_ephemeral_directory_metadata(directory: Path) -> None:
         keys.add(str(directory.resolve(strict=True)))
     except OSError:
         pass
-    prefixes = tuple(k.rstrip(os.sep) + os.sep for k in keys)
     with _TRUSTED_STAMPS_LOCK:
         for key in keys:
             _TRUSTED_STAMPS.pop(key, None)
-    memo_delete_where(
-        _VERIFIED_PIECES,
-        lambda identity: (
-            bool(identity)
-            and isinstance(identity[0], str)
-            and (identity[0] in keys or identity[0].startswith(prefixes))
-        ),
-    )
     forget_ephemeral_mvcc_directory(directory)
 
 
 def reset_projection_verification_memo() -> None:
-    """Forget every in-process piece verification.
+    """Forget every in-process verification and trusted-stamp cache.
 
     Verification is memoized on file identity, so a test that simulates
-    corruption without writing to the piece (patching a digest function, say)
+    corruption without writing to the database (patching a digest function, say)
     needs an explicit reset to make the next bind pay the full check again.
     """
     from cruxible_core.indexes.mvcc import reset_mvcc_verification_memo
 
-    memo_clear(_VERIFIED_PIECES)
     with _TRUSTED_STAMPS_LOCK:
         _TRUSTED_STAMPS.clear()
     reset_mvcc_verification_memo()
@@ -451,7 +332,6 @@ def reset_projection_verification_memo() -> None:
 
 _PIECE_RE = re.compile(r"^piece-[0-9a-f]{64}-[0-9]{4}\.sqlite$")
 _MANIFEST_RE = re.compile(r"^projection-[0-9a-f]{64}\.json$")
-_ASSEMBLER_IMPLEMENTATION_RE = re.compile(r"^[a-z][a-z0-9.-]{0,63}$")
 
 
 def projection_tree_inventory(handle: ProjectionHandle) -> tuple[int, int]:
@@ -463,47 +343,6 @@ def projection_tree_inventory(handle: ProjectionHandle) -> tuple[int, int]:
     if row is None:
         raise ProjectionIntegrityError("projection has no tree inventory")
     return int(row[0]), int(row[1])
-
-
-def clone_verified_piece(parent: ProjectionHandle, destination: Path) -> bool:
-    """Clone the verified parent's open inode copy-on-write, if the filesystem can.
-
-    The clone is taken from the descriptor the bind verified, never by name, so
-    a swapped path cannot substitute other bytes. False selects a page copy.
-    """
-    source = parent._source_descriptor
-    return source is not None and clone_file(source, destination, mode=0o600)
-
-
-def update_projection_database(
-    path: Path,
-    *,
-    parent: ProjectionHandle,
-    request: AssemblerRequest,
-    parsed: ParsedProjectionTree,
-    changed_paths: frozenset[str],
-    sources: Mapping[str, bytes],
-    inventory: tuple[int, int],
-    bodies: Any = None,
-    resolve_digest: Callable[[str], tuple[str, ...]] | None = None,
-) -> dict[str, int]:
-    """Copy one verified typed publication, then replace changed owners atomically."""
-    from cruxible_client.contracts.types import CompilerCoordinate
-    from cruxible_core.compiler.compiler import require_installed_compiler
-    from cruxible_core.indexes.typed_sqlite import update
-
-    require_installed_compiler(CompilerCoordinate(rule_digest=request.compiler_digest))
-    return update(
-        path,
-        parent=None if clone_verified_piece(parent, path) else parent._connection,
-        request=request,
-        parsed=parsed,
-        sources=sources,
-        changed_paths=changed_paths,
-        inventory=inventory,
-        bodies=bodies,
-        resolve_digest=resolve_digest,
-    )
 
 
 def initialize_projection_database(
@@ -722,38 +561,6 @@ def physical_file_digest(path: Path) -> Sha256Value:
     return Sha256Value(digest.hexdigest())
 
 
-def _descriptor_digest(descriptor: int) -> str:
-    digest = hashlib.sha256()
-    os.lseek(descriptor, 0, os.SEEK_SET)
-    while chunk := os.read(descriptor, 1024 * 1024):
-        digest.update(chunk)
-    return Sha256Value(digest.hexdigest()).tagged
-
-
-class _DescriptorAliasRefused(Exception):
-    """SQLite could not open a live descriptor alias; the acquisition is retryable."""
-
-
-def _descriptor_uri(descriptor: int) -> str | None:
-    """Use a descriptor alias so SQLite opens the verified inode, not its old name."""
-    expected = os.fstat(descriptor)
-    for directory in ("/dev/fd", "/proc/self/fd"):
-        alias = Path(directory) / str(descriptor)
-        try:
-            duplicate = os.open(alias, os.O_RDONLY)
-        except OSError:
-            continue
-        try:
-            # Darwin's devfs alias reports a synthetic st_dev through stat;
-            # fstat of the opened alias reports the underlying file identity.
-            metadata = os.fstat(duplicate)
-            if (metadata.st_dev, metadata.st_ino) == (expected.st_dev, expected.st_ino):
-                return f"{alias.as_uri()}?mode=ro&immutable=1"
-        finally:
-            os.close(duplicate)
-    return None
-
-
 def load_projection_manifest(path: Path) -> ProjectionManifest:
     """The manifest at ``path``, or a refusal; one that is absent is refused from its ENOENT.
 
@@ -826,146 +633,26 @@ def _manifest_vanished(error: BaseException) -> bool:
     return isinstance(cause, FileNotFoundError) or getattr(cause, "errno", None) == errno.ENOENT
 
 
-_HOLD_OPEN = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-
-
-class _PieceHolds:
-    """This process's holds by manifest path, and the pieces eviction is waiting on.
-
-    A handle counts its hold here before it takes the ``flock`` and uncounts
-    it after releasing it, so a count of zero means no handle in this process
-    holds the piece. Eviction that finds a piece held here records it as
-    waiting; the last release moves it to its directory's released set,
-    which the next eviction pass takes whole. A release is the only thing
-    that makes a held piece worth trying again, so no pass retries the rest.
-    """
-
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.counts: dict[Path, int] = {}
-        self.waiting: dict[Path, int] = {}
-        self.released: dict[Path, dict[str, int]] = {}
-
-    def taken(self, manifest: Path) -> None:
-        with self.lock:
-            self.counts[manifest] = self.counts.get(manifest, 0) + 1
-
-    def dropped(self, manifest: Path) -> None:
-        with self.lock:
-            left = self.counts.get(manifest, 0) - 1
-            if left > 0:
-                self.counts[manifest] = left
-                return
-            self.counts.pop(manifest, None)
-            sequence = self.waiting.pop(manifest, None)
-            if sequence is not None:
-                self.released.setdefault(manifest.parent, {})[manifest.name] = sequence
-
-
-_HOLDS = _PieceHolds()
-
-
-def _hold_key(manifest: Path) -> Path:
-    return Path(os.path.abspath(manifest))
-
-
-@contextmanager
-def held_here(manifest: Path, sequence: int) -> Iterator[bool]:
-    """Whether a handle in this process holds ``manifest``'s piece, with the registry locked.
-
-    Yields True after recording the piece as waiting (``sequence`` is its
-    generation): its last release here makes it eligible again
-    (``released_pieces``). Yields False when no handle here holds it; while
-    the block runs no handle here can take or drop a hold, so a ``flock``
-    still held then is another process's.
-    """
-
-    key = _hold_key(manifest)
-    with _HOLDS.lock:
-        if _HOLDS.counts.get(key, 0) > 0:
-            _HOLDS.waiting[key] = sequence
-            yield True
-        else:
-            yield False
-
-
-def released_pieces(directory: Path, *, through: int | None = None) -> dict[str, int]:
-    """Take the manifests (name -> sequence) released since the last call, for ``directory``.
-
-    When ``through`` is given, only entries at or before ``through`` are taken;
-    entries above ``through`` stay queued for a later cutoff.
-    """
-
-    key = _hold_key(directory)
-    with _HOLDS.lock:
-        if through is None:
-            return _HOLDS.released.pop(key, {})
-        entries = _HOLDS.released.get(key)
-        if not entries:
-            return {}
-        taken = {name: sequence for name, sequence in entries.items() if sequence <= through}
-        for name in taken:
-            del entries[name]
-        if not entries:
-            _HOLDS.released.pop(key, None)
-        return taken
-
-
-def lock_piece_shared(piece: Path, manifest: Path) -> int:
-    """Open ``piece`` and hold it from eviction; the descriptor is the hold.
-
-    A shared ``flock`` for the life of a handle, in any process: eviction
-    takes the exclusive lock without waiting and skips a held piece. Raises
-    ``ProjectionEvicted`` when eviction removed the piece or its manifest
-    before the hold was taken.
-    """
-
-    import fcntl
-
-    try:
-        descriptor = os.open(piece, _HOLD_OPEN)
-    except FileNotFoundError as exc:
-        raise ProjectionEvicted("projection piece was evicted while binding") from exc
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_SH)
-        held = os.fstat(descriptor)
-        try:
-            named = os.stat(piece, follow_symlinks=False)
-        except FileNotFoundError as exc:
-            raise ProjectionEvicted("projection piece was evicted while binding") from exc
-        if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino) or not manifest.exists():
-            raise ProjectionEvicted("projection piece was evicted while binding")
-    except BaseException:
-        os.close(descriptor)
-        raise
-    return descriptor
-
-
 class _HandleResources:
-    """Idempotent owner of a ``ProjectionHandle``'s OS descriptors, holds, and ephemeral release.
+    """Idempotent owner of a ``ProjectionHandle``'s connection, MVCC pin, and ephemeral release.
 
     Kept separate from ``ProjectionHandle`` (with no back-reference to the handle)
     so explicit ``close()`` tears down deterministically on the caller's thread
     while ``weakref.finalize`` only enqueues this owner onto a lock-free queue
     drained by a single daemon reaper thread. Finalizers therefore never acquire
-    any lock (``_MEMO_LOCK``, ``_HOLDS.lock``, ``_MVCC_PINS._lock``,
-    ``_TRUSTED_STAMPS_LOCK``, reader-pool lock, or coordinator lock).
+    any lock (``_MEMO_LOCK``, ``_MVCC_PINS._lock``, ``_TRUSTED_STAMPS_LOCK``,
+    reader-pool lock, or coordinator lock).
     """
 
     def __init__(
         self,
         *,
         connection: sqlite3.Connection,
-        source_descriptor: int | None = None,
-        hold_descriptor: int | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self._closed = False
         self._pid = os.getpid()
         self.connection: sqlite3.Connection | None = connection
-        self.source_descriptor: int | None = source_descriptor
-        self.hold_descriptor: int | None = hold_descriptor
-        self.hold_key: Path | None = None
         self.mvcc_pin_key: tuple[str, int] | None = None
         self.ephemeral_dir: Path | None = None
         self.ephemeral_release: Callable[[], None] | None = None
@@ -976,16 +663,10 @@ class _HandleResources:
                 return
             self._closed = True
             conn = self.connection
-            src_fd = self.source_descriptor
-            hold_fd = self.hold_descriptor
-            hold_key = self.hold_key
             mvcc_pin = self.mvcc_pin_key
             ephem_dir = self.ephemeral_dir
             ephem_rel = self.ephemeral_release
             self.connection = None
-            self.source_descriptor = None
-            self.hold_descriptor = None
-            self.hold_key = None
             self.mvcc_pin_key = None
             self.ephemeral_dir = None
             self.ephemeral_release = None
@@ -996,39 +677,27 @@ class _HandleResources:
                 except sqlite3.ProgrammingError:
                     # A raw sqlite3 connection bound on another thread refuses cross-thread
                     # close during deferred GC teardown; dropping the last reference lets C
-                    # deallocation close the underlying handle while we still release all OS
-                    # descriptors, holds, pins, and coordinator state.
+                    # deallocation close the underlying handle while we still release pins
+                    # and coordinator state.
                     if not from_gc:
                         raise
                 finally:
                     conn = None
         finally:
             try:
-                if src_fd is not None:
-                    os.close(src_fd)
+                if mvcc_pin is not None:
+                    from cruxible_core.indexes.mvcc import release_mvcc_pin
+
+                    release_mvcc_pin(mvcc_pin)
             finally:
                 try:
-                    if hold_fd is not None:
-                        os.close(hold_fd)
+                    if ephem_dir is not None:
+                        forget_ephemeral_directory_metadata(ephem_dir)
+                        shutil.rmtree(ephem_dir, ignore_errors=True)
+                        forget_ephemeral_directory_metadata(ephem_dir)
                 finally:
-                    try:
-                        if hold_key is not None:
-                            _HOLDS.dropped(hold_key)
-                    finally:
-                        try:
-                            if mvcc_pin is not None:
-                                from cruxible_core.indexes.mvcc import release_mvcc_pin
-
-                                release_mvcc_pin(mvcc_pin)
-                        finally:
-                            try:
-                                if ephem_dir is not None:
-                                    forget_ephemeral_directory_metadata(ephem_dir)
-                                    shutil.rmtree(ephem_dir, ignore_errors=True)
-                                    forget_ephemeral_directory_metadata(ephem_dir)
-                            finally:
-                                if ephem_rel is not None:
-                                    ephem_rel()
+                    if ephem_rel is not None:
+                        ephem_rel()
 
 
 _GC_REAPER_LOCK = threading.Lock()
@@ -1087,8 +756,8 @@ def _enqueue_gc_release(resources: _HandleResources) -> None:
     """Lock-free finalizer hook: hand abandoned resources to the background reaper.
 
     Takes zero Python locks so cyclic GC running on a thread that already holds
-    ``_MEMO_LOCK``, ``_HOLDS.lock``, ``_MVCC_PINS._lock``, ``_TRUSTED_STAMPS_LOCK``,
-    or a coordinator lock can never self-deadlock. ``SimpleQueue.put_nowait`` wakes
+    ``_MEMO_LOCK``, ``_MVCC_PINS._lock``, ``_TRUSTED_STAMPS_LOCK``, or a
+    coordinator lock can never self-deadlock. ``SimpleQueue.put_nowait`` wakes
     the daemon reaper immediately even when no further requests arrive.
     """
     if resources._closed or resources._pid != os.getpid():
@@ -1109,15 +778,9 @@ class ProjectionHandle:
         piece_paths: tuple[Path, ...],
         connection: sqlite3.Connection,
         accepted: AcceptedProjectionCoordinate,
-        source_descriptor: int | None = None,
-        hold_descriptor: int | None = None,
     ) -> None:
         _ensure_handle_reaper()
-        self._resources = _HandleResources(
-            connection=connection,
-            source_descriptor=source_descriptor,
-            hold_descriptor=hold_descriptor,
-        )
+        self._resources = _HandleResources(connection=connection)
         self._finalizer = weakref.finalize(self, _enqueue_gc_release, self._resources)
         self.manifest_path = manifest_path
         self.manifest = manifest
@@ -1134,30 +797,6 @@ class ProjectionHandle:
         self.typed = TypedStateReader(
             connection, accepted, _source_repository(accepted.repository_path)
         )
-
-    @property
-    def _source_descriptor(self) -> int | None:
-        return self._resources.source_descriptor
-
-    @_source_descriptor.setter
-    def _source_descriptor(self, value: int | None) -> None:
-        self._resources.source_descriptor = value
-
-    @property
-    def _hold_descriptor(self) -> int | None:
-        return self._resources.hold_descriptor
-
-    @_hold_descriptor.setter
-    def _hold_descriptor(self, value: int | None) -> None:
-        self._resources.hold_descriptor = value
-
-    @property
-    def _hold_key(self) -> Path | None:
-        return self._resources.hold_key
-
-    @_hold_key.setter
-    def _hold_key(self, value: Path | None) -> None:
-        self._resources.hold_key = value
 
     @property
     def _mvcc_pin_key(self) -> tuple[str, int] | None:
@@ -1213,9 +852,10 @@ class ProjectionHandle:
     def require_source_authentication(self, *, repository: Any = None) -> None:
         """Authenticate static typed rows before they can select acceptance inputs.
 
-        Immutable hashes authenticate a file's self-consistency, not its claimed
-        source. An unrecognized persisted piece pays a full Git/typed-row parity
-        check once. Live citation envelopes remain outside this static boundary.
+        Immutable hashes authenticate a generation's self-consistency, not its
+        claimed source. An unrecognized persisted database pays a full
+        Git/typed-row parity check once. Live citation envelopes remain outside
+        this static boundary.
         """
         if self._closed or self._verification_identity is None:
             raise ProjectionIntegrityError(
@@ -1228,49 +868,23 @@ class ProjectionHandle:
             record_verified_mvcc_gen,
         )
 
-        if isinstance(self._connection, MVCCReadConnection):
-            directory = self.index_path.parent
-            if not self._connection.is_trust_epoch_current():
-                raise ProjectionTrustEpochAdvanced("bound typed projection file identity changed")
-            if not mvcc_stamp_check(directory, self.index_path):
-                raise ProjectionIntegrityError("bound typed projection file identity changed")
-            if mvcc_is_source_authenticated(self._verification_identity):
-                return
-            if _authentication_stamp(self.accepted, self.manifest) in _trusted_stamps(directory):
-                record_verified_mvcc_gen(self._verification_identity, source_authenticated=True)
-                return
-            from cruxible_core.indexes.typed_sqlite import authenticate_source_rows
-
-            authenticate_source_rows(self, repository=repository or self.typed.repository)
-            record_verified_mvcc_gen(self._verification_identity, source_authenticated=True)
-            _record_authentication_stamp(directory, self.accepted, self.manifest)
-            return
-        piece = self.manifest.pieces[0]
-        assert not isinstance(piece, MVCCProjectionPiece)
-        current_identity = _verified_piece_identity(
-            self.index_path,
-            self.index_path.stat(),
-            expected=self.accepted,
-            manifest=self.manifest,
-            physical_digest=piece.physical_digest,
-        )
-        if current_identity != self._verification_identity:
+        if not isinstance(self._connection, MVCCReadConnection):
+            raise ProjectionIntegrityError("source authentication requires a bound MVCC projection")
+        directory = self.index_path.parent
+        if not self._connection.is_trust_epoch_current():
+            raise ProjectionTrustEpochAdvanced("bound typed projection file identity changed")
+        if not mvcc_stamp_check(directory, self.index_path):
             raise ProjectionIntegrityError("bound typed projection file identity changed")
-        if memo_get(_VERIFIED_PIECES, self._verification_identity) == "source-authenticated":
+        if mvcc_is_source_authenticated(self._verification_identity):
             return
-        # Binding re-hashed this piece against its manifest in this process;
-        # a trusted stamp for that digest and coordinate says its rows were
-        # already derived from source.
-        if _authentication_stamp(self.accepted, self.manifest) in _trusted_stamps(
-            self.index_path.parent
-        ):
-            _record_verified_piece(self._verification_identity, source_authenticated=True)
+        if _authentication_stamp(self.accepted, self.manifest) in _trusted_stamps(directory):
+            record_verified_mvcc_gen(self._verification_identity, source_authenticated=True)
             return
         from cruxible_core.indexes.typed_sqlite import authenticate_source_rows
 
         authenticate_source_rows(self, repository=repository or self.typed.repository)
-        _record_verified_piece(self._verification_identity, source_authenticated=True)
-        _record_authentication_stamp(self.index_path.parent, self.accepted, self.manifest)
+        record_verified_mvcc_gen(self._verification_identity, source_authenticated=True)
+        _record_authentication_stamp(directory, self.accepted, self.manifest)
 
     @property
     def citations(self) -> Any:
@@ -1617,15 +1231,14 @@ def bind_projection(
     *,
     expected: AcceptedProjectionCoordinate,
 ) -> ProjectionHandle:
-    """Verify one complete manifest and return a handle that does no per-read rehash.
+    """Verify one complete MVCC manifest and return a pinned handle.
 
-    The handle holds its piece from eviction (``lock_piece_shared``) until it
-    closes. A manifest or piece evicted before the hold is taken raises
-    ``ProjectionEvicted``, and binding again rebuilds the coordinate.
+    The handle pins its generation from eviction until it closes. A manifest or
+    generation evicted before the pin is taken raises ``ProjectionEvicted``.
     """
 
     # The first bind in a process fixes which authentication records it trusts
-    # here, before any later read could be answered from a replaced piece.
+    # here, before any later read could be answered from a replaced database.
     _trusted_stamps(manifest_path.parent)
     try:
         manifest = load_projection_manifest(manifest_path)
@@ -1639,288 +1252,50 @@ def bind_projection(
                 "projection manifest must be a regular file: it was evicted while binding"
             ) from exc
         raise
-    if not manifest.pieces:
-        raise ProjectionIntegrityError("PB-B supports one-piece serving only")
-    first_piece = manifest.pieces[0]
-    if isinstance(first_piece, MVCCProjectionPiece):
-        if len(manifest.pieces) != 1:
-            raise ProjectionIntegrityError("PB-B supports one-piece serving only")
-        if not _manifest_matches_coordinate(manifest, expected):
-            raise ProjectionIntegrityError(
-                "projection manifest differs from the accepted coordinate"
-            )
-        from cruxible_core.indexes.mvcc import (
-            bind_mvcc_generation,
-            check_staged_mvcc_bind,
-            mvcc_database_path,
-        )
-
-        if first_piece.stage_digest is not None:
-            check_staged_mvcc_bind(manifest_path, manifest, expected)
-            staged_conn = sqlite3.connect(":memory:")
-            staged_conn.row_factory = sqlite3.Row
-            pub_dir = (
-                manifest_path.parent.parent
-                if manifest_path.parent.name.startswith(".stage-mvcc-")
-                else manifest_path.parent
-            )
-            return ProjectionHandle(
-                manifest_path=manifest_path.resolve(strict=True),
-                manifest=manifest,
-                piece_paths=(mvcc_database_path(pub_dir),),
-                connection=staged_conn,
-                accepted=expected,
-            )
-        wrapped, pin_key, vkey, db_path = bind_mvcc_generation(
-            manifest_path.parent,
-            manifest_path=manifest_path,
-            manifest=manifest,
-            expected=expected,
-            mvcc_gen=first_piece.mvcc_gen,
-        )
-        handle = ProjectionHandle(
-            manifest_path=manifest_path.resolve(strict=True),
-            manifest=manifest,
-            piece_paths=(db_path,),
-            connection=wrapped,  # type: ignore[arg-type]
-            accepted=expected,
-        )
-        handle._mvcc_pin_key = pin_key
-        handle._verification_identity = vkey
-        return handle
-    piece_name = first_piece.name
-    key = _hold_key(manifest_path)
-    # Counted before the flock and uncounted after it is released, so the
-    # registry never shows zero while this process holds the piece.
-    _HOLDS.taken(key)
-    try:
-        try:
-            hold = lock_piece_shared(manifest_path.parent / piece_name, manifest_path)
-        except ProjectionEvicted:
-            raise
-        except OSError as exc:
-            raise ProjectionIntegrityError(f"projection piece is missing: {piece_name}") from exc
-        try:
-            handle = _bind_held_projection(manifest_path, manifest, expected=expected)
-        except BaseException:
-            os.close(hold)
-            raise
-    except BaseException:
-        _HOLDS.dropped(key)
-        raise
-    handle._hold_descriptor = hold
-    handle._hold_key = key
-    return handle
-
-
-def _bind_held_projection(
-    manifest_path: Path,
-    manifest: ProjectionManifest,
-    *,
-    expected: AcceptedProjectionCoordinate,
-) -> ProjectionHandle:
-    if not _manifest_matches_coordinate(manifest, expected):
-        raise ProjectionIntegrityError("projection manifest differs from the accepted coordinate")
     if len(manifest.pieces) != 1:
         raise ProjectionIntegrityError("PB-B supports one-piece serving only")
-    only_piece = manifest.pieces[0]
-    if isinstance(only_piece, MVCCProjectionPiece):
-        raise ProjectionIntegrityError("MVCC piece must bind through bind_mvcc_generation")
+    if not _manifest_matches_coordinate(manifest, expected):
+        raise ProjectionIntegrityError("projection manifest differs from the accepted coordinate")
+    first_piece = manifest.pieces[0]
+    from cruxible_core.indexes.mvcc import (
+        bind_mvcc_generation,
+        check_staged_mvcc_bind,
+        mvcc_database_path,
+    )
 
-    pieces: list[Path] = []
-    identities: list[tuple[object, ...]] = []
-    already_verified = True
-    for piece in (only_piece,):
-        path = manifest_path.parent / piece.name
-        if path.is_symlink() or not path.is_file():
-            raise ProjectionIntegrityError(f"projection piece is missing: {piece.name}")
-        resolved = path.resolve(strict=True)
-        if resolved.parent != manifest_path.parent.resolve(strict=True):
-            raise ProjectionIntegrityError("projection piece escapes its publication directory")
-        metadata = resolved.stat()
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != piece.byte_length:
-            raise ProjectionIntegrityError(f"projection piece size mismatch: {piece.name}")
-        identity = _verified_piece_identity(
-            resolved,
-            metadata,
-            expected=expected,
-            manifest=manifest,
-            physical_digest=piece.physical_digest,
+    if first_piece.stage_digest is not None:
+        check_staged_mvcc_bind(manifest_path, manifest, expected)
+        staged_conn = sqlite3.connect(":memory:")
+        staged_conn.row_factory = sqlite3.Row
+        pub_dir = (
+            manifest_path.parent.parent
+            if manifest_path.parent.name.startswith(".stage-mvcc-")
+            else manifest_path.parent
         )
-        identities.append(identity)
-        if _piece_already_verified(identity):
-            pieces.append(resolved)
-            continue
-        already_verified = False
-        pieces.append(resolved)
-
-    index_path = pieces[0]
-    connection: sqlite3.Connection | None = None
-    descriptor: int | None = None
-    try:
-        for attempt in range(ACQUISITION_ATTEMPTS):
-            try:
-                # Some SQLite VFS implementations resolve descriptor aliases
-                # back to pathnames. Guard that short acquisition too, including
-                # an ancestor swapped away and restored before connect returns.
-                with guard_database_path(index_path):
-                    descriptor = os.open(index_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-                    opened_identity = _verified_piece_identity(
-                        index_path,
-                        os.fstat(descriptor),
-                        expected=expected,
-                        manifest=manifest,
-                        physical_digest=only_piece.physical_digest,
-                    )
-                    if opened_identity != identities[0]:
-                        raise ProjectionIntegrityError(
-                            "projection piece changed during acquisition"
-                        )
-                    descriptor_uri = _descriptor_uri(descriptor)
-                    try:
-                        connection = sqlite3.connect(
-                            descriptor_uri or f"{index_path.as_uri()}?mode=ro&immutable=1",
-                            uri=True,
-                        )
-                    except sqlite3.OperationalError as exc:
-                        if (
-                            descriptor_uri is None
-                            or getattr(exc, "sqlite_errorname", None) != "SQLITE_CANTOPEN"
-                        ):
-                            raise
-                        # SQLite lstat()s every component of the alias it opens,
-                        # and Darwin's descriptor filesystem transiently answers
-                        # EBADF for a live descriptor while other processes use
-                        # it. Nothing was acquired; retry like a namespace race.
-                        if attempt == ACQUISITION_ATTEMPTS - 1:
-                            raise
-                        raise _DescriptorAliasRefused from exc
-                    # Make SQLite acquire its actual file before ending the
-                    # namespace proof. Full cold scans use this connection later.
-                    connection.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
-                break
-            except (DatabasePathChangedError, _DescriptorAliasRefused):
-                if connection is not None:
-                    connection.close()
-                    connection = None
-                if descriptor is not None:
-                    os.close(descriptor)
-                    descriptor = None
-                if attempt == ACQUISITION_ATTEMPTS - 1:
-                    raise
-                pause_before_acquisition_retry(attempt)
-        assert descriptor is not None and connection is not None
-        if not already_verified and _descriptor_digest(descriptor) != only_piece.physical_digest:
-            raise ProjectionIntegrityError(f"projection piece digest mismatch: {only_piece.name}")
-        if descriptor_uri is None:
-            # Without a descriptor namespace there is no pathname-only proof of
-            # which inode SQLite opened. This portable fallback charges a full
-            # opened-snapshot hash per bind, never certifying it from a warm memo.
-            actual = Sha256Value(hashlib.sha256(connection.serialize()).hexdigest()).tagged
-            if actual != only_piece.physical_digest:
-                raise ProjectionIntegrityError("opened projection snapshot digest mismatch")
-        connection.row_factory = sqlite3.Row
-        _verify_projection_schema(connection)
-        # A piece already verified in this process under this exact file
-        # identity does not re-run the page scan. Record that the check did not
-        # run rather than synthesizing a passing result for it: a forged "ok"
-        # would read, here and to anything that later surfaced it, as a check
-        # that ran.
-        if connection.execute("PRAGMA user_version").fetchone()[0] != (
-            PROJECTION_STORAGE_SCHEMA_VERSION
-        ):
-            raise ProjectionIntegrityError("manifest and SQLite storage versions differ")
-        integrity_ok = already_verified
-        if not already_verified:
-            integrity = connection.execute("PRAGMA integrity_check").fetchone()
-            integrity_ok = integrity is not None and tuple(integrity) == ("ok",)
-        metadata_row = connection.execute(
-            "SELECT instance_id,git_object_format,git_oid,semantic_root,generation_root "
-            "FROM generation_metadata WHERE singleton = 1"
-        ).fetchone()
-        compiler_row = connection.execute(
-            "SELECT schema_version,compiler_digest FROM compiler_coordinates WHERE singleton = 1"
-        ).fetchone()
-        assembler_row = connection.execute(
-            "SELECT implementation,contract_version FROM assembler_metadata WHERE singleton = 1"
-        ).fetchone()
-        if already_verified:
-            # Counts were checked under this exact immutable file identity.
-            counts = manifest.row_counts
-        else:
-            from cruxible_core.indexes.typed_sqlite import row_counts
-
-            counts = row_counts(connection)
-        expected_metadata = (
-            manifest.instance_id,
-            manifest.git_object_format,
-            manifest.git_oid,
-            manifest.semantic_root,
-            manifest.generation_root,
-        )
-        expected_compiler = (
-            expected.compiler.schema_version,
-            expected.compiler.rule_digest,
-        )
-        binding_metadata = tuple(metadata_row) if metadata_row is not None else None
-        compiler = tuple(compiler_row) if compiler_row is not None else None
-        assembler = tuple(assembler_row) if assembler_row is not None else None
-        assembler_valid = (
-            assembler is not None
-            and len(assembler) == 2
-            and isinstance(assembler[0], str)
-            and _ASSEMBLER_IMPLEMENTATION_RE.fullmatch(assembler[0]) is not None
-            and assembler[1] == 1
-        )
-        if (
-            not integrity_ok
-            or binding_metadata != expected_metadata
-            or compiler != expected_compiler
-            or not assembler_valid
-        ):
-            raise ProjectionIntegrityError("projection internal binding metadata is inconsistent")
-        sorted_counts = dict(sorted(counts.items(), key=lambda item: item[0].encode("utf-8")))
-        if sorted_counts != manifest.row_counts:
-            raise ProjectionIntegrityError("projection row counts differ from the manifest")
-        if not already_verified:
-            from cruxible_core.indexes.logical_digest import verify_logical_digest
-
-            verify_logical_digest(connection, manifest.logical_digest)
-        final_identity = _verified_piece_identity(
-            index_path,
-            os.fstat(descriptor),
-            expected=expected,
-            manifest=manifest,
-            physical_digest=only_piece.physical_digest,
-        )
-        if final_identity != opened_identity:
-            raise ProjectionIntegrityError("projection piece changed while binding")
-        for identity in identities:
-            _record_verified_piece(identity)
-        handle = ProjectionHandle(
+        return ProjectionHandle(
             manifest_path=manifest_path.resolve(strict=True),
             manifest=manifest,
-            piece_paths=tuple(pieces),
-            connection=connection,
+            piece_paths=(mvcc_database_path(pub_dir),),
+            connection=staged_conn,
             accepted=expected,
-            source_descriptor=descriptor,
         )
-        handle._verification_identity = identities[0]
-        return handle
-    except (OSError, sqlite3.DatabaseError) as exc:
-        if connection is not None:
-            connection.close()
-        if descriptor is not None:
-            os.close(descriptor)
-        raise ProjectionIntegrityError(
-            "projection piece is not a valid PB-B SQLite database"
-        ) from exc
-    except BaseException:
-        if connection is not None:
-            connection.close()
-        if descriptor is not None:
-            os.close(descriptor)
-        raise
+    wrapped, pin_key, vkey, db_path = bind_mvcc_generation(
+        manifest_path.parent,
+        manifest_path=manifest_path,
+        manifest=manifest,
+        expected=expected,
+        mvcc_gen=first_piece.mvcc_gen,
+    )
+    handle = ProjectionHandle(
+        manifest_path=manifest_path.resolve(strict=True),
+        manifest=manifest,
+        piece_paths=(db_path,),
+        connection=wrapped,  # type: ignore[arg-type]
+        accepted=expected,
+    )
+    handle._mvcc_pin_key = pin_key
+    handle._verification_identity = vkey
+    return handle
 
 
 def detect_projection_orphans(publication_directory: Path) -> tuple[ProjectionOrphan, ...]:
@@ -1987,12 +1362,9 @@ __all__ = [
     "canonical_logical_export",
     "detect_projection_orphans",
     "forget_ephemeral_directory_metadata",
-    "held_here",
     "initialize_projection_database",
     "load_projection_manifest",
-    "lock_piece_shared",
     "physical_file_digest",
     "projection_logical_digest",
-    "released_pieces",
     "reset_projection_verification_memo",
 ]

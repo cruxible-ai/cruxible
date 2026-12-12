@@ -145,7 +145,6 @@ from cruxible_core.indexes.projection_retention import (
     compact_mvcc_retired_rows,
     evict_or_wait,
     released_mvcc_manifests,
-    released_pieces,
     retention_lock,
 )
 from cruxible_core.indexes.proposals.proposal_note_projection import ProposalNoteIndex
@@ -3525,8 +3524,6 @@ class PlaybillInstance:
                     )
                     for sequence in range(max(self._evicted_through + 1, 0), cutoff + 1)
                 }
-            for name, sequence in released_pieces(directory, through=cutoff).items():
-                candidates.setdefault(name, sequence)
             for name, sequence in released_mvcc_manifests(directory, through=cutoff).items():
                 candidates.setdefault(name, sequence)
             retried_elsewhere: set[str] = set()

@@ -31,7 +31,6 @@ from cruxible_core.indexes.projection import (
     AssemblerResult,
     ProjectionManifest,
     projection_manifest_name,
-    projection_piece_name,
 )
 from cruxible_core.indexes.serving import publish_serving_manifest
 from cruxible_core.runtime.instance import PlaybillInstance
@@ -280,7 +279,6 @@ def test_a_build_keeps_its_stamp_through_any_number_of_writes_before_publication
     )
     request = assembler.request(output_staging_directory=paths["projections"] / ".stage-rebuild")
     (paths["projections"] / projection_manifest_name(request)).unlink()
-    (paths["projections"] / projection_piece_name(request)).unlink(missing_ok=True)
     built = assembler.assemble(request)
     stamp = built.source_authentication_stamp
     assert stamp is not None

@@ -319,7 +319,9 @@ def test_law_bounded_historical_reads_two_scales_reuse_parity_and_cleanup(
     assert mvcc_retained_info(proj_dir) == retained_before
     assert _manifest_oids(instance) == manifests_before
 
-    # Cleanup removes disk directories AND associated trusted-stamp / verified-piece metadata.
+    # Cleanup removes disk directories AND associated trusted-stamp / verified-gen metadata.
+    from cruxible_core.indexes import mvcc as mvcc_module
+
     cleared = instance.clear_ephemeral_projections()
     assert cleared == 1
     assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
@@ -327,7 +329,7 @@ def test_law_bounded_historical_reads_two_scales_reuse_parity_and_cleanup(
     assert len(proj_sqlite._TRUSTED_STAMPS) == stamps_before
     assert not any(
         isinstance(k[0], str) and EPHEMERAL_DIR_PREFIX in k[0]
-        for k in list(proj_sqlite._VERIFIED_PIECES.keys())
+        for k in list(mvcc_module._VERIFIED_MVCC_GENS.keys())
     )
 
 
