@@ -665,7 +665,8 @@ def test_ttl_lru_oversize_for_cache_abandoned_reader_and_orphan_sweep(
     assert not big_dir.exists()
     assert small_cache_mgr.stats().cached_snapshots == 0
 
-    # 3. Abandoned reader (never calls .close()) is cleaned up by weakref finalizer.
+    # 3. Abandoned reader (never calls .close()) is cleaned up by deferred GC reaper
+    #    even without any further coordinator requests.
     no_cache_mgr = HistoricalProjectionCoordinator(
         budget=HistoricalProjectionBudget(cache_max_bytes=0)
     )
@@ -675,6 +676,9 @@ def test_ttl_lru_oversize_for_cache_abandoned_reader_and_orphan_sweep(
     assert abandoned_dir.exists()
     del leaked_handle
     gc.collect()
+    reap_deadline = time.monotonic() + 5.0
+    while abandoned_dir.exists() and time.monotonic() < reap_deadline:
+        time.sleep(0.01)
     assert not abandoned_dir.exists()
     assert no_cache_mgr.stats().total_temp_bytes == 0
 
@@ -1219,7 +1223,12 @@ def test_abandoned_handle_releases_fds_and_holds_and_gc_does_not_deadlock(
     assert done.wait(timeout=5.0), "Deadlock detected when cyclic GC ran while holding lock!"
     t.join(timeout=2.0)
 
-    # Descriptors, _HOLDS, and directory must all be released!
+    # Descriptors, _HOLDS, and directory must all drain via the deferred reaper!
+    reap_deadline = time.monotonic() + 5.0
+    while (
+        abandoned_dir.exists() or dict(proj_sqlite._HOLDS.counts) != holds_before
+    ) and time.monotonic() < reap_deadline:
+        time.sleep(0.01)
     for fd in (src_fd, hold_fd):
         with pytest.raises(OSError) as fd_exc:
             os.fstat(fd)
@@ -1548,4 +1557,116 @@ def test_eviction_plans_minimal_reclaim_and_charges_until_deleted(
     assert mgr._deleting_bytes == 0
     assert mgr.stats().total_temp_bytes == 200
     mgr.clear()
+    assert mgr.stats().total_temp_bytes == 0
+
+
+def test_cyclic_gc_finalizer_never_deadlocks_under_held_locks_and_drains_without_requests(
+    tmp_path: Path,
+) -> None:
+    """GC finalization takes zero locks under held locks and drains abandoned handles."""
+    import errno as _errno
+
+    from cruxible_core.derived import memo as derived_memo
+    from cruxible_core.indexes import mvcc as proj_mvcc
+
+    instance, evicted_1, _evicted_2, retained_coord = _build_evicted_world(
+        tmp_path, subject_count=3, post_generations=21
+    )
+    proj_dir = _projections(instance)
+    holds_before = dict(proj_sqlite._HOLDS.counts)
+    mgr = HistoricalProjectionCoordinator(budget=HistoricalProjectionBudget(cache_max_bytes=0))
+    instance.set_historical_projection_coordinator(mgr)
+
+    def _run_gc_while_holding(lock: threading.Lock, label: str) -> None:
+        done = threading.Event()
+        err: list[BaseException] = []
+
+        def _worker() -> None:
+            try:
+                with lock:
+                    gc.collect()
+            except BaseException as exc:
+                err.append(exc)
+            finally:
+                done.set()
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        assert done.wait(timeout=5.0), f"Deadlock during cyclic GC while holding {label}!"
+        t.join(timeout=2.0)
+        if err:
+            raise err[0]
+
+    def _wait_until(predicate: Any, label: str, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        while not predicate() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert predicate(), f"Timed out waiting for deferred drain: {label}"
+
+    # 1. Exact R2 reproducer: _MEMO_LOCK held while coordinator lock is available, plus
+    #    _HOLDS.lock and _TRUSTED_STAMPS_LOCK. Verify autonomous drain with ZERO further calls.
+    for lock, label in (
+        (derived_memo._MEMO_LOCK, "_MEMO_LOCK"),
+        (proj_sqlite._HOLDS.lock, "_HOLDS.lock"),
+        (proj_sqlite._TRUSTED_STAMPS_LOCK, "_TRUSTED_STAMPS_LOCK"),
+    ):
+        handle = instance.bind_accepted_projection(evicted_1)
+        abandoned_dir = handle.manifest_path.parent
+        src_fd = handle._source_descriptor
+        hold_fd = handle._hold_descriptor
+        assert src_fd is not None and hold_fd is not None
+        cycle: list[Any] = [handle]
+        setattr(handle, "_test_cycle", cycle)
+        del handle, cycle
+
+        _run_gc_while_holding(lock, label)
+
+        # Do NOT call any coordinator method before checking autonomous drain.
+        _wait_until(lambda d=abandoned_dir: not d.exists(), f"{label}: ephemeral dir removal")
+        _wait_until(
+            lambda: dict(proj_sqlite._HOLDS.counts) == holds_before,
+            f"{label}: _HOLDS release",
+        )
+        for fd in (src_fd, hold_fd):
+            with pytest.raises(OSError) as fd_exc:
+                os.fstat(fd)
+            assert fd_exc.value.errno == _errno.EBADF
+        # Confirm coordinator accounting and metadata also drained.
+        assert mgr.stats().total_temp_bytes == 0
+        assert not any(
+            isinstance(k[0], str) and str(abandoned_dir) in k[0]
+            for k in list(proj_sqlite._VERIFIED_PIECES.keys())
+        )
+
+    # 2. Abandoned cyclic MVCC handle under _MVCC_PINS._lock must not deadlock and must
+    #    release its MVCC pin autonomously with no further requests.
+    mvcc_handle = instance.bind_accepted_projection(retained_coord)
+    pin_key = mvcc_handle._mvcc_pin_key
+    assert pin_key is not None
+    mvcc_gen = pin_key[1]
+    assert proj_mvcc.mvcc_pin_count(proj_dir, mvcc_gen) >= 1
+    mvcc_cycle: list[Any] = [mvcc_handle]
+    setattr(mvcc_handle, "_test_cycle", mvcc_cycle)
+    del mvcc_handle, mvcc_cycle
+
+    _run_gc_while_holding(proj_mvcc._MVCC_PINS._lock, "_MVCC_PINS._lock")
+    _wait_until(
+        lambda: proj_mvcc.mvcc_pin_count(proj_dir, mvcc_gen) == 0,
+        "_MVCC_PINS release",
+    )
+
+    # 3. Explicit close() stays synchronous and deterministic (no polling needed).
+    explicit_handle = instance.bind_accepted_projection(evicted_1)
+    explicit_dir = explicit_handle.manifest_path.parent
+    exp_src_fd = explicit_handle._source_descriptor
+    exp_hold_fd = explicit_handle._hold_descriptor
+    assert explicit_dir.exists()
+    explicit_handle.close()
+    assert not explicit_dir.exists()
+    for fd in (exp_src_fd, exp_hold_fd):
+        assert fd is not None
+        with pytest.raises(OSError) as fd_exc:
+            os.fstat(fd)
+        assert fd_exc.value.errno == _errno.EBADF
+    assert dict(proj_sqlite._HOLDS.counts) == holds_before
     assert mgr.stats().total_temp_bytes == 0

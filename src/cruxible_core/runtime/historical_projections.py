@@ -514,9 +514,6 @@ class HistoricalProjectionCoordinator:
         # readers after a replacement build took their key in _ready).
         self._entries: dict[int, _SnapshotEntry] = {}
         self._live_dirs: set[Path] = set()
-        # Lock-free queue for weakref GC finalizers when self._lock is already held
-        # by the collecting thread (prevents self-deadlock during cyclic GC).
-        self._pending_gc_releases: deque[_SnapshotEntry] = deque()
         # Bytes belonging to directories currently undergoing physical deletion outside lock.
         self._deleting_bytes = 0
         self._failed_cleanups: dict[Path, int] = {}
@@ -556,9 +553,7 @@ class HistoricalProjectionCoordinator:
 
         to_clean: list[tuple[Path, int | None, int]] = []
         with self._lock:
-            self._drain_gc_releases_locked(to_clean)
             now = self._clock()
-            self._drain_gc_releases_locked(to_clean)
             to_clean.extend(self._sweep_expired_locked(now))
             staging, reserved, deleting, active_snap, cached = self._byte_breakdown_locked()
             active_snaps = sum(
@@ -615,9 +610,7 @@ class HistoricalProjectionCoordinator:
         to_clean: list[tuple[Path, int | None, int]] = []
         with self._lock:
             self._retry_cleanups_locked(to_clean)
-            self._drain_gc_releases_locked(to_clean)
             now = self._clock()
-            self._drain_gc_releases_locked(to_clean)
             to_clean.extend(self._sweep_expired_locked(now))
             self._reschedule_expiry_timer_locked(now)
         self._perform_cleanups(to_clean)
@@ -640,7 +633,6 @@ class HistoricalProjectionCoordinator:
         to_clean: list[tuple[Path, int | None, int]] = []
         with self._lock:
             self._retry_cleanups_locked(to_clean, pub_filter)
-            self._drain_gc_releases_locked(to_clean)
             for key, entry in list(self._ready.items()):
                 if pub_filter is not None and key.publication_directory != pub_filter:
                     continue
@@ -664,7 +656,6 @@ class HistoricalProjectionCoordinator:
             self._closed = True
             self._cancel_expiry_timer_locked()
             self._retry_cleanups_locked(to_clean)
-            self._drain_gc_releases_locked(to_clean)
             for key, entry in list(self._ready.items()):
                 if entry.refcount == 0 and entry.pending_waiters == 0:
                     self._remove_ready_entry_locked(key, entry, to_clean)
@@ -794,12 +785,14 @@ class HistoricalProjectionCoordinator:
                 self._release_entry(entry, invalidate=True)
                 raise
 
-            # Attach explicit and GC-safe release hooks onto the handle's shared
-            # _HandleResources owner (already wired to weakref.finalize in ProjectionHandle).
+            # Attach idempotent release hook onto the handle's shared _HandleResources
+            # owner. Explicit close() runs it deterministically on the caller's thread;
+            # abandonment enqueues _HandleResources onto the lock-free reaper queue so
+            # GC finalizers never take any lock.
             released = False
             release_lock = threading.Lock()
 
-            def _release_explicit() -> None:
+            def _release_entry_once() -> None:
                 nonlocal released
                 with release_lock:
                     if released:
@@ -807,16 +800,7 @@ class HistoricalProjectionCoordinator:
                     released = True
                 self._release_entry(entry, invalidate=False)
 
-            def _release_from_gc() -> None:
-                nonlocal released
-                with release_lock:
-                    if released:
-                        return
-                    released = True
-                self._release_entry_from_gc(entry)
-
-            handle._ephemeral_release = _release_explicit
-            handle._ephemeral_gc_release = _release_from_gc
+            handle._ephemeral_release = _release_entry_once
             return handle
 
         raise ProjectionEvicted("ephemeral historical projection vanished before binding")
@@ -846,9 +830,7 @@ class HistoricalProjectionCoordinator:
             chosen_via = ""
 
             with self._lock:
-                self._drain_gc_releases_locked(to_clean)
                 now = self._clock()
-                self._drain_gc_releases_locked(to_clean)
                 to_clean.extend(self._sweep_expired_locked(now))
 
                 # 1. Fast path: already materialized (active or short-lived cache hit).
@@ -957,7 +939,6 @@ class HistoricalProjectionCoordinator:
                                 raise_exc = exc
                             finally:
                                 self._active_waiters -= 1
-                                self._drain_gc_releases_locked(to_clean)
                             if (
                                 raise_exc is None
                                 and cancel_event is not None
@@ -1137,7 +1118,6 @@ class HistoricalProjectionCoordinator:
                 finally:
                     inflight.waiters -= 1
                     self._active_waiters -= 1
-                    self._drain_gc_releases_locked(to_clean)
                     entry = inflight.entry
                     if entry is not None:
                         # Always convert our pending_waiters slot even on BaseException
@@ -1521,7 +1501,6 @@ class HistoricalProjectionCoordinator:
     def _release_entry(self, entry: _SnapshotEntry, *, invalidate: bool) -> None:
         to_clean: list[tuple[Path, int | None, int]] = []
         with self._lock:
-            self._drain_gc_releases_locked(to_clean)
             now = self._clock()
             self._apply_release_locked(entry, invalidate=invalidate, now=now, to_clean=to_clean)
             to_clean.extend(self._sweep_expired_locked(now))
@@ -1529,37 +1508,6 @@ class HistoricalProjectionCoordinator:
             self._update_peaks_locked()
             self._slot_cond.notify_all()
         self._perform_cleanups(to_clean)
-
-    def _release_entry_from_gc(self, entry: _SnapshotEntry) -> None:
-        """Deadlock-free release hook invoked by weakref finalization on abandonment."""
-
-        if not self._lock.acquire(blocking=False):
-            # Current thread (or another thread) holds self._lock: enqueue atomically so
-            # the lock holder drains and cleans it before releasing the lock.
-            self._pending_gc_releases.append(entry)
-            return
-        to_clean: list[tuple[Path, int | None, int]] = []
-        try:
-            self._drain_gc_releases_locked(to_clean)
-            now = self._clock()
-            self._apply_release_locked(entry, invalidate=False, now=now, to_clean=to_clean)
-            to_clean.extend(self._sweep_expired_locked(now))
-            self._reschedule_expiry_timer_locked(now)
-            self._update_peaks_locked()
-            self._slot_cond.notify_all()
-        finally:
-            self._lock.release()
-        self._perform_cleanups(to_clean)
-
-    def _drain_gc_releases_locked(self, to_clean: list[tuple[Path, int | None, int]]) -> None:
-        while self._pending_gc_releases:
-            try:
-                entry = self._pending_gc_releases.popleft()
-            except IndexError:
-                return
-            self._apply_release_locked(
-                entry, invalidate=False, now=entry.last_used_monotonic, to_clean=to_clean
-            )
 
     def _apply_release_locked(
         self,

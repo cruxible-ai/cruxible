@@ -7,11 +7,13 @@ import fcntl
 import hashlib
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
 import sqlite3
 import stat
+import sys
 import threading
 import weakref
 from collections import OrderedDict
@@ -901,8 +903,11 @@ class _HandleResources:
     """Idempotent owner of a ``ProjectionHandle``'s OS descriptors, holds, and ephemeral release.
 
     Kept separate from ``ProjectionHandle`` (with no back-reference to the handle)
-    so ``weakref.finalize`` releases every descriptor, piece hold, MVCC pin, and
-    coordinator reservation identically on explicit ``close()`` and on abandonment.
+    so explicit ``close()`` tears down deterministically on the caller's thread
+    while ``weakref.finalize`` only enqueues this owner onto a lock-free queue
+    drained by a single daemon reaper thread. Finalizers therefore never acquire
+    any lock (``_MEMO_LOCK``, ``_HOLDS.lock``, ``_MVCC_PINS._lock``,
+    ``_TRUSTED_STAMPS_LOCK``, reader-pool lock, or coordinator lock).
     """
 
     def __init__(
@@ -914,14 +919,14 @@ class _HandleResources:
     ) -> None:
         self._lock = threading.Lock()
         self._closed = False
-        self.connection: sqlite3.Connection = connection
+        self._pid = os.getpid()
+        self.connection: sqlite3.Connection | None = connection
         self.source_descriptor: int | None = source_descriptor
         self.hold_descriptor: int | None = hold_descriptor
         self.hold_key: Path | None = None
         self.mvcc_pin_key: tuple[str, int] | None = None
         self.ephemeral_dir: Path | None = None
         self.ephemeral_release: Callable[[], None] | None = None
-        self.ephemeral_gc_release: Callable[[], None] | None = None
 
     def close(self, *, from_gc: bool = False) -> None:
         with self._lock:
@@ -934,27 +939,27 @@ class _HandleResources:
             hold_key = self.hold_key
             mvcc_pin = self.mvcc_pin_key
             ephem_dir = self.ephemeral_dir
-            ephem_rel = (
-                self.ephemeral_gc_release
-                if (from_gc and self.ephemeral_gc_release is not None)
-                else self.ephemeral_release
-            )
+            ephem_rel = self.ephemeral_release
+            self.connection = None
             self.source_descriptor = None
             self.hold_descriptor = None
             self.hold_key = None
             self.mvcc_pin_key = None
             self.ephemeral_dir = None
             self.ephemeral_release = None
-            self.ephemeral_gc_release = None
         try:
-            try:
-                conn.close()
-            except sqlite3.ProgrammingError:
-                # A raw sqlite3 connection bound on another thread refuses cross-thread
-                # close during foreign-thread GC; let C deallocation finish closing it
-                # while still releasing all OS descriptors, holds, and coordinator state.
-                if not from_gc:
-                    raise
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.ProgrammingError:
+                    # A raw sqlite3 connection bound on another thread refuses cross-thread
+                    # close during deferred GC teardown; dropping the last reference lets C
+                    # deallocation close the underlying handle while we still release all OS
+                    # descriptors, holds, pins, and coordinator state.
+                    if not from_gc:
+                        raise
+                finally:
+                    conn = None
         finally:
             try:
                 if src_fd is not None:
@@ -984,6 +989,73 @@ class _HandleResources:
                                     ephem_rel()
 
 
+_GC_REAPER_LOCK = threading.Lock()
+_GC_REAPER_PID: int = 0
+_GC_REAPER_THREAD: threading.Thread | None = None
+_GC_CLEANUP_QUEUE: queue.SimpleQueue[_HandleResources] = queue.SimpleQueue()
+
+
+def _handle_reaper_loop(work_queue: queue.SimpleQueue[_HandleResources]) -> None:
+    while True:
+        resources = work_queue.get()
+        try:
+            resources.close(from_gc=True)
+        except Exception:
+            pass
+
+
+def _ensure_handle_reaper() -> None:
+    """Start the single process-scoped daemon reaper for abandoned handles outside GC."""
+    global _GC_REAPER_PID, _GC_REAPER_THREAD
+    if sys.is_finalizing():
+        return
+    pid = os.getpid()
+    thread = _GC_REAPER_THREAD
+    if _GC_REAPER_PID == pid and thread is not None and thread.is_alive():
+        return
+    with _GC_REAPER_LOCK:
+        thread = _GC_REAPER_THREAD
+        if _GC_REAPER_PID == pid and thread is not None and thread.is_alive():
+            return
+        work_queue = _GC_CLEANUP_QUEUE
+        thread = threading.Thread(
+            target=_handle_reaper_loop,
+            args=(work_queue,),
+            name="cruxible-projection-handle-reaper",
+            daemon=True,
+        )
+        thread.start()
+        _GC_REAPER_THREAD = thread
+        _GC_REAPER_PID = pid
+
+
+def _reset_handle_reaper_after_fork() -> None:
+    global _GC_REAPER_LOCK, _GC_REAPER_PID, _GC_REAPER_THREAD, _GC_CLEANUP_QUEUE
+    _GC_REAPER_LOCK = threading.Lock()
+    _GC_REAPER_PID = 0
+    _GC_REAPER_THREAD = None
+    _GC_CLEANUP_QUEUE = queue.SimpleQueue()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_handle_reaper_after_fork)
+
+
+def _enqueue_gc_release(resources: _HandleResources) -> None:
+    """Lock-free finalizer hook: hand abandoned resources to the background reaper.
+
+    Takes zero Python locks so cyclic GC running on a thread that already holds
+    ``_MEMO_LOCK``, ``_HOLDS.lock``, ``_MVCC_PINS._lock``, ``_TRUSTED_STAMPS_LOCK``,
+    or a coordinator lock can never self-deadlock. ``SimpleQueue.put_nowait`` wakes
+    the daemon reaper immediately even when no further requests arrive.
+    """
+    if resources._closed or resources._pid != os.getpid():
+        return
+    work_queue = _GC_CLEANUP_QUEUE
+    if work_queue is not None:
+        work_queue.put_nowait(resources)
+
+
 class ProjectionHandle:
     """An immutable read handle whose complete build was verified exactly once."""
 
@@ -998,12 +1070,13 @@ class ProjectionHandle:
         source_descriptor: int | None = None,
         hold_descriptor: int | None = None,
     ) -> None:
+        _ensure_handle_reaper()
         self._resources = _HandleResources(
             connection=connection,
             source_descriptor=source_descriptor,
             hold_descriptor=hold_descriptor,
         )
-        self._finalizer = weakref.finalize(self, self._resources.close, from_gc=True)
+        self._finalizer = weakref.finalize(self, _enqueue_gc_release, self._resources)
         self.manifest_path = manifest_path
         self.manifest = manifest
         self.piece_paths = piece_paths
@@ -1067,14 +1140,6 @@ class ProjectionHandle:
     @_ephemeral_release.setter
     def _ephemeral_release(self, value: Callable[[], None] | None) -> None:
         self._resources.ephemeral_release = value
-
-    @property
-    def _ephemeral_gc_release(self) -> Callable[[], None] | None:
-        return self._resources.ephemeral_gc_release
-
-    @_ephemeral_gc_release.setter
-    def _ephemeral_gc_release(self, value: Callable[[], None] | None) -> None:
-        self._resources.ephemeral_gc_release = value
 
     def attach_sources(
         self,
