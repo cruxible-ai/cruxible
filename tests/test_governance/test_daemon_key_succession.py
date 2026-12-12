@@ -730,7 +730,7 @@ def test_cli_principal_rotate_daemon_and_add_webauthn(
                 ["principal", "rotate", "daemon", "--name", "cli-daemon-rot", "--json"],
             )
             assert good_rot.exit_code == 0, good_rot.output
-            rot_payload = json.loads(good_rot.output)
+            rot_payload = json.loads(good_rot.stdout)
             assert rot_payload["proposal"]["evaluation"]["verdict"] == "candidate"
 
             # 3. Refuses --key-dir with --algorithm webauthn-es256-v1.
@@ -778,7 +778,7 @@ def test_cli_principal_rotate_daemon_and_add_webauthn(
                 ],
             )
             assert good_add.exit_code == 0, good_add.output
-            add_payload = json.loads(good_add.output)
+            add_payload = json.loads(good_add.stdout)
             assert add_payload["proposal"]["evaluation"]["verdict"] == "candidate"
     finally:
         reset_runtime_credential_store()
