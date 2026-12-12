@@ -309,9 +309,16 @@ def _build_subject_instance(
 ) -> S:
     fields = model.subject_fields()
     by_predicate: dict[str, SubjectFieldInfo] = {info.predicate: info for info in fields.values()}
+    default_key_pred = (
+        f"{model.subject_kind()}.id" if not model.minted and not model.key_fields() else None
+    )
     grouped: dict[str, list[ClaimView]] = {}
+    default_key_claims: list[ClaimView] = []
     for view in claim_views:
         if view.lifecycle_state != "live":
+            continue
+        if default_key_pred is not None and view.predicate == default_key_pred:
+            default_key_claims.append(view)
             continue
         info = by_predicate.get(view.predicate)
         if info is None:
@@ -345,18 +352,31 @@ def _build_subject_instance(
         elif info.has_default:
             values[name] = info.make_default()
 
+    default_key: Any = None
+    default_key_conflict: tuple[ClaimView, ...] = ()
+    if default_key_claims:
+        ordered_key_claims = tuple(sorted(default_key_claims, key=lambda v: v.claim_id))
+        if len(ordered_key_claims) == 1:
+            item = ordered_key_claims[0]
+            if item.object_kind != "none":
+                default_key = item.value
+        else:
+            default_key_conflict = ordered_key_claims
+
     return model._from_read(
         subject_id=subject_id,
         values=values,
         claims_by_field=claims_by_field,
         conflicts_by_field=conflicts_by_field,
         coordinate=coordinate,
+        default_key=default_key,
+        default_key_conflict=default_key_conflict,
     )
 
 
 def _resolve_read_at(
     cx: Cruxible,
-    at: AcceptedCoordinate | GetCoordinate | str | None,
+    at: Any,
 ) -> AcceptedCoordinate | str | None:
     if at is None:
         return cx._read_at(None)
@@ -367,7 +387,16 @@ def _resolve_read_at(
         if got.coordinate.git_oid.startswith(at.git_oid):
             return got.coordinate
         return at.git_oid
-    return at
+    if (
+        hasattr(at, "git_oid")
+        and hasattr(at, "semantic_root")
+        and hasattr(at, "generation_root")
+        and hasattr(at, "compiler_digest")
+    ):
+        from cruxible_client.authoring.sdk import _api_coordinate
+
+        return _api_coordinate(at)
+    return str(at)
 
 
 def _resolve_full_coordinate_for_prefix(
@@ -418,7 +447,8 @@ def read_subject(
         if resolved_sid is not None and resolved_sid != sid:
             sid = resolved_sid
             canonical_path = f"subjects/{kind}/{sid}.json"
-            refetch_at = getattr(card, "coordinate", None) or read_at
+            card_coord = getattr(card, "coordinate", None)
+            refetch_at = _resolve_read_at(cx, card_coord) if card_coord is not None else read_at
             claims_map, coord = _fetch_live_claims_for_subjects(
                 cx, (canonical_path,), at=refetch_at
             )
@@ -630,6 +660,7 @@ class Tx:
         self._label_counter = 0
         self._active_labels: set[str] = set()
         self._created_labels: dict[tuple[str, str], str] = {}
+        self._created_key_labels: dict[tuple[str, str, str], str] = {}
         self._freshly_created: set[tuple[str, str]] = set()
         self._pending_refs: dict[str, CreatedSubject] = {}
         self._minted_ref_objects: list[tuple[str, Ref[Any]]] = []
@@ -686,6 +717,7 @@ class Tx:
         minted_len: int | None = None,
         active_labels_snapshot: set[str] | None = None,
         created_snapshot: dict[tuple[str, str], str] | None = None,
+        created_key_snapshot: dict[tuple[str, str, str], str] | None = None,
         freshly_snapshot: set[tuple[str, str]] | None = None,
         pending_snapshot: dict[str, CreatedSubject] | None = None,
         label_counter: int | None = None,
@@ -703,6 +735,8 @@ class Tx:
                     self._active_labels = active_labels_snapshot
                 if created_snapshot is not None:
                     self._created_labels = created_snapshot
+                if created_key_snapshot is not None:
+                    self._created_key_labels = created_key_snapshot
                 if freshly_snapshot is not None:
                     self._freshly_created = freshly_snapshot
                 if pending_snapshot is not None:
@@ -880,6 +914,10 @@ class Tx:
     ) -> str | None:
         """Resolve an existing accepted Subject ID for ``tx.put()`` slot reconciliation."""
         if key_parts:
+            if any(isinstance(kp.value, CreatedSubject) for kp in key_parts):
+                return None
+            if kind in self._declared_kinds and self._accepted_kinds.get(kind) is None:
+                return None
             filters = [{"field": kp.predicate, "eq": kp.value} for kp in key_parts]
             try:
                 result = self._cx.query(kind, where=filters, limit=2)
@@ -1037,6 +1075,7 @@ class Tx:
         minted_len = len(self._minted_ref_objects)
         active_labels_snapshot = set(self._active_labels)
         created_snapshot = dict(self._created_labels)
+        created_key_snapshot = dict(self._created_key_labels)
         freshly_snapshot = set(self._freshly_created)
         pending_snapshot = dict(self._pending_refs)
         label_counter = self._label_counter
@@ -1049,6 +1088,7 @@ class Tx:
             _assert_refs_owned_in_value(getattr(record, fname), owner_tx_id=self._tx_id)
         key_infos = model.key_fields()
         kind_info = self._kind_info(kind)
+        is_minted = model.minted or (kind_info is not None and kind_info.rule == "minted")
         evidence = self._resolve_evidence(cite)
         pins = _normalize_based_on(
             based_on,
@@ -1061,6 +1101,11 @@ class Tx:
         target: SubjectTarget
         returned_ref: Ref[S]
         resolved_sid: str | None = record.id or None
+        default_key: str | None = None
+        if not key_infos and not is_minted:
+            authored_key = record.key
+            if isinstance(authored_key, str) and authored_key:
+                default_key = authored_key
         existing_sid: str | None = None
         skip_key_preds: set[str] = set()
 
@@ -1096,22 +1141,30 @@ class Tx:
                     kind, label, pending_key=label, target=created_target, owner_tx_id=self._tx_id
                 )
                 self._minted_ref_objects.append((label, returned_ref))
-        elif resolved_sid is not None:
-            is_minted = model.minted or (kind_info is not None and kind_info.rule == "minted")
-            if is_minted:
-                existing_sid = self._resolve_existing_subject_id(kind, resolved_sid, ())
-                target = f"{kind}/{resolved_sid}"
-                returned_ref = Ref(kind, resolved_sid)
-            elif (
+        elif is_minted and resolved_sid is not None:
+            existing_sid = self._resolve_existing_subject_id(kind, resolved_sid, ())
+            target = f"{kind}/{resolved_sid}"
+            returned_ref = Ref(kind, resolved_sid)
+        elif not is_minted and (default_key is not None or resolved_sid is not None):
+            key_value = default_key if default_key is not None else resolved_sid
+            assert key_value is not None
+            if (
                 kind_info is not None
                 and kind_info.rule == "keys"
                 and len(kind_info.keys) == 1
                 and kind_info.keys[0] != f"{kind}.id"
             ):
                 key_pred = kind_info.keys[0]
-                single_key = (CreateKeyPart(predicate=key_pred, value=resolved_sid),)
-                existing_sid = self._resolve_existing_subject_id(kind, None, single_key)
-                label = self._next_label(f"{kind}_{resolved_sid}")
+            else:
+                key_pred = f"{kind}.id"
+            single_key = (CreateKeyPart(predicate=key_pred, value=key_value),)
+            existing_sid = self._resolve_existing_subject_id(kind, None, single_key)
+            key_cache_id = (kind, key_pred, key_value)
+            if key_cache_id in self._created_key_labels:
+                label = self._created_key_labels[key_cache_id]
+                created_target = CreatedSubject(created=label)
+            else:
+                label = self._next_label(f"{kind}_{key_value}")
                 self._changes.append(
                     CreateChange(
                         subject_kind=kind,
@@ -1120,42 +1173,30 @@ class Tx:
                     )
                 )
                 created_target = CreatedSubject(created=label)
+                self._created_key_labels[key_cache_id] = label
                 if existing_sid is not None:
                     self._created_labels[(kind, existing_sid)] = label
-                target = created_target
-                skip_key_preds.add(key_pred)
-                returned_ref = Ref(
-                    kind,
-                    existing_sid or resolved_sid,
-                    target=created_target,
-                    owner_tx_id=self._tx_id,
-                )
-                self._minted_ref_objects.append((label, returned_ref))
-            elif (kind, resolved_sid) in self._created_labels:
-                existing_sid = self._resolve_existing_subject_id(kind, resolved_sid, ())
-                label = self._created_labels[(kind, resolved_sid)]
-                target = CreatedSubject(created=label)
-                returned_ref = Ref(kind, resolved_sid, target=target, owner_tx_id=self._tx_id)
-                self._minted_ref_objects.append((label, returned_ref))
-            else:
-                existing_sid = self._resolve_existing_subject_id(kind, resolved_sid, ())
-                label = self._next_label(f"{kind}_{resolved_sid}")
-                self._changes.append(
-                    CreateChange(
-                        subject_kind=kind,
-                        label=label,
-                        key=(CreateKeyPart(predicate=f"{kind}.id", value=resolved_sid),),
+                else:
+                    is_newly_declared = (
+                        kind in self._declared_kinds and self._accepted_kinds.get(kind) is None
                     )
-                )
-                created_target = CreatedSubject(created=label)
-                self._created_labels[(kind, resolved_sid)] = label
-                if existing_sid is None:
-                    self._freshly_created.add((kind, resolved_sid))
-                target = created_target
+                    if (kind, key_value) not in self._created_labels and (
+                        is_newly_declared or not self._existing_claims(kind, key_value)
+                    ):
+                        self._created_labels[(kind, key_value)] = label
+                        self._freshly_created.add((kind, key_value))
+                    self._pending_refs[label] = created_target
+            target = created_target
+            skip_key_preds.add(key_pred)
+            if existing_sid is not None:
                 returned_ref = Ref(
-                    kind, resolved_sid, target=created_target, owner_tx_id=self._tx_id
+                    kind, existing_sid, target=created_target, owner_tx_id=self._tx_id
                 )
-                self._minted_ref_objects.append((label, returned_ref))
+            else:
+                returned_ref = Ref(
+                    kind, label, pending_key=label, target=created_target, owner_tx_id=self._tx_id
+                )
+            self._minted_ref_objects.append((label, returned_ref))
         else:
             label = self._next_label(kind)
             self._changes.append(CreateChange(subject_kind=kind, label=label))
@@ -1211,6 +1252,7 @@ class Tx:
             minted_len=minted_len,
             active_labels_snapshot=active_labels_snapshot,
             created_snapshot=created_snapshot,
+            created_key_snapshot=created_key_snapshot,
             freshly_snapshot=freshly_snapshot,
             pending_snapshot=pending_snapshot,
             label_counter=label_counter,

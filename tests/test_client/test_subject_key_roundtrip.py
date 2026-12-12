@@ -1,0 +1,519 @@
+"""Tests for sdk-subject-key-roundtrip: .key accessor, default/explicit/composite/minted
+round-trips, numeric-leading keys, distinct colliding keys, and ambiguity refusal."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, ClassVar
+
+import pytest
+from fastapi.testclient import TestClient
+
+from cruxible_client import (
+    ContendedClaimError,
+    Cruxible,
+    Field,
+    Ref,
+    SchemaDefinitionError,
+    Subject,
+    TxRefusalError,
+    ref,
+)
+from cruxible_client.contracts.errors import ReadRefusalError
+from cruxible_client.contracts.write import CreateChange, CreateKeyPart, SetChange, WriteRequest
+from cruxible_client.transport.http import CruxibleClient
+from tests.test_server.conftest import playbill_http  # noqa: F401
+
+
+class Advisory(Subject):
+    kind: ClassVar[str] = "sk.advisory"
+    status: str
+    note: str | None = None
+
+
+class AdvisoryLink(Subject):
+    kind: ClassVar[str] = "sk.advisory_link"
+    target: Ref[Advisory]
+
+
+class ExplicitField(Subject):
+    kind: ClassVar[str] = "sk.explicit_field"
+    code: Annotated[str, Field(key=True)]
+    status: str
+
+
+class ExplicitTuple(Subject):
+    kind: ClassVar[str] = "sk.explicit_tuple"
+    key: ClassVar[tuple[str, ...]] = ("code",)
+    code: str
+    status: str
+
+
+class PriceTuple(Subject):
+    kind: ClassVar[str] = "sk.price_tuple"
+    key: ClassVar[tuple[str, ...]] = ("ticker", "date")
+    ticker: str
+    date: str
+    amount: int
+
+
+class ExtendedPriceTuple(PriceTuple):
+    kind: ClassVar[str] = "sk.price_tuple_ext"
+    currency: str = "USD"
+
+
+class PriceField(Subject):
+    kind: ClassVar[str] = "sk.price_field"
+    ticker: Annotated[str, Field(key=True)]
+    date: Annotated[str, Field(key=True)]
+    amount: int
+
+
+class MintedTicket(Subject):
+    kind: ClassVar[str] = "sk.minted_ticket"
+    minted: ClassVar[bool] = True
+    title: str
+
+
+class HintAdvisory(Subject):
+    kind: ClassVar[str] = "sk.hint_advisory"
+    uniqueness: ClassVar[str] = "hint"  # type: ignore[assignment]
+    status: str
+
+
+def _make_sdk(client: TestClient, instance_id: str, workspace: Path) -> Cruxible:
+    transport = CruxibleClient(base_url="http://testserver")
+    transport._client._client = client  # type: ignore[attr-defined]  # noqa: SLF001
+    workspace.mkdir(parents=True, exist_ok=True)
+    return Cruxible._from_client(  # noqa: SLF001
+        transport,
+        instance_id=instance_id,
+        workspace=workspace,
+        clock=lambda: datetime(2026, 12, 11, 12, tzinfo=UTC),
+    )
+
+
+def test_subject_class_key_declarations_and_instance_key_accessor_unit() -> None:
+    """Class .key stays a tuple of declared key names while instance .key exposes authored key."""
+    # Class-level declarations preserved across all styles & inheritance.
+    assert Advisory.key == ()
+    assert Advisory.key_fields() == ()
+    assert ExplicitField.key == ()
+    assert [f.name for f in ExplicitField.key_fields()] == ["code"]
+    assert ExplicitTuple.key == ("code",)
+    assert [f.name for f in ExplicitTuple.key_fields()] == ["code"]
+    assert PriceTuple.key == ("ticker", "date")
+    assert [f.name for f in PriceTuple.key_fields()] == ["ticker", "date"]
+    assert ExtendedPriceTuple.key == ("ticker", "date")
+    assert [f.name for f in ExtendedPriceTuple.key_fields()] == ["ticker", "date"]
+    assert PriceField.key == ()
+    assert [f.name for f in PriceField.key_fields()] == ["ticker", "date"]
+    assert MintedTicket.key == ()
+    assert MintedTicket.key_fields() == ()
+
+    # Default-key instance accessor.
+    adv = Advisory(id="ADV-004", status="open")
+    assert adv.id == "ADV-004"
+    assert adv.key == "ADV-004"
+    assert adv.to_dict() == {"id": "ADV-004", "key": "ADV-004", "status": "open", "note": None}
+
+    adv_by_key = Advisory(key="ADV-004", status="open")
+    assert adv_by_key.id == ""
+    assert adv_by_key.key == "ADV-004"
+
+    adv_canon = Advisory(id="adv-004", key="ADV-004", status="open")
+    assert adv_canon.id == "adv-004"
+    assert adv_canon.key == "ADV-004"
+    assert adv_canon.ref == Ref("sk.advisory", "adv-004")
+    assert Advisory(**adv_canon.to_dict()) == adv_canon
+
+    adv_unkeyed = Advisory(status="open")
+    assert adv_unkeyed.id == ""
+    assert adv_unkeyed.key is None
+
+    # Explicit single-key instance accessor (both declaration styles).
+    exp_f = ExplicitField(code="ADV-004", status="open")
+    assert exp_f.key == "ADV-004"
+    assert exp_f.key == exp_f.code
+    exp_t = ExplicitTuple(code="ADV-004", status="open")
+    assert exp_t.key == "ADV-004"
+    assert exp_t.key == exp_t.code
+
+    # Composite-key instance accessor (mapping of declared key fields only).
+    pt = PriceTuple(id="aapl--2026-12-11", ticker="AAPL", date="2026-12-11", amount=195)
+    assert pt.key == {"ticker": "AAPL", "date": "2026-12-11"}
+    assert list(pt.key.keys()) == ["ticker", "date"]
+    mutated = pt.key
+    mutated["ticker"] = "MSFT"
+    assert pt.key == {"ticker": "AAPL", "date": "2026-12-11"}
+
+    pf = PriceField(id="aapl--2026-12-11", ticker="AAPL", date="2026-12-11", amount=195)
+    assert pf.key == {"ticker": "AAPL", "date": "2026-12-11"}
+    assert list(pf.key.keys()) == ["ticker", "date"]
+
+    ext = ExtendedPriceTuple(ticker="AAPL", date="2026-12-11", amount=195)
+    assert ext.key == {"ticker": "AAPL", "date": "2026-12-11"}
+
+    # Minted instance accessor.
+    minted = MintedTicket(title="rotate-key")
+    assert minted.key is None
+    assert minted.to_dict() == {"id": "", "title": "rotate-key"}
+
+    # .key is read-only on instances.
+    with pytest.raises(AttributeError):
+        adv.key = "OTHER"  # type: ignore[misc]
+
+    # Reject invalid key= kwargs and bad class declarations.
+    with pytest.raises(TypeError, match="declares key field"):
+        ExplicitField(code="ADV-004", key="ADV-004", status="open")
+    with pytest.raises(TypeError, match="declares key field"):
+        PriceTuple(ticker="AAPL", date="2026-12-11", amount=1, key={"ticker": "AAPL"})
+    with pytest.raises(TypeError, match="minted"):
+        MintedTicket(key="x", title="bad")
+    with pytest.raises(TypeError, match="expected str or None"):
+        Advisory(key=123, status="open")
+    with pytest.raises(ValueError, match="non-empty string"):
+        Advisory(key="", status="open")
+    with pytest.raises(SchemaDefinitionError, match=r"tuple of field name strings"):
+
+        class _BadKey(Subject):
+            kind: ClassVar[str] = "sk.bad_key"
+            key = "code"  # type: ignore[assignment]
+            code: str
+
+    # Contended default key Claim refuses safely on .key and .to_dict().
+    contended = Advisory._from_read(  # noqa: SLF001
+        subject_id="adv-004",
+        values={"status": "open", "note": None},
+        claims_by_field={},
+        conflicts_by_field={},
+        default_key=None,
+        default_key_conflict=("claim-a", "claim-b"),
+    )
+    with pytest.raises(ContendedClaimError, match="sk.advisory/adv-004#id"):
+        _ = contended.key
+    with pytest.raises(ContendedClaimError, match="sk.advisory/adv-004#id"):
+        _ = contended.to_dict()
+
+
+def test_default_key_case_preserving_and_numeric_leading_roundtrip(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """Default-key ADV-004 and numeric-leading hashes round-trip cleanly without extra claims."""
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+
+    with cx.tx(because="Seed default-key Advisory schema") as tx:
+        tx.schema(Advisory, AdvisoryLink)
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+
+    # Confirm no extra key ClaimType exists beyond the existing {kind}.id ClaimType.
+    advisory_cts = sorted(
+        row["predicate"]
+        for row in cx.query("ClaimType").rows
+        if str(row.get("predicate", "")).startswith("sk.advisory.")
+    )
+    assert advisory_cts == ["sk.advisory.id", "sk.advisory.note", "sk.advisory.status"]
+
+    # 1. Mixed-case default key: ADV-004 -> canonical adv-004.
+    with cx.tx(because="Create ADV-004") as tx:
+        adv_ref = tx.put(Advisory(id="ADV-004", status="open", note="initial"))
+    assert adv_ref == Ref("sk.advisory", "adv-004")
+
+    listed = cx.list(Advisory)
+    assert len(listed) == 1
+    row = listed[0]
+    assert row.id == "adv-004"
+    assert row.ref == Ref("sk.advisory", "adv-004")
+    assert row.key == "ADV-004"
+    assert row.status == "open"
+    assert row.note == "initial"
+    assert row.to_dict() == {
+        "id": "adv-004",
+        "key": "ADV-004",
+        "status": "open",
+        "note": "initial",
+    }
+    assert Advisory(**row.to_dict()) == row
+
+    # Direct cx.get by canonical ID and by original authored key both preserve .id/.ref/.key.
+    by_id = cx.get(Advisory, "adv-004")
+    by_key = cx.get(Advisory, "ADV-004")
+    assert by_id == row and by_key == row
+    assert by_key.id == "adv-004" and by_key.key == "ADV-004"
+
+    # Round-trip unchanged to_dict() -> 1 Subject, no duplicate adv-004-<hex>.
+    with cx.tx(because="Round-trip unchanged ADV-004") as tx:
+        rt_ref = tx.put(Advisory(**row.to_dict()))
+    assert rt_ref == Ref("sk.advisory", "adv-004")
+    after_rt = cx.list(Advisory)
+    assert len(after_rt) == 1
+    assert after_rt[0].id == "adv-004" and after_rt[0].key == "ADV-004"
+
+    # Round-trip modified to_dict() -> updates in place preserving key.
+    with cx.tx(because="Update ADV-004 through reconstructed dict") as tx:
+        tx.put(Advisory(**dict(row.to_dict(), status="triaged")))
+    after_upd = cx.list(Advisory)
+    assert len(after_upd) == 1
+    assert after_upd[0].id == "adv-004"
+    assert after_upd[0].key == "ADV-004"
+    assert after_upd[0].status == "triaged"
+    assert after_upd[0].note == "initial"
+
+    # Put using explicit key= kwarg updates the same Subject and reconciles note=None.
+    with cx.tx(because="Update ADV-004 by key= and clear note") as tx:
+        tx.put(Advisory(key="ADV-004", status="closed", note=None))
+    after_key_put = cx.list(Advisory)
+    assert len(after_key_put) == 1
+    assert after_key_put[0].id == "adv-004"
+    assert after_key_put[0].key == "ADV-004"
+    assert after_key_put[0].status == "closed"
+    assert after_key_put[0].note is None
+
+    # 2. Numeric-leading hash key: canonical ID gets 'x' prefix, .key preserves raw hash.
+    raw_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    with cx.tx(because="Create numeric-leading hash advisory") as tx:
+        hash_ref = tx.put(Advisory(id=raw_hash, status="open"))
+    assert hash_ref.id == f"x{raw_hash}"
+    hash_row = cx.get(Advisory, raw_hash)
+    assert hash_row.id == f"x{raw_hash}"
+    assert hash_row.ref == Ref("sk.advisory", f"x{raw_hash}")
+    assert hash_row.key == raw_hash
+
+    with cx.tx(because="Round-trip numeric-leading hash") as tx:
+        tx.put(Advisory(**dict(hash_row.to_dict(), status="verified")))
+    hash_again = cx.get(Advisory, hash_row.ref)
+    assert hash_again.id == f"x{raw_hash}"
+    assert hash_again.key == raw_hash
+    assert hash_again.status == "verified"
+    assert len(cx.list(Advisory)) == 2
+
+    # Distinct literal 'x'-prefixed key collides in slug with numeric-leading hash safely.
+    with cx.tx(because="Create distinct literal x-prefixed key") as tx:
+        x_ref = tx.put(Advisory(id=f"x{raw_hash}", status="literal_x"))
+    assert x_ref.id != f"x{raw_hash}"
+    x_row = cx.get(Advisory, x_ref)
+    assert x_row.key == f"x{raw_hash}"
+    assert x_row.status == "literal_x"
+    assert cx.get(Advisory, hash_row.ref).status == "verified"
+
+    # Round-trip both colliding hash rows -> still distinct, zero conflation.
+    with cx.tx(because="Round-trip both numeric-leading and literal-x keys") as tx:
+        tx.put(Advisory(**hash_again.to_dict()))
+        tx.put(Advisory(**x_row.to_dict()))
+    all_rows = {r.key: r for r in cx.list(Advisory)}
+    assert set(all_rows) == {"ADV-004", raw_hash, f"x{raw_hash}"}
+    assert all_rows[raw_hash].id == f"x{raw_hash}"
+    assert all_rows[f"x{raw_hash}"].id == x_ref.id
+
+
+def test_distinct_colliding_keys_do_not_conflate_and_same_tx_refs_stay_isolated(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """Distinct keys whose normalized slugs collide stay separate on default and explicit models."""
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+
+    with cx.tx(because="Seed default and explicit models") as tx:
+        tx.schema(Advisory, AdvisoryLink, ExplicitField, ExplicitTuple)
+
+    # Seed ADV-004 with note="keep-me" on default-key Advisory.
+    with cx.tx(because="Seed uppercase ADV-004") as tx:
+        tx.put(Advisory(id="ADV-004", status="open", note="keep-me"))
+        tx.put(ExplicitField(code="ADV-004", status="open"))
+        tx.put(ExplicitTuple(code="ADV-004", status="open"))
+
+    # Deliberately add distinct lowercase adv-004 AND link to existing canonical adv-004 in same tx.
+    with cx.tx(because="Add distinct lowercase adv-004 without conflating ADV-004") as tx:
+        lower_ref = tx.put(Advisory(id="adv-004", status="closed", note=None))
+        # Existing canonical ref("sk.advisory/adv-004") must still point to ADV-004, not lower_ref!
+        tx.put(AdvisoryLink(id="link-upper", target=ref(Advisory, "adv-004")))
+        tx.put(AdvisoryLink(id="link-lower", target=lower_ref))
+        tx.put(ExplicitField(code="adv-004", status="closed"))
+        tx.put(ExplicitTuple(code="adv-004", status="closed"))
+
+    assert lower_ref.id != "adv-004" and lower_ref.id.startswith("adv-004-")
+    advisories = {r.key: r for r in cx.list(Advisory)}
+    assert set(advisories) == {"ADV-004", "adv-004"}
+    assert advisories["ADV-004"].id == "adv-004"
+    assert advisories["ADV-004"].status == "open"
+    assert advisories["ADV-004"].note == "keep-me"
+    assert advisories["adv-004"].id == lower_ref.id
+    assert advisories["adv-004"].status == "closed"
+    assert advisories["adv-004"].note is None
+
+    assert cx.get(AdvisoryLink, "link-upper").target == Ref("sk.advisory", "adv-004")
+    assert cx.get(AdvisoryLink, "link-lower").target == lower_ref
+
+    # Round-tripping both colliding default-key rows preserves both Subjects distinctly.
+    with cx.tx(because="Round-trip both colliding default-key advisories") as tx:
+        tx.put(Advisory(**advisories["ADV-004"].to_dict()))
+        tx.put(Advisory(**advisories["adv-004"].to_dict()))
+    advisories_after = {r.key: r for r in cx.list(Advisory)}
+    assert len(advisories_after) == 2
+    assert advisories_after["ADV-004"].id == "adv-004"
+    assert advisories_after["ADV-004"].note == "keep-me"
+    assert advisories_after["adv-004"].id == lower_ref.id
+    assert advisories_after["adv-004"].status == "closed"
+
+    # Punctuation-colliding default keys ("A_B" vs "A-B") stay distinct too.
+    with cx.tx(because="Add punctuation-colliding keys") as tx:
+        tx.put(Advisory(id="A_B", status="underscore"))
+        tx.put(Advisory(id="A-B", status="hyphen"))
+    punct_rows = {r.key: r for r in cx.list(Advisory) if r.key in {"A_B", "A-B"}}
+    assert len(punct_rows) == 2
+    assert punct_rows["A_B"].id != punct_rows["A-B"].id
+    with cx.tx(because="Round-trip punctuation-colliding keys") as tx:
+        for row in punct_rows.values():
+            tx.put(Advisory(**row.to_dict()))
+    assert len([r for r in cx.list(Advisory) if r.key in {"A_B", "A-B"}]) == 2
+
+    # Explicit single-key models (Field(key=True) and class key tuple) preserve both keys & .key.
+    for explicit_cls in (ExplicitField, ExplicitTuple):
+        rows = {r.key: r for r in cx.list(explicit_cls)}
+        assert set(rows) == {"ADV-004", "adv-004"}
+        assert rows["ADV-004"].id == "adv-004"
+        assert rows["ADV-004"].key == rows["ADV-004"].code == "ADV-004"
+        assert rows["adv-004"].id != "adv-004"
+        assert rows["adv-004"].key == rows["adv-004"].code == "adv-004"
+        with cx.tx(because=f"Round-trip {explicit_cls.__name__}") as tx:
+            for row in rows.values():
+                tx.put(explicit_cls(**row.to_dict()))
+        assert len(cx.list(explicit_cls)) == 2
+
+
+def test_composite_keys_and_minted_subject_key_roundtrip(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """Composite keys (tuple & Field(key=True)) return named mapping; minted returns None."""
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+
+    with cx.tx(because="Seed composite and minted models") as tx:
+        tx.schema(PriceTuple, PriceField, MintedTicket)
+
+    # Confirm no synthetic key ClaimTypes were created for composite or minted models.
+    all_preds = {str(row.get("predicate", "")) for row in cx.query("ClaimType").rows}
+    assert "sk.price_tuple.id" not in all_preds
+    assert "sk.price_field.id" not in all_preds
+    assert "sk.minted_ticket.id" not in all_preds
+
+    # Composite keys: both class tuple and Field(key=True) declarations.
+    for model_cls in (PriceTuple, PriceField):
+        with cx.tx(because=f"Seed {model_cls.__name__}") as tx:
+            tx.put(model_cls(ticker="AAPL", date="2026-12-11", amount=195))
+        (row,) = cx.list(model_cls)
+        assert row.id == "aapl--2026-12-11"
+        assert row.ref == Ref(model_cls.subject_kind(), "aapl--2026-12-11")
+        assert row.key == {"ticker": "AAPL", "date": "2026-12-11"}
+        assert "amount" not in row.key and "id" not in row.key
+
+        with cx.tx(because=f"Round-trip {model_cls.__name__}") as tx:
+            tx.put(model_cls(**row.to_dict()))
+        (rt_row,) = cx.list(model_cls)
+        assert rt_row.id == "aapl--2026-12-11"
+        assert rt_row.key == {"ticker": "AAPL", "date": "2026-12-11"}
+        assert rt_row.amount == 195
+
+        with cx.tx(because=f"Update {model_cls.__name__} via reconstructed dict") as tx:
+            tx.put(model_cls(**dict(rt_row.to_dict(), amount=201)))
+        (updated,) = cx.list(model_cls)
+        assert updated.id == "aapl--2026-12-11"
+        assert updated.key == {"ticker": "AAPL", "date": "2026-12-11"}
+        assert updated.amount == 201
+
+        # Distinct lowercase ticker creates a second distinct Subject without conflation.
+        with cx.tx(because=f"Create lowercase ticker collision for {model_cls.__name__}") as tx:
+            tx.put(model_cls(ticker="aapl", date="2026-12-11", amount=10))
+        by_ticker = {r.key["ticker"]: r for r in cx.list(model_cls)}
+        assert set(by_ticker) == {"AAPL", "aapl"}
+        assert by_ticker["AAPL"].id == "aapl--2026-12-11"
+        assert by_ticker["aapl"].id != "aapl--2026-12-11"
+
+    # Minted Subject: .key is None, .id/.ref and to_dict() round-trip cleanly.
+    with cx.tx(because="Create minted ticket") as tx:
+        ticket_ref = tx.put(MintedTicket(title="original"))
+    (first,) = cx.list(MintedTicket)
+    assert first.key is None
+    assert first.id == ticket_ref.id and first.ref == ticket_ref
+    assert first.to_dict() == {"id": ticket_ref.id, "title": "original"}
+
+    with cx.tx(because="Round-trip minted ticket") as tx:
+        tx.put(MintedTicket(**first.to_dict()))
+    (second,) = cx.list(MintedTicket)
+    assert second.key is None
+    assert second.id == first.id and second.ref == first.ref
+    assert second.title == "original"
+
+    with cx.tx(because="Update minted ticket via reconstructed dict") as tx:
+        tx.put(MintedTicket(**dict(second.to_dict(), title="updated")))
+    (last,) = cx.list(MintedTicket)
+    assert last.key is None
+    assert last.id == first.id and last.ref == first.ref
+    assert last.title == "updated"
+
+
+def test_ambiguous_key_holders_refuse_safely(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """When two live Subjects hold the same hint key, lookup and put refuse ambiguity safely."""
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+
+    with cx.tx(because="Seed hint-uniqueness advisory model") as tx:
+        tx.schema(HintAdvisory)
+        first_ref = tx.put(HintAdvisory(id="ADV-004", status="first"))
+    assert first_ref == Ref("sk.hint_advisory", "adv-004")
+
+    # Explicitly create a second live holder of the same authored key "ADV-004".
+    raw = cx._client.write(  # noqa: SLF001
+        instance_id,
+        request=WriteRequest(
+            because="Create deliberate second hint holder of ADV-004",
+            changes=(
+                CreateChange(
+                    subject_kind="sk.hint_advisory",
+                    label="second_holder",
+                    key=(CreateKeyPart(predicate="sk.hint_advisory.id", value="ADV-004"),),
+                    create_new=True,
+                ),
+                SetChange(
+                    subject={"created": "second_holder"},  # type: ignore[arg-type]
+                    field="sk.hint_advisory.status",
+                    value="second",
+                ),
+            ),
+        ),
+    )
+    assert raw.status == "accepted", raw
+
+    rows = sorted(cx.list(HintAdvisory), key=lambda r: r.id)
+    assert len(rows) == 2
+    assert all(r.key == "ADV-004" for r in rows)
+
+    # Resolving by ambiguous authored key refuses safely.
+    with pytest.raises(ReadRefusalError) as get_refused:
+        cx.get(HintAdvisory, "ADV-004")
+    assert "ambiguous" in get_refused.value.error_code
+
+    # Putting by ambiguous authored key refuses safely (never silently overwrites one).
+    with pytest.raises(TxRefusalError) as put_refused:
+        with cx.tx(because="Attempt ambiguous put") as tx:
+            tx.put(HintAdvisory(id="ADV-004", status="ambiguous"))
+    assert "ambiguous" in put_refused.value.error_code
+
+    with pytest.raises(TxRefusalError) as rt_refused:
+        with cx.tx(because="Attempt ambiguous round-trip put") as tx:
+            tx.put(HintAdvisory(**rows[0].to_dict()))
+    assert "ambiguous" in rt_refused.value.error_code
+
+    # Targeting an exact holder by canonical ref succeeds cleanly.
+    with cx.tx(because="Update exact holder by canonical ref") as tx:
+        tx.update(HintAdvisory, rows[0].ref, status="updated-first")
+    assert cx.get(HintAdvisory, rows[0].ref).status == "updated-first"
+    assert cx.get(HintAdvisory, rows[1].ref).status == "second"
