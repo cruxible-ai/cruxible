@@ -1903,6 +1903,7 @@ class _MemberKind:
 def _installed(context: _MemberContext, artifact_tag: str) -> InstalledAcceptanceLaw:
     if context.historical_law_coordinate is None and not context.rechecking:
         from cruxible_client.contracts.laws import (
+            NAMED_PROVIDER_IDENTITY_LAW,
             NAMED_REFERENCE_FORMATS,
             NAMED_REFERENCE_SUCCESSOR_FORMATS,
         )
@@ -1914,7 +1915,8 @@ def _installed(context: _MemberContext, artifact_tag: str) -> InstalledAcceptanc
                 artifact_tag != named
                 and artifact_tag not in NAMED_REFERENCE_SUCCESSOR_FORMATS.get(kind.name, ())
                 and not (
-                    kind.name == "provider" and artifact_tag == "cruxible-provider-identity-v2"
+                    kind.name == "provider"
+                    and artifact_tag == NAMED_PROVIDER_IDENTITY_LAW.artifact_tag
                 )
             ):
                 raise FormatError(f"New {kind.name} artifacts require {named}.")

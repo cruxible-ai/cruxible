@@ -242,13 +242,10 @@ def test_named_signing_and_package_providers_retain_capture_declarations():
         # any more (ProviderInterface removed, C12); there is nothing left to
         # check a format boundary against.
         #
-        # providers/check.json playbill-provider-v1 -> cruxible-provider-identity-v3:
-        # dropped. _installed() now resolves exactly one canonical "new" tag
-        # per artifact kind by path ("cruxible-provider-v6" for "provider"),
-        # and refuses cruxible-provider-identity-v3 even though
-        # NAMED_PROVIDER_IDENTITY_LAW also registers it under the same kind;
-        # this pairing needs a maintainer call on how the identity-only law
-        # is meant to be reached, not a test-shape guess.
+        # providers/check.json playbill-provider-v1 -> cruxible-provider-identity-v3
+        # is verified separately below because FormatError names the primary
+        # provider tag (`cruxible-provider-v6`), while `_installed` also admits
+        # `NAMED_PROVIDER_IDENTITY_LAW` (`cruxible-provider-identity-v3`).
     ],
 )
 def test_new_artifacts_take_the_named_format_and_recorded_old_bytes_still_replay(path, old, new):
@@ -272,6 +269,101 @@ def test_new_artifacts_take_the_named_format_and_recorded_old_bytes_still_replay
     law = ACCEPTANCE_LAWS.resolve_member(artifact_tag=old)
     current.historical_law_coordinate = (law.coordinate.identifier, law.coordinate.digest)
     assert _installed(current, old) == law
+
+
+def test_new_provider_identity_admits_v3_refuses_v2_and_replays_v1(tmp_path):
+    from types import SimpleNamespace
+
+    from cruxible_client.contracts.artifacts import ArtifactLifecycle
+    from cruxible_client.contracts.captures import render_capture_contract
+    from cruxible_client.contracts.errors import FormatError
+    from cruxible_client.contracts.laws import ACCEPTANCE_LAWS, NAMED_PROVIDER_IDENTITY_LAW
+    from cruxible_client.contracts.providers import (
+        NamedProviderIdentity,
+        ProviderV1,
+        provider_digest,
+        render_provider,
+    )
+    from cruxible_core.compiler.compiler import CURRENT_COMPILER
+    from cruxible_core.proposals.proposals import _installed, evaluate_proposal_tree
+    from tests.core_support._support import initialize_local
+    from tests.test_procedures.test_named_reference_closure import authored_capture_contract
+
+    current = SimpleNamespace(
+        path="providers/check.json",
+        current=SimpleNamespace(compiler=CURRENT_COMPILER),
+        acceptance_laws=ACCEPTANCE_LAWS,
+        historical_law_coordinate=None,
+        rechecking=False,
+    )
+    assert _installed(current, "cruxible-provider-identity-v3") == NAMED_PROVIDER_IDENTITY_LAW
+    for rejected in ("cruxible-provider-identity-v2", "playbill-provider-v1"):
+        with pytest.raises(FormatError, match="require cruxible-provider-v6"):
+            _installed(current, rejected)
+    v1_law = ACCEPTANCE_LAWS.resolve_member(artifact_tag="playbill-provider-v1")
+    current.historical_law_coordinate = (v1_law.coordinate.identifier, v1_law.coordinate.digest)
+    assert _installed(current, "playbill-provider-v1") == v1_law
+
+    # End-to-end: proposing a cruxible-provider-identity-v3 succession admits cleanly.
+    instance, _ = initialize_local(tmp_path)
+    coord = instance.accepted_coordinate()
+    contract = authored_capture_contract()
+    signer = NamedProviderIdentity.model_validate(
+        {
+            "identity": {"kind": "Provider", "name": "acme.orders"},
+            "control_domain": "acme",
+            "signing_keys": [
+                {"key_id": "primary", "public_key": "11" * 32, "valid_from": "2026-08-16T12:00:00Z"}
+            ],
+            "capture_contracts": [{"target": {"kind": "CaptureContract", "name": "test.capture"}}],
+        }
+    )
+    rotated = NamedProviderIdentity.model_validate(
+        {
+            "identity": {"kind": "Provider", "name": "acme.orders"},
+            "control_domain": "acme",
+            "signing_keys": [
+                {
+                    "key_id": "primary",
+                    "public_key": "11" * 32,
+                    "valid_from": "2026-08-16T12:00:00Z",
+                },
+                {
+                    "key_id": "secondary",
+                    "public_key": "22" * 32,
+                    "valid_from": "2026-09-16T12:00:00Z",
+                },
+            ],
+            "capture_contracts": [{"target": {"kind": "CaptureContract", "name": "test.capture"}}],
+            "lifecycle": ArtifactLifecycle(
+                state="live",
+                predecessor_digest=provider_digest(signer).tagged,
+            ).model_dump(mode="json"),
+        }
+    )
+    cpath, ppath = "capture-contracts/test.capture.json", "providers/acme.orders.json"
+    parent = {
+        **instance.tree_at(coord.git_oid),
+        cpath: render_capture_contract(contract),
+        ppath: render_provider(signer),
+    }
+    evaluated = evaluate_proposal_tree(
+        base_tree=parent,
+        current_tree=parent,
+        proposed_tree={**parent, ppath: render_provider(rotated)},
+        current=coord,
+        bodies=instance.body_store(),
+        timestamp="2026-10-25T04:00:00.000000Z",
+        rebased=False,
+        actor_id="owner",
+    )
+    assert evaluated.diagnostics == ()
+    assert evaluated.candidate is not None
+    assert (
+        evaluated.candidate.law_evidence[0].law_identifier
+        == NAMED_PROVIDER_IDENTITY_LAW.coordinate.identifier
+    )
+    assert isinstance(signer, ProviderV1)
 
 
 @pytest.mark.parametrize(
