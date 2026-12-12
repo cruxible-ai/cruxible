@@ -158,6 +158,8 @@ def pop_probed_version(
         obj.pop("_probed_version", None)
         obj.pop("_probed_version_transport", None)
         return payload
+    if "cruxible_core.mcp.daemon" not in sys.modules:
+        return None
     from cruxible_core.mcp import daemon
 
     return daemon.consume_probed_version(server_url=server_url, server_socket=server_socket)
@@ -186,6 +188,17 @@ def ensure_cli_daemon() -> bool:
     if obj.get("_daemon_ensured"):
         return bool(socket)
     obj["_daemon_ensured"] = True
+    if autostart_disabled():
+        return bool(socket)
+    if socket:
+        from cruxible_client.contracts.workspace_layout import daemon_state_root
+
+        try:
+            default = daemon_state_root(os.environ) / "run" / "daemon.sock"
+        except (OSError, ValueError):
+            default = None
+        if default is not None and not _same_socket(str(socket), default):
+            return True
     from cruxible_core.errors import CoreError
     from cruxible_core.mcp import daemon
     from cruxible_core.server.config import get_server_state_root
@@ -197,8 +210,6 @@ def ensure_cli_daemon() -> bool:
     default = daemon.default_socket_path(state_root)
     if socket and not _same_socket(str(socket), default):
         return True
-    if autostart_disabled():
-        return bool(socket)
     if socket:
         if obj.get("target_transport_source") == "state_root":
             cached = daemon.consume_probed_version(server_socket=str(socket))
@@ -583,22 +594,68 @@ def _root_ctx_obj() -> dict[str, Any]:
 
 
 def _json_compact_enabled() -> bool:
-    context_value = _root_ctx_obj().get("json_compact")
+    obj = _root_ctx_obj()
+    if obj.get("json_pretty"):
+        return False
+    context_value = obj.get("json_compact")
     if context_value is not None:
         return bool(context_value)
-    return os.environ.get("CRUXIBLE_JSON_COMPACT", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    pretty_env = os.environ.get("CRUXIBLE_JSON_PRETTY", "").strip().lower()
+    if pretty_env in {"1", "true", "yes", "on"}:
+        return False
+    compact_env = os.environ.get("CRUXIBLE_JSON_COMPACT", "").strip().lower()
+    if compact_env in {"0", "false", "no", "off"}:
+        return False
+    return True
 
 
-def _emit_json(data: Any, *, sort_keys: bool = False) -> None:
-    if _json_compact_enabled():
-        from cruxible_client.contracts.primitives import compact_json
+def _emit_json(
+    data: Any,
+    *,
+    sort_keys: bool = False,
+    category: str = "output",
+    slug: str | None = None,
+    inline: bool = False,
+    pretty: bool = False,
+    allow_export: bool = False,
+) -> None:
+    from cruxible_client.contracts.primitives import compact_json
+    from cruxible_core.cli.inspect_export import (
+        CLI_INLINE_MAX_BYTES,
+        export_json_payload,
+        inline_output_enabled,
+        inspect_workspace_root,
+    )
 
-        click.echo(compact_json(data, default=str, sort_keys=sort_keys))
+    use_compact = _json_compact_enabled() and not pretty
+    compact_text = compact_json(data, default=str, sort_keys=sort_keys)
+    if (
+        allow_export
+        and not inline_output_enabled(flag=inline)
+        and len(compact_text.encode("utf-8")) > CLI_INLINE_MAX_BYTES
+    ):
+        workspace = inspect_workspace_root()
+        if workspace is not None:
+            ctx = click.get_current_context(silent=True)
+            default_slug = (ctx.info_name if ctx and ctx.info_name else "output") or "output"
+            try:
+                receipt = export_json_payload(
+                    data,
+                    workspace=workspace,
+                    category=category,
+                    slug=slug or default_slug,
+                )
+            except OSError as exc:
+                raise click.ClickException(
+                    f"refusing to write inspect export under .cruxible/inspect/: {exc}"
+                ) from exc
+            if use_compact:
+                click.echo(compact_json(receipt, default=str, sort_keys=sort_keys))
+            else:
+                click.echo(json.dumps(receipt, indent=2, sort_keys=sort_keys, default=str))
+            return
+    if use_compact:
+        click.echo(compact_text)
         return
     click.echo(json.dumps(data, indent=2, sort_keys=sort_keys, default=str))
 

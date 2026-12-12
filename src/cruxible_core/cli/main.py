@@ -368,11 +368,9 @@ def _starting_daemon_note_for_local_socket(exc: BaseException) -> str | None:
     except (OSError, RuntimeError):
         return None
 
-    from cruxible_core.cli.commands.server import _starting_daemon_note
     from cruxible_core.errors import CoreError
-    from cruxible_core.mcp.daemon import default_socket_path
     from cruxible_core.server.config import get_server_state_root
-    from cruxible_core.server.state_lock import read_state_lock
+    from cruxible_core.server.state_lock import read_state_lock, state_lock_holder_is_alive
 
     candidates: list[Path] = []
     if sock_path.parent.name == "run":
@@ -384,9 +382,9 @@ def _starting_daemon_note_for_local_socket(exc: BaseException) -> str | None:
     if default_root is not None and default_root not in candidates:
         matches_default = False
         try:
-            matches_default = (
-                default_socket_path(default_root).expanduser().resolve(strict=False) == sock_path
-            )
+            matches_default = (default_root / "run" / "daemon.sock").expanduser().resolve(
+                strict=False
+            ) == sock_path
         except (OSError, RuntimeError):
             matches_default = False
         if not matches_default:
@@ -400,7 +398,12 @@ def _starting_daemon_note_for_local_socket(exc: BaseException) -> str | None:
         if matches_default:
             candidates.append(default_root)
 
-    for candidate in candidates:
+    live_candidates = [c for c in candidates if state_lock_holder_is_alive(c)]
+    if not live_candidates:
+        return None
+    from cruxible_core.cli.commands.server import _starting_daemon_note
+
+    for candidate in live_candidates:
         note = _starting_daemon_note(candidate)
         if note is not None:
             return note
@@ -1667,7 +1670,24 @@ def _print_version(ctx: click.Context, _param: click.Parameter, value: bool) -> 
     "--json-compact",
     is_flag=True,
     default=None,
-    help="Emit all CLI JSON as compact single-line output (also CRUXIBLE_JSON_COMPACT=1).",
+    help="Emit compact single-line CLI JSON (default in 0.7.3+; kept for compatibility).",
+)
+@click.option(
+    "--pretty",
+    "json_pretty",
+    is_flag=True,
+    default=False,
+    help="Pretty-print CLI JSON output with 2-space indentation (also CRUXIBLE_JSON_PRETTY=1).",
+)
+@click.option(
+    "--inline",
+    "cli_inline",
+    is_flag=True,
+    default=False,
+    help=(
+        "Print heavy CLI outputs inline instead of exporting to .cruxible/inspect/ "
+        "(also CRUXIBLE_CLI_INLINE=1)."
+    ),
 )
 @click.pass_context
 def cli(
@@ -1680,6 +1700,8 @@ def cli(
     no_autostart: bool,
     env_file: str | None,
     json_compact: bool | None,
+    json_pretty: bool,
+    cli_inline: bool,
 ) -> None:
     """Cruxible — hard state for AI agents: governed, queryable, durable, with receipts."""
     env_file_source = ctx.get_parameter_source("env_file")
@@ -1807,6 +1829,8 @@ def cli(
             "principal_id": (principal_id or "").strip() or None,
             "require_server": settings.require_server,
             "json_compact": json_compact,
+            "json_pretty": json_pretty,
+            "cli_inline": cli_inline,
             "target_transport_source": transport_source,
             "target_instance_source": resolved.instance_source,
             "instance_transport": (

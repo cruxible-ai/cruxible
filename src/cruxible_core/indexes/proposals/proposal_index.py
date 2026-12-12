@@ -131,7 +131,28 @@ CREATE TABLE IF NOT EXISTS proposal_readmissions (
 CREATE INDEX IF NOT EXISTS proposal_readmissions_by_proposal
  ON proposal_readmissions(proposal_id);"""
 _PRE_SUBJECTS_SCHEMA_SQL = _SCHEMA
-_SCHEMA = _PRE_SUBJECTS_SCHEMA_SQL + ";" + _SUBJECTS_SCHEMA
+_PRE_PROVIDER_REFS_SCHEMA_SQL = _PRE_SUBJECTS_SCHEMA_SQL + ";" + _SUBJECTS_SCHEMA
+# Candidate-keyed open-proposal provider references and an index over incomplete
+# evaluations so bounded provider custody GC and under-lock rechecks seek only
+# matching candidate builds/locks in O(1) without enumerating unrelated open
+# proposals. A row exists only while its proposal is open (just like
+# `proposal_subjects`); `ref_kind='incomplete'` signals fail-closed inspection.
+_PROVIDER_REFS_SCHEMA = """
+CREATE INDEX IF NOT EXISTS proposals_by_incomplete_evaluation
+ ON proposals(proposal_id)
+ WHERE (evaluation_status='missing'
+        OR (evaluation_status='candidate' AND admission_path IS NULL))
+ AND withdrawal_path IS NULL;
+CREATE TABLE IF NOT EXISTS proposal_provider_refs (
+ proposal_id TEXT NOT NULL,
+ ref_kind TEXT NOT NULL CHECK(ref_kind IN ('build','lock','incomplete')),
+ ref_key TEXT NOT NULL,
+ provider_path TEXT NOT NULL,
+ PRIMARY KEY(ref_kind,ref_key,proposal_id,provider_path)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS proposal_provider_refs_by_proposal
+ ON proposal_provider_refs(proposal_id);"""
+_SCHEMA = _PRE_PROVIDER_REFS_SCHEMA_SQL + ";" + _PROVIDER_REFS_SCHEMA
 # The schema before acceptance was carried. Its rows are derived, so a working
 # file still holding it drops the table and reconstructs from evidence.
 _PRE_ACCEPTANCE_SCHEMA_SQL = (
@@ -153,6 +174,7 @@ PROPOSAL_TABLES = (
     "proposals",
     "proposal_progress",
     "proposal_subjects",
+    "proposal_provider_refs",
     "proposal_readmissions",
 )
 _TABLES_SQL = ",".join(f"'{name}'" for name in PROPOSAL_TABLES)
@@ -174,8 +196,13 @@ def _expected_schema(schema: str) -> list[tuple[Any, ...]]:
 _EXPECTED_SCHEMA = _expected_schema(_SCHEMA)
 _PRE_ACCEPTANCE_SCHEMA = _expected_schema(_PRE_ACCEPTANCE_SCHEMA_SQL)
 _PRE_SUBJECTS_SCHEMA = _expected_schema(_PRE_SUBJECTS_SCHEMA_SQL)
+_PRE_PROVIDER_REFS_SCHEMA = _expected_schema(_PRE_PROVIDER_REFS_SCHEMA_SQL)
 #: Earlier schemas of these derived rows: the writer drops and reconstructs them.
-_OLDER_SCHEMAS = (_PRE_ACCEPTANCE_SCHEMA, _PRE_SUBJECTS_SCHEMA)
+_OLDER_SCHEMAS = (
+    _PRE_ACCEPTANCE_SCHEMA,
+    _PRE_SUBJECTS_SCHEMA,
+    _PRE_PROVIDER_REFS_SCHEMA,
+)
 
 
 def _needs_recreate(schema: list[tuple[Any, ...]]) -> bool:
@@ -597,6 +624,9 @@ class ProposalIndex:
                 "INSERT OR IGNORE INTO proposal_readmissions VALUES (?,?)", (readmits, proposal_id)
             )
             connection.execute("DELETE FROM proposal_subjects WHERE proposal_id=?", (readmits,))
+            connection.execute(
+                "DELETE FROM proposal_provider_refs WHERE proposal_id=?", (readmits,)
+            )
         is_open = (
             row["evaluation_status"] == "candidate"
             and row["admission_path"] is not None
@@ -610,20 +640,61 @@ class ProposalIndex:
         )
         if not is_open:
             connection.execute("DELETE FROM proposal_subjects WHERE proposal_id=?", (proposal_id,))
+            connection.execute(
+                "DELETE FROM proposal_provider_refs WHERE proposal_id=?", (proposal_id,)
+            )
             return
-        if connection.execute(
-            "SELECT 1 FROM proposal_subjects WHERE proposal_id=? LIMIT 1", (proposal_id,)
-        ).fetchone():
-            return  # Its candidate is immutable: rows already derived stay right.
-        _insert_subject_rows(
-            connection,
-            [
-                (subject, proposal_id, predicate)
-                for subject, predicate in sorted(
-                    _claim_slots(evidence, row["candidate_digest"], row["evaluated_tree_oid"])
-                )
-            ],
+        has_subjects = (
+            connection.execute(
+                "SELECT 1 FROM proposal_subjects WHERE proposal_id=? LIMIT 1", (proposal_id,)
+            ).fetchone()
+            is not None
         )
+        has_provider_refs = (
+            connection.execute(
+                "SELECT 1 FROM proposal_provider_refs WHERE proposal_id=? LIMIT 1", (proposal_id,)
+            ).fetchone()
+            is not None
+        )
+        has_incomplete_provider_refs = (
+            has_provider_refs
+            and connection.execute(
+                "SELECT 1 FROM proposal_provider_refs "
+                "WHERE proposal_id=? AND ref_kind='incomplete' LIMIT 1",
+                (proposal_id,),
+            ).fetchone()
+            is not None
+        )
+        if has_subjects and has_provider_refs and not has_incomplete_provider_refs:
+            return  # Its candidate is immutable: rows already derived stay right.
+        candidate_digest = row["candidate_digest"]
+        tree_oid = row["evaluated_tree_oid"]
+        if not has_subjects:
+            _insert_subject_rows(
+                connection,
+                [
+                    (subject, proposal_id, predicate)
+                    for subject, predicate in sorted(
+                        _claim_slots(evidence, candidate_digest, tree_oid)
+                    )
+                ],
+            )
+        if not has_provider_refs or has_incomplete_provider_refs:
+            if has_incomplete_provider_refs:
+                connection.execute(
+                    "DELETE FROM proposal_provider_refs "
+                    "WHERE proposal_id=? AND ref_kind='incomplete'",
+                    (proposal_id,),
+                )
+            _insert_provider_ref_rows(
+                connection,
+                [
+                    (proposal_id, ref_kind, ref_key, provider_path)
+                    for ref_kind, ref_key, provider_path in sorted(
+                        _provider_ref_rows(evidence, proposal_id, candidate_digest, tree_oid)
+                    )
+                ],
+            )
 
     def _rebuild(
         self, evidence: ProposalEvidenceStore, connection: sqlite3.Connection, context: str | None
@@ -663,6 +734,7 @@ class ProposalIndex:
         )
         connection.execute("DELETE FROM proposals")
         connection.execute("DELETE FROM proposal_subjects")
+        connection.execute("DELETE FROM proposal_provider_refs")
         connection.execute("DELETE FROM proposal_readmissions")
         for pid in sorted(set(admissions) | set(evaluations) | set(withdrawals)):
             self._put(
@@ -1021,6 +1093,124 @@ def _insert_subject_rows(connection: sqlite3.Connection, rows: list[tuple[str, s
         )
 
 
+#: Rows per multi-row insert: four variables each, under SQLite's oldest 999 limit.
+_PROVIDER_REF_ROWS_PER_INSERT = 249
+
+
+def _insert_provider_ref_rows(
+    connection: sqlite3.Connection, rows: list[tuple[str, str, str, str]]
+) -> None:
+    """Put one proposal's provider-reference rows in multi-row ``VALUES`` chunks."""
+
+    for start in range(0, len(rows), _PROVIDER_REF_ROWS_PER_INSERT):
+        chunk = rows[start : start + _PROVIDER_REF_ROWS_PER_INSERT]
+        connection.execute(
+            "INSERT OR IGNORE INTO proposal_provider_refs VALUES "
+            + ",".join("(?,?,?,?)" for _ in chunk),
+            tuple(value for item in chunk for value in item),
+        )
+
+
+def _provider_ref_rows(
+    evidence: ProposalEvidenceStore,
+    proposal_id: str,
+    candidate_digest: str | None,
+    tree_oid: str | None,
+) -> set[tuple[str, str, str]]:
+    """Return ``(ref_kind, ref_key, provider_path)`` rows for one open proposal.
+
+    Derived once when a proposal opens (or on index rebuild) so bounded provider
+    custody GC and under-lock rechecks seek candidate builds and locks in O(1)
+    without enumerating unrelated open proposals. Emits ``('incomplete', ...)``
+    if a provider/line/procedure-bearing candidate cannot be inspected so GC
+    fails closed.
+    """
+
+    from cruxible_client.contracts.dependencies import dependency_pins
+    from cruxible_client.contracts.errors import CruxibleError
+    from cruxible_client.contracts.procedures.artifacts import parse_procedure
+    from cruxible_client.contracts.procedures.line_specs import parse_line_spec
+    from cruxible_client.contracts.providers import parse_provider, provider_path
+    from cruxible_core.proposals.candidate_review_summary import read_candidate_review_summary
+
+    if candidate_digest is None or tree_oid is None:
+        return {("incomplete", proposal_id, "")}
+    summary = read_candidate_review_summary(evidence.candidates, candidate_digest)
+    if (
+        summary is not None
+        and summary.member_roll
+        and not any(
+            prefix in summary.member_roll for prefix in ("providers/", "lines/", "procedures/")
+        )
+    ):
+        return set()
+    try:
+        candidate = evidence.read_candidate(candidate_digest)
+    except (ProposalIntegrityError, CruxibleError, ValueError, OSError):
+        return {("incomplete", proposal_id, "")}
+    provider_paths = tuple(
+        member.path
+        for member in candidate.members
+        if member.path.startswith("providers/") and member.disposition != "delete"
+    )
+    pinner_paths = tuple(
+        member.path
+        for member in candidate.members
+        if member.path.startswith(("lines/", "procedures/")) and member.disposition != "delete"
+    )
+    if not provider_paths and not pinner_paths:
+        return set()
+    if evidence.transport is None:
+        return {("incomplete", proposal_id, "")}
+    needed_paths = tuple(dict.fromkeys((*provider_paths, *pinner_paths)))
+    try:
+        blobs = evidence.transport.blobs_at(tree_oid, needed_paths)
+        provider_blobs: dict[str, bytes] = {}
+        for path in provider_paths:
+            raw = blobs.get(path)
+            if raw is None:
+                return {("incomplete", proposal_id, "")}
+            provider_blobs[path] = raw
+        pinned_paths: set[str] = set()
+        for path in pinner_paths:
+            raw = blobs.get(path)
+            if raw is None:
+                return {("incomplete", proposal_id, "")}
+            artifact: Any = (
+                parse_line_spec(raw, path=path)
+                if path.startswith("lines/")
+                else parse_procedure(raw, path=path)
+            )
+            if artifact.lifecycle.state != "live":
+                continue
+            for pin in dependency_pins(artifact):
+                target = pin.target.qualified
+                if target.startswith("Provider:"):
+                    pinned_paths.add(provider_path(target.removeprefix("Provider:")))
+        extra_paths = tuple(sorted(pinned_paths - set(provider_blobs)))
+        if extra_paths:
+            extra_blobs = evidence.transport.blobs_at(tree_oid, extra_paths)
+            for path in extra_paths:
+                raw = extra_blobs.get(path)
+                if raw is None:
+                    return {("incomplete", proposal_id, "")}
+                provider_blobs[path] = raw
+        refs: set[tuple[str, str, str]] = set()
+        for path, raw in provider_blobs.items():
+            provider = parse_provider(raw, path=path)
+            refs.add(("build", provider.identity.name, path))
+            runtime = getattr(provider, "runtime_artifact", None)
+            local_env = getattr(runtime, "local_env", None)
+            if local_env is not None:
+                lock_sha = str(local_env.lock_sha256)
+                if lock_sha:
+                    normalized = f"sha256:{lock_sha.removeprefix('sha256:')}"
+                    refs.add(("lock", normalized, path))
+        return refs
+    except (ProposalIntegrityError, CruxibleError, ValueError, KeyError, OSError):
+        return {("incomplete", proposal_id, "")}
+
+
 def _claim_slots(
     evidence: ProposalEvidenceStore, candidate_digest: str | None, tree_oid: str | None
 ) -> set[tuple[str, str]]:
@@ -1100,9 +1290,14 @@ def refresh_acceptance(connection: sqlite3.Connection, *, from_sequence: int) ->
         f"AND accepted_sequence IS NOT {acceptance}",
         (from_sequence, from_sequence),
     )
-    # A settled proposal is no longer pending: drop its Subject rows.
+    # A settled proposal is no longer pending: drop its Subject and provider-ref rows.
     connection.execute(
         "DELETE FROM proposal_subjects WHERE proposal_id IN "
+        "(SELECT proposal_id FROM proposals WHERE accepted_sequence>=?)",
+        (from_sequence,),
+    )
+    connection.execute(
+        "DELETE FROM proposal_provider_refs WHERE proposal_id IN "
         "(SELECT proposal_id FROM proposals WHERE accepted_sequence>=?)",
         (from_sequence,),
     )

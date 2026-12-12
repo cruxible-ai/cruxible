@@ -159,6 +159,7 @@ def test_multigen_at_isolation_head_retained_and_evicted(tmp_path: Path) -> None
             assert handle.manifest.logical_digest == _cold_digest(
                 instance, coord, tmp_path / f"cold-evicted-{idx}"
             )
+        instance.clear_ephemeral_projections()
         assert not ephemeral_dir.exists()
 
     st_after = db_path.stat()
@@ -169,6 +170,7 @@ def test_multigen_at_isolation_head_retained_and_evicted(tmp_path: Path) -> None
     )
     assert mvcc_retained_info(directory) == info_before
     assert {p.name for p in directory.glob("projection-*.json")} == manifests_before
+    instance.clear_ephemeral_projections()
     assert list(directory.glob(".stage-ephemeral-*")) == []
 
 

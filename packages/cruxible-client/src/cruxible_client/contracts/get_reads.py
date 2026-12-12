@@ -8,11 +8,18 @@ and the full accepted envelope sit behind ``detail="proof"``.
 
 from __future__ import annotations
 
-import re
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Annotated, Any, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Discriminator,
+    Field,
+    Tag,
+    model_validator,
+)
 
 from cruxible_client.contracts import AcceptedCoordinate
 from cruxible_client.contracts.blast_radius import BlastRadius
@@ -26,6 +33,30 @@ from cruxible_client.contracts.claim_types import (
 )
 from cruxible_client.contracts.claims import ClaimRetirementReason
 from cruxible_client.contracts.doc_sections import SectionPath
+from cruxible_client.contracts.get_request import (
+    GET_BATCH_MAX_REFS as GET_BATCH_MAX_REFS,
+)
+from cruxible_client.contracts.get_request import (
+    GET_BODY_DEFAULT_MAX_BYTES as GET_BODY_DEFAULT_MAX_BYTES,
+)
+from cruxible_client.contracts.get_request import (
+    GET_BODY_RANGE_MAX_BYTES as GET_BODY_RANGE_MAX_BYTES,
+)
+from cruxible_client.contracts.get_request import (
+    GET_HISTORY_DEFAULT_LIMIT as GET_HISTORY_DEFAULT_LIMIT,
+)
+from cruxible_client.contracts.get_request import (
+    GET_HISTORY_MAX_LIMIT as GET_HISTORY_MAX_LIMIT,
+)
+from cruxible_client.contracts.get_request import (
+    GET_PAGED_DETAILS as GET_PAGED_DETAILS,
+)
+from cruxible_client.contracts.get_request import ByteRange as ByteRange
+from cruxible_client.contracts.get_request import GetBatchRequest as GetBatchRequest
+from cruxible_client.contracts.get_request import GetDetail as GetDetail
+from cruxible_client.contracts.get_request import GetRefKind as GetRefKind
+from cruxible_client.contracts.get_request import GetRequest as GetRequest
+from cruxible_client.contracts.get_request import ReadSurface as ReadSurface
 from cruxible_client.contracts.operational_reads import (
     GetCaptureCard,
     GetCaptureErasure,
@@ -48,74 +79,16 @@ from cruxible_client.contracts.read_values import ClaimLine as ClaimLine
 from cruxible_client.contracts.read_values import ShownValue
 from cruxible_client.contracts.repairs import ServedRepair
 
-GetDetail = Literal[
-    "summary",
-    "evidence",
-    "why",
-    "history",
-    "incoming",
-    "dependents",
-    "pairs",
-    "runs",
-    "backlinks",
-    "notes",
-    "proof",
-    "body",
-]
-GetRefKind = Literal[
-    "file",
-    "claim",
-    "subject",
-    "claim_type",
-    "document",
-    "procedure",
-    "query",
-    "capture_contract",
-    "trigger",
-    "subject_kind",
-    "proposal",
-    "line",
-    "capture",
-    "resolution_contract",
-    "mandate",
-    "procedure_run",
-    "principal",
-    "approval_policy",
-    "procedure_runtime_policy",
-    "provider",
-    "contract",
-    "capability",
-    "runbook",
-    "source",
-    "note",
-]
 # Verdict problems a row or card carries; derived from the verdict machinery,
 # never re-adjudicated here.
 ReadFlag = Literal["stale", "contested", "contradicted", "uncovered", "unsure_hold"]
-# Which surface ``next`` suggestions are rendered for.
-ReadSurface = Literal["mcp", "cli", "sdk"]
 # Has a cited workspace section moved since it was cited? ``unchanged`` and a
 # workspace ``changed_since_cited`` come only from an adapter beside the files.
 SectionDrift = Literal["changed_since_cited", "unchanged", "unknown"]
 
-#: A Document body larger than this is never returned whole; pass a byte range.
-GET_BODY_DEFAULT_MAX_BYTES = 64 * 1024
-#: The widest byte range one ``get(detail="body")`` returns.
-GET_BODY_RANGE_MAX_BYTES = 256 * 1024
-#: Rows per paged ``get`` detail (``history``: revisions or a Subject's field
-#: events; ``incoming``: the Claims pointing at a Subject; ``pairs``: the pairs
-#: a Subject is an end of; ``runs``: a Line's runs), by default and at most.
-GET_HISTORY_DEFAULT_LIMIT = 20
-GET_HISTORY_MAX_LIMIT = 200
-#: The ``get`` details that page with ``limit`` and ``cursor``.
-GET_PAGED_DETAILS: tuple[str, ...] = (
-    "history",
-    "incoming",
-    "pairs",
-    "runs",
-    "backlinks",
-    "notes",
-)
+#: Maximum Captures and per-Capture fields/claims returned by ``get <subject> --detail evidence``.
+GET_SUBJECT_EVIDENCE_MAX_CAPTURES = 64
+GET_SUBJECT_EVIDENCE_MAX_FIELDS_PER_CAPTURE = 64
 #: The pairs a Subject card lists per pair kind and key part; ``detail="pairs"``
 #: pages them all.
 GET_CARD_PAIRS = 5
@@ -124,15 +97,13 @@ GET_CARD_PAIRS = 5
 #: how many there are and names the read that shows them all.
 GET_CARD_LINKS = 5
 
-# A git oid or a prefix of one; the read resolves it (at least 12 hex, unique).
-_GIT_OID = r"^[0-9a-f]{1,64}$"
-
 # Which details apply to which kind of reference.
 GET_DETAILS_BY_KIND: dict[str, tuple[str, ...]] = {
     "file": ("history", "body"),
     "claim": ("summary", "evidence", "why", "history", "dependents", "proof"),
     "subject": (
         "summary",
+        "evidence",
         "why",
         "history",
         "incoming",
@@ -154,7 +125,7 @@ GET_DETAILS_BY_KIND: dict[str, tuple[str, ...]] = {
     "capture": ("summary", "proof"),
     "resolution_contract": ("summary", "history", "proof"),
     "mandate": ("summary", "history", "proof"),
-    "procedure_run": ("summary", "proof"),
+    "procedure_run": ("summary", "evidence", "proof"),
     "principal": ("summary", "proof"),
     "approval_policy": ("summary", "history", "proof"),
     "procedure_runtime_policy": ("summary", "history", "proof"),
@@ -173,94 +144,6 @@ class _StrictGetModel(BaseModel):
 
 def _omit_none(value: object) -> bool:
     return value is None
-
-
-class ByteRange(_StrictGetModel):
-    """A half-open byte range ``[start, end)`` of a Document body."""
-
-    start: int = Field(ge=0, description="First byte, zero-based.")
-    end: int = Field(gt=0, description="One past the last byte.")
-
-    @model_validator(mode="after")
-    def _ordered(self) -> ByteRange:
-        if self.end <= self.start:
-            raise ValueError("range end must be greater than start (for example 0:4096)")
-        if self.end - self.start > GET_BODY_RANGE_MAX_BYTES:
-            raise ValueError(
-                f"range spans more than {GET_BODY_RANGE_MAX_BYTES} bytes; "
-                f"read it in slices (for example 0:{GET_BODY_RANGE_MAX_BYTES})"
-            )
-        return self
-
-    @classmethod
-    def parse(cls, value: str) -> ByteRange:
-        """Read the CLI spelling ``start:end``."""
-
-        start, separator, end = value.partition(":")
-        if not separator or not start.isdigit() or not end.isdigit():
-            raise ValueError("range must be start:end in bytes (for example 0:4096)")
-        return cls(start=int(start), end=int(end))
-
-
-class GetRequest(_StrictGetModel):
-    tag: Literal["playbill-get-request-v1"] = "playbill-get-request-v1"
-    ref: str = Field(min_length=1, max_length=512)
-    detail: GetDetail = "summary"
-    range: ByteRange | None = None
-    at: AcceptedCoordinate | str | None = None
-    evaluation_time: datetime | None = None
-    surface: ReadSurface = "mcp"
-    # ``detail="history"``, ``"incoming"``, ``"pairs"``, ``"runs"`` and ``"backlinks"`` page:
-    # rows per page (default 20) and the opaque ``next_cursor`` of the page before.
-    limit: int | None = Field(default=None, ge=1, le=GET_HISTORY_MAX_LIMIT)
-    cursor: str | None = Field(default=None, min_length=1)
-    # ``detail="history"`` on a Subject: only this field's events.
-    field: str | None = Field(default=None, min_length=1, max_length=512)
-    # Also answer the full four-digest accepted coordinate, which only
-    # ``detail="proof"`` carries otherwise (the SDK pins reads with it).
-    full_coordinate: bool = False
-    # Keep full 32-hex Claim IDs in the answer instead of 12-hex short handles.
-    full_ids: bool = Field(default=False, exclude_if=lambda value: not value)
-
-    @field_validator("detail", mode="before")
-    @classmethod
-    def _normalize_detail(cls, value: object) -> object:
-        if value in {"proof-full", "proof_full", "full"}:
-            return "proof"
-        return value
-
-    @field_validator("at")
-    @classmethod
-    def _at(cls, value: AcceptedCoordinate | str | None) -> AcceptedCoordinate | str | None:
-        if isinstance(value, str) and not re.fullmatch(_GIT_OID, value):
-            raise ValueError(
-                "at must be an accepted coordinate, a lowercase hex git oid (a unique "
-                "prefix of at least 12 characters), or a generation number (for example 42; "
-                "an all-digit value of 11 or fewer characters is always a generation)"
-            )
-        return value
-
-    @field_validator("evaluation_time")
-    @classmethod
-    def _aware(cls, value: datetime | None) -> datetime | None:
-        if value is not None and value.utcoffset() is None:
-            raise ValueError("evaluation_time must be timezone-aware (for example ...Z)")
-        return value
-
-    @model_validator(mode="after")
-    def _range_only_for_body(self) -> GetRequest:
-        if self.range is not None and self.detail != "body":
-            raise ValueError('range applies only to detail="body"')
-        if (
-            self.limit is not None or self.cursor is not None
-        ) and self.detail not in GET_PAGED_DETAILS:
-            raise ValueError(
-                'limit and cursor page detail="history", "incoming", "pairs", "runs", "notes" or '
-                '"backlinks" only'
-            )
-        if self.field is not None and self.detail != "history":
-            raise ValueError('field narrows detail="history" on a Subject only')
-        return self
 
 
 class GetCoordinate(_StrictGetModel):
@@ -487,6 +370,8 @@ class GetSubjectCard(_StrictGetModel):
     cited: tuple[GetCitedSection, ...] = Field(default=(), exclude_if=lambda value: not value)
     #: How many distinct sections they cite, only when the card lists fewer.
     cited_total: int | None = Field(default=None, ge=0, exclude_if=_omit_none)
+    #: Local floor card path when exported (``current/<kind>/<id>.yaml``).
+    floor_path: str | None = Field(default=None, exclude_if=_omit_none)
     next: tuple[str, ...] = ()
 
 
@@ -559,6 +444,8 @@ class GetClaimTypeCard(_StrictGetModel):
     guidance: tuple[GetGuidance, ...] = Field(default=(), exclude_if=lambda value: not value)
     # How many Documents guide it, only when the card lists fewer.
     guidance_total: int | None = Field(default=None, ge=0, exclude_if=_omit_none)
+    #: Local floor path when exported (kind card or claim-types INDEX).
+    floor_path: str | None = Field(default=None, exclude_if=_omit_none)
     next: tuple[str, ...] = ()
 
 
@@ -621,6 +508,13 @@ class GetProcedureCard(_StrictGetModel):
     guidance: tuple[GetGuidance, ...] = Field(default=(), exclude_if=lambda value: not value)
     #: How many Documents guide it, only when the card lists fewer.
     guidance_total: int | None = Field(default=None, ge=0, exclude_if=_omit_none)
+    #: Summary graph counts (the full authored spec lives in ``detail="proof"``
+    #: and the flat floor card at ``floor_path``).
+    node_count: int | None = Field(default=None, ge=0, exclude_if=_omit_none)
+    outputs_count: int | None = Field(default=None, ge=0, exclude_if=_omit_none)
+    output_kinds: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
+    #: Local floor card path when exported (``ontology/procedures/<name>.yaml``).
+    floor_path: str | None = Field(default=None, exclude_if=_omit_none)
     next: tuple[str, ...] = ()
 
 
@@ -635,6 +529,7 @@ class GetQueryCard(_StrictGetModel):
     definition: QuerySpecInput | QueryDefinition | None = Field(default=None, exclude_if=_omit_none)
     description: str | None = Field(default=None, exclude_if=_omit_none)
     params: tuple[GetQueryParameter, ...] = ()
+    floor_path: str | None = Field(default=None, exclude_if=_omit_none)
     next: tuple[str, ...] = ()
 
 
@@ -644,6 +539,7 @@ class GetCaptureContractCard(_StrictGetModel):
     lifecycle: str
     captures: dict[str, Any]
     admitted_by: tuple[str, ...]
+    floor_path: str | None = Field(default=None, exclude_if=_omit_none)
     next: tuple[str, ...] = ()
 
 
@@ -693,6 +589,8 @@ class GetSubjectKindCard(_StrictGetModel):
     live_subjects: int
     #: The installed kit that owns the SubjectKind; absent when no kit owns it.
     kit: str | None = Field(default=None, exclude_if=_omit_none)
+    #: Local floor card path when exported (``ontology/kinds/<kind>.yaml``).
+    floor_path: str | None = Field(default=None, exclude_if=_omit_none)
     next: tuple[str, ...] = ()
 
     @model_validator(mode="after")
@@ -1005,6 +903,147 @@ class GetEvidence(_StrictGetModel):
     rationale: str | None = Field(default=None, exclude_if=_omit_none)
 
 
+class GetRunSourceCapture(_StrictGetModel):
+    """One Capture consumed by a ProcedureRun, without expanding the full proof envelope."""
+
+    capture: str = Field(
+        description="Capture handle (CAP-<12 hex>) or full sha256 digest when full_ids=True."
+    )
+    digest: str = Field(description="Full sha256:<64 hex> Capture digest.")
+    contract: str | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="CaptureContract identity; omitted when withheld or unavailable.",
+    )
+    grade: Literal["observed", "derived"] | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Epistemic grade of the CaptureContract; omitted when withheld or unavailable.",
+    )
+    source: str | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Logical source identity; omitted when withheld or unavailable.",
+    )
+    observed_at: datetime | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="When the Capture was observed; omitted when withheld or unavailable.",
+    )
+    byte_length: int | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Committed byte length; omitted when withheld or unavailable.",
+    )
+    path: str | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Relative workspace or source path when recorded; omitted when withheld.",
+    )
+    fields: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=lambda value: not value,
+        description="Node/field associations recorded by source_capture_association_groups.",
+    )
+    withheld: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="True when C14 BodyRestricted withheld this Capture's metadata and body.",
+    )
+
+
+class GetRunEvidence(_StrictGetModel):
+    """Consumed source Captures for one ProcedureRun (``detail="evidence"``)."""
+
+    kind: Literal["procedure_run"] = "procedure_run"
+    run: str
+    procedure: str
+    captures: tuple[GetRunSourceCapture, ...]
+    withheld: BodyRestricted | None = Field(default=None, exclude_if=_omit_none)
+
+
+class GetSubjectCaptureEvidence(_StrictGetModel):
+    """One Capture cited by live Claims on a Subject, grouped with the fields it backs."""
+
+    capture: str = Field(
+        description="Capture handle (CAP-<12 hex>) or full sha256 digest when full_ids=True."
+    )
+    digest: str = Field(description="Full sha256:<64 hex> Capture digest.")
+    origin: Literal["independent", "self_source", "legacy"] | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Citation origin across live Claims on this Subject; omitted when withheld.",
+    )
+    contract: str | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="CaptureContract identity; omitted when withheld or unavailable.",
+    )
+    source: str | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Logical source identity; omitted when withheld or unavailable.",
+    )
+    observed_at: datetime | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="When the Capture was observed; omitted when withheld or unavailable.",
+    )
+    byte_length: int | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Committed byte length; omitted when withheld or unavailable.",
+    )
+    path: str | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Relative workspace or source path when recorded; omitted when withheld.",
+    )
+    fields: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=lambda value: not value,
+        description="Short field names on this Subject whose live Claims cite this Capture.",
+    )
+    claims: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=lambda value: not value,
+        description="Live Claim handles on this Subject citing this Capture.",
+    )
+    withheld: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="True when C14 BodyRestricted withheld this Capture's metadata and body.",
+    )
+
+
+class GetSubjectEvidence(_StrictGetModel):
+    """Capture-grouped bounded evidence across a Subject's live Claims (``detail="evidence"``)."""
+
+    kind: Literal["subject"] = "subject"
+    subject: str
+    captures: tuple[GetSubjectCaptureEvidence, ...] = ()
+    captures_total: int = Field(default=0, ge=0)
+    claims_total: int = Field(default=0, ge=0)
+    truncated: bool = Field(default=False, exclude_if=lambda value: not value)
+    withheld: BodyRestricted | None = Field(default=None, exclude_if=_omit_none)
+
+
+def _evidence_discriminator(value: object) -> str:
+    if isinstance(value, Mapping):
+        kind = value.get("kind")
+        return kind if isinstance(kind, str) else "claim"
+    kind = getattr(value, "kind", None)
+    return kind if isinstance(kind, str) else "claim"
+
+
+GetEvidenceAny = Annotated[
+    Annotated[GetEvidence, Tag("claim")]
+    | Annotated[GetRunEvidence, Tag("procedure_run")]
+    | Annotated[GetSubjectEvidence, Tag("subject")],
+    Discriminator(_evidence_discriminator),
+]
+
+
 #: A change-set reason longer than this is cut, as a summary value is; the
 #: proposal card (``get <proposal>``) reads its whole rationale.
 GET_REASON_MAX_CHARS = 500
@@ -1242,7 +1281,7 @@ class GetResult(_StrictGetModel):
     kind: GetRefKind
     detail: GetDetail
     card: GetCard | None = Field(default=None, exclude_if=_omit_none)
-    evidence: GetEvidence | None = Field(default=None, exclude_if=_omit_none)
+    evidence: GetEvidenceAny | None = Field(default=None, exclude_if=_omit_none)
     history: GetHistoryAny | None = Field(default=None, exclude_if=_omit_none)
     incoming: GetIncoming | None = Field(default=None, exclude_if=_omit_none)
     dependents: BlastRadius | None = Field(default=None, exclude_if=_omit_none)
@@ -1272,43 +1311,6 @@ class GetResult(_StrictGetModel):
     evaluation_time: datetime
 
 
-#: The most references one internal batch read resolves.
-GET_BATCH_MAX_REFS = 64
-
-
-class GetBatchRequest(_StrictGetModel):
-    """Several references read at one coordinate and one detail: an SDK-internal route.
-
-    Agents call ``get`` once per reference; the SDK reads a whole vocabulary
-    (every ClaimType envelope, for ``world()``) in a few round trips with this,
-    and resolves individual World Subjects without population-wide suggestions.
-    Every result answers the coordinate the first one resolved.
-    """
-
-    tag: Literal["playbill-get-batch-request-v1"] = "playbill-get-batch-request-v1"
-    refs: tuple[str, ...] = Field(min_length=1, max_length=GET_BATCH_MAX_REFS)
-    detail: Literal["summary", "proof"] = "proof"
-    at: AcceptedCoordinate | str | None = None
-    evaluation_time: datetime | None = None
-    surface: ReadSurface = "sdk"
-    subject_suggestions: bool = Field(
-        default=True,
-        description=(
-            "SDK-internal: suggest nearest Subject names when resolution fails. "
-            "World sets false to bound absent Subject lookups to the identity "
-            "indexes. Other kinds retain their ordinary suggestions."
-        ),
-    )
-    allow_missing: bool = Field(
-        default=False,
-        description=(
-            "SDK-internal: when true, refs that fail resolution with "
-            "cruxible.get.ref_not_found are returned in `missing` instead of "
-            "failing the batch with HTTP 404."
-        ),
-    )
-
-
 class GetBatchResult(_StrictGetModel):
     tag: Literal["playbill-get-batch-result-v1"] = "playbill-get-batch-result-v1"
     coordinate: AcceptedCoordinate
@@ -1325,6 +1327,8 @@ __all__ = [
     "GET_BATCH_MAX_REFS",
     "GET_BODY_DEFAULT_MAX_BYTES",
     "GET_BODY_RANGE_MAX_BYTES",
+    "GET_SUBJECT_EVIDENCE_MAX_CAPTURES",
+    "GET_SUBJECT_EVIDENCE_MAX_FIELDS_PER_CAPTURE",
     "GET_REASON_MAX_CHARS",
     "GET_DETAILS_BY_KIND",
     "GetCapabilityCard",
@@ -1366,6 +1370,11 @@ __all__ = [
     "GetDocumentCard",
     "GetDocumentLink",
     "GetEvidence",
+    "GetEvidenceAny",
+    "GetRunEvidence",
+    "GetRunSourceCapture",
+    "GetSubjectCaptureEvidence",
+    "GetSubjectEvidence",
     "GetFieldChanged",
     "GetFieldEvent",
     "GetFieldRebound",

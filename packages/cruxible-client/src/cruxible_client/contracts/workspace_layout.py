@@ -23,8 +23,12 @@ from cruxible_client.contracts.errors import CruxibleError
 #: The workspace directory: client custody, sources, manifests and the floor.
 WORKSPACE_DIRECTORY = ".cruxible"
 FLOOR_PATH = ".cruxible/floor"
+#: Client-side on-demand inspection exports (decoded captures, proof JSON, etc.).
+INSPECT_PATH = ".cruxible/inspect"
 #: The generated typed schema module: plain Subject classes beside the floor.
 SCHEMA_PATH = ".cruxible/schema.py"
+#: Companion TypedDict module (*Patch and *Row) re-exported by .cruxible/schema.py.
+SCHEMA_TYPES_PATH = ".cruxible/schema_types.py"
 #: Legacy alias retained for consumers migrating from .cruxible/world.pyi.
 WORLD_STUB_PATH = SCHEMA_PATH
 #: The vocabulary file: kinds and fields as one YAML input, committed beside
@@ -161,10 +165,42 @@ def workspace_path(root: Path, *parts: str) -> Path:
     return ensure_workspace_directory(root) / WORKSPACE_DIRECTORY / Path(*parts)
 
 
+class FileCatalogRenameRequired(WorkspaceError):
+    """An unreleased catalog filename must be renamed before using this workspace."""
+
+    error_code = "cruxible.files.catalog_rename_required"
+
+    def __init__(self, paths: tuple[Path, ...]) -> None:
+        self.paths = paths
+        self.renames = tuple(
+            (path, path.with_name(path.name.replace("sources", "files", 1))) for path in paths
+        )
+        repair = "; ".join(f"rename {old} to {new}" for old, new in self.renames)
+        super().__init__(f"{self.error_code}: repair: {repair}; then retry")
+
+
+def refuse_legacy_file_catalogs(workspace: Path) -> None:
+    """Check four fixed paths, without reading or accepting an old catalog."""
+
+    directory = workspace / WORKSPACE_DIRECTORY
+    paths = tuple(
+        root / name
+        for root in (directory, workspace)
+        for name in ("sources.yaml", "sources.local.yaml")
+        if (root / name).exists()
+    )
+    if paths:
+        workspace_path(workspace)
+        raise FileCatalogRenameRequired(paths)
+
+
 __all__ = [
     "FLOOR_PATH",
+    "FileCatalogRenameRequired",
+    "INSPECT_PATH",
     "LEGACY_INSTANCE_FILES",
     "SCHEMA_PATH",
+    "SCHEMA_TYPES_PATH",
     "STATE_ROOT_ENV",
     "VOCABULARY_FILE_PATH",
     "WORKSPACE_DIRECTORY",
@@ -173,6 +209,7 @@ __all__ = [
     "WorkspaceError",
     "daemon_state_root",
     "ensure_workspace_directory",
+    "refuse_legacy_file_catalogs",
     "same_directory",
     "workspace_directory_conflict",
     "workspace_path",

@@ -77,23 +77,21 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "signs only. Pass the reviewed candidate_digest to bind it to what you read."
     ),
     "cruxible_proposal_activate": (
-        "Use when an admitted candidate's approvals are in but nothing activated it: a "
-        "held approval, or one that needs no approval."
+        "Activate an admitted candidate once all required approvals are in, even if none "
+        "are required."
     ),
     "cruxible_orient": (
-        "Use first, to see what an instance holds: each Subject kind with its count and "
-        "predicates (type, enum members, accepted evidence), artifact counts, named queries, "
-        "Claims by status, whether you can author, what needs attention, and runnable next "
-        "calls. Pass kind for one kind in full with sample Subject IDs, or section to page "
-        "one family."
+        "Use first for Subject counts by kind, predicates (type, enum members, accepted "
+        "evidence), artifact counts, named queries, Claims by status, authoring access, "
+        "issues and runnable next calls. Pass kind for full details and sample Subject IDs "
+        "or section to page one family."
     ),
     "cruxible_whoami": (
-        "Which instance this server acts on, who you are there, and whether you can "
-        "author (and the repair when not)."
+        "Show the active instance, your identity, authoring access and any needed repair."
     ),
     "cruxible_proposal_list": (
-        "Find open proposals or inspect terminal outcomes, one page at a time (default "
-        "limit 50); when truncated, pass next_cursor back as cursor."
+        "List open proposals or terminal outcomes (default limit 50). Pass next_cursor "
+        "as cursor to continue."
     ),
     "cruxible_proposal_readmit": (
         "Use when a stale proposal should be re-admitted against the current coordinate."
@@ -178,8 +176,7 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "Use when you need a complete binding check of an existing authoring intent."
     ),
     "cruxible_next": (
-        "What to work on next: ranked repair work, conflicts, and stale "
-        "evidence, each with its exact next operation."
+        "Rank repairs, conflicts and stale evidence with the exact next operation for each."
     ),
     "cruxible_authoring_submit": (
         "Use when an authoring intent has passed preflight and should become one candidate."

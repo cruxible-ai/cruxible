@@ -48,8 +48,8 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 #: The module name the generated schema is imported as (``from schema import ...``).
 WORLD_STUB_MODULE = "schema"
-#: v3 writes runnable ``schema.py`` containing plain typed ``Subject`` classes.
-STUB_CACHE_FORMAT = "cruxible-schema-stub-cache-v3"
+#: v4 writes runnable ``schema.py`` + companion ``schema_types.py`` (*Patch/*Row).
+STUB_CACHE_FORMAT = "cruxible-schema-stub-cache-v4"
 
 _SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 #: Per-Claim counters the claim_types section carries; they move with every
@@ -197,6 +197,7 @@ def cached_world_stub(
 
     directory = world_stub_cache_directory(instance_id, environ)
     stub_path = directory / f"{WORLD_STUB_MODULE}.py"
+    types_path = directory / f"{WORLD_STUB_MODULE}_types.py"
     state_path = directory / "state.json"
     head = client.head(instance_id)
     git_oid = head.coordinate.git_oid
@@ -224,6 +225,11 @@ def cached_world_stub(
         )
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         _write_atomic(stub_path, rendered)
+        types_text = getattr(rendered, "types_text", None)
+        if isinstance(types_text, str):
+            _write_atomic(types_path, types_text)
+        elif types_path.exists():
+            types_path.unlink()
         digest = stub_vocabulary_digest(rendered)
         status = "rendered"
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)

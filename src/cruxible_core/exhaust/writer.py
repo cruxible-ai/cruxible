@@ -201,4 +201,49 @@ def note_proof_record(
         )
 
 
-__all__ = ["ProcedureExhaustWriter", "note_invocation_start", "note_proof_record"]
+def note_proof_records(
+    journal: Any,
+    items: tuple[tuple[StoredProcedureJournalRecordV1, object], ...]
+    | list[tuple[StoredProcedureJournalRecordV1, object]],
+) -> None:
+    """Record locators for a batch of just-appended proof records in one transaction."""
+
+    if not items:
+        return
+    index = getattr(journal, "index", None)
+    if index is None:
+        return
+    batch_fn = getattr(index, "note_proof_locators_batch", None)
+    if callable(batch_fn):
+        stream = items[0][0].record.stream
+        try:
+            batch_fn(
+                stream,
+                items=[
+                    (
+                        stored.record.partition_id,
+                        stored.record.sequence,
+                        proof_locators(stored.record.event_kind, payload),
+                    )
+                    for stored, payload in items
+                ],
+            )
+            return
+        except Exception as exc:  # noqa: BLE001 -- the append already succeeded
+            _log.warning(
+                "proof_locator_note_failed",
+                partition_id=items[0][0].record.partition_id,
+                sequence=items[0][0].record.sequence,
+                reason=f"{type(exc).__name__}: {exc}",
+            )
+            return
+    for stored, payload in items:
+        note_proof_record(journal, stored, payload)
+
+
+__all__ = [
+    "ProcedureExhaustWriter",
+    "note_invocation_start",
+    "note_proof_record",
+    "note_proof_records",
+]

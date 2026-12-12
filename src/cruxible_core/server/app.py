@@ -159,8 +159,13 @@ def create_app() -> FastAPI:
         try:
             yield
         finally:
+            from cruxible_core.runtime.historical_projections import (
+                close_default_historical_projections,
+            )
+
             manager.consumer_runner.close()
             manager.flush_replay_checkpoints()
+            close_default_historical_projections()
 
     app_kwargs: dict[str, Any] = {
         "title": "cruxible",

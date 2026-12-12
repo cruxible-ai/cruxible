@@ -24,6 +24,12 @@ import click
 
 from cruxible_client import contracts
 from cruxible_client.contracts._read_limits import (
+    AUDIT_BUDGET_DEFAULT_MAX_BYTES,
+    AUDIT_BUDGET_DEFAULT_MAX_ROWS,
+    AUDIT_BUDGET_MAX_MAX_BYTES,
+    AUDIT_BUDGET_MAX_MAX_ROWS,
+    AUDIT_BUDGET_MIN_MAX_BYTES,
+    AUDIT_BUDGET_MIN_MAX_ROWS,
     DUPLICATES_AUDIT_DEFAULT_LIMIT,
     DUPLICATES_AUDIT_MAX_LIMIT,
     INBOX_LIST_DEFAULT_LIMIT,
@@ -155,6 +161,7 @@ from cruxible_core.cli.commands.read_commands import (
 )
 from cruxible_core.cli.context import load_cli_context
 from cruxible_core.cli.handles import echo_human, full_ids_option, full_ids_requested
+from cruxible_core.cli.inspect_export import inline_option
 from cruxible_core.cli.main import handle_errors
 from cruxible_core.cli.payloads import (
     PayloadFile,
@@ -171,14 +178,6 @@ from cruxible_core.cli.payloads import (
 )
 from cruxible_core.cli.payloads import (
     read_model as _read_model,
-)
-from cruxible_core.curation.curation_calibration import (
-    AUDIT_BUDGET_DEFAULT_MAX_BYTES,
-    AUDIT_BUDGET_DEFAULT_MAX_ROWS,
-    AUDIT_BUDGET_MAX_MAX_BYTES,
-    AUDIT_BUDGET_MAX_MAX_ROWS,
-    AUDIT_BUDGET_MIN_MAX_BYTES,
-    AUDIT_BUDGET_MIN_MAX_ROWS,
 )
 from cruxible_core.server.config import get_runtime_bearer_token, get_server_state_root
 
@@ -237,7 +236,10 @@ if TYPE_CHECKING:
     )
     from cruxible_client.authoring.sdk_types import SourceSelectionError
     from cruxible_client.authoring.selectors import WorkspaceFiles
-    from cruxible_client.authoring.signing import sign_runtime_credential_mint
+    from cruxible_client.authoring.signing import (
+        LocalEd25519ApprovalSigner,
+        sign_runtime_credential_mint,
+    )
     from cruxible_client.authoring.vocabulary_file import (
         vocabulary_apply_for,
         vocabulary_export_for,
@@ -259,6 +261,7 @@ if TYPE_CHECKING:
     )
     from cruxible_client.authoring.write_evidence import rebind_evidence
     from cruxible_client.compatibility import require_authoring_compatibility
+    from cruxible_client.contracts._root import ProposalReview
     from cruxible_client.contracts.artifacts import parse_artifact_identity
     from cruxible_client.contracts.attestations import ApprovalStatement
     from cruxible_client.contracts.authoring.models import BlockSyncResult
@@ -319,6 +322,7 @@ if TYPE_CHECKING:
         LineEvaluateResult,
     )
     from cruxible_client.contracts.line_inbox import compact_inbox_list
+    from cruxible_client.contracts.line_run import LineRunRequest
     from cruxible_client.contracts.principals import is_canonical_principal_id
     from cruxible_client.contracts.procedures.results import (
         ProcedureHaltTerminal,
@@ -326,6 +330,15 @@ if TYPE_CHECKING:
     )
     from cruxible_client.contracts.procedures.windows import TriggerEventReference
     from cruxible_client.contracts.proposal_models import canonical_proposal_ref_name
+    from cruxible_client.contracts.proposal_review_text import (
+        render_approval_summary as render_playbill_approval_summary,
+    )
+    from cruxible_client.contracts.proposal_review_text import (
+        render_proposal_review as render_playbill_proposal_review,
+    )
+    from cruxible_client.contracts.proposal_review_text import (
+        render_proposal_review_pointer as render_playbill_proposal_review_pointer,
+    )
     from cruxible_client.contracts.proposal_summary import ReviewDefinition
     from cruxible_client.contracts.provider_installation import (
         ProviderInstallRequest,
@@ -420,14 +433,6 @@ if TYPE_CHECKING:
     )
     from cruxible_core.indexes.projection import AcceptedCoordinate
     from cruxible_core.kits.base_kit import bundled_kit_reference
-    from cruxible_core.ledger.signing import LocalEd25519ApprovalSigner
-    from cruxible_core.service.procedures.procedure_runs import LineRunRequest
-    from cruxible_core.service.proposals.review import (
-        ProposalReview,
-        render_playbill_approval_summary,
-        render_playbill_proposal_review,
-        render_playbill_proposal_review_pointer,
-    )
     from cruxible_core.workspace_root import resolve_workspace_root
 
 ResultT = TypeVar("ResultT")
@@ -513,8 +518,11 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "KitScriptSpec": ("cruxible_client.contracts.kits", "KitScriptSpec"),
     "LineDispatchItem": ("cruxible_client.contracts.line_dispatch", "LineDispatchItem"),
     "LineEvaluateResult": ("cruxible_client.contracts.line_dispatch", "LineEvaluateResult"),
-    "LineRunRequest": ("cruxible_core.service.procedures.procedure_runs", "LineRunRequest"),
-    "LocalEd25519ApprovalSigner": ("cruxible_core.ledger.signing", "LocalEd25519ApprovalSigner"),
+    "LineRunRequest": ("cruxible_client.contracts.line_run", "LineRunRequest"),
+    "LocalEd25519ApprovalSigner": (
+        "cruxible_client.authoring.signing",
+        "LocalEd25519ApprovalSigner",
+    ),
     "PRINCIPAL_SETTINGS_FILE": ("cruxible_core.cli.principal_settings", "PRINCIPAL_SETTINGS_FILE"),
     "PrincipalKind": ("cruxible_client.contracts.types", "PrincipalKind"),
     "PrincipalRecord": ("cruxible_client.contracts.types", "PrincipalRecord"),
@@ -526,7 +534,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
         "cruxible_client.contracts.procedures.results",
         "ProcedureTerminalEgressChild",
     ),
-    "ProposalReview": ("cruxible_core.service.proposals.review", "ProposalReview"),
+    "ProposalReview": ("cruxible_client.contracts._root", "ProposalReview"),
     "ProviderInstallRequest": (
         "cruxible_client.contracts.provider_installation",
         "ProviderInstallRequest",
@@ -545,7 +553,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     ),
     "RepairOperation": ("cruxible_client.contracts.repairs", "RepairOperation"),
     "ResolutionContractReference": (
-        "cruxible_client.contracts.resolution_contracts",
+        "cruxible_client.contracts.resolution_contract_ref",
         "ResolutionContractReference",
     ),
     "RetireRequest": ("cruxible_client.contracts.write", "RetireRequest"),
@@ -672,16 +680,16 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "rebind_evidence": ("cruxible_client.authoring.write_evidence", "rebind_evidence"),
     "render_coverage_manifest": ("cruxible_core.coverage.render", "render_coverage_manifest"),
     "render_playbill_approval_summary": (
-        "cruxible_core.service.proposals.review",
-        "render_playbill_approval_summary",
+        "cruxible_client.contracts.proposal_review_text",
+        "render_approval_summary",
     ),
     "render_playbill_proposal_review": (
-        "cruxible_core.service.proposals.review",
-        "render_playbill_proposal_review",
+        "cruxible_client.contracts.proposal_review_text",
+        "render_proposal_review",
     ),
     "render_playbill_proposal_review_pointer": (
-        "cruxible_core.service.proposals.review",
-        "render_playbill_proposal_review_pointer",
+        "cruxible_client.contracts.proposal_review_text",
+        "render_proposal_review_pointer",
     ),
     "render_repair": ("cruxible_client.contracts.repair_spelling", "render_repair"),
     "render_review_summary": ("cruxible_client.contracts.text_display", "render_review_summary"),
@@ -4305,7 +4313,7 @@ def capture_group() -> None:
     """Read retained evidence from completed observations and Procedures, or erase a body."""
 
 
-@capture_group.command("read", cls=_AlwaysJsonCommand)
+@capture_group.command("read")
 @click.argument("capture_digest")
 @click.option(
     "--max-bytes",
@@ -4314,16 +4322,51 @@ def capture_group() -> None:
     show_default=True,
     help="The most body bytes returned.",
 )
+@click.option(
+    "--metadata-only",
+    "metadata_only",
+    is_flag=True,
+    default=False,
+    help="Return envelope and verification metadata without body bytes.",
+)
+@click.option(
+    "--inline",
+    "output_inline",
+    is_flag=True,
+    default=False,
+    help="Print full base64/material JSON inline instead of decoding into .cruxible/inspect/.",
+)
+@click.option(
+    "--json",
+    "output_json",
+    is_flag=True,
+    default=False,
+    help="Emit JSON output (default for `capture read`; accepted as a no-op).",
+)
 @handle_errors
-def read_capture(capture_digest: str, max_bytes: int) -> None:
-    """Verify and read one retained Capture: its envelope and body, as JSON.
+def read_capture(
+    capture_digest: str,
+    max_bytes: int,
+    metadata_only: bool,
+    output_inline: bool,
+    output_json: bool,
+) -> None:
+    """Verify and read one retained Capture: its envelope and decoded body.
 
-    CAPTURE_DIGEST is the Capture's digest. The body is base64 (`body`), at most
-    --max-bytes of it; reading it needs body-read permission. An erased or
-    unavailable body answers `unavailable` with its reason.
+    CAPTURE_DIGEST is the Capture's digest or CAP-<12+ hex> handle. When a workspace is
+    present, verified bodies decode to `.cruxible/inspect/captures/CAP-...` alongside a
+    `.meta.json` sidecar and stdout prints a compact JSON receipt. Pass `--inline` to
+    stream the full JSON payload to stdout, or `--metadata-only` to omit body bytes.
     """
 
+    del output_json  # always emits JSON
     from cruxible_client.contracts.capture_reads import CaptureReadRequest
+    from cruxible_core.cli.inspect_export import (
+        capture_metadata_only,
+        export_capture_read,
+        inline_output_enabled,
+        inspect_workspace_root,
+    )
 
     result = _server_call(
         lambda client, instance_id: client.read_capture(
@@ -4331,7 +4374,28 @@ def read_capture(capture_digest: str, max_bytes: int) -> None:
         ),
         command_name="cruxible capture read",
     )
-    _emit_json(result.model_dump(mode="json"))
+    if metadata_only:
+        _emit_json(capture_metadata_only(result), inline=True)
+        return
+    if not inline_output_enabled(flag=output_inline):
+        workspace = inspect_workspace_root()
+        if workspace is not None:
+            try:
+                receipt = export_capture_read(result, workspace=workspace)
+            except OSError as exc:
+                raise click.ClickException(
+                    f"refusing to write inspect export under .cruxible/inspect/: {exc}"
+                ) from exc
+            if receipt is not None:
+                _emit_json(receipt, inline=True)
+                return
+    _emit_json(
+        result.model_dump(mode="json"),
+        category="captures",
+        slug="CAP-" + result.capture_digest.removeprefix("sha256:")[:12],
+        inline=output_inline,
+        allow_export=True,
+    )
 
 
 @capture_group.command("erase")
@@ -10944,10 +11008,11 @@ _FAILED_RUN_STATUSES = frozenset(
 )
 
 
-def _exit_for_run(result: contracts.ProcedureRunState) -> None:
+def _exit_for_run(result: contracts.ProcedureRunState | Mapping[str, Any]) -> None:
     """Exit 1 when the run refused or failed; succeeded, halted and running exit 0."""
 
-    if result.status in _FAILED_RUN_STATUSES:
+    status = result.get("status") if isinstance(result, Mapping) else result.status
+    if status in _FAILED_RUN_STATUSES:
         raise SystemExit(1)
 
 
@@ -11493,9 +11558,16 @@ def _echo_inbox_disposition(result: Any) -> None:
 
 @inbox_group.command("get")
 @click.argument("item_id")
+@click.option(
+    "--inline",
+    "output_inline",
+    is_flag=True,
+    default=False,
+    help="Print full JSON inline instead of exporting payloads > 8 KiB to .cruxible/inspect/.",
+)
 @json_option
 @handle_errors
-def inbox_get(item_id: str, output_json: bool) -> None:
+def inbox_get(item_id: str, output_inline: bool, output_json: bool) -> None:
     """Read one item whole: envelope, payload as posted, and its latest dispositions."""
 
     result = _server_call(
@@ -11503,7 +11575,13 @@ def inbox_get(item_id: str, output_json: bool) -> None:
         command_name="cruxible inbox get",
     )
     if output_json:
-        _emit_json(result.model_dump(mode="json"))
+        _emit_json(
+            result.model_dump(mode="json"),
+            category="inbox",
+            slug=result.item.item_id[:16],
+            inline=output_inline,
+            allow_export=True,
+        )
         return
     from cruxible_client.contracts.text_display import inbox_item_lines
 
@@ -12412,6 +12490,7 @@ def dispatch_line(
         "With --json, emit the full raw ProcedureRunState receipt instead of the compact summary."
     ),
 )
+@inline_option
 @json_option
 @handle_errors
 def run_line(
@@ -12448,28 +12527,62 @@ def run_line(
             "parameters": None if parameters_file is None else _read_mapping(parameters_file),
         }
     )
-    result = _server_call(
-        lambda client, instance_id: client.run_line(
-            instance_id,
-            line,
-            occurrence_id=request.occurrence_id,
-            resolution_contract=resolution_contract,
-            event=event,
-            repeat=repeat,
-            evaluation_time=(
-                None if request.evaluation_time is None else request.evaluation_time.isoformat()
+
+    def _call_run_line(client: Any, instance_id: str) -> tuple[Any, bool]:
+        eval_time = None if request.evaluation_time is None else request.evaluation_time.isoformat()
+        if (
+            output_json
+            and type(client).__name__ == "CruxibleClient"
+            and hasattr(client, "_run_line_raw_json")
+        ):
+            return (
+                client._run_line_raw_json(
+                    instance_id,
+                    line,
+                    occurrence_id=request.occurrence_id,
+                    resolution_contract=resolution_contract,
+                    event=event,
+                    repeat=repeat,
+                    evaluation_time=eval_time,
+                    parameters=request.parameters,
+                    compact=not output_full,
+                ),
+                True,
+            )
+        return (
+            client.run_line(
+                instance_id,
+                line,
+                occurrence_id=request.occurrence_id,
+                resolution_contract=resolution_contract,
+                event=event,
+                repeat=repeat,
+                evaluation_time=eval_time,
+                parameters=request.parameters,
+                compact=not output_full,
             ),
-            **({"parameters": request.parameters} if request.parameters is not None else {}),
-        ),
+            False,
+        )
+
+    result, is_raw_json = _server_call(
+        _call_run_line,
         command_name="cruxible line run",
     )
     if output_json:
+        run_id = result.get("run_id") if is_raw_json else result.run_id
         if output_full:
-            _emit_json(result.model_dump(mode="json"))
+            _emit_json(
+                result if is_raw_json else result.model_dump(mode="json"),
+                category="runs",
+                slug=f"{run_id or line}.full",
+                allow_export=True,
+            )
         else:
-            from cruxible_client.contracts.primitives import compact_json
-
-            click.echo(compact_json(_compact_line_run_payload(result), default=str))
+            _emit_json(
+                _compact_line_run_payload(result),
+                category="runs",
+                slug=f"{run_id or line}.summary",
+            )
         _exit_for_run(result)
         return
     _echo_run_outcome(result, result.run_id or line)
@@ -12477,10 +12590,92 @@ def run_line(
     _exit_for_run(result)
 
 
-def _compact_line_run_payload(result: contracts.ProcedureRunState) -> dict[str, Any]:
+def _compact_line_run_payload(
+    result: contracts.ProcedureRunState | Mapping[str, Any],
+) -> dict[str, Any]:
     """Compact summary JSON for ``cruxible line run --json``; ``--full`` prints the raw receipt."""
 
     from collections import Counter
+
+    if isinstance(result, Mapping):
+        proc_id = result.get("procedure_identity")
+        procedure = (
+            f"{proc_id.get('kind')}:{proc_id.get('name')}"
+            if isinstance(proc_id, Mapping) and proc_id.get("kind") and proc_id.get("name")
+            else str(proc_id)
+        )
+        bound = result.get("bound_coordinate")
+        git_oid = str(bound.get("git_oid", "")) if isinstance(bound, Mapping) else ""
+        payload: dict[str, Any] = {
+            "status": result.get("status"),
+            "procedure": procedure,
+            "coordinate": git_oid[:12],
+            "evaluation_time": result.get("evaluation_time"),
+        }
+        run_id = result.get("run_id")
+        if run_id is not None:
+            payload["run_id"] = run_id
+        if result.get("receipt_digest") is not None:
+            payload["receipt_digest"] = result["receipt_digest"]
+        for key in ("counts", "gate_outcome", "completeness", "terminal", "withheld"):
+            if result.get(key) is not None:
+                payload[key] = result[key]
+        if result.get("outcomes_count"):
+            payload["outcomes_count"] = result["outcomes_count"]
+            if result.get("outcomes_by_kind"):
+                payload["outcomes_by_kind"] = dict(sorted(result["outcomes_by_kind"].items()))
+        elif result.get("outcomes"):
+            outcomes = result["outcomes"]
+            counts = Counter(str(item.get("event_kind", "unknown")) for item in outcomes)
+            payload["outcomes_count"] = len(outcomes)
+            payload["outcomes_by_kind"] = dict(sorted(counts.items()))
+        if result.get("findings_count"):
+            payload["findings_count"] = result["findings_count"]
+        if result.get("terminal_egress_summary"):
+            payload["terminal_egress"] = list(result["terminal_egress_summary"])
+        elif result.get("terminal_egress"):
+            from cruxible_client.contracts.operational_reads import summarize_terminal_egress
+            from cruxible_client.contracts.procedures.results import ProcedureTerminalEgress
+
+            payload["terminal_egress"] = [
+                summarize_terminal_egress(ProcedureTerminalEgress.model_validate(item)).model_dump(
+                    mode="json"
+                )
+                for item in result["terminal_egress"]
+            ]
+        if result.get("result") is not None:
+            if result.get("result_truncated"):
+                payload["result"] = result["result"]
+                payload["result_truncated"] = True
+            else:
+                val = result["result"]
+                if isinstance(val, str) and len(val) <= 500:
+                    payload["result"] = val
+                elif (
+                    not isinstance(val, str)
+                    and len(
+                        json.dumps(
+                            val,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            default=str,
+                        )
+                    )
+                    <= 500
+                ):
+                    payload["result"] = val
+                else:
+                    from cruxible_client.contracts.operational_reads import trim_run_result_preview
+
+                    preview, truncated = trim_run_result_preview(val)
+                    payload["result"] = preview
+                    if truncated:
+                        payload["result_truncated"] = True
+        if result.get("next_operation"):
+            payload["next_operation"] = result["next_operation"]
+        if run_id is not None:
+            payload["inspect"] = f"cruxible get ProcedureRun:{run_id}"
+        return payload
 
     from cruxible_client.contracts.operational_reads import (
         summarize_terminal_egress,
@@ -12493,7 +12688,7 @@ def _compact_line_run_payload(result: contracts.ProcedureRunState) -> dict[str, 
         if isinstance(proc_id, Mapping) and proc_id.get("kind") and proc_id.get("name")
         else str(proc_id)
     )
-    payload: dict[str, Any] = {
+    payload = {
         "status": result.status,
         "procedure": procedure,
         "coordinate": result.bound_coordinate.git_oid[:12],
@@ -12509,22 +12704,34 @@ def _compact_line_run_payload(result: contracts.ProcedureRunState) -> dict[str, 
         payload["gate_outcome"] = result.gate_outcome.model_dump(mode="json")
     if result.completeness is not None:
         payload["completeness"] = result.completeness.model_dump(mode="json")
-    if result.outcomes:
+    if result.outcomes_count:
+        payload["outcomes_count"] = result.outcomes_count
+        if result.outcomes_by_kind:
+            payload["outcomes_by_kind"] = dict(sorted(result.outcomes_by_kind.items()))
+    elif result.outcomes:
         counts = Counter(str(item.get("event_kind", "unknown")) for item in result.outcomes)
         payload["outcomes_count"] = len(result.outcomes)
         payload["outcomes_by_kind"] = dict(sorted(counts.items()))
     if result.findings_count:
         payload["findings_count"] = result.findings_count
-    if result.terminal_egress:
+    if result.terminal_egress_summary:
+        payload["terminal_egress"] = [
+            item.model_dump(mode="json") for item in result.terminal_egress_summary
+        ]
+    elif result.terminal_egress:
         payload["terminal_egress"] = [
             summarize_terminal_egress(item).model_dump(mode="json")
             for item in result.terminal_egress
         ]
     if result.result is not None:
-        preview, truncated = trim_run_result_preview(result.result)
-        payload["result"] = preview
-        if truncated:
+        if result.result_truncated:
+            payload["result"] = result.result
             payload["result_truncated"] = True
+        else:
+            preview, truncated = trim_run_result_preview(result.result)
+            payload["result"] = preview
+            if truncated:
+                payload["result_truncated"] = True
     if result.terminal is not None:
         payload["terminal"] = result.terminal.model_dump(mode="json")
     if result.withheld is not None:
@@ -12532,7 +12739,7 @@ def _compact_line_run_payload(result: contracts.ProcedureRunState) -> dict[str, 
     if result.next_operation:
         payload["next_operation"] = result.next_operation
     if result.run_id is not None:
-        payload["proof"] = f"cruxible get ProcedureRun:{result.run_id} --detail proof"
+        payload["inspect"] = f"cruxible get ProcedureRun:{result.run_id}"
     return payload
 
 

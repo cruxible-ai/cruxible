@@ -146,19 +146,35 @@ def _ready(value: object, depth: int) -> bool:
 
     kind = type(value)
     if kind is str:
-        return _canonical_string(cast(str, value))
+        text = cast(str, value)
+        return text.isascii() or _canonical_string(text)
     if kind is int or kind is bool or value is None:
         return True
     if depth >= _DIRECT_DEPTH:
         return False
+    next_depth = depth + 1
     if kind is dict or kind is FrozenDict:
         for key, item in cast(dict[object, object], value).items():
-            if type(key) is not str or not _canonical_string(key) or not _ready(item, depth + 1):
+            if type(key) is not str or not (key.isascii() or _canonical_string(key)):
+                return False
+            item_kind = type(item)
+            if item_kind is str:
+                if not (cast(str, item).isascii() or _canonical_string(cast(str, item))):
+                    return False
+            elif item_kind is int or item_kind is bool or item is None:
+                continue
+            elif not _ready(item, next_depth):
                 return False
         return True
     if kind is list or kind is FrozenList:
         for item in cast(list[object], value):
-            if not _ready(item, depth + 1):
+            item_kind = type(item)
+            if item_kind is str:
+                if not (cast(str, item).isascii() or _canonical_string(cast(str, item))):
+                    return False
+            elif item_kind is int or item_kind is bool or item is None:
+                continue
+            elif not _ready(item, next_depth):
                 return False
         return True
     return False

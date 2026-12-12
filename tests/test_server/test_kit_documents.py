@@ -307,6 +307,9 @@ def test_install_cost_is_linear_in_kit_members(worlds: tuple[_World, _World]) ->
     from cruxible_client.contracts.kits import KitAddRequest, KitBuildRequest
 
     publisher, consumer = worlds
+    # Only the measuring thread counts SQL. A background consumer can win
+    # the reopen after clear() and do part of that work on an uncounted thread.
+    get_playbill_manager().consumer_runner.close()
     # Sizes 1 and 3 install first, unmeasured: the first writes after creation
     # also carry one-time work (a copy of the projection creation's base kit add
     # published, and the first kit beside the base kit), which would otherwise

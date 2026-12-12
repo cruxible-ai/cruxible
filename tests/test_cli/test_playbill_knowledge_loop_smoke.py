@@ -645,11 +645,23 @@ def test_cli_drives_the_whole_knowledge_loop_on_a_served_instance(
     assert oriented["coordinate"] == coordinate
     assert set(oriented["kind_detail"]["sample_subject_ids"]) == {"wi-42", "wi-43"}
     subject_ref = f"{SUBJECT_KIND}/wi-42"
+    exported_subject_proof = cruxible.json("get", subject_ref, "--detail", "proof")
+    if "exported_to" in exported_subject_proof:
+        exported_path = tmp_path / exported_subject_proof["exported_to"]
+        assert exported_path.is_file()
+        assert (
+            json.loads(exported_path.read_text(encoding="utf-8"))["proof"]["envelope"]["identity"]
+            == f"Subject:{SUBJECT_KIND}/wi-42"
+        )
     assert (
-        cruxible.json("get", subject_ref, "--detail", "proof")["proof"]["envelope"]["identity"]
+        cruxible.json("get", subject_ref, "--detail", "proof", "--inline")["proof"]["envelope"][
+            "identity"
+        ]
         == f"Subject:{SUBJECT_KIND}/wi-42"
     )
-    assert cruxible.json("get", subject_ref, "--detail", "history")["history"]["revisions"]
+    assert cruxible.json("get", subject_ref, "--detail", "history", "--inline")["history"][
+        "revisions"
+    ]
 
     claim_types = cruxible.json("orient", "--section", "claim_types")
     # The work items' slug key and the builtin descriptors sit beside it.
@@ -659,12 +671,14 @@ def test_cli_drives_the_whole_knowledge_loop_on_a_served_instance(
         "semantic.alias",
         "semantic.distinct_from",
     ]
-    claim_type_proof = cruxible.json("get", f"ClaimType:{PREDICATE}", "--detail", "proof")["proof"]
+    claim_type_proof = cruxible.json(
+        "get", f"ClaimType:{PREDICATE}", "--detail", "proof", "--inline"
+    )["proof"]
     assert claim_type_proof["predicate"] == PREDICATE
 
     from cruxible_client.contracts.claim_handles import short_claim_id
 
-    claims = cruxible.json("query", SUBJECT_KIND, "--claims")
+    claims = cruxible.json("query", SUBJECT_KIND, "--claims", "--inline")
     assert {
         claim["claim"].removeprefix("Claim:")
         for row in claims["rows"]
@@ -673,19 +687,23 @@ def test_cli_drives_the_whole_knowledge_loop_on_a_served_instance(
         for claim in cell
     } == {short_claim_id(identity.removeprefix("Claim:")) for identity in claim_identities}
     assert (
-        cruxible.json("get", claim_identities[0], "--detail", "proof-full")["proof"]["envelope"][
-            "identity"
-        ]
+        cruxible.json("get", claim_identities[0], "--detail", "proof-full", "--inline")["proof"][
+            "envelope"
+        ]["identity"]
         == claim_identities[0]
     )
-    assert cruxible.json("get", claim_identities[0], "--detail", "history")["history"]["revisions"]
-    explained = cruxible.json("get", claim_identities[0], "--detail", "why")["why"]
+    assert cruxible.json("get", claim_identities[0], "--detail", "history", "--inline")["history"][
+        "revisions"
+    ]
+    explained = cruxible.json("get", claim_identities[0], "--detail", "why", "--inline")["why"]
     assert explained["verdict"]["verdict"] == "supported", explained
     assert explained["law_evidence"]
 
     definitions = cruxible.json("orient", "--section", "queries")
     assert [item["name"] for item in definitions["queries"]] == [QUERY_NAME]
-    query_proof = cruxible.json("get", f"query:{QUERY_NAME}", "--detail", "proof")["proof"]
+    query_proof = cruxible.json("get", f"query:{QUERY_NAME}", "--detail", "proof", "--inline")[
+        "proof"
+    ]
     assert query_proof["name"] == QUERY_NAME
     from cruxible_client.contracts.claim_types import ClaimType, claim_type_digest
     from cruxible_client.contracts.query.definitions import validate_query_definition
@@ -701,7 +719,7 @@ def test_cli_drives_the_whole_knowledge_loop_on_a_served_instance(
 
     # 6. Execute the entrypoint. The full receipt is the replay coordinate of
     #    the read.
-    run = cruxible.json("query", "--name", QUERY_NAME, "--receipt", "full")
+    run = cruxible.json("query", "--name", QUERY_NAME, "--receipt", "full", "--inline")
     replay = run["receipt"]["replay"]
     projected = {
         next(field["value"] for field in row["fields"] if field["name"] == "item_id"): next(
@@ -724,6 +742,7 @@ def test_cli_drives_the_whole_knowledge_loop_on_a_served_instance(
         "full",
         "--evaluation-time",
         receipt["evaluation_time"],
+        "--inline",
     )
     assert again["receipt"]["replay"]["execution"]["result_digest"] == receipt["result_digest"]
 

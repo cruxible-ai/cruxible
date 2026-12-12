@@ -72,6 +72,21 @@ uv run cruxible init
 - Do NOT include `Co-Authored-By` lines in commit messages.
 - When implementing multi-fix plans, commit each logical fix as it's completed (source + tests together). Don't defer all commits to the end — partial staging across shared files is error-prone. After all commits, prepare a review guide covering the full set.
 
+## Independent review loop cap
+
+- **Max 2 automatic review rounds.** When running independent reviews (e.g.,
+  Astra or another delegated reviewer), run at most **2 rounds** automatically
+  (R1 review → fixes → R2 re-check).
+- **Stop and surface after R2.** If R2 still returns findings, **stop before
+  launching R3** and present the remaining findings to the maintainer with a
+  concise severity-vs-complexity assessment (real bugs vs. diminishing-returns
+  edge cases or added machinery) before continuing any loop.
+- **Guard against overbuilding.** Do not add new storage schema versions,
+  sidecar persistence files, or cross-layer settlement hooks solely to close a
+  best-effort or speculative review edge case without checking with the
+  maintainer whether a simpler fallback (such as startup/repair sweep) is the
+  right design.
+
 ## Strict project-state adherence
 
 Project state is the record of what was agreed and what is done. Conversation
@@ -96,6 +111,27 @@ misread. Treat state as authoritative and keep it ahead of the work.
 - **Disagreement is a finding.** When code, memory or a conversation disagrees
   with state, stop and reconcile: surface the discrepancy to the maintainer and
   correct whichever side is wrong. Do not proceed on the unrecorded version.
+
+## Enforceable laws (`dev.law`)
+
+Encode durable invariants in code rather than chasing recurring symptoms across
+runs or docs. Follow the enforcement tiers and anchor rules in
+`Document:pm-law-enforcement-guide` (guides `ClaimType:dev.law.enforcement`).
+
+- **Look for a law on every piece of work.** When fixing a bug, cutting agent
+  friction, or closing a perf/storage regression, ask whether the root cause
+  belongs in an enforceable `dev.law` (`type_system`, `runtime_gate`,
+  `ast_lint`, or `ci_test`). Prefer deterministic structural checks (import
+  boundaries, byte caps, round-trip invariants, O(1) vs O(N) work ratios,
+  storage density) over prose reminders or wall-clock assertions.
+- **Tighten before adding.** Check `.cruxible/floor/current/dev.law/INDEX`
+  first; extend an existing law when it covers the same family instead of
+  creating duplicates.
+- **Prune bureaucracy.** A law must earn its constraint cost. When an existing
+  law (especially `prose_only`) becomes pure ceremony, blocks valid work
+  without preventing a real failure mode, or can be promoted into a mechanical
+  check, surface it to the maintainer to update, promote, or retire in
+  `cruxible-pm` rather than working around it silently.
 
 ## Project-state completion requirement
 

@@ -36,6 +36,7 @@ from cruxible_client.contracts.get_reads import (
     GetRevision,
     GetSubjectCard,
     GetSubjectClaim,
+    GetSubjectEvidence,
     GetSubjectHistory,
 )
 from cruxible_client.contracts.operational_reads import GetResolutionContractCard
@@ -222,6 +223,19 @@ def shorten_get_result(result: GetResult) -> GetResult:
 
     if result.why is not None:
         updates["why"] = shorten_claim_ids_in_data(result.why, preserve_keys=_WHY_PRESERVE_KEYS)
+
+    evidence = result.evidence
+    if isinstance(evidence, GetSubjectEvidence):
+        updates["evidence"] = evidence.model_copy(
+            update={
+                "captures": tuple(
+                    item.model_copy(
+                        update={"claims": tuple(short_claim_id(c) for c in item.claims)}
+                    )
+                    for item in evidence.captures
+                )
+            }
+        )
 
     history = result.history
     if isinstance(history, GetHistory):

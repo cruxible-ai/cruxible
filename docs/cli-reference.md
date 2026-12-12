@@ -1053,8 +1053,8 @@ Uses body-read permission and never refetches the external source. There is no
 text form yet: the retained bytes are base64 in `material.body_access.body_base64`
 (`cruxible capture read CAP-… | jq -r .material.body_access.body_base64 | base64 -d`
 prints them; see [Reading a Capture's bytes](evidence-and-admission.md#reading-a-captures-bytes)).
-The SDK equivalent is `cx.capture(digest)`, whose `.text()` and `.json()` decode the
-bytes; its `.ref` can be passed to Claim authoring as `supported_by`.
+The SDK equivalent is `cx.capture(digest)`, whose `.text` property (`.decode(...)`)
+and `.json()` decode the bytes; its `.ref` can be passed to Claim authoring as `supported_by`.
 
 `capture erase` destroys one Capture's retained body: its CAS commitment and
 CAS source, the bytes replay reads. The envelope, its digest, its contract, the
@@ -2664,7 +2664,7 @@ costs the ontology's size: it never reads the Claims, Subjects or Captures.
   whose evidence rules admit it) and `required_by` (those of them that require
   a Capture): `cruxible query CaptureContract --where 'required_by>=1'`.
 - `query ProcedureMandate` lists `name`, `procedure`, `grant` (`propose` or
-  `settle`), `state` at the evaluation time (`active`, `expiring`, `expired`,
+  `settle`), `state` at the evaluation time (`active`, `expired`,
   `not_yet_valid`, `suspended`, `retired`), `scope` (the ClaimTypes a settle
   grant covers), `change_kinds` (the change kinds its scope names, whatever their
   bases), `condition` (its condition QueryDefinition),
@@ -4897,7 +4897,14 @@ activity`), `latest` its most recent landing (`landed_at`, the `run` and
 `line` that landed it, the Capture's `capture` handle and `Capture:` `ref`,
 its `observed_at` and `size`, and the Capture card's `status` and `erased`)
 and `contracts` each CaptureContract version they were landed under, with its
-count. Like `--section activity`, it is operational state read live at the
+count. Internal landing-index projection attributes each fresh landing to its
+`logical_source` once; when serving a page for a restricted CaptureContract
+(`body_access: restricted`), a caller without `cruxible_body_read_restricted`
+(`GOVERNED_WRITE`) does not open the Capture envelope to populate `latest`:
+`latest.observed_at`, `latest.size`, `latest.status_detail`, and `latest.erased`
+are omitted, `latest.status` reflects landing presence alone (matching an
+uncited restricted Capture card), and no Capture body bytes are ever read or
+returned here. Like `--section activity`, it is operational state read live at the
 current head whatever `--at` names. Each landing is indexed once, with
 running tallies per source, so a page costs its sources, never their
 landings. Landing records are best-effort: `sources_unattributed` counts the

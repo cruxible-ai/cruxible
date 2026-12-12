@@ -2393,20 +2393,13 @@ class GitLedger:
 
         return self.blobs_at(oid, (path,)).get(path)
 
-    def blobs_at(self, oid: str, paths: Sequence[str]) -> dict[str, bytes]:
-        """Read an exact set of committed paths without materializing the tree.
-
-        Git walks only the subtrees the pathspec names, so the cost tracks the
-        requested paths rather than the size of the generation. Mode and object
-        type are proven exactly as ``read_tree`` proves them, so a caller
-        cannot reach a symlink or a submodule by naming it, and a path the
-        commit does not carry is simply absent from the result.
-        """
+    def blob_entries_at(self, oid: str, paths: Sequence[str]) -> tuple[GitTreeEntry, ...]:
+        """Resolve exact committed blob entries without reading their payloads."""
 
         self._validate_oid(oid)
         ordered = tuple(dict.fromkeys(paths))
         if not ordered:
-            return {}
+            return ()
         if any(not path for path in ordered):
             raise GitError("ledger blob read requires an exact path")
         # Each path is found by reading only the tree objects above it, which
@@ -2428,7 +2421,21 @@ class GitLedger:
                     size=None,
                 )
             )
-        _proven_blob_entries(tuple(selected))
+        return _proven_blob_entries(tuple(selected))
+
+    def blobs_at(self, oid: str, paths: Sequence[str]) -> dict[str, bytes]:
+        """Read an exact set of committed paths without materializing the tree.
+
+        Git walks only the subtrees the pathspec names, so the cost tracks the
+        requested paths rather than the size of the generation. Mode and object
+        type are proven exactly as ``read_tree`` proves them, so a caller
+        cannot reach a symlink or a submodule by naming it, and a path the
+        commit does not carry is simply absent from the result.
+        """
+
+        selected = self.blob_entries_at(oid, paths)
+        if not selected:
+            return {}
         blobs = self.read_blobs(tuple(entry.oid for entry in selected))
         return {entry.path: blobs[entry.oid] for entry in selected}
 

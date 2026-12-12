@@ -3120,6 +3120,42 @@ class _Planner:
                 result[position] = ExistingCaptureCitationSource(capture_digest=digest)
         return tuple(result)
 
+    def _carried_non_self_captures(
+        self, revises: str
+    ) -> tuple[tuple[str, Literal["evidence", "copy"]], ...]:
+        """Non-self Captures on the live predecessor Claim (evidence/copy, no self-source)."""
+        path = claim_path(revises)
+        raw = self.instance.blob_at(self.head.git_oid, path)
+        if raw is None:
+            return ()
+        claim = parse_claim(raw, path=path)
+        if claim.lifecycle.state != "live":
+            return ()
+        store = self.instance.body_store()
+        seen: set[tuple[str, str]] = set()
+        kept: list[tuple[str, Literal["evidence", "copy"]]] = []
+        for citation in claim.backing.citations:
+            if citation.origin == "self_source" or citation.role not in ("evidence", "copy"):
+                continue
+            try:
+                envelope = capture_envelope(
+                    store, citation.capture_digest, access=_VALUE_READ_ACCESS
+                )
+            except (CruxibleError, OSError, ValueError):
+                envelope = None
+            if envelope is not None:
+                contract = _citation_contract_identity(
+                    self.instance, self.head, envelope.capture_contract_digest
+                )
+                if contract.removeprefix("CaptureContract:") in _OWN_WORDS_CONTRACTS:
+                    continue
+            key = (citation.capture_digest, citation.role)
+            if key not in seen:
+                seen.add(key)
+                kept.append((citation.capture_digest, citation.role))
+        kept.sort(key=lambda item: (0 if item[1] == "evidence" else 1, item[0]))
+        return tuple(kept)
+
     def _observed(
         self, evidence: FileEvidence | SectionEvidence, *, index: int
     ) -> WorkingSelectionObservation:
@@ -3822,29 +3858,31 @@ class _Planner:
                 )
                 if pending_bound is not None:
                     pending_value = pending_bound.label
-        (
-            source,
-            citation_role,
-            additional_sources,
-            located_at,
-            capture,
-            used_contract,
-        ) = self.resolve_claim_evidence(
-            info,
-            change,
-            subject=subject,
-            subject_path_value=path,
-            role=role,
-            index=index,
-            field_name=name,
-        )
-        if (
-            isinstance(change.value, NoneValue)
-            and isinstance(source, SelfSourceBody)
-            and not additional_sources
-        ):
-            unit = "nothing" if change.value.none is None else f"no {_brief(change.value.none)}"
-            self.none_evidence(info, index=index, field_name=name, unit=unit)
+        keep_citations = isinstance(change, SetChange) and bool(change.keep_citations)
+        if not keep_citations:
+            (
+                source,
+                citation_role,
+                additional_sources,
+                located_at,
+                capture,
+                used_contract,
+            ) = self.resolve_claim_evidence(
+                info,
+                change,
+                subject=subject,
+                subject_path_value=path,
+                role=role,
+                index=index,
+                field_name=name,
+            )
+            if (
+                isinstance(change.value, NoneValue)
+                and isinstance(source, SelfSourceBody)
+                and not additional_sources
+            ):
+                unit = "nothing" if change.value.none is None else f"no {_brief(change.value.none)}"
+                self.none_evidence(info, index=index, field_name=name, unit=unit)
         live = (
             self.slot_claims(path, info.predicate)
             if pending is None and self.subject_exists(path)
@@ -3962,6 +4000,68 @@ class _Planner:
                     "already_live": True,
                 }
                 unchanged_digest = present.digest
+        if keep_citations:
+            carried = self._carried_non_self_captures(revises) if revises is not None else ()
+            if change.evidence is None and carried:
+                first_digest, first_role = carried[0]
+                source = ExistingCaptureCitationSource(capture_digest=first_digest)
+                citation_role = first_role
+                additional_sources = tuple(
+                    ExistingCaptureCitationSource(
+                        capture_digest=digest,
+                        citation_role=None if c_role == "evidence" else c_role,
+                    )
+                    for digest, c_role in carried[1:]
+                )
+                located_at = None
+                capture = first_digest
+                used_contract = None
+            else:
+                (
+                    source,
+                    citation_role,
+                    additional_sources,
+                    located_at,
+                    capture,
+                    used_contract,
+                ) = self.resolve_claim_evidence(
+                    info,
+                    change,
+                    subject=subject,
+                    subject_path_value=path,
+                    role=role,
+                    index=index,
+                    field_name=name,
+                )
+                if carried:
+                    already: set[tuple[str, str]] = set()
+                    if isinstance(source, ExistingCaptureCitationSource):
+                        already.add((source.capture_digest, citation_role or "evidence"))
+                    for extra_src in additional_sources:
+                        if isinstance(extra_src, ExistingCaptureCitationSource):
+                            already.add(
+                                (extra_src.capture_digest, extra_src.citation_role or "evidence")
+                            )
+                    extras = list(additional_sources)
+                    for digest, c_role in carried:
+                        if (digest, c_role) not in already:
+                            already.add((digest, c_role))
+                            extras.append(
+                                ExistingCaptureCitationSource(
+                                    capture_digest=digest,
+                                    citation_role=None if c_role == "evidence" else c_role,
+                                )
+                            )
+                    additional_sources = tuple(extras)
+                    if capture is None:
+                        capture = carried[0][0]
+            if (
+                isinstance(change.value, NoneValue)
+                and isinstance(source, SelfSourceBody)
+                and not additional_sources
+            ):
+                unit = "nothing" if change.value.none is None else f"no {_brief(change.value.none)}"
+                self.none_evidence(info, index=index, field_name=name, unit=unit)
         snapshots = tuple(
             item
             for item in _iter_evidence_items(change.evidence)

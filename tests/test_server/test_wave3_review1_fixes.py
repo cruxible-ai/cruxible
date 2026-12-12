@@ -1431,8 +1431,8 @@ def test_recheck2_residuals_runbook_read_redaction_rejected_repair_reconcile_cur
             "EXPLAIN QUERY PLAN "
             "SELECT record_id, contract_digest FROM capture_selectors "
             "INDEXED BY capture_selectors_stream_record "
-            "WHERE stream=? AND record_id>? ORDER BY record_id LIMIT 1025",
-            ("dummy", 0),
+            "WHERE stream_id=? AND record_id>? ORDER BY record_id LIMIT 1025",
+            (1, 0),
         ).fetchall()
     plan_text = " ".join(str(row["detail"]) for row in plan_rows)
     assert "capture_selectors_stream_record" in plan_text

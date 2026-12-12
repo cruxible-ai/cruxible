@@ -528,18 +528,18 @@ def test_dynamic_source_request_is_a_pre_spawn_result_and_capture_is_post_comple
         capture_contracts={capture_contract_digest(contract).tagged: contract},
         acquisition_rules=_acquisition_rules(policy),
     )
-    original_append = executor._append_event  # noqa: SLF001
+    original_append = executor._append_events  # noqa: SLF001
     reservation_observations: list[tuple[str, ...]] = []
 
-    def append_with_reservation_probe(admission, records, event_kind, payload):  # type: ignore[no-untyped-def]
-        if event_kind == "produced_capture":
+    def append_with_reservation_probe(admission, records, items):  # type: ignore[no-untyped-def]
+        if any(kind == "produced_capture" for kind, _ in items):
             active = executor.material_reservations.active()
             reservation_observations.append(tuple(item.body_digest for item in active))
             assert len(active) == 2
             assert all(fixture.bodies.verify(item.body_digest) for item in active)
-        return original_append(admission, records, event_kind, payload)
+        return original_append(admission, records, items)
 
-    monkeypatch.setattr(executor, "_append_event", append_with_reservation_probe)
+    monkeypatch.setattr(executor, "_append_events", append_with_reservation_probe)
 
     result = executor.execute(prepared, accepted)
 
@@ -798,14 +798,14 @@ def test_crash_after_capture_cas_before_produced_event_retains_both_reservations
         capture_contracts={capture_contract_digest(contract).tagged: contract},
         acquisition_rules=_acquisition_rules(policy),
     )
-    original_append = executor._append_event  # noqa: SLF001
+    original_append = executor._append_events  # noqa: SLF001
 
-    def crash_before_produced_event(admission, records, event_kind, payload):  # type: ignore[no-untyped-def]
-        if event_kind == "produced_capture":
+    def crash_before_produced_event(admission, records, items):  # type: ignore[no-untyped-def]
+        if any(kind == "produced_capture" for kind, _ in items):
             raise JournalError("simulated journal loss")
-        return original_append(admission, records, event_kind, payload)
+        return original_append(admission, records, items)
 
-    monkeypatch.setattr(executor, "_append_event", crash_before_produced_event)
+    monkeypatch.setattr(executor, "_append_events", crash_before_produced_event)
 
     result = executor.execute(prepared, accepted)
 

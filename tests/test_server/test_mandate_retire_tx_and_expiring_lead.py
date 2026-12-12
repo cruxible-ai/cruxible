@@ -364,13 +364,14 @@ def test_mandate_expiring_lead_clamped_to_quarter_ttl_and_repair_text(tmp_path: 
     line = _line(procedure=procedure)
     t0 = datetime(2026, 8, 24, 12, 0, tzinfo=UTC)
 
-    # Unit checks on mandate_expiring_lead & mandate_state across TTLs.
+    # Unit checks on mandate_expiring_lead & factual-only mandate_state across TTLs.
     m_30d = _mandate(procedure=procedure, line=line).model_copy(
         update={"valid_from": t0, "expires_at": t0 + timedelta(days=30)}
     )
     assert mandate_expiring_lead(m_30d) == timedelta(days=7)
     assert mandate_state(m_30d, now=t0 + timedelta(days=22)) == "active"
-    assert mandate_state(m_30d, now=t0 + timedelta(days=23)) == "expiring"
+    assert mandate_state(m_30d, now=t0 + timedelta(days=23)) == "active"
+    assert mandate_state(m_30d, now=t0 + timedelta(days=30)) == "expired"
 
     m_1d = _mandate(procedure=procedure, line=line).model_copy(
         update={"valid_from": t0, "expires_at": t0 + timedelta(hours=24)}
@@ -379,7 +380,7 @@ def test_mandate_expiring_lead_clamped_to_quarter_ttl_and_repair_text(tmp_path: 
     assert mandate_state(m_1d, now=t0) == "active"
     assert mandate_state(m_1d, now=t0 + timedelta(hours=12)) == "active"
     assert mandate_state(m_1d, now=t0 + timedelta(hours=17, minutes=59)) == "active"
-    assert mandate_state(m_1d, now=t0 + timedelta(hours=18)) == "expiring"
+    assert mandate_state(m_1d, now=t0 + timedelta(hours=18)) == "active"
     assert mandate_state(m_1d, now=t0 + timedelta(hours=24)) == "expired"
 
     m_1h = _mandate(procedure=procedure, line=line).model_copy(
@@ -388,7 +389,8 @@ def test_mandate_expiring_lead_clamped_to_quarter_ttl_and_repair_text(tmp_path: 
     assert mandate_expiring_lead(m_1h) == timedelta(minutes=15)
     assert mandate_state(m_1h, now=t0) == "active"
     assert mandate_state(m_1h, now=t0 + timedelta(minutes=44)) == "active"
-    assert mandate_state(m_1h, now=t0 + timedelta(minutes=45)) == "expiring"
+    assert mandate_state(m_1h, now=t0 + timedelta(minutes=45)) == "active"
+    assert mandate_state(m_1h, now=t0 + timedelta(hours=1)) == "expired"
 
     # End-to-end check on a live instance with a 1-day Mandate.
     instance, owner = initialize_local(tmp_path)
@@ -435,7 +437,8 @@ def test_mandate_expiring_lead_clamped_to_quarter_ttl_and_repair_text(tmp_path: 
     assert isinstance(early_get.card, GetMandateCard)
     assert early_get.card.state == "active"
 
-    # At T0 + 19h (5h left <= 6h lead): IS expiring in next, orient, and get.
+    # At T0 + 19h (5h left <= 6h lead): next/orient.attention warn mandate_expiring,
+    # while factual MandateState on orient(section="mandates") and get remains "active".
     late = t0 + timedelta(hours=19)
     _drain(instance, at=late)
     late_next = service_playbill_next(
@@ -473,11 +476,11 @@ def test_mandate_expiring_lead_clamped_to_quarter_ttl_and_repair_text(tmp_path: 
         instance, section="mandates", evaluation_time=late, surface="sdk"
     )
     assert late_orient_mandates.mandates is not None
-    assert late_orient_mandates.mandates[0].state == "expiring"
+    assert late_orient_mandates.mandates[0].state == "active"
     late_get = service_playbill_get(
         instance,
         request=GetRequest(ref="Mandate:triage", evaluation_time=late),
         access=body_access,
     )
     assert isinstance(late_get.card, GetMandateCard)
-    assert late_get.card.state == "expiring"
+    assert late_get.card.state == "active"

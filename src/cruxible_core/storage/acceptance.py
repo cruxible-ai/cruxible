@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from cruxible_client.contracts.accepted_attestations import parse_accepted_attestation
 from cruxible_client.contracts.captures import (
+    CaptureEnvelope,
     InputReceiptSetManifest,
+    ProviderInvocationCaptureEvidence,
     parse_capture_envelope,
     required_capture_bodies,
 )
@@ -26,7 +28,9 @@ from cruxible_core.storage.cas import BodyAccessContext, ContentAddressedBodySto
 # These are immutable citation edges, not availability: another store still
 # verifies/flushes every pending body. The digest alone names the same content
 # across roots. A warm acceptance never re-reads a Capture already interpreted.
-_CAPTURE_EDGES: OrderedDict[str, tuple[tuple[str, ...], tuple[str, ...]]] = OrderedDict()
+_CAPTURE_EDGES: OrderedDict[
+    str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, str] | None]
+] = OrderedDict()
 _CAPTURE_EDGES_LOCK = threading.Lock()
 _CAPTURE_EDGES_CAPACITY = 65536
 
@@ -37,15 +41,19 @@ def cited_bodies(
     record: ChangeSetRecord,
     tree: Mapping[str, bytes],
     bodies: ContentAddressedBodyStore,
+    resolve_manifest_entries: Callable[[str, str], str | None] | None = None,
 ) -> tuple[str, ...]:
     """Only changed members and their transitive CAS citations, O(change + closure).
 
     Typed artifacts distinguish CAS addresses from law, artifact and receipt
     digests. Capture manifests recurse only into input Captures; receipt ids
-    themselves name journal records, not CAS objects.
+    themselves name journal records, not CAS objects. Batched ``workspace.files``
+    Captures additionally depend on their shared source-read manifest entries
+    CAS body, resolved once per unique ``(run_id, invocation_receipt_digest)``.
     """
     found: set[str] = set()
     captures: list[str] = []
+    manifest_lookups: set[tuple[str, str]] = set()
     for member in record.members:
         path = member.path
         if path not in tree:
@@ -91,7 +99,18 @@ def cited_bodies(
                     bodies.read(manifest_digest, access=_ACCESS)
                 )
                 inputs = manifest_inputs.input_capture_digests
-            edges = (required, inputs)
+            manifest_lookup: tuple[str, str] | None = None
+            if (
+                isinstance(envelope, CaptureEnvelope)
+                and isinstance(envelope.production_evidence, ProviderInvocationCaptureEvidence)
+                and envelope.production_evidence.operation == "workspace.files"
+                and envelope.production_evidence.source_read_receipt_digest is not None
+            ):
+                manifest_lookup = (
+                    envelope.run_coordinate.run_id,
+                    envelope.production_evidence.invocation_receipt_digest,
+                )
+            edges = (required, inputs, manifest_lookup)
             with _CAPTURE_EDGES_LOCK:
                 _CAPTURE_EDGES[digest] = edges
                 _CAPTURE_EDGES.move_to_end(digest)
@@ -99,6 +118,13 @@ def cited_bodies(
                     _CAPTURE_EDGES.popitem(last=False)
         found.update(edges[0])
         captures.extend(edges[1])
+        if edges[2] is not None:
+            manifest_lookups.add(edges[2])
+    if manifest_lookups and resolve_manifest_entries is not None:
+        for run_id, receipt_digest in sorted(manifest_lookups):
+            entries_digest = resolve_manifest_entries(run_id, receipt_digest)
+            if entries_digest is not None:
+                found.add(entries_digest)
     return tuple(sorted(found - _governed_erasures(found - visited, bodies)))
 
 
@@ -128,6 +154,7 @@ def flush_acceptance(
     record: ChangeSetRecord,
     tree: Mapping[str, bytes],
     bodies: ContentAddressedBodyStore,
+    resolve_manifest_entries: Callable[[str, str], str | None] | None = None,
 ) -> None:
     """The single batched storage barrier immediately before main publication."""
-    bodies.flush_cited(cited_bodies(record, tree, bodies))
+    bodies.flush_cited(cited_bodies(record, tree, bodies, resolve_manifest_entries))

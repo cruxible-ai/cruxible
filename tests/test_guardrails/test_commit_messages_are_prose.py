@@ -43,6 +43,12 @@ MESSAGE_PLACEHOLDERS = (
     "--format=%(describe",
 )
 
+# Exact non-Git CLI option flags whose spelling overlaps a Git placeholder.
+# Exact equality only: any `--pretty=...` or placeholder in another file still fails.
+NON_GIT_CLI_FLAGS: frozenset[tuple[str, str]] = frozenset(
+    {("src/cruxible_core/cli/main.py", "--pretty")}
+)
+
 # Raw commit objects are read only through the ledger's hash-checked batch
 # reader, which answers `(type, bytes)`; a function interprets a commit when it
 # gates on that type being "commit". These are every such function, and the
@@ -102,9 +108,14 @@ def _executable_strings(module: ast.Module) -> tuple[str, ...]:
 
 @pytest.mark.parametrize("path", _source_files(), ids=lambda path: str(path.relative_to(REPO_ROOT)))
 def test_no_source_file_asks_git_for_a_commit_message(path: Path) -> None:
+    rel = path.relative_to(REPO_ROOT).as_posix()
     literals = _executable_strings(ast.parse(path.read_text(encoding="utf-8")))
     for placeholder in MESSAGE_PLACEHOLDERS:
-        offenders = [value for value in literals if placeholder in value]
+        offenders = [
+            value
+            for value in literals
+            if placeholder in value and (rel, value) not in NON_GIT_CLI_FLAGS
+        ]
         assert not offenders, (
             f"{path.relative_to(REPO_ROOT)} names the Git message placeholder {placeholder!r}. "
             "Commit messages are prose for reviewers; read the fact from the evidence store, "

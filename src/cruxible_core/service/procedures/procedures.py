@@ -56,8 +56,15 @@ from cruxible_core.procedures.nested import NestedProcedureRunner, ParentInvocat
 from cruxible_core.procedures.ports import ResolvedAcquisitionRules
 from cruxible_core.procedures.run_index import ProcedureRunIndex
 from cruxible_core.runtime.instance import PlaybillInstance
-from cruxible_core.service.discovery.query import service_run_playbill_query
+from cruxible_core.service.discovery.query import (
+    SharedQueryReadCache,
+    service_run_playbill_query,
+)
 from cruxible_core.service.discovery.query_definitions import accepted_query_definition
+from cruxible_core.service.evidence.evidence import (
+    ClaimVerdictReadContext,
+    _claim_read_history_index,
+)
 from cruxible_core.storage.cas import ContentAddressedBodyStore
 
 
@@ -262,6 +269,18 @@ class PlaybillProcedureStateTapReader(StateTapReaderProtocol):
     ) -> None:
         self.instance = instance
         self.evaluation_time = evaluation_time
+        self._query_caches: dict[str, SharedQueryReadCache] = {}
+
+    def _shared_query_cache(self, coordinate: Any) -> SharedQueryReadCache:
+        cached = self._query_caches.get(coordinate.git_oid)
+        if cached is None:
+            context = ClaimVerdictReadContext(self.instance, coordinate)
+            cached = SharedQueryReadCache(
+                context=context,
+                history=_claim_read_history_index(self.instance, coordinate=coordinate),
+            )
+            self._query_caches[coordinate.git_oid] = cached
+        return cached
 
     def read_accepted_state(
         self,
@@ -318,6 +337,7 @@ class PlaybillProcedureStateTapReader(StateTapReaderProtocol):
             parameters=dict(parameters),
             at=coordinate,
             procedure_read=ProcedureReadCeiling(rows=ceiling),
+            shared_cache=self._shared_query_cache(internal),
         )
         if run.result.verdict != "completed":
             code = None if run.result.refusal is None else run.result.refusal.code
@@ -341,6 +361,8 @@ class PlaybillProcedureStateTapReader(StateTapReaderProtocol):
             value=state_tap_value(run.result),
             effective_budgets=run.result.budgets,
             rows=len(run.result.rows),
+            query_result=run.result,
+            query_receipt=run.receipt,
         )
 
     def read_accepted_claim(

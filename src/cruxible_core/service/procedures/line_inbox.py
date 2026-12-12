@@ -16,6 +16,7 @@ from cruxible_client.contracts.errors import ReadRefusalError, SubjectNotFoundEr
 from cruxible_client.contracts.line_inbox import (
     INBOX_ITEM_SELECTOR_PATTERN,
     INBOX_LIST_MAX_LIMIT,
+    INBOX_SIGHTING_CAPTURES_PREVIEW,
     InboxAcknowledged,
     InboxDismissed,
     InboxDisposition,
@@ -29,6 +30,7 @@ from cruxible_client.contracts.line_inbox import (
     InboxLinkTarget,
     InboxList,
     InboxListEntry,
+    InboxSighting,
 )
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.repairs import RepairOperation
@@ -126,6 +128,52 @@ def _withheld(
     return result
 
 
+def _compact_sighting(
+    sighting: InboxSighting, *, drop_duplicate_digests: bool = False
+) -> InboxSighting:
+    digests = sighting.source_capture_digests
+    total = len(digests)
+    if total <= INBOX_SIGHTING_CAPTURES_PREVIEW:
+        return sighting
+    if drop_duplicate_digests:
+        return sighting.model_copy(
+            update={
+                "source_capture_digests": (),
+                "source_capture_count": total,
+                "source_captures_truncated": True,
+            }
+        )
+    return sighting.model_copy(
+        update={
+            "source_capture_digests": digests[:INBOX_SIGHTING_CAPTURES_PREVIEW],
+            "source_capture_count": total,
+            "source_captures_truncated": True,
+        }
+    )
+
+
+def _compact_envelope(envelope: InboxItemEnvelope) -> InboxItemEnvelope:
+    """Cap large per-sighting Capture lists and avoid repeating them on duplicate first_sighting."""
+
+    recent_keys = {(item.run_id, item.posted_at) for item in envelope.recent_sightings}
+    first_key = (envelope.first_sighting.run_id, envelope.first_sighting.posted_at)
+    first_compact = _compact_sighting(
+        envelope.first_sighting,
+        drop_duplicate_digests=first_key in recent_keys,
+    )
+    recent_compact = tuple(
+        _compact_sighting(item, drop_duplicate_digests=idx > 0)
+        for idx, item in enumerate(envelope.recent_sightings)
+    )
+    if first_compact is envelope.first_sighting and all(
+        a is b for a, b in zip(recent_compact, envelope.recent_sightings, strict=True)
+    ):
+        return envelope
+    return envelope.model_copy(
+        update={"first_sighting": first_compact, "recent_sightings": recent_compact}
+    )
+
+
 def service_list_inbox(
     instance: PlaybillInstance,
     *,
@@ -154,7 +202,7 @@ def service_list_inbox(
         status_filter=status,
         entries=tuple(
             InboxListEntry(
-                item=item.envelope,
+                item=_compact_envelope(item.envelope),
                 payload_preview=None if item.envelope.item_id in withheld else item.preview,
                 withheld=withheld.get(item.envelope.item_id),
             )
@@ -174,7 +222,7 @@ def service_get_inbox_item(
     stored = store.get(_resolve(store, item))
     notice = _withheld(instance, (stored.envelope,), access).get(stored.envelope.item_id)
     return InboxItem(
-        item=stored.envelope,
+        item=_compact_envelope(stored.envelope),
         payload=None if notice is not None else stored.payload,
         withheld=notice,
         recent_dispositions=stored.recent_dispositions,
@@ -198,7 +246,7 @@ def _record(
         now=decided_at,
         coordinate=AcceptedCoordinate.from_internal(instance.accepted_coordinate()),
     )
-    return InboxDispositionResult(item=envelope, recorded=recorded)
+    return InboxDispositionResult(item=_compact_envelope(envelope), recorded=recorded)
 
 
 def service_acknowledge_inbox_item(

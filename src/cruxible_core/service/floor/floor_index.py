@@ -727,6 +727,7 @@ _DEFINITION_KINDS = (
     "capture-contract",
     "subject-kind",
     "procedure-mandate",
+    "procedure",
     "line",
     "trigger",
     "query-definition",

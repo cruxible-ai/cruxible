@@ -697,3 +697,346 @@ def test_within_is_resolved_once_for_all_rows(
     monkeypatch.setattr(execution, "_resolve_template", counted)
     assert len(candidate_claims(instance, run(instance, root))) == 8
     assert calls == 1
+
+
+def test_routed_item_held_dedup_unread_unrouted_unreadable_and_capped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end Line regression for item_held attention and fail-closed safety invariants."""
+    import sqlite3
+
+    from cruxible_client.contracts.gate_outcome import gate_outcome_for_procedure_run
+    from cruxible_client.contracts.line_inbox import (
+        InboxAcknowledged,
+        InboxLinked,
+        InboxLinkSubject,
+    )
+    from cruxible_client.contracts.projection import AcceptedCoordinate
+    from cruxible_core.procedures import execution
+    from cruxible_core.service.procedures.procedure_runs import service_get_playbill_procedure_run
+
+    instance, root = claims_world(
+        tmp_path,
+        {"entries": [{"id": "CVE-2026-0001", "status": "open"}]},
+    )
+
+    def _holds_spec(
+        proc_name: str,
+        holds: list[dict[str, str]],
+    ) -> Any:
+        from tests.support.procedures import procedure_limits
+
+        return procedure_spec(
+            proc_name,
+            reference_text=True,
+            input={},
+            output={},
+            slots={"fetch": {"capability": "workspace.file@1"}},
+            hard_caps=procedure_limits(provider_calls=1, capture_bytes=65536),
+            steps=[
+                {
+                    "call": "doc",
+                    "slot": "fetch",
+                    "captures": {"capture": "test.orders-v1"},
+                    "input": {
+                        "logical_source": "commerce.production.orders",
+                        "relative_path": "data/doc.json",
+                    },
+                },
+                {"extract": "entries", "capture": "$steps.doc.capture", "records": "entries"},
+                {
+                    "project": "reduce",
+                    "literal": {"holds": holds},
+                },
+                {
+                    "id": "write",
+                    "for_each": "$steps.entries.records",
+                    "subject": {
+                        "kind": KIND,
+                        "key": {"cve_id": "$item.key.cve_id"},
+                        "create": "never",
+                    },
+                    "claims": [{"type": PREDICATE, "value": "$item.fields.status"}],
+                },
+            ],
+            annotations={"cruxible_pipeline_v1": {"item_holds": True}},
+        )
+
+    hold_a = {"target": "ATT-YAML", "reason": "attestation expired"}
+    hold_b = {"target": "ATT-AUTH", "reason": "attestation drifted"}
+
+    # Install a Line with default item_held inbox routing and a settle mandate.
+    spec_v1 = _holds_spec("test.holds.v1", [hold_a])
+    install(
+        instance,
+        spec_v1,
+        line_name="test.holds-routed",
+        authority="settle",
+        findings=("item_held",),
+    )
+    _grant_settle(instance, "test.holds-routed", PREDICATE, with_condition=False)
+
+    # Run 1: first sighting of hold_a -> inbox_new == 1, needs_attention == True.
+    run1 = run(instance, root, minute=0, line="test.holds-routed")
+    assert run1.status == "succeeded", run1.terminal
+    assert run1.counts is not None
+    assert (
+        run1.counts.held,
+        run1.counts.inbox,
+        run1.counts.inbox_new,
+        run1.counts.inbox_seen_again,
+        run1.counts.inbox_unposted,
+        run1.counts.needs_attention,
+    ) == (1, 1, 1, 0, 0, True)
+    gate1 = gate_outcome_for_procedure_run(run1)
+    assert gate1 is not None
+    assert (gate1.status, gate1.cause) == ("review_required", "attention_required")
+    assert gate1.written_coordinate is not None
+
+    store = LineInboxStore(instance)
+    assert store.unread_by_line() == (("Line:test.holds-routed", 1),)
+    (item_a,) = _inbox(instance)
+    assert item_a.envelope.status == "unread"
+
+    # Run 2 while item_a is STILL unread: the existing unread item stays surfaced by
+    # unread_by_line() / cruxible next, while the routine tick itself does not spam wakes.
+    (root / "data" / "doc.json").write_text(
+        json.dumps({"entries": [{"id": "CVE-2026-0001", "status": "closed"}]})
+    )
+    run2 = run(instance, root, minute=1, line="test.holds-routed")
+    assert run2.status == "succeeded", run2.terminal
+    assert run2.counts is not None
+    assert (
+        run2.counts.held,
+        run2.counts.inbox,
+        run2.counts.inbox_new,
+        run2.counts.inbox_unposted,
+        run2.counts.needs_attention,
+    ) == (1, 0, 0, 0, False)
+    gate2 = gate_outcome_for_procedure_run(run2)
+    assert gate2 is not None
+    assert (gate2.status, gate2.cause) == ("settled", "settled")
+    assert gate2.written_coordinate is not None
+    assert store.unread_by_line() == (("Line:test.holds-routed", 1),)
+
+    # Operator links item_a to the Subject (mirroring cruxible inbox link INB-... --subject ...).
+    store.record_disposition(
+        item_a.envelope.item_id,
+        InboxLinked(
+            actor_id="operator",
+            decided_at=NOW + timedelta(minutes=2),
+            target=InboxLinkSubject(subject=f"{KIND}/CVE-2026-0001"),
+        ),
+        actor=actor(),
+        now=NOW + timedelta(minutes=2),
+        coordinate=AcceptedCoordinate.from_internal(instance.accepted_coordinate()),
+    )
+    assert store.unread_by_line() == ()
+
+    # Run 3 after disposition: same ongoing hold alongside a clean settled update ->
+    # held == 1, inbox_new == 0, needs_attention == False, gate_outcome.status == "settled".
+    (root / "data" / "doc.json").write_text(
+        json.dumps({"entries": [{"id": "CVE-2026-0001", "status": "open"}]})
+    )
+    run3 = run(instance, root, minute=3, line="test.holds-routed")
+    assert run3.status == "succeeded", run3.terminal
+    assert run3.counts is not None
+    assert (
+        run3.counts.held,
+        run3.counts.inbox,
+        run3.counts.inbox_new,
+        run3.counts.inbox_unposted,
+        run3.counts.needs_attention,
+    ) == (1, 0, 0, 0, False)
+    gate3 = gate_outcome_for_procedure_run(run3)
+    assert gate3 is not None
+    assert (gate3.status, gate3.cause) == ("settled", "settled")
+    assert gate3.written_coordinate is not None
+    assert store.get(item_a.envelope.item_id).envelope.status == "linked"
+    assert store.unread_by_line() == ()
+
+    # Run 4 with unchanged data and same ongoing hold -> no_changes (not review_required).
+    run4 = run(instance, root, minute=4, line="test.holds-routed")
+    assert run4.status == "succeeded", run4.terminal
+    assert run4.counts is not None
+    assert (run4.counts.held, run4.counts.inbox_new, run4.counts.needs_attention) == (1, 0, False)
+    gate4 = gate_outcome_for_procedure_run(run4)
+    assert gate4 is not None
+    assert (gate4.status, gate4.cause) == ("no_changes", "no_changes")
+
+    # Run 5: unreadable inbox fails closed (inbox is None, needs_attention == True)
+    # even when the Line routes item_held and the hold was already seen.
+    def _unreadable(self: Any, run_id: str) -> tuple[int, int | None]:
+        raise sqlite3.OperationalError("inbox locked")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(LineInboxStore, "posted_by_run", _unreadable)
+        reread_unreadable = service_get_playbill_procedure_run(instance, run_id=run4.run_id)
+        assert reread_unreadable.counts is not None
+        assert (
+            reread_unreadable.counts.held,
+            reread_unreadable.counts.inbox,
+            reread_unreadable.counts.inbox_new,
+            reread_unreadable.counts.needs_attention,
+        ) == (1, None, None, True)
+        gate_unreadable = gate_outcome_for_procedure_run(reread_unreadable)
+        assert gate_unreadable is not None
+        assert (gate_unreadable.status, gate_unreadable.cause) == (
+            "review_required",
+            "attention_required",
+        )
+
+    # Run 6: brand-new hold_b emitted alongside recurring hold_a -> inbox_new == 1, wakes operator.
+    from cruxible_client.contracts.claim_types import (
+        claim_type_digest,
+        claim_type_path,
+        parse_claim_type,
+    )
+    from cruxible_client.contracts.procedure_mandates import (
+        MandateClaimScope,
+        procedure_mandate_path,
+        render_procedure_mandate,
+    )
+    from tests.support.mandates import procedure_mandate, scope_changes
+    from tests.support.operation_world import author_line
+
+    spec_v2 = _holds_spec("test.holds.v2", [hold_a, hold_b])
+    author_procedure(instance, spec_v2)
+    author_line(
+        instance,
+        name="test.holds-routed",
+        procedure=spec_v2.procedure,
+        parameters={},
+        max_authority="settle",
+        findings={"inbox": ["item_held"]},
+    )
+    tree = instance.tree_at(instance.accepted_coordinate().git_oid)
+    line_v2 = parse_line_spec(
+        tree[line_spec_path("test.holds-routed")], path=line_spec_path("test.holds-routed")
+    )
+    ct = parse_claim_type(tree[claim_type_path(PREDICATE)], path=claim_type_path(PREDICATE))
+    mandate_v2 = procedure_mandate(
+        "test.holds-routed-settle-v2",
+        grants="settle",
+        namespace=("claims",),
+        line=ArtifactPin(
+            role="line",
+            target=line_v2.identity,
+            artifact_digest=line_spec_digest(line_v2).tagged,
+        ),
+        scope=(
+            MandateClaimScope(
+                claim_type=ArtifactPin(
+                    role="claim-type",
+                    target=ct.identity,
+                    artifact_digest=claim_type_digest(ct).tagged,
+                ),
+                changes=scope_changes("create", "revise"),
+            ),
+        ),
+    )
+    accept_tree(
+        instance,
+        {procedure_mandate_path(mandate_v2.identity.name): render_procedure_mandate(mandate_v2)},
+        name="settle-grant-v2",
+    )
+    run6 = run(instance, root, minute=6, line="test.holds-routed")
+    assert run6.status == "succeeded", run6.terminal
+    assert run6.counts is not None
+    assert (
+        run6.counts.held,
+        run6.counts.inbox,
+        run6.counts.inbox_new,
+        run6.counts.needs_attention,
+    ) == (2, 1, 1, True)
+    gate6 = gate_outcome_for_procedure_run(run6)
+    assert gate6 is not None
+    assert (gate6.status, gate6.cause) == ("review_required", "attention_required")
+    assert store.unread_by_line() == (("Line:test.holds-routed", 1),)
+
+    # Acknowledge hold_b so both hold_a and hold_b are already in the inbox.
+    unread_page, _ = store.page(
+        line="Line:test.holds-routed", status="unread", limit=10, cursor=None
+    )
+    (item_b,) = unread_page
+    store.record_disposition(
+        item_b.envelope.item_id,
+        InboxAcknowledged(actor_id="operator", decided_at=NOW + timedelta(minutes=7)),
+        actor=actor(),
+        now=NOW + timedelta(minutes=7),
+        coordinate=AcceptedCoordinate.from_internal(instance.accepted_coordinate()),
+    )
+    assert store.unread_by_line() == ()
+
+    # Cap-truncated routed hold: even when the hold that fit under the cap was deduped
+    # (inbox_new == 0), dropping the second hold sets inbox_unposted == 1 and fails closed.
+    with monkeypatch.context() as mp:
+        mp.setattr(execution, "INBOX_RUN_ITEM_CAP_MAX", 1)
+        run_capped = run(instance, root, minute=8, line="test.holds-routed")
+    assert run_capped.status == "succeeded", run_capped.terminal
+    assert run_capped.counts is not None
+    assert (
+        run_capped.counts.held,
+        run_capped.counts.inbox,
+        run_capped.counts.inbox_new,
+        run_capped.counts.inbox_unposted,
+        run_capped.counts.needs_attention,
+    ) == (2, 0, 0, 1, True)
+    gate_capped = gate_outcome_for_procedure_run(run_capped)
+    assert gate_capped is not None
+    assert (gate_capped.status, gate_capped.cause) == ("review_required", "attention_required")
+
+    # Unrouted holds: a Line explicitly configuring LineFindings(inbox=()) must fail closed
+    # (held > 0, inbox == 0, inbox_new == 0, needs_attention == True).
+    author_line(
+        instance,
+        name="test.holds-unrouted",
+        procedure=spec_v1.procedure,
+        parameters={},
+        max_authority="settle",
+        findings={"inbox": []},
+    )
+    _grant_settle(instance, "test.holds-unrouted", PREDICATE, with_condition=False)
+    (root / "data" / "doc.json").write_text(
+        json.dumps({"entries": [{"id": "CVE-2026-0001", "status": "closed"}]})
+    )
+    run_unrouted = run(instance, root, minute=9, line="test.holds-unrouted")
+    assert run_unrouted.status == "succeeded", run_unrouted.terminal
+    assert run_unrouted.counts is not None
+    assert (
+        run_unrouted.counts.held,
+        run_unrouted.counts.inbox,
+        run_unrouted.counts.inbox_new,
+        run_unrouted.counts.inbox_unposted,
+        run_unrouted.counts.needs_attention,
+    ) == (1, 0, 0, 0, True)
+    gate_unrouted = gate_outcome_for_procedure_run(run_unrouted)
+    assert gate_unrouted is not None
+    assert (gate_unrouted.status, gate_unrouted.cause) == ("review_required", "attention_required")
+
+    # Direct Procedure run (no Line inbox) with item_held also fails closed.
+    from cruxible_core.service.procedures.procedure_runs import (
+        ProcedureRunRequest,
+        service_run_playbill_procedure,
+    )
+
+    run_direct = service_run_playbill_procedure(
+        instance,
+        name=spec_v1.procedure,
+        request=ProcedureRunRequest(input={}, evaluation_time=NOW + timedelta(minutes=10)),
+        actor_context=actor(),
+        caller_rung=2,
+        provider_runtime_operator=Operator(_MixedInvoker()),
+        workspace_file_reader=_reader(instance, root),
+    )
+    assert run_direct.status == "succeeded", run_direct.terminal
+    assert run_direct.counts is not None
+    assert (
+        run_direct.counts.held,
+        run_direct.counts.inbox,
+        run_direct.counts.inbox_new,
+        run_direct.counts.needs_attention,
+    ) == (1, 0, 0, True)
+    gate_direct = gate_outcome_for_procedure_run(run_direct)
+    assert gate_direct is not None
+    assert (gate_direct.status, gate_direct.cause) == ("review_required", "attention_required")

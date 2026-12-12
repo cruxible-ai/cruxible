@@ -357,7 +357,7 @@ def test_cli_delivers_coverage_for_a_governed_working_file_and_drops_it_on_edit(
         "Cruxible coverage: spans 0 exact, 0 drifted, 1 candidates, 0 none; "
         "cards 0 exact, 0 drifted, 1 candidates"
     )
-    assert lines[-2].startswith("coverage complete for 1 returned spans at generation ")
+    assert lines[-2].startswith("coverage partial for 1 returned spans at generation ")
     assert lines[-1] == "omitted cards: 0, truncated spans: 0"
 
     # 3. Edit the governed span in the working copy. The answer goes away in the
@@ -369,25 +369,75 @@ def test_cli_delivers_coverage_for_a_governed_working_file_and_drops_it_on_edit(
     assert edited["summary"]["candidate"] == 0
     assert edited["summary"]["none"] == 1
     assert edited["spans"][0]["cards"] == []
-    assert edited["spans"][0]["absence_is_factual"] is True
-    assert edited["health"] == "complete"
-    # The manifest epoch advanced because the observation moved, not because a
-    # second call was made.
-    assert edited["epoch"] == payload["epoch"] + 1
+    # Default served resolve is scoped (only_observed_sources=True), so when an
+    # accepted exact_bytes self-source Capture was omitted from the scoped index
+    # it reports partial coverage rather than claiming a factual absence.
+    assert edited["spans"][0]["absence_is_factual"] is False
+    assert edited["spans"][0]["health"] == "partial"
+    assert edited["spans"][0]["coverage"]["reason_codes"] == ["evidence_index_truncated"]
+    assert edited["health"] == "partial"
+    assert edited["epoch"] == 0
+    assert edited["manifest_digest"] != payload["manifest_digest"]
 
-    # An ungoverned span is summarized once and never annotated per line.
+    # Partial health renders an explicit boundary line rather than reading as silence.
     edited_lines = edited_human.strip().splitlines()
-    assert len(edited_lines) == 3
-    assert edited_lines[0] == (
+    assert edited_lines[0] == f"partial  {WORKING_SOURCE}  [evidence_index_truncated]"
+    assert edited_lines[1] == (
         "Cruxible coverage: spans 0 exact, 0 drifted, 0 candidates, 1 none; "
         "cards 0 exact, 0 drifted, 0 candidates"
     )
-    assert not any("none" in line for line in edited_lines[1:])
-    assert WORKING_SOURCE not in edited_human
+    assert edited_lines[2].startswith("coverage partial for 1 returned spans at generation ")
 
     # 4. Nothing about accepted state moved: the coordinate is the one the
     #    Claim was accepted at, and coverage appended no receipt to reach it.
     assert edited["at"] == exported["coordinate"]
+
+    # 5. Embedded self-source passage between a heading and footer: default
+    #    scoped resolve never falsely reports absence_is_factual=True, while
+    #    explicit full-instance resolve (only_observed_sources=False) finds
+    #    the content_equivalent candidate and proves absence once edited away.
+    from cruxible_core.coverage.adapter import observe_working_source
+    from cruxible_core.coverage.contracts import LogicalSourceIdentity
+    from cruxible_core.runtime.playbill_manager import get_playbill_manager
+    from cruxible_core.service.discovery.coverage import service_resolve_playbill_coverage
+
+    instance = get_playbill_manager().get(payload["instance_id"])
+    embedded_source = LogicalSourceIdentity(plane="external", identity="workspace.other")
+    embedded_bytes = b"# Heading\n\n" + GOVERNED_BYTES + b"\nFooter\n"
+    embedded_obs = observe_working_source(embedded_source, embedded_bytes)
+
+    scoped_embedded = service_resolve_playbill_coverage(
+        instance,
+        instance_id=payload["instance_id"],
+        observations=(embedded_obs,),
+    )
+    assert scoped_embedded.health == "partial"
+    assert scoped_embedded.spans[0].absence_is_factual is False
+    assert "evidence_index_truncated" in scoped_embedded.spans[0].coverage.reason_codes
+
+    full_embedded = service_resolve_playbill_coverage(
+        instance,
+        instance_id=payload["instance_id"],
+        observations=(embedded_obs,),
+        only_observed_sources=False,
+    )
+    assert full_embedded.health == "complete"
+    assert full_embedded.spans[0].match_state == "candidate"
+    assert full_embedded.spans[0].cards[0].match_basis == "content_equivalent"
+
+    absent_obs = observe_working_source(
+        embedded_source,
+        embedded_bytes.replace(b"accepted", b"rejected"),
+    )
+    full_absent = service_resolve_playbill_coverage(
+        instance,
+        instance_id=payload["instance_id"],
+        observations=(absent_obs,),
+        only_observed_sources=False,
+    )
+    assert full_absent.health == "complete"
+    assert full_absent.spans[0].match_state == "none"
+    assert full_absent.spans[0].absence_is_factual is True
 
 
 def test_cli_delivers_exact_then_relocated_exact_then_drifted_for_a_foreign_source(
@@ -418,7 +468,9 @@ def test_cli_delivers_exact_then_relocated_exact_then_drifted_for_a_foreign_sour
     assert payload["summary"]["exact"] == 1
     assert payload["summary"]["drifted"] == 0
     assert payload["summary"]["candidate"] == 0
-    assert payload["health"] == "complete"
+    # Default served resolve is scoped (only_observed_sources=True); partial
+    # health still proves freshness and admits `exact` while refusing false absence.
+    assert payload["health"] == "partial"
 
     # The daemon fetched nothing, and the accepted law evidence says so: every
     # Capture behind this Claim is graded self-asserted, including the one that
@@ -609,7 +661,7 @@ def test_cli_coverage_manifest_view_renders_the_boundary_over_the_catalogued_sco
     ).stdout
 
     lines = status.strip().splitlines()
-    assert lines[0] == "Cruxible coverage manifest: epoch 0, health complete, boundary complete"
+    assert lines[0] == "Cruxible coverage manifest: epoch 0, health partial, boundary incomplete"
     assert lines[1].startswith("instance ")
     assert "watcher absent, access profile cruxible.coverage.read" in lines
     assert "scope 2 source(s):" in lines

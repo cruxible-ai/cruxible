@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from cruxible_client import Cruxible
+from cruxible_client.authoring.schema_stub import RenderedSchemaStub
 from cruxible_client.authoring.vocabulary_file import _field_entry, entry_input, lower_entry
 from cruxible_client.contracts.shapes import EnumType
 from cruxible_client.contracts.vocabulary_file import VocabularyField
@@ -52,7 +53,10 @@ def test_schema_stub_renders_literal_members_for_ordered_and_plain_enums(tmp_pat
     assert "Literal[" in plain_stub
     assert "low" in plain_stub and "high" in plain_stub
     assert "class Vulnerability(Subject):" in ranked_stub
-    assert "class VulnerabilityPatch(TypedDict, total=False):" in ranked_stub
+    for stub in (ranked_stub, plain_stub):
+        assert isinstance(stub, RenderedSchemaStub) and stub.types_text is not None
+        assert "class VulnerabilityPatch(TypedDict, total=False):" in stub.types_text
+        compile(stub.types_text, "schema_types.py", "exec")
     compile(ranked_stub, "schema.py", "exec")
     compile(plain_stub, "schema.py", "exec")
 

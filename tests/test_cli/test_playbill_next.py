@@ -179,8 +179,8 @@ def test_cli_next_delta_labels_additions_and_removals(
                 ],
                 unobserved_domains=[],
                 status=HEALTHY_STATUS,
-                items=[removed, added],
-                total_items=2,
+                items=[added],
+                total_items=1,
                 result_digest="sha256:" + str(self.calls) * 64,
                 delta_since="sha256:" + "0" * 64,
                 attestation_head_digest="sha256:" + "9" * 64,
@@ -214,7 +214,7 @@ def test_cli_next_delta_labels_additions_and_removals(
     )
 
     assert result.exit_code == 0, result.output
-    assert "removed  warning  claim_conflicted  Claim:removed" in result.output
+    assert f"removed  {removed['item_id']}" in result.output
     assert "added  repair  claim_uncovered  Claim:added" in result.output
     assert client.calls == 1
 

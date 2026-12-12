@@ -37,7 +37,11 @@ from cruxible_core.indexes.logical_digest import (
     store_table_sums,
     stored_table_sums,
 )
-from cruxible_core.indexes.projection import PROJECTION_STORAGE_SCHEMA_VERSION, AssemblerRequest
+from cruxible_core.indexes.projection import (
+    PROJECTION_STORAGE_SCHEMA_VERSION,
+    AssemblerRequest,
+    ProjectionBuildInputGuard,
+)
 from cruxible_core.indexes.sql_batch import execute_in, insert_rows, select_in
 from cruxible_core.indexes.typed_state import (
     OWNER_CODECS,
@@ -279,6 +283,7 @@ def authenticate_source_rows(projection: Any, *, repository: Any) -> None:
             "provider_heads",
             "provider_control_domains",
             "provider_pinners",
+            "provider_retained_locks",
             "provider_operations",
             "runbook_lines",
             *(owner.table for owner in OWNER_CODECS),
@@ -411,6 +416,7 @@ def replace_rows(
     bodies: Any = None,
     whole_checks: bool = True,
     historical_provider_source: Callable[[str, int], bytes | None] | None = None,
+    input_guard: ProjectionBuildInputGuard | None = None,
 ) -> None:
     from cruxible_core.indexes.claim_units import refresh_claim_units
     from cruxible_core.indexes.pair_units import ClaimState, refresh_pair_index
@@ -474,9 +480,18 @@ def replace_rows(
     evidence_before = evidence_states(connection, evidence_claims)
     from cruxible_core.indexes.provider_heads import remove_provider_domains
 
-    remove_provider_domains(
-        connection, [identity for _path, identity, kind in replaced if kind == "provider"]
-    )
+    replaced_provider_identities = [
+        identity for _path, identity, kind in replaced if kind == "provider"
+    ]
+    removed_provider_names = [
+        str(row[0])
+        for row in select_in(
+            connection,
+            "SELECT DISTINCT provider_name FROM providers WHERE identity IN ({})",
+            replaced_provider_identities,
+        )
+    ]
+    remove_provider_domains(connection, replaced_provider_identities)
     incoming_claims = {row.identity for row in parsed.envelopes if row.kind == "claim"}
     incoming_claim_paths = {
         row.path: row.identity for row in parsed.envelopes if row.kind == "claim"
@@ -518,6 +533,14 @@ def replace_rows(
         [identity for _path, identity, kind in replaced if kind == "runbook"],
     )
     identities = [identity for _path, identity, _kind in replaced]
+    touched_pin_targets: set[str] = {
+        str(row[0])
+        for row in select_in(
+            connection,
+            "SELECT DISTINCT target_identity FROM provider_pinners WHERE source_identity IN ({})",
+            identities,
+        )
+    }
     for table in ("provider_pinners", "claim_type_names", "vocabulary_terms"):
         execute_in(connection, f"DELETE FROM {table} WHERE source_identity IN ({{}})", identities)
     execute_in(
@@ -548,7 +571,28 @@ def replace_rows(
     )
     from cruxible_core.indexes.provider_heads import refresh_provider_heads
 
-    refresh_provider_heads(connection, sources, historical_source=historical_provider_source)
+    if changed:
+        incoming_pinners = [
+            row.identity for row in parsed.envelopes if row.kind in {"line", "procedure"}
+        ]
+        if incoming_pinners:
+            touched_pin_targets.update(
+                str(row[0])
+                for row in select_in(
+                    connection,
+                    "SELECT DISTINCT target_identity FROM provider_pinners "
+                    "WHERE source_identity IN ({})",
+                    incoming_pinners,
+                )
+            )
+    refresh_provider_heads(
+        connection,
+        sources,
+        historical_source=historical_provider_source,
+        removed_provider_names=removed_provider_names,
+        removed_provider_identities=replaced_provider_identities,
+        touched_pin_targets=None if not changed else touched_pin_targets,
+    )
     if not changed:
         refresh_subject_keys(connection)
         refresh_claim_units(connection)
@@ -616,6 +660,10 @@ def replace_rows(
             changed_kinds=key_kinds,
         )
         refresh_stale_based_on_pins(connection, changed_claims=evidence_claims | incoming_claims)
+    capture_sections: dict[str, tuple[str, tuple[str, ...], str] | None] | None = (
+        {} if bodies is not None else None
+    )
+    capture_observed_at: dict[str, int] | None = {} if bodies is not None else None
     if bodies is not None:
         published = {
             "Claim": {
@@ -640,9 +688,21 @@ def replace_rows(
             sources,
             bodies=bodies,
             owner_exists=lambda kind, identity: identity in published[kind],
+            input_guard=input_guard,
+            capture_sections=capture_sections,
+            capture_observed_at=capture_observed_at,
         )
     # After the citation index: a Claim's section citations are read from it.
-    refresh_backlinks(connection, parsed=parsed, sources=sources, replaced=replaced, bodies=bodies)
+    refresh_backlinks(
+        connection,
+        parsed=parsed,
+        sources=sources,
+        replaced=replaced,
+        bodies=bodies,
+        input_guard=input_guard,
+        capture_sections=capture_sections,
+        capture_observed_at=capture_observed_at,
+    )
     if not changed:
         rebuild_evidence_counts(connection)
     else:
@@ -801,12 +861,62 @@ def initialize(
     assembler_implementation: str,
     resolve_digest: Callable[[str], Iterable[str]] | None = None,
     bodies: Any = None,
+    max_database_bytes: int | None = None,
+    progress_check: Callable[[int], None] | None = None,
+    input_guard: ProjectionBuildInputGuard | None = None,
 ) -> dict[str, int]:
+    if max_database_bytes is not None and max_database_bytes < 4096:
+        raise sqlite3.OperationalError("database or disk is full (budget smaller than one page)")
     connection = sqlite3.connect(path)
+    progress_error: list[BaseException] = []
     try:
+        if max_database_bytes is not None:
+            page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
+            max_pages = max_database_bytes // max(page_size, 512)
+            if max_pages < 1:
+                raise sqlite3.OperationalError(
+                    "database or disk is full (budget smaller than one page)"
+                )
+            # Ephemeral staging builds live in a private disposable directory that is
+            # deleted whole on failure; keeping rollback journals and temp B-trees in
+            # memory prevents unbounded auxiliary disk files outside max_page_count,
+            # while cache_size caps SQLite's per-connection page cache at 2 MiB to
+            # match the historical coordinator's conservative SQLite memory estimate.
+            connection.execute("PRAGMA journal_mode = MEMORY")
+            connection.execute("PRAGMA temp_store = MEMORY")
+            connection.execute("PRAGMA cache_size = -2048")
+            connection.execute(f"PRAGMA max_page_count = {max_pages}")
+        if progress_check is not None:
+
+            def _progress() -> int:
+                if progress_error:
+                    return 0
+                try:
+                    try:
+                        size = path.stat().st_size
+                    except FileNotFoundError:
+                        size = 0
+                    progress_check(size)
+                except BaseException as exc:
+                    progress_error.append(exc)
+                    return 1
+                return 0
+
+            connection.set_progress_handler(_progress, 5_000)
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute(f"PRAGMA user_version={PROJECTION_STORAGE_SCHEMA_VERSION}")
         connection.executescript(complete_schema_sql())
+        if max_database_bytes is not None:
+            page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
+            max_pages = max_database_bytes // max(page_size, 512)
+            if max_pages < 1:
+                raise sqlite3.OperationalError(
+                    "database or disk is full (budget smaller than one page)"
+                )
+            connection.execute("PRAGMA journal_mode = MEMORY")
+            connection.execute("PRAGMA temp_store = MEMORY")
+            connection.execute("PRAGMA cache_size = -2048")
+            connection.execute(f"PRAGMA max_page_count = {max_pages}")
         from cruxible_core.indexes.provider_heads import cold_provider_source
 
         replace_rows(
@@ -817,7 +927,16 @@ def initialize(
             sources=sources,
             resolve_digest=resolve_digest,
             bodies=bodies,
+            input_guard=input_guard,
         )
+        if progress_check is not None:
+            page_count = int(connection.execute("PRAGMA page_count").fetchone()[0])
+            page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
+            try:
+                disk_size = path.stat().st_size
+            except FileNotFoundError:
+                disk_size = 0
+            progress_check(max(disk_size, page_count * page_size))
         connection.execute(
             "INSERT INTO compiler_coordinates VALUES (1,?,?)",
             (request.schema_version, request.compiler_digest),
@@ -846,7 +965,16 @@ def initialize(
         connection.commit()
         verify_schema(connection)
         return row_counts(connection)
+    except sqlite3.Error:
+        if progress_error:
+            raise progress_error[0] from None
+        raise
     finally:
+        if progress_check is not None:
+            try:
+                connection.set_progress_handler(None, 0)
+            except sqlite3.Error:
+                pass
         connection.close()
 
 

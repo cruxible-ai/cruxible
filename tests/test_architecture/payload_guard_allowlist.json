@@ -62,6 +62,14 @@
     "packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py::CaptureView.content": {
       "keys": ["body_base64"],
       "reason": "L3 transport: the SDK decodes a dereference selection's base64 body (dereference selections)"
+    },
+    "src/cruxible_core/cli/inspect_export.py::capture_metadata_only": {
+      "keys": ["body_base64"],
+      "reason": "L3 transport: CLI `capture read --metadata-only` omits base64 bytes from the transport response"
+    },
+    "src/cruxible_core/cli/inspect_export.py::export_capture_read": {
+      "keys": ["body_base64"],
+      "reason": "L3 transport: CLI `capture read` decodes the transport response's base64 bytes to `.cruxible/inspect/captures/`"
     }
   },
   "domain_names": {

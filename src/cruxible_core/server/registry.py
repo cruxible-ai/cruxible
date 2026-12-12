@@ -30,6 +30,7 @@ from cruxible_core.server.config import (
     get_server_state_root,
     within_state_root,
 )
+from cruxible_core.storage import instance_membership_lock
 from cruxible_core.storage.preview_fence import refuse_write_while_previewing
 
 LOCAL_FILESYSTEM_BACKEND = "local_filesystem"
@@ -517,7 +518,7 @@ class InstanceRegistry:
                 location = relative.as_posix()
         created_at = format_datetime(utc_now())
         instance_id = preferred_instance_id or new_id("inst", length=16, separator="_")
-        with self._connect() as conn:
+        with instance_membership_lock(self.state_root), self._connect() as conn:
             if observe is not None:
                 conn.execute("BEGIN IMMEDIATE")
                 observe(self._host_state_conn(conn, instance_id))

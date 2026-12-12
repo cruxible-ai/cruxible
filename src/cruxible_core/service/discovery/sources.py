@@ -20,6 +20,19 @@ source and is counted in ``sources_unattributed``; a latest landing whose
 payload or envelope is lost since is listed ``unavailable``, by its run.
 A Capture that names no logical source (a Procedure's emitted output) is in
 no row.
+
+C14 body access: internal landing-index projection
+(``JournalIndex._project_landings`` -> ``capture_selectors.landing_logical_source``)
+indexes each fresh landing's ``logical_source`` once under daemon service access
+so the source-name index stays maintained. When serving a caller's page,
+``source_page`` authorizes each latest Capture once in a batch through
+``CaptureAccessResolver`` before opening its envelope for ``latest``. When a
+Capture is withheld from the caller (restricted kind, derived from a restricted
+kind, or unresolved kind without ``cruxible_body_read_restricted``),
+``source_page`` does not read its envelope to populate ``latest``: ``observed_at``,
+``size``, ``status_detail``, and ``erased`` are omitted, ``status`` comes from
+landing presence alone (matching ``capture_card`` for uncited restricted
+Captures), and Capture body bytes are never read or returned.
 """
 
 from __future__ import annotations
@@ -47,16 +60,25 @@ from cruxible_core.service.discovery.runs import (
     run_identity,
     run_payload,
 )
+from cruxible_core.service.evidence.body_access import (
+    NO_RESTRICTED_ACCESS,
+    CaptureKindAccess,
+    capture_access_resolver,
+)
 from cruxible_core.storage.capture_metadata import capture_envelope
 from cruxible_core.storage.cas import BodyAccessContext
-from cruxible_core.storage.read_positions import unpositioned_operation
+from cruxible_core.storage.read_positions import PositionedBodies, unpositioned_operation
 
 _ACCESS = BodyAccessContext(principal_id="playbill-source-reads", can_read_body=True)
 
 
 @unpositioned_operation
 def source_page(
-    instance: PlaybillInstance, *, limit: int, after: str | None
+    instance: PlaybillInstance,
+    *,
+    limit: int,
+    after: str | None,
+    access: BodyAccessContext | None = None,
 ) -> tuple[tuple[OrientSource, ...], str | None, int]:
     """One page of logical sources by name, where the next continues, and unattributed landings.
 
@@ -72,10 +94,26 @@ def source_page(
     page = journal.index.source_landings(
         stream, bodies=instance.body_store(), limit=limit, after=after
     )
+    payloads: dict[str, Any] = {
+        item.source: run_payload(instance, item.latest.payload_digest) for item in page.sources
+    }
+    latest_digests: list[str] = []
+    for item in page.sources:
+        payload = payloads[item.source]
+        digest = payload.get("capture_digest") if isinstance(payload, Mapping) else None
+        if not isinstance(payload, UnavailablePayload) and isinstance(digest, str):
+            latest_digests.append(digest)
+
+    reader = access or NO_RESTRICTED_ACCESS
     head = instance.accepted_coordinate()
+    withheld: dict[str, CaptureKindAccess] = {}
     with instance.bind_accepted_projection(head) as projection:
         names = CaptureContractNames(instance, head, connection=projection.typed.connection)
         contracts = {item.source: _contracts(names, item) for item in page.sources}
+        if not reader.can_read_restricted and latest_digests:
+            withheld, _notice = capture_access_resolver(
+                instance, head, projection=projection
+            ).withheld(latest_digests, reader)
     from cruxible_core.consumers.next.evidence import evidence_findings_for
 
     def findings_of(digest: str) -> Sequence[Any]:
@@ -85,7 +123,15 @@ def source_page(
         OrientSource(
             logical_source=item.source,
             landings=sum(count for _, count in item.counts),
-            latest=_latest(instance, journal, stream, item, findings_of),
+            latest=_latest(
+                instance,
+                journal,
+                stream,
+                item,
+                findings_of,
+                payload=payloads[item.source],
+                withheld=withheld,
+            ),
             contracts=contracts[item.source],
         )
         for item in page.sources
@@ -117,6 +163,9 @@ def _latest(
     stream: Any,
     item: SourceLandings,
     findings: Any,
+    *,
+    payload: Any,
+    withheld: Mapping[str, CaptureKindAccess],
 ) -> OrientSourceLanding:
     """The latest landing: its record's run and Line, its payload's Capture, that envelope."""
 
@@ -131,11 +180,18 @@ def _latest(
         "run": run,
         "line": None if identity is None else identity[1],
     }
-    payload = run_payload(instance, locator.payload_digest)
     digest = payload.get("capture_digest") if isinstance(payload, Mapping) else None
     if isinstance(payload, UnavailablePayload) or not isinstance(digest, str):
         return OrientSourceLanding(**base, unavailable=True)
     base.update(capture=capture_handle(digest), ref=f"Capture:{digest}")
+    withheld_kind = withheld.get(digest)
+    if withheld_kind is not None:
+        # C14: never read a restricted Capture's envelope for a reader without
+        # cruxible_body_read_restricted; report presence from landing metadata alone.
+        present = PositionedBodies(instance.body_store()).verify(digest)
+        if withheld_kind.contract_digest is None and not present:
+            return OrientSourceLanding(**base, unavailable=True)
+        return OrientSourceLanding(**base, status="available" if present else "unavailable")
     try:
         envelope = capture_envelope(instance.body_store(), digest, access=_ACCESS)
     except (CasError, OSError, ValueError):

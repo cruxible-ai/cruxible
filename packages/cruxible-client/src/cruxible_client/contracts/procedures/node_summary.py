@@ -341,18 +341,34 @@ class RunCounts(_NodeSummary):
             raise ValueError("inbox_new and inbox_seen_again are known together or not at all")
         if new is not None and again is not None and new + again != self.inbox:
             raise ValueError("inbox_new and inbox_seen_again split the inbox count")
-        if self.needs_attention != _needs_attention(
+        # When held > 0 and all other attention triggers are clear, needs_attention
+        # is False if holds were routed to the Line inbox and deduplicated there
+        # (only_if_new=True), and True if holds were unrouted (e.g.
+        # LineFindings(inbox=()) or a direct run) or serialized under pre-fix
+        # 0.7.2 semantics.
+        routed_attention = _needs_attention(
             complete=self.complete,
             refused=self.refused,
             held=self.held,
+            holds_routed=True,
             inbox=self.inbox,
             inbox_new=new,
             unposted=self.inbox_unposted,
-        ):
+        )
+        unrouted_attention = _needs_attention(
+            complete=self.complete,
+            refused=self.refused,
+            held=self.held,
+            holds_routed=False,
+            inbox=self.inbox,
+            inbox_new=new,
+            unposted=self.inbox_unposted,
+        )
+        if self.needs_attention not in {routed_attention, unrouted_attention}:
             raise ValueError(
-                "needs_attention is true exactly when the run was incomplete, held or refused an "
-                "item, posted a new inbox item, left items out under an inbox cap, or "
-                "posted to the inbox without a known split"
+                "needs_attention is true when the run was incomplete, refused an "
+                "item, held an unrouted item, posted a new inbox item, left items out "
+                "under an inbox cap, or posted to the inbox without a known split"
             )
         return self
 
@@ -361,12 +377,27 @@ def _needs_attention(
     *,
     complete: bool,
     refused: int,
-    held: int,
+    held: int = 0,
+    holds_routed: bool = False,
     inbox: int | None,
     inbox_new: int | None,
     unposted: int,
 ) -> bool:
-    if not complete or refused > 0 or held > 0 or unposted > 0:
+    """Whether a finished run needs operator attention.
+
+    Incomplete runs, refused items, cap-truncated postings (``unposted > 0``),
+    unrouted holds (``held > 0`` with ``holds_routed=False``), unreadable inbox
+    counts (``inbox is None``), unknown inbox splits with posts, and new inbox
+    items (``inbox_new > 0``) all fail closed to ``True``. Routed holds
+    deduplicated by ``LineInboxStore.post(..., only_if_new=True)``
+    (``inbox_new == 0`` and ``unposted == 0``) do not re-trigger attention on
+    routine ticks: unread items stay surfaced by ``cruxible next`` until
+    disposed, and disposed items keep their decision.
+    """
+
+    if not complete or refused > 0 or unposted > 0:
+        return True
+    if held > 0 and not holds_routed:
         return True
     if inbox_new is None:
         # Unknown split: any post (or an unreadable count) may be new.
@@ -381,18 +412,24 @@ def run_counts(
     completeness: RunCompleteness | None = None,
     inbox: int | None = 0,
     inbox_new: int | None = None,
+    holds_routed: bool = False,
+    inbox_unposted: int = 0,
 ) -> RunCounts:
     """Fold a run's node summaries, kept findings and completeness into one RunCounts.
 
     ``inbox`` is the run's inbox postings and ``inbox_new`` how many of them
     made a new item, as the inbox recorded when each was posted (``None``:
-    not known). Constant work per node: it reads the summaries the run
-    journaled, never a body.
+    not known). ``holds_routed`` is true only when the run's Line routed
+    ``item_held`` findings to the Line inbox (so deduplicated holds with
+    ``inbox_new == 0`` and ``inbox_unposted == 0`` do not re-trigger attention;
+    unrouted holds fail closed). ``inbox_unposted`` adds any findings left out
+    under an inbox cap (e.g. ``claims_diagnostics_inbox_truncation``) on top of
+    ``post_inbox`` truncations. Constant work per node: it reads the summaries
+    the run journaled, never a body.
     """
 
-    written = settled = proposed = unchanged = retired = held_items = refused = posted = (
-        unposted
-    ) = 0
+    written = settled = proposed = unchanged = retired = held_items = refused = posted = 0
+    unposted = max(inbox_unposted, 0)
     for summary in summaries:
         if isinstance(summary, EgressRunSummary) and summary.kind == "post_inbox":
             posted += summary.emitted
@@ -458,6 +495,7 @@ def run_counts(
             complete=complete,
             refused=refused,
             held=held_items,
+            holds_routed=holds_routed,
             inbox=inbox,
             inbox_new=inbox_new,
             unposted=unposted,

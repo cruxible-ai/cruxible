@@ -153,7 +153,7 @@ def test_public_executor_classifies_journal_boundary_failures(
     def refuse_append(*_args, **_kwargs):  # type: ignore[no-untyped-def]
         raise raised("the journal refused this append")
 
-    monkeypatch.setattr(fixture.journal, "append", refuse_append)
+    monkeypatch.setattr(fixture.journal, "append_many", refuse_append)
     with pytest.raises(ProcedureBoundaryRefused) as caught:
         ProcedureExecutor(
             journal=fixture.journal,

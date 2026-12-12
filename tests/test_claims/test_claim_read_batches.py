@@ -316,3 +316,43 @@ def test_retired_claim_cannot_be_pinned_as_live_backing(seeded, monkeypatch):
                 claim_ids=(identity,),
             ),
         )
+
+
+def test_clean_read_batch_skips_withhold_roundtrip_and_reuses_parsed_memos(
+    seeded, monkeypatch
+) -> None:
+    from cruxible_client.contracts import ClaimViewRecord
+    from cruxible_core.service.claims import claim_reads as claim_reads_mod
+
+    req = request(seeded, subject_paths=PATHS, predicates=STATED)
+    seeded.derived.clear()
+    first = service_read_claim_batch(seeded, request=req)
+    assert first.claims
+    assert first.withheld is None
+
+    def forbidden_withhold(*args, **kwargs):
+        raise AssertionError("unwithheld read-batch must not dump/revalidate via withhold")
+
+    blob_reads: list[tuple[str, ...]] = []
+    original_read_blobs = seeded._ledger.read_blobs
+
+    def counting_read_blobs(oids):
+        blob_reads.append(tuple(oids))
+        return original_read_blobs(oids)
+
+    monkeypatch.setattr(claim_reads_mod, "withhold_evidence_payload", forbidden_withhold)
+    monkeypatch.setattr(seeded._ledger, "read_blobs", counting_read_blobs)
+
+    second = service_read_claim_batch(seeded, request=req)
+    assert blob_reads == []
+    assert [v.model_dump(mode="json") for v in second.claims] == [
+        ClaimViewRecord.model_validate(v.model_dump(mode="json")).model_dump(mode="json")
+        for v in first.claims
+    ]
+
+    seeded.derived.clear()
+    third = service_read_claim_batch(seeded, request=req)
+    assert len(blob_reads) >= 1
+    assert [v.model_dump(mode="json") for v in third.claims] == [
+        v.model_dump(mode="json") for v in first.claims
+    ]

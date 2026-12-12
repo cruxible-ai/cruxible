@@ -160,6 +160,10 @@ def render_orient(result: Mapping[str, Any]) -> str:
             )
             + ("" if behind == 0 else "; refresh: cruxible floor export --force")
         )
+        lines.append(
+            "  Floor map: changes/INDEX, ontology/{INDEX,lines/,procedures/,mandates/}, "
+            "current/<kind>/INDEX  (rg <term> .cruxible/floor)"
+        )
     files = result.get("workspace_files")
     if files is not None:
         more = files["total"] - len(files["paths"])
@@ -1530,21 +1534,15 @@ def next_lines(
     """
 
     lines = next_status_lines(status)
-    if not items:
+    removed_list = tuple(removed_item_ids)
+    if not items and not removed_list:
         lines.append(
             "No changes since the requested queue digest."
             if delta_since is not None
             else "No repair work in the observed domains."
         )
-    removed_ids = frozenset(removed_item_ids)
     for item in items:
-        change = (
-            "removed  "
-            if delta_since is not None and item.item_id in removed_ids
-            else "added  "
-            if delta_since is not None
-            else ""
-        )
+        change = "added  " if delta_since is not None else ""
         row = f"{change}{item.severity}  {item.reason}  {item.subject_identity}"
         about = next_claim_about(item)
         if about is not None:
@@ -1589,6 +1587,9 @@ def next_lines(
             lines.append(
                 f"  also: {finding.severity}  {finding.reason}  {finding.subject_identity}"
             )
+    if delta_since is not None:
+        for removed_id in removed_list:
+            lines.append(f"removed  {removed_id}")
     if unobserved and not brief:
         lines.append("Unobserved: " + "; ".join(unobserved))
     if next_cursor is not None:
@@ -1827,9 +1828,17 @@ def inbox_item_lines(result: Any) -> list[str]:
         ("First", envelope.first_sighting),
         *(("Recent", item) for item in envelope.recent_sightings),
     ):
+        shown_caps = ", ".join(sighting.source_capture_digests)
+        if getattr(sighting, "source_captures_truncated", False):
+            total_caps = int(getattr(sighting, "source_capture_count", 0))
+            if shown_caps:
+                extra = max(0, total_caps - len(sighting.source_capture_digests))
+                shown_caps = f"{shown_caps} (+{extra} more of {total_caps})"
+            else:
+                shown_caps = f"(see recent; {total_caps} captures)"
         lines.append(
             f"{label}: {sighting.run_id} at {format_datetime(sighting.posted_at)} captures "
-            f"{', '.join(sighting.source_capture_digests) or '-'}"
+            f"{shown_caps or '-'}"
         )
     if envelope.disposition_count > len(result.recent_dispositions):
         lines.append(

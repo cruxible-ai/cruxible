@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import base64
 import json
-from dataclasses import dataclass
+from collections.abc import Mapping
+from copy import deepcopy
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
@@ -224,7 +226,7 @@ class CaptureRef:
 
     capture_digest: str
     contract_address: str
-    coordinate: AcceptedCoordinate
+    coordinate: AcceptedCoordinate = field(compare=False, repr=False)
     citation_role: Literal["evidence", "copy", "legacy"]
 
     @property
@@ -234,15 +236,18 @@ class CaptureRef:
         return "CAP-" + self.capture_digest.partition(":")[2][:12]
 
     def __repr__(self) -> str:
-        return (
-            f"CaptureRef({self.handle} {self.citation_role} of {self.contract_address!r}"
-            f" @ {self.coordinate.git_oid[:12]})"
-        )
+        return f"CaptureRef({self.handle} {self.citation_role} of {self.contract_address!r})"
 
 
 @dataclass(frozen=True)
 class CaptureView:
-    """Verified evidence metadata and explicitly available retained material."""
+    """Verified evidence metadata and explicitly available retained material.
+
+    Matches ``cruxible_provider_runtime.CaptureView`` ergonomics: ``.text`` is a
+    UTF-8 property (use ``.decode(encoding)`` for custom encodings), ``.raw_bytes``
+    aliases ``.content``, ``.coordinate`` exposes the Capture's source coordinate,
+    and ``.path`` extracts its relative/source path when present.
+    """
 
     result: CaptureRead
 
@@ -273,11 +278,104 @@ class CaptureView:
             raise ValueError("Capture content is unavailable; inspect result.material for details")
         return base64.b64decode(material.body_access.body_base64, validate=True)
 
-    def text(self, encoding: str = "utf-8") -> str:
+    @property
+    def raw_bytes(self) -> bytes:
+        """Exact retained bytes (alias of ``.content``, matching provider-runtime)."""
+
+        return self.content
+
+    @property
+    def text(self) -> str:
+        """Retained bytes decoded as UTF-8 text (matching provider-runtime)."""
+
+        return self.content.decode("utf-8")
+
+    def decode(self, encoding: str = "utf-8") -> str:
+        """Decode retained bytes using an explicit text encoding."""
+
         return self.content.decode(encoding)
 
     def json(self) -> object:
         return json.loads(self.content)
+
+    @property
+    def accepted_coordinate(self) -> AcceptedCoordinate:
+        """Accepted ledger coordinate at which this Capture was read."""
+
+        return self.result.coordinate
+
+    @property
+    def coordinate(self) -> Any:
+        """Source coordinate dict from ``envelope.source.coordinate`` (provider-runtime parity)."""
+
+        envelope = self.result.envelope
+        if envelope is None:
+            return None
+        source = envelope.source
+        if source.kind == "external":
+            return deepcopy(source.coordinate)
+        if source.kind == "ledger":
+            return source.coordinate.model_dump(mode="json")
+        return None
+
+    @property
+    def path(self) -> str | None:
+        """Relative or artifact path from ``.coordinate`` when present, else ``None``."""
+
+        coord = self.coordinate
+        if isinstance(coord, Mapping):
+            for key in ("relative_path", "path"):
+                val = coord.get(key)
+                if isinstance(val, str) and val:
+                    return val
+        envelope = self.result.envelope
+        if envelope is not None and envelope.source.kind == "ledger":
+            return envelope.source.address.artifact_path
+        return None
+
+    @property
+    def source_identity(self) -> str | None:
+        """Logical source identity for external Captures, else ``None``."""
+
+        envelope = self.result.envelope
+        if envelope is not None and envelope.source.kind == "external":
+            return envelope.source.source_identity
+        return None
+
+    @property
+    def bytes_digest(self) -> str | None:
+        """Content digest committed on the Capture envelope, else ``None``."""
+
+        envelope = self.result.envelope
+        return None if envelope is None else envelope.commitment.digest
+
+    @property
+    def observed_at(self) -> datetime | None:
+        """Observation timestamp recorded on the Capture envelope, else ``None``."""
+
+        envelope = self.result.envelope
+        return None if envelope is None else envelope.observed_at
+
+
+@dataclass(frozen=True)
+class RunSourceCapture:
+    """One consumed source Capture recorded on a ProcedureRun."""
+
+    capture: str
+    digest: str
+    contract: str | None = None
+    grade: Literal["observed", "derived"] | None = None
+    source: str | None = None
+    observed_at: datetime | None = None
+    byte_length: int | None = None
+    path: str | None = None
+    fields: tuple[str, ...] = ()
+    withheld: bool = False
+
+    @property
+    def capture_id(self) -> str:
+        """Alias for ``capture`` (the Capture handle, e.g. ``CAP-...``)."""
+        return self.capture
 
 
 @dataclass(frozen=True)
@@ -690,6 +788,7 @@ __all__ = [
     "RefKind",
     "CaptureRef",
     "CaptureView",
+    "RunSourceCapture",
     "ReferenceKindError",
     "ReferentSensitivity",
     "SourceMapEntry",

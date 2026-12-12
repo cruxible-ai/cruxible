@@ -933,8 +933,8 @@ class PlaybillNextResultV2(_StrictNextModel):
         if self.removed_item_ids and self.delta_since is None:
             raise ValueError("removed next item IDs are valid only on a delta")
         carried_ids = frozenset(item.item_id for item in self.items)
-        if not set(self.removed_item_ids).issubset(carried_ids):
-            raise ValueError("removed next item IDs must name carried delta rows")
+        if set(self.removed_item_ids) & carried_ids:
+            raise ValueError("removed next item IDs must not appear in carried delta items")
         return self
 
     @property
@@ -2970,6 +2970,8 @@ def claim_citation_commitments(
     store: Any,
     claim_types: dict[str, ClaimType | None],
     effective_captures_override: set[str] | None = None,
+    read_context: Any = None,
+    history_reader: Any = None,
 ) -> tuple[tuple[_CitationCommitment, ...], tuple[_UnavailableCitation, ...]]:
     """One live Claim's citation commitments: what each effective citation committed to.
 
@@ -2988,21 +2990,29 @@ def claim_citation_commitments(
     if effective_captures_override is not None:
         effective_captures = set(effective_captures_override)
     else:
-        evidence = _claim_law_evidence(
-            instance,
-            path=claim_path(claim.identity.name),
-            at=coordinate,
-        )
+        path = claim_path(claim.identity.name)
+        if read_context is not None:
+            evidence = read_context.history().law_evidence.get(path)
+            if evidence is None:
+                raise ProposalIntegrityError(
+                    "accepted Claim has no reproducible Claim law evidence"
+                )
+        else:
+            evidence = _claim_law_evidence(
+                instance,
+                path=path,
+                at=coordinate,
+            )
         effective_captures = {item.capture_digest for item in evidence.verdict_captures}
         predecessor_digest = claim.lifecycle.predecessor_digest
         if predecessor_digest is not None:
-            historical = _historical_claim(
+            predecessor = _historical_claim_artifact(
                 instance,
                 coordinate=coordinate,
                 identity=claim.identity.qualified,
                 digest=predecessor_digest,
+                history_reader=history_reader,
             )
-            predecessor = None if historical is None else historical[0]
             if predecessor is None:
                 lineage_note = "predecessor_unresolved"
             elif claim.statement != _statement_with_claim_type_digest(
@@ -3121,6 +3131,47 @@ def claim_citation_commitments(
     return tuple(commitments), tuple(unavailable)
 
 
+def _historical_claim_artifact(
+    instance: PlaybillInstance,
+    *,
+    coordinate: AcceptedProjectionCoordinate,
+    identity: str,
+    digest: str,
+    history_reader: Any = None,
+) -> ClaimArtifact | None:
+    """Read one exact retained ClaimArtifact without resolving its historical coordinate."""
+
+    from cruxible_client.contracts.content_memo import is_sealed, seal
+
+    if history_reader is not None:
+        location = history_reader.artifact(digest, identity=identity)
+        if location is None:
+            return None
+        generation = history_reader.generation(location.occurrence_sequence)
+    else:
+        with instance.accepted_history_reader(
+            at=AcceptedCoordinate.from_internal(coordinate)
+        ) as history:
+            location = history.artifact(digest, identity=identity)
+            if location is None:
+                return None
+            generation = history.generation(location.occurrence_sequence)
+    memo = getattr(instance, "parsed_claim_memo", None)
+    if memo is not None:
+        cached = memo.get((location.path, digest))
+        if isinstance(cached, ClaimArtifact) and cached.identity.qualified == identity:
+            return cached
+    raw = instance.blob_at(generation.git_oid, location.path)
+    if raw is None:
+        return None
+    claim = parse_claim(raw, path=location.path)
+    if claim.identity.qualified != identity or claim_artifact_digest(claim).tagged != digest:
+        raise ProposalIntegrityError("historical Claim differs from its indexed identity or digest")
+    if memo is not None and (is_sealed(claim) or seal(claim)):
+        memo.put((location.path, digest), claim, weight=len(raw) * 5 + len(location.path))
+    return claim
+
+
 def _historical_claim(
     instance: PlaybillInstance,
     *,
@@ -3151,6 +3202,7 @@ def _bounded_claim_lineages(
     coordinate: AcceptedProjectionCoordinate,
     current_claims: Mapping[str, ClaimArtifact],
     max_nodes: int = MAX_DEPENDENCY_LINEAGE_NODES,
+    history_reader: Any = None,
 ) -> tuple[dict[str, tuple[str, ...]], frozenset[str]]:
     """Follow indexed predecessors, at most ``max_nodes`` for each lineage.
 
@@ -3166,16 +3218,17 @@ def _bounded_claim_lineages(
         expected = current.lifecycle.predecessor_digest
         while expected is not None and remaining > 0 and expected not in found:
             remaining -= 1
-            historical = _historical_claim(
+            historical = _historical_claim_artifact(
                 instance,
                 coordinate=coordinate,
                 identity=current.identity.qualified,
                 digest=expected,
+                history_reader=history_reader,
             )
             if historical is None:
                 break
             found.add(expected)
-            expected = historical[0].lifecycle.predecessor_digest
+            expected = historical.lifecycle.predecessor_digest
         if expected is not None:
             incomplete.add(path)
         lineages[path] = tuple(sorted(found))
@@ -4897,13 +4950,21 @@ def _consumer_healths(
     return consumer_health(instance, now=evaluation_time)
 
 
-def _consumer_stalled_items(healths: tuple[ConsumerHealth, ...]) -> tuple[PlaybillNextItemV1, ...]:
+def _consumer_stalled_items(
+    healths: tuple[ConsumerHealth, ...],
+    *,
+    exclude_stopped_lines: frozenset[str] = frozenset(),
+) -> tuple[PlaybillNextItemV1, ...]:
     """A daemon consumer that stopped by itself, or stopped keeping up with its work.
 
     Consumers are operational state, measured now, like mirror health: an arm
     that stopped, or a worker that stopped advancing, is invisible anywhere
     else, and automation that quietly stops is the failure it otherwise hides.
     A deliberate disarm is not a finding. Each kind names its own repair.
+
+    Lines already carrying a ``line_disabled_by_upgrade`` item are excluded when
+    their arm is merely ``stopped`` so an upgrade does not emit two competing
+    findings with the same ``line.enable`` repair.
     """
 
     return tuple(
@@ -4920,7 +4981,13 @@ def _consumer_stalled_items(healths: tuple[ConsumerHealth, ...]) -> tuple[Playbi
             ),
         )
         for health in healths
-        if health.state in {"stopped", "stalled"} and health.repair is not None
+        if health.state in {"stopped", "stalled"}
+        and health.repair is not None
+        and not (
+            health.kind == "lines"
+            and health.state == "stopped"
+            and health.consumer_id in exclude_stopped_lines
+        )
     )
 
 
@@ -7585,7 +7652,14 @@ def _queue_at(
         *_prediction_items(
             instance, evaluation_time=request.evaluation_time, access_profile=request.access_profile
         ),
-        *_consumer_stalled_items(consumer_healths),
+        *_consumer_stalled_items(
+            consumer_healths,
+            exclude_stopped_lines=frozenset(
+                item.subject_identity
+                for item in line_upgrade_items
+                if item.reason == "line_disabled_by_upgrade"
+            ),
+        ),
         *_line_attention_items(
             instance,
             evaluation_time=request.evaluation_time,
@@ -8286,13 +8360,12 @@ def _delta_of(
                 # A new row, or a kept one whose ``since`` moved: ``since`` is
                 # outside ``item_id`` (the row is the same finding), so a delta
                 # compares it to carry the row's current age to its reader.
-                *(
-                    item
-                    for item in full.items
-                    if item.item_id not in previous_ids
-                    or previous_by_id[item.item_id].since != item.since
-                ),
-                *(previous_by_id[item_id] for item_id in previous_ids - current_ids),
+                # Removed rows are reported solely in ``removed_item_ids`` and
+                # never echoed back into ``items``.
+                item
+                for item in full.items
+                if item.item_id not in previous_ids
+                or previous_by_id[item.item_id].since != item.since
             ),
             key=_item_sort_key,
         )
@@ -8456,10 +8529,7 @@ def _page_of(
         ),
     }
     if answer.removed_item_ids:
-        carried = frozenset(item.item_id for item in rows)
-        update["removed_item_ids"] = tuple(
-            item_id for item_id in answer.removed_item_ids if item_id in carried
-        )
+        update["removed_item_ids"] = answer.removed_item_ids if offset == 0 else ()
     return answer.model_copy(update=update)
 
 

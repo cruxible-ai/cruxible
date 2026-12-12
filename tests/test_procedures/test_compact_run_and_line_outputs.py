@@ -204,7 +204,7 @@ def test_cli_line_run_json_is_compact_by_default_and_full_prints_raw_receipt(
     assert compact_payload["result"]["truncated"] is True
     assert compact_payload["terminal_egress"][0]["children_count"] == 25
     assert "children" not in compact_payload["terminal_egress"][0]
-    assert compact_payload["proof"] == f"cruxible get ProcedureRun:{state.run_id} --detail proof"
+    assert compact_payload["inspect"] == f"cruxible get ProcedureRun:{state.run_id}"
 
     # --full preserves the complete raw ProcedureRunState receipt.
     assert full_payload["tag"] == "playbill-procedure-run-state-v2"

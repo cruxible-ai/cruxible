@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import builtins
 import hashlib
 import json
 import os
@@ -106,6 +107,7 @@ from cruxible_client.authoring.sdk_types import (
     ReferenceKindError,
     ReferentSensitivity,
     RefKind,
+    RunSourceCapture,
     SourceMapEntry,
     SourceRef,
     SourceSelectionError,
@@ -795,6 +797,18 @@ class KnowledgeCard:
             "coordinate": self.coordinate.model_dump(mode="json"),
             "value": serialized_value,
         }
+
+    def model_dump(self, *, mode: Literal["json", "python"] = "json") -> dict[str, Any]:
+        """Pydantic-compatible alias for :meth:`to_dict`.
+
+        Accepts ``mode="json"`` or ``mode="python"`` and returns the same
+        JSON-serializable dict as ``to_dict()``.
+        Next: pass ``card.ref`` to ``cx.get(..., detail=...)`` for another detail.
+        """
+
+        if mode not in {"json", "python"}:
+            raise ValueError(f"unsupported mode {mode!r}; expected 'json' or 'python'")
+        return self.to_dict()
 
     def claims(self, predicate: str | None = None) -> tuple[ClaimView, ...]:
         """Return live ``ClaimView`` records for this Subject card at its coordinate.
@@ -4254,7 +4268,7 @@ class Cruxible:
         """Open retained evidence at this SDK coordinate, without refetching it.
 
         ``capture`` is a digest, a ``CAP-<12+ hex>`` handle or a ``CaptureRef``. Next:
-        ``view.text()`` or ``view.json()`` for the material, or pass ``view.ref`` as
+        ``view.text`` or ``view.json()`` for the material, or pass ``view.ref`` as
         ``supported_by=``.
         """
         if isinstance(capture, CaptureRef):
@@ -4874,6 +4888,7 @@ class Cruxible:
             dry_run=dry_run,
             accept=accept,
             at=self._write_at(at),
+            _default_at=isinstance(at, _Unset) and not self._pinned,
         )
 
     def target(
@@ -5129,25 +5144,43 @@ class Cruxible:
         claim_type: str | None = None,
         model: type[Any] | None = None,
         field: str | None = None,
-        subject: str | None = None,
+        fields: Sequence[str] | None = None,
+        subject: str | Ref[Any] | None = None,
         subject_kind: str | None = None,
         subject_param: str | None = None,
         params: Mapping[str, str] | None = None,
         all: int | None = None,
+        max_rows: int | None = None,
         description: str | None = None,
     ) -> StatePipelineInput:
-        """Declare one accepted-state query or Claim read input for a pipeline.
+        """Declare one accepted-state query, Claim view, or typed Subject model read input.
 
-        Pass ``query=`` for a named query, ``claim_type=`` for a predicate, or
-        ``model=Model, field="attr"`` to derive the ClaimType predicate and
-        ``subject_kind`` from a typed ``Subject`` subclass.
+        Pass ``model=Model`` (optionally with ``fields=[...]``, ``subject=...``,
+        ``all=`` / ``max_rows=``) to auto-synthesize a governed ``QueryDefinition``
+        and row contract returning uniform ``list[dict]`` rows with ``subject_id``
+        and present model fields. Pass ``model=Model, field="attr"`` for the
+        single-field Claim-view path, or pass ``query=`` / ``claim_type=`` directly.
 
         Next: pass the returned input to ``cx.pipeline(..., inputs=...)``.
         """
         from cruxible_client.authoring.pipeline import PipelineError, _is_subject_type
+        from cruxible_client.authoring.schema import Ref
+
+        if all is not None and max_rows is not None and all != max_rows:
+            raise PipelineError(
+                f"state_input {name!r}: pass either all= or max_rows=, not conflicting values "
+                f"({all!r} vs {max_rows!r})"
+            )
+        resolved_all = max_rows if max_rows is not None else all
 
         resolved_claim_type = claim_type
         resolved_kind = subject_kind
+        resolved_model: type[Any] | None = None
+        resolved_fields: tuple[str, ...] | None = None
+
+        if field is not None and fields is not None:
+            raise PipelineError(f"state_input {name!r}: do not combine field= with fields=")
+
         if model is not None:
             if not _is_subject_type(model):
                 raise PipelineError(
@@ -5157,12 +5190,6 @@ class Cruxible:
                 raise PipelineError(
                     f"state_input {name!r}: do not combine model= with query= or claim_type="
                 )
-            if not field:
-                raise PipelineError(
-                    f"state_input {name!r}: model={model.__name__} requires field='...' "
-                    "(multi-field Subject hydration is not implicit; pass query= for a multi-field "
-                    "read or one state_input per field)"
-                )
             model_kind = model.subject_kind()
             if subject_kind is not None and subject_kind != model_kind:
                 raise PipelineError(
@@ -5170,29 +5197,73 @@ class Cruxible:
                     f"{model.__name__}.subject_kind() ({model_kind!r})"
                 )
             model_fields = model.subject_fields()
-            if field in model_fields:
-                resolved_claim_type = model_fields[field].predicate
-            elif field == "id" and not model.key_fields() and not model.minted:
-                resolved_claim_type = f"{model_kind}.id"
+            if field is not None:
+                if field in model_fields:
+                    resolved_claim_type = model_fields[field].predicate
+                elif field == "id" and not model.key_fields() and not model.minted:
+                    resolved_claim_type = f"{model_kind}.id"
+                else:
+                    avail = ", ".join(sorted(model_fields)) or "none"
+                    raise PipelineError(
+                        f"state_input {name!r}: {model.__name__} has no field {field!r} "
+                        f"(available: {avail})"
+                    )
             else:
-                avail = ", ".join(sorted(model_fields)) or "none"
-                raise PipelineError(
-                    f"state_input {name!r}: {model.__name__} has no field {field!r} "
-                    f"(available: {avail})"
-                )
+                if params:
+                    raise PipelineError(
+                        f"state_input {name!r}: do not combine multi-field model= with params="
+                    )
+                if fields is not None:
+                    if isinstance(fields, (str, bytes)):
+                        raise PipelineError(
+                            f"state_input {name!r}: fields= must be a sequence of field names, "
+                            f"not {type(fields).__name__}"
+                        )
+                    selected = tuple(dict.fromkeys(fields))
+                    if not selected:
+                        raise PipelineError(f"state_input {name!r}: fields= must not be empty")
+                    avail = ", ".join(sorted(model_fields)) or "none"
+                    for fname in selected:
+                        if fname not in model_fields:
+                            raise PipelineError(
+                                f"state_input {name!r}: {model.__name__} has no field {fname!r} "
+                                f"(available: {avail})"
+                            )
+                    resolved_fields = selected
+                else:
+                    resolved_fields = tuple(model_fields.keys())
+                resolved_model = model
             resolved_kind = model_kind
-        elif field is not None:
-            raise PipelineError(f"state_input {name!r}: field= requires model=")
+        else:
+            if field is not None:
+                raise PipelineError(f"state_input {name!r}: field= requires model=")
+            if fields is not None:
+                raise PipelineError(f"state_input {name!r}: fields= requires model=")
+
+        resolved_subject: str | None
+        if isinstance(subject, Ref):
+            if resolved_kind is not None and subject.kind != resolved_kind:
+                raise PipelineError(
+                    f"state_input {name!r}: subject {subject!r} kind {subject.kind!r} "
+                    f"conflicts with subject_kind {resolved_kind!r}"
+                )
+            if resolved_kind is None:
+                resolved_kind = subject.kind
+            resolved_subject = subject.id
+        else:
+            resolved_subject = subject
 
         return StatePipelineInput(
             name=name,
             query=query,
             claim_type=resolved_claim_type,
-            subject=subject,
+            model=resolved_model,
+            fields=resolved_fields,
+            subject=resolved_subject,
             subject_kind=resolved_kind,
             subject_param=subject_param,
             params=tuple(sorted((params or {}).items())),
-            all=all,
+            all=resolved_all,
             description=description,
         )
 
@@ -6766,25 +6837,53 @@ class Cruxible:
 
         return self._client.kit_status(self._instance_id)
 
+    if TYPE_CHECKING:
+
+        @overload
+        def list(
+            self,
+            model: type[SubjectT],
+            *,
+            where: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+            limit: int = 100,
+            at: AcceptedCoordinate | GetCoordinate | str | None = None,
+            include_retired: bool = False,
+            **filters: Any,
+        ) -> builtins.list[SubjectT]: ...
+
+        @overload
+        def list(
+            self,
+            model: str,
+            *,
+            where: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+            limit: int = 100,
+            at: AcceptedCoordinate | GetCoordinate | str | None = None,
+            include_retired: bool = False,
+            **filters: Any,
+        ) -> builtins.list[dict[str, Any]]: ...
+
     def list(
         self,
-        model: type[SubjectT],
+        model: type[SubjectT] | str,
         *,
         where: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
         limit: int = 100,
         at: AcceptedCoordinate | GetCoordinate | str | None = None,
         include_retired: bool = False,
         **filters: Any,
-    ) -> list[SubjectT]:
-        """List typed ``Subject`` records with plain field values and opt-in provenance.
+    ) -> builtins.list[SubjectT] | builtins.list[dict[str, Any]]:
+        """List Subjects by ``Subject`` model class or string kind name with all live fields.
 
-        Pass equality filters directly as keyword arguments (for example
-        ``cx.list(Decision, status="active")``) or via ``where=``.
-        Next: access fields directly (for example ``item.status``) or call
-        ``item.proof(field)`` for claim provenance.
+        Pass a ``Subject`` subclass (``cx.list(Decision, status="active")``) to receive
+        typed model instances, or a string kind name (``cx.list("my.decision", limit=500)``)
+        to receive hydrated ``dict[str, Any]`` rows. Auto-paginates up to ``limit``
+        (capped at 5000) and hydrates all live fields via batched claim reads.
+
+        Next: inspect one Subject with ``cx.get(ref)`` or update it in ``cx.tx(...)``.
         """
 
-        from cruxible_client.authoring.tx import list_subjects
+        from cruxible_client.authoring.tx import list_kind_rows, list_subjects
 
         merged_where: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = where
         if filters:
@@ -6797,6 +6896,15 @@ class Cruxible:
                     *where,
                     *({"field": key, "eq": val} for key, val in filters.items()),
                 ]
+        if isinstance(model, str):
+            return list_kind_rows(
+                self,
+                model,
+                where=merged_where,
+                limit=limit,
+                at=at,
+                include_retired=include_retired,
+            )
         return list_subjects(
             self,
             model,
@@ -7072,10 +7180,60 @@ class Cruxible:
             self._instance_id,
             request=GetRequest(ref=read.ref, detail=read.detail, at=read.at, surface="sdk"),
         )
-        if result.evidence is None:  # pragma: no cover - evidence always answers a Claim
+        from cruxible_client.contracts.get_reads import GetEvidence
+
+        if not isinstance(
+            result.evidence, GetEvidence
+        ):  # pragma: no cover - evidence always answers a Claim
             raise WholeValueUnavailable(f"get({read.ref!r}) answered no evidence")
         value: object = result.evidence.value
         return value
+
+    def run_source_captures(
+        self,
+        run_id: str,
+        *,
+        include_derived: bool = False,
+    ) -> builtins.list[RunSourceCapture]:
+        """Return bounded consumed source Captures for a ProcedureRun via ``detail="evidence"``.
+
+        Uses ``get ProcedureRun:<id> detail="evidence"`` rather than loading the full
+        ``detail="proof"`` envelope, respecting C14 ``BodyRestricted`` withholding.
+        By default omits derived output Captures (``grade="derived"``) so callers get
+        primary observed inputs (plus any withheld entries); pass ``include_derived=True``
+        to include derived Captures too.
+
+        Next: read a Capture's bytes with ``cx.capture(item.digest)`` or inspect it via
+        ``cx.get(item.capture)``.
+        """
+        from cruxible_client.contracts.get_reads import GetRunEvidence
+
+        bare_run = run_id.removeprefix("ProcedureRun:").strip()
+        if not bare_run:
+            raise ValueError("run_id must be a non-empty ProcedureRun id")
+        result = self._get(f"ProcedureRun:{bare_run}", "evidence", None, None)
+        ev = result.evidence
+        if not isinstance(ev, GetRunEvidence):
+            return []
+        out: list[RunSourceCapture] = []
+        for item in ev.captures:
+            if not include_derived and item.grade == "derived" and not item.withheld:
+                continue
+            out.append(
+                RunSourceCapture(
+                    capture=item.capture,
+                    digest=item.digest,
+                    contract=item.contract,
+                    grade=item.grade,
+                    source=item.source,
+                    observed_at=item.observed_at,
+                    byte_length=item.byte_length,
+                    path=item.path,
+                    fields=item.fields,
+                    withheld=item.withheld,
+                )
+            )
+        return out
 
     def read_whole_many(self, previews: Iterable[TruncatedText]) -> dict[str, object]:
         """Many previews' whole values in few reads: ``{claim: value}``.
@@ -8052,7 +8210,7 @@ class Line:
             event=event,
             repeat=repeat,
             evaluation_time=cx._evaluation_time(),
-            **({"parameters": dict(parameters)} if parameters is not None else {}),
+            parameters=None if parameters is None else dict(parameters),
         )
         return ProcedureRun(cx, result)
 
@@ -8062,10 +8220,10 @@ class Line:
         *,
         preserve_scope: bool = True,
         expires: str | timedelta | datetime | None = None,
-        expires_at: datetime | None = None,
-        valid_from: datetime | None = None,
+        expires_at: str | datetime | None = None,
+        valid_from: str | datetime | None = None,
         grants: Literal["propose", "settle"] | None = None,
-        scope: Sequence[MandateScopeAuthoring] | None = None,
+        scope: Sequence[MandateScopeAuthoring | Mapping[str, Any]] | None = None,
         subject_creation: Sequence[str] | None = None,
         subjects: Literal["expected"] | None = None,
         suspended: bool | None = None,

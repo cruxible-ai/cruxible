@@ -355,6 +355,7 @@ OWNER_CODECS = (
             ("provider_name", "TEXT NOT NULL"),
             ("build_key", "TEXT"),
             ("distribution_version", "TEXT"),
+            ("lock_sha256", "TEXT"),
             ("registration_sequence", "INTEGER NOT NULL"),
         ),
     ),
@@ -630,6 +631,7 @@ def schema_sql() -> str:
             # The builds of one provider name: newest-build resolution and the
             # build verbs read one name's rows, never every Provider.
             "CREATE INDEX providers_by_name ON providers(provider_name,identity)",
+            "CREATE INDEX providers_by_lock ON providers(lock_sha256,identity) WHERE lock_sha256 IS NOT NULL",
             # Newest-by-name resolution (``get Contract:<name>``) and the orient
             # contracts page both order by (name, version); without this, both
             # cost a scan and a temporary sort of every accepted Contract.
@@ -941,6 +943,8 @@ def owner_values(owner: OwnerCodec, source: Any) -> dict[str, SQLValue]:
     if owner.kind == "provider":
         runtime = getattr(source, "runtime_artifact", None)
         result["distribution_version"] = None if runtime is None else runtime.distribution.version
+        local_env = None if runtime is None else getattr(runtime, "local_env", None)
+        result["lock_sha256"] = None if local_env is None else str(local_env.lock_sha256)
         result["registration_sequence"] = 0
     if owner.kind == "capture-contract":
         from cruxible_client.contracts.captures import capture_body_access, capture_components

@@ -104,12 +104,45 @@ def _journal_world(tmp_path: Path, runs: int):  # type: ignore[no-untyped-def]
         record(run, "attempt_finalized")
     record("RUN-open", "admission_bound", "occ-open")
     record("RUN-open", "node_fired")
+    from cruxible_core.exhaust.journal_index import (
+        _intern_partition,
+        _intern_run,
+        _intern_stream,
+        _pack_digest,
+    )
+
     with backend.index.connection() as conn:
+        stream_id = _intern_stream(conn, key)
+        part_id = _intern_partition(conn, "line:a")
+        run_cache: dict[str, int] = {}
+        packed_rows = []
+        for row in rows:
+            run_id = row[8]
+            run_ref = run_cache.get(run_id)
+            if run_ref is None:
+                run_ref = _intern_run(conn, run_id)
+                run_cache[run_id] = run_ref
+            packed_rows.append(
+                (
+                    stream_id,
+                    part_id,
+                    row[2],
+                    row[3],
+                    row[4],
+                    row[5],
+                    row[6],
+                    row[7],
+                    run_ref,
+                    row[9],
+                    _pack_digest(row[10]),
+                    row[11],
+                )
+            )
         conn.executemany(
-            "INSERT INTO records(stream,partition_id,sequence,offset,size,digest,previous,"
-            "event_kind,run_id,occurrence_id,payload_digest,recorded_at) "
+            "INSERT INTO records(stream_id,part_id,sequence,offset,size,digest,previous,"
+            "event_kind,run_ref,occurrence_id,payload_digest,recorded_at) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            rows,
+            packed_rows,
         )
     return backend, stream
 

@@ -1535,6 +1535,12 @@ def playbill_orient(
         identity: contracts.WhoAmI | None = playbill_whoami(instance_id)
     except AuthenticationError:
         identity = None
+    actor = _actor_context()
+    access = BodyAccessContext(
+        principal_id="anonymous" if actor is None else actor.actor_id,
+        can_read_body=_permits("cruxible_body_read", instance_id=instance_id),
+        can_read_restricted=_permits("cruxible_body_read_restricted", instance_id=instance_id),
+    )
     lane_state, lane_code, lane_detail = (
         get_playbill_manager().provider_runtime_operator().lane_status()
     )
@@ -1565,6 +1571,7 @@ def playbill_orient(
         consumers_running=get_playbill_manager().consumer_runner.running,
         vocabulary_at=vocabulary_at,
         full_ids=full_ids,
+        access=access,
     )
 
 
@@ -3066,6 +3073,34 @@ def playbill_line_dispatch(
     return result
 
 
+def _compact_run_state(state: contracts.ProcedureRunState) -> contracts.ProcedureRunState:
+    """Collapse raw outcomes, egress children, findings, and large results for compact runs."""
+
+    from collections import Counter
+
+    from cruxible_client.contracts.operational_reads import (
+        summarize_terminal_egress,
+        trim_run_result_preview,
+    )
+
+    outcome_counts = Counter(str(item.get("event_kind", "unknown")) for item in state.outcomes)
+    preview, truncated = trim_run_result_preview(state.result)
+    egress_summary = [summarize_terminal_egress(item) for item in state.terminal_egress]
+    return state.model_copy(
+        update={
+            "outcomes": [],
+            "outcomes_count": len(state.outcomes),
+            "outcomes_by_kind": dict(sorted(outcome_counts.items())),
+            "terminal_egress": [],
+            "terminal_egress_summary": egress_summary,
+            "result": preview,
+            "result_truncated": truncated,
+            "receipt": None,
+            "findings": [],
+        }
+    )
+
+
 def playbill_line_run(
     instance_id: str,
     line_identity_digest: str,
@@ -3101,9 +3136,10 @@ def playbill_line_run(
         workspace_file_reader=workspace_file_reader,
         evaluation_instant_skew=manager.procedure_run_config().evaluation_instant_skew,
     )
-    return _withhold_run_values(
+    state = _withhold_run_values(
         instance_id, contracts.ProcedureRunState.model_validate(result.model_dump(mode="json"))
     )
+    return _compact_run_state(state) if request.compact else state
 
 
 def playbill_runbook_run(instance_id: str, name: str) -> RunbookRunResult:
@@ -3287,7 +3323,7 @@ def playbill_resolve_coverage(
     at: AcceptedCoordinate | None = None,
     budget: CoverageCardBudget | None = None,
     scan_budget: CoverageScanBudget | None = None,
-    only_observed_sources: bool = False,
+    only_observed_sources: bool = True,
 ) -> contracts.CoverageResult:
     """Resolve one batch of working-set observations into the current coverage result.
 
@@ -3355,7 +3391,17 @@ def playbill_resolve_coverage(
         source_digest = obs_digests.get(source_id)
         if source_digest is None:
             continue
-        if span.health != "complete" or span.omitted_card_count != 0:
+        # When coverage is scoped to observed sources (the served default), a
+        # partial span whose sole reason is ``evidence_index_truncated`` means
+        # only foreign/unobserved exact-bytes Captures were omitted -- every
+        # citation naming this observed source was loaded and scanned completely,
+        # so its verified same-source anchors and source bytes are sound.
+        scoped_foreign_only = (
+            only_observed_sources
+            and span.health == "partial"
+            and span.coverage.reason_codes == ("evidence_index_truncated",)
+        )
+        if (span.health != "complete" and not scoped_foreign_only) or span.omitted_card_count != 0:
             continue
         proved = {
             (proof.commitment_digest, proof.byte_length)

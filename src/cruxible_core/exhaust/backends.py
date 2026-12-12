@@ -421,6 +421,15 @@ class LocalJournalBackend:
         """Read only matching retained records; SQL is a rebuildable locator."""
         return self.index.select(stream, **filters)
 
+    def deferred_proof_event_kinds(
+        self,
+        stream: JournalStreamIdentityV1,
+        *,
+        run_id: str,
+    ) -> frozenset[str]:
+        """Event kinds of proof records still pending/deferred for *run_id*."""
+        return self.index.deferred_proof_event_kinds(stream, run_id=run_id)
+
     def located_records(
         self,
         stream: JournalStreamIdentityV1,
@@ -430,10 +439,19 @@ class LocalJournalBackend:
         bodies: Any,
         access: Any,
         retry: bool = False,
+        expand: bool = True,
+        first_match: bool = False,
     ) -> tuple[tuple[StoredProcedureJournalRecordV1, ...], bool]:
         """Read only the run's records a citation of these locators reads (and whether any wait)."""
         return self.index.located_records(
-            stream, run_id=run_id, locators=locators, bodies=bodies, access=access, retry=retry
+            stream,
+            run_id=run_id,
+            locators=locators,
+            bodies=bodies,
+            access=access,
+            retry=retry,
+            expand=expand,
+            first_match=first_match,
         )
 
     def _records(

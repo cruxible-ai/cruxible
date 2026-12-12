@@ -673,7 +673,17 @@ def service_review_summary(
     evaluation = evidence.read_evaluation(admission.proposal_id)
     digest = evaluation.candidate_digest
     if digest is None or evaluation.evaluated_tree_oid is None:
-        raise ProposalIntegrityError("Refused proposal has no reviewable candidate")
+        diags = list(evaluation.diagnostics)
+        codes = ", ".join(dict.fromkeys(d.code for d in diags))
+        parts = [f"Refused proposal {admission.proposal_id} has no reviewable candidate"]
+        if codes:
+            parts.append(f"diagnostics: [{codes}]")
+        if diags:
+            parts.append(diags[0].message)
+        parts.append(
+            f"Inspect full refusal details with: cruxible get Proposal:{admission.proposal_id}"
+        )
+        raise ProposalIntegrityError("; ".join(parts))
     # Receipt cutoffs and item reasons belong to an admission, even when two
     # admissions carry the same candidate. Their caches and cursors must differ.
     # A build from before C14 records no cited Captures: its candidate values
@@ -1003,11 +1013,17 @@ def _with_changes(
     withheld = summary.withheld is not None
     evidence = instance.proposal_evidence()
     operation = None if withheld else evidence.item_reason_operation(admission)
+    loaded_reasons = (
+        {}
+        if operation is None
+        else evidence.read_item_reasons(
+            operation,
+            [str(row["path"]) for row in rows if "path" in row],
+        )
+    )
 
     def reason(path: str) -> str | None:
-        if operation is None:
-            return None
-        record = evidence.read_item_reason(operation, path)
+        record = loaded_reasons.get(path)
         return None if record is None else record.reason
 
     cited = CitedText(

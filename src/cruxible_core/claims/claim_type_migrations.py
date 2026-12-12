@@ -71,6 +71,7 @@ from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.service.authoring.documents import (
     ProposalInspection,
 )
+from cruxible_core.storage.read_positions import PositionedBodies
 
 CLAIM_TYPE_MIGRATION_DOMAIN = "playbill-claim-type-migration-v1"
 
@@ -1092,10 +1093,11 @@ def _service_migrate_claim_type(
             coordinate, digest, family="procedures/"
         ),
     )
+    service = instance.proposal_service()
     timestamp = _current_generation_timestamp(instance)
     validated = validate_proposal_tree(
         candidate_tree,
-        limits=instance.proposal_service().receive_limits,
+        limits=service.receive_limits,
         base_tree=tree,
     )
     evaluation = evaluate_proposal_tree(
@@ -1103,15 +1105,27 @@ def _service_migrate_claim_type(
         current_tree=tree,
         proposed_tree=validated,
         current=current,
-        bodies=instance.body_store(),
+        bodies=PositionedBodies(instance.body_store()),
         timestamp=timestamp,
         rebased=False,
         actor_id=actor.actor_id,
-        promotion_verifier=instance.proposal_service().promotion_verifier,
-        query_facts_provider=instance.proposal_service().query_facts_provider,
-        principal_registry_provider=instance.accepted_principal_registry,
-        accepted_referents_provider=instance.accepted_referent_coordinates,
-        historical_artifact_provider=instance.accepted_artifact_version,
+        promotion_verifier=service.promotion_verifier,
+        producer_receipt_resolver=service.producer_receipt_resolver,
+        query_facts_provider=service.query_facts_provider,
+        tree_state_provider=service.tree_state_provider,
+        principal_registry_provider=(
+            service.principal_registry_provider or instance.accepted_principal_registry
+        ),
+        retained_tree=instance.immutable_tree_at,
+        claim_law_provider=service.claim_law_provider,
+        attestation_principal_provider=service.attestation_principal_provider,
+        accepted_referents_provider=(
+            service.accepted_referents_provider or instance.accepted_referent_coordinates
+        ),
+        historical_artifact_provider=(
+            service.historical_artifact_provider or instance.accepted_artifact_version
+        ),
+        subject_assignment_authority=service.subject_assignment_authority,
     )
     if evaluation.candidate is None:
         diagnostics = tuple(item.code for item in evaluation.diagnostics)

@@ -642,6 +642,7 @@ def test_batch_replacement_keeps_shared_captures_until_all_new_uses_are_publishe
         "citation_uses",
         "citation_group_members",
         "captures",
+        "claim_cited_captures",
         "source_references",
         "capture_count",
     ):

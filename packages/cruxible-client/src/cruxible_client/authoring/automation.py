@@ -25,6 +25,8 @@ from cruxible_client.authoring.pipeline import (
     PipelineError,
     PipelineStalePreviewError,
     _format_expires,
+    _parse_iso_datetime,
+    _validate_preserved_scope_covers_pipeline,
 )
 from cruxible_client.authoring.procedures import Sequence as ProcedureSequence
 from cruxible_client.contracts.authoring.inputs import ProcedureInput, ProcedureMandateInput
@@ -472,7 +474,7 @@ class AutomationSuccessionDraft:
         line_overrides: Mapping[str, Mapping[str, Any]] | None = None,
         renew_mandate: bool = False,
         mandate_expires: str | timedelta | datetime | None = None,
-        mandate_expires_at: datetime | None = None,
+        mandate_expires_at: str | datetime | None = None,
         rationale: str | None = None,
     ) -> None:
         self._cx = cx
@@ -485,16 +487,16 @@ class AutomationSuccessionDraft:
             )
         if mandate_expires is not None and mandate_expires_at is not None:
             raise PipelineError("Pass either mandate_expires= or mandate_expires_at=, not both.")
-        if mandate_expires_at is not None and not isinstance(mandate_expires_at, datetime):
-            raise PipelineError(
-                "mandate_expires_at= must be a datetime (pass a duration string or timedelta "
-                "via mandate_expires= instead)."
-            )
+        parsed_mandate_expires_at = (
+            None
+            if mandate_expires_at is None
+            else _parse_iso_datetime(mandate_expires_at, label="mandate_expires_at=")
+        )
         self._procedure = procedure
         self.carry_lines = carry_lines
         self.renew_mandate = renew_mandate
-        self._mandate_expires = (
-            mandate_expires if mandate_expires is not None else mandate_expires_at
+        self._mandate_expires: str | timedelta | datetime | None = (
+            mandate_expires if mandate_expires is not None else parsed_mandate_expires_at
         )
         self._bindings = None if bindings is None else dict(bindings)
         self._line_overrides = (
@@ -758,6 +760,9 @@ class AutomationSuccessionDraft:
         mandate_name: str,
         line_name: str,
         mandate: ProcedureMandate,
+        *,
+        scope_override: Sequence[MandateScopeAuthoring] | None = None,
+        valid_from_override: datetime | None = None,
     ) -> ProcedureMandateInput:
         """Build a scope-preserving settle Mandate successor pinned to the carried Line."""
         expires_str, expires_dt = _format_expires(self._mandate_expires)
@@ -768,12 +773,24 @@ class AutomationSuccessionDraft:
                 "previous-span copy is applied. Pass expires= / expires_at= (or "
                 "mandate_expires=), or set renew_mandate=False to demote it to propose."
             )
-        scope_items = list(_mandate_scope_to_authoring(mandate.scope))
+        if scope_override is not None:
+            scope_items = tuple(scope_override)
+        else:
+            scope_items = _mandate_scope_to_authoring(mandate.scope)
+            if isinstance(self._procedure, PipelineDraft):
+                _validate_preserved_scope_covers_pipeline(
+                    self._procedure, scope_items, mandate_name=mandate_name
+                )
         subject_creation = list(mandate.subject_creation)
-        now = self._cx._clock()  # noqa: SLF001
-        valid_from = (
-            mandate.valid_from + timedelta(microseconds=1) if now <= mandate.valid_from else None
-        )
+        if valid_from_override is not None:
+            valid_from: datetime | None = valid_from_override
+        else:
+            now = self._cx._clock()  # noqa: SLF001
+            valid_from = (
+                mandate.valid_from + timedelta(microseconds=1)
+                if now <= mandate.valid_from
+                else None
+            )
         return ProcedureMandateInput(
             kind="procedure_mandate",
             name=mandate_name,
@@ -783,7 +800,7 @@ class AutomationSuccessionDraft:
             valid_from=valid_from,
             expires=expires_str,
             expires_at=expires_dt,
-            scope=tuple(scope_items),
+            scope=scope_items,
             subject_scope=mandate.subject_scope,
             subjects=mandate.subjects,
             condition=_mandate_condition_to_authoring(mandate.condition),
@@ -878,7 +895,7 @@ class Automation:
         line_overrides: Mapping[str, Mapping[str, Any]] | None = None,
         renew_mandate: bool = False,
         mandate_expires: str | timedelta | datetime | None = None,
-        mandate_expires_at: datetime | None = None,
+        mandate_expires_at: str | datetime | None = None,
         rationale: str | None = None,
     ) -> AutomationSuccessionDraft:
         """Build an atomic succession draft carrying affected Lines and Mandates cleanly."""
@@ -911,10 +928,10 @@ class MandateRenewalDraft:
         mandate_name: str,
         preserve_scope: bool = True,
         expires: str | timedelta | datetime | None = None,
-        expires_at: datetime | None = None,
-        valid_from: datetime | None = None,
+        expires_at: str | datetime | None = None,
+        valid_from: str | datetime | None = None,
         grants: Literal["propose", "settle"] | None = None,
-        scope: Sequence[MandateScopeAuthoring] | None = None,
+        scope: Sequence[MandateScopeAuthoring | Mapping[str, Any]] | None = None,
         subject_creation: Sequence[str] | None = None,
         subjects: Literal["expected"] | None = None,
         suspended: bool | None = None,
@@ -922,17 +939,20 @@ class MandateRenewalDraft:
     ) -> None:
         if expires is not None and expires_at is not None:
             raise PipelineError("Mandate renewal takes either expires= or expires_at=, not both.")
-        if expires_at is not None and not isinstance(expires_at, datetime):
-            raise PipelineError(
-                "Mandate renewal expires_at= must be a datetime (pass a duration string or "
-                "timedelta via expires= instead)."
-            )
-        raw_expires = expires if expires is not None else expires_at
+        parsed_expires_at = (
+            None if expires_at is None else _parse_iso_datetime(expires_at, label="expires_at=")
+        )
+        parsed_valid_from = (
+            None if valid_from is None else _parse_iso_datetime(valid_from, label="valid_from=")
+        )
+        raw_expires: str | timedelta | datetime | None = (
+            expires if expires is not None else parsed_expires_at
+        )
         if raw_expires is None or (isinstance(raw_expires, str) and not raw_expires.strip()):
             raise PipelineError(
                 "Mandate renewal requires an explicit expires= (duration such as 'P30D' or "
-                "timedelta) or expires_at= (UTC datetime); no default validity window or "
-                "previous-span copy is applied."
+                "timedelta) or expires_at= (ISO-8601 timestamp or UTC datetime); no default "
+                "validity window or previous-span copy is applied."
             )
         # Validate expires shape eagerly so invalid types/non-positive timedeltas fail immediately.
         _format_expires(raw_expires)
@@ -941,7 +961,7 @@ class MandateRenewalDraft:
         self.mandate_name = mandate_name.removeprefix("ProcedureMandate:").removeprefix("Mandate:")
         self.preserve_scope = preserve_scope
         self._expires_raw = raw_expires
-        self._valid_from = valid_from
+        self._valid_from = parsed_valid_from
         if scope is not None and (not scope or grants != "settle"):
             raise PipelineError(
                 "An explicit renewal scope requires grants='settle' and at least one ClaimType."

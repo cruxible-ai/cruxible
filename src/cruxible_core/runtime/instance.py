@@ -43,6 +43,7 @@ from cruxible_client.contracts.claims import (
 from cruxible_client.contracts.content_memo import artifact_request
 from cruxible_client.contracts.errors import (
     BootstrapError,
+    CasError,
     FormatError,
     InstanceDecommissioned,
     PrincipalIntegrityError,
@@ -228,10 +229,15 @@ from cruxible_core.proposals.settlement import (
     prepare_generation,
     render_generation_descriptor,
 )
+from cruxible_core.runtime.historical_projections import (
+    HistoricalProjectionCoordinator,
+    get_default_historical_projection_coordinator,
+)
 from cruxible_core.runtime.phase_timing import phase
 from cruxible_core.runtime.retention import DEFAULT_RETENTION, RetentionSettings
 from cruxible_core.startup_progress import slow_step
 from cruxible_core.storage import fsync_directory as _fsync_directory
+from cruxible_core.storage import instance_membership_lock
 from cruxible_core.storage.cas import (
     CasObjectMetadata,
     ContentAddressedBodyStore,
@@ -714,6 +720,9 @@ class PlaybillInstance:
         #: What rebuildable and raw operational state is kept (projection
         #: generations, raw-receipt days). Tests replace it here.
         self.retention: RetentionSettings = DEFAULT_RETENTION
+        #: Optional per-instance override for the historical projection coordinator;
+        #: defaults to the process-wide coordinator when None.
+        self._historical_projections: HistoricalProjectionCoordinator | None = None
         #: What creation's base kit add did (accepted, or proposed under
         #: independent approval), when this open ran it; ``None`` otherwise.
         self.base_kit_install: KitChangeResult | None = None
@@ -728,6 +737,17 @@ class PlaybillInstance:
         # Accepted QueryVocabulary per immutable accepted coordinate.
         self.query_vocabulary_memo: BoundedCache[object] = self.derived.memo(
             "query-vocabulary", max_entries=16, max_bytes=16 * 1024 * 1024
+        )
+        # Sealed parsed Claims and admission definitions per immutable accepted version.
+        self.parsed_claim_memo: BoundedCache[object] = self.derived.memo(
+            "parsed-claims", max_entries=16384, max_bytes=64 * 1024 * 1024
+        )
+        self.admission_artifact_memo: BoundedCache[object] = self.derived.memo(
+            "admission-artifacts", max_entries=2048, max_bytes=16 * 1024 * 1024
+        )
+        # Immutable committed blob bytes by Git blob OID (cleared on refresh).
+        self._blob_bytes_memo: BoundedCache[bytes] = self.derived.memo(
+            "accepted-blobs", max_entries=32768, max_bytes=64 * 1024 * 1024
         )
         self.prepared_evaluations = PreparedEvaluationAdapter(
             self.derived, fact_inputs=self.query_fact_inputs
@@ -1241,101 +1261,122 @@ class PlaybillInstance:
                 "independent approval requires at least two active ordinary principals"
             )
         layout = StorageLayout()
-        managed_root.parent.mkdir(parents=True, exist_ok=True)
-        managed_root.mkdir(mode=0o700)
-        os.chmod(managed_root, 0o700)
-        try:
-            for relative in (
-                layout.projections,
-                layout.cas,
-                layout.exhaust,
-                layout.leases,
-            ):
-                directory = managed_root / relative
-                directory.mkdir(mode=0o700)
-                os.chmod(directory, 0o700)
+        # Synchronize sibling instance creation and descriptor publication under
+        # <state_root>/instances/<id> with shared provider environment GC.
+        membership_parent = (
+            managed_root.parent.parent
+            if managed_root.parent.name == "instances"
+            and not managed_root.parent.is_symlink()
+            and managed_root.parent.parent.is_dir()
+            and (
+                (managed_root.parent.parent / "daemon").is_dir()
+                or (managed_root.parent.parent / "provider-environments").is_dir()
+            )
+            else None
+        )
+        with (
+            instance_membership_lock(membership_parent)
+            if membership_parent is not None
+            else nullcontext()
+        ):
+            managed_root.parent.mkdir(parents=True, exist_ok=True)
+            managed_root.mkdir(mode=0o700)
+            os.chmod(managed_root, 0o700)
+            try:
+                for relative in (
+                    layout.projections,
+                    layout.cas,
+                    layout.exhaust,
+                    layout.leases,
+                ):
+                    directory = managed_root / relative
+                    directory.mkdir(mode=0o700)
+                    os.chmod(directory, 0o700)
 
-            credentials = managed_root / layout.credentials
-            daemon_material = generate_daemon_key(credentials)
-            principals = tuple(
-                sorted((daemon_material.principal, *clients), key=lambda item: item.principal_id)
-            )
-            trust_root = TrustRoot(
-                instance_id=instance_id,
-                daemon_public_key=daemon_material.principal.public_key,
-                principals=principals,
-            )
-
-            ledger = GitLedger.initialize(
-                managed_root / layout.ledger,
-                object_format=git_object_format,
-                signing_key_path=daemon_material.private_key_path,
-                allowed_signers_path=credentials / ALLOWED_SIGNERS_FILE,
-            )
-            commit_timestamp = timestamp or format_datetime(utc_now())
-            if commit_timestamp is None:
-                raise BootstrapError("failed to produce a canonical bootstrap timestamp")
-            verified = prepare_genesis(
-                ledger,
-                trust_root=trust_root,
-                approval_policy=ApprovalPolicy(
-                    mode=(
-                        "independent_approval_required"
-                        if require_independent_approval
-                        else "self_approval_allowed"
+                credentials = managed_root / layout.credentials
+                daemon_material = generate_daemon_key(credentials)
+                principals = tuple(
+                    sorted(
+                        (daemon_material.principal, *clients),
+                        key=lambda item: item.principal_id,
                     )
-                ),
-                procedure_runtime_policy=seeded_procedure_runtime_policy(),
-                timestamp=commit_timestamp,
-            )
-            descriptor = Descriptor(
-                instance_id=instance_id,
-                git_object_format=git_object_format,
-                daemon_public_key=trust_root.daemon_public_key,
-                compiler=current_compiler_coordinate(),
-                authority=initial_authority_matrix(),
-                operating_profile=operating_profile,
-                recovery_posture=recovery_posture,
-                storage=layout,
-                genesis=GenesisCoordinate(
-                    git_oid=verified.oid,
-                    bootstrap_root=verified.bootstrap_root.tagged,
-                    semantic_root=verified.semantic_root.tagged,
-                    generation_root=verified.generation_root.tagged,
-                ),
-            )
-            # Straight after genesis the base kit lands through the ordinary kit
-            # add, as the creating owner (the first active ordinary principal).
-            # The step is recorded before the descriptor makes the root openable,
-            # and the open below runs it, so an open after a process death
-            # between here and the add finishes it. Under independent approval
-            # it stops at proposed, like any kit add.
-            from cruxible_core.kits.base_kit import record_pending_base_kit
+                )
+                trust_root = TrustRoot(
+                    instance_id=instance_id,
+                    daemon_public_key=daemon_material.principal.public_key,
+                    principals=principals,
+                )
 
-            owner = next(
-                record.principal_id
-                for record in client_principals
-                if record.kind == "ordinary" and record.status == "active"
-            )
-            genesis_time = parse_datetime(commit_timestamp)
-            assert genesis_time is not None
-            if install_base_kit:
-                record_pending_base_kit(managed_root, actor_id=owner, at=genesis_time)
-            _exclusive_write(
-                managed_root / DESCRIPTOR_FILE,
-                canonical_bytes(descriptor.model_dump(mode="json")) + b"\n",
-            )
-            _fsync_directory(managed_root)
-            return cls.open(
-                managed_root,
-                trust_root=trust_root,
-                promotion_verifier=promotion_verifier,
-            )
-        except BaseException:
-            # `managed_root` was proven absent and created by this invocation.
-            # Removing this exact incomplete target cannot affect prior user data.
-            shutil.rmtree(managed_root)
-            raise
+                ledger = GitLedger.initialize(
+                    managed_root / layout.ledger,
+                    object_format=git_object_format,
+                    signing_key_path=daemon_material.private_key_path,
+                    allowed_signers_path=credentials / ALLOWED_SIGNERS_FILE,
+                )
+                commit_timestamp = timestamp or format_datetime(utc_now())
+                if commit_timestamp is None:
+                    raise BootstrapError("failed to produce a canonical bootstrap timestamp")
+                verified = prepare_genesis(
+                    ledger,
+                    trust_root=trust_root,
+                    approval_policy=ApprovalPolicy(
+                        mode=(
+                            "independent_approval_required"
+                            if require_independent_approval
+                            else "self_approval_allowed"
+                        )
+                    ),
+                    procedure_runtime_policy=seeded_procedure_runtime_policy(),
+                    timestamp=commit_timestamp,
+                )
+                descriptor = Descriptor(
+                    instance_id=instance_id,
+                    git_object_format=git_object_format,
+                    daemon_public_key=trust_root.daemon_public_key,
+                    compiler=current_compiler_coordinate(),
+                    authority=initial_authority_matrix(),
+                    operating_profile=operating_profile,
+                    recovery_posture=recovery_posture,
+                    storage=layout,
+                    genesis=GenesisCoordinate(
+                        git_oid=verified.oid,
+                        bootstrap_root=verified.bootstrap_root.tagged,
+                        semantic_root=verified.semantic_root.tagged,
+                        generation_root=verified.generation_root.tagged,
+                    ),
+                )
+                # Straight after genesis the base kit lands through the ordinary kit
+                # add, as the creating owner (the first active ordinary principal).
+                # The step is recorded before the descriptor makes the root openable,
+                # and the open below runs it, so an open after a process death
+                # between here and the add finishes it. Under independent approval
+                # it stops at proposed, like any kit add.
+                from cruxible_core.kits.base_kit import record_pending_base_kit
+
+                owner = next(
+                    record.principal_id
+                    for record in client_principals
+                    if record.kind == "ordinary" and record.status == "active"
+                )
+                genesis_time = parse_datetime(commit_timestamp)
+                assert genesis_time is not None
+                if install_base_kit:
+                    record_pending_base_kit(managed_root, actor_id=owner, at=genesis_time)
+                _exclusive_write(
+                    managed_root / DESCRIPTOR_FILE,
+                    canonical_bytes(descriptor.model_dump(mode="json")) + b"\n",
+                )
+                _fsync_directory(managed_root)
+                return cls.open(
+                    managed_root,
+                    trust_root=trust_root,
+                    promotion_verifier=promotion_verifier,
+                )
+            except BaseException:
+                # `managed_root` was proven absent and created by this invocation.
+                # Removing this exact incomplete target cannot affect prior user data.
+                shutil.rmtree(managed_root)
+                raise
 
     @classmethod
     def open(
@@ -3147,6 +3188,8 @@ class PlaybillInstance:
     def coordinate_for_oid(self, oid: str) -> AcceptedProjectionCoordinate:
         """Resolve one accepted historical OID to its complete verified coordinate."""
 
+        # An OID identifies immutable bytes, but membership and the repository
+        # path must still be verified against this captured recovery epoch.
         generation = self._generation_for_oid(oid)
         if generation is None:
             raise FormatError("Git OID is not one accepted generation of this instance")
@@ -3296,7 +3339,26 @@ class PlaybillInstance:
         """Read an exact set of accepted paths under the same acceptance proof."""
 
         self.coordinate_for_oid(oid)
-        return self._ledger.blobs_at(oid, paths)
+        if "blobs_at" in self._ledger.__dict__:
+            return self._ledger.blobs_at(oid, paths)
+        selected = self._ledger.blob_entries_at(oid, paths)
+        if not selected:
+            return {}
+        result: dict[str, bytes] = {}
+        missing: list[tuple[str, str]] = []
+        for entry in selected:
+            cached = self._blob_bytes_memo.get(entry.oid)
+            if cached is not None:
+                result[entry.path] = cached
+            else:
+                missing.append((entry.path, entry.oid))
+        if missing:
+            fetched = self._ledger.read_blobs(tuple(blob_oid for _path, blob_oid in missing))
+            for path, blob_oid in missing:
+                content = fetched[blob_oid]
+                self._blob_bytes_memo.put(blob_oid, content, weight=len(content))
+                result[path] = content
+        return result
 
     def _require_proposal_object(self, oid: str, proposal_id: str | None) -> None:
         if self._ledger.object_exists(oid):
@@ -3478,9 +3540,45 @@ class PlaybillInstance:
             _PROJECTION_POOL.reset(token)
             pool.close()
 
+    @property
+    def historical_projections(self) -> HistoricalProjectionCoordinator:
+        """The bounded historical projection coordinator serving evicted coordinates."""
+
+        if self._historical_projections is not None:
+            return self._historical_projections
+        return get_default_historical_projection_coordinator()
+
+    def set_historical_projection_coordinator(
+        self, coordinator: HistoricalProjectionCoordinator | None
+    ) -> None:
+        """Bind a dedicated coordinator (or None to use the process default)."""
+
+        self._historical_projections = coordinator
+
+    def clear_ephemeral_projections(self) -> int:
+        """Evict all idle cached ephemeral historical projections for this instance."""
+
+        directory = self._validated_paths(self.root, self.descriptor.storage)["projections"]
+        return self.historical_projections.clear(publication_directory=directory)
+
+    def bind_retained_accepted_projection(
+        self,
+        coordinate: AcceptedProjectionCoordinate,
+    ) -> ProjectionHandle:
+        """Bind a serving or already-retained historical projection without rebuilding.
+
+        Raises ``ProjectionEvicted`` if ``coordinate`` has already been evicted from
+        retained storage, so best-effort housekeeping never triggers an ephemeral
+        historical rebuild.
+        """
+
+        return self._bind_accepted_projection(coordinate, allow_rebuild=False)
+
     def _bind_accepted_projection(
         self,
         coordinate: AcceptedProjectionCoordinate,
+        *,
+        allow_rebuild: bool = True,
     ) -> ProjectionHandle:
         verified = self.resolve_accepted_coordinate(
             git_oid=coordinate.git_oid,
@@ -3516,16 +3614,7 @@ class PlaybillInstance:
         # Naming the manifest needs only this coordinate. The replay-proven
         # coordinates of every generation are built only for a rebuild, so a
         # bind at a base behind the head costs the same at any history length.
-        assembler = ProjectionAssembler(
-            self._ledger,
-            accepted=verified,
-            publication_directory=directory,
-            bodies=ContentAddressedBodyStore(paths["cas"]),
-        )
-        request = assembler.request(
-            output_staging_directory=directory / f".stage-historical-bind-{secrets.token_hex(12)}"
-        )
-        manifest_path = directory / projection_manifest_name(request)
+        manifest_path = directory / self._manifest_name_for_coordinate(verified, directory)
         retried_trust = False
         for _attempt in range(3):
             if manifest_path.exists():
@@ -3542,39 +3631,41 @@ class PlaybillInstance:
                         raise
                     retried_trust = True
                     continue
+            if not allow_rebuild:
+                raise ProjectionEvicted("historical projection was evicted; rebuild skipped")
             # Only replay-proven coordinates reach this point. Rebuild a missing
             # historical projection (never built, or evicted past retention)
             # under its own compiler, without changing serving or rewriting the
-            # accepted record/receipt. Under MVCC, rebuild into a private
-            # ephemeral read-only DB on miss without mutating projection.sqlite3.
+            # accepted record/receipt. Under MVCC, delegate to the bounded
+            # historical projection coordinator without mutating projection.sqlite3.
             if has_mvcc_database(directory):
-                ephemeral_dir = directory / f".stage-ephemeral-{secrets.token_hex(12)}"
-                ephemeral_dir.mkdir(mode=0o700)
-                try:
-                    ephemeral_assembler = ProjectionAssembler(
-                        self._ledger,
-                        accepted=verified,
-                        publication_directory=ephemeral_dir,
-                        bodies=ContentAddressedBodyStore(paths["cas"]),
-                        accepted_coordinates_by_sequence=(self._accepted_coordinates_by_sequence()),
-                    )
-                    ephemeral_request = ephemeral_assembler.request(
-                        output_staging_directory=ephemeral_dir / ".stage-build"
-                    )
-                    ephemeral_result = ephemeral_assembler.assemble(ephemeral_request)
-                    handle = bind_projection(
-                        Path(ephemeral_result.manifest_path), expected=verified
-                    )
-                    handle._ephemeral_dir = ephemeral_dir
-                    return self._projection_sources(handle)
-                except BaseException:
-                    shutil.rmtree(ephemeral_dir, ignore_errors=True)
-                    raise
+                with self._state_lock:
+                    history_generations = len(self._recovered.history)
+                handle = self.historical_projections.bind_historical_projection(
+                    directory=directory,
+                    coordinate=verified,
+                    ledger=self._ledger,
+                    bodies=self._disk_body_store(),
+                    accepted_coordinates_by_sequence=self._accepted_coordinates_by_sequence,
+                    history_reader_factory=lambda at_coord: self.accepted_history_reader(
+                        at=at_coord
+                    ),
+                    history_generations=history_generations,
+                )
+                return self._projection_sources(handle)
             rebuilt = False
             with retention_lock(directory):
                 if not manifest_path.exists():
-                    assembler.accepted_coordinates_by_sequence = (
-                        self._accepted_coordinates_by_sequence()
+                    assembler = ProjectionAssembler(
+                        self._ledger,
+                        accepted=verified,
+                        publication_directory=directory,
+                        bodies=self._disk_body_store(),
+                        accepted_coordinates_by_sequence=self._accepted_coordinates_by_sequence(),
+                    )
+                    request = assembler.request(
+                        output_staging_directory=directory
+                        / f".stage-historical-bind-{secrets.token_hex(12)}"
                     )
                     assembler.assemble(request)
                     rebuilt = True
@@ -3720,6 +3811,9 @@ class PlaybillInstance:
                 compact_mvcc_retired_rows(directory)
             if self._evicted_through is None or cutoff > self._evicted_through:
                 self._evicted_through = cutoff
+        self.historical_projections.sweep_expired()
+        if first_pass:
+            self.historical_projections.sweep_orphaned_ephemeral_dirs(directory)
         return tuple(evicted)
 
     def _evict_after_request(self) -> None:
@@ -3860,6 +3954,17 @@ class PlaybillInstance:
         self._recovered = _ensure_mvcc_projection(paths["projections"], self._recovered)
         return self.accepted_coordinate()
 
+    def _resolve_glob_manifest_entries(self, run_id: str, receipt_digest: str) -> str | None:
+        """Resolve a batched ``workspace.files`` glob Capture's manifest entries CAS digest."""
+
+        resolved = self.capture_verification_context().producer_receipt(
+            receipt_digest, run_id=run_id
+        )
+        if resolved is None:
+            raise CasError("accepted glob manifest entries are unavailable")
+        manifest = getattr(resolved, "source_read_manifest", None)
+        return None if manifest is None else str(manifest.entries_digest)
+
     def activation_publisher(
         self,
         *,
@@ -3882,6 +3987,7 @@ class PlaybillInstance:
             defer_checkpoint=(
                 None if self._quiet_checkpoints is None else self._quiet_checkpoints.defer
             ),
+            resolve_manifest_entries=self._resolve_glob_manifest_entries,
         )
 
     def defer_replay_checkpoints(self, *, quiet_seconds: float) -> None:

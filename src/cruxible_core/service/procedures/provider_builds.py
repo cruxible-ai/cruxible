@@ -48,7 +48,7 @@ def _submit(
     actor_id: str,
     timestamp: str,
     may_activate: bool = True,
-) -> tuple[str, str | None, bool, str | None]:
+) -> tuple[str, str | None, bool, str | None, AcceptedCoordinate | None]:
     assert mode.head is not None
     candidate = instance.immutable_tree_at(mode.head.git_oid).fork()
     for path, content in writes.items():
@@ -69,6 +69,7 @@ def _submit(
         timestamp=timestamp,
     )
     status: str = admitted.status
+    accepted_coordinate: AcceptedCoordinate | None = None
     if status == "proposed" and not admitted.approval_required and not may_activate:
         # The policy lets it through, but this request's tier may not activate.
         assert admitted.proposal_id is not None
@@ -77,6 +78,7 @@ def _submit(
             admitted.proposal_id,
             False,
             activation_not_permitted_detail(admitted.proposal_id),
+            None,
         )
     if status == "proposed" and not admitted.approval_required:
         assert admitted.proposal_id is not None
@@ -87,11 +89,16 @@ def _submit(
         )
         if activation.status == "accepted":
             status = "accepted"
+            if getattr(activation, "accepted_coordinate", None) is not None:
+                accepted_coordinate = AcceptedCoordinate.model_validate(
+                    activation.accepted_coordinate.model_dump(mode="json")  # type: ignore[union-attr]
+                )
     return (
         status,
         admitted.proposal_id,
         admitted.approval_required,
         None if admitted.admitted else admitted.refusal_detail(),
+        accepted_coordinate,
     )
 
 
@@ -176,7 +183,7 @@ def service_retire_provider(
                 coordinate=AcceptedCoordinate.from_internal(mode.head),
             )
         retired = _retired_provider(provider, by_name=True)
-        status, proposal_id, approval, detail = _submit(
+        status, proposal_id, approval, detail, accepted_coordinate = _submit(
             instance, mode, {path: render_provider(retired)}, actor_id=actor_id, timestamp=timestamp
         )
         return ProviderRetireResult(
@@ -185,7 +192,7 @@ def service_retire_provider(
             proposal_id=proposal_id,
             approval_required=approval,
             detail=detail,
-            coordinate=AcceptedCoordinate.from_internal(mode.head),
+            coordinate=accepted_coordinate or AcceptedCoordinate.from_internal(mode.head),
             warnings=()
             if bundling is None
             else (bundled_retirement_warning(provider.identity.qualified, bundling),),
@@ -265,6 +272,7 @@ def service_move_provider(
                 retain_observation_settle=observation_settle,
                 settle_demotion="line_changed" if observation_settle else "compiler_revision",
             )
+        accepted_coordinate: AcceptedCoordinate | None = None
         if settled.refused or any(item.action == "refused" for item in settled.repins):
             status, proposal_id, approval, detail = (
                 "would_block" if mode.previewing else "blocked",
@@ -276,7 +284,7 @@ def service_move_provider(
         elif not settled.writes:
             status, proposal_id, approval, detail = "unchanged", None, False, None
         else:
-            status, proposal_id, approval, detail = _submit(
+            status, proposal_id, approval, detail, accepted_coordinate = _submit(
                 instance,
                 mode,
                 settled.writes,
@@ -295,5 +303,5 @@ def service_move_provider(
             proposal_id=proposal_id,
             approval_required=approval,
             detail=detail,
-            coordinate=AcceptedCoordinate.from_internal(mode.head),
+            coordinate=accepted_coordinate or AcceptedCoordinate.from_internal(mode.head),
         )

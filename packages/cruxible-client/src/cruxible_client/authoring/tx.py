@@ -13,7 +13,7 @@ from __future__ import annotations
 import secrets
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 from cruxible_client.authoring.cite import CiteInput, resolve_evidence_arg
 from cruxible_client.authoring.schema import (
@@ -309,9 +309,16 @@ def _build_subject_instance(
 ) -> S:
     fields = model.subject_fields()
     by_predicate: dict[str, SubjectFieldInfo] = {info.predicate: info for info in fields.values()}
+    default_key_pred = (
+        f"{model.subject_kind()}.id" if not model.minted and not model.key_fields() else None
+    )
     grouped: dict[str, list[ClaimView]] = {}
+    default_key_claims: list[ClaimView] = []
     for view in claim_views:
         if view.lifecycle_state != "live":
+            continue
+        if default_key_pred is not None and view.predicate == default_key_pred:
+            default_key_claims.append(view)
             continue
         info = by_predicate.get(view.predicate)
         if info is None:
@@ -345,18 +352,31 @@ def _build_subject_instance(
         elif info.has_default:
             values[name] = info.make_default()
 
+    default_key: Any = None
+    default_key_conflict: tuple[ClaimView, ...] = ()
+    if default_key_claims:
+        ordered_key_claims = tuple(sorted(default_key_claims, key=lambda v: v.claim_id))
+        if len(ordered_key_claims) == 1:
+            item = ordered_key_claims[0]
+            if item.object_kind != "none":
+                default_key = item.value
+        else:
+            default_key_conflict = ordered_key_claims
+
     return model._from_read(
         subject_id=subject_id,
         values=values,
         claims_by_field=claims_by_field,
         conflicts_by_field=conflicts_by_field,
         coordinate=coordinate,
+        default_key=default_key,
+        default_key_conflict=default_key_conflict,
     )
 
 
 def _resolve_read_at(
     cx: Cruxible,
-    at: AcceptedCoordinate | GetCoordinate | str | None,
+    at: Any,
 ) -> AcceptedCoordinate | str | None:
     if at is None:
         return cx._read_at(None)
@@ -367,7 +387,16 @@ def _resolve_read_at(
         if got.coordinate.git_oid.startswith(at.git_oid):
             return got.coordinate
         return at.git_oid
-    return at
+    if (
+        hasattr(at, "git_oid")
+        and hasattr(at, "semantic_root")
+        and hasattr(at, "generation_root")
+        and hasattr(at, "compiler_digest")
+    ):
+        from cruxible_client.authoring.sdk import _api_coordinate
+
+        return _api_coordinate(at)
+    return str(at)
 
 
 def _resolve_full_coordinate_for_prefix(
@@ -418,12 +447,75 @@ def read_subject(
         if resolved_sid is not None and resolved_sid != sid:
             sid = resolved_sid
             canonical_path = f"subjects/{kind}/{sid}.json"
-            refetch_at = getattr(card, "coordinate", None) or read_at
+            card_coord = getattr(card, "coordinate", None)
+            refetch_at = _resolve_read_at(cx, card_coord) if card_coord is not None else read_at
             claims_map, coord = _fetch_live_claims_for_subjects(
                 cx, (canonical_path,), at=refetch_at
             )
             views = claims_map.get(canonical_path, [])
     return _build_subject_instance(model, subject_id=sid, claim_views=views, coordinate=coord)
+
+
+LIST_MAX_LIMIT = 5000
+
+
+def _paginate_kind_subject_ids(
+    cx: Cruxible,
+    kind: str,
+    *,
+    filters: list[dict[str, Any]] | None,
+    limit: int,
+    at: AcceptedCoordinate | GetCoordinate | str | None,
+    include_retired: bool,
+) -> tuple[list[str], Any, Any]:
+    """Auto-paginate ``cx.query(kind)`` up to ``limit`` (capped at ``LIST_MAX_LIMIT``)."""
+    from cruxible_client.contracts.compact_query import QUERY_MAX_LIMIT
+
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > LIST_MAX_LIMIT:
+        raise ValueError(f"cx.list() limit must be between 1 and {LIST_MAX_LIMIT}, got {limit!r}")
+
+    query_kwargs: dict[str, Any] = {"limit": min(limit, QUERY_MAX_LIMIT)}
+    if filters:
+        query_kwargs["where"] = filters
+    if at is not None:
+        query_kwargs["at"] = at
+    if include_retired:
+        query_kwargs["status"] = ("live", "retired")
+
+    first_page = cx.query(kind, **query_kwargs)
+    subject_ids: list[str] = []
+    seen: set[str] = set()
+    for page in first_page.pages():
+        for row in page.rows:
+            raw_sid = row.get("subject_id") or row.get("subject") or row.get("id")
+            if not isinstance(raw_sid, str) or not raw_sid:
+                continue
+            sid = _bare_subject_id(kind, raw_sid) if "/" in raw_sid else raw_sid
+            if sid not in seen:
+                seen.add(sid)
+                subject_ids.append(sid)
+                if len(subject_ids) >= limit:
+                    break
+        if len(subject_ids) >= limit:
+            break
+
+    receipt = getattr(first_page, "receipt", None)
+    if receipt is None:
+        page_obj = getattr(first_page, "page", None)
+        receipt = getattr(page_obj, "receipt", None)
+    read_at: Any = (
+        getattr(receipt, "coordinate", None)
+        if receipt is not None
+        else getattr(first_page, "coordinate", None)
+    )
+    read_eval_time = getattr(receipt, "evaluation_time", None) if receipt is not None else None
+    if subject_ids and not isinstance(read_at, AcceptedCoordinate):
+        read_at = _resolve_read_at(cx, at)
+        if isinstance(read_at, str) and len(read_at) < 40:
+            read_at = _resolve_full_coordinate_for_prefix(
+                cx, read_at, sample_ref=f"{kind}/{subject_ids[0]}"
+            )
+    return subject_ids, read_at, read_eval_time
 
 
 def list_subjects(
@@ -435,7 +527,7 @@ def list_subjects(
     at: AcceptedCoordinate | GetCoordinate | str | None = None,
     include_retired: bool = False,
 ) -> list[S]:
-    """List typed ``Subject`` instances with plain values via one query + batched claim read."""
+    """List typed ``Subject`` instances with auto-pagination up to 5000 + batched claim reads."""
     kind = model.subject_kind()
     filters: list[dict[str, Any]] | None = None
     if isinstance(where, Mapping):
@@ -448,42 +540,17 @@ def list_subjects(
     elif where is not None:
         filters = [dict(item) for item in where]
 
-    query_kwargs: dict[str, Any] = {"limit": limit}
-    if filters:
-        query_kwargs["where"] = filters
-    if at is not None:
-        query_kwargs["at"] = at
-    if include_retired:
-        query_kwargs["include_retired"] = True
-
-    result = cx.query(kind, **query_kwargs)
-    subject_ids: list[str] = []
-    seen: set[str] = set()
-    for row in result.rows:
-        raw_sid = row.get("subject_id") or row.get("subject") or row.get("id")
-        if not isinstance(raw_sid, str) or not raw_sid:
-            continue
-        sid = _bare_subject_id(kind, raw_sid) if "/" in raw_sid else raw_sid
-        if sid not in seen:
-            seen.add(sid)
-            subject_ids.append(sid)
-
+    subject_ids, read_at, read_eval_time = _paginate_kind_subject_ids(
+        cx,
+        kind,
+        filters=filters,
+        limit=limit,
+        at=at,
+        include_retired=include_retired,
+    )
     if not subject_ids:
         return []
     paths = [f"subjects/{kind}/{sid}.json" for sid in subject_ids]
-    receipt = getattr(result, "receipt", None)
-    read_at: Any = (
-        getattr(receipt, "coordinate", None)
-        if receipt is not None
-        else getattr(result, "coordinate", None)
-    )
-    read_eval_time = getattr(receipt, "evaluation_time", None) if receipt is not None else None
-    if not isinstance(read_at, AcceptedCoordinate):
-        read_at = _resolve_read_at(cx, at)
-        if isinstance(read_at, str) and len(read_at) < 40:
-            read_at = _resolve_full_coordinate_for_prefix(
-                cx, read_at, sample_ref=f"{kind}/{subject_ids[0]}"
-            )
     claims_map, coord = _fetch_live_claims_for_subjects(
         cx, paths, at=read_at, evaluation_time=read_eval_time
     )
@@ -498,6 +565,69 @@ def list_subjects(
     ]
 
 
+def list_kind_rows(
+    cx: Cruxible,
+    kind: str,
+    *,
+    where: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+    limit: int = 100,
+    at: AcceptedCoordinate | GetCoordinate | str | None = None,
+    include_retired: bool = False,
+) -> list[dict[str, Any]]:
+    """List hydrated ``dict[str, Any]`` rows for a string SubjectKind (auto-paginating to 5000)."""
+    clean_kind = kind.removeprefix("SubjectKind:").strip()
+    if not clean_kind:
+        raise ValueError("cx.list() requires a non-empty SubjectKind name")
+    filters: list[dict[str, Any]] | None = None
+    if isinstance(where, Mapping):
+        filters = []
+        for key, raw_val in where.items():
+            val = raw_val.canonical if isinstance(raw_val, Ref) else raw_val
+            filters.append({"field": key, "eq": val})
+    elif where is not None:
+        filters = [dict(item) for item in where]
+
+    subject_ids, read_at, read_eval_time = _paginate_kind_subject_ids(
+        cx,
+        clean_kind,
+        filters=filters,
+        limit=limit,
+        at=at,
+        include_retired=include_retired,
+    )
+    if not subject_ids:
+        return []
+    paths = [f"subjects/{clean_kind}/{sid}.json" for sid in subject_ids]
+    claims_map, _coord = _fetch_live_claims_for_subjects(
+        cx, paths, at=read_at, evaluation_time=read_eval_time
+    )
+    prefix = f"{clean_kind}."
+    rows: list[dict[str, Any]] = []
+    for sid in subject_ids:
+        views = claims_map.get(f"subjects/{clean_kind}/{sid}.json", ())
+        grouped: dict[str, list[ClaimView]] = {}
+        for view in views:
+            if view.lifecycle_state != "live":
+                continue
+            field_name = (
+                view.predicate.removeprefix(prefix)
+                if view.predicate.startswith(prefix)
+                else view.predicate
+            )
+            grouped.setdefault(field_name, []).append(view)
+        row: dict[str, Any] = {"subject_id": sid}
+        for field_name in sorted(grouped):
+            items = sorted(grouped[field_name], key=lambda v: v.claim_id)
+            non_null = [item.value for item in items if item.object_kind != "none"]
+            if len(items) == 1:
+                if non_null:
+                    row[field_name] = non_null[0]
+            elif non_null:
+                row[field_name] = non_null
+        rows.append(row)
+    return rows
+
+
 class Tx:
     """Atomic single-proposal transaction context manager returned by ``cx.tx(...)``."""
 
@@ -509,6 +639,7 @@ class Tx:
         dry_run: bool = False,
         accept: WriteAccept | bool = "if_allowed",
         at: Any = None,
+        _default_at: bool = False,
     ) -> None:
         if not because or not because.strip():
             raise ValueError("tx(because=...) requires a non-empty rationale string")
@@ -518,6 +649,10 @@ class Tx:
         self._accept: WriteAccept = write_accept(accept)
         self._at = at
         self._observed_clear_at: AcceptedCoordinate | None = None
+        # The default write coordinate is an optimistic concurrency guard.
+        # Only explicit pins also select the revision to read for reconciliation.
+        self._default_at = _default_at
+        self._reconcile_head_at: AcceptedCoordinate | None = None
         self._auto_input_capture_contracts: dict[str, str] = {}
         self._definitions: list[WriteDefinitionInput] = []
         self._changes: list[Change] = []
@@ -525,10 +660,13 @@ class Tx:
         self._sources: list[WriteSourceRegistration] = []
         self._pipelines: list[str] = []
         self._staged_pipelines: list[tuple[Any, AcceptedCoordinate]] = []
+        self._lines_to_enable: list[str] = []
         self._tx_id = secrets.token_hex(8)
         self._label_counter = 0
         self._active_labels: set[str] = set()
         self._created_labels: dict[tuple[str, str], str] = {}
+        self._created_key_labels: dict[tuple[str, str, type[Any], Any], str] = {}
+        self._existing_label_targets: dict[str, str] = {}
         self._freshly_created: set[tuple[str, str]] = set()
         self._pending_refs: dict[str, CreatedSubject] = {}
         self._minted_ref_objects: list[tuple[str, Ref[Any]]] = []
@@ -585,6 +723,8 @@ class Tx:
         minted_len: int | None = None,
         active_labels_snapshot: set[str] | None = None,
         created_snapshot: dict[tuple[str, str], str] | None = None,
+        created_key_snapshot: dict[tuple[str, str, type[Any], Any], str] | None = None,
+        existing_label_snapshot: dict[str, str] | None = None,
         freshly_snapshot: set[tuple[str, str]] | None = None,
         pending_snapshot: dict[str, CreatedSubject] | None = None,
         label_counter: int | None = None,
@@ -602,6 +742,10 @@ class Tx:
                     self._active_labels = active_labels_snapshot
                 if created_snapshot is not None:
                     self._created_labels = created_snapshot
+                if created_key_snapshot is not None:
+                    self._created_key_labels = created_key_snapshot
+                if existing_label_snapshot is not None:
+                    self._existing_label_targets = existing_label_snapshot
                 if freshly_snapshot is not None:
                     self._freshly_created = freshly_snapshot
                 if pending_snapshot is not None:
@@ -734,42 +878,64 @@ class Tx:
         self._existing_claims_cache[path] = rows
         return rows
 
-    def _scalar_slot_has_live_claim(
+    def _resolve_subject_refs_at(
         self,
-        kind: str,
-        sid: str,
-        predicate: str,
-        target: str | CreatedSubject,
-    ) -> bool:
-        """Strictly check whether a scalar slot holds a live Claim at a pinned coordinate.
+        refs: Sequence[tuple[str, str]],
+        *,
+        at: AcceptedCoordinate | str | None,
+        field_path: str = "subject",
+    ) -> tuple[dict[tuple[str, str], str], set[tuple[str, str]], AcceptedCoordinate | None]:
+        """Resolve ``(kind, raw_id)`` pairs once at one pinned coordinate via ``get_batch``.
 
-        Fail-closed on read failures (returns ``True`` so ``RetireChange`` is sent to the
-        server for authoritative validation instead of silently dropping a clear). When
-        ``self._at`` is unset, records the read coordinate so commit carries a guard.
+        Uses the daemon's shared Subject reference precedence (exact live ID,
+        live alias, live single key, exact retired ID) with ``subject_suggestions=False``
+        so misses never scan the instance. Ambiguous key or alias targets refuse
+        atomically as ``TxRefusalError`` before any changes are staged.
         """
-        if any(
-            isinstance(change, SetChange) and change.subject == target and change.field == predicate
-            for change in self._changes
-        ):
-            return True
-        path = f"subjects/{kind}/{sid}.json"
-        unpinned = self._at is None or self._at == "head"
-        pin_at = self._observed_clear_at if unpinned else self._at
-        try:
-            claims_map, coord = _fetch_live_claims_for_subjects(
-                self._cx,
-                (path,),
-                at=pin_at,
-                predicates=(predicate,),
-            )
-        except (ReadRefusalError, CruxibleError):
-            return True
-        if unpinned and self._observed_clear_at is None and coord is not None:
-            self._observed_clear_at = coord
-        return any(
-            view.predicate == predicate and view.qualifier is None
-            for view in claims_map.get(path, ())
-        )
+        from cruxible_client.contracts.get_reads import GET_BATCH_MAX_REFS, GetBatchRequest
+
+        unique = list(dict.fromkeys(refs))
+        if not unique:
+            return {}, set(), None
+        resolved: dict[tuple[str, str], str] = {}
+        missing: set[tuple[str, str]] = set()
+        pinned: AcceptedCoordinate | None = None
+        read_at: AcceptedCoordinate | str | None = _resolve_read_at(self._cx, at)
+        for start in range(0, len(unique), GET_BATCH_MAX_REFS):
+            chunk = unique[start : start + GET_BATCH_MAX_REFS]
+            req_refs = tuple(f"Subject:{k}/{raw_id}" for k, raw_id in chunk)
+            try:
+                batch = self._cx._client.get_batch(
+                    self._cx._instance_id,
+                    request=GetBatchRequest(
+                        refs=req_refs,
+                        detail="summary",
+                        at=pinned or read_at,
+                        surface="sdk",
+                        subject_suggestions=False,
+                        allow_missing=True,
+                    ),
+                )
+            except ReadRefusalError as err:
+                raise TxRefusalError(
+                    err.error_code,
+                    str(err),
+                    candidates=err.candidates,
+                    repair_line=err.repair_line,
+                    field_path=field_path,
+                ) from err
+            if pinned is None:
+                pinned = batch.coordinate
+            missing_refs = set(batch.missing)
+            present_pairs: list[tuple[str, str]] = []
+            for pair, wire_ref in zip(chunk, req_refs, strict=True):
+                if wire_ref in missing_refs:
+                    missing.add(pair)
+                else:
+                    present_pairs.append(pair)
+            for (req_kind, raw_id), got in zip(present_pairs, batch.results, strict=True):
+                resolved[(req_kind, raw_id)] = _bare_subject_id(req_kind, got.ref)
+        return resolved, missing, pinned
 
     def _resolve_existing_subject_id(
         self,
@@ -779,7 +945,17 @@ class Tx:
     ) -> str | None:
         """Resolve an existing accepted Subject ID for ``tx.put()`` slot reconciliation."""
         if key_parts:
-            filters = [{"field": kp.predicate, "eq": kp.value} for kp in key_parts]
+            if kind in self._declared_kinds and self._accepted_kinds.get(kind) is None:
+                return None
+            filters: list[dict[str, Any]] = []
+            for kp in key_parts:
+                val: Any = kp.value
+                if isinstance(val, CreatedSubject):
+                    existing_ref = self._existing_label_targets.get(val.created)
+                    if existing_ref is None:
+                        return None
+                    val = existing_ref
+                filters.append({"field": kp.predicate, "eq": val})
             try:
                 result = self._cx.query(kind, where=filters, limit=2)
             except (ReadRefusalError, CruxibleError):
@@ -862,7 +1038,13 @@ class Tx:
             self._definitions.extend(members)
         return self
 
-    def _wire_value(self, info: SubjectFieldInfo, value: Any) -> Any:
+    def _wire_value(
+        self,
+        info: SubjectFieldInfo,
+        value: Any,
+        *,
+        resolved_refs: Mapping[tuple[str, str], str] | None = None,
+    ) -> Any:
         if isinstance(value, Ref):
             _assert_ref_owned(value, owner_tx_id=self._tx_id)
             if (
@@ -876,9 +1058,17 @@ class Tx:
             created_label = self._created_labels.get((value.kind, value.id))
             if created_label is not None:
                 return CreatedSubject(created=created_label)
+            if resolved_refs is not None:
+                resolved = resolved_refs.get((value.kind, value.id))
+                if resolved is not None:
+                    resolved_sid = _bare_subject_id(value.kind, resolved)
+                    created_after = self._created_labels.get((value.kind, resolved_sid))
+                    if created_after is not None:
+                        return CreatedSubject(created=created_after)
+                    return resolved
             return value.canonical
         if isinstance(value, list):
-            return [self._wire_value(info, item) for item in value]
+            return [self._wire_value(info, item, resolved_refs=resolved_refs) for item in value]
         return to_wire_claim_value(info, value)
 
     def _emit_many_field(
@@ -893,14 +1083,20 @@ class Tx:
         based_on: tuple[Any, ...] | None,
         role: WriteRole | None,
         sync_removals: bool,
+        resolved_refs: Mapping[tuple[str, str], str] | None = None,
+        existing_views: Sequence[ClaimView] | None = None,
     ) -> None:
         desired_keys: set[str] = set()
         for item in items:
-            wire_val = self._wire_value(info, item)
+            wire_val = self._wire_value(info, item, resolved_refs=resolved_refs)
             key = repr(wire_val)
             if key in desired_keys:
                 continue
             desired_keys.add(key)
+            if isinstance(wire_val, CreatedSubject):
+                existing_ref = self._existing_label_targets.get(wire_val.created)
+                if existing_ref is not None:
+                    desired_keys.add(repr(existing_ref))
             self._changes.append(
                 AddChange(
                     subject=target,
@@ -912,14 +1108,18 @@ class Tx:
                 )
             )
         if sync_removals and sid is not None and (kind, sid) not in self._freshly_created:
-            existing = self._existing_claims(kind, sid)
+            existing = (
+                existing_views if existing_views is not None else self._existing_claims(kind, sid)
+            )
+            already_retired = {ch.target for ch in self._changes if isinstance(ch, RetireChange)}
             for view in existing:
                 if view.predicate != info.predicate or view.object_kind == "none":
                     continue
                 decoded = from_wire_claim_value(info, view.value)
                 wire_existing = to_wire_claim_value(info, decoded)
-                if repr(wire_existing) not in desired_keys:
+                if repr(wire_existing) not in desired_keys and view.claim not in already_retired:
                     self._changes.append(RetireChange(target=view.claim, reason="superseded"))
+                    already_retired.add(view.claim)
 
     def put(
         self,
@@ -936,6 +1136,8 @@ class Tx:
         minted_len = len(self._minted_ref_objects)
         active_labels_snapshot = set(self._active_labels)
         created_snapshot = dict(self._created_labels)
+        created_key_snapshot = dict(self._created_key_labels)
+        existing_label_snapshot = dict(self._existing_label_targets)
         freshly_snapshot = set(self._freshly_created)
         pending_snapshot = dict(self._pending_refs)
         label_counter = self._label_counter
@@ -948,6 +1150,7 @@ class Tx:
             _assert_refs_owned_in_value(getattr(record, fname), owner_tx_id=self._tx_id)
         key_infos = model.key_fields()
         kind_info = self._kind_info(kind)
+        is_minted = model.minted or (kind_info is not None and kind_info.rule == "minted")
         evidence = self._resolve_evidence(cite)
         pins = _normalize_based_on(
             based_on,
@@ -960,6 +1163,13 @@ class Tx:
         target: SubjectTarget
         returned_ref: Ref[S]
         resolved_sid: str | None = record.id or None
+        default_key: str | int | bool | None = None
+        if not key_infos and not is_minted:
+            authored_key = record.key
+            if isinstance(authored_key, (bool, int)):
+                default_key = authored_key
+            elif isinstance(authored_key, str) and authored_key:
+                default_key = authored_key
         existing_sid: str | None = None
         skip_key_preds: set[str] = set()
 
@@ -985,6 +1195,7 @@ class Tx:
             skip_key_preds = {kf.predicate for kf in key_infos}
             if existing_sid is not None:
                 self._created_labels[(kind, existing_sid)] = label
+                self._existing_label_targets[label] = f"{kind}/{existing_sid}"
                 returned_ref = Ref(
                     kind, existing_sid, target=created_target, owner_tx_id=self._tx_id
                 )
@@ -995,22 +1206,31 @@ class Tx:
                     kind, label, pending_key=label, target=created_target, owner_tx_id=self._tx_id
                 )
                 self._minted_ref_objects.append((label, returned_ref))
-        elif resolved_sid is not None:
-            is_minted = model.minted or (kind_info is not None and kind_info.rule == "minted")
-            if is_minted:
-                existing_sid = self._resolve_existing_subject_id(kind, resolved_sid, ())
-                target = f"{kind}/{resolved_sid}"
-                returned_ref = Ref(kind, resolved_sid)
-            elif (
+        elif is_minted and resolved_sid is not None:
+            existing_sid = self._resolve_existing_subject_id(kind, resolved_sid, ())
+            target = f"{kind}/{resolved_sid}"
+            returned_ref = Ref(kind, resolved_sid)
+        elif not is_minted and (default_key is not None or resolved_sid is not None):
+            key_value: str | int | bool = (
+                default_key if default_key is not None else str(resolved_sid)
+            )
+            if (
                 kind_info is not None
                 and kind_info.rule == "keys"
                 and len(kind_info.keys) == 1
                 and kind_info.keys[0] != f"{kind}.id"
             ):
                 key_pred = kind_info.keys[0]
-                single_key = (CreateKeyPart(predicate=key_pred, value=resolved_sid),)
-                existing_sid = self._resolve_existing_subject_id(kind, None, single_key)
-                label = self._next_label(f"{kind}_{resolved_sid}")
+            else:
+                key_pred = f"{kind}.id"
+            single_key = (CreateKeyPart(predicate=key_pred, value=key_value),)
+            existing_sid = self._resolve_existing_subject_id(kind, None, single_key)
+            key_cache_id = (kind, key_pred, type(key_value), key_value)
+            if key_cache_id in self._created_key_labels:
+                label = self._created_key_labels[key_cache_id]
+                created_target = CreatedSubject(created=label)
+            else:
+                label = self._next_label(f"{kind}_{key_value}")
                 self._changes.append(
                     CreateChange(
                         subject_kind=kind,
@@ -1019,42 +1239,33 @@ class Tx:
                     )
                 )
                 created_target = CreatedSubject(created=label)
+                self._created_key_labels[key_cache_id] = label
                 if existing_sid is not None:
                     self._created_labels[(kind, existing_sid)] = label
-                target = created_target
-                skip_key_preds.add(key_pred)
-                returned_ref = Ref(
-                    kind,
-                    existing_sid or resolved_sid,
-                    target=created_target,
-                    owner_tx_id=self._tx_id,
-                )
-                self._minted_ref_objects.append((label, returned_ref))
-            elif (kind, resolved_sid) in self._created_labels:
-                existing_sid = self._resolve_existing_subject_id(kind, resolved_sid, ())
-                label = self._created_labels[(kind, resolved_sid)]
-                target = CreatedSubject(created=label)
-                returned_ref = Ref(kind, resolved_sid, target=target, owner_tx_id=self._tx_id)
-                self._minted_ref_objects.append((label, returned_ref))
-            else:
-                existing_sid = self._resolve_existing_subject_id(kind, resolved_sid, ())
-                label = self._next_label(f"{kind}_{resolved_sid}")
-                self._changes.append(
-                    CreateChange(
-                        subject_kind=kind,
-                        label=label,
-                        key=(CreateKeyPart(predicate=f"{kind}.id", value=resolved_sid),),
+                    self._existing_label_targets[label] = f"{kind}/{existing_sid}"
+                else:
+                    is_newly_declared = (
+                        kind in self._declared_kinds and self._accepted_kinds.get(kind) is None
                     )
-                )
-                created_target = CreatedSubject(created=label)
-                self._created_labels[(kind, resolved_sid)] = label
-                if existing_sid is None:
-                    self._freshly_created.add((kind, resolved_sid))
-                target = created_target
+                    if (
+                        isinstance(key_value, str)
+                        and (kind, key_value) not in self._created_labels
+                        and (is_newly_declared or not self._existing_claims(kind, key_value))
+                    ):
+                        self._created_labels[(kind, key_value)] = label
+                        self._freshly_created.add((kind, key_value))
+                    self._pending_refs[label] = created_target
+            target = created_target
+            skip_key_preds.add(key_pred)
+            if existing_sid is not None:
                 returned_ref = Ref(
-                    kind, resolved_sid, target=created_target, owner_tx_id=self._tx_id
+                    kind, existing_sid, target=created_target, owner_tx_id=self._tx_id
                 )
-                self._minted_ref_objects.append((label, returned_ref))
+            else:
+                returned_ref = Ref(
+                    kind, label, pending_key=label, target=created_target, owner_tx_id=self._tx_id
+                )
+            self._minted_ref_objects.append((label, returned_ref))
         else:
             label = self._next_label(kind)
             self._changes.append(CreateChange(subject_kind=kind, label=label))
@@ -1110,6 +1321,8 @@ class Tx:
             minted_len=minted_len,
             active_labels_snapshot=active_labels_snapshot,
             created_snapshot=created_snapshot,
+            created_key_snapshot=created_key_snapshot,
+            existing_label_snapshot=existing_label_snapshot,
             freshly_snapshot=freshly_snapshot,
             pending_snapshot=pending_snapshot,
             label_counter=label_counter,
@@ -1126,6 +1339,7 @@ class Tx:
         cite: CiteInput | Sequence[CiteInput] | None = None,
         based_on: Any = None,
         role: WriteRole | None = None,
+        keep_citations: bool = False,
         **fields: Any,
     ) -> Ref[S]:
         """Partially patch only the supplied fields on an existing (or same-tx) Subject."""
@@ -1153,28 +1367,178 @@ class Tx:
 
         if isinstance(subject_id, Ref):
             _assert_ref_owned(subject_id, owner_tx_id=self._tx_id)
+            if subject_id.kind != kind:
+                raise TypeError(f"expected Ref[{kind}], got {subject_id!r}")
+
+        coerced_fields: dict[str, tuple[SubjectFieldInfo, Any]] = {}
+        for name, raw_val in merged.items():
+            info = schema_fields[name]
+            coerced_fields[name] = (info, _coerce_field_value(info, raw_val, owner=model))
+
+        target: SubjectTarget
+        out_ref: Ref[S]
+        sid: str | None = None
+        raw_sid: str | None = None
+        target_exists = False
+        needs_target_resolution = False
+
         if (
             isinstance(subject_id, Ref)
             and subject_id._target is not None
             and isinstance(subject_id._target, CreatedSubject)
             and subject_id._target.created in self._active_labels
         ):
-            target = subject_id._target
-            sid = None
+            created_target = subject_id._target
+            target = created_target
             out_ref = subject_id
+            existing_ref = self._existing_label_targets.get(created_target.created)
+            if existing_ref is not None:
+                sid = _bare_subject_id(kind, existing_ref)
+                target_exists = True
         elif (
             isinstance(subject_id, Ref)
             and subject_id._pending_key is not None
             and subject_id._pending_key in self._pending_refs
         ):
             target = self._pending_refs[subject_id._pending_key]
-            sid = None
             out_ref = subject_id
         else:
-            sid = _bare_subject_id(kind, subject_id)
-            created_label = self._created_labels.get((kind, sid))
-            target = CreatedSubject(created=created_label) if created_label else f"{kind}/{sid}"
-            out_ref = Ref(kind, sid)
+            raw_sid = _bare_subject_id(kind, subject_id)
+            if (kind, raw_sid) in self._freshly_created and (kind, raw_sid) in self._created_labels:
+                target = CreatedSubject(created=self._created_labels[(kind, raw_sid)])
+                sid = raw_sid
+                out_ref = Ref(kind, raw_sid)
+            elif all(
+                info.cardinality != "many" and value is not None
+                for info, value in coerced_fields.values()
+            ):
+                # A pure set has no existing slots to diff. Keep target resolution
+                # in the daemon, including its ambiguity and stale-write checks.
+                label = self._created_labels.get((kind, raw_sid))
+                target = CreatedSubject(created=label) if label else f"{kind}/{raw_sid}"
+                out_ref = Ref(kind, raw_sid)
+            else:
+                needs_target_resolution = True
+
+        unpinned = self._at is None or self._at == "head"
+        explicit_pin = not unpinned and not self._default_at
+        pin_at: AcceptedCoordinate | str | None
+        if explicit_pin:
+            pin_at = self._at
+        elif unpinned:
+            pin_at = self._observed_clear_at
+        else:
+            pin_at = self._reconcile_head_at
+        refs_to_resolve: list[tuple[str, str]] = []
+        if needs_target_resolution and raw_sid is not None:
+            refs_to_resolve.append((kind, raw_sid))
+        if needs_target_resolution or target_exists:
+            for info, coerced in coerced_fields.values():
+                if info.cardinality != "many" or not coerced:
+                    continue
+                for item in coerced:
+                    if not isinstance(item, Ref):
+                        continue
+                    if (
+                        item._target is not None
+                        and isinstance(item._target, CreatedSubject)
+                        and item._target.created in self._active_labels
+                    ):
+                        continue
+                    if item._pending_key is not None and item._pending_key in self._pending_refs:
+                        continue
+                    if (item.kind, item.id) in self._created_labels:
+                        continue
+                    refs_to_resolve.append((item.kind, item.id))
+
+        resolved_coord: AcceptedCoordinate | None = None
+        resolved_ref_targets: dict[tuple[str, str], str] = {}
+        if refs_to_resolve:
+            resolved_map, _missing_set, resolved_coord = self._resolve_subject_refs_at(
+                refs_to_resolve, at=pin_at
+            )
+            if (
+                not explicit_pin
+                and not unpinned
+                and self._reconcile_head_at is None
+                and resolved_coord is not None
+            ):
+                self._reconcile_head_at = resolved_coord
+            if needs_target_resolution and raw_sid is not None:
+                resolved_target_sid = resolved_map.get((kind, raw_sid))
+                if resolved_target_sid is not None:
+                    sid = resolved_target_sid
+                    target_exists = True
+                    created_label = self._created_labels.get((kind, sid)) or (
+                        self._created_labels.get((kind, raw_sid))
+                    )
+                    target = (
+                        CreatedSubject(created=created_label) if created_label else f"{kind}/{sid}"
+                    )
+                    out_ref = Ref(kind, sid)
+                else:
+                    sid = raw_sid
+                    target_exists = False
+                    created_label = self._created_labels.get((kind, raw_sid))
+                    target = (
+                        CreatedSubject(created=created_label)
+                        if created_label
+                        else f"{kind}/{raw_sid}"
+                    )
+                    out_ref = Ref(kind, raw_sid)
+            for (rk, rid), canon_id in resolved_map.items():
+                resolved_ref_targets[(rk, rid)] = f"{rk}/{canon_id}"
+
+        clear_predicates = {
+            info.predicate
+            for info, coerced in coerced_fields.values()
+            if info.cardinality != "many" and coerced is None
+        }
+        many_predicates = {
+            info.predicate
+            for info, _coerced in coerced_fields.values()
+            if info.cardinality == "many"
+        }
+        reconcile_predicates = tuple(sorted(clear_predicates | many_predicates))
+        existing_views: list[ClaimView] = []
+        fetch_failed = False
+        slot_coord: AcceptedCoordinate | None = resolved_coord
+        if (
+            reconcile_predicates
+            and target_exists
+            and sid is not None
+            and (kind, sid) not in self._freshly_created
+        ):
+            path = f"subjects/{kind}/{sid}.json"
+            fetch_at: AcceptedCoordinate | str | None = (
+                resolved_coord if resolved_coord is not None else _resolve_read_at(self._cx, pin_at)
+            )
+            if isinstance(fetch_at, str) and len(fetch_at) < 40:
+                fetch_at = _resolve_full_coordinate_for_prefix(
+                    self._cx, fetch_at, sample_ref=f"{kind}/{sid}"
+                )
+            try:
+                claims_map, fetched_coord = _fetch_live_claims_for_subjects(
+                    self._cx,
+                    (path,),
+                    at=fetch_at,
+                    predicates=reconcile_predicates,
+                )
+            except (ReadRefusalError, CruxibleError) as err:
+                if many_predicates:
+                    raise TxRefusalError(
+                        getattr(err, "error_code", "cruxible.tx.reconcile_read_failed"),
+                        str(err),
+                        repair_line=getattr(err, "repair_line", None),
+                        field_path="subject",
+                    ) from err
+                fetch_failed = True
+            else:
+                existing_views = claims_map.get(path, [])
+                if fetched_coord is not None:
+                    slot_coord = fetched_coord
+                    if not explicit_pin and not unpinned and self._reconcile_head_at is None:
+                        self._reconcile_head_at = fetched_coord
 
         evidence = self._resolve_evidence(cite)
         pins = _normalize_based_on(
@@ -1185,31 +1549,52 @@ class Tx:
             owner_tx_id=self._tx_id,
         )
 
-        for name, raw_val in merged.items():
-            info = schema_fields[name]
-            coerced = _coerce_field_value(info, raw_val, owner=model)
+        already_retired = (
+            {ch.target for ch in self._changes if isinstance(ch, RetireChange)}
+            if clear_predicates
+            else set()
+        )
+        for info, coerced in coerced_fields.values():
             raw_role = role if role is not None else info.spec.role
             effective_role: WriteRole | None = None if raw_role == "derivation" else raw_role
             if info.cardinality == "many":
                 self._emit_many_field(
                     target=target,
                     kind=kind,
-                    sid=sid,
+                    sid=sid if target_exists else None,
                     info=info,
                     items=list(coerced) if coerced else [],
                     evidence=evidence,
                     based_on=pins,
                     role=effective_role,
-                    sync_removals=True,
+                    sync_removals=target_exists,
+                    resolved_refs=resolved_ref_targets or None,
+                    existing_views=existing_views if target_exists else None,
                 )
             elif coerced is None:
                 if sid is not None and (kind, sid) not in self._freshly_created:
-                    if self._scalar_slot_has_live_claim(kind, sid, info.predicate, target):
-                        self._changes.append(
-                            RetireChange(
-                                target=f"{kind}/{sid}#{info.predicate}", reason="was-rescinded"
-                            )
+                    has_pending_set = any(
+                        isinstance(ch, SetChange)
+                        and ch.subject == target
+                        and ch.field == info.predicate
+                        for ch in self._changes
+                    )
+                    has_live_claim = (
+                        not target_exists
+                        or fetch_failed
+                        or has_pending_set
+                        or any(
+                            view.predicate == info.predicate and view.qualifier is None
+                            for view in existing_views
                         )
+                    )
+                    if has_live_claim:
+                        retire_target = f"{kind}/{sid}#{info.predicate}"
+                        if retire_target not in already_retired:
+                            self._changes.append(
+                                RetireChange(target=retire_target, reason="was-rescinded")
+                            )
+                            already_retired.add(retire_target)
             else:
                 self._changes.append(
                     SetChange(
@@ -1219,28 +1604,134 @@ class Tx:
                         evidence=evidence,
                         based_on=pins,
                         role=effective_role,
+                        keep_citations=keep_citations,
                     )
                 )
+        if (
+            not target_exists
+            and sid is not None
+            and (kind, sid) not in self._freshly_created
+            and len(self._changes) == start_len
+        ):
+            del self._docs[docs_len:]
+            self._active_labels = active_labels_snapshot
+            raise TxRefusalError(
+                "cruxible.write.subject_not_found",
+                f"Subject {kind}/{sid} does not exist.",
+                field_path="subject",
+            )
         self._ensure_claim_because_for_new_changes(
             start_len,
             docs_len=docs_len,
             active_labels_snapshot=active_labels_snapshot,
         )
+        if unpinned and self._observed_clear_at is None and slot_coord is not None:
+            self._observed_clear_at = slot_coord
         return out_ref
+
+    if TYPE_CHECKING:
+
+        @overload
+        def retire(
+            self,
+            model: str | ClaimRef | ClaimView | Ref[Any],
+            subject_id: None = None,
+            field: None = None,
+            *,
+            reason: WriteRetireReason = "was-rescinded",
+            cite: CiteInput | Sequence[CiteInput] | None = None,
+            with_claims: bool = True,
+        ) -> Tx: ...
+
+        @overload
+        def retire(
+            self,
+            model: type[Subject] | str,
+            subject_id: str | Ref[Any],
+            field: str | None = None,
+            *,
+            reason: WriteRetireReason = "was-rescinded",
+            cite: CiteInput | Sequence[CiteInput] | None = None,
+            with_claims: bool = True,
+        ) -> Tx: ...
 
     def retire(
         self,
-        model: type[Subject] | str,
-        subject_id: str | Ref[Any],
+        model: type[Subject] | str | ClaimRef | ClaimView | Ref[Any],
+        subject_id: str | Ref[Any] | None = None,
         field: str | None = None,
         *,
         reason: WriteRetireReason = "was-rescinded",
         cite: CiteInput | Sequence[CiteInput] | None = None,
         with_claims: bool = True,
     ) -> Tx:
-        """Retire a Subject (and its live claims by default) or one specific field slot."""
+        """Retire a single Claim (``CLM-...``), Subject (and live claims), or one field slot."""
         self._ensure_open()
         del cite  # Retirements carry rationale via tx(because=...); accepted for surface parity.
+        if subject_id is None:
+            if field is not None:
+                raise ValueError("tx.retire(..., field=...) requires subject_id=")
+            if isinstance(model, ClaimRef):
+                self._changes.append(
+                    RetireChange(
+                        target=model.address.removeprefix("Claim:"),
+                        reason=reason,
+                    )
+                )
+                return self
+            if isinstance(model, Ref):
+                _assert_ref_owned(model, owner_tx_id=self._tx_id)
+                self._changes.append(
+                    RetireChange(
+                        target=f"{model.kind}/{model.id}",
+                        reason=reason,
+                        with_claims=with_claims,
+                    )
+                )
+                return self
+            if not isinstance(model, str):
+                claim_attr = getattr(model, "claim", None) or getattr(model, "claim_id", None)
+                if isinstance(claim_attr, str):
+                    self._changes.append(
+                        RetireChange(
+                            target=claim_attr.removeprefix("Claim:"),
+                            reason=reason,
+                        )
+                    )
+                    return self
+            if isinstance(model, str):
+                clean = model.strip()
+                if clean.startswith("Claim:"):
+                    clean = clean.removeprefix("Claim:")
+                if clean.startswith("CLM-"):
+                    self._changes.append(RetireChange(target=clean, reason=reason))
+                    return self
+                if "#" in clean:
+                    subj_part, pred_part = clean.split("#", 1)
+                    kind_s, sid_s = normalize_subject_ref(subj_part)
+                    self._changes.append(
+                        RetireChange(target=f"{kind_s}/{sid_s}#{pred_part}", reason=reason)
+                    )
+                    return self
+                if "/" in clean:
+                    kind_s, sid_s = normalize_subject_ref(clean)
+                    self._changes.append(
+                        RetireChange(
+                            target=f"{kind_s}/{sid_s}",
+                            reason=reason,
+                            with_claims=with_claims,
+                        )
+                    )
+                    return self
+                raise ValueError(
+                    f"Single-argument tx.retire({model!r}) expects a Claim ID ('CLM-...'), "
+                    "Subject ref ('kind/id'), slot ref ('kind/id#field'), ClaimRef, or Ref; "
+                    "pass subject_id= when retiring by Subject kind."
+                )
+            raise TypeError(
+                f"tx.retire() expects a Claim ID, Subject ref, or (Subject/kind, subject_id); "
+                f"got {model!r}"
+            )
         if isinstance(model, str):
             kind = model
             schema_fields: dict[str, SubjectFieldInfo] = {}
@@ -1511,6 +2002,7 @@ class Tx:
         target: SubjectTarget
         out_ref: Ref[Any]
         skip_key_preds: set[str] = set()
+        key_parts: tuple[CreateKeyPart, ...] = ()
         if create_key is not None:
             label = self._next_label(f"{kind}_{subject_id or 'raw'}")
             key_parts = tuple(
@@ -1557,12 +2049,9 @@ class Tx:
                 if kind_info is not None and kind_info.rule == "keys" and len(kind_info.keys) == 1:
                     key_pred = kind_info.keys[0]
                     label = self._next_label(f"{kind}_{sid}")
+                    key_parts = (CreateKeyPart(predicate=key_pred, value=sid),)
                     self._changes.append(
-                        CreateChange(
-                            subject_kind=kind,
-                            label=label,
-                            key=(CreateKeyPart(predicate=key_pred, value=sid),),
-                        )
+                        CreateChange(subject_kind=kind, label=label, key=key_parts)
                     )
                     created = CreatedSubject(created=label)
                     self._created_labels[(kind, sid)] = label
@@ -1616,6 +2105,12 @@ class Tx:
             pending_snapshot=pending_snapshot,
             label_counter=label_counter,
         )
+        if key_parts:
+            # A typed dependent can refer to this raw label. Resolve it only after
+            # staging succeeds, so rollback cannot leave an alias for a reused label.
+            existing_sid = self._resolve_existing_subject_id(kind, None, key_parts)
+            if existing_sid is not None:
+                self._existing_label_targets[label] = f"{kind}/{existing_sid}"
         return out_ref
 
     def put_raw(
@@ -1675,29 +2170,45 @@ class Tx:
         pipeline: Any,
         *,
         bindings: Mapping[str, str] | None = None,
-        provider: str | None = None,
+        provider: Any = None,
         operation: str | None = None,
         parameters: Mapping[str, Any] | None = None,
         mandate: Literal["settle", "propose", "none"] | None = None,
         allow_create: bool | Sequence[str | type[Subject]] | None = None,
         expires: Any = None,
         expires_at: Any = None,
+        valid_from: Any = None,
         schedule: Any = None,
         carry_lines: bool = True,
         renew_mandate: bool = False,
+        replace_mandate: str | None = None,
+        scope: Literal["preserve", "from_pipeline"] | Sequence[Any] | None = None,
         line_name: str | None = None,
         mandate_name: str | None = None,
         trigger_name: str | None = None,
         findings: Any = None,
+        enable: bool = False,
     ) -> Tx:
-        """Stage a ``PipelineDraft`` for registration or single-tx succession inside this tx."""
+        """Stage a ``PipelineDraft`` for registration or single-tx succession inside this tx.
+
+        Pass ``replace_mandate="old_mandate", mandate_name="new_mandate", expires=...`` (or
+        call ``tx.retire_mandate("old_mandate")`` before ``tx.stage(..., mandate_name=...)``)
+        to retire an old Mandate and mint a fresh replacement pinned to the succeeded Line in one
+        governed proposal. Pass ``enable=True`` to call ``enable_line()`` post-commit only when
+        this transaction lands cleanly (never when ``awaiting_approval`` or ``dry_run``).
+        """
         self._ensure_open()
         from cruxible_client.authoring.pipeline import (
+            PipelineError,
             _expected_pipeline_coordinate,
             _merge_staged_pipeline_definitions,
             compile_pipeline_definitions,
         )
+        from cruxible_client.contracts.authoring.inputs import LineInput, ProcedureMandateInput
 
+        prior_retired_mandates = frozenset(
+            d.name for d in self._definitions if isinstance(d, ProcedureMandateInput) and d.retire
+        )
         name, defs = compile_pipeline_definitions(
             self._cx,
             pipeline,
@@ -1709,14 +2220,45 @@ class Tx:
             allow_create=allow_create,
             expires=expires,
             expires_at=expires_at,
+            valid_from=valid_from,
             schedule=schedule,
             carry_lines=carry_lines,
             renew_mandate=renew_mandate,
+            replace_mandate=replace_mandate,
+            scope=scope,
             line_name=line_name,
             mandate_name=mandate_name,
             trigger_name=trigger_name,
             findings=findings,
+            prior_retired_mandates=prior_retired_mandates,
         )
+        if enable:
+            staged_line_names = [d.name for d in defs if isinstance(d, LineInput)]
+            if not staged_line_names:
+                raise PipelineError(
+                    f"tx.stage({name!r}, enable=True) requires staging or carrying a Line "
+                    "(pass provider=/bindings= on initial registration, or carry_lines=True on "
+                    "succession)."
+                )
+            if line_name is not None:
+                selected_line = line_name.removeprefix("Line:")
+                if selected_line not in staged_line_names:
+                    raise PipelineError(
+                        f"tx.stage({name!r}, line_name={line_name!r}, enable=True) did not stage "
+                        f"Line {selected_line!r}; staged Lines: {', '.join(staged_line_names)}."
+                    )
+                enable_targets = [selected_line]
+            elif len(staged_line_names) == 1:
+                enable_targets = staged_line_names
+            else:
+                raise PipelineError(
+                    f"tx.stage({name!r}, enable=True) is ambiguous across multiple carried Lines "
+                    f"({', '.join(staged_line_names)}): pass line_name='<name>' to enable one "
+                    "Line, or call cx.line(name).enable() explicitly after commit."
+                )
+            for lname in enable_targets:
+                if lname not in self._lines_to_enable:
+                    self._lines_to_enable.append(lname)
         merged_defs = _merge_staged_pipeline_definitions(
             self._definitions,
             defs,
@@ -1754,7 +2296,7 @@ class Tx:
         expires_at: Any = None,
         valid_from: Any = None,
         grants: Literal["propose", "settle"] | None = None,
-        scope: Sequence[MandateScopeAuthoring] | None = None,
+        scope: Sequence[MandateScopeAuthoring | Mapping[str, Any]] | None = None,
         subject_creation: Sequence[str] | None = None,
         allow_create: bool | Sequence[str | type[Subject]] | None = None,
         subjects: Literal["expected"] | None = None,
@@ -1879,7 +2421,27 @@ class Tx:
                     pending = self._pending_refs.get(str(item))
                     targets.append(pending if pending is not None else str(item))
             else:
-                targets.append(str(item))
+                raw_target = str(item)
+                pending = self._pending_refs.get(raw_target)
+                if pending is not None:
+                    targets.append(pending)
+                    continue
+                if "/" in raw_target:
+                    try:
+                        t_kind, t_sid = normalize_subject_ref(raw_target)
+                    except ValueError:
+                        targets.append(raw_target)
+                        continue
+                    canonical = f"{t_kind}/{t_sid}"
+                    pending = self._pending_refs.get(canonical)
+                    if pending is not None:
+                        targets.append(pending)
+                        continue
+                    created_label = self._created_labels.get((t_kind, t_sid))
+                    if created_label is not None and created_label in self._active_labels:
+                        targets.append(CreatedSubject(created=created_label))
+                        continue
+                targets.append(raw_target)
         self._docs.append(doc_change)
         self._changes.append(AboutChange(ref=note_ref, subjects=tuple(targets)))
         return self
@@ -2005,6 +2567,35 @@ class Tx:
             retained_citations_omitted=outcome.retained_citations_omitted or 0,
             outcome=outcome,
         )
+        if self._lines_to_enable and status == "accepted":
+            landed_at = (
+                outcome.accepted_coordinate.git_oid
+                if outcome.accepted_coordinate is not None
+                else None
+            )
+            enabled: list[str] = []
+            for idx, lname in enumerate(self._lines_to_enable):
+                try:
+                    self._cx._client.enable_line(self._cx._instance_id, lname, at=landed_at)
+                except Exception as err:
+                    remaining = list(self._lines_to_enable[idx:])
+                    coord_str = (
+                        self.receipt.coordinate.git_oid[:12]
+                        if self.receipt.coordinate is not None
+                        else "unknown"
+                    )
+                    detail = (
+                        f"Transaction accepted at {coord_str} (tx.receipt is populated), "
+                        f"but enabling Line {lname!r} failed: {err}. "
+                        f"Enabled: {enabled}; remaining: {remaining}. "
+                        f"Retry only `cx.line({lname!r}).enable()`."
+                    )
+                    raise TxRefusalError(
+                        getattr(err, "error_code", "cruxible.tx.post_accept_enable_failed"),
+                        detail,
+                        repair_line=f"cx.line({lname!r}).enable()",
+                    ) from err
+                enabled.append(lname)
         return self.receipt
 
     def _receipt_or_raise(self) -> TxReceipt:

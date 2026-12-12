@@ -74,6 +74,7 @@ from cruxible_core.procedures.execution import (
 )
 from cruxible_core.procedures.proposal_delivery import ProposalTerminalEgressSink
 from cruxible_core.procedures.terminal_payloads import (
+    join_admission_bound_read,
     join_terminal_egress_read,
     split_terminal_egress_payload,
 )
@@ -146,7 +147,9 @@ def _fold_partition(
             continue
         fold = runs.setdefault(run_id, _RunFold())
         payload = read_payload(bodies, stored.record.payload_digest, access=access)
-        if stored.record.event_kind == "terminal_egress":
+        if stored.record.event_kind == "admission_bound":
+            payload = join_admission_bound_read(payload, bodies, access=access)
+        elif stored.record.event_kind == "terminal_egress":
             payload = join_terminal_egress_read(payload, bodies, access=access)
         if isinstance(payload, UnavailablePayload):
             fold.unavailable = True
@@ -157,7 +160,9 @@ def _fold_partition(
             # direct Procedure can deliver a real proposal just as a
             # provider-planning run can, so eligibility never turns on
             # `plans_providers`.
-            fold.admission = parse_admission_payload(payload).admission
+            fold.admission = parse_admission_payload(
+                payload, bodies=bodies, access=access
+            ).admission
         elif kind == "provider_invocation_completed" and isinstance(payload, dict):
             fold.provider_calls += 1
             digest = payload.get("receipt_digest")

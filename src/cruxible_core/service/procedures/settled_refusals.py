@@ -115,17 +115,17 @@ def _settled_delivery(journal, stream, stored, bodies) -> SettledDelivery | None
     run_id = stored.record.run_id
     if run_id is None:
         return None
-    from cruxible_core.procedures.execution import parse_admission_payload
+    from cruxible_core.procedures.execution import read_admission_payload
 
     admissions = journal.select_records(
         stream, run_id=run_id, event_kind="admission_bound", limit=1
     )
     if not admissions:
         return None
-    payload = read_payload(bodies, admissions[0].record.payload_digest, access=_ACCESS)
-    if isinstance(payload, UnavailablePayload):
+    bound = read_admission_payload(bodies, admissions[0].record.payload_digest, access=_ACCESS)
+    if isinstance(bound, UnavailablePayload):
         return None
-    admission = parse_admission_payload(payload).admission
+    admission = bound.admission
     line_identity = admission.line_identity
     line_spec_digest = admission.line_spec_digest
     if line_identity is None or line_spec_digest is None:

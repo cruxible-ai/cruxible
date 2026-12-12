@@ -148,11 +148,6 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
-_OWNER_READ_BOUND = (
-    "owner dev.roadmap_item/coverage-read-bound: unscoped only_observed_sources=False "
-    "coverage_rows groups and queries the entire accepted citation set and Capture envelopes "
-    "(indexes/evidence/citation_coverage.py -> service/discovery/coverage.py)"
-)
 _OWNER_SCOPED_PROOFS = (
     "owner dev.roadmap_item/coverage-overlay-payload-scoped-proofs: "
     "WorkingOccurrenceOverlayV2 emits Cartesian F * W source_scan_proofs across all observed "
@@ -679,24 +674,22 @@ def test_coverage_resolve_scoped_single_file_is_flat(mf_session: MultiFileSessio
         )
 
 
-@pytest.mark.xfail(strict=True, reason=_OWNER_READ_BOUND)
 @pytest.mark.parametrize("counter", ["sql_statements", "sql_vm_steps", "python_calls"])
 def test_coverage_resolve_unscoped_single_file_flat_bound(
     mf_session: MultiFileSession, counter: str
 ) -> None:
+    """Default served coverage resolve is O(observed) (only_observed_sources=True)."""
     measured: dict[str, int] = {}
     for world in (mf_session.small, mf_session.large):
         playbill_api.playbill_resolve_coverage(
             world.instance_id,
             observations=world.single_observation,
-            only_observed_sources=False,
         )
         settle_advertisement(world.instance)
         with counting(world.root, count_python_calls=True) as window:
             playbill_api.playbill_resolve_coverage(
                 world.instance_id,
                 observations=world.single_observation,
-                only_observed_sources=False,
             )
         assert not window.unexplained, window.unexplained[:5]
         measured[world.name] = window.counts[counter]

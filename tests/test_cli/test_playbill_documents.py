@@ -55,8 +55,8 @@ def test_cli_allocates_and_remembers_a_playbill_host(monkeypatch, tmp_path) -> N
     )
 
     assert result.exit_code == 0, result.output
-    assert '"instance_id": "inst_cli_host"' in result.stdout
-    assert '"instance_id": "inst_cli_host"' in context_path.read_text()
+    assert json.loads(result.stdout)["instance_id"] == "inst_cli_host"
+    assert json.loads(context_path.read_text())["instance_id"] == "inst_cli_host"
 
 
 def test_cli_init_remembers_the_initialized_instance(monkeypatch, tmp_path) -> None:

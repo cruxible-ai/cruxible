@@ -96,7 +96,7 @@ def test_a_complete_scan_reopens_only_the_negative_claim(live: dict[str, Any]) -
         )
         assert run["status"] == "succeeded", run
         capture = run["source_observations"][0]["capture_digest"]
-        retained = json.loads(cli("capture", "read", capture))
+        retained = json.loads(cli("capture", "read", capture, "--inline"))
         assert retained["status"] == "verified", retained
         body = retained["material"]["body_access"]["body_base64"]
         assert json.loads(base64.b64decode(body)) == observed

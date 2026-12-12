@@ -629,7 +629,7 @@ def test_recursive_glob_nested_repo_preserves_per_file_accounting_and_refuses_un
                 "acquisition": {},
                 "findings": {},
                 "parameters": {},
-                "budgets": {"max_provider_calls": 20, "max_capture_bytes": 262_144},
+                "budgets": {"max_provider_calls": 0, "max_capture_bytes": 262_144},
             }
         ),
         name="line-under-budget",
@@ -654,32 +654,54 @@ def test_recursive_glob_nested_repo_preserves_per_file_accounting_and_refuses_un
     (outside / "secret.py").write_text("# outside\n")
     os.symlink(outside, root / "pkg" / "linked_outside")
 
+    from cruxible_client.contracts.captures import parse_capture_envelope
+    from cruxible_client.contracts.cas_contracts import BodyAccessContext
+    from cruxible_client.contracts.source_references import ExternalSourceReference
+    from cruxible_client.contracts.workspace_file import parse_source_read_manifest_entries
+
     ok_state, ok_counted = _run_line_counted(instance, root, monkeypatch, line="test.read-ok")
     assert ok_state.status == "succeeded", ok_state.terminal
-    assert ok_state.receipt.budget.observed.provider_calls == 36
+    # Batched workspace.files@1 uses 1 built-in invocation + 1 manifest across all 36 files.
+    assert ok_state.receipt.budget.observed.provider_calls == 1
     assert len(ok_counted["reads"]) == 36
     assert len(ok_state.source_observations) == 36
     ordered_obs = sorted(
         ok_state.source_observations,
         key=lambda obs: int((obs.field or "").split("/")[1]),
     )
-    observed_paths = tuple(
-        obs.source_read_receipt.relative_path
-        for obs in ordered_obs
-        if obs.source_read_receipt is not None
+    assert len({obs.source_read_manifest_digest for obs in ordered_obs}) == 1
+    assert all(obs.source_read_receipt is None for obs in ordered_obs)
+    manifest = ordered_obs[0].source_read_manifest
+    assert manifest is not None
+    assert manifest.entry_count == 36
+    bodies = instance.body_store()
+    access = BodyAccessContext(principal_id="test", can_read_body=True)
+    manifest_entries = parse_source_read_manifest_entries(
+        bodies.read(manifest.entries_digest, access=access)
     )
-    assert observed_paths == expected
+    assert tuple(entry.relative_path for entry in manifest_entries.entries) == expected
+    observed_paths = []
+    for obs in ordered_obs:
+        assert obs.capture_digest is not None
+        env = parse_capture_envelope(bodies.read(obs.capture_digest, access=access))
+        assert isinstance(env.source, ExternalSourceReference)
+        assert isinstance(env.source.coordinate, dict)
+        observed_paths.append(env.source.coordinate["relative_path"])
+    assert tuple(observed_paths) == expected
     assert isinstance(ok_state.result, dict)
     assert tuple(ok_state.result["documents"]) == tuple(obs.capture_digest for obs in ordered_obs)
-    assert len({obs.source_read_receipt_digest for obs in ordered_obs}) == 36
-    assert len({obs.invocation_receipt_digest for obs in ordered_obs}) == 36
+    assert len({obs.invocation_receipt_digest for obs in ordered_obs}) == 1
     assert len({obs.capture_digest for obs in ordered_obs}) == 36
 
-    # Under-budget Line (20 calls for 36 files) refuses truthfully on max_provider_calls.
-    refused_state, _ = _run_line_counted(instance, root, monkeypatch, line="test.read-under-budget")
+    # Under-budget Line (0 provider calls for a batched glob) refuses truthfully.
+    refused_state, refused_counted = _run_line_counted(
+        instance, root, monkeypatch, line="test.read-under-budget"
+    )
     assert refused_state.status != "succeeded", refused_state
     assert "max_provider_calls" in str(refused_state.terminal.model_dump(mode="json"))
-    assert refused_state.receipt.budget.observed.provider_calls == 20
+    assert refused_counted["reads"] == []
+    if refused_state.receipt is not None:
+        assert refused_state.receipt.budget.observed.provider_calls == 0
 
 
 @pytest.mark.parametrize(
@@ -775,16 +797,22 @@ def test_recursive_glob_skips_dir_symlinks_drops_leaf_symlinks_and_marks_incompl
     os.symlink(outside, root / "pkg" / "dir_link")
     os.symlink(outside / "secret.py", root / "pkg" / "sub" / "file_link.py")
 
+    from cruxible_client.contracts.cas_contracts import BodyAccessContext
+    from cruxible_client.contracts.workspace_file import parse_source_read_manifest_entries
+
     state, counted = _run_line_counted(instance, root, monkeypatch)
     assert state.status == "succeeded", state.terminal
     assert len(counted["reads"]) == 2
-    assert state.receipt.budget.observed.provider_calls == 2
-    observed_paths = tuple(
-        obs.source_read_receipt.relative_path
-        for obs in state.source_observations
-        if obs.source_read_receipt is not None
+    assert state.receipt.budget.observed.provider_calls == 1
+    manifest = state.source_observations[0].source_read_manifest
+    assert manifest is not None
+    entries = parse_source_read_manifest_entries(
+        instance.body_store().read(
+            manifest.entries_digest,
+            access=BodyAccessContext(principal_id="test", can_read_body=True),
+        )
     )
-    assert observed_paths == ("pkg/a.py", "pkg/sub/b.py")
+    assert tuple(entry.relative_path for entry in entries.entries) == ("pkg/a.py", "pkg/sub/b.py")
     assert state.completeness is not None and not state.completeness.complete
 
 

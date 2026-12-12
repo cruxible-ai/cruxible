@@ -537,8 +537,11 @@ class CaptureEnvelopeIndex:
         held = dry_run_held_bodies()
         if held is None:
             with self._connection() as connection:
-                self._backfill(connection)
-                return {str(c): str(k) for c, k in select_in(connection, query, wanted)}
+                indexed = {str(c): str(k) for c, k in select_in(connection, query, wanted)}
+                if len(indexed) < len(wanted):
+                    self._backfill(connection)
+                    indexed = {str(c): str(k) for c, k in select_in(connection, query, wanted)}
+                return indexed
         found: dict[str, str] = {}
         complete = False
         if self.path.is_file() and not self.path.is_symlink():

@@ -139,6 +139,7 @@ from cruxible_core.service.read_refusals import (
     nearest,
     resolve_read_coordinate,
 )
+from cruxible_core.storage.cas import BodyAccessContext
 from cruxible_core.storage.read_positions import positioned_read
 
 if TYPE_CHECKING:
@@ -966,6 +967,7 @@ def service_playbill_orient(
     consumers_running: bool = False,
     vocabulary_at: str | None = None,
     full_ids: bool = False,
+    access: BodyAccessContext | None = None,
 ) -> OrientResult:
     """Answer one orient read at one accepted coordinate.
 
@@ -992,6 +994,7 @@ def service_playbill_orient(
         provider_lane=provider_lane,
         consumers_running=consumers_running,
         vocabulary_at=vocabulary_at,
+        access=access,
     )
     if not full_ids:
         from cruxible_core.service.claims.shorten_payloads import shorten_orient_result
@@ -1016,6 +1019,7 @@ def _service_playbill_orient(
     provider_lane: contracts.ProviderLaneStatus | None = None,
     consumers_running: bool = False,
     vocabulary_at: str | None = None,
+    access: BodyAccessContext | None = None,
 ) -> OrientResult:
 
     if kind is not None and section is not None:
@@ -1141,6 +1145,7 @@ def _service_playbill_orient(
             continuation=continuation,
             limit=limit,
             surface=surface,
+            access=access,
         )
     # What just happened reads each journal's own index and the ledger, never the vocabulary.
     if section == "activity":
@@ -1661,6 +1666,7 @@ def _sources_section(
     continuation: ListContinuation | None,
     limit: int,
     surface: OrientSurface,
+    access: BodyAccessContext | None = None,
 ) -> OrientResult:
     """One keyset page of logical sources by name, from the landing records, read live.
 
@@ -1676,7 +1682,7 @@ def _sources_section(
             "orient again without a cursor"
         )
     rows, stop, unattributed = source_page(
-        instance, limit=limit, after=None if after is None else after[0]
+        instance, limit=limit, after=None if after is None else after[0], access=access
     )
     next_cursor = (
         None if stop is None else _keyset_cursor(view="sources", served=served, last_key=[stop])

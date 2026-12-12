@@ -126,6 +126,7 @@ class _ServiceClient:
         at=None,
         budget=None,
         scan_budget=None,
+        only_observed_sources=True,
     ):
         assert instance_id == self.instance.descriptor.instance_id
         result = service_resolve_playbill_coverage(
@@ -145,6 +146,7 @@ class _ServiceClient:
             scan_budget=(
                 None if scan_budget is None else CoverageScanBudget.model_validate(scan_budget)
             ),
+            only_observed_sources=only_observed_sources,
         )
         return contracts.CoverageResult(
             coordinate=contracts.AcceptedCoordinate.model_validate(
@@ -525,12 +527,11 @@ def test_a_moved_statement_reaches_next_and_sync_without_either_rewriting_the_pa
     workspace_observation, observed_coordinate = _observe(instance, workspace_root)
     assert observed_coordinate.git_oid == accepted_before.git_oid
     (source_observation,) = workspace_observation["source_observations"]  # type: ignore[index]
-    # The observation reports what it saw about the page itself. That contract
-    # belongs to the scan, not to the sync, and it survived the sync rewrite
-    # untouched: a catalogued file whose bytes are not the coverage card's,
-    # carrying a block nobody has stamped yet.
+    # Bounded served coverage scopes lookup to citations naming the observed
+    # source, so an unrelated self-source Claim is not matched as a foreign card
+    # against this catalogued page; the unstamped draft block is still reported.
     assert source_observation["tag"] == "playbill-next-source-observation-v4"
-    assert source_observation["scan_notes"] == ["coverage_source_mismatch"]
+    assert source_observation["scan_notes"] == []
     assert source_observation["marker_notes"] == ["projection_block_unstamped"]
 
     next_result = _next(instance, workspace_observation)

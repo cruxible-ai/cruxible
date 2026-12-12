@@ -24,6 +24,7 @@ from cruxible_core.indexes.projection import (
     AssemblerResult,
     BuildInstrumentation,
     CandidateGenerationProjectionCoordinate,
+    ProjectionBuildInputGuard,
     ProjectionManifest,
     ProjectionPiece,
     projection_manifest_name,
@@ -150,6 +151,9 @@ class ProjectionAssembler:
         bodies: BodyProjectionProtocol | None = None,
         accepted_coordinates_by_sequence: Mapping[int, AcceptedCoordinate] | None = None,
         resolve_claim_digest: Callable[[str], tuple[str, ...]] | None = None,
+        max_database_bytes: int | None = None,
+        on_stage_progress: Callable[[str, int], None] | None = None,
+        input_guard: ProjectionBuildInputGuard | None = None,
     ) -> None:
         if publication_directory.is_symlink() or not publication_directory.is_dir():
             raise ProjectionPublicationError(
@@ -162,6 +166,9 @@ class ProjectionAssembler:
         self.bodies = bodies
         self.accepted_coordinates_by_sequence = dict(accepted_coordinates_by_sequence or {})
         self.resolve_claim_digest = resolve_claim_digest
+        self.max_database_bytes = max_database_bytes
+        self.on_stage_progress = on_stage_progress
+        self.input_guard = input_guard
 
     def request(self, *, output_staging_directory: Path) -> AssemblerRequest:
         """Create the exact serializable request for this verified coordinate."""
@@ -403,6 +410,10 @@ class ProjectionAssembler:
             ),
         )
         blob_map = {blob.path: blob.content for blob in blobs}
+        if self.on_stage_progress is not None:
+            self.on_stage_progress(
+                "tree_loaded", sum(len(content) for content in blob_map.values())
+            )
         parsed = _timed(
             timings,
             "parse_normalize",
@@ -411,6 +422,7 @@ class ProjectionAssembler:
                 bodies=self.bodies,
                 coordinate=request,
                 accepted_coordinates_by_sequence=self.accepted_coordinates_by_sequence,
+                input_guard=self.input_guard,
             ),
         )
         parsed = _timed(timings, "sort", lambda: _sorted_projection_tree(parsed))
@@ -425,7 +437,12 @@ class ProjectionAssembler:
                 coordinates=self.accepted_coordinates_by_sequence,
             )
 
-        return _timed(
+        progress_cb = (
+            (lambda size: self.on_stage_progress("sqlite_loading", size))
+            if self.on_stage_progress is not None
+            else None
+        )
+        row_counts = _timed(
             timings,
             "sqlite_load",
             lambda: initialize_projection_database(
@@ -437,8 +454,18 @@ class ProjectionAssembler:
                 repository=self._repository,
                 bodies=self.bodies,
                 resolve_digest=resolver,
+                max_database_bytes=self.max_database_bytes,
+                progress_check=progress_cb,
+                input_guard=self.input_guard,
             ),
         )
+        if self.on_stage_progress is not None:
+            try:
+                staged_size = staged_piece.stat().st_size
+            except OSError:
+                staged_size = 0
+            self.on_stage_progress("sqlite_loaded", staged_size)
+        return row_counts
 
 
 def _sorted_projection_tree(parsed: ParsedProjectionTree) -> ParsedProjectionTree:

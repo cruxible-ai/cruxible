@@ -2770,7 +2770,12 @@ def _lower_claim(
         (payload.source, payload.citation_role, "source", payload.located_at, primary_replaces)
     ]
     for index, extra in enumerate(payload.additional_sources):
-        sources.append((extra, "evidence", f"additional_sources[{index}]", None, set()))
+        extra_role: Literal["evidence", "copy"] = (
+            extra.citation_role
+            if isinstance(extra, ExistingCaptureCitationSource) and extra.citation_role is not None
+            else "evidence"
+        )
+        sources.append((extra, extra_role, f"additional_sources[{index}]", None, set()))
     for index, binding in enumerate(payload.additional_rebinds):
         sources.append(
             (
@@ -4974,13 +4979,14 @@ def _render_procedure_mandate_member(
             repair_description="Remove include_derived, or add derived to the scope's bases.",
         )
     for index, item in enumerate(() if payload.scope == "observations" else payload.scope):
-        type_path = claim_type_path(item.claim_type)
+        clean_claim_type = item.claim_type.removeprefix("ClaimType:")
+        type_path = claim_type_path(clean_claim_type)
         type_content = tree.get(type_path)
         if type_content is None:
             _refuse(
                 "cruxible.authoring.procedure_mandate_claim_type_missing",
                 f"scope[{index}].claim_type",
-                f"Settle scope ClaimType {item.claim_type!r} is not accepted or staged.",
+                f"Settle scope ClaimType {clean_claim_type!r} is not accepted or staged.",
                 repair_kind="replace_claim_type",
                 repair_description="Name a ClaimType present at the authoring coordinate.",
             )
@@ -4999,13 +5005,14 @@ def _render_procedure_mandate_member(
         )
     condition = None
     if payload.condition is not None:
-        query_path = query_definition_path(payload.condition.query_name)
+        clean_query_name = payload.condition.query_name.removeprefix("QueryDefinition:")
+        query_path = query_definition_path(clean_query_name)
         query_content = tree.get(query_path)
         if query_content is None:
             _refuse(
                 "cruxible.authoring.procedure_mandate_condition_query_missing",
                 "condition.query_name",
-                f"Condition query {payload.condition.query_name!r} is not accepted or staged.",
+                f"Condition query {clean_query_name!r} is not accepted or staged.",
                 repair_kind="replace_query_name",
                 repair_description="Name a QueryDefinition present at the authoring coordinate.",
             )

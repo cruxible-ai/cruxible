@@ -31,6 +31,7 @@ from cruxible_client.contracts.operational_reads import (
     CAPTURE_HANDLE_HEX,
     LINE_CARD_ARMS,
     LINE_CARD_RUNS,
+    MANDATE_CARD_INLINE_SCOPE_MAX,
     OPERATIONAL_CARD_LIST_LIMIT,
     GetCaptureCard,
     GetCaptureDerivation,
@@ -103,7 +104,7 @@ from cruxible_core.storage.read_positions import PositionedBodies
 
 _SERVICE_ACCESS = BodyAccessContext(principal_id="playbill-operational-reads", can_read_body=True)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-#: How far ahead a mandate's expiry reads as ``expiring``: next's default lead time.
+#: Default lead time for ``next`` ``mandate_expiring`` warnings.
 MANDATE_EXPIRING_WITHIN = timedelta(days=7)
 _CAPTURE_HANDLE = re.compile(rf"^CAP-(?P<hex>[0-9a-f]{{{CAPTURE_HANDLE_HEX},64}})$")
 _CAPTURE_DIGEST = re.compile(r"^(?:sha256:)?(?P<hex>[0-9a-f]{12,64})$")
@@ -637,6 +638,8 @@ def line_card(
         # More runs than the card holds: the Line's paged run history.
         next_steps.append(render(line.identity.qualified, "runs"))
     next_steps.append(render(line.identity.qualified, "history"))
+    from cruxible_core.service.floor.floor_ontology import line_card_path
+
     return GetLineCard(
         line=line.identity.qualified,
         identity_digest=digest,
@@ -649,6 +652,11 @@ def line_card(
         triggers_total=aimed.total,
         triggers_inactive=_triggers_inactive(line, aimed.total, operations.arm_state),
         occurrence_epoch=line.occurrence_epoch,
+        floor_path=(
+            f".cruxible/floor/{line_card_path(line.identity.name)}"
+            if line.lifecycle.state == "live"
+            else None
+        ),
         next=tuple(next_steps),
         **fields,
     )
@@ -1187,7 +1195,7 @@ def mandate_expiring_lead(
     *,
     within: timedelta = MANDATE_EXPIRING_WITHIN,
 ) -> timedelta:
-    """Lead time before ``mandate.expires_at`` that warns ``expiring``: at most ttl / 4.
+    """Lead time before ``mandate.expires_at`` that ``next`` warns ``mandate_expiring`` (<= ttl/4).
 
     Clamps ``within`` (default 7 days) to a quarter of the mandate's validity
     window so short-lived mandates (e.g. 1-hour or 1-day grants) do not warn
@@ -1206,8 +1214,6 @@ def mandate_state(mandate: ProcedureMandate, *, now: datetime) -> MandateState:
         return "not_yet_valid"
     if now >= mandate.expires_at:
         return "expired"
-    if mandate.expires_at <= now + mandate_expiring_lead(mandate):
-        return "expiring"
     return "active"
 
 
@@ -1240,6 +1246,33 @@ def _condition(mandate: ProcedureMandate) -> MandateConditionView | None:
     )
 
 
+def _mandate_scope_summary(
+    mandate: ProcedureMandate,
+) -> tuple[tuple[MandateScope, ...], int, str | None, tuple[MandateScope, ...], bool]:
+    """Return ``(inline_scope, scope_count, scope_defaults, scope_overrides, truncated)``.
+
+    Small mandates (``<= MANDATE_CARD_INLINE_SCOPE_MAX`` claim types) keep ``scope``
+    inline alongside ``scope_count`` and ``scope_defaults``. Large mandates omit
+    the full ``scope`` list on summary reads so cards stay compact; the complete
+    scope stays in ``detail="proof"`` and on ``.cruxible/floor/ontology/mandates/<name>.yaml``.
+    """
+
+    full = _scope(mandate)
+    total = len(full)
+    if total == 0:
+        return (), 0, None, (), False
+    from cruxible_core.service.floor.floor_ontology import _mandate_scope_lines
+
+    default_rule, rows = _mandate_scope_lines(mandate)
+    override_preds = {pred for pred, override in rows if override is not None}
+    overrides = tuple(
+        item for item in full if item.claim_type.removeprefix("ClaimType:") in override_preds
+    )
+    if total <= MANDATE_CARD_INLINE_SCOPE_MAX:
+        return full, total, default_rule, (), False
+    return (), total, default_rule, overrides[:MANDATE_CARD_INLINE_SCOPE_MAX], True
+
+
 def mandate_card(
     instance: PlaybillInstance,
     coordinate: AcceptedProjectionCoordinate,
@@ -1248,9 +1281,14 @@ def mandate_card(
     evaluation_time: datetime,
     render: RenderGet,
 ) -> GetMandateCard:
+    from cruxible_core.service.floor.floor_ontology import mandate_card_path
+
     with instance.bind_accepted_projection(coordinate) as projection:
         mandate = cast(ProcedureMandate, projection.typed.source(identity))
     line = mandate.line.target.qualified
+    inline_scope, scope_count, scope_defaults, scope_overrides, scope_truncated = (
+        _mandate_scope_summary(mandate)
+    )
     return GetMandateCard(
         mandate=identity,
         line=f"{line}@{mandate.line.artifact_digest}",
@@ -1260,7 +1298,11 @@ def mandate_card(
         valid_from=mandate.valid_from,
         expires_at=mandate.expires_at,
         namespace=mandate.namespace,
-        scope=_scope(mandate),
+        scope=inline_scope,
+        scope_count=scope_count,
+        scope_defaults=scope_defaults,
+        scope_overrides=scope_overrides,
+        scope_truncated=scope_truncated,
         subject_scope=(
             tuple(item.artifact_path for item in mandate.subject_scope)
             if isinstance(mandate, ProcedureMandate) and mandate.subject_scope is not None
@@ -1272,6 +1314,11 @@ def mandate_card(
             mandate.subject_creation if isinstance(mandate, ProcedureMandate) else ()
         ),
         suspended=isinstance(mandate, ProcedureMandate) and mandate.suspended,
+        floor_path=(
+            f".cruxible/floor/{mandate_card_path(mandate.identity.name)}"
+            if mandate.lifecycle.state == "live"
+            else None
+        ),
         next=(render(line, None), render(identity, "history")),
     )
 
@@ -1289,24 +1336,32 @@ def mandate_rows(
                 "SELECT identity FROM procedure_mandates ORDER BY identity"
             )
         ]
-    return tuple(
-        OrientMandate(
-            mandate=mandate.identity.qualified,
-            line=mandate.line.target.qualified,
-            grants=mandate_grant(mandate),
-            state=mandate_state(mandate, now=evaluation_time),
-            expires_at=mandate.expires_at,
-            scope=_scope(mandate),
-            condition_query=(
-                None if (condition := _condition(mandate)) is None else condition.query
-            ),
-            subject_creation=(
-                mandate.subject_creation if isinstance(mandate, ProcedureMandate) else ()
-            ),
-            suspended=isinstance(mandate, ProcedureMandate) and mandate.suspended,
+    rows: list[OrientMandate] = []
+    for mandate in mandates:
+        inline_scope, scope_count, scope_defaults, _overrides, scope_truncated = (
+            _mandate_scope_summary(mandate)
         )
-        for mandate in mandates
-    )
+        rows.append(
+            OrientMandate(
+                mandate=mandate.identity.qualified,
+                line=mandate.line.target.qualified,
+                grants=mandate_grant(mandate),
+                state=mandate_state(mandate, now=evaluation_time),
+                expires_at=mandate.expires_at,
+                scope=inline_scope,
+                scope_count=scope_count,
+                scope_defaults=scope_defaults,
+                scope_truncated=scope_truncated,
+                condition_query=(
+                    None if (condition := _condition(mandate)) is None else condition.query
+                ),
+                subject_creation=(
+                    mandate.subject_creation if isinstance(mandate, ProcedureMandate) else ()
+                ),
+                suspended=isinstance(mandate, ProcedureMandate) and mandate.suspended,
+            )
+        )
+    return tuple(rows)
 
 
 __all__ = [

@@ -268,7 +268,8 @@ def test_mandates_filter_on_grant_scope_and_expiry(settling: Any) -> None:
         select=["state", "version"],
     )
     (row,) = (item for item in late.rows if item["name"] == "triage")
-    assert row == {"name": "triage", "state": "expiring", "version": 1}
+    # Factual-only MandateState stays "active" until expires_at (next owns expiring warnings).
+    assert row == {"name": "triage", "state": "active", "version": 1}
     with pytest.raises(ReadRefusalError) as refused:
         names(where=[{"field": "expires_at", "lt": "next year"}])
     assert refused.value.error_code == "cruxible.query.value_type_mismatch"

@@ -262,8 +262,8 @@ DECLARED_HAND_EDIT_CHANGES: Mapping[str, str] = {
         "fallback; change the facts it reads, or govern the change as a proposal."
     ),
     "settle_publication_refused": (
-        "Re-run the occurrence: the mandate expired, was suspended, or accepted state moved "
-        "before the settlement published."
+        "Inspect the refused proposal's validation diagnostics (`cruxible get Proposal:<id>`) "
+        "and repair the underlying error, or re-run if accepted state or the mandate moved."
     ),
     "proposal_target_paths_mismatch": "rebind_the_terminal_from_the_exact_admitted_run",
     "proposal_receipt_incomplete": "rebind_the_terminal_from_the_exact_admitted_run",

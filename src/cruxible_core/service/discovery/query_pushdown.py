@@ -142,6 +142,7 @@ def select_query_facts(
     entry = query.entry
     if isinstance(entry, QueryArtifactsEntry):
         return None
+    live_subjects_only = live_subjects_only or entry.live_subjects_only
     try:
         bound = {
             item.name: item.value
@@ -498,7 +499,7 @@ def select_query_facts(
         only Subjects holding a live ``p`` Claim naming that target can match.
         """
 
-        if operands is None or live_subjects_only:
+        if operands is None:
             return None
         targets: set[str] = set()
         for item in operand_refs:
@@ -562,8 +563,17 @@ def select_query_facts(
             )
         }
     if query.traversal:
-        # Hops keep the exact entry rows: only the entry parameter narrows them.
-        entries = None if selected is None else _live(connection, selected, live_subjects_only)
+        # Hops keep the exact entry rows: only the entry parameter (and live-only
+        # entry selection) narrows them.
+        entries = (
+            _live(connection, selected, live_subjects_only)
+            if selected is not None
+            else (
+                _live_paths_of_kinds(connection, entry.subject_kinds)
+                if live_subjects_only
+                else None
+            )
+        )
         return QueryFactsSelection(
             entries,
             None,
@@ -585,20 +595,25 @@ def select_query_facts(
         and effective.max_paths_per_result is None
     )
     if selected is not None:
-        paths = _live(connection, selected, live_subjects_only)
-        paths = paths[: effective.max_results] if plain_budget else paths
+        live_paths = _live(connection, selected, live_subjects_only)
+        paths = live_paths[: effective.max_results] if plain_budget else live_paths
         return QueryFactsSelection(
             paths,
-            len(_live(connection, selected, live_subjects_only)) if plain_budget else None,
+            len(live_paths) if plain_budget else None,
             query_reach(connection, query, entries=paths, source=source)
             if query.includes
             else None,
         )
     if query.includes:
+        entries = (
+            _live_paths_of_kinds(connection, entry.subject_kinds) if live_subjects_only else None
+        )
         return QueryFactsSelection(
-            None, None, query_reach(connection, query, entries=None, source=source)
+            entries, None, query_reach(connection, query, entries=entries, source=source)
         )
     if not plain_budget:
+        if live_subjects_only and query.where is None:
+            return QueryFactsSelection(_live_paths_of_kinds(connection, entry.subject_kinds), None)
         return None
     lifecycle = " AND lifecycle='live'" if live_subjects_only else ""
     count = sum(
@@ -608,15 +623,42 @@ def select_query_facts(
             "SELECT amount FROM query_subject_counts WHERE subject_kind=?" + lifecycle, (kind,)
         )
     )
-    budget_paths = sorted(
-        str(row[0])
-        for kind in entry.subject_kinds
-        for row in connection.execute(
-            "SELECT path FROM subjects WHERE subject_kind=?" + lifecycle + " ORDER BY path LIMIT ?",
-            (kind, effective.max_results),
-        )
-    )[: effective.max_results]
+    if live_subjects_only:
+        budget_paths = sorted(
+            str(row[0])
+            for kind in entry.subject_kinds
+            for row in connection.execute(
+                "SELECT path FROM subjects WHERE subject_kind=? AND lifecycle='live' "
+                "ORDER BY path LIMIT ?",
+                (kind, effective.max_results),
+            )
+        )[: effective.max_results]
+    else:
+        # Use the primary path-prefix range so SQLite satisfies ORDER BY path LIMIT
+        # in O(LIMIT) instead of scanning every Subject of the kind into a temp B-tree.
+        budget_paths = sorted(
+            str(row[0])
+            for kind in entry.subject_kinds
+            for prefix in (f"subjects/{kind}/",)
+            for row in connection.execute(
+                "SELECT path FROM subjects WHERE path>=? AND path<? ORDER BY path LIMIT ?",
+                (prefix, prefix[:-1] + chr(ord("/") + 1), effective.max_results),
+            )
+        )[: effective.max_results]
     return QueryFactsSelection(tuple(budget_paths), count)
+
+
+def _live_paths_of_kinds(connection: Any, kinds: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(
+        sorted(
+            str(row[0])
+            for kind in sorted(set(kinds))
+            for row in connection.execute(
+                "SELECT path FROM subjects WHERE subject_kind=? AND lifecycle='live' ORDER BY path",
+                (kind,),
+            )
+        )
+    )
 
 
 def _live(connection: Any, selected: set[str], live_only: bool) -> tuple[str, ...]:

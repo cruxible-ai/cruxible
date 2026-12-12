@@ -186,7 +186,11 @@ def test_a_delta_against_a_known_digest_carries_additions_and_removals() -> None
 
     delta = _delta_of(second, since=first.result_digest, scope="test")
 
-    assert {item.subject_identity for item in delta.items} == {"Claim:removed", "Claim:two"}
+    assert {item.subject_identity for item in delta.items} == {"Claim:two"}
+    removed_id = next(
+        item.item_id for item in first.items if item.subject_identity == "Claim:removed"
+    )
+    assert delta.removed_item_ids == (removed_id,)
     assert delta.delta_since == first.result_digest
     assert delta.result_digest == second.result_digest
 
@@ -220,9 +224,13 @@ def test_v2_delta_reuses_the_real_whole_queue_cursor_without_memo_collision() ->
     assert first_delta.model_dump_json() == repeated_delta.model_dump_json()
     assert first_delta.result_digest == second.result_digest
     assert first_delta.delta_since == first.result_digest
-    assert first_delta.removed_item_ids == tuple(
+    removed_ids = tuple(
         item.item_id for item in first.items if item.subject_identity == "Claim:removed"
     )
+    assert first_delta.removed_item_ids == removed_ids
+    # Removed items are excluded from items[] on next --delta (reported only in removed_item_ids).
+    assert not (set(removed_ids) & {item.item_id for item in first_delta.items})
+    assert [item.subject_identity for item in first_delta.items] == ["Claim:two"]
     assert unchanged.items == ()
     assert unchanged.result_digest == second.result_digest
     assert unchanged.removed_item_ids == ()
@@ -246,6 +254,7 @@ def test_v2_delta_reports_every_removal_in_ascii_order() -> None:
 
     assert len(expected) == 3
     assert delta.removed_item_ids == expected
+    assert delta.items == ()
     assert len(delta.removed_item_ids) == len(set(delta.removed_item_ids))
 
 
@@ -258,8 +267,9 @@ def test_v2_removed_item_ids_are_presentation_only_and_shape_checked() -> None:
         playbill_next_result_digest,
     )
 
-    base = _result(("removed",))
+    base = _result(("added",))
     item_id = base.items[0].item_id
+    removed_id = "sha256:" + "f" * 64
     values = {
         name: getattr(base, name)
         for name in type(base).model_fields
@@ -271,7 +281,7 @@ def test_v2_removed_item_ids_are_presentation_only_and_shape_checked() -> None:
             "result_digest": "sha256:" + "9" * 64,
             "attestation_head_digest": "sha256:" + "7" * 64,
             "delta_since": "sha256:" + "8" * 64,
-            "removed_item_ids": [item_id],
+            "removed_item_ids": [removed_id],
         }
     )
 
@@ -282,9 +292,9 @@ def test_v2_removed_item_ids_are_presentation_only_and_shape_checked() -> None:
     )
     with pytest.raises(ValidationError, match="only on a delta"):
         PlaybillNextResultV2.model_validate(invalid_full.model_dump(mode="json"))
-    with pytest.raises(ValidationError, match="must name carried"):
+    with pytest.raises(ValidationError, match="must not appear in carried"):
         PlaybillNextResultV2.model_validate(
-            delta.model_dump(mode="json") | {"removed_item_ids": ["sha256:" + "f" * 64]}
+            delta.model_dump(mode="json") | {"removed_item_ids": [item_id]}
         )
 
     reversed_ids = ["sha256:" + "f" * 64, "sha256:" + "e" * 64]
@@ -294,7 +304,7 @@ def test_v2_removed_item_ids_are_presentation_only_and_shape_checked() -> None:
         )
     with pytest.raises(ValidationError, match="ASCII byte-sorted and unique"):
         PlaybillNextResultV2.model_validate(
-            delta.model_dump(mode="json") | {"removed_item_ids": [item_id, item_id]}
+            delta.model_dump(mode="json") | {"removed_item_ids": [removed_id, removed_id]}
         )
 
     without_removed = delta.model_copy(update={"removed_item_ids": ()})

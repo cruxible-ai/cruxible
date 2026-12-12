@@ -404,6 +404,8 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     ("GetProcedureTrackRecord", "first_sequence"): "SETTLEMENT ORDER",
     ("GetProcedureTrackRecord", "last_sequence"): "SETTLEMENT ORDER",
     ("GetCaptureEvidence", "observed_at"): "ASSERTION TIME",
+    ("GetRunSourceCapture", "observed_at"): "ASSERTION TIME",
+    ("GetSubjectCaptureEvidence", "observed_at"): "ASSERTION TIME",
     ("GetAttestationEvidence", "at"): "ASSERTION TIME",
     ("GetRevision", "sequence"): "SETTLEMENT ORDER",
     # The candidate's timestamp: when the change set was proposed (S4).
@@ -480,6 +482,8 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     ("TerminalItemDependencyAuditV1", "recorded_at"): "ASSERTION TIME",
     ("StateTapMaterialV2", "evaluated_at"): "EVALUATION INSTANT",
     ("StateTapMaterialV2", "receipt_evaluation_time"): "EVALUATION INSTANT",
+    ("StateTapMaterialV3", "evaluated_at"): "EVALUATION INSTANT",
+    ("StateTapMaterialV3", "receipt_evaluation_time"): "EVALUATION INSTANT",
     ("ProcedureJournalRecordV1", "sequence"): "SETTLEMENT ORDER",
     ("ProcedureMandateAuthoringPayload", "expires_at"): "VALIDITY WINDOW",
     ("ProcedureMandateAuthoringPayload", "valid_from"): "VALIDITY WINDOW",
@@ -607,7 +611,8 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     # evaluated against it, it records when the operator's act landed.
     ("Decommission", "decommissioned_at"): "ASSERTION TIME",
     ("InstanceDecommissionResult", "decommissioned_at"): "ASSERTION TIME",
-    # The instant the daemon actually read the workspace file it receipted.
+    # The instant the daemon actually read the workspace file(s) it receipted.
+    ("SourceReadManifest", "read_at"): "EVALUATION INSTANT",
     ("SourceReadReceipt", "read_at"): "EVALUATION INSTANT",
     ("SourceEffectiveTime", "effective_from"): "VALIDITY WINDOW",
     ("SourceEffectiveTime", "effective_until"): "VALIDITY WINDOW",

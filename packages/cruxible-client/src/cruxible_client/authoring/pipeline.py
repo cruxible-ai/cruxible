@@ -28,7 +28,11 @@ from typing import (
     Any,
     ForwardRef,
     Literal,
+    NotRequired,
+    Protocol,
+    Required,
     TypeAlias,
+    Union,
     cast,
     get_args,
     get_origin,
@@ -50,6 +54,7 @@ from cruxible_client.contracts.authoring.inputs import (
     LineInput,
     ProcedureInput,
     ProcedureMandateInput,
+    QueryDefinitionInput,
     SubjectKindInput,
     TriggerInput,
 )
@@ -92,14 +97,34 @@ from cruxible_client.contracts.procedures.authored import (
 from cruxible_client.contracts.procedures.line_specs import LineFindings
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.query.authored import AuthoredQueryDefinition, QuerySpecInput
-from cruxible_client.contracts.query.definitions import QueryDefinition, QueryDefinitionSpec
+from cruxible_client.contracts.query.definitions import (
+    QueryDefinition,
+    QueryDefinitionSpec,
+    QueryEvaluationPolicy,
+    query_definition_digest,
+)
+from cruxible_client.contracts.query.grammar import (
+    QueryBudgets,
+    QueryClaimValueRef,
+    QueryEntry,
+    QueryOrdering,
+    QueryParameterDeclaration,
+    QueryParameterRef,
+    QueryProjection,
+    QueryProjectionField,
+    QuerySubjectFieldRef,
+)
 from cruxible_client.contracts.shapes import (
     MAX_LIST_ITEMS,
     Contract,
     ContractRef,
     FieldInvalid,
+    FieldType,
+    ListType,
+    SubjectType,
     check_value,
     parse_contract_ref,
+    parse_field_spelling,
     parse_type,
     render_type,
 )
@@ -132,7 +157,39 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     )
     from cruxible_client.authoring.sdk_types import ClaimRole, Diagnostic
     from cruxible_client.contracts.orient import OrientSubjectKind
+    from cruxible_client.contracts.provider_installation import ProviderInstallResult
     from cruxible_client.contracts.write import WriteAccept, WriteDefinitionInput
+
+
+class _HasProviderInstall(Protocol):
+    @property
+    def install(self) -> ProviderInstallResult: ...
+
+
+def _coerce_provider_ref(provider: object) -> str | None:
+    """Resolve ``provider=`` from a build string, PublishResult, or ProviderInstallResult."""
+    if provider is None:
+        return None
+    if isinstance(provider, str):
+        return provider
+    from cruxible_client.contracts.provider_installation import ProviderInstallResult
+
+    install: object = provider
+    if not isinstance(provider, ProviderInstallResult) and hasattr(provider, "install"):
+        install = getattr(provider, "install")
+    if isinstance(install, ProviderInstallResult):
+        if not install.build:
+            raise PipelineError(
+                "provider= received a PublishResult/ProviderInstallResult with no installed "
+                f"build (status={install.status!r}); install the provider first or pass a "
+                "'dist[/build]' string."
+            )
+        return install.build
+    raise TypeError(
+        "provider= expects a 'dist[/build]' string, a PublishResult, or a "
+        f"ProviderInstallResult, got {type(provider).__name__}"
+    )
+
 
 ClaimRoleName: TypeAlias = Literal["normative", "observation", "environment_binding", "derivation"]
 PipelineMandateMode: TypeAlias = Literal["settle", "propose", "none"]
@@ -343,6 +400,8 @@ class StatePipelineInput:
     name: str
     query: str | None = None
     claim_type: str | None = None
+    model: type[Any] | None = None
+    fields: tuple[str, ...] | None = None
     subject: str | None = None
     subject_kind: str | None = None
     subject_param: str | None = None
@@ -352,13 +411,41 @@ class StatePipelineInput:
 
     def __post_init__(self) -> None:
         _check_field_identifier(self.name, label="state_input name")
-        if bool(self.query) == bool(self.claim_type):
+        modes = int(bool(self.query)) + int(bool(self.claim_type)) + int(self.model is not None)
+        if modes != 1:
             raise PipelineError(
-                f"state_input {self.name!r}: pass exactly one of query= or claim_type="
+                f"state_input {self.name!r}: pass exactly one of query=, claim_type=, or model="
             )
+        if self.model is not None:
+            if not _is_subject_type(self.model):
+                raise PipelineError(
+                    f"state_input {self.name!r}: model= must be a Subject subclass, "
+                    f"got {self.model!r}"
+                )
+            model_kind = self.model.subject_kind()
+            if self.subject_kind is not None and self.subject_kind != model_kind:
+                raise PipelineError(
+                    f"state_input {self.name!r}: subject_kind={self.subject_kind!r} conflicts "
+                    f"with {self.model.__name__}.subject_kind() ({model_kind!r})"
+                )
+            if self.fields is not None:
+                model_fields = self.model.subject_fields()
+                for fname in self.fields:
+                    if fname not in model_fields:
+                        avail = ", ".join(sorted(model_fields)) or "none"
+                        raise PipelineError(
+                            f"state_input {self.name!r}: {self.model.__name__} has no field "
+                            f"{fname!r} (available: {avail})"
+                        )
         if self.subject is not None:
             _check_state_input_subject(self.subject, name=self.name, subject_kind=self.subject_kind)
-        if self.claim_type is not None and self.subject_param is not None:
+        if self.subject is not None and self.subject_param is not None:
+            raise PipelineError(
+                f"state_input {self.name!r}: do not combine subject= with subject_param="
+            )
+        if (self.claim_type is not None or self.model is not None) and (
+            self.subject_param is not None
+        ):
             _check_field_identifier(self.subject_param, label="state_input subject_param")
         if self.all is not None and self.all < 1:
             raise PipelineError(f"state_input {self.name!r}: all= must be a positive integer")
@@ -388,6 +475,19 @@ class PipelineFieldSpec:
     evidence_requirement: EvidenceRequirement
     cardinality: Literal["one", "many"]
     replaces: tuple[ClaimRoleName, ...] | None = None
+    optional: bool = False
+
+
+def _row_field_spelling(spec: PipelineFieldSpec) -> str:
+    """Render the row-Contract field spelling, preserving optionality ('?')."""
+    base = (
+        f"list<{spec.value_type}>{{max_items: {MAX_LIST_ITEMS}}}"
+        if spec.cardinality == "many" and not spec.value_type.startswith("list<")
+        else spec.value_type
+    )
+    if spec.optional and not base.rstrip().endswith("?"):
+        return f"{base}?"
+    return base
 
 
 @dataclass(frozen=True)
@@ -609,6 +709,7 @@ class _ModuleTypeContext:
     module_imports: dict[str, str]
     subject_kinds: dict[str, str]
     subject_field_predicates: dict[str, dict[str, str]] = field(default_factory=dict)
+    typeddict_optional_fields: dict[str, frozenset[str]] = field(default_factory=dict)
     # Enclosing lexical function/class AST scopes, ordered innermost to outermost,
     # so inner type-only imports shadow module-level runtime globals.
     local_scopes: tuple[_ModuleTypeContext, ...] = ()
@@ -619,6 +720,7 @@ class _ResolvedRowTarget:
     model_or_kind: type[Subject] | str
     row_fields: tuple[str, ...] | None = None
     field_predicates: Mapping[str, str] | None = None
+    optional_fields: frozenset[str] = frozenset()
 
 
 def _annotation_text(ann: Any) -> str | None:
@@ -667,6 +769,52 @@ def _default_kind_from_cls_name(class_name: str) -> str:
     return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", step).lower()
 
 
+def _ast_expr_allows_none(expr: ast.expr) -> bool:
+    """Whether an AST annotation permits None (Optional[T], T | None, Union[T, None])."""
+    if isinstance(expr, ast.Constant) and expr.value is None:
+        return True
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+        return _ast_expr_allows_none(expr.left) or _ast_expr_allows_none(expr.right)
+    if isinstance(expr, ast.Subscript):
+        leaf = _ast_dotted_leaf(expr.value)
+        if leaf in ("Annotated", "Required", "NotRequired"):
+            inner = (
+                expr.slice.elts[0]
+                if isinstance(expr.slice, ast.Tuple) and expr.slice.elts
+                else expr.slice
+            )
+            return _ast_expr_allows_none(inner)
+        if leaf == "Optional":
+            return True
+        if leaf == "Union":
+            elts = expr.slice.elts if isinstance(expr.slice, ast.Tuple) else [expr.slice]
+            return any(_ast_expr_allows_none(e) for e in elts)
+    return False
+
+
+def _ast_field_is_optional(expr: ast.expr, *, default_optional: bool) -> bool:
+    """Whether an AST TypedDict field is optional (NotRequired, total=False, or | None)."""
+    cur = expr
+    required_override: bool | None = None
+    while isinstance(cur, ast.Subscript):
+        leaf = _ast_dotted_leaf(cur.value)
+        if leaf == "Annotated":
+            if isinstance(cur.slice, ast.Tuple) and cur.slice.elts:
+                cur = cur.slice.elts[0]
+                continue
+            break
+        if leaf == "NotRequired":
+            return True
+        if leaf == "Required":
+            required_override = False
+            cur = cur.slice
+            continue
+        break
+    if _ast_expr_allows_none(cur):
+        return True
+    return default_optional if required_override is None else required_override
+
+
 def _parse_class_typeddict_fields(stmt: ast.ClassDef) -> dict[str, ast.expr] | None:
     is_td = any(
         (isinstance(b, ast.Name) and b.id == "TypedDict")
@@ -680,6 +828,20 @@ def _parse_class_typeddict_fields(stmt: ast.ClassDef) -> dict[str, ast.expr] | N
         if isinstance(item_stmt, ast.AnnAssign) and isinstance(item_stmt.target, ast.Name):
             fields[item_stmt.target.id] = item_stmt.annotation
     return fields
+
+
+def _parse_class_typeddict_optional_fields(
+    stmt: ast.ClassDef, fields: Mapping[str, ast.expr]
+) -> frozenset[str]:
+    total_false = any(
+        kw.arg == "total" and isinstance(kw.value, ast.Constant) and kw.value.value is False
+        for kw in stmt.keywords
+    )
+    return frozenset(
+        name
+        for name, expr in fields.items()
+        if _ast_field_is_optional(expr, default_optional=total_false)
+    )
 
 
 def _extract_explicit_subject_kind(stmt: ast.ClassDef) -> str | None:
@@ -711,6 +873,7 @@ def _collect_scope_layer(
     outer_field_predicates: Mapping[str, Mapping[str, str]],
 ) -> tuple[_ModuleTypeContext, dict[str, str], dict[str, dict[str, str]]]:
     typeddicts: dict[str, dict[str, ast.expr]] = {}
+    typeddict_optional_fields: dict[str, frozenset[str]] = {}
     from_imports: dict[str, tuple[str | None, int, str]] = {}
     module_imports: dict[str, str] = {}
     raw_classes: list[ast.ClassDef] = []
@@ -734,6 +897,9 @@ def _collect_scope_layer(
                 td_fields = _parse_class_typeddict_fields(stmt)
                 if td_fields is not None:
                     typeddicts[stmt.name] = td_fields
+                    typeddict_optional_fields[stmt.name] = _parse_class_typeddict_optional_fields(
+                        stmt, td_fields
+                    )
 
     _collect(body)
 
@@ -780,6 +946,7 @@ def _collect_scope_layer(
         module_imports=module_imports,
         subject_kinds=layer_kinds,
         subject_field_predicates=layer_preds,
+        typeddict_optional_fields=typeddict_optional_fields,
     )
     return layer, known_kinds, known_preds
 
@@ -919,6 +1086,38 @@ def _typeddict_raw_annotations(td_cls: type[Any]) -> dict[str, Any]:
     return merged
 
 
+def _runtime_annotation_is_optional(ann: Any) -> bool:
+    text = _annotation_text(ann)
+    if text is not None:
+        try:
+            parsed = ast.parse(text, mode="eval")
+        except SyntaxError:
+            return False
+        return _ast_field_is_optional(parsed.body, default_optional=False)
+    origin = get_origin(ann)
+    if origin is Annotated:
+        args = get_args(ann)
+        return bool(args) and _runtime_annotation_is_optional(args[0])
+    if origin is NotRequired:
+        return True
+    if origin is Required:
+        args = get_args(ann)
+        return bool(args) and _runtime_annotation_is_optional(args[0])
+    if origin in (Union, types.UnionType):
+        return any(a is type(None) or _runtime_annotation_is_optional(a) for a in get_args(ann))
+    return ann is type(None)
+
+
+def _runtime_typeddict_optional_fields(
+    td_cls: type[Any], raw_anns: Mapping[str, Any]
+) -> frozenset[str]:
+    opt = set(getattr(td_cls, "__optional_keys__", ()))
+    for name, ann in raw_anns.items():
+        if name not in opt and _runtime_annotation_is_optional(ann):
+            opt.add(name)
+    return frozenset(opt)
+
+
 def _reject_subject_return(cls_name: str, *, label: str) -> PipelineError:
     return PipelineError(
         f"{label}: pipeline reducers return plain wire dicts, not Subject instances "
@@ -948,6 +1147,7 @@ def _resolve_row_from_module_obj(
                 return _ResolvedRowTarget(
                     model_or_kind=cast("type[Subject]", base_obj),
                     row_fields=tuple(raw_anns) if raw_anns else None,
+                    optional_fields=_runtime_typeddict_optional_fields(obj, raw_anns),
                 )
         raise PipelineError(
             f"{label}: TypedDict {mod_obj.__name__}.{symbol} does not match a Subject class "
@@ -977,10 +1177,18 @@ def _resolve_row_from_module_file(
         base_name = symbol[:-3]
         if base_name in ctx.subject_kinds:
             td_fields = ctx.typeddicts.get(symbol)
+            opt_fields = ctx.typeddict_optional_fields.get(symbol, frozenset())
+            if td_fields is None:
+                sibling_types = mod_path.parent / "schema_types.py"
+                if sibling_types.is_file():
+                    types_ctx = _parse_module_type_context(sibling_types)
+                    td_fields = types_ctx.typeddicts.get(symbol)
+                    opt_fields = types_ctx.typeddict_optional_fields.get(symbol, frozenset())
             return _ResolvedRowTarget(
                 model_or_kind=ctx.subject_kinds[base_name],
                 row_fields=tuple(td_fields) if td_fields else None,
                 field_predicates=ctx.subject_field_predicates.get(base_name) or None,
+                optional_fields=opt_fields,
             )
     raise PipelineError(
         f"{label}: {mod_path} does not define {symbol!r} with a matching base Subject class; "
@@ -1009,6 +1217,7 @@ def _resolve_runtime_row_object(
                 return _ResolvedRowTarget(
                     model_or_kind=cast("type[Subject]", mod_base),
                     row_fields=tuple(raw_anns) if raw_anns else None,
+                    optional_fields=_runtime_typeddict_optional_fields(obj, raw_anns),
                 )
             scope_base = scope.get(base_name)
             if _is_subject_type(scope_base):
@@ -1016,6 +1225,7 @@ def _resolve_runtime_row_object(
                 return _ResolvedRowTarget(
                     model_or_kind=cast("type[Subject]", scope_base),
                     row_fields=tuple(raw_anns) if raw_anns else None,
+                    optional_fields=_runtime_typeddict_optional_fields(obj, raw_anns),
                 )
     raise PipelineError(
         f"{label}: expected a *Row TypedDict inside list[ModelRow], got {obj!r}; "
@@ -1198,6 +1408,7 @@ def _resolve_ast_row_typeddict_base(
     base_name: str,
     td_fields: tuple[str, ...] | None,
     *,
+    td_optional_fields: frozenset[str] = frozenset(),
     local_layers: Sequence[_ModuleTypeContext],
     closure_scope: Mapping[str, Any],
     global_scope: Mapping[str, Any],
@@ -1218,11 +1429,13 @@ def _resolve_ast_row_typeddict_base(
                 return _ResolvedRowTarget(
                     model_or_kind=cast("type[Subject]", rt_local),
                     row_fields=td_fields,
+                    optional_fields=td_optional_fields,
                 )
             return _ResolvedRowTarget(
                 model_or_kind=kind_str,
                 row_fields=td_fields,
                 field_predicates=layer.subject_field_predicates.get(base_name) or None,
+                optional_fields=td_optional_fields,
             )
         if base_name in layer.from_imports:
             raw_mod, level, orig_base = layer.from_imports[base_name]
@@ -1239,22 +1452,26 @@ def _resolve_ast_row_typeddict_base(
                 model_or_kind=resolved_base.model_or_kind,
                 row_fields=td_fields,
                 field_predicates=resolved_base.field_predicates,
+                optional_fields=td_optional_fields,
             )
     if base_name in closure_scope and _is_subject_type(closure_scope[base_name]):
         return _ResolvedRowTarget(
             model_or_kind=cast("type[Subject]", closure_scope[base_name]),
             row_fields=td_fields,
+            optional_fields=td_optional_fields,
         )
     if base_name in global_scope and _is_subject_type(global_scope[base_name]):
         return _ResolvedRowTarget(
             model_or_kind=cast("type[Subject]", global_scope[base_name]),
             row_fields=td_fields,
+            optional_fields=td_optional_fields,
         )
     if base_name in mod_ctx.subject_kinds:
         return _ResolvedRowTarget(
             model_or_kind=mod_ctx.subject_kinds[base_name],
             row_fields=td_fields,
             field_predicates=mod_ctx.subject_field_predicates.get(base_name) or None,
+            optional_fields=td_optional_fields,
         )
     if base_name in mod_ctx.from_imports:
         raw_mod, level, orig_base = mod_ctx.from_imports[base_name]
@@ -1271,6 +1488,7 @@ def _resolve_ast_row_typeddict_base(
             model_or_kind=resolved_base.model_or_kind,
             row_fields=td_fields,
             field_predicates=resolved_base.field_predicates,
+            optional_fields=td_optional_fields,
         )
     return None
 
@@ -1353,6 +1571,7 @@ def _resolve_ast_row_symbol(
                     found = _resolve_ast_row_typeddict_base(
                         sym[:-3],
                         tuple(layer.typeddicts[sym]) or None,
+                        td_optional_fields=layer.typeddict_optional_fields.get(sym, frozenset()),
                         local_layers=mod_ctx.local_scopes[idx:],
                         closure_scope=closure_scope,
                         global_scope=global_scope,
@@ -1389,6 +1608,7 @@ def _resolve_ast_row_symbol(
             found = _resolve_ast_row_typeddict_base(
                 sym[:-3],
                 tuple(mod_ctx.typeddicts[sym]) or None,
+                td_optional_fields=mod_ctx.typeddict_optional_fields.get(sym, frozenset()),
                 local_layers=(),
                 closure_scope=closure_scope,
                 global_scope=global_scope,
@@ -1469,6 +1689,7 @@ def _build_inferred_target(
         inferred_fields={
             f: (resolved.field_predicates or {}).get(f, f) for f in resolved.row_fields
         },
+        inferred_optional_fields=resolved.optional_fields,
         label=label,
     )
 
@@ -1732,6 +1953,38 @@ def _sanitize_rule_id(text: str) -> str:
     return cleaned[:64]
 
 
+def _parse_iso_datetime(value: str | datetime, *, label: str) -> datetime:
+    """Parse a UTC ``datetime`` or ISO-8601 timestamp string for mandate bounds."""
+
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise PipelineError(
+                f"{label} must be a datetime or ISO-8601 timestamp string (got empty string)."
+            )
+        if raw[0] in ("P", "p"):
+            raise PipelineError(
+                f"{label} expects a datetime or ISO-8601 timestamp string, not duration "
+                f"{value!r} (pass a duration via expires= instead)."
+            )
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise PipelineError(
+                f"{label} is not a valid ISO-8601 timestamp: {value!r} "
+                "(expected e.g. '2027-01-01T00:00:00Z' or a datetime)."
+            ) from exc
+        dt = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
+    raise PipelineError(
+        f"{label} must be a datetime or ISO-8601 timestamp string "
+        "(pass a duration string or timedelta via expires= instead)."
+    )
+
+
 def _format_expires(
     expires: str | timedelta | datetime | None,
 ) -> tuple[str | None, datetime | None]:
@@ -1748,6 +2001,128 @@ def _format_expires(
             raise PipelineError("mandate expires timedelta must be positive")
         return f"PT{total}S", None
     raise PipelineError(f"unsupported expires value: {type(expires).__name__}")
+
+
+def _pipeline_scope_items(pipe: PipelineDraft) -> tuple[MandateScopeAuthoring, ...]:
+    """Compile the explicit settle Mandate scope from a pipeline's emitted ClaimTypes."""
+
+    predicates = sorted({f.predicate for _rs, target in pipe.outputs for f in target.fields})
+    return tuple(
+        MandateScopeAuthoring.model_validate(
+            {
+                "claim_type": pred,
+                "changes": {
+                    "create": {"basis": ["extracted", "derived"]},
+                    "revise": {"basis": ["extracted", "derived"]},
+                },
+            }
+        )
+        for pred in predicates
+    )
+
+
+def _validate_preserved_scope_covers_pipeline(
+    pipe: PipelineDraft,
+    scope_items: Sequence[MandateScopeAuthoring],
+    *,
+    mandate_name: str,
+) -> None:
+    """Fail fast client-side when preserved Mandate scope misses any pipeline output ClaimType."""
+
+    covered = {item.claim_type.removeprefix("ClaimType:") for item in scope_items}
+    emitted = sorted({f.predicate for _rs, target in pipe.outputs for f in target.fields})
+    missing = [pred for pred in emitted if pred not in covered]
+    if missing:
+        missing_list = ", ".join(missing)
+        raise PipelineError(
+            f"Preserved scope of Mandate {mandate_name!r} does not cover pipeline "
+            f"{pipe.name!r} output ClaimType(s): {missing_list}. "
+            "Pass scope='from_pipeline' or an explicit scope=[...] (or mint a replacement "
+            "Mandate via replace_mandate=... and a fresh mandate_name=) so approval covers "
+            "every emitted ClaimType."
+        )
+
+
+def _ast_contains_yield(node: ast.FunctionDef) -> bool:
+    stack: list[ast.AST] = list(node.body)
+    while stack:
+        current = stack.pop()
+        if isinstance(current, (ast.Yield, ast.YieldFrom)):
+            return True
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        stack.extend(ast.iter_child_nodes(current))
+    return False
+
+
+def _ast_has_derive_decorator(tree: ast.Module) -> bool:
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for dec in node.decorator_list:
+            target = dec.func if isinstance(dec, ast.Call) else dec
+            if isinstance(target, ast.Name) and target.id == "derive":
+                return True
+            if isinstance(target, ast.Attribute) and target.attr == "derive":
+                return True
+    return False
+
+
+def _validate_pipeline_reducer_source(file: Path, *, fn: str | None) -> str:
+    """Validate reducer Python file and target function via AST before touching daemon state."""
+
+    if not file.is_file() or file.suffix != ".py":
+        raise PipelineError(f"{file} is not a Python file")
+    try:
+        text = file.read_bytes().decode("utf-8")
+        tree = ast.parse(text, filename=str(file))
+    except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+        raise PipelineError(f"{file.name}: cannot parse Python source ({exc})") from exc
+
+    if _ast_has_derive_decorator(tree):
+        raise PipelineError(
+            f"{file.name} already defines an explicit @derive operation; omit --pipeline to "
+            "publish it directly, or remove @derive to bind it to a pipeline"
+        )
+
+    top_defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    if fn is not None:
+        chosen = top_defs.get(fn)
+        if chosen is None:
+            available = ", ".join(sorted(top_defs)) or "none"
+            raise PipelineError(
+                f"{file.name}: --fn {fn!r} not found as a top-level function (found: {available})"
+            )
+    else:
+        public_defs = [node for name, node in top_defs.items() if not name.startswith("_")]
+        if len(public_defs) == 0:
+            raise PipelineError(
+                f"{file.name}: defines no top-level reducer function; define one function "
+                "or pass fn='FUNC'"
+            )
+        if len(public_defs) > 1:
+            names = ", ".join(sorted(node.name for node in public_defs))
+            raise PipelineError(
+                f"{file.name}: defines multiple top-level functions ({names}); pass fn='FUNC' "
+                "to select the reducer"
+            )
+        chosen = public_defs[0]
+
+    if isinstance(chosen, ast.AsyncFunctionDef):
+        raise PipelineError(
+            f"{file.name}: reducer {chosen.name!r} is async; pipeline reducers must be plain "
+            "synchronous functions"
+        )
+    if _ast_contains_yield(chosen):
+        raise PipelineError(
+            f"{file.name}: reducer {chosen.name!r} is a generator; pipeline reducers must return "
+            "their output directly"
+        )
+    return chosen.name
 
 
 def _validate_file_input_capture_contract(
@@ -1776,6 +2151,231 @@ def _validate_file_input_capture_contract(
         ) from exc
 
 
+def _query_scalar_spelling(ft: FieldType) -> str:
+    """Row-contract type spelling for a Claim object projected by query/engine.py."""
+    if isinstance(ft, SubjectType):
+        return "string"
+    if isinstance(ft, ListType):
+        return f"list<{_query_scalar_spelling(ft.item)}>{{max_items: {ft.max_items}}}"
+    return render_type(ft)
+
+
+def _query_row_field_spelling(ct: ClaimType) -> str:
+    """Nullable row-contract type spelling matching query/engine.py projected values."""
+    base = _query_scalar_spelling(ct.structure.value)
+    if ct.cardinality == "many":
+        base = f"list<{base}>{{max_items: {MAX_LIST_ITEMS}}}"
+    return f"{base}?"
+
+
+def _query_definition_matches(
+    existing: QueryDefinition,
+    desired: QueryDefinitionSpec,
+    *,
+    row_contract_name: str,
+    row_contract_version: int,
+) -> bool:
+    """Return True when an accepted QueryDefinition matches a synthesized spec semantically."""
+    if (
+        existing.row_contract is None
+        or existing.row_contract.name != row_contract_name
+        or existing.row_contract.version != row_contract_version
+    ):
+        return False
+    return (
+        existing.description == desired.description
+        and existing.entry == desired.entry
+        and existing.traversal == desired.traversal
+        and existing.where == desired.where
+        and existing.result_binding == desired.result_binding
+        and existing.result_shape == desired.result_shape
+        and existing.result_cardinality == desired.result_cardinality
+        and existing.dedupe == desired.dedupe
+        and existing.projection == desired.projection
+        and existing.orderings == desired.orderings
+        and existing.includes == desired.includes
+        and existing.parameters == desired.parameters
+        and existing.parameter_contract == desired.parameter_contract
+        and existing.evaluation_policy == desired.evaluation_policy
+        and existing.default_budgets == desired.default_budgets
+        and existing.maximum_budgets == desired.maximum_budgets
+    )
+
+
+def _format_query_ref_value(raw: object) -> object:
+    if isinstance(raw, str):
+        if raw.startswith("Subject:"):
+            return raw
+        bare = raw.removeprefix("subjects/").removesuffix(".json")
+        return f"Subject:{bare}"
+    return raw
+
+
+def _subject_instance_to_query_row(
+    obj: Any,
+    *,
+    model: type[Any],
+    field_names: tuple[str, ...],
+) -> dict[str, Any]:
+    """Convert one Subject model instance to the exact wire row shape of query/engine.py."""
+    from cruxible_client.authoring.schema import Ref, to_wire_claim_value
+
+    sid = getattr(obj, "id", None)
+    if not isinstance(sid, str) or not sid:
+        raise PipelineError(
+            f"state_input Subject instance {obj!r} must have a non-empty string .id"
+        )
+    row: dict[str, Any] = {"subject_id": sid}
+    model_fields = model.subject_fields()
+    for fname in field_names:
+        info = model_fields[fname]
+        val = getattr(obj, fname, None)
+        if val is None:
+            continue
+        if info.cardinality == "many":
+            if not val:
+                continue
+            distinct: dict[bytes, Any] = {}
+            for item_val in val:
+                wire = (
+                    f"Subject:{item_val.canonical}"
+                    if isinstance(item_val, Ref)
+                    else (
+                        _format_query_ref_value(to_wire_claim_value(info, item_val))
+                        if info.is_ref
+                        else to_wire_claim_value(info, item_val)
+                    )
+                )
+                distinct[canonical_bytes(wire)] = wire
+            row[fname] = [distinct[key] for key in sorted(distinct)]
+        else:
+            if isinstance(val, Ref):
+                row[fname] = f"Subject:{val.canonical}"
+            elif info.is_ref:
+                wire = to_wire_claim_value(info, val)
+                row[fname] = (
+                    [_format_query_ref_value(v) for v in wire]
+                    if isinstance(wire, list)
+                    else _format_query_ref_value(wire)
+                )
+            else:
+                row[fname] = to_wire_claim_value(info, val)
+    return row
+
+
+def _hydrate_model_state_input(
+    cx: Cruxible,
+    inp: StatePipelineInput,
+    *,
+    default_limit: int,
+) -> list[dict[str, Any]]:
+    """Read live accepted state for a multi-field model state_input matching live line run."""
+    from cruxible_client.authoring.tx import _fetch_live_claims_for_subjects
+
+    assert inp.model is not None
+    model = inp.model
+    model_kind = model.subject_kind()
+    model_fields = model.subject_fields()
+    field_names = inp.fields if inp.fields is not None else tuple(model_fields.keys())
+    limit = inp.all if inp.all is not None else default_limit
+    read_at: AcceptedCoordinate | str | None = cx._read_at(None) if cx._pinned else None
+
+    subject_ids: list[str] = []
+    seen_sids: set[str] = set()
+    pinned_coord: AcceptedCoordinate | str | None = read_at
+
+    if inp.subject is not None:
+        from cruxible_client.contracts.errors import ReadRefusalError
+
+        try:
+            res = cx.query(
+                model_kind,
+                where=[{"field": "subject_id", "eq": inp.subject}],
+                limit=1,
+                at=pinned_coord,
+            )
+        except ReadRefusalError as exc:
+            if exc.error_code == "cruxible.query.unknown_ref":
+                return []
+            raise
+        if pinned_coord is None:
+            pinned_coord = res.page.receipt.coordinate
+        for qrow in res.rows:
+            raw_sid = qrow.get("subject_id") or qrow.get("subject")
+            if not isinstance(raw_sid, str) or not raw_sid:
+                continue
+            bare = raw_sid.removeprefix("Subject:").removeprefix(f"{model_kind}/")
+            if bare not in seen_sids:
+                seen_sids.add(bare)
+                subject_ids.append(bare)
+    else:
+        cursor: str | None = None
+        while len(subject_ids) < limit:
+            page_limit = min(500, limit - len(subject_ids))
+            res = cx.query(
+                model_kind,
+                limit=page_limit,
+                cursor=cursor,
+                at=pinned_coord,
+            )
+            if pinned_coord is None:
+                pinned_coord = res.page.receipt.coordinate.git_oid
+            for qrow in res.rows:
+                raw_sid = qrow.get("subject_id") or qrow.get("subject")
+                if not isinstance(raw_sid, str) or not raw_sid:
+                    continue
+                bare = raw_sid.removeprefix("Subject:").removeprefix(f"{model_kind}/")
+                if bare not in seen_sids:
+                    seen_sids.add(bare)
+                    subject_ids.append(bare)
+            if not res.truncated or res.next_cursor is None:
+                break
+            cursor = res.next_cursor
+
+    if not subject_ids:
+        return []
+    subject_ids.sort(key=lambda sid: sid.encode("utf-8"))
+    subject_paths = tuple(subject_path(model_kind, sid) for sid in subject_ids)
+    predicates = tuple(sorted({model_fields[fname].predicate for fname in field_names}))
+    claims_map, _ = _fetch_live_claims_for_subjects(
+        cx,
+        subject_paths,
+        at=pinned_coord,
+        predicates=predicates,
+    )
+
+    rows: list[dict[str, Any]] = []
+    for sid in subject_ids:
+        spath = subject_path(model_kind, sid)
+        row: dict[str, Any] = {"subject_id": sid}
+        by_pred: dict[str, list[Any]] = {}
+        for view in claims_map.get(spath, ()):
+            if (
+                view.lifecycle_state != "live"
+                or view.verdict != "supported"
+                or view.object_kind == "none"
+            ):
+                continue
+            by_pred.setdefault(view.predicate, []).append(view)
+        for fname in field_names:
+            info = model_fields[fname]
+            views = by_pred.get(info.predicate, ())
+            if not views:
+                continue
+            distinct: dict[bytes, Any] = {}
+            for view in views:
+                val: Any = view.value
+                if view.object_kind == "subject":
+                    val = _format_query_ref_value(val)
+                distinct[canonical_bytes(val)] = val
+            if info.cardinality == "many":
+                row[fname] = [distinct[key] for key in sorted(distinct)]
+            elif len(distinct) == 1:
+                row[fname] = next(iter(distinct.values()))
+        rows.append(row)
+    return rows
+
+
 @dataclass
 class _SynthesizedMembers:
     plan: PipelinePlan
@@ -1784,8 +2384,20 @@ class _SynthesizedMembers:
     capture_contract_to_author: CaptureContractInputRecord | None
     input_capture_contracts_to_author: tuple[CaptureContractInputRecord, ...]
     capability_to_author: tuple[str, int, str, str, str] | None
+    query_definitions_to_author: tuple[QueryDefinitionSpec, ...]
     claim_type_successions: tuple[ClaimType, ...]
     procedure_sequence: ProcedureSequence
+
+
+def _has_provider_definitions(synth: _SynthesizedMembers) -> bool:
+    """Return True when ``synth`` has additive reducer definitions to stage before publishing."""
+
+    return bool(
+        synth.contracts_to_author
+        or synth.input_capture_contracts_to_author
+        or synth.capture_contract_to_author is not None
+        or synth.capability_to_author is not None
+    )
 
 
 class PipelineDraft:
@@ -2038,17 +2650,9 @@ class PipelineDraft:
         # 1. Row Contracts (non-key emitted fields only) + derived CaptureContract layout.
         record_set_entries: list[tuple[str, str]] = []
         layout_records: dict[str, Any] = {}
-        from cruxible_client.contracts.shapes import MAX_LIST_ITEMS
 
         for rec_name, target in self.outputs:
-            row_fields = {
-                f.row_field: (
-                    f"list<{f.value_type}>{{max_items: {MAX_LIST_ITEMS}}}"
-                    if f.cardinality == "many" and not f.value_type.startswith("list<")
-                    else f.value_type
-                )
-                for f in target.fields
-            }
+            row_fields = {f.row_field: _row_field_spelling(f) for f in target.fields}
             row_contract_name = f"{self.name}.{rec_name}.row"
             row_ver, should_author = self._resolve_contract_version(
                 reader, row_contract_name, row_fields
@@ -2098,6 +2702,7 @@ class PipelineDraft:
         # (step_name, input_field_name, path_param, literal_path, logical_source, cc, workspace)
         direct_capture_inputs: list[tuple[str, str]] = []  # (input_field_name, proc_param)
         state_step_specs: list[tuple[StatePipelineInput, str | None, str | None]] = []
+        query_definitions_to_author: list[QueryDefinitionSpec] = []
         first_query_state_name: str | None = None
         max_read_rows = (
             self._hard_caps.read_rows
@@ -2330,7 +2935,181 @@ class PipelineDraft:
                         direct_source_rules_meta[param_name] = dict(rule_meta)
             else:
                 assert isinstance(inp, StatePipelineInput)
-                if inp.query is not None:
+                if inp.model is not None:
+                    model_cls = inp.model
+                    model_kind = model_cls.subject_kind()
+                    model_fields = model_cls.subject_fields()
+                    selected_names = (
+                        inp.fields if inp.fields is not None else tuple(model_fields.keys())
+                    )
+                    if "subject_id" in selected_names:
+                        raise PipelineError(
+                            f"pipeline {self.name!r}: state_input {inp.name!r} model "
+                            f"{model_cls.__name__} declares a field named 'subject_id', which "
+                            "collides with the projected Subject identity column"
+                        )
+                    state_row_fields: dict[str, str] = {"subject_id": "string"}
+                    proj_fields: list[QueryProjectionField] = [
+                        QueryProjectionField(
+                            name="subject_id",
+                            value=QuerySubjectFieldRef(binding="s", field="subject_id"),
+                        )
+                    ]
+                    for fname in selected_names:
+                        finfo = model_fields[fname]
+                        ct_proof = self._fetch_proof(reader, f"ClaimType:{finfo.predicate}")
+                        ct_env = ct_proof.get("envelope") if isinstance(ct_proof, Mapping) else None
+                        if not isinstance(ct_env, Mapping):
+                            raise PipelineError(
+                                f"pipeline {self.name!r}: state_input {inp.name!r} ClaimType "
+                                f"{finfo.predicate!r} is not accepted at this coordinate "
+                                f"(commit tx.schema({model_cls.__name__}) first)"
+                            )
+                        ct = ClaimType.model_validate(ct_env)
+                        state_row_fields[fname] = _query_row_field_spelling(ct)
+                        proj_fields.append(
+                            QueryProjectionField(
+                                name=fname,
+                                value=QueryClaimValueRef(binding="s", predicate=finfo.predicate),
+                            )
+                        )
+                    proj_fields.sort(key=lambda pf: pf.name.encode("utf-8"))
+
+                    state_row_name = f"{self.name}.state.{inp.name}.row"
+                    state_row_ver, state_row_author = self._resolve_contract_version(
+                        reader, state_row_name, state_row_fields
+                    )
+                    state_row_ref = f"{state_row_name}@{state_row_ver}"
+                    if state_row_author:
+                        contracts_to_author.append(
+                            (
+                                state_row_name,
+                                state_row_ver,
+                                state_row_fields,
+                                f"Row contract for state_input {inp.name} of {self.name}.",
+                            )
+                        )
+                        created.append(f"Contract:{state_row_ref}")
+                    else:
+                        reused.append(f"Contract:{state_row_ref}")
+
+                    q_name = f"{self.name}.state.{inp.name}"
+                    row_limit = inp.all if inp.all is not None else max_read_rows
+                    uses_subject_filter = inp.subject is not None or inp.subject_param is not None
+                    if inp.subject is not None:
+                        _check_state_input_subject(
+                            inp.subject, name=inp.name, subject_kind=model_kind
+                        )
+                    q_entry = QueryEntry(
+                        binding="s",
+                        subject_kinds=(model_kind,),
+                        subject_id=(
+                            QueryParameterRef(parameter="subject_id")
+                            if uses_subject_filter
+                            else None
+                        ),
+                        live_subjects_only=True,
+                    )
+                    q_params = (
+                        (
+                            QueryParameterDeclaration(
+                                name="subject_id", value_type="string", required=True
+                            ),
+                        )
+                        if uses_subject_filter
+                        else ()
+                    )
+                    q_spec = QueryDefinitionSpec(
+                        identity=ArtifactIdentity(kind="QueryDefinition", name=q_name),
+                        description=(
+                            inp.description
+                            or (
+                                f"Synthesized state read for {inp.name} ({model_kind}) "
+                                f"of {self.name}."
+                            )
+                        ),
+                        entry=q_entry,
+                        result_binding="s",
+                        result_shape="subject",
+                        result_cardinality="many",
+                        dedupe="subject",
+                        projection=QueryProjection(fields=tuple(proj_fields)),
+                        orderings=(
+                            QueryOrdering(
+                                key=QuerySubjectFieldRef(binding="s", field="subject_id"),
+                                direction="ascending",
+                                value_type="string",
+                            ),
+                        ),
+                        parameters=q_params,
+                        row_contract=parse_contract_ref(state_row_ref),
+                        evaluation_policy=QueryEvaluationPolicy(
+                            visible_verdicts=("supported",),
+                            visible_currency=("current",),
+                            conflict_behavior="surface_conflicts",
+                        ),
+                        default_budgets=QueryBudgets(
+                            max_results=row_limit,
+                            max_traversal_depth=0,
+                        ),
+                        maximum_budgets=QueryBudgets(
+                            max_results=max(row_limit, 2000),
+                            max_traversal_depth=0,
+                        ),
+                    )
+                    existing_q_proof = self._fetch_proof(reader, f"QueryDefinition:{q_name}")
+                    existing_q_env = (
+                        existing_q_proof.get("envelope")
+                        if isinstance(existing_q_proof, Mapping)
+                        else None
+                    )
+                    existing_q: QueryDefinition | None = (
+                        QueryDefinition.model_validate(existing_q_env)
+                        if isinstance(existing_q_env, Mapping)
+                        else None
+                    )
+                    reuse_query = False
+                    if (
+                        existing_q is not None
+                        and not state_row_author
+                        and existing_q.lifecycle.state == "live"
+                        and _query_definition_matches(
+                            existing_q,
+                            q_spec,
+                            row_contract_name=state_row_name,
+                            row_contract_version=state_row_ver,
+                        )
+                    ):
+                        reuse_query = True
+                    if reuse_query:
+                        reused.append(f"QueryDefinition:{q_name}")
+                    else:
+                        if existing_q is not None and existing_q.lifecycle.state == "live":
+                            q_spec = q_spec.model_copy(
+                                update={
+                                    "lifecycle": ArtifactLifecycle(
+                                        predecessor_digest=query_definition_digest(
+                                            existing_q
+                                        ).tagged
+                                    )
+                                }
+                            )
+                        query_definitions_to_author.append(q_spec)
+                        if existing_q is not None:
+                            revised.append(f"QueryDefinition:{q_name}")
+                        else:
+                            created.append(f"QueryDefinition:{q_name}")
+
+                    reduce_in_fields[inp.name] = f"list<{state_row_ref}>{{max_items: {row_limit}}}"
+                    if first_query_state_name is None:
+                        first_query_state_name = inp.name
+                    subj_param: str | None = None
+                    if inp.subject_param is not None:
+                        subj_param = inp.subject_param
+                        if subj_param not in proc_param_fields:
+                            proc_param_fields[subj_param] = "string{min_len: 1, max_len: 256}"
+                    state_step_specs.append((inp, subj_param, q_name))
+                elif inp.query is not None:
                     q_name = inp.query.removeprefix("QueryDefinition:")
                     q_proof = self._fetch_proof(reader, f"QueryDefinition:{q_name}")
                     q_env = q_proof.get("envelope") if isinstance(q_proof, Mapping) else None
@@ -2416,16 +3195,16 @@ class PipelineDraft:
                         reduce_in_fields[inp.name] = state_ref
                     else:
                         reduce_in_fields[inp.name] = f"list<{state_ref}>{{max_items: {inp.all}}}"
-                    subj_param: str | None = None
+                    claim_subj_param: str | None = None
                     if inp.subject is None:
-                        subj_param = inp.subject_param or f"{inp.name}_subject"
-                        if subj_param not in proc_param_fields:
-                            proc_param_fields[subj_param] = "string{min_len: 1, max_len: 256}"
+                        claim_subj_param = inp.subject_param or f"{inp.name}_subject"
+                        if claim_subj_param not in proc_param_fields:
+                            proc_param_fields[claim_subj_param] = "string{min_len: 1, max_len: 256}"
                     else:
                         _check_state_input_subject(
                             inp.subject, name=inp.name, subject_kind=resolved_sk
                         )
-                    state_step_specs.append((inp, subj_param, resolved_sk))
+                    state_step_specs.append((inp, claim_subj_param, resolved_sk))
 
         state_only = not file_step_specs and not direct_capture_inputs
         observed_at_field: str | None = None
@@ -2665,7 +3444,24 @@ class PipelineDraft:
             reduce_call_inputs[inp_name] = seq.input[param_name]
 
         for state_inp, subj_param, resolved_sk in state_step_specs:
-            if state_inp.query is not None:
+            if state_inp.model is not None:
+                assert resolved_sk is not None
+                read_params: dict[str, Any] | None = None
+                if state_inp.subject is not None:
+                    read_params = {"subject_id": state_inp.subject}
+                elif subj_param is not None:
+                    read_params = {"subject_id": seq.params[subj_param]}
+                read_handle = seq.read(
+                    f"read_{state_inp.name}",
+                    query=resolved_sk,
+                    params=read_params,
+                )
+                reduce_call_inputs[state_inp.name] = read_handle["rows"]
+                if observed_at_field is not None and state_inp.name == first_query_state_name:
+                    reduce_call_inputs[observed_at_field] = read_handle.ref(
+                        "result", "evaluated_at"
+                    )
+            elif state_inp.query is not None:
                 read_handle = seq.read(
                     f"read_{state_inp.name}",
                     query=state_inp.query,
@@ -2757,7 +3553,7 @@ class PipelineDraft:
         else:
             created.append(f"Procedure:{self.name}")
 
-        plan_digest_payload = {
+        plan_digest_payload: dict[str, Any] = {
             "name": self.name,
             "coordinate": self._coordinate.model_dump(mode="json"),
             "capability": cap_ref,
@@ -2773,6 +3569,10 @@ class PipelineDraft:
         if input_ccs_to_author:
             plan_digest_payload["input_capture_contracts"] = [
                 rec.name for rec in input_ccs_to_author
+            ]
+        if query_definitions_to_author:
+            plan_digest_payload["query_definitions"] = [
+                q.model_dump(mode="json") for q in query_definitions_to_author
             ]
         plan_digest = "sha256:" + hashlib.sha256(canonical_bytes(plan_digest_payload)).hexdigest()
 
@@ -2801,6 +3601,7 @@ class PipelineDraft:
             capture_contract_to_author=cc_to_author,
             input_capture_contracts_to_author=tuple(input_ccs_to_author),
             capability_to_author=capability_to_author,
+            query_definitions_to_author=tuple(query_definitions_to_author),
             claim_type_successions=tuple(claim_type_successions),
             procedure_sequence=seq,
         )
@@ -2830,6 +3631,11 @@ class PipelineDraft:
                 f"declared inputs: {known}"
             )
         has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        default_read_rows = (
+            self._hard_caps.read_rows
+            if self._hard_caps is not None and self._hard_caps.read_rows is not None
+            else 10_000
+        )
         for inp in self.inputs:
             if isinstance(inp, FilePipelineInput):
                 if inp.optional:
@@ -2840,6 +3646,38 @@ class PipelineDraft:
                         raise PipelineError(
                             f"files_input {inp.name!r} expects at most {inp.max_files} files"
                         )
+            elif isinstance(inp, StatePipelineInput) and inp.model is not None:
+                field_names = (
+                    inp.fields if inp.fields is not None else tuple(inp.model.subject_fields())
+                )
+                if inp.name not in inputs:
+                    if inp.subject_param is None:
+                        inputs[inp.name] = _hydrate_model_state_input(
+                            self._cx,
+                            inp,
+                            default_limit=default_read_rows,
+                        )
+                else:
+                    raw_rows = inputs[inp.name]
+                    if isinstance(raw_rows, list):
+                        normalized_state_rows: list[dict[str, Any]] = []
+                        for item_row in raw_rows:
+                            if isinstance(item_row, inp.model):
+                                normalized_state_rows.append(
+                                    _subject_instance_to_query_row(
+                                        item_row,
+                                        model=inp.model,
+                                        field_names=field_names,
+                                    )
+                                )
+                            elif isinstance(item_row, Mapping):
+                                normalized_state_rows.append(dict(item_row))
+                            else:
+                                raise PipelineError(
+                                    f"state_input {inp.name!r} expects a list of dicts or "
+                                    f"{inp.model.__name__} instances, got {type(item_row).__name__}"
+                                )
+                        inputs[inp.name] = normalized_state_rows
         missing_required = [
             p_name
             for p_name, p in sig.parameters.items()
@@ -2921,16 +3759,10 @@ class PipelineDraft:
             key_part_by_field = {kp.source_field: kp for kp in target.key_parts}
             key_types = {kp.source_field: parse_type(kp.value_type) for kp in target.key_parts}
             field_by_name = {f.row_field: f for f in target.fields}
-            row_contract_spellings = {
-                f.row_field: (
-                    f"list<{f.value_type}>{{max_items: {MAX_LIST_ITEMS}}}"
-                    if f.cardinality == "many" and not f.value_type.startswith("list<")
-                    else f.value_type
-                )
-                for f in target.fields
-            }
-            row_contract_types = {
-                fname: parse_type(spelling) for fname, spelling in row_contract_spellings.items()
+            row_contract_spellings = {f.row_field: _row_field_spelling(f) for f in target.fields}
+            row_contract_parsed = {
+                fname: parse_field_spelling(spelling)
+                for fname, spelling in row_contract_spellings.items()
             }
             allowed_keys = set(key_part_by_field) | set(field_by_name)
             checked_rows: list[dict[str, Any]] = []
@@ -2985,8 +3817,7 @@ class PipelineDraft:
                 for fname in sorted(field_by_name):
                     fspec = field_by_name[fname]
                     spelling = row_contract_spellings[fname]
-                    is_optional = spelling.rstrip().endswith("?")
-                    ft = row_contract_types[fname]
+                    ft, is_optional = row_contract_parsed[fname]
                     if fname not in row_dict:
                         if is_optional:
                             continue
@@ -3031,19 +3862,24 @@ class PipelineDraft:
 
         return self._synthesize().plan
 
-    def _provider_definitions(self, rationale: str | None = None) -> ChangeSetDraft:
+    def _provider_definitions(
+        self,
+        rationale: str | None = None,
+        *,
+        synth: _SynthesizedMembers | None = None,
+    ) -> ChangeSetDraft:
         """Stage only additive shapes and the Capability needed to publish a reducer."""
 
-        synth = self._synthesize()
+        resolved = synth if synth is not None else self._synthesize()
         draft = self._pinned_reader().change_set(rationale=rationale or self.rationale)
-        for c_name, c_ver, c_fields, c_desc in synth.contracts_to_author:
+        for c_name, c_ver, c_fields, c_desc in resolved.contracts_to_author:
             draft.contract(c_name, version=c_ver, fields=c_fields, description=c_desc)
-        for input_cc in synth.input_capture_contracts_to_author:
+        for input_cc in resolved.input_capture_contracts_to_author:
             draft.capture_contract(input_cc)
-        if synth.capture_contract_to_author is not None:
-            draft.capture_contract(synth.capture_contract_to_author)
-        if synth.capability_to_author is not None:
-            cap_name, cap_ver, cap_desc, in_ref, out_ref = synth.capability_to_author
+        if resolved.capture_contract_to_author is not None:
+            draft.capture_contract(resolved.capture_contract_to_author)
+        if resolved.capability_to_author is not None:
+            cap_name, cap_ver, cap_desc, in_ref, out_ref = resolved.capability_to_author
             draft.capability(
                 cap_name,
                 version=cap_ver,
@@ -3058,7 +3894,11 @@ class PipelineDraft:
         """Build the atomic ``ChangeSetDraft`` staging all synthesized pipeline artifacts."""
 
         synth = self._synthesize()
-        draft = self._provider_definitions(rationale)
+        draft = self._provider_definitions(rationale, synth=synth)
+        for q_spec in synth.query_definitions_to_author:
+            draft.query_definition(
+                QueryDefinitionInput(kind="query_definition", query_definition=q_spec)
+            )
         for successor_ct in synth.claim_type_successions:
             draft.succeed_claim_type(successor_ct, carry_all=True)
         draft.procedure(definition=synth.procedure_sequence)
@@ -3136,7 +3976,7 @@ class PipelineDraft:
         line_overrides: Mapping[str, Mapping[str, Any]] | None = None,
         renew_mandate: bool = False,
         mandate_expires: str | timedelta | datetime | None = None,
-        mandate_expires_at: datetime | None = None,
+        mandate_expires_at: str | datetime | None = None,
         rationale: str | None = None,
     ) -> AutomationSuccessionDraft:
         """Build an atomic succession draft carrying affected Lines and Mandates cleanly."""
@@ -3161,7 +4001,7 @@ class PipelineDraft:
         name: str | None = None,
         *,
         max_authority: Literal["observe", "propose", "settle"] = "propose",
-        provider: str | None = None,
+        provider: str | _HasProviderInstall | ProviderInstallResult | None = None,
         operation: str | None = None,
         bindings: Mapping[str, str] | None = None,
         parameters: CanonicalValue | None = None,
@@ -3173,7 +4013,8 @@ class PipelineDraft:
         mandate_name: str | None = None,
         allow_create: bool | Sequence[str] = False,
         expires: str | timedelta | datetime | None = "P30D",
-        valid_from: datetime | None = None,
+        expires_at: str | datetime | None = None,
+        valid_from: str | datetime | None = None,
         subjects: Literal["expected"] | None = None,
         trigger: tuple[str, AuthoringTriggerSchedule] | None = None,
         rationale: str | None = None,
@@ -3189,10 +4030,11 @@ class PipelineDraft:
 
         line_name = name or self.name
         line_bindings: dict[str, str] = {} if bindings is None else dict(bindings)
-        if provider is not None and "reduce" not in line_bindings:
+        provider_str = _coerce_provider_ref(provider)
+        if provider_str is not None and "reduce" not in line_bindings:
             op_name = operation or f"{self.name}.reduce"
-            _, has_op_sep, _ = provider.partition("#")
-            line_bindings["reduce"] = provider if has_op_sep else f"{provider}#{op_name}"
+            _, has_op_sep, _ = provider_str.partition("#")
+            line_bindings["reduce"] = provider_str if has_op_sep else f"{provider_str}#{op_name}"
 
         # Use the latest head coordinate so newly published providers / Procedures are visible.
         head = self._cx._client.head(self._cx._instance_id)
@@ -3240,7 +4082,14 @@ class PipelineDraft:
                     f"bind_line({line_name!r}): mandate='settle' requires max_authority='settle'"
                 )
             m_name = mandate_name or f"{line_name}.mandate"
-            expires_str, expires_dt = _format_expires(expires)
+            parsed_valid_from = (
+                None if valid_from is None else _parse_iso_datetime(valid_from, label="valid_from=")
+            )
+            if expires_at is not None:
+                expires_str: str | None = None
+                expires_dt: datetime | None = _parse_iso_datetime(expires_at, label="expires_at=")
+            else:
+                expires_str, expires_dt = _format_expires(expires)
             if isinstance(allow_create, bool):
                 create_kinds: tuple[str, ...] = (
                     tuple(
@@ -3270,33 +4119,19 @@ class PipelineDraft:
                     line_name=line_name,
                     grants="propose",
                     namespace=tuple(namespaces),
-                    valid_from=valid_from,
+                    valid_from=parsed_valid_from,
                     expires=expires_str,
                     expires_at=expires_dt,
                 )
             else:
-                predicates = sorted(
-                    {f.predicate for _, target in self.outputs for f in target.fields}
-                )
-                scope_items = tuple(
-                    MandateScopeAuthoring.model_validate(
-                        {
-                            "claim_type": pred,
-                            "changes": {
-                                "create": {"basis": ["extracted", "derived"]},
-                                "revise": {"basis": ["extracted", "derived"]},
-                            },
-                        }
-                    )
-                    for pred in predicates
-                )
+                scope_items = _pipeline_scope_items(self)
                 mandate_input = ProcedureMandateInput(
                     kind="procedure_mandate",
                     name=m_name,
                     line_name=line_name,
                     grants="settle",
                     namespace=("claims",),
-                    valid_from=valid_from,
+                    valid_from=parsed_valid_from,
                     expires=expires_str,
                     expires_at=expires_dt,
                     scope=scope_items,
@@ -3352,43 +4187,64 @@ class PipelineDraft:
             )
         publish_provider_file = publisher_ep.load()
 
+        # Default fn from the bound Python function on this PipelineDraft when omitted.
+        effective_fn = fn
+        if effective_fn is None and self._fn is not None:
+            bound_name = getattr(self._fn, "__name__", None)
+            if isinstance(bound_name, str) and bound_name and bound_name != "<lambda>":
+                effective_fn = bound_name
+
+        # Validate the reducer file and target function via AST BEFORE touching daemon
+        # state (so an invalid fn= never commits an additive shape-definition half-generation).
+        reducer_path = Path(file)
+        _validate_pipeline_reducer_source(reducer_path, fn=effective_fn)
+
         synth = self._synthesize()
         plan = synth.plan
         # An initial pipeline is registered before its first publish. For a successor,
         # establish only its new immutable vocabulary before building the new reducer.
-        # The Procedure, evidence rules, Lines and Mandates move together in tx.stage.
-        if plan.created_artifacts and f"Procedure:{self.name}" in plan.revised_artifacts:
-            self._assert_coordinate_current()
-            if not Path(file).is_file() or Path(file).suffix != ".py":
-                raise PipelineError(f"{file} is not a Python file")
-            if wheelhouse is not None and not Path(wheelhouse).is_dir():
-                raise PipelineError(f"--wheelhouse {wheelhouse} is not a directory")
-            if at is not None:
-                selected = self._pinned_reader()._get(
-                    f"Procedure:{self.name}", "proof", None, None, at_text=at
-                )
-                if (
-                    selected.accepted_coordinate is None
-                    or selected.accepted_coordinate.git_oid != self.coordinate.git_oid
-                ):
-                    raise PipelineError(
-                        "Staging reducer definitions requires the draft’s publish coordinate."
-                    )
+        # The Procedure, QueryDefinitions, evidence rules, Lines and Mandates move
+        # together in tx.stage. Check actual provider definitions rather than
+        # plan.created_artifacts so a retry when only a QueryDefinition remains to be
+        # created never prepares or submits an empty changeset.
+        if f"Procedure:{self.name}" in plan.revised_artifacts and _has_provider_definitions(synth):
             definitions = self._provider_definitions(
-                f"Define reducer shapes for {plan.capability_ref}."
+                f"Define reducer shapes for {plan.capability_ref}.",
+                synth=synth,
             )
-            if dry_run:
-                return definitions.prepare()
-            intent = definitions.submit()
-            if intent.outcome is None or intent.outcome.status != "landed":
-                # Keep the existing Intent handle for approval policies requiring review.
-                return intent
-            at = intent.outcome.accepted_coordinate.git_oid
+            if definitions._members:
+                self._assert_coordinate_current()
+                if wheelhouse is not None and not Path(wheelhouse).is_dir():
+                    raise PipelineError(f"--wheelhouse {wheelhouse} is not a directory")
+                if at is not None:
+                    selected = self._pinned_reader()._get(
+                        f"Procedure:{self.name}", "proof", None, None, at_text=at
+                    )
+                    if (
+                        selected.accepted_coordinate is None
+                        or selected.accepted_coordinate.git_oid != self.coordinate.git_oid
+                    ):
+                        raise PipelineError(
+                            "Staging reducer definitions requires the draft’s publish coordinate."
+                        )
+                if dry_run:
+                    return definitions.prepare()
+                intent = definitions.submit()
+                if intent.outcome is None or intent.outcome.status != "landed":
+                    # Keep the existing Intent handle for approval policies requiring review.
+                    return intent
+                at = intent.outcome.accepted_coordinate.git_oid
+                if not self._cx._pinned:
+                    self._coordinate = AcceptedCoordinate.model_validate(
+                        intent.outcome.accepted_coordinate.model_dump(mode="json")
+                    )
+                    self._last_preview = None
+                    self._cached_synth = None
 
-        return publish_provider_file(
+        published = publish_provider_file(
             self._cx._client,
             self._cx._instance_id,
-            Path(file),
+            reducer_path,
             name=name,
             version=version,
             move=move,
@@ -3405,8 +4261,19 @@ class PipelineDraft:
             pipeline=self.name,
             capability=plan.capability_ref,
             pipeline_meta=synth.reducer_metadata,
-            fn=fn,
+            fn=effective_fn,
         )
+        # Refresh this draft's coordinate and clear cached synthesis after a non-dry-run
+        # publish so a subsequent retry or tx.stage(pipe, ...) re-synthesizes at head.
+        if not dry_run and not self._cx._pinned:
+            head = self._cx._client.head(self._cx._instance_id)
+            if head.coordinate is not None:
+                self._coordinate = AcceptedCoordinate.model_validate(
+                    head.coordinate.model_dump(mode="json")
+                )
+                self._last_preview = None
+                self._cached_synth = None
+        return published
 
 
 def build_pipeline_target(
@@ -3588,6 +4455,7 @@ def build_subject_pipeline_target(
     key: Mapping[str, str] | None = None,
     records: str | None = None,
     inferred_fields: Mapping[str, str] | None = None,
+    inferred_optional_fields: frozenset[str] | None = None,
     label: str = "pipeline",
     pending_definitions: Sequence[WriteDefinitionInput] = (),
 ) -> PipelineTarget:
@@ -3734,21 +4602,20 @@ def build_subject_pipeline_target(
             except Exception:
                 ct = None
 
+        matched_info = (
+            next((i for i in schema_fields.values() if i.predicate == pred), None)
+            or schema_fields.get(target_field)
+            or schema_fields.get(row_field)
+            if is_model
+            else None
+        )
         if ct is not None:
             permitted = tuple(_role_str(r) for r in ct.permitted_roles)
             ev_req: EvidenceRequirement = ct.evidence_requirement
             vtype_str = render_type(ct.value)
             cardinality: Literal["one", "many"] = ct.cardinality
-        elif is_model and (
-            row_field in schema_fields
-            or target_field in schema_fields
-            or any(info.predicate == pred for info in schema_fields.values())
-        ):
-            info = next(
-                i
-                for i in schema_fields.values()
-                if i.predicate == pred or i.name in (target_field, row_field)
-            )
+        elif matched_info is not None:
+            info = matched_info
             permitted = tuple(
                 _role_str(r)
                 for r in (info.spec.permitted_roles or (info.spec.role or "normative",))
@@ -3758,6 +4625,12 @@ def build_subject_pipeline_target(
             cardinality = info.cardinality
         else:
             raise PipelineError(f"ClaimType {pred!r} is not declared on SubjectKind {kind!r}")
+
+        is_optional = (
+            row_field in (inferred_optional_fields or frozenset())
+            if inferred_fields is not None
+            else (bool(matched_info.optional) if matched_info is not None else False)
+        )
 
         chosen_role = _role_str(role or "observation")
         if chosen_role not in permitted:
@@ -3782,6 +4655,7 @@ def build_subject_pipeline_target(
                 evidence_requirement=ev_req,
                 cardinality=cardinality,
                 replaces=replaces_tuple,
+                optional=is_optional,
             )
         )
 
@@ -3846,6 +4720,8 @@ def _synth_to_inputs(pipe: PipelineDraft) -> list[WriteDefinitionInput]:
                 }
             )
         )
+    for q_spec in synth.query_definitions_to_author:
+        out.append(QueryDefinitionInput(kind="query_definition", query_definition=q_spec))
     for successor_ct in synth.claim_type_successions:
         out.append(
             ClaimTypeSuccessionInput(
@@ -3970,14 +4846,15 @@ def _procedure_exists(cx: Cruxible, name: str, *, coordinate: AcceptedCoordinate
 def _merge_reduce_bindings(
     *,
     override_bindings: Mapping[str, str] | None,
-    provider: str | None,
+    provider: str | _HasProviderInstall | ProviderInstallResult | None,
     operation: str | None,
 ) -> dict[str, str]:
     merged: dict[str, str] = {}
     if override_bindings:
         merged.update({str(k): str(v) for k, v in override_bindings.items()})
-    if provider is not None and "reduce" not in merged:
-        merged["reduce"] = f"{provider}#{operation}" if operation else provider
+    provider_str = _coerce_provider_ref(provider)
+    if provider_str is not None and "reduce" not in merged:
+        merged["reduce"] = f"{provider_str}#{operation}" if operation else provider_str
     return merged
 
 
@@ -4057,25 +4934,74 @@ def _resolve_allow_create(
     return tuple(sorted(set(kinds)))
 
 
+def _normalize_mandate_name(name: str) -> str:
+    return name.removeprefix("ProcedureMandate:").removeprefix("Mandate:")
+
+
+def _resolve_scope_option(
+    pipe: PipelineDraft,
+    scope: Literal["preserve", "from_pipeline"] | Sequence[Any] | None,
+    *,
+    default_mode: Literal["preserve", "from_pipeline"],
+    preserved_mandate: tuple[str, tuple[MandateScopeAuthoring, ...]] | None,
+) -> tuple[Literal["preserve", "from_pipeline", "explicit"], tuple[MandateScopeAuthoring, ...]]:
+    """Resolve ``scope=`` into its effective mode and validated ``MandateScopeAuthoring`` tuple."""
+
+    if scope is None:
+        mode: Literal["preserve", "from_pipeline"] = default_mode
+        if mode == "from_pipeline":
+            return "from_pipeline", _pipeline_scope_items(pipe)
+        if preserved_mandate is None:
+            raise PipelineError(
+                "scope='preserve' requires an existing Mandate to preserve scope from."
+            )
+        m_name, preserved_items = preserved_mandate
+        _validate_preserved_scope_covers_pipeline(pipe, preserved_items, mandate_name=m_name)
+        return "preserve", preserved_items
+    if isinstance(scope, str):
+        if scope == "from_pipeline":
+            return "from_pipeline", _pipeline_scope_items(pipe)
+        if scope == "preserve":
+            if preserved_mandate is None:
+                raise PipelineError(
+                    "scope='preserve' is only valid when renewing or replacing an existing Mandate."
+                )
+            m_name, preserved_items = preserved_mandate
+            _validate_preserved_scope_covers_pipeline(pipe, preserved_items, mandate_name=m_name)
+            return "preserve", preserved_items
+        raise PipelineError(
+            f"Unsupported scope={scope!r}; expected 'preserve', 'from_pipeline', or a sequence "
+            "of MandateScopeAuthoring entries."
+        )
+    explicit_items = tuple(MandateScopeAuthoring.model_validate(item) for item in scope)
+    if not explicit_items:
+        raise PipelineError("Explicit settle mandate scope requires at least one ClaimType.")
+    return "explicit", explicit_items
+
+
 def compile_pipeline_definitions(
     cx: Cruxible,
     pipe: PipelineDraft,
     *,
     bindings: Mapping[str, str] | None = None,
-    provider: str | None = None,
+    provider: str | _HasProviderInstall | ProviderInstallResult | None = None,
     operation: str | None = None,
     parameters: Mapping[str, Any] | None = None,
     mandate: PipelineMandateMode | None = None,
     allow_create: bool | Sequence[str | type[Subject]] | None = None,
     expires: str | timedelta | datetime | None = None,
-    expires_at: datetime | None = None,
+    expires_at: str | datetime | None = None,
+    valid_from: str | datetime | None = None,
     schedule: AuthoringTriggerSchedule | None = None,
     carry_lines: bool = True,
     renew_mandate: bool = False,
+    replace_mandate: str | None = None,
+    scope: Literal["preserve", "from_pipeline"] | Sequence[Any] | None = None,
     line_name: str | None = None,
     mandate_name: str | None = None,
     trigger_name: str | None = None,
     findings: LineFindings | None = None,
+    prior_retired_mandates: frozenset[str] = frozenset(),
 ) -> tuple[str, tuple[WriteDefinitionInput, ...]]:
     """Compile a new pipeline registration or atomic single-tx pipeline succession."""
     if not isinstance(pipe, PipelineDraft):
@@ -4093,31 +5019,44 @@ def compile_pipeline_definitions(
         raise PipelineError(
             "Pass either expires= or expires_at=, not both when staging a pipeline."
         )
-    if expires_at is not None and not isinstance(expires_at, datetime):
-        raise PipelineError(
-            "expires_at= must be a datetime "
-            "(pass a duration string or timedelta via expires= instead)."
-        )
+    parsed_expires_at: datetime | None = (
+        None if expires_at is None else _parse_iso_datetime(expires_at, label="expires_at=")
+    )
+    parsed_valid_from: datetime | None = (
+        None if valid_from is None else _parse_iso_datetime(valid_from, label="valid_from=")
+    )
     if mandate == "none" and (
         allow_create is not None
         or expires is not None
-        or expires_at is not None
+        or parsed_expires_at is not None
+        or parsed_valid_from is not None
         or mandate_name is not None
+        or replace_mandate is not None
+        or scope is not None
     ):
         raise PipelineError(
             "mandate='none' cannot be combined with allow_create=, expires=, expires_at=, "
-            "or mandate_name=."
+            "valid_from=, mandate_name=, replace_mandate=, or scope=."
+        )
+    if replace_mandate is not None and renew_mandate:
+        raise PipelineError(
+            "Pass either replace_mandate= (to retire an old Mandate and mint a fresh replacement) "
+            "or renew_mandate=True (same-identity renewal), not both."
         )
 
     eff_mandate: PipelineMandateMode = "settle" if mandate is None else mandate
     explicit_expires: str | timedelta | datetime | None = (
-        expires if expires is not None else expires_at
+        expires if expires is not None else parsed_expires_at
     )
     resolved_allow_create = (
         None if allow_create is None else _resolve_allow_create(pipe, allow_create)
     )
     eff_line_name = line_name or pipe.name
-    eff_mandate_name = mandate_name or f"{eff_line_name}.mandate"
+    clean_mandate_name = None if mandate_name is None else _normalize_mandate_name(mandate_name)
+    clean_replace_mandate = (
+        None if replace_mandate is None else _normalize_mandate_name(replace_mandate)
+    )
+    eff_mandate_name = clean_mandate_name or f"{eff_line_name}.mandate"
     eff_trigger_name = trigger_name or f"{eff_line_name}.trigger"
     eff_bindings = _merge_reduce_bindings(
         override_bindings=bindings,
@@ -4132,7 +5071,10 @@ def compile_pipeline_definitions(
         or mandate is not None
         or resolved_allow_create is not None
         or explicit_expires is not None
-        or mandate_name is not None
+        or parsed_valid_from is not None
+        or clean_mandate_name is not None
+        or clean_replace_mandate is not None
+        or scope is not None
         or trigger_name is not None
         or findings is not None
     )
@@ -4146,6 +5088,8 @@ def compile_pipeline_definitions(
             _line_bindings_for_carry,
             _line_budgets_for_carry,
             _line_secrets_for_carry,
+            _mandate_condition_to_authoring,
+            _mandate_scope_to_authoring,
             _propose_namespace_for_demoted,
         )
 
@@ -4177,10 +5121,13 @@ def compile_pipeline_definitions(
                 if len(affected_names) > 1 and (
                     parameters is not None
                     or schedule is not None
-                    or mandate_name is not None
+                    or clean_mandate_name is not None
+                    or clean_replace_mandate is not None
                     or mandate is not None
                     or resolved_allow_create is not None
                     or explicit_expires is not None
+                    or parsed_valid_from is not None
+                    or scope is not None
                     or bool(eff_bindings)
                     or findings is not None
                 ):
@@ -4188,21 +5135,64 @@ def compile_pipeline_definitions(
                         f"Pipeline {pipe.name!r} has multiple carried lines "
                         f"({', '.join(affected_names)}); pass line_name= to target one Line "
                         "for bindings=, provider=, parameters=, mandate=, allow_create=, "
-                        "expires=, expires_at=, schedule=, mandate_name=, or findings=."
+                        "expires=, expires_at=, valid_from=, schedule=, mandate_name=, "
+                        "replace_mandate=, scope=, or findings=."
                     )
                 override_lines = set(affected_names)
 
-            if mandate_name is not None:
-                matching_mandates = [
-                    m.name
-                    for m in closure.affected_mandates
-                    if m.line in override_lines and m.name == mandate_name
-                ]
-                if not matching_mandates:
+            active_on_override = [
+                m.name for m in closure.affected_mandates if m.line in override_lines
+            ]
+            effective_replace_mandate: str | None = None
+            if clean_replace_mandate is not None:
+                if clean_replace_mandate not in active_on_override:
                     raise PipelineError(
-                        f"mandate_name={mandate_name!r} does not match an active Mandate on "
+                        f"replace_mandate={replace_mandate!r} does not match an active Mandate on "
                         f"targeted line(s): {', '.join(sorted(override_lines))}."
                     )
+                if clean_mandate_name is None or clean_mandate_name == clean_replace_mandate:
+                    raise PipelineError(
+                        f"replace_mandate={clean_replace_mandate!r} requires a fresh mandate_name= "
+                        f"distinct from {clean_replace_mandate!r} (same-identity Mandate carries "
+                        "across a Line move remain governed by carried_grant_must_propose)."
+                    )
+                if explicit_expires is None:
+                    raise PipelineError(
+                        f"Replacing Mandate {clean_replace_mandate!r} with fresh Mandate "
+                        f"{clean_mandate_name!r} requires an explicit expires= (duration such as "
+                        "'P30D' or timedelta) or expires_at= (ISO-8601 timestamp or UTC datetime); "
+                        "no default validity window or previous-span copy is applied."
+                    )
+                effective_replace_mandate = clean_replace_mandate
+            elif clean_mandate_name is not None:
+                if clean_mandate_name not in active_on_override:
+                    retired_on_override = [
+                        name for name in active_on_override if name in prior_retired_mandates
+                    ]
+                    if len(retired_on_override) == 1:
+                        if explicit_expires is None:
+                            raise PipelineError(
+                                f"Replacing retired Mandate {retired_on_override[0]!r} with fresh "
+                                f"Mandate {clean_mandate_name!r} requires an explicit expires= "
+                                "(duration such as 'P30D' or timedelta) or expires_at= (ISO-8601 "
+                                "timestamp or UTC datetime); no default validity window or "
+                                "previous-span copy is applied."
+                            )
+                        effective_replace_mandate = retired_on_override[0]
+                    elif len(retired_on_override) > 1:
+                        raise PipelineError(
+                            f"Multiple active Mandates were retired in this tx "
+                            f"({', '.join(sorted(retired_on_override))}); pass replace_mandate= "
+                            f"explicitly alongside mandate_name={mandate_name!r}."
+                        )
+                    else:
+                        raise PipelineError(
+                            f"mandate_name={mandate_name!r} does not match an active Mandate on "
+                            f"targeted line(s): {', '.join(sorted(override_lines))}. "
+                            "To replace an existing Mandate with a fresh identity in one governed "
+                            "proposal, pass replace_mandate=<existing> or call "
+                            "tx.retire_mandate(<existing>) before tx.stage(...)."
+                        )
 
             for line_summary in closure.affected_lines:
                 spec = closure.line_specs[line_summary.name]
@@ -4225,6 +5215,15 @@ def compile_pipeline_definitions(
                     if is_target and parameters is not None
                     else dict(cast(Mapping[str, Any], spec.parameters))
                 )
+                line_max_authority = (
+                    "settle"
+                    if (
+                        is_target
+                        and effective_replace_mandate is not None
+                        and eff_mandate == "settle"
+                    )
+                    else spec.max_authority
+                )
                 members.append(
                     LineInput(
                         kind="line",
@@ -4236,7 +5235,7 @@ def compile_pipeline_definitions(
                             findings if is_target and findings is not None else spec.findings
                         ),
                         acquisition=cast(Any, carried_acq),
-                        max_authority=spec.max_authority,
+                        max_authority=line_max_authority,
                         trigger_input=spec.trigger_input,
                         parameters=line_params,
                         budgets=cast(Any, carried_budgets),
@@ -4245,8 +5244,102 @@ def compile_pipeline_definitions(
                 )
             for m_summary in closure.affected_mandates:
                 m_spec = closure.mandate_specs[m_summary.name]
+                if (
+                    effective_replace_mandate is not None
+                    and m_summary.name == effective_replace_mandate
+                ):
+                    assert clean_mandate_name is not None
+                    if m_summary.name not in prior_retired_mandates:
+                        members.append(
+                            ProcedureMandateInput(
+                                kind="procedure_mandate",
+                                name=m_summary.name,
+                                retire=True,
+                            )
+                        )
+                    expires_str, expires_dt = _format_expires(explicit_expires)
+                    if eff_mandate == "propose":
+                        create_kinds = (
+                            resolved_allow_create
+                            if resolved_allow_create is not None
+                            else tuple(
+                                sorted(
+                                    {
+                                        target.subject_kind
+                                        for _rs, target in pipe.outputs
+                                        if target.create == "if_absent"
+                                    }
+                                )
+                            )
+                        )
+                        namespaces = tuple(
+                            dict.fromkeys(["claims", *(f"subjects/{k}" for k in create_kinds)])
+                        )
+                        members.append(
+                            ProcedureMandateInput(
+                                kind="procedure_mandate",
+                                name=clean_mandate_name,
+                                line_name=m_summary.line,
+                                grants="propose",
+                                namespace=namespaces,
+                                valid_from=parsed_valid_from,
+                                expires=expires_str,
+                                expires_at=expires_dt,
+                            )
+                        )
+                    else:
+                        preserved_scope = _mandate_scope_to_authoring(m_spec.scope)
+                        eff_scope_mode, scope_items = _resolve_scope_option(
+                            pipe,
+                            scope,
+                            default_mode="from_pipeline",
+                            preserved_mandate=(m_summary.name, preserved_scope),
+                        )
+                        if resolved_allow_create is not None:
+                            create_kinds = resolved_allow_create
+                        elif eff_scope_mode == "preserve":
+                            create_kinds = tuple(sorted(set(m_spec.subject_creation)))
+                        else:
+                            create_kinds = tuple(
+                                sorted(
+                                    {
+                                        target.subject_kind
+                                        for _rs, target in pipe.outputs
+                                        if target.create == "if_absent"
+                                    }
+                                )
+                            )
+                        members.append(
+                            ProcedureMandateInput(
+                                kind="procedure_mandate",
+                                name=clean_mandate_name,
+                                line_name=m_summary.line,
+                                grants="settle",
+                                namespace=("claims",),
+                                valid_from=parsed_valid_from,
+                                expires=expires_str,
+                                expires_at=expires_dt,
+                                scope=scope_items,
+                                subject_scope=(
+                                    m_spec.subject_scope if eff_scope_mode == "preserve" else None
+                                ),
+                                subjects=(
+                                    m_spec.subjects if eff_scope_mode == "preserve" else None
+                                ),
+                                condition=(
+                                    _mandate_condition_to_authoring(m_spec.condition)
+                                    if eff_scope_mode == "preserve"
+                                    else None
+                                ),
+                                subject_creation=create_kinds,
+                            )
+                        )
+                    continue
+                if m_summary.name in prior_retired_mandates:
+                    # Caller already retired this Mandate explicitly earlier in the same tx.
+                    continue
                 is_target_mandate = m_summary.line in override_lines and (
-                    mandate_name is None or m_summary.name == mandate_name
+                    clean_mandate_name is None or m_summary.name == clean_mandate_name
                 )
                 if is_target_mandate and eff_mandate == "none":
                     members.append(
@@ -4263,8 +5356,19 @@ def compile_pipeline_definitions(
                     and m_spec.scope
                     and eff_mandate == "settle"
                 ):
+                    preserved_scope = _mandate_scope_to_authoring(m_spec.scope)
+                    _eff_scope_mode, scope_items = _resolve_scope_option(
+                        pipe,
+                        scope,
+                        default_mode="preserve",
+                        preserved_mandate=(m_summary.name, preserved_scope),
+                    )
                     renewed = succ._renewed_settle_mandate_input(
-                        m_summary.name, m_summary.line, m_spec
+                        m_summary.name,
+                        m_summary.line,
+                        m_spec,
+                        scope_override=scope_items,
+                        valid_from_override=parsed_valid_from,
                     )
                     if resolved_allow_create is not None:
                         renewed = renewed.model_copy(
@@ -4292,7 +5396,7 @@ def compile_pipeline_definitions(
                                 namespace=propose_ns,
                                 expires=expires_str,
                                 expires_at=expires_dt,
-                                valid_from=None,
+                                valid_from=parsed_valid_from,
                                 suspended=m_spec.suspended,
                             )
                         )
@@ -4320,6 +5424,12 @@ def compile_pipeline_definitions(
                     )
                 )
             return pipe.name, tuple(members)
+
+    if clean_replace_mandate is not None:
+        raise PipelineError(
+            f"replace_mandate={replace_mandate!r} is only valid when succeeding an existing "
+            f"pipeline with an active Mandate (pipeline {pipe.name!r} has no carried Lines)."
+        )
 
     if has_line_options:
         if not eff_bindings:
@@ -4359,33 +5469,27 @@ def compile_pipeline_definitions(
                 )
             )
             if eff_mandate == "propose":
-                namespaces = ["claims", *(f"subjects/{k}" for k in create_kinds)]
+                propose_namespaces = tuple(
+                    dict.fromkeys(["claims", *(f"subjects/{k}" for k in create_kinds)])
+                )
                 members.append(
                     ProcedureMandateInput(
                         kind="procedure_mandate",
                         name=eff_mandate_name,
                         line_name=eff_line_name,
                         grants="propose",
-                        namespace=tuple(dict.fromkeys(namespaces)),
+                        namespace=propose_namespaces,
+                        valid_from=parsed_valid_from,
                         expires=expires_str,
                         expires_at=expires_dt,
                     )
                 )
             else:
-                predicates = sorted(
-                    {f.predicate for _rs, target in pipe.outputs for f in target.fields}
-                )
-                scope_items = tuple(
-                    MandateScopeAuthoring.model_validate(
-                        {
-                            "claim_type": pred,
-                            "changes": {
-                                "create": {"basis": ["extracted", "derived"]},
-                                "revise": {"basis": ["extracted", "derived"]},
-                            },
-                        }
-                    )
-                    for pred in predicates
+                _eff_scope_mode, scope_items = _resolve_scope_option(
+                    pipe,
+                    scope,
+                    default_mode="from_pipeline",
+                    preserved_mandate=None,
                 )
                 members.append(
                     ProcedureMandateInput(
@@ -4394,6 +5498,7 @@ def compile_pipeline_definitions(
                         line_name=eff_line_name,
                         grants="settle",
                         namespace=("claims",),
+                        valid_from=parsed_valid_from,
                         expires=expires_str,
                         expires_at=expires_dt,
                         scope=scope_items,

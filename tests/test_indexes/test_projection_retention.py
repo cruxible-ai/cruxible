@@ -106,6 +106,7 @@ def test_an_evicted_coordinate_rebuilds_when_bound_and_is_evicted_again(tmp_path
         ephemeral_dir = projection.manifest_path.parent
         assert ephemeral_dir.name.startswith(".stage-ephemeral-")
         assert behind.git_oid not in _manifest_oids(instance)
+    instance.clear_ephemeral_projections()
     assert not ephemeral_dir.exists()
     _write(instance, _set(WI1, "status", "done"))
     instance.evict_projection_pieces()
@@ -228,6 +229,7 @@ def test_a_bind_holds_its_piece_and_one_evicted_before_its_hold_rebuilds(
         assert evicted == [True]
         assert projection.accepted.git_oid == behind.git_oid
         ephemeral_dir = projection.manifest_path.parent
+    instance.clear_ephemeral_projections()
     assert not ephemeral_dir.exists()
     assert behind.git_oid not in _manifest_oids(instance)
 
@@ -398,6 +400,7 @@ def test_a_manifest_evicted_before_its_hold_rebinds_by_rebuilding(
         assert evicted == [True]
         assert projection.accepted.git_oid == behind.git_oid
         ephemeral_dir = projection.manifest_path.parent
+    instance.clear_ephemeral_projections()
     assert not ephemeral_dir.exists()
     assert behind.git_oid not in _manifest_oids(instance)
 
@@ -545,6 +548,7 @@ def test_rapid_writes_stay_within_default_retention_budget_and_evicted_at_reads_
     titles = [claim.value for claim in historical.card.claims if claim.predicate == "title"]
     assert titles == ["early-title-0"]
     assert early.git_oid not in _manifest_oids(instance)
+    instance.clear_ephemeral_projections()
     assert list(directory.glob(".stage-ephemeral-*")) == []
 
     head = service_playbill_get(instance, request=GetRequest(ref=WI1), access=access)

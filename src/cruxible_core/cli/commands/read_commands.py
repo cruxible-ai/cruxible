@@ -44,6 +44,7 @@ from cruxible_core.cli.handles import (
     handles_shown,
     short_handles,
 )
+from cruxible_core.cli.inspect_export import inline_option
 from cruxible_core.cli.main import handle_errors
 from cruxible_core.cli.payloads import PayloadFile
 from cruxible_core.cli.payloads import model_field_errors as _model_field_errors
@@ -161,7 +162,7 @@ def _read_since_access_profile(path: str) -> dict[str, Any]:
     from pydantic import ValidationError
 
     from cruxible_client.contracts.errors import SinceRequestInvalid
-    from cruxible_core.coverage.contracts import CoverageAccessProfile
+    from cruxible_client.contracts.next_reads import CoverageAccessProfile
 
     payload = _read_mapping(path)
     try:
@@ -507,6 +508,13 @@ def _cursor_page_line(command: list[str], cursor: Mapping[str, Any]) -> str:
         "(for a Claim, kind/id#field slot, Document body, or Subject fields)."
     ),
 )
+@click.option(
+    "--inline",
+    "output_inline",
+    is_flag=True,
+    default=False,
+    help="Print full output inline instead of exporting heavy payloads to .cruxible/inspect/.",
+)
 @full_ids_option
 @json_option
 @handle_errors
@@ -521,6 +529,7 @@ def get_by_ref(
     field_name: str | None,
     output_path: str | None,
     output_raw: bool,
+    output_inline: bool,
     output_json: bool,
 ) -> None:
     """Read one governed thing by reference, values first.
@@ -535,8 +544,7 @@ def get_by_ref(
 
     from pydantic import ValidationError
 
-    from cruxible_client.contracts.get_reads import ByteRange, GetRequest
-    from cruxible_client.contracts.get_text import claim_proof_summary, claim_proof_summary_lines
+    from cruxible_client.contracts.get_request import ByteRange, GetRequest
 
     if output_raw:
         if output_json:
@@ -585,15 +593,44 @@ def get_by_ref(
         _emit_get_raw(request)
         return
 
-    def _get_with_context(client: Any, instance_id: str) -> tuple[Any, Mapping[str, str] | None]:
-        res = client.get(instance_id, request=request)
+    def _get_with_context(
+        client: Any, instance_id: str
+    ) -> tuple[Any, Mapping[str, str] | None, bool]:
+        if (
+            output_json
+            and type(client).__name__ == "CruxibleClient"
+            and hasattr(client, "_get_raw_json")
+        ):
+            raw = client._get_raw_json(instance_id, request=request)
+            needs_drift = (
+                raw.get("backlinks") is not None
+                or raw.get("notes") is not None
+                or (
+                    raw.get("kind") == "subject"
+                    and isinstance(raw.get("card"), Mapping)
+                    and (bool(raw["card"].get("notes")) or bool(raw["card"].get("cited")))
+                )
+            )
+            needs_proof_summary = (
+                raw.get("kind") == "claim"
+                and raw.get("detail") == "proof"
+                and not proof_full
+                and raw.get("proof") is not None
+            )
+            if not needs_drift and not needs_proof_summary:
+                return raw, None, True
+            from cruxible_client.contracts.get_reads import GetResult
+
+            res = GetResult.model_validate(raw)
+        else:
+            res = client.get(instance_id, request=request)
         if res.backlinks is not None or res.notes is not None or res.kind == "subject":
             from cruxible_client.authoring.backlink_sections import observe_get_drift
 
             # Section rows and note pointers checked against the workspace here,
             # as `backlinks` does.
             res = observe_get_drift(res, Path("."), client=client, instance_id=instance_id)
-        names_files = (
+        names_files = not output_json and (
             res.evidence is not None
             or res.backlinks is not None
             or getattr(res, "notes", None) is not None
@@ -605,12 +642,21 @@ def get_by_ref(
             if names_files
             else None
         )
-        return res, file_paths
+        return res, file_paths, False
 
-    result, resolved_file_paths = _server_call(
+    result, resolved_file_paths, is_raw_json = _server_call(
         _get_with_context,
         command_name="cruxible get",
     )
+    if is_raw_json:
+        _emit_json(
+            result,
+            category=str(result.get("kind") or "output"),
+            slug=f"{result.get('ref', ref)}.{result.get('detail', detail)}",
+            inline=output_inline,
+            allow_export=True,
+        )
+        return
     proof = result.proof
     claim_summary = result.kind == "claim" and result.detail == "proof" and not proof_full
     context = (
@@ -620,6 +666,8 @@ def get_by_ref(
     )
     if output_json:
         if claim_summary and proof is not None:
+            from cruxible_client.contracts.get_text import claim_proof_summary
+
             result = result.model_copy(
                 update={
                     "proof": claim_proof_summary(
@@ -627,9 +675,17 @@ def get_by_ref(
                     )
                 }
             )
-        _emit_json(result.model_dump(mode="json"))
+        _emit_json(
+            result.model_dump(mode="json"),
+            category=result.kind,
+            slug=f"{result.ref}.{result.detail}",
+            inline=output_inline,
+            allow_export=True,
+        )
         return
     if claim_summary and proof is not None:
+        from cruxible_client.contracts.get_text import claim_proof_summary_lines
+
         echo_human(f"{result.ref}  ({result.coordinate.git_oid})")
         for line in claim_proof_summary_lines(
             proof, based_on_context=context, short_ids=not full_ids_requested()
@@ -640,6 +696,7 @@ def get_by_ref(
         result,
         evidence_erased=_stale_claim_evidence_erased(request, result),
         file_paths=resolved_file_paths,
+        inline=output_inline,
     )
     if result.next_cursor is not None:
         narrowed = "" if field_name is None else f" --field {shlex.quote(field_name)}"
@@ -676,7 +733,7 @@ def _resolve_raw_value(
 ) -> Any:
     """Replace any ``TruncatedText`` previews with their whole values at ``at``."""
 
-    from cruxible_client.contracts.get_reads import GetRequest
+    from cruxible_client.contracts.get_reads import GetEvidence, GetRequest
     from cruxible_client.contracts.read_values import ShownObject, TruncatedText
 
     if isinstance(value, TruncatedText):
@@ -691,7 +748,7 @@ def _resolve_raw_value(
                     surface="cli",
                 ),
             )
-            if ev.evidence is not None:
+            if isinstance(ev.evidence, GetEvidence):
                 return ev.evidence.value
         return value.preview
     if isinstance(value, ShownObject):
@@ -752,13 +809,13 @@ def _read_body_bytes(
 def _emit_get_raw(request: Any) -> None:
     """Fetch and print the un-truncated raw text for ``cruxible get --raw``."""
 
-    from cruxible_client.contracts.get_reads import GetSubjectCard
+    from cruxible_client.contracts.get_reads import GetEvidence, GetSubjectCard
 
     def _run(client: Any, instance_id: str) -> tuple[str, Any]:
         if request.detail == "body" and request.range is None:
             return ("body_bytes", _read_body_bytes(client, instance_id, request, whole=True))
         result = client.get(instance_id, request=request)
-        if result.evidence is not None:
+        if isinstance(result.evidence, GetEvidence):
             return ("value", result.evidence.value)
         if result.body is not None:
             return ("body", result)
@@ -772,7 +829,7 @@ def _emit_get_raw(request: Any) -> None:
                 }
             )
             ev = client.get(instance_id, request=ev_req)
-            if ev.evidence is not None:
+            if isinstance(ev.evidence, GetEvidence):
                 return ("value", ev.evidence.value)
         if result.kind == "document":
             body_req = request.model_copy(
@@ -898,11 +955,15 @@ def _stale_claim_evidence_erased(request: Any, result: Any) -> bool:
             "evaluation_time": result.evaluation_time,
         }
     )
+    from cruxible_client.contracts.get_reads import GetEvidence
+
     evidence = _server_call(
         lambda client, instance_id: client.get(instance_id, request=evidence_request),
         command_name="cruxible get",
     ).evidence
-    return evidence is not None and any(item.erased is not None for item in evidence.captures)
+    return isinstance(evidence, GetEvidence) and any(
+        item.erased is not None for item in evidence.captures
+    )
 
 
 def _emit_get_text(
@@ -910,6 +971,7 @@ def _emit_get_text(
     *,
     evidence_erased: bool = False,
     file_paths: Mapping[str, str] | None = None,
+    inline: bool = False,
 ) -> None:
     """Print one ``get`` answer through the shared renderer; ``--json`` carries it whole.
 
@@ -940,7 +1002,13 @@ def _emit_get_text(
         ),
     )
     if text is None:
-        _emit_json(result.proof)
+        _emit_json(
+            result.proof,
+            category=result.kind,
+            slug=f"{result.ref}.{result.detail}",
+            inline=inline,
+            allow_export=True,
+        )
         return
     body = getattr(result, "body", None)
     if body is None:
@@ -954,6 +1022,43 @@ def _emit_get_text(
         proposal = getattr(result.card, "proposal", None) if result.kind == "proposal" else None
         echo_human(text, digests=(proposal,))
         return
+    from cruxible_core.cli.inspect_export import (
+        CLI_INLINE_MAX_BYTES,
+        export_text_payload,
+        inline_output_enabled,
+        inspect_workspace_root,
+    )
+
+    if not inline_output_enabled(flag=inline) and len(text.encode("utf-8")) > CLI_INLINE_MAX_BYTES:
+        workspace = inspect_workspace_root()
+        if workspace is not None:
+            ext = ".md" if "markdown" in str(getattr(body, "media_type", "")).lower() else ".txt"
+            range_suffix = f".{body.range.start}-{body.range.end}" if body.range is not None else ""
+            try:
+                receipt = export_text_payload(
+                    text,
+                    workspace=workspace,
+                    category="documents",
+                    slug=f"{result.ref}.body{range_suffix}",
+                    ext=ext,
+                )
+            except OSError as exc:
+                raise click.ClickException(
+                    f"refusing to write inspect export under .cruxible/inspect/: {exc}"
+                ) from exc
+            click.echo(
+                f"Exported {receipt['bytes']} bytes ({receipt['lines']} lines) to "
+                f"{receipt['exported_to']}"
+            )
+            click.echo(receipt["hint"])
+            if body.range is not None and body.range.end < body.size:
+                following = min(body.size, 2 * body.range.end - body.range.start)
+                click.echo(
+                    f"(bytes {body.range.start}:{body.range.end} of {body.size}; next: "
+                    f"--range {body.range.end}:{following})",
+                    err=True,
+                )
+            return
     click.echo(text, nl=False)
     if body.range is not None and body.range.end < body.size:
         following = min(body.size, 2 * body.range.end - body.range.start)
@@ -1159,6 +1264,7 @@ def _follow_entry(spec: str, option: str) -> dict[str, str]:
     help="Show every cell whole (by default a cell past 60 characters is cut; ids never are).",
 )
 @full_ids_option
+@inline_option
 @json_option
 @click.pass_context
 @handle_errors
@@ -1306,7 +1412,12 @@ def query_group(
         command_name="cruxible query",
     )
     if output_json:
-        _emit_json(result.model_dump(mode="json"))
+        _emit_json(
+            result.model_dump(mode="json"),
+            category="query",
+            slug=kind or "query",
+            allow_export=True,
+        )
         return
     from cruxible_client.authoring.compact_query import render_query_table
 
@@ -1445,6 +1556,7 @@ def _parse_next_delta(ctx: click.Context, param: click.Parameter, value: str | N
 )
 @brief_option
 @full_ids_option
+@inline_option
 @json_option
 @handle_errors
 def next_work(
@@ -1459,9 +1571,7 @@ def next_work(
     output_brief: bool,
     output_json: bool,
 ) -> None:
-    from cruxible_client.authoring.workspace import next_unobserved_reasons
-    from cruxible_client.contracts.text_display import next_lines
-    from cruxible_core.coverage.contracts import CoverageAccessProfile
+    from cruxible_client.contracts.next_reads import CoverageAccessProfile
 
     stamped_evaluation_time = (
         datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
@@ -1476,18 +1586,19 @@ def next_work(
         if access_profile_path is None
         else _read_model(access_profile_path, CoverageAccessProfile).model_dump(mode="json")
     )
-    from cruxible_client.authoring.workspace import (
-        observe_next_workspace as _default_observe_next_workspace,
-    )
-
-    observe_fn = _observe_next_workspace_fn()
-    workspace_observation = (
-        None if observe_fn is _default_observe_next_workspace else observe_fn(Path(workspace_root))
-    )
 
     def _next_at_scanned_coordinate(
         client: CruxibleClient, instance_id: str
     ) -> contracts.NextResult:
+        workspace_observation = None
+        if "observe_next_workspace" in globals():
+            from cruxible_client.authoring.workspace import (
+                observe_next_workspace as _default_observe_next_workspace,
+            )
+
+            observe_fn = globals()["observe_next_workspace"]
+            if observe_fn is not _default_observe_next_workspace:
+                workspace_observation = observe_fn(Path(workspace_root))
         observed, coordinate = _observe_next_workspace_with_coverage_fn()(
             client,
             instance_id,
@@ -1515,10 +1626,8 @@ def next_work(
     if output_json:
         payload = result.model_dump(mode="json")
         if verbose:
-            _emit_json(payload)
+            _emit_json(payload, category="next", slug="queue", pretty=True)
         else:
-            from cruxible_client.contracts.primitives import compact_json
-
             for item in payload.get("items", ()):
                 if not isinstance(item, dict):
                     continue
@@ -1529,8 +1638,11 @@ def next_work(
                 repair_obj = item.get("repair")
                 if isinstance(repair_obj, dict):
                     repair_obj.pop("alternatives", None)
-            click.echo(compact_json(payload, default=str))
+            _emit_json(payload, category="next", slug="queue")
         return
+    from cruxible_client.authoring.workspace import next_unobserved_reasons
+    from cruxible_client.contracts.text_display import next_lines
+
     rendered = "\n".join(
         next_lines(
             status=result.status,
@@ -1591,6 +1703,7 @@ def _next_proposal_ids(items: Sequence[contracts.NextItem]) -> set[str]:
     type=PayloadFile(),
     help="SinceCursor JSON/YAML returned by a prior page.",
 )
+@inline_option
 @json_option
 @handle_errors
 def since(
@@ -1601,7 +1714,7 @@ def since(
     cursor_path: str | None,
     output_json: bool,
 ) -> None:
-    from cruxible_core.coverage.contracts import CoverageAccessProfile
+    from cruxible_client.contracts.next_reads import CoverageAccessProfile
 
     profile = (
         CoverageAccessProfile(
@@ -1624,7 +1737,11 @@ def since(
         command_name="cruxible since",
     )
     if output_json:
-        _emit_json(result.model_dump(mode="json"))
+        _emit_json(
+            result.model_dump(mode="json"),
+            category="since",
+            slug=f"gen-{generation}",
+        )
         return
     from cruxible_client.contracts.get_display import render_claim_line
     from cruxible_client.contracts.public_names import public_name as _public_name
@@ -1706,6 +1823,7 @@ class _OrientSectionChoice(_OrientChoiceBase):
 )
 @click.option("--evaluation-time", default=None, help="Explicit ISO-8601 evaluation time.")
 @full_ids_option
+@inline_option
 @json_option
 @handle_errors
 def orient(
@@ -1726,24 +1844,63 @@ def orient(
     workspace_root = _local_workspace_root(fallback_to_start=False).workspace_root
     vocabulary_at = None
     if workspace_root is not None:
-        from cruxible_client.authoring.workspace import workspace_vocabulary_at
+        from cruxible_client.contracts.workspace_layout import VOCABULARY_FILE_PATH
 
-        vocabulary_at = workspace_vocabulary_at(workspace_root)
-    result = _server_call(
-        lambda client, instance_id: client.orient(
-            instance_id,
-            kind=kind,
-            section=cast(Any, section),
-            limit=limit,
-            cursor=cursor,
-            at=at_oid,
-            evaluation_time=evaluation_time,
-            surface="cli",
-            vocabulary_at=vocabulary_at,
-            full_ids=full_ids_requested(),
-        ),
-        command_name="cruxible orient",
-    )
+        if (workspace_root / VOCABULARY_FILE_PATH).exists():
+            from cruxible_client.authoring.workspace import workspace_vocabulary_at
+
+            vocabulary_at = workspace_vocabulary_at(workspace_root)
+
+    def _run_orient(client: Any, instance_id: str) -> tuple[Any, bool]:
+        if (
+            output_json
+            and type(client).__name__ == "CruxibleClient"
+            and hasattr(client, "_orient_raw_json")
+        ):
+            return (
+                client._orient_raw_json(
+                    instance_id,
+                    kind=kind,
+                    section=cast(Any, section),
+                    limit=limit,
+                    cursor=cursor,
+                    at=at_oid,
+                    evaluation_time=evaluation_time,
+                    surface="cli",
+                    vocabulary_at=vocabulary_at,
+                    full_ids=full_ids_requested(),
+                ),
+                True,
+            )
+        return (
+            client.orient(
+                instance_id,
+                kind=kind,
+                section=cast(Any, section),
+                limit=limit,
+                cursor=cursor,
+                at=at_oid,
+                evaluation_time=evaluation_time,
+                surface="cli",
+                vocabulary_at=vocabulary_at,
+                full_ids=full_ids_requested(),
+            ),
+            False,
+        )
+
+    result, is_raw_json = _server_call(_run_orient, command_name="cruxible orient")
+    if is_raw_json:
+        rendered = result
+        if workspace_root is not None:
+            from cruxible_client.authoring.workspace import enrich_orient_payload_dict
+
+            rendered = enrich_orient_payload_dict(workspace_root, rendered)
+        _emit_json(
+            rendered,
+            category="orient",
+            slug=section or kind or "map",
+        )
+        return
     if workspace_root is not None:
         from cruxible_client.authoring.workspace import (
             workspace_catalog_files,
@@ -1759,7 +1916,11 @@ def orient(
         )
     rendered = result.model_dump(mode="json")
     if output_json:
-        _emit_json(rendered)
+        _emit_json(
+            rendered,
+            category="orient",
+            slug=section or kind or "map",
+        )
         return
     click.echo(_render_orient_fn()(rendered))
     if workspace_root is not None:
@@ -1847,7 +2008,6 @@ def backlinks(
 
     from cruxible_client.authoring.backlink_sections import observe_drift, section_source
     from cruxible_client.contracts.backlinks import BacklinksRequest
-    from cruxible_client.contracts.get_text import backlink_line, file_ref_shown
 
     targets = sum(item is not None for item in (ref, file_ref, section_ref))
     if targets != 1:
@@ -1919,6 +2079,8 @@ def backlinks(
     if output_json:
         _emit_json(result.model_dump(mode="json", exclude_none=True))
         return
+    from cruxible_client.contracts.get_text import backlink_line, file_ref_shown
+
     click.echo(
         f"backlinks of {file_ref_shown(result.target, file_paths)} "
         f"(generation {result.coordinate.generation}, "

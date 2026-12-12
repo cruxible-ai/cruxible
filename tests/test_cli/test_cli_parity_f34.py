@@ -429,10 +429,6 @@ def test_protected_cruxible_paths_return_typed_refusals_never_value_error(
             ),
         ),
         (
-            ["capture", "read", "sha256:abcd", "--json"],
-            ("always outputs JSON", "Repair: cruxible capture read sha256:abcd"),
-        ),
-        (
             ["kit", "remove", "acme", "--yes", "--json"],
             (
                 "--yes cannot be combined with --json",
@@ -443,7 +439,6 @@ def test_protected_cruxible_paths_return_typed_refusals_never_value_error(
     ],
     ids=[
         "orient-section-automation",
-        "capture-read-json",
         "kit-remove-yes-json",
     ],
 )

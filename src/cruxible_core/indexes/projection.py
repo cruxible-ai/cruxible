@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Annotated, Any, Final, Literal, cast
+from typing import Annotated, Any, Final, Literal, Protocol, cast
 
 from pydantic import Field, PrivateAttr, field_validator, model_validator
 
@@ -87,7 +87,7 @@ def verify_provisional_tree(
 
 # The typed projection's SQLite storage format. Any schema change moves it, so
 # an existing projection of another version rebuilds from authority once.
-PROJECTION_STORAGE_SCHEMA_VERSION: Final = 44
+PROJECTION_STORAGE_SCHEMA_VERSION: Final = 49
 _PIECE_RE = re.compile(r"^piece-[0-9a-f]{64}-[0-9]{4}\.sqlite$")
 
 
@@ -96,7 +96,7 @@ class AssemblerRequest(_StrictProjectionModel):
 
     tag: Literal["playbill-assembler-request-v3"] = "playbill-assembler-request-v3"
     contract_version: Literal[1] = 1
-    storage_schema_version: Literal[44] = PROJECTION_STORAGE_SCHEMA_VERSION
+    storage_schema_version: Literal[49] = PROJECTION_STORAGE_SCHEMA_VERSION
     instance_id: str = Field(min_length=1, max_length=256)
     repository_path: str
     git_object_format: GitObjectFormat
@@ -195,7 +195,7 @@ class ProjectionManifest(_StrictProjectionModel):
 
     tag: Literal["playbill-projection-manifest-v3"] = "playbill-projection-manifest-v3"
     manifest_version: Literal[1] = 1
-    storage_schema_version: Literal[44] = PROJECTION_STORAGE_SCHEMA_VERSION
+    storage_schema_version: Literal[49] = PROJECTION_STORAGE_SCHEMA_VERSION
     instance_id: str
     git_object_format: GitObjectFormat
     git_oid: str
@@ -380,6 +380,20 @@ def render_projection_manifest(manifest: ProjectionManifest) -> bytes:
     return canonical_bytes(manifest.model_dump(mode="json")) + b"\n"
 
 
+class ProjectionBuildInputGuard(Protocol):
+    """Optional pre-read and retention guard for bounded historical projection builds."""
+
+    def before_document_metadata(self, digest: str, bodies: Any) -> None: ...
+
+    def before_promotion_output(self, digest: str, bodies: Any) -> None: ...
+
+    def after_promotion_output_read(self, digest: str, byte_length: int) -> None: ...
+
+    def before_citation_envelope(self, digest: str, bodies: Any) -> None: ...
+
+    def record_retained_citation_envelope(self, digest: str, byte_length: int) -> None: ...
+
+
 __all__ = [
     "AcceptedCoordinate",
     "AcceptedProjectionCoordinate",
@@ -389,6 +403,7 @@ __all__ = [
     "AssemblerResult",
     "BuildInstrumentation",
     "MVCCProjectionPiece",
+    "ProjectionBuildInputGuard",
     "ProjectionManifest",
     "ProjectionOrphan",
     "ProjectionPiece",

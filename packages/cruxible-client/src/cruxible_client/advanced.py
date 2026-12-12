@@ -187,6 +187,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "ReturnFields": ("cruxible_client.contracts.procedures.authored", "ReturnFields"),
     "ReturnFrom": ("cruxible_client.contracts.procedures.authored", "ReturnFrom"),
     "ReviewedProposal": ("cruxible_client.authoring.approval", "ReviewedProposal"),
+    "RunSourceCapture": ("cruxible_client.authoring.sdk_types", "RunSourceCapture"),
     "SectionEvidence": ("cruxible_client.contracts.write", "SectionEvidence"),
     "SelfEvidence": ("cruxible_client.contracts.write", "SelfEvidence"),
     "ShownObject": ("cruxible_client.contracts.read_values", "ShownObject"),

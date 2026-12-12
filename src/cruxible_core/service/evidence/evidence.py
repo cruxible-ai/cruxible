@@ -675,11 +675,14 @@ def _referent_digests(
 
 
 _AVAILABILITY_CAPACITY = 65536
-# One derivation per Capture and landing position. A damage/repair record moves
-# that position just as a landing/erase does; no file identities validate reuse.
-_AVAILABILITY_MEMO: OrderedDict[tuple[str, str, str, int], tuple[bool, BodyFingerprints]] = (
-    OrderedDict()
-)
+# Positive availability survives pure-append landings as long as no body was
+# erased or marked damaged since the consulted bodies landed (keyed by
+# ("ok", non_stored_epoch) with valid_from_seq checked against sequence).
+# Negative availability is keyed by the exact landing position ("miss", seq),
+# because any later landing can make a missing body appear.
+_AVAILABILITY_MEMO: OrderedDict[
+    tuple[str, str, str, tuple[str, int]], tuple[bool, BodyFingerprints, int]
+] = OrderedDict()
 
 _UNKNOWN_BODIES = "\0unknown"
 UNKNOWN_BODIES = _UNKNOWN_BODIES
@@ -707,27 +710,42 @@ def _current_replay_available(
     root = getattr(instance, "root", None)
     store = store if store is not None else instance.body_store()
     landings = getattr(store, "landings", None)
-    key = None
-    if (
+    identity = ""
+    sequence = 0
+    non_stored_epoch = 0
+    memoizable = (
         not readers
         and isinstance(root, Path)
         and landings is not None
         and dry_run_held_bodies() is None
-    ):
+    )
+    if memoizable:
+        assert landings is not None
         positions = current_positions()
         if positions is None:
             head = landings.head()
             identity, sequence = head.identity, head.sequence
         else:
             identity, sequence = positions.landing_log, positions.landing
-        key = (str(root), capture_digest_value, identity, sequence)
-        remembered = memo_get(_AVAILABILITY_MEMO, key)
-        if remembered is not None:
-            answer, consulted = remembered
+        root_str = str(root)
+        non_stored_epoch = landings.last_non_stored_at(identity=identity, sequence=sequence)
+        ok_key = (root_str, capture_digest_value, identity, ("ok", non_stored_epoch))
+        remembered = memo_get(_AVAILABILITY_MEMO, ok_key)
+        if remembered is not None and sequence >= remembered[2]:
+            answer, consulted, _valid_from = remembered
             if bodies is not None:
-                # The boolean belongs to the landing position. A worker checks
-                # changed physical identities before persisting new baselines;
-                # memo reuse alone is no proof that the files remain intact.
+                if recording_identities():
+                    bodies.update(
+                        (digest, body_identity(store, digest)) for digest, _seen in consulted
+                    )
+                else:
+                    bodies.update(consulted)
+            return answer
+        miss_key = (root_str, capture_digest_value, identity, ("miss", sequence))
+        remembered = memo_get(_AVAILABILITY_MEMO, miss_key)
+        if remembered is not None:
+            answer, consulted, _valid_from = remembered
+            if bodies is not None:
                 if recording_identities():
                     bodies.update(
                         (digest, body_identity(store, digest)) for digest, _seen in consulted
@@ -752,8 +770,28 @@ def _current_replay_available(
         bodies.update(consulted)
         if readers or landings is None:
             bodies[_UNKNOWN_BODIES] = None
-    if key is not None and "external" not in objects:
-        memo_put(_AVAILABILITY_MEMO, key, (available, consulted), capacity=_AVAILABILITY_CAPACITY)
+    if memoizable and "external" not in objects:
+        assert landings is not None
+        if available and consulted:
+            valid_from = landings.stored_through_sequence(
+                (digest for digest, _seen in consulted),
+                identity=identity,
+                sequence=sequence,
+            )
+            if valid_from is not None:
+                memo_put(
+                    _AVAILABILITY_MEMO,
+                    (str(root), capture_digest_value, identity, ("ok", non_stored_epoch)),
+                    (True, consulted, valid_from),
+                    capacity=_AVAILABILITY_CAPACITY,
+                )
+                return available
+        memo_put(
+            _AVAILABILITY_MEMO,
+            (str(root), capture_digest_value, identity, ("miss", sequence)),
+            (available, consulted, sequence),
+            capacity=_AVAILABILITY_CAPACITY,
+        )
     return available
 
 

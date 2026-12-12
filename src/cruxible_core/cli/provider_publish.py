@@ -762,14 +762,13 @@ def _has_derive_decorator(tree: ast.Module) -> bool:
     return False
 
 
-def _stage_pipeline_source(
+def _validate_pipeline_source_fn(
     authored_source: bytes,
     *,
     file: Path,
     fn: str | None,
-    binding: _PipelineBinding,
-) -> tuple[bytes, str]:
-    """Validate a plain reducer module and append one runtime-0.6.0 ``@derive`` binding."""
+) -> str:
+    """Validate a plain reducer module and selected function via AST before staging/building."""
 
     try:
         text = authored_source.decode("utf-8")
@@ -820,6 +819,19 @@ def _stage_pipeline_source(
             f"{file.name}: reducer {chosen.name!r} is a generator; pipeline reducers must return "
             "their output directly"
         )
+    return chosen.name
+
+
+def _stage_pipeline_source(
+    authored_source: bytes,
+    *,
+    file: Path,
+    fn: str | None,
+    binding: _PipelineBinding,
+) -> tuple[bytes, str]:
+    """Validate a plain reducer module and append one runtime-0.6.0 ``@derive`` binding."""
+
+    chosen_name = _validate_pipeline_source_fn(authored_source, file=file, fn=fn)
 
     base_bytes = authored_source if authored_source.endswith(b"\n") else authored_source + b"\n"
     refusals_literal = repr(binding.refusals) if binding.refusals else "None"
@@ -844,7 +856,7 @@ def _stage_pipeline_source(
         "        return _out\n"
         "    return []\n\n"
         "def __cruxible_pipeline_entry__(**kwargs):\n"
-        f"    _fn = {chosen.name}\n"
+        f"    _fn = {chosen_name}\n"
         f"    _obs_field = {binding.observed_at_field!r}\n"
         "    _user_kwargs = (\n"
         "        {_k: _v for _k, _v in kwargs.items() if _k != _obs_field}\n"
@@ -938,7 +950,7 @@ def _stage_pipeline_source(
         f"    capture_inputs={binding.capture_inputs!r},\n"
         ")\n"
     ).encode("utf-8")
-    return base_bytes + footer, chosen.name
+    return base_bytes + footer, chosen_name
 
 
 # -- the project, lock and wheel ------------------------------------------------------------
@@ -1529,6 +1541,7 @@ def publish_provider_file(  # noqa: PLR0913
     source_digest = "sha256:" + hashlib.sha256(authored_source).hexdigest()
     pipeline_binding: _PipelineBinding | None = None
     if pipeline is not None:
+        _validate_pipeline_source_fn(authored_source, file=file, fn=fn)
         pipeline_binding = _resolve_pipeline_binding(
             client, instance_id, pipeline, at=at, capability=capability, pipeline_meta=pipeline_meta
         )

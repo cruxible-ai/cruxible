@@ -217,7 +217,13 @@ def _schema_rows(connection: sqlite3.Connection) -> list[tuple[object, ...]]:
         if not (
             row[0] in {"table", "index"}
             and row[2]
-            in {"proposals", "proposal_progress", "proposal_subjects", "proposal_readmissions"}
+            in {
+                "proposals",
+                "proposal_progress",
+                "proposal_subjects",
+                "proposal_provider_refs",
+                "proposal_readmissions",
+            }
         )
     ]
 
@@ -635,6 +641,20 @@ class HistoryReader:
             (oid, self.sequence),
         ).fetchall()
         return AcceptedGenerationLocation(*rows[0]) if len(rows) == 1 else None
+
+    def generation_member_paths(self, sequence: int) -> tuple[str, ...]:
+        """Return the changed member paths recorded at ``sequence`` in O(|members|)."""
+
+        if sequence < 0 or sequence > self.sequence:
+            raise FormatError("generation is outside requested accepted history")
+        return tuple(
+            str(row[0])
+            for row in self._connection.execute(
+                "SELECT member_path FROM accepted_member_locations "
+                "WHERE sequence=? ORDER BY member_ordinal",
+                (sequence,),
+            )
+        )
 
     def generation_for_semantic_root(self, root: str) -> AcceptedGenerationLocation | None:
         rows = self._connection.execute(

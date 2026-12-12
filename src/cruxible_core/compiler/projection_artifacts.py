@@ -588,6 +588,7 @@ def parse_projection_tree(
     indexed_revision: Callable[[str, str], int] | None = None,
     carry_members: bool = False,
     by_name: bool = False,
+    input_guard: Any | None = None,
 ) -> ParsedProjectionTree:
     """Parse all registered blobs and produce one sorted, typed row stream."""
 
@@ -1009,6 +1010,8 @@ def parse_projection_tree(
                         f"duplicate semantic identity {document.identity!r}: {previous} and {path}"
                     )
                 identities[document.identity] = path
+                if input_guard is not None:
+                    input_guard.before_document_metadata(document.body_digest, bodies)
                 try:
                     metadata = bodies.metadata(
                         document.body_digest,
@@ -1933,19 +1936,27 @@ def parse_projection_tree(
                         raise ProjectionFormatError(
                             "ExhaustPromotion projection lacks its accepting coordinate"
                         )
+                    if input_guard is not None:
+                        input_guard.before_promotion_output(promotion.output_digest, bodies)
                     try:
-                        output = normalize_canonical(
-                            json.loads(
-                                bodies.read(
-                                    promotion.output_digest,
-                                    access=BodyAccessContext(
-                                        principal_id="playbill-projection",
-                                        can_read_body=True,
-                                    ),
-                                )
-                            )
+                        raw_output = bodies.read(
+                            promotion.output_digest,
+                            access=BodyAccessContext(
+                                principal_id="playbill-projection",
+                                can_read_body=True,
+                            ),
                         )
-                    except (CasError, UnicodeDecodeError, ValueError) as exc:
+                    except CasError as exc:
+                        raise ProjectionFormatError(
+                            "ExhaustPromotion canonical output is missing or malformed"
+                        ) from exc
+                    if input_guard is not None:
+                        input_guard.after_promotion_output_read(
+                            promotion.output_digest, len(raw_output)
+                        )
+                    try:
+                        output = normalize_canonical(json.loads(raw_output))
+                    except (UnicodeDecodeError, ValueError) as exc:
                         raise ProjectionFormatError(
                             "ExhaustPromotion canonical output is missing or malformed"
                         ) from exc

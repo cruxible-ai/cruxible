@@ -85,7 +85,7 @@ cruxible capture read CAP-1794680ef26b | jq -r .material.body_access.body_base64
 ~~~
 
 `--max-bytes` bounds the bytes returned (4 MiB by default). In the SDK,
-`cx.capture("CAP-…").text()` or `.json()` decodes them for you. Over MCP,
+`cx.capture("CAP-…").text` or `.json()` decodes them for you. Over MCP,
 `cruxible_capture_read` (the `full` profile) returns the same JSON and takes
 its arguments under `request` (`{"request": {"capture_digest": "CAP-…"}}`). A
 document a provider derived (a list of OSV matches, an SBOM's components) is

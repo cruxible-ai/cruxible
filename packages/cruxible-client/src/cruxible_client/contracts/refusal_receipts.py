@@ -27,6 +27,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from cruxible_client.contracts.artifacts import ArtifactPin
 from cruxible_client.contracts.canonical import ProposalDigest, Sha256Value, typed_digest
 from cruxible_client.contracts.claims import ClaimArtifact, ClaimStatement, claim_path
+from cruxible_client.contracts.next_reads import (
+    PriorRefusalCoverage as PriorRefusalCoverage,
+)
 
 CLAIM_REFUSAL_MATCH_KEY_DOMAIN = "cruxible-claim-refusal-match-v3"
 
@@ -155,25 +158,6 @@ class PriorRefusalReceipt(_StrictRefusalModel):
                 _REASON_CODE_PATTERN, self.reason_code
             ):
                 raise ValueError("a rejection reason code must use lowercase kebab-case")
-        return self
-
-
-class PriorRefusalCoverage(_StrictRefusalModel):
-    """How far earlier retirements were indexed when receipts were read.
-
-    Present only while the index is catching up: receipts then reflect
-    retirements accepted through ``indexed_through_generation`` of
-    ``accepted_generation``. Rejections are always current.
-    """
-
-    tag: Literal["cruxible-prior-refusal-coverage-v1"] = "cruxible-prior-refusal-coverage-v1"
-    indexed_through_generation: int = Field(ge=0)
-    accepted_generation: int = Field(ge=0)
-
-    @model_validator(mode="after")
-    def _behind(self) -> "PriorRefusalCoverage":
-        if self.indexed_through_generation >= self.accepted_generation:
-            raise ValueError("coverage is reported only while the index is behind")
         return self
 
 

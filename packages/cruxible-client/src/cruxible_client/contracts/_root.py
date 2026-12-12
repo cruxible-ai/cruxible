@@ -79,7 +79,6 @@ from cruxible_client.contracts.authoring_landing import (
     AuthoringRefused as AuthoringRefused,
 )
 from cruxible_client.contracts.blast_radius import BlastRadius
-from cruxible_client.contracts.canonical import Sha256Value
 from cruxible_client.contracts.capture_contract_inputs import (
     CaptureContractInputRecord as CaptureContractInputRecord,
 )
@@ -202,7 +201,29 @@ from cruxible_client.contracts.line_inbox import InboxListEntry as InboxListEntr
 from cruxible_client.contracts.line_inbox import InboxRow as InboxRow
 from cruxible_client.contracts.line_inbox import InboxRows as InboxRows
 from cruxible_client.contracts.line_inbox import InboxSighting as InboxSighting
-from cruxible_client.contracts.operational_reads import GetRunNode
+from cruxible_client.contracts.line_run import LineRunRequest as LineRunRequest
+from cruxible_client.contracts.next_reads import (
+    CoverageAccessProfile as CoverageAccessProfile,
+)
+from cruxible_client.contracts.next_reads import NextFinding as NextFinding
+from cruxible_client.contracts.next_reads import NextHealth as NextHealth
+from cruxible_client.contracts.next_reads import NextItem as NextItem
+from cruxible_client.contracts.next_reads import NextReason as NextReason
+from cruxible_client.contracts.next_reads import NextRefusalCode as NextRefusalCode
+from cruxible_client.contracts.next_reads import NextRepair as NextRepair
+from cruxible_client.contracts.next_reads import NextRepairGate as NextRepairGate
+from cruxible_client.contracts.next_reads import NextRepairOperand as NextRepairOperand
+from cruxible_client.contracts.next_reads import NextRepairOperation as NextRepairOperation
+from cruxible_client.contracts.next_reads import (
+    NextRepairRequirement as NextRepairRequirement,
+)
+from cruxible_client.contracts.next_reads import NextResult as NextResult
+from cruxible_client.contracts.next_reads import NextSeverity as NextSeverity
+from cruxible_client.contracts.next_reads import NextStatus as NextStatus
+from cruxible_client.contracts.next_reads import (
+    PriorRefusalCoverage as PriorRefusalCoverage,
+)
+from cruxible_client.contracts.operational_reads import GetRunNode, GetRunTerminalSummary
 from cruxible_client.contracts.orient import (
     ORIENT_DEFAULT_LIMIT as ORIENT_DEFAULT_LIMIT,
 )
@@ -336,6 +357,11 @@ from cruxible_client.contracts.procedures.windows import (
     TriggerEventReference as TriggerEventReference,
 )
 from cruxible_client.contracts.projection import AcceptedCoordinate as AcceptedCoordinate
+from cruxible_client.contracts.projection import (
+    WorkspaceFloorStatus as WorkspaceFloorStatus,
+)
+from cruxible_client.contracts.proposal_list import ProposalList as ProposalList
+from cruxible_client.contracts.proposal_list import ProposalListEntry as ProposalListEntry
 from cruxible_client.contracts.proposal_models import OriginatingLine as OriginatingLine
 from cruxible_client.contracts.proposal_models import ProposalItemReason as ProposalItemReason
 from cruxible_client.contracts.proposal_summary import (
@@ -391,9 +417,6 @@ from cruxible_client.contracts.read_values import ClaimLine as ClaimLine
 from cruxible_client.contracts.read_values import TruncatedText as TruncatedText
 from cruxible_client.contracts.read_values import WholeValueRead as WholeValueRead
 from cruxible_client.contracts.recompilation import ProposalRecompiled as ProposalRecompiled
-from cruxible_client.contracts.refusal_receipts import (
-    PriorRefusalCoverage as PriorRefusalCoverage,
-)
 from cruxible_client.contracts.refusal_receipts import PriorRefusalReceipt as PriorRefusalReceipt
 from cruxible_client.contracts.refusal_receipts import ProposalReasonCode
 from cruxible_client.contracts.resolution_contracts import (
@@ -479,94 +502,6 @@ AuthoringExampleName = Literal[
     "change-set",
     "claim-type-succession",
 ]
-NextReason: TypeAlias = Literal[
-    "claim_conflicted",
-    "claim_uncovered",
-    "claim_stale_evidence",
-    "citation_drifted",
-    "citation_source_unobserved",
-    "evidence_expiring",
-    "floor_invalid",
-    "projection_dirty",
-    "projection_backing_stale",
-    "claim_dependency_stale",
-    "claim_attestation_threshold_met",
-    "claim_contradicting_evidence_available",
-    "claim_new_evidence_supporting",
-    "claim_new_evidence_unreviewed",
-    "document_modified",
-    "workspace_binding_missing",
-    "unregistered_projection_block",
-    "projection_marker_invalid",
-    "proposal_stale",
-    "proposal_awaiting_approval",
-    "proposal_awaiting_activation",
-    "mandate_expiring",
-    "consumer_stalled",
-    "line_coverage_gap",
-    "trigger_instants_missed",
-    "line_work_pending",
-    "line_disabled_by_upgrade",
-    "line_not_enabled",
-    "line_run_failed",
-    "line_settled_prior_refusals",
-    "line_inbox_unread",
-    "line_input_missing",
-    "evidence_unavailable",
-    "claim_evidence_erased",
-    "prediction_settleable",
-    "prediction_window_unbindable",
-    "subject_kind_undeclared",
-    "kit_resume_blocked",
-    "vocabulary_file_behind",
-    "vocabulary_file_baseline_invalid",
-]
-#: How much a row asks of its reader, most first. ``setup`` is a choice the
-#: operator owns rather than something wrong (a Line accepted but not yet
-#: enabled): it sorts after every problem and no problem count includes it.
-NextSeverity: TypeAlias = Literal["blocking", "repair", "warning", "setup"]
-#: An operand only the caller holds, which a repair's command shows as a
-#: placeholder to replace: ``because`` (TEXT), ``file`` (FILE#ANCHOR),
-#: ``capture`` (CAP), ``value`` (VALUE).
-NextRepairOperand: TypeAlias = Literal["because", "file", "capture", "value"]
-#: Why a repair is withheld from this caller: its permission ``tier``, its MCP
-#: tool ``profile``, a caller that cannot author here at all (``authoring``),
-#: or a repair only its ``author`` may run (a stale proposal's readmit).
-NextRepairGate: TypeAlias = Literal["tier", "profile", "authoring", "author"]
-NextRepairOperation: TypeAlias = Literal[
-    "cruxible.authoring.example",
-    "cruxible.authoring.submit",
-    "cruxible.authoring.bind",
-    "cruxible.claim.retire",
-    "cruxible.rebind",
-    "cruxible.get",
-    "cruxible.set",
-    "cruxible.write",
-    "cruxible.floor.export",
-    "cruxible.block.depublish",
-    "cruxible.block.detach",
-    "cruxible.block.repin",
-    "cruxible.block.sync",
-    "cruxible.files.propose",
-    "cruxible.proposal.readmit",
-    "cruxible.proposal.approve",
-    "cruxible.proposal.activate",
-    "cruxible.compiler.upgrade",
-    "cruxible.line.enable",
-    "cruxible.line.evaluate",
-    "cruxible.line.dispatch",
-    "cruxible.runbook.run",
-    "cruxible.action.run",
-    "cruxible.inbox.list",
-    "cruxible.prediction.settle",
-    "cruxible.kit.add",
-    "cruxible.vocabulary.export",
-    "hand_edit",
-]
-# The next queue's own refusals that carry a declared repair. A page cursor
-# names the whole queue it continues; once that queue moves, re-reading page
-# one is the repair.
-NextRefusalCode: TypeAlias = Literal["cruxible.next.cursor_mismatch"]
 ProviderLaneUnavailableCode: TypeAlias = Literal[
     "provider_process_lease_invalid",
     "provider_process_lease_missing",
@@ -896,73 +831,6 @@ class ProposalInspection(BaseModel):
     #: Each kit-bundled definition this change retires, said once (S7): it
     #: stays retired across that kit's upgrades.
     warnings: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
-
-
-class ProposalListEntry(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    tag: Literal["playbill-proposal-list-entry-v1"] = "playbill-proposal-list-entry-v1"
-    proposal_id: str
-    actor_id: str | None
-    target_ref: str | None
-    admitted_at: str | None
-    verdict: Literal["candidate", "refused"] | None
-    candidate_digest: str | None = None
-    #: ``awaiting_readmit``: the head changed what it touches since its base
-    #: (``stale_paths``); it waits for its author's readmit. A proposal whose
-    #: base merely moved is ``open``: approval or activation lands it at the head.
-    status: Literal["open", "awaiting_readmit", "settled", "incomplete"]
-    #: ``superseded``: the same change was proposed again as ``superseded_by``
-    #: (at the head, when an approval, activation or readmit met it behind the
-    #: head; or by a later run of its Line). Act on that proposal.
-    terminal_reason: (
-        Literal["accepted", "refused", "withdrawn", "rejected", "superseded"] | None
-    ) = None
-    incomplete_reasons: tuple[
-        Literal["missing_admission", "missing_evaluation", "missing_candidate"], ...
-    ] = ()
-    withdrawal_present: bool = False
-    #: ``awaiting_readmit`` only: the paths changed since its base that it touches
-    #: or is judged under, sorted.
-    stale_paths: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
-    #: An accepted proposal: the accepted generation its change set settled in.
-    accepted_generation: int | None = Field(default=None, exclude_if=lambda value: value is None)
-    #: A superseded proposal: the proposal that took its place.
-    superseded_by: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    #: A superseded, rejected or withdrawn proposal: the principal whose act
-    #: closed it (absent on a superseded record that predates it).
-    closed_by: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    #: A rejected or withdrawn proposal: when it closed, and the reason its
-    #: closer gave (a reviewer's ``proposal reject --reason``, the author's
-    #: ``proposal withdraw --reason``).
-    closed_at: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    closed_reason: str | None = Field(default=None, exclude_if=lambda value: value is None)
-
-
-class ProposalList(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    tag: Literal["playbill-proposal-list-v1"] = "playbill-proposal-list-v1"
-    coordinate: AcceptedCoordinate
-    status_filter: Literal["open", "awaiting_readmit", "settled", "incomplete"] | None = None
-    entries: list[ProposalListEntry]
-    truncated: bool = False
-    next_cursor: str | None = None
-
-    def __str__(self) -> str:
-        """The page as ``cruxible proposal list`` prints it, next page in SDK syntax.
-
-        ``repr()`` counts it.
-        """
-
-        from cruxible_client.contracts.text_display import proposal_list_sdk_lines
-
-        return "\n".join(proposal_list_sdk_lines(self))
-
-    def __repr__(self) -> str:
-        from cruxible_client.contracts.text_display import proposal_list_summary
-
-        return proposal_list_summary(self)
 
 
 class ProposalSelectorResult(BaseModel):
@@ -1766,6 +1634,15 @@ class ProcedureRunState(BaseModel):
     withheld: BodyRestricted | None = Field(default=None, exclude_if=lambda value: value is None)
     #: F6.2: single top-level structured gate outcome for a finished run.
     gate_outcome: GateOutcome | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Compact wire summary fields populated when ``compact=True`` on Line runs.
+    outcomes_count: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    outcomes_by_kind: dict[str, int] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
+    terminal_egress_summary: list[GetRunTerminalSummary] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
+    result_truncated: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def _populate_gate_outcome(self) -> ProcedureRunState:
@@ -1776,224 +1653,6 @@ class ProcedureRunState(BaseModel):
     @property
     def coordinate(self) -> AcceptedCoordinate:
         return self.bound_coordinate
-
-
-class NextRepair(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    operation: Annotated[NextRepairOperation, CurrentCode]
-    target: str
-    required_change: str
-    arguments: Any = Field(default_factory=dict)
-    # Composed by the daemon from the fields beside it; absent on a hand edit
-    # and on an operation whose arguments do not name every operand.
-    command: str | None = None
-    #: Other repairs for the same row when the agent judges which applies (retire
-    #: the losing contender, re-bind or retire a drifted citation). Each is
-    #: composed for this caller like the primary; one it cannot run is left out.
-    #: Absent on a row with one repair, so its bytes and ``item_id`` hold.
-    alternatives: tuple[NextRepair, ...] = Field(default=(), exclude_if=lambda value: not value)
-    #: Operands only the caller holds; ``command`` shows each as a placeholder
-    #: (TEXT, FILE#ANCHOR, CAP) to replace. Absent when it names every operand.
-    operands_to_add: tuple[NextRepairOperand, ...] = Field(
-        default=(), exclude_if=lambda value: not value
-    )
-
-    @field_validator("alternatives")
-    @classmethod
-    def _flat_alternatives(cls, value: tuple[NextRepair, ...]) -> tuple[NextRepair, ...]:
-        if any(item.alternatives for item in value):
-            raise ValueError("a repair alternative carries no alternatives of its own")
-        return value
-
-
-class NextRepairRequirement(BaseModel):
-    """What running a withheld repair needs that this caller does not have.
-
-    The row stays in the queue; only its repair is withheld. ``because`` names
-    the gate: the permission ``tier`` the ``tool`` runs at, the MCP tool
-    ``profile`` that advertises it, and/or ``authoring`` when this caller cannot
-    author here at all; ``authoring_refusal`` then carries whoami's code,
-    detail and repair. ``author``: only the proposal's author runs it.
-    """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    tag: Literal["playbill-next-repair-requirement-v1"] = "playbill-next-repair-requirement-v1"
-    operation: Annotated[NextRepairOperation, CurrentCode]
-    tool: str
-    tier: Literal["read_only", "governed_write", "graph_write", "admin"]
-    profile: Literal["full"] | None = None
-    because: list[NextRepairGate]
-    authoring_refusal: AuthoringRefusal | None = None
-
-
-class NextFinding(BaseModel):
-    """One more finding about the same underlying fact as the row that carries it."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    tag: Literal["playbill-next-finding-v1"] = "playbill-next-finding-v1"
-    severity: NextSeverity
-    reason: NextReason
-    subject_identity: str
-    related_identities: list[str] = Field(default_factory=list)
-    detail: Any = Field(default_factory=dict)
-    # None when this caller cannot run it; `repair_requires` then says why.
-    repair: NextRepair | None
-    repair_requires: NextRepairRequirement | None = None
-
-
-class NextItem(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    tag: Literal["playbill-next-item-v1"] = "playbill-next-item-v1"
-    item_id: str
-    severity: NextSeverity
-    reason: NextReason
-    subject_identity: str
-    related_identities: list[str] = Field(default_factory=list)
-    detail: Any = Field(default_factory=dict)
-    # None when this caller's surface, tool profile or tier cannot run it: the
-    # row stays, and `repair_requires` says what running it needs.
-    repair: NextRepair | None
-    findings: list[NextFinding] = Field(
-        default_factory=list,
-        exclude_if=lambda value: not value,
-    )
-    repair_requires: NextRepairRequirement | None = None
-    #: When the condition this row's reason reports began, read from state that
-    #: already records it (a Line's acceptance, a run's failure, an attestation,
-    #: a window's close). Absent when no record gives it cheaply. Not part of
-    #: ``item_id``: it describes the row, it does not identify it. A delta
-    #: carries a kept row whose ``since`` moved, under the same ``item_id``.
-    since: str | None = Field(default=None, exclude_if=lambda value: value is None)
-
-    @field_validator("item_id")
-    @classmethod
-    def _item_id(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
-
-
-class NextHealth(BaseModel):
-    """One environment facet: its state, what it saw, and the repair if it needs one."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    tag: Literal["playbill-next-health-v1"] = "playbill-next-health-v1"
-    state: str
-    detail: Any = Field(default_factory=dict)
-    repair: NextRepair | None = None
-    # The facet needs a repair this caller cannot perform, so it was dropped.
-    repair_hidden: bool = False
-    repair_requires: NextRepairRequirement | None = None
-
-
-class NextStatus(BaseModel):
-    """The environment the queue was read in, beside the work rather than in it."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    tag: Literal["playbill-next-status-v1"] = "playbill-next-status-v1"
-    blocking: bool
-    instance: NextHealth
-    floor: NextHealth
-    ledger_mirror: NextHealth
-    provider_lane: NextHealth
-    procedure_catalog: NextHealth
-    compiler: NextHealth
-    line_dispatch: NextHealth
-    consumers: NextHealth
-    #: Whether a live Trigger schedules every internal action.
-    triggers: NextHealth
-    #: Rows parked by a current ``unsure`` attestation. No row is left out for
-    #: the caller: one whose repair it cannot run keeps `repair_requires`.
-    held: int = Field(default=0, ge=0)
-    #: Present only while the earlier-refusal index lags the accepted head.
-    prior_refusal_coverage: PriorRefusalCoverage | None = None
-    #: Workspace roots cited by accepted state that this caller did not observe
-    #: (absent from ``workspace_observation.observed_roots``). Omitted when empty.
-    unobserved_roots: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
-    #: Explicit workspace source ID scope evaluated from
-    #: ``workspace_observation.observed_source_ids``. Omitted on unscoped reads.
-    observed_source_ids: list[str] | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-    #: True when ``observed_source_ids`` was supplied and at least one live visible
-    #: cited workspace source outside that scope was omitted instead of emitting
-    #: ``citation_source_unobserved``. Omitted when False.
-    unobserved_sources_omitted: bool = Field(default=False, exclude_if=lambda value: not value)
-
-
-class NextResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    tag: Literal["playbill-next-result-v2"] = "playbill-next-result-v2"
-    coordinate: AcceptedCoordinate
-    evaluation_time: str
-    observed_domains: list[
-        Literal[
-            "accepted_state",
-            "workspace_floor",
-            "workspace_sources",
-            "workspace_projections",
-        ]
-    ]
-    unobserved_domains: list[
-        Literal[
-            "accepted_state",
-            "workspace_floor",
-            "workspace_sources",
-            "workspace_projections",
-        ]
-    ]
-    # The environment the queue was read in: instance, floor, ledger mirror,
-    # provider lane and Procedure catalog health, beside the work items.
-    status: NextStatus
-    items: list[NextItem]
-    # Every row the whole answer carries -- the queue, or on a delta its
-    # changed rows -- of which `items` is one page. `result_digest` names the
-    # whole queue on every page; `next_cursor` continues this answer.
-    total_items: int = Field(ge=0)
-    next_cursor: str | None = None
-    result_digest: str
-    # Set only on a delta. Items are the changed rows while result_digest names
-    # the complete current queue, so callers may echo it as the next cursor.
-    delta_since: str | None = None
-    attestation_head_digest: str
-    removed_item_ids: list[str] = Field(
-        default_factory=list,
-        exclude_if=lambda value: not value,
-    )
-
-    @field_validator("removed_item_ids")
-    @classmethod
-    def _removed_item_ids(cls, value: list[str]) -> list[str]:
-        for item_id in value:
-            Sha256Value.from_tagged(item_id)
-        if value != sorted(set(value), key=lambda item: item.encode("ascii")):
-            raise ValueError("removed next item IDs must be ASCII byte-sorted and unique")
-        return value
-
-    @field_validator("attestation_head_digest")
-    @classmethod
-    def _attestation_head(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
-
-    @model_validator(mode="after")
-    def _page_shape(self) -> "NextResult":
-        if self.removed_item_ids and not self.delta_since:
-            raise ValueError("removed next item IDs are valid only on a delta")
-        if len(self.items) > self.total_items:
-            raise ValueError("a next page cannot carry more rows than its answer")
-        if self.next_cursor is not None and len(self.items) == self.total_items:
-            raise ValueError("a next answer carried whole has no further page")
-        carried_ids = {item.item_id for item in self.items}
-        if not set(self.removed_item_ids).issubset(carried_ids):
-            raise ValueError("removed next item IDs must name carried delta rows")
-        return self
 
 
 class BlockObserveResult(BaseModel):
@@ -2420,17 +2079,3 @@ class HostWorkspaceAttachResult(BaseModel):
     #: The host's worktree binding this was checked against, read where the
     #: attach writes it; commit a preview with ``at`` set to its digest.
     coordinate: StateCoordinate | None = None
-
-
-class WorkspaceFloorStatus(BaseModel):
-    """Freshness of the configured local floor against a daemon coordinate."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    tag: Literal["playbill-workspace-floor-status-v1"] = "playbill-workspace-floor-status-v1"
-    status: Literal["not_configured", "missing", "current", "stale", "invalid"]
-    path: str | None = None
-    destination: str | None = None
-    installed_coordinate: AcceptedCoordinate | None = None
-    current_coordinate: AcceptedCoordinate | None = None
-    message: str | None = None

@@ -141,9 +141,10 @@ def test_a_mandate_reads_by_either_reference_form(line_world) -> None:  # type: 
         assert card.namespace == ("claims",)
 
     name = "Mandate:served-line-mandate"
-    expiring = _get(instance, name, evaluation_time=card.expires_at - timedelta(days=1))
-    assert isinstance(expiring.card, GetMandateCard)
-    assert expiring.card.state == "expiring"
+    near_expiry = _get(instance, name, evaluation_time=card.expires_at - timedelta(days=1))
+    assert isinstance(near_expiry.card, GetMandateCard)
+    # MandateState is factual-only: active right up until expires_at (next owns expiry warnings).
+    assert near_expiry.card.state == "active"
     expired = _get(instance, name, evaluation_time=card.expires_at)
     assert isinstance(expired.card, GetMandateCard) and expired.card.state == "expired"
 

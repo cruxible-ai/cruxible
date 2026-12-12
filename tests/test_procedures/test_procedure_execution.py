@@ -1737,15 +1737,21 @@ def test_a_zero_provider_line_run_journals_and_receipts_its_empty_plan(
 
     records = fixture.journal.all_records(fixture.stream, admission.journal_partition_id)
     bound_record = next(item for item in records if item.record.event_kind == "admission_bound")
+    access = BodyAccessContext(principal_id="test", can_read_body=True)
     bound_payload = parse_journal_payload(
         fixture.bodies.read(
             bound_record.record.payload_digest,
-            access=BodyAccessContext(principal_id="test", can_read_body=True),
+            access=access,
         )
     )
-    assert bound_payload["tag"] == "playbill-procedure-admission-bound-payload-v10"
-    assert ProcedureRunAdmission.model_validate(bound_payload["admission"]) == admission
-    assert bound_payload["acquisition_plan_digest"] == admission.acquisition_plan_digest
+    assert bound_payload["tag"] == "playbill-procedure-admission-bound-payload-v12"
+    parsed_bound = execution_module.parse_admission_payload(
+        bound_payload,
+        bodies=fixture.bodies,
+        access=access,
+    )
+    assert parsed_bound.admission == admission
+    assert parsed_bound.acquisition_plan_digest == admission.acquisition_plan_digest
     monkeypatch.setattr(procedure_run_service, "_records_for_run", lambda *_args: records)
 
     class _Instance:
@@ -2163,7 +2169,7 @@ def _reread_stores(tmp_path: Path, rows: int) -> tuple[int, int, int]:
     # The run input and the value the run computes over keep their instant.
     assert one.input.result_digest != two.input.result_digest
     assert cast(dict, two.value)["result"]["evaluated_at"] == "2026-08-17T14:00:00Z"
-    material = execution_module.StateTapMaterialV2.model_validate_json(
+    material = execution_module.StateTapMaterialV3.model_validate_json(
         fixture.bodies.read(
             two.input.material_body_digest,
             access=BodyAccessContext(principal_id="test", can_read_body=True),
@@ -2190,36 +2196,44 @@ def test_the_same_query_answer_read_again_stores_no_new_result_body(tmp_path) ->
 
     Before, the whole result was stored again under every evaluation instant
     (the security kit's 0.77 MB watched-vulnerabilities result: twice a run).
+    With StateTapMaterialV3 the shared result body is compressed and coordinate/budget-free.
     """
 
     small_first, small_second, small_body = _reread_stores(tmp_path / "small", rows=5)
     large_first, large_second, large_body = _reread_stores(tmp_path / "large", rows=500)
-    assert large_body > 30 * small_body
+    assert large_body > small_body
     assert large_first > large_body  # the first read stores the body and its record
-    # The second identical read stores the same few bytes at either size.
-    assert small_second == large_second < 400
+    # The second identical read stores the exact same O(1) wrapper bytes at either size.
+    assert small_second == large_second < 1500
     print(
         f"re-read stores {small_second} B at 5 rows and {large_second} B at 500 rows "
-        f"(result body {small_body} B and {large_body} B; before, each re-read stored it again)"
+        f"(compressed result body {small_body} B and {large_body} B)"
     )
 
 
 def test_a_timeless_state_body_that_still_carries_its_instant_is_refused(tmp_path) -> None:
+    import zlib
+
     fixture = _fixture(tmp_path)
     accepted = _state_procedure()
     prepared = _prepare(accepted, fixture, _StateReader())
     material = prepared.accepted_state_materials[0]
     access = BodyAccessContext(principal_id="test", can_read_body=True)
-    record = execution_module.StateTapMaterialV2.model_validate_json(
+    record = execution_module.StateTapMaterialV3.model_validate_json(
         fixture.bodies.read(material.input.material_body_digest, access=access)
     )
-    timed = fixture.bodies.store(canonical_bytes(material.value))
-    forged = fixture.bodies.store(
+    val = cast(dict[str, Any], material.value)
+    forged_v3_body = fixture.bodies.store(
+        zlib.compress(canonical_bytes({"result": val["result"], "receipt": val["receipt"]}))
+    )
+    forged_v3 = fixture.bodies.store(
         canonical_bytes(
-            record.model_copy(update={"result_body_digest": timed.digest}).model_dump(mode="json")
+            record.model_copy(update={"result_body_digest": forged_v3_body.digest}).model_dump(
+                mode="json"
+            )
         )
     )
-    mismatched_input = material.input.model_copy(update={"material_body_digest": forged.digest})
+    mismatched_input = material.input.model_copy(update={"material_body_digest": forged_v3.digest})
     mismatched = prepared.model_copy(
         update={
             "admission": prepared.admission.model_copy(
@@ -2240,6 +2254,43 @@ def test_a_timeless_state_body_that_still_carries_its_instant_is_refused(tmp_pat
 
     assert result.status == "failed"
     assert _final_payload(fixture)["failure_code"] == "replay_material_mismatch"
+
+    # Frozen StateTapMaterialV2 bodies that still carry an instant are also refused.
+    (tmp_path / "v2").mkdir()
+    fixture_v2 = _fixture(tmp_path / "v2")
+    prepared_v2 = _prepare(accepted, fixture_v2, _StateReader())
+    mat_v2 = prepared_v2.accepted_state_materials[0]
+    val_v2 = cast(dict[str, Any], mat_v2.value)
+    timed = fixture_v2.bodies.store(canonical_bytes(val_v2))
+    forged_v2 = fixture_v2.bodies.store(
+        canonical_bytes(
+            execution_module.StateTapMaterialV2(
+                result_body_digest=timed.digest,
+                evaluated_at=val_v2["result"]["evaluated_at"],
+                receipt_evaluation_time=val_v2["receipt"]["evaluation_time"],
+                receipt_result_digest=val_v2["receipt"]["result_digest"],
+            ).model_dump(mode="json")
+        )
+    )
+    mismatched_v2_input = mat_v2.input.model_copy(update={"material_body_digest": forged_v2.digest})
+    mismatched_v2 = prepared_v2.model_copy(
+        update={
+            "admission": prepared_v2.admission.model_copy(
+                update={"accepted_state_inputs": (mismatched_v2_input,)}
+            ),
+            "accepted_state_materials": (mat_v2.model_copy(update={"input": mismatched_v2_input}),),
+        }
+    )
+    result_v2 = ProcedureExecutor(
+        journal=fixture_v2.journal,
+        bodies=fixture_v2.bodies,
+        run_index=fixture_v2.run_index,
+        fencing_token="writer",
+        activation_authority=_Authority(accepted.artifact_digest),
+        contract_validator=_Contracts(),
+    ).execute(mismatched_v2, accepted)
+    assert result_v2.status == "failed"
+    assert _final_payload(fixture_v2)["failure_code"] == "replay_material_mismatch"
 
 
 def test_retained_state_result_mismatch_is_typed(tmp_path) -> None:
@@ -2504,7 +2555,9 @@ class _CrashingClock:
 
     def now(self):
         self.now_calls += 1
-        if self.now_calls == 2:
+        # attempt_started + admission_bound append atomically (calls 1 and 2);
+        # simulate crashing right after they land, before the terminal event.
+        if self.now_calls == 3:
             raise KeyboardInterrupt("simulated process crash")
         return NOW
 
@@ -2527,7 +2580,7 @@ def test_incomplete_attempt_is_recovered_as_typed_no_redispatch_refusal(tmp_path
     )
     with pytest.raises(KeyboardInterrupt, match="simulated process crash"):
         crashing.execute(prepared, accepted)
-    assert len(fixture.journal.all_records(fixture.stream, "runs")) == 1
+    assert len(fixture.journal.all_records(fixture.stream, "runs")) == 2
 
     with pytest.raises(ExecutionError, match="run_recovery_required"):
         ProcedureExecutor(

@@ -28,7 +28,7 @@ from cruxible_client.contracts.provider_execution import (
 )
 from cruxible_client.contracts.provider_operations import LineSecretRef
 from cruxible_client.contracts.provider_registration import DeclaredOperation
-from cruxible_client.contracts.providers import AcceptedProvider
+from cruxible_client.contracts.providers import AcceptedProvider, Provider
 from cruxible_core.providers.builtin_runtime import (
     BuiltinDispatchingInvoker,
     builtin_provider_binding,
@@ -42,6 +42,7 @@ from cruxible_core.providers.provider_local_runtime import (
     ProviderLocalRuntimeInvoker,
     ProviderSecretResolverRegistry,
     verification_format_upgrade,
+    verify_provider_installation,
 )
 from cruxible_core.providers.provider_process_leases import (
     DEFAULT_PROVIDER_DESCENDANT_TRACKER_JOIN_TIMEOUT_SECONDS,
@@ -895,7 +896,9 @@ class ProviderRuntimeOperator:
                 "provider_process_lease_invalid", "Provider runtime config is malformed"
             ) from exc
 
-    def register_deployment(self, deployment: ProviderDeploymentConfigV1) -> None:
+    def register_deployment(
+        self, deployment: ProviderDeploymentConfigV1, *, provider: Provider | None = None
+    ) -> None:
         """Publish prepared custody without replacing any older admitted deployment."""
         refuse_write_while_previewing("provider runtime configuration")
         path = self.state_root / PROVIDER_RUNTIME_CONFIG_PATH
@@ -913,6 +916,30 @@ class ProviderRuntimeOperator:
                         prior.installation_verification, deployment.installation_verification
                     )
                 )
+                if prior is not None and prior != deployment and not upgrade:
+                    # Rebuilding after eviction changes generated activation scripts
+                    # and installer metadata. Require a fresh inventory proof and
+                    # identical custody, runtime, entrypoints and build pins.
+                    before = prior.installation_verification
+                    after = deployment.installation_verification
+                    if provider is not None and before is not None and after is not None:
+                        refreshed = before.model_copy(
+                            update={
+                                "environment_manifest_digest": after.environment_manifest_digest
+                            }
+                        )
+                        if (
+                            prior.model_copy(update={"installation_verification": refreshed})
+                            == deployment
+                        ):
+                            proof = verify_provider_installation(
+                                provider,
+                                self._deployment(deployment),
+                                shared_runtime_dir=self.state_root
+                                / "provider-environments"
+                                / "runtimes",
+                            )
+                            upgrade = proof == after
                 if prior is not None and prior != deployment and not upgrade:
                     raise ProviderLocalRuntimeRefused(
                         "environment_divergence",

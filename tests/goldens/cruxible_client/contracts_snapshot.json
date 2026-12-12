@@ -11261,7 +11261,7 @@
           },
           "MandateScopeAuthoring": {
             "additionalProperties": false,
-            "description": "One ClaimType a settle grant covers, named by predicate; lowering pins its digest.\n\n``changes`` lists, per change kind, the evidence bases that settle\n(``{create: {basis: [extracted]}, retire: {basis: [absence]}}``); ``value``\nlimits an enum or bool ClaimType's moves (``{from: [...], to: [...]}``).",
+            "description": "One ClaimType a settle grant covers, named by predicate; lowering pins its digest.\n\n``changes`` lists, per change kind, the evidence bases that settle\n(``{create: {basis: [extracted]}, retire: {basis: [absence]}}``); ``value``\nlimits an enum or bool ClaimType's moves (``{from: [...], to: [...]}``).\nAccepts ``binds`` as an alias for ``binding_subject_role`` and strips an\noptional ``ClaimType:`` prefix on ``claim_type`` so read-card ``MandateScope``\nentries round-trip cleanly into authoring payloads.",
             "properties": {
               "binding_subject_role": {
                 "default": "subject",
@@ -13717,6 +13717,11 @@
               "binding": {
                 "title": "Binding",
                 "type": "string"
+              },
+              "live_subjects_only": {
+                "default": false,
+                "title": "Live Subjects Only",
+                "type": "boolean"
               },
               "subject_id": {
                 "anyOf": [
@@ -34877,6 +34882,12 @@
                 "title": "Run Id",
                 "type": "string"
               },
+              "source_capture_count": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Source Capture Count",
+                "type": "integer"
+              },
               "source_capture_digests": {
                 "default": [],
                 "items": {
@@ -34884,6 +34895,11 @@
                 },
                 "title": "Source Capture Digests",
                 "type": "array"
+              },
+              "source_captures_truncated": {
+                "default": false,
+                "title": "Source Captures Truncated",
+                "type": "boolean"
               },
               "tag": {
                 "const": "cruxible-inbox-sighting-v1",
@@ -35387,6 +35403,12 @@
                 "title": "Run Id",
                 "type": "string"
               },
+              "source_capture_count": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Source Capture Count",
+                "type": "integer"
+              },
               "source_capture_digests": {
                 "default": [],
                 "items": {
@@ -35394,6 +35416,11 @@
                 },
                 "title": "Source Capture Digests",
                 "type": "array"
+              },
+              "source_captures_truncated": {
+                "default": false,
+                "title": "Source Captures Truncated",
+                "type": "boolean"
               },
               "tag": {
                 "const": "cruxible-inbox-sighting-v1",
@@ -35877,6 +35904,12 @@
                 "title": "Run Id",
                 "type": "string"
               },
+              "source_capture_count": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Source Capture Count",
+                "type": "integer"
+              },
               "source_capture_digests": {
                 "default": [],
                 "items": {
@@ -35884,6 +35917,11 @@
                 },
                 "title": "Source Capture Digests",
                 "type": "array"
+              },
+              "source_captures_truncated": {
+                "default": false,
+                "title": "Source Captures Truncated",
+                "type": "boolean"
               },
               "tag": {
                 "const": "cruxible-inbox-sighting-v1",
@@ -36975,6 +37013,12 @@
                 "title": "Run Id",
                 "type": "string"
               },
+              "source_capture_count": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Source Capture Count",
+                "type": "integer"
+              },
               "source_capture_digests": {
                 "default": [],
                 "items": {
@@ -36982,6 +37026,11 @@
                 },
                 "title": "Source Capture Digests",
                 "type": "array"
+              },
+              "source_captures_truncated": {
+                "default": false,
+                "title": "Source Captures Truncated",
+                "type": "boolean"
               },
               "tag": {
                 "const": "cruxible-inbox-sighting-v1",
@@ -37607,6 +37656,12 @@
                 "title": "Run Id",
                 "type": "string"
               },
+              "source_capture_count": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Source Capture Count",
+                "type": "integer"
+              },
               "source_capture_digests": {
                 "default": [],
                 "items": {
@@ -37614,6 +37669,11 @@
                 },
                 "title": "Source Capture Digests",
                 "type": "array"
+              },
+              "source_captures_truncated": {
+                "default": false,
+                "title": "Source Captures Truncated",
+                "type": "boolean"
               },
               "tag": {
                 "const": "cruxible-inbox-sighting-v1",
@@ -38192,6 +38252,20 @@
             "type": "string"
           }
         },
+        "source_capture_count": {
+          "default": 0,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "source_capture_count",
+          "required": false,
+          "schema": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Source Capture Count",
+            "type": "integer"
+          }
+        },
         "source_capture_digests": {
           "default": [],
           "default_json_serializable": true,
@@ -38206,6 +38280,19 @@
             },
             "title": "Source Capture Digests",
             "type": "array"
+          }
+        },
+        "source_captures_truncated": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "source_captures_truncated",
+          "required": false,
+          "schema": {
+            "default": false,
+            "title": "Source Captures Truncated",
+            "type": "boolean"
           }
         },
         "tag": {
@@ -38236,6 +38323,12 @@
             "title": "Run Id",
             "type": "string"
           },
+          "source_capture_count": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Source Capture Count",
+            "type": "integer"
+          },
           "source_capture_digests": {
             "default": [],
             "items": {
@@ -38243,6 +38336,11 @@
             },
             "title": "Source Capture Digests",
             "type": "array"
+          },
+          "source_captures_truncated": {
+            "default": false,
+            "title": "Source Captures Truncated",
+            "type": "boolean"
           },
           "tag": {
             "const": "cruxible-inbox-sighting-v1",
@@ -51486,10 +51584,32 @@
                 "title": "Scope",
                 "type": "array"
               },
+              "scope_count": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Scope Count",
+                "type": "integer"
+              },
+              "scope_defaults": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Scope Defaults"
+              },
+              "scope_truncated": {
+                "default": false,
+                "title": "Scope Truncated",
+                "type": "boolean"
+              },
               "state": {
                 "enum": [
                   "active",
-                  "expiring",
                   "expired",
                   "not_yet_valid",
                   "suspended",
@@ -69845,6 +69965,40 @@
             "type": "array"
           }
         },
+        "outcomes_by_kind": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "outcomes_by_kind",
+          "required": false,
+          "schema": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Outcomes By Kind",
+            "type": "object"
+          }
+        },
+        "outcomes_count": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "outcomes_count",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Outcomes Count"
+          }
+        },
         "pending_inputs": {
           "has_default": false,
           "has_default_factory": false,
@@ -69932,6 +70086,19 @@
           "schema": {
             "default": null,
             "title": "Result"
+          }
+        },
+        "result_truncated": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "result_truncated",
+          "required": false,
+          "schema": {
+            "default": false,
+            "title": "Result Truncated",
+            "type": "boolean"
           }
         },
         "run_id": {
@@ -70097,6 +70264,19 @@
               "$ref": "#/$defs/ProcedureTerminalEgress"
             },
             "title": "Terminal Egress",
+            "type": "array"
+          }
+        },
+        "terminal_egress_summary": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "terminal_egress_summary",
+          "required": false,
+          "schema": {
+            "items": {
+              "$ref": "#/$defs/GetRunTerminalSummary"
+            },
+            "title": "Terminal Egress Summary",
             "type": "array"
           }
         },
@@ -71410,6 +71590,123 @@
               "sequence"
             ],
             "title": "GetRunNode",
+            "type": "object"
+          },
+          "GetRunTerminalSummary": {
+            "additionalProperties": false,
+            "description": "Compact summary of one terminal node's egress; ``detail=\"proof\"`` holds full children.",
+            "properties": {
+              "accepted_git_oid": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Accepted Git Oid"
+              },
+              "children_count": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Children Count",
+                "type": "integer"
+              },
+              "claims_diagnostics_count": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Claims Diagnostics Count",
+                "type": "integer"
+              },
+              "claims_diagnostics_truncated": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Claims Diagnostics Truncated",
+                "type": "integer"
+              },
+              "claims_same_count": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Claims Same Count",
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "claims",
+                  "emit_capture",
+                  "post_inbox"
+                ],
+                "title": "Kind",
+                "type": "string"
+              },
+              "node_id": {
+                "title": "Node Id",
+                "type": "string"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Proposal Id"
+              },
+              "refusal_code": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Refusal Code"
+              },
+              "required_authority": {
+                "title": "Required Authority",
+                "type": "string"
+              },
+              "settle_outcome": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "settled",
+                      "proposed"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Settle Outcome"
+              },
+              "target_paths_count": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Target Paths Count",
+                "type": "integer"
+              },
+              "verdict": {
+                "title": "Verdict",
+                "type": "string"
+              }
+            },
+            "required": [
+              "node_id",
+              "kind",
+              "verdict",
+              "required_authority"
+            ],
+            "title": "GetRunTerminalSummary",
             "type": "object"
           },
           "GuardOperand": {
@@ -73945,6 +74242,29 @@
                 "title": "Occurrence Path",
                 "type": "string"
               },
+              "source_read_manifest": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SourceReadManifest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "source_read_manifest_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Read Manifest Digest"
+              },
               "source_read_receipt": {
                 "anyOf": [
                   {
@@ -74790,6 +75110,96 @@
             "title": "SettleScopeGap",
             "type": "object"
           },
+          "SourceReadManifest": {
+            "additionalProperties": false,
+            "description": "Daemon receipt independently attesting one batched authorized glob read.",
+            "properties": {
+              "admission_binding_digest": {
+                "title": "Admission Binding Digest",
+                "type": "string"
+              },
+              "derived_request_digest": {
+                "title": "Derived Request Digest",
+                "type": "string"
+              },
+              "entries_digest": {
+                "title": "Entries Digest",
+                "type": "string"
+              },
+              "entry_count": {
+                "minimum": 0,
+                "title": "Entry Count",
+                "type": "integer"
+              },
+              "glob": {
+                "title": "Glob",
+                "type": "string"
+              },
+              "logical_source": {
+                "title": "Logical Source",
+                "type": "string"
+              },
+              "occurrence_path": {
+                "title": "Occurrence Path",
+                "type": "string"
+              },
+              "policy_coordinate": {
+                "$ref": "#/$defs/AcceptedCoordinate"
+              },
+              "provider_input_digest": {
+                "title": "Provider Input Digest",
+                "type": "string"
+              },
+              "read_at": {
+                "description": "Reads EVALUATION INSTANT.",
+                "format": "date-time",
+                "title": "Read At",
+                "type": "string"
+              },
+              "resolved_max_bytes": {
+                "minimum": 1,
+                "title": "Resolved Max Bytes",
+                "type": "integer"
+              },
+              "run_id": {
+                "title": "Run Id",
+                "type": "string"
+              },
+              "tag": {
+                "const": "playbill-source-read-manifest-v1",
+                "default": "playbill-source-read-manifest-v1",
+                "title": "Tag",
+                "type": "string"
+              },
+              "total_bytes": {
+                "minimum": 0,
+                "title": "Total Bytes",
+                "type": "integer"
+              },
+              "workspace_binding_digest": {
+                "title": "Workspace Binding Digest",
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id",
+              "admission_binding_digest",
+              "occurrence_path",
+              "logical_source",
+              "workspace_binding_digest",
+              "glob",
+              "entries_digest",
+              "entry_count",
+              "total_bytes",
+              "policy_coordinate",
+              "resolved_max_bytes",
+              "derived_request_digest",
+              "provider_input_digest",
+              "read_at"
+            ],
+            "title": "SourceReadManifest",
+            "type": "object"
+          },
           "SourceReadReceipt": {
             "additionalProperties": false,
             "description": "Daemon receipt independently attesting one bounded authorized file read.",
@@ -75109,6 +75519,26 @@
             "title": "Outcomes",
             "type": "array"
           },
+          "outcomes_by_kind": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Outcomes By Kind",
+            "type": "object"
+          },
+          "outcomes_count": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Outcomes Count"
+          },
           "pending_inputs": {
             "items": {
               "type": "string"
@@ -75155,6 +75585,11 @@
           "result": {
             "default": null,
             "title": "Result"
+          },
+          "result_truncated": {
+            "default": false,
+            "title": "Result Truncated",
+            "type": "boolean"
           },
           "run_id": {
             "anyOf": [
@@ -75264,6 +75699,13 @@
               "$ref": "#/$defs/ProcedureTerminalEgress"
             },
             "title": "Terminal Egress",
+            "type": "array"
+          },
+          "terminal_egress_summary": {
+            "items": {
+              "$ref": "#/$defs/GetRunTerminalSummary"
+            },
+            "title": "Terminal Egress Summary",
             "type": "array"
           },
           "trigger_binding": {
@@ -75431,6 +75873,45 @@
             "type": "string"
           }
         },
+        "source_read_manifest": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "source_read_manifest",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SourceReadManifest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "source_read_manifest_digest": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "source_read_manifest_digest",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Read Manifest Digest"
+          }
+        },
         "source_read_receipt": {
           "default": null,
           "default_json_serializable": true,
@@ -75521,6 +76002,96 @@
               "compiler_digest"
             ],
             "title": "AcceptedCoordinate",
+            "type": "object"
+          },
+          "SourceReadManifest": {
+            "additionalProperties": false,
+            "description": "Daemon receipt independently attesting one batched authorized glob read.",
+            "properties": {
+              "admission_binding_digest": {
+                "title": "Admission Binding Digest",
+                "type": "string"
+              },
+              "derived_request_digest": {
+                "title": "Derived Request Digest",
+                "type": "string"
+              },
+              "entries_digest": {
+                "title": "Entries Digest",
+                "type": "string"
+              },
+              "entry_count": {
+                "minimum": 0,
+                "title": "Entry Count",
+                "type": "integer"
+              },
+              "glob": {
+                "title": "Glob",
+                "type": "string"
+              },
+              "logical_source": {
+                "title": "Logical Source",
+                "type": "string"
+              },
+              "occurrence_path": {
+                "title": "Occurrence Path",
+                "type": "string"
+              },
+              "policy_coordinate": {
+                "$ref": "#/$defs/AcceptedCoordinate"
+              },
+              "provider_input_digest": {
+                "title": "Provider Input Digest",
+                "type": "string"
+              },
+              "read_at": {
+                "description": "Reads EVALUATION INSTANT.",
+                "format": "date-time",
+                "title": "Read At",
+                "type": "string"
+              },
+              "resolved_max_bytes": {
+                "minimum": 1,
+                "title": "Resolved Max Bytes",
+                "type": "integer"
+              },
+              "run_id": {
+                "title": "Run Id",
+                "type": "string"
+              },
+              "tag": {
+                "const": "playbill-source-read-manifest-v1",
+                "default": "playbill-source-read-manifest-v1",
+                "title": "Tag",
+                "type": "string"
+              },
+              "total_bytes": {
+                "minimum": 0,
+                "title": "Total Bytes",
+                "type": "integer"
+              },
+              "workspace_binding_digest": {
+                "title": "Workspace Binding Digest",
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id",
+              "admission_binding_digest",
+              "occurrence_path",
+              "logical_source",
+              "workspace_binding_digest",
+              "glob",
+              "entries_digest",
+              "entry_count",
+              "total_bytes",
+              "policy_coordinate",
+              "resolved_max_bytes",
+              "derived_request_digest",
+              "provider_input_digest",
+              "read_at"
+            ],
+            "title": "SourceReadManifest",
             "type": "object"
           },
           "SourceReadReceipt": {
@@ -75688,6 +76259,29 @@
           "occurrence_path": {
             "title": "Occurrence Path",
             "type": "string"
+          },
+          "source_read_manifest": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SourceReadManifest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "source_read_manifest_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Read Manifest Digest"
           },
           "source_read_receipt": {
             "anyOf": [
@@ -99218,6 +99812,11 @@
               "binding": {
                 "title": "Binding",
                 "type": "string"
+              },
+              "live_subjects_only": {
+                "default": false,
+                "title": "Live Subjects Only",
+                "type": "boolean"
               },
               "subject_id": {
                 "anyOf": [

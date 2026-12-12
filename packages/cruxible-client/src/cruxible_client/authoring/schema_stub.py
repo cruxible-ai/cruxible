@@ -35,6 +35,7 @@ from cruxible_client.contracts.shapes import (
 )
 from cruxible_client.contracts.workspace_layout import (
     SCHEMA_PATH,
+    SCHEMA_TYPES_PATH,
     ensure_workspace_directory,
 )
 
@@ -45,6 +46,17 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 SCHEMA_HEADER_TAG = "cruxible-schema-v1"
 _DIGEST_PREFIX = "# Vocabulary digest: "
+
+
+class RenderedSchemaStub(str):
+    """``schema.py`` text carrying optional companion ``schema_types.py`` text."""
+
+    types_text: str | None
+
+    def __new__(cls, text: str, *, types_text: str | None = None) -> RenderedSchemaStub:
+        obj = super().__new__(cls, text)
+        obj.types_text = types_text
+        return obj
 
 
 def _leaf_class_name(kind: str) -> str:
@@ -248,8 +260,15 @@ def render_schema_stub(
     *,
     subject_kinds: Iterable[OrientSubjectKind] = (),
     coordinate: AcceptedCoordinate | None = None,
-) -> str:
-    """Render accepted ClaimTypes and SubjectKinds as a compact ``schema.py`` module."""
+    split_typed_dicts: bool = True,
+) -> RenderedSchemaStub:
+    """Render accepted ClaimTypes and SubjectKinds as a compact ``schema.py`` module.
+
+    When ``split_typed_dicts=True`` (default), companion ``*Patch`` and ``*Row``
+    TypedDicts are placed in ``types_text`` (written to ``.cruxible/schema_types.py``)
+    and re-exported by ``schema.py``, cutting ``schema.py`` by ~65% while preserving
+    ``from schema import ModelPatch, ModelRow`` under runtime and pyright.
+    """
     del coordinate  # Vocabulary stub depends strictly on vocabulary, not head OID.
 
     parsed_types: list[ClaimType] = []
@@ -331,6 +350,8 @@ def render_schema_stub(
             enum_alias_lines.append(f"{alias} = Literal[{literal_text}]")
 
     body_blocks: list[str] = []
+    types_blocks: list[str] = []
+    exported_typed_dicts: list[str] = []
     if enum_alias_lines:
         body_blocks.append("\n".join(enum_alias_lines))
 
@@ -389,6 +410,8 @@ def render_schema_stub(
             implicit_evidence = "captured" if set(ct.permitted_roles) == {"observation"} else "self"
             if ct.evidence_requirement != implicit_evidence:
                 field_kwargs.append(f"evidence={json.dumps(ct.evidence_requirement)}")
+            if ct.revision_evidence != "replace":
+                field_kwargs.append(f"revision_evidence={json.dumps(ct.revision_evidence)}")
             shaped_contracts = sorted(
                 {
                     public_name(item.target.name)
@@ -469,28 +492,39 @@ def render_schema_stub(
 
         body_blocks.append("\n".join(cls_lines))
         if patch_lines:
-            imports.add("TypedDict")
-            body_blocks[-1] += f"\n\nclass {cls_name}Patch(TypedDict, total=False):\n" + "\n".join(
-                patch_lines
-            )
+            patch_name = f"{cls_name}Patch"
+            patch_block = f"class {patch_name}(TypedDict, total=False):\n" + "\n".join(patch_lines)
+            if split_typed_dicts:
+                types_blocks.append(patch_block)
+                exported_typed_dicts.append(patch_name)
+            else:
+                imports.add("TypedDict")
+                body_blocks[-1] += "\n\n" + patch_block
         if kind_rules.get(kind) != "minted" and row_value_lines:
             if implicit_id_key:
                 row_key_lines = [f"    id: {implicit_id_wire_type}", *row_key_lines]
             elif not row_key_lines and not kind_meta.get(kind):
                 row_key_lines = ["    id: str"]
             row_lines = [*row_key_lines, *row_value_lines]
-            imports.add("TypedDict")
-            body_blocks[-1] += f"\n\nclass {cls_name}Row(TypedDict):\n" + "\n".join(row_lines)
+            row_name = f"{cls_name}Row"
+            row_block = f"class {row_name}(TypedDict):\n" + "\n".join(row_lines)
+            if split_typed_dicts:
+                types_blocks.append(row_block)
+                exported_typed_dicts.append(row_name)
+            else:
+                imports.add("TypedDict")
+                body_blocks[-1] += "\n\n" + row_block
 
     import_lines = ["from __future__ import annotations", ""]
     dt_names = sorted(name for name in ("date", "datetime") if name in imports)
     if dt_names:
         import_lines.append(f"from datetime import {', '.join(dt_names)}")
-    typing_names = sorted(
-        name
-        for name in ("Annotated", "Any", "ClassVar", "Literal", "Required", "TypedDict")
-        if name in imports
+    schema_typing_candidates = (
+        ("Annotated", "Any", "ClassVar", "Literal")
+        if split_typed_dicts
+        else ("Annotated", "Any", "ClassVar", "Literal", "Required", "TypedDict")
     )
+    typing_names = sorted(name for name in schema_typing_candidates if name in imports)
     if typing_names:
         import_lines.append(f"from typing import {', '.join(typing_names)}")
     cx_names = sorted({"Subject", *(name for name in ("Field", "Ref") if name in imports)})
@@ -498,18 +532,65 @@ def render_schema_stub(
         import_lines.append("")
     import_lines.append(f"from cruxible_client import {', '.join(cx_names)}")
 
+    types_text: str | None = None
+    if split_typed_dicts and types_blocks:
+        t_imports: list[str] = ["from __future__ import annotations", ""]
+        t_typing = sorted(
+            {
+                "TYPE_CHECKING",
+                "TypedDict",
+                *(name for name in ("Any", "Literal", "Required") if name in imports),
+            }
+        )
+        t_imports.append(f"from typing import {', '.join(t_typing)}")
+        schema_symbols = sorted(
+            {*class_names.values(), *enum_aliases.values()},
+            key=lambda s: s.encode("utf-8"),
+        )
+        type_checking_lines: list[str] = []
+        if dt_names:
+            type_checking_lines.append(f"    from datetime import {', '.join(dt_names)}")
+        if "Ref" in imports:
+            type_checking_lines.append("    from cruxible_client import Ref")
+        if schema_symbols:
+            type_checking_lines.append(f"    from schema import {', '.join(schema_symbols)}")
+        if type_checking_lines:
+            t_imports.extend(["", "if TYPE_CHECKING:", *type_checking_lines])
+        all_list = ", ".join(json.dumps(name) for name in exported_typed_dicts)
+        types_body = (
+            "\n".join(t_imports)
+            + "\n\n\n"
+            + "\n\n\n".join(types_blocks)
+            + f"\n\n\n__all__ = [{all_list}]\n"
+        )
+        types_text = (
+            f"# {SCHEMA_HEADER_TAG}: companion TypedDicts (*Patch, *Row) for {SCHEMA_PATH}.\n"
+            + types_body
+        )
+
     body = "\n".join(import_lines)
     if body_blocks:
         body += "\n\n\n" + "\n\n\n".join(body_blocks)
+    if types_text is not None:
+        body += (
+            "\n\n\ntry:\n"
+            "    from schema_types import *  # noqa: F403\n"
+            "except ImportError:\n"
+            "    pass"
+        )
     body += "\n"
 
-    digest = "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
+    hasher = hashlib.sha256(body.encode("utf-8"))
+    if types_text is not None:
+        hasher.update(b"\0")
+        hasher.update(types_text.encode("utf-8"))
+    digest = "sha256:" + hasher.hexdigest()
     header = "\n".join(
         (
             f"# {SCHEMA_HEADER_TAG}: generated by `cruxible stub` "
             f"(floor keeps {SCHEMA_PATH} current).",
             f"{_DIGEST_PREFIX}{digest}",
-            "# Plain typed Subject classes. Type-check with `cruxible python --check script.py`.",
+            "# Plain typed Subject classes (*Patch/*Row TypedDicts in schema_types.py).",
             '"""Quickstart: `with Cruxible.connect() as cx:` / `with cx.tx(because="...") as tx:`.',
             "Verbs: `tx.put(rec, cite=...)`, `tx.update(Model, id, **fields)`, `tx.rebind(...)`,",
             '`tx.repin(all_stale=True)`, `tx.retire(Model, id, reason="superseded")`.',
@@ -517,7 +598,7 @@ def render_schema_stub(
             '"""',
         )
     )
-    return header + "\n" + body
+    return RenderedSchemaStub(header + "\n" + body, types_text=types_text)
 
 
 def schema_vocabulary_digest(rendered: str) -> str | None:
@@ -593,21 +674,28 @@ def render_schema_stub_for(
     instance_id: str,
     *,
     workspace: str | Path | None = None,
-) -> str:
-    """Render ``schema.py`` for one instance's accepted vocabulary over an open client."""
+) -> RenderedSchemaStub:
+    """Render ``schema.py`` (and companion ``schema_types.py``) over an open client."""
     del workspace
     envelopes, subject_kinds = _fetch_vocabulary(client, instance_id)
     return render_schema_stub(envelopes, subject_kinds=subject_kinds)
 
 
 def write_schema_stub(workspace: Path, rendered: str) -> bool:
-    """Write ``rendered`` atomically to ``.cruxible/schema.py``; return False if unchanged."""
+    """Write ``rendered`` atomically to ``.cruxible/schema.py`` (and ``schema_types.py``)."""
     root = ensure_workspace_directory(Path(workspace).expanduser().resolve())
-    return write_workspace_file(root, SCHEMA_PATH, rendered.encode("utf-8"))
+    changed = write_workspace_file(root, SCHEMA_PATH, rendered.encode("utf-8"))
+    types_text = getattr(rendered, "types_text", None)
+    if isinstance(types_text, str):
+        changed = (
+            write_workspace_file(root, SCHEMA_TYPES_PATH, types_text.encode("utf-8")) or changed
+        )
+    return changed
 
 
 __all__ = [
     "SCHEMA_HEADER_TAG",
+    "RenderedSchemaStub",
     "render_schema_stub",
     "render_schema_stub_for",
     "schema_vocabulary_digest",
