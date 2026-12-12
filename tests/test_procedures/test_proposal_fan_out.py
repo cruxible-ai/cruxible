@@ -403,19 +403,40 @@ def test_a_400_item_terminal_keeps_every_reason_and_reads_one_in_constant_work(
 
     activate(instance, state)
     claim_id = by_index[123].rsplit("/", 1)[-1].removesuffix(".json")
+    import os
+    from collections import OrderedDict
+
+    from cruxible_core.proposals import proposal_evidence
+
+    # Start cold even if proposal review already populated the bundle cache.
+    monkeypatch.setattr(proposal_evidence, "_ITEM_REASON_BUNDLE_CACHE", OrderedDict())
     reads: list[str] = []
-    original = ProposalEvidenceStore.read_record_bytes
+    parsed: list[str] = []
+    original_open = os.open
+    original_parse = ProposalEvidenceStore._parse_bundled_item_reason
 
-    def counted(path: Path) -> bytes:
-        if "item-reasons" in path.parts:
+    def counted(path, *args, **kwargs):
+        if "item-reasons" in Path(path).parts:
             reads.append(str(path))
-        return original(path)
+        return original_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(ProposalEvidenceStore, "read_record_bytes", staticmethod(counted))
+    def parse_one(store, operation, key, raw):
+        parsed.append(key)
+        return original_parse(store, operation, key, raw)
+
+    monkeypatch.setattr(os, "open", counted)
+    monkeypatch.setattr(ProposalEvidenceStore, "_parse_bundled_item_reason", parse_one)
     why = service_playbill_get(
         instance, request=GetRequest(ref=claim_id, detail="why"), access=access
     )
     assert why.reason is not None and why.reason.reason == "Reason for item 123."
     assert why.reason.run == state.run_id and why.reason.terminal == "write"
-    # Reading one Claim's reason reads one record, whatever the batch size.
+    # One bundle read, one selected record validated. A warm lookup reuses
+    # the bundle and validates only the requested record again.
+    assert len(reads) == len(parsed) == 1
+    again = service_playbill_get(
+        instance, request=GetRequest(ref=claim_id, detail="why"), access=access
+    )
+    assert again.reason == why.reason
     assert len(reads) == 1
+    assert parsed == [parsed[0], parsed[0]]
