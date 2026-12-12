@@ -285,7 +285,7 @@ def test_a_provider_move_below_graph_write_proposes_and_does_not_activate(
         operation="cruxible.provider.move",
         describe="moving a provider",
     ) as mode:
-        status, proposal_id, approval, detail = _submit(
+        status, proposal_id, approval, detail, accepted = _submit(
             instance,
             mode,
             {DOCUMENT_PATH: render_document(_shell(body.digest))},
@@ -297,7 +297,9 @@ def test_a_provider_move_below_graph_write_proposes_and_does_not_activate(
     if may_activate:
         assert status == "accepted"
         assert instance.accepted_coordinate() != head
+        assert accepted is not None and accepted.git_oid == instance.accepted_coordinate().git_oid
     else:
+        assert accepted is None
         assert (status, approval) == ("proposed", False)
         assert detail is not None
         assert f"someone at graph_write activates proposal {proposal_id}" in detail
