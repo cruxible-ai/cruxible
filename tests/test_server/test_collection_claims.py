@@ -14,6 +14,7 @@ import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
+from cruxible_client.authoring.schema_stub import RenderedSchemaStub
 from cruxible_client.authoring.sdk import Cruxible
 from cruxible_client.contracts.errors import WriteRefusalError
 from cruxible_client.contracts.get_reads import GetSubjectCard
@@ -345,7 +346,9 @@ def test_schema_stub_emits_typed_collection_annotations_and_typechecks(
     """F2.1: generated schema.py types list<T> fields as collections and rejects scalars."""
 
     pb, _instance, _actor_caller, _workspace = env
-    stub = pb.stub()
+    rendered = pb.stub()
+    assert isinstance(rendered, RenderedSchemaStub) and rendered.types_text is not None
+    stub = rendered.types_text
     assert "tags: list[str]" in stub
     assert "scores: list[int]" in stub
     assert "stages: list[Literal[" in stub or "stages: list[" in stub
@@ -355,7 +358,8 @@ def test_schema_stub_emits_typed_collection_annotations_and_typechecks(
         return
     project = tmp_path / "typecheck"
     project.mkdir()
-    (project / "schema.py").write_text(stub, encoding="utf-8")
+    (project / "schema.py").write_text(rendered, encoding="utf-8")
+    (project / "schema_types.py").write_text(stub, encoding="utf-8")
     (project / "pyrightconfig.json").write_text(
         json.dumps(
             {
