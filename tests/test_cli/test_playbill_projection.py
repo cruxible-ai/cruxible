@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -88,7 +89,7 @@ def test_cli_repin_passes_explicit_backings_and_canonical_query_parameters(
     assert calls[0]["claims"] == ("CLM-existing",)
     assert calls[0]["queries"] == [("project.items", {"status": "ready"})]
     assert calls[0]["evaluation_time"] == datetime(2026, 8, 25, 12, tzinfo=UTC)
-    assert '"declared_generation": 4' in result.output
+    assert json.loads(result.stdout)["declared_generation"] == 4
 
 
 @pytest.mark.parametrize("parameters", ['{"status": "ready"}', "[]", '{"x":1.5}'])
