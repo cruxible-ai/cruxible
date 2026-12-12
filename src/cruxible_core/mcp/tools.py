@@ -484,7 +484,8 @@ ReadAt = Annotated[
     str | int | None,
     Field(
         description=(
-            "Accepted generation (1–11 digits) or Git OID prefix (12+ hex). Defaults to head."
+            "Accepted generation to read: git oid (12+ hex prefix) or generation number "
+            "(all digits, at most 11, is always a number); default: head."
         )
     ),
 ]
