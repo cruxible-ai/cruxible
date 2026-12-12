@@ -77,6 +77,7 @@ from cruxible_client.contracts.subject_kinds import parse_subject_kind
 from cruxible_client.contracts.subjects import parse_subject
 from cruxible_client.contracts.triggers import parse_trigger
 from cruxible_client.contracts.types import PrincipalRecord
+from cruxible_client.contracts.webauthn import WebAuthnCredentialBinding
 from cruxible_core.compiler.projection_artifacts import (
     ArtifactEnvelopeRow,
     ParsedProjectionTree,
@@ -548,9 +549,11 @@ def schema_sql() -> str:
             "CREATE VIEW artifact_lookup AS " + " UNION ALL ".join(branches),
             """CREATE TABLE principals (
             principal_id TEXT PRIMARY KEY NOT NULL, path TEXT NOT NULL UNIQUE REFERENCES members(path),
-            format_tag TEXT NOT NULL, algorithm TEXT NOT NULL CHECK(algorithm='ed25519-v1'),
+            format_tag TEXT NOT NULL,
+            algorithm TEXT NOT NULL CHECK(length(algorithm) BETWEEN 1 AND 64 AND algorithm NOT GLOB '*[^a-z0-9._+-]*'),
             public_key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL CHECK(kind IN ('ordinary','recovery','daemon')),
-            status TEXT NOT NULL CHECK(status IN ('active','revoked'))
+            status TEXT NOT NULL CHECK(status IN ('active','revoked')),
+            webauthn_json TEXT
         ) STRICT""",
             """CREATE TABLE pins (
             source_identity TEXT NOT NULL, edge_kind TEXT NOT NULL CHECK(edge_kind IN ('required_pin','consumed_claim_input')),
@@ -1234,6 +1237,11 @@ def insert_owners(
     for path, content in blobs.items():
         if path.startswith("principals/"):
             principal = PrincipalRecord.model_validate_json(content)
+            webauthn_json = (
+                None
+                if principal.webauthn is None
+                else canonical_bytes(principal.webauthn.model_dump(mode="json")).decode("utf-8")
+            )
             principals.append(
                 (
                     principal.principal_id,
@@ -1243,6 +1251,7 @@ def insert_owners(
                     principal.public_key,
                     principal.kind,
                     principal.status,
+                    webauthn_json,
                 )
             )
     insert_rows(connection, "principals", principals)
@@ -1328,20 +1337,27 @@ def insert_owners(
     )
 
 
+def _principal_from_row(row: tuple[Any, ...]) -> PrincipalRecord:
+    webauthn = None if row[6] is None else WebAuthnCredentialBinding.model_validate_json(row[6])
+    return PrincipalRecord(
+        principal_id=row[0],
+        tag=row[1],
+        algorithm=row[2],
+        public_key=row[3],
+        kind=row[4],
+        status=row[5],
+        webauthn=webauthn,
+    )
+
+
 def principal_registry(
     connection: sqlite3.Connection, semantic_root: str
 ) -> PrincipalRegistrySnapshot:
     principals = tuple(
-        PrincipalRecord(
-            principal_id=row[0],
-            tag=row[1],
-            algorithm=row[2],
-            public_key=row[3],
-            kind=row[4],
-            status=row[5],
-        )
+        _principal_from_row(row)
         for row in connection.execute(
-            "SELECT principal_id,format_tag,algorithm,public_key,kind,status FROM principals ORDER BY principal_id"
+            "SELECT principal_id,format_tag,algorithm,public_key,kind,status,webauthn_json "
+            "FROM principals ORDER BY principal_id"
         )
     )
     try:
@@ -1599,7 +1615,8 @@ class TypedStateReader:
 
     def principal(self, principal_id: str, *, active: bool = False) -> PrincipalRecord | None:
         row = self.connection.execute(
-            "SELECT principal_id,format_tag,algorithm,public_key,kind,status FROM principals WHERE principal_id=?",
+            "SELECT principal_id,format_tag,algorithm,public_key,kind,status,webauthn_json "
+            "FROM principals WHERE principal_id=?",
             (principal_id,),
         ).fetchone()
         if row is None:
@@ -1608,14 +1625,7 @@ class TypedStateReader:
                     f"principal is absent at {self.accepted.semantic_root}: {principal_id}"
                 )
             return None
-        result = PrincipalRecord(
-            principal_id=row[0],
-            tag=row[1],
-            algorithm=row[2],
-            public_key=row[3],
-            kind=row[4],
-            status=row[5],
-        )
+        result = _principal_from_row(row)
         if active and result.status != "active":
             raise PrincipalIntegrityError(
                 f"principal is not active at {self.accepted.semantic_root}: {principal_id}"
