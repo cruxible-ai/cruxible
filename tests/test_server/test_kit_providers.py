@@ -765,6 +765,17 @@ def test_open_signature_allows_coexisting_registered_builds_and_exact_lines(
         tree = _tree(consumer)
         assert len([p for p in tree if p.startswith("providers/kit-call/")]) == 2
         for package, delta in ((original_package, 1), (other_package, 2)):
+            if delta == 2:
+                # Accepting the kit superseded this unpinned build. Restore it
+                # from the exact wheels while the first Line pins its sibling.
+                _install(consumer, other)
+                from tests.test_server.test_provider_installation import _run_line
+
+                assert _run_line(consumer.instance_id, "acme.delta-1") == {"n": 3}
+                assert (
+                    _tree(consumer)[provider_path(package.build)]
+                    == tree[provider_path(package.build)]
+                )
             build_path = provider_path(package.build)
             held = parse_provider(tree[build_path], path=build_path)
             assert tuple(op.name for op in held.operations) == (INTERFACE,)

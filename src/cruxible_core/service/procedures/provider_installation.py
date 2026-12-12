@@ -949,7 +949,7 @@ def _refuse_unavailable_lane(operator: ProviderRuntimeOperator) -> None:
 
 
 def _register_deployment(
-    operator: ProviderRuntimeOperator, configured: ProviderDeploymentConfigV1
+    operator: ProviderRuntimeOperator, configured: ProviderDeploymentConfigV1, provider: Provider
 ) -> None:
     """Publish the deployment; an operator config that already names it otherwise refuses typed.
 
@@ -959,7 +959,7 @@ def _register_deployment(
     """
 
     try:
-        operator.register_deployment(configured)
+        operator.register_deployment(configured, provider=provider)
     except ProviderLocalRuntimeRefused as exc:
         if exc.code != "environment_divergence":
             raise
@@ -1041,7 +1041,7 @@ class BatchedProviderPreparations:
             with (item.prepared_path.parent / "installation.lock").open("a+b") as lock:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
                 try:
-                    _register_deployment(item.operator, item.configured)
+                    _register_deployment(item.operator, item.configured, item.provider)
                     if item.rewrite_prepared:
                         _write(
                             item.prepared_path,
@@ -1385,7 +1385,7 @@ def _install_locked(
                     **move.fields(),
                     detail=f"Nothing proposed; the move is blocked: {move.refused}",
                 )
-        _register_deployment(operator, configured)
+        _register_deployment(operator, configured, provider)
         if rewrite_prepared:
             _write(
                 prepared_path,
