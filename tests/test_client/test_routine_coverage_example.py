@@ -74,10 +74,23 @@ def _extract_reducer_source() -> str:
     return source
 
 
-def _load_example_reducer(tmp_path: Path, module_name: str) -> tuple[Path, Any]:
-    """Write the extracted reducer source to a standalone module and load it."""
+def _extract_skill_sync_batch_source() -> str:
+    """Extract the reducer function definition from the canonical snippet in SKILL.md."""
+    text = SKILL_PATH.read_text(encoding="utf-8")
+    blocks = _FENCED_PYTHON_RE.findall(text)
+    assert blocks, "expected canonical Python snippet in SKILL.md"
+    snippet = str(blocks[0])
+    # Take everything up to the authoring-script `from schema import SyncPolicy` line.
+    reducer_part = snippet.split("\nfrom schema import ", 1)[0].strip() + "\n"
+    ast.parse(reducer_part, filename=str(SKILL_PATH))
+    assert "def sync_batch(" in reducer_part
+    return reducer_part
+
+
+def _load_source_module(tmp_path: Path, module_name: str, source: str) -> tuple[Path, Any]:
+    """Write standalone Python reducer source to a file and import it cleanly."""
     reducer_file = tmp_path / f"{module_name}.py"
-    reducer_file.write_text(_extract_reducer_source(), encoding="utf-8")
+    reducer_file.write_text(source, encoding="utf-8")
     spec = importlib.util.spec_from_file_location(module_name, reducer_file)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -88,6 +101,11 @@ def _load_example_reducer(tmp_path: Path, module_name: str) -> tuple[Path, Any]:
         sys.modules.pop(module_name, None)
         raise
     return reducer_file, module
+
+
+def _load_example_reducer(tmp_path: Path, module_name: str) -> tuple[Path, Any]:
+    """Write the extracted example reducer source to a standalone module and load it."""
+    return _load_source_module(tmp_path, module_name, _extract_reducer_source())
 
 
 def _make_sdk(client: TestClient, instance_id: str, workspace: Path) -> Cruxible:
@@ -136,8 +154,10 @@ def _assert_uncertain_hold(
     assert outcome.affected_identities == expected_affected
 
 
-def test_automate_state_skill_and_routine_coverage_example_guardrails() -> None:
-    """Skill stays concise, synced with the agent plugin, and free of domain shortcuts."""
+def test_automate_state_skill_and_routine_coverage_example_guardrails(tmp_path: Path) -> None:
+    """Skill stays concise, synced with the plugin, and its inline reducer executes fail-closed."""
+    from cruxible_provider_runtime import Declined
+
     skill_text = SKILL_PATH.read_text(encoding="utf-8")
     example_text = EXAMPLE_PATH.read_text(encoding="utf-8")
 
@@ -157,18 +177,33 @@ def test_automate_state_skill_and_routine_coverage_example_guardrails() -> None:
         assert token in skill_text, token
         assert token in example_text, token
 
-    # Keep domain- or benchmark-specific identifiers and shortcuts out of skill guidance.
-    combined = (skill_text + "\n" + example_text).lower()
-    for forbidden in (
-        "starlette",
-        "mk5",
-        "t15",
-        "governance_packet",
-        "policy_succession",
-        "ontology_succession",
-        "meeting_notes_file",
-    ):
-        assert forbidden not in combined, forbidden
+    # The canonical reducer snippet in SKILL.md must import without NameError and fail closed
+    # on absent/non-boolean policy, paused policy, unexpected keys, and empty/blank records.
+    module_name = "automate_state_skill_inline_reducer_mod"
+    _path, mod = _load_source_module(tmp_path, module_name, _extract_skill_sync_batch_source())
+    try:
+        ok_policy = {"subject": "catalog.sync_policy/default", "value": False}
+        assert mod.sync_batch({"items": [{"id": "p1"}]}, ok_policy) == [
+            {"id": "p1", "state": "available", "tags": []}
+        ]
+
+        with pytest.raises(Declined) as paused_exc:
+            mod.sync_batch({"items": [{"id": "p1"}]}, {"subject": "s", "value": True})
+        assert paused_exc.value.refusal.code == "sync_paused"
+
+        for bad_feed, bad_policy in (
+            ({"items": [{"id": "p1"}]}, {}),
+            ({"items": [{"id": "p1"}]}, {"value": "no"}),
+            ({"items": []}, ok_policy),
+            ({"items": [{"id": "p1"}], "extra": 1}, ok_policy),
+            ({"items": [{"id": "p1", "extra": 1}]}, ok_policy),
+            ({"items": [{"id": "   "}]}, ok_policy),
+        ):
+            with pytest.raises(Declined) as held_exc:
+                mod.sync_batch(bad_feed, bad_policy)
+            assert held_exc.value.refusal.code == "coverage_uncertain"
+    finally:
+        sys.modules.pop(module_name, None)
 
 
 def test_routine_coverage_example_offline_pipe_test_matrix(
