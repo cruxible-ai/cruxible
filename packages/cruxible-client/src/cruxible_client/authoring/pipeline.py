@@ -2389,6 +2389,17 @@ class _SynthesizedMembers:
     procedure_sequence: ProcedureSequence
 
 
+def _has_provider_definitions(synth: _SynthesizedMembers) -> bool:
+    """Return True when ``synth`` has additive reducer definitions to stage before publishing."""
+
+    return bool(
+        synth.contracts_to_author
+        or synth.input_capture_contracts_to_author
+        or synth.capture_contract_to_author is not None
+        or synth.capability_to_author is not None
+    )
+
+
 class PipelineDraft:
     """Declarative single-coordinate pipeline builder over Cruxible automation."""
 
@@ -3851,19 +3862,24 @@ class PipelineDraft:
 
         return self._synthesize().plan
 
-    def _provider_definitions(self, rationale: str | None = None) -> ChangeSetDraft:
+    def _provider_definitions(
+        self,
+        rationale: str | None = None,
+        *,
+        synth: _SynthesizedMembers | None = None,
+    ) -> ChangeSetDraft:
         """Stage only additive shapes and the Capability needed to publish a reducer."""
 
-        synth = self._synthesize()
+        resolved = synth if synth is not None else self._synthesize()
         draft = self._pinned_reader().change_set(rationale=rationale or self.rationale)
-        for c_name, c_ver, c_fields, c_desc in synth.contracts_to_author:
+        for c_name, c_ver, c_fields, c_desc in resolved.contracts_to_author:
             draft.contract(c_name, version=c_ver, fields=c_fields, description=c_desc)
-        for input_cc in synth.input_capture_contracts_to_author:
+        for input_cc in resolved.input_capture_contracts_to_author:
             draft.capture_contract(input_cc)
-        if synth.capture_contract_to_author is not None:
-            draft.capture_contract(synth.capture_contract_to_author)
-        if synth.capability_to_author is not None:
-            cap_name, cap_ver, cap_desc, in_ref, out_ref = synth.capability_to_author
+        if resolved.capture_contract_to_author is not None:
+            draft.capture_contract(resolved.capture_contract_to_author)
+        if resolved.capability_to_author is not None:
+            cap_name, cap_ver, cap_desc, in_ref, out_ref = resolved.capability_to_author
             draft.capability(
                 cap_name,
                 version=cap_ver,
@@ -3878,7 +3894,7 @@ class PipelineDraft:
         """Build the atomic ``ChangeSetDraft`` staging all synthesized pipeline artifacts."""
 
         synth = self._synthesize()
-        draft = self._provider_definitions(rationale)
+        draft = self._provider_definitions(rationale, synth=synth)
         for q_spec in synth.query_definitions_to_author:
             draft.query_definition(
                 QueryDefinitionInput(kind="query_definition", query_definition=q_spec)
@@ -4187,32 +4203,43 @@ class PipelineDraft:
         plan = synth.plan
         # An initial pipeline is registered before its first publish. For a successor,
         # establish only its new immutable vocabulary before building the new reducer.
-        # The Procedure, evidence rules, Lines and Mandates move together in tx.stage.
-        if plan.created_artifacts and f"Procedure:{self.name}" in plan.revised_artifacts:
-            self._assert_coordinate_current()
-            if wheelhouse is not None and not Path(wheelhouse).is_dir():
-                raise PipelineError(f"--wheelhouse {wheelhouse} is not a directory")
-            if at is not None:
-                selected = self._pinned_reader()._get(
-                    f"Procedure:{self.name}", "proof", None, None, at_text=at
-                )
-                if (
-                    selected.accepted_coordinate is None
-                    or selected.accepted_coordinate.git_oid != self.coordinate.git_oid
-                ):
-                    raise PipelineError(
-                        "Staging reducer definitions requires the draft’s publish coordinate."
-                    )
+        # The Procedure, QueryDefinitions, evidence rules, Lines and Mandates move
+        # together in tx.stage. Check actual provider definitions rather than
+        # plan.created_artifacts so a retry when only a QueryDefinition remains to be
+        # created never prepares or submits an empty changeset.
+        if f"Procedure:{self.name}" in plan.revised_artifacts and _has_provider_definitions(synth):
             definitions = self._provider_definitions(
-                f"Define reducer shapes for {plan.capability_ref}."
+                f"Define reducer shapes for {plan.capability_ref}.",
+                synth=synth,
             )
-            if dry_run:
-                return definitions.prepare()
-            intent = definitions.submit()
-            if intent.outcome is None or intent.outcome.status != "landed":
-                # Keep the existing Intent handle for approval policies requiring review.
-                return intent
-            at = intent.outcome.accepted_coordinate.git_oid
+            if definitions._members:
+                self._assert_coordinate_current()
+                if wheelhouse is not None and not Path(wheelhouse).is_dir():
+                    raise PipelineError(f"--wheelhouse {wheelhouse} is not a directory")
+                if at is not None:
+                    selected = self._pinned_reader()._get(
+                        f"Procedure:{self.name}", "proof", None, None, at_text=at
+                    )
+                    if (
+                        selected.accepted_coordinate is None
+                        or selected.accepted_coordinate.git_oid != self.coordinate.git_oid
+                    ):
+                        raise PipelineError(
+                            "Staging reducer definitions requires the draft’s publish coordinate."
+                        )
+                if dry_run:
+                    return definitions.prepare()
+                intent = definitions.submit()
+                if intent.outcome is None or intent.outcome.status != "landed":
+                    # Keep the existing Intent handle for approval policies requiring review.
+                    return intent
+                at = intent.outcome.accepted_coordinate.git_oid
+                if not self._cx._pinned:
+                    self._coordinate = AcceptedCoordinate.model_validate(
+                        intent.outcome.accepted_coordinate.model_dump(mode="json")
+                    )
+                    self._last_preview = None
+                    self._cached_synth = None
 
         published = publish_provider_file(
             self._cx._client,
@@ -4236,8 +4263,8 @@ class PipelineDraft:
             pipeline_meta=synth.reducer_metadata,
             fn=effective_fn,
         )
-        # Refresh this draft's coordinate after a non-dry-run publish so a subsequent
-        # tx.stage(pipe, ...) in the same script works without manual re-construction.
+        # Refresh this draft's coordinate and clear cached synthesis after a non-dry-run
+        # publish so a subsequent retry or tx.stage(pipe, ...) re-synthesizes at head.
         if not dry_run and not self._cx._pinned:
             head = self._cx._client.head(self._cx._instance_id)
             if head.coordinate is not None:
@@ -4245,6 +4272,7 @@ class PipelineDraft:
                     head.coordinate.model_dump(mode="json")
                 )
                 self._last_preview = None
+                self._cached_synth = None
         return published
 
 

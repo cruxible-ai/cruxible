@@ -630,3 +630,482 @@ def test_next_deduplicates_consumer_stalled_against_line_disabled_by_upgrade() -
         "Line:sec.unrelated",
         "Line:sec.other",
     ]
+
+
+@pytest.mark.parametrize("installer_http", [False], indirect=True)
+def test_pipeline_publication_retry_after_interruption_auto_accept(
+    publisher: tuple[Any, CruxibleClient, str, Any, Path],  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Successor adding a model input recovers cleanly across interruption and draft retries."""
+    from cruxible_client.authoring.sdk import Intent
+    from cruxible_core.cli import provider_publish as pp_mod
+
+    _http, client, instance_id, _reviewer, runtime = publisher
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    host_api.attach_workspace(instance_id, str(ws))
+    operator = get_playbill_manager().provider_runtime_operator()
+    monkeypatch.setattr(
+        operator,
+        "config",
+        operator.config.model_copy(update={"workspace_allowed_roots": (str(ws.resolve()),)}),
+    )
+    feed_path = ws / "feed.json"
+    feed_path.write_text(
+        json.dumps({"items": [{"id": "i1", "status": "open", "severity": "high"}]}),
+        encoding="utf-8",
+    )
+
+    cx = Cruxible._from_client(  # noqa: SLF001
+        client,
+        instance_id=instance_id,
+        workspace=ws,
+    )
+
+    with cx.tx(because="Seed V1 schema for publish retry test") as tx:
+        tx.schema(SucItemV1)
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+
+    reducer_v1 = tmp_path / "reducer_v1.py"
+    reducer_v1.write_text(
+        "def build_rows_v1(feed):\n"
+        "    data = feed.json()\n"
+        "    return [{'id': r['id'], 'status': r['status']} for r in data['items']]\n",
+        encoding="utf-8",
+    )
+
+    def build_rows_v1(feed: Any) -> list[dict[str, Any]]:
+        return [{"id": r["id"], "status": r["status"]} for r in feed.json()["items"]]
+
+    pipe_v1 = cx.pipeline(
+        "suc.triage",
+        inputs=[
+            cx.file_input(
+                "feed",
+                path="feed.json",
+                capture_contract="suc.feed_raw",
+                logical_source="suc.feed",
+            )
+        ],
+        outputs=SucItemV1.emit(cx, role="normative"),
+        fn=build_rows_v1,
+    )
+    with cx.tx(because="Register initial V1 pipeline") as tx:
+        tx.stage(pipe_v1)
+    pub1 = pipe_v1.publish_provider(reducer_v1, runtime_wheel=runtime)
+    assert pub1.install.status == "ready"
+    with cx.tx(because="Bind V1 Line and settle Mandate m1") as tx:
+        tx.stage(
+            pipe_v1,
+            provider=pub1.install.build,
+            mandate="settle",
+            mandate_name="m1",
+            expires_at="2028-06-01T00:00:00Z",
+            enable=True,
+        )
+    run1 = cx.line("suc.triage").run()
+    assert run1.gate_outcome is not None and run1.gate_outcome.status == "settled"
+    assert cx.get(SucItemV1, "i1").status == "open"
+
+    with cx.tx(because="Add severity field to suc.item schema") as tx:
+        tx.schema(SucItemV2)
+
+    reducer_v2 = tmp_path / "reducer_v2.py"
+    reducer_v2.write_text(
+        "def build_rows_v2(feed, existing):\n"
+        "    by_id = {row['subject_id']: row for row in existing}\n"
+        "    rows = []\n"
+        "    for r in feed.json()['items']:\n"
+        "        prior = by_id.get(r['id'])\n"
+        "        status = 'triaged' if prior and prior.get('status') == 'open' else r['status']\n"
+        "        rows.append({'id': r['id'], 'status': status, 'severity': r['severity']})\n"
+        "    return rows\n",
+        encoding="utf-8",
+    )
+
+    def build_rows_v2(feed: Any, existing: Any) -> list[dict[str, Any]]:
+        by_id = {row["subject_id"]: row for row in existing}
+        rows: list[dict[str, Any]] = []
+        for r in feed.json()["items"]:
+            prior = by_id.get(r["id"])
+            status = "triaged" if prior and prior.get("status") == "open" else r["status"]
+            rows.append({"id": r["id"], "status": status, "severity": r["severity"]})
+        return rows
+
+    def make_v2() -> Any:
+        return cx.pipeline(
+            "suc.triage",
+            inputs=[
+                cx.file_input(
+                    "feed",
+                    path="feed.json",
+                    capture_contract="suc.feed_raw",
+                    logical_source="suc.feed",
+                ),
+                cx.state_input("existing", model=SucItemV2),
+            ],
+            outputs=SucItemV2.emit(cx, role="normative"),
+            fn=build_rows_v2,
+        )
+
+    pipe_v2 = make_v2()
+    # 1. Dry run before provider definitions land returns a preflight Intent (no wheel build).
+    head_before_dry = client.head(instance_id).coordinate
+    proposals_before_dry = {p.proposal_id for p in client.list_proposals(instance_id).entries}
+    pre_defs_preview = pipe_v2.publish_provider(reducer_v2, runtime_wheel=runtime, dry_run=True)
+    assert isinstance(pre_defs_preview, Intent)
+    assert not pre_defs_preview.refused
+    assert pre_defs_preview.proposal_id is None
+    assert client.head(instance_id).coordinate == head_before_dry
+    assert {
+        p.proposal_id for p in client.list_proposals(instance_id).entries
+    } == proposals_before_dry
+
+    # 2. Simulate interruption right AFTER definitions.submit() lands, before wheel install.
+    real_publish = pp_mod.publish_provider_file
+    fail_once = {"armed": True}
+
+    def _interrupt_once(*args: Any, **kwargs: Any) -> Any:
+        if fail_once["armed"]:
+            fail_once["armed"] = False
+            raise RuntimeError("simulated interruption between definitions and wheel install")
+        return real_publish(*args, **kwargs)
+
+    monkeypatch.setattr(pp_mod, "publish_provider_file", _interrupt_once)
+    with pytest.raises(RuntimeError, match="simulated interruption"):
+        pipe_v2.publish_provider(reducer_v2, runtime_wheel=runtime)
+
+    # Same-draft retry after mid-publish interruption succeeds without stale-coordinate or
+    # empty-changeset ValueError.
+    pub2 = pipe_v2.publish_provider(reducer_v2, runtime_wheel=runtime)
+    assert pub2.install.status == "ready"
+    head_after_pub2 = client.head(instance_id).coordinate
+    assert head_after_pub2 is not None
+    assert pipe_v2.coordinate.git_oid == head_after_pub2.git_oid
+    assert pipe_v2.plan().created_artifacts == ("QueryDefinition:suc.triage.state.existing",)
+    assert "Procedure:suc.triage" in pipe_v2.plan().revised_artifacts
+
+    # 3. Simulate restart BEFORE tx.stage: fresh draft has ONLY QueryDefinition left to create.
+    pipe_v2_fresh = make_v2()
+    assert pipe_v2_fresh.plan().created_artifacts == ("QueryDefinition:suc.triage.state.existing",)
+    assert "Procedure:suc.triage" in pipe_v2_fresh.plan().revised_artifacts
+
+    proposals_after_pub2 = {p.proposal_id for p in client.list_proposals(instance_id).entries}
+
+    # Both fresh-draft and same-draft dry runs succeed without empty changeset ValueError or
+    # creating any proposal.
+    fresh_dry = pipe_v2_fresh.publish_provider(reducer_v2, runtime_wheel=runtime, dry_run=True)
+    same_dry = pipe_v2.publish_provider(reducer_v2, runtime_wheel=runtime, dry_run=True)
+    assert fresh_dry.install.build == pub2.install.build
+    assert same_dry.install.build == pub2.install.build
+    assert client.head(instance_id).coordinate == head_after_pub2
+    assert {
+        p.proposal_id for p in client.list_proposals(instance_id).entries
+    } == proposals_after_pub2
+
+    # Both fresh-draft and same-draft publish retries succeed idempotently with zero new
+    # proposals and zero throwaway builds.
+    pub2_fresh = pipe_v2_fresh.publish_provider(reducer_v2, runtime_wheel=runtime)
+    pub2_same = pipe_v2.publish_provider(reducer_v2, runtime_wheel=runtime)
+    assert pub2_fresh.install.status == "ready"
+    assert pub2_fresh.install.build == pub2.install.build
+    assert pub2_same.install.status == "ready"
+    assert pub2_same.install.build == pub2.install.build
+    assert client.head(instance_id).coordinate == head_after_pub2
+    assert {
+        p.proposal_id for p in client.list_proposals(instance_id).entries
+    } == proposals_after_pub2
+
+    # 4. Final stage from fresh draft lands QueryDefinition + Procedure + carried Line +
+    # replaced Mandate cleanly without duplicate authority, and live run uses `existing`.
+    with cx.tx(because="Stage V2 successor from fresh draft after retry") as tx:
+        tx.stage(
+            pipe_v2_fresh,
+            provider=pub2_fresh.install.build,
+            replace_mandate="m1",
+            mandate="settle",
+            mandate_name="m2",
+            expires_at="2028-09-01T00:00:00Z",
+            enable=True,
+        )
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+    m1_card = cx.get("ProcedureMandate:m1").value
+    m2_card = cx.get("ProcedureMandate:m2").value
+    assert isinstance(m1_card, GetMandateCard) and m1_card.state == "retired"
+    assert isinstance(m2_card, GetMandateCard) and m2_card.state == "active"
+    live_mandates = [
+        row["name"] for row in cx.query("ProcedureMandate").rows if row.get("lifecycle") == "live"
+    ]
+    assert live_mandates == ["m2"]
+
+    run2 = cx.line("suc.triage").run()
+    assert run2.gate_outcome is not None and run2.gate_outcome.status == "settled"
+    item_after = cx.get(SucItemV2, "i1")
+    # 'open' -> 'triaged' proves the live model state input `existing` ran and was preserved!
+    assert item_after.status == "triaged"
+    assert item_after.severity == "high"
+
+
+@pytest.mark.parametrize("installer_http", [True], indirect=True)
+def test_pipeline_publication_retry_after_interruption_review_required(
+    publisher: tuple[Any, CruxibleClient, str, Any, Path],  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under review-required policy, rejection, approval, and post-publish restart all recover."""
+    from cruxible_client.authoring.sdk import Intent
+    from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
+
+    http, client, instance_id, reviewer, runtime = publisher
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    host_api.attach_workspace(instance_id, str(ws))
+    operator = get_playbill_manager().provider_runtime_operator()
+    monkeypatch.setattr(
+        operator,
+        "config",
+        operator.config.model_copy(update={"workspace_allowed_roots": (str(ws.resolve()),)}),
+    )
+    feed_path = ws / "feed.json"
+    feed_path.write_text(
+        json.dumps({"items": [{"id": "i1", "status": "open", "severity": "high"}]}),
+        encoding="utf-8",
+    )
+
+    cx = Cruxible._from_client(  # noqa: SLF001
+        client,
+        instance_id=instance_id,
+        workspace=ws,
+    )
+
+    def accept(proposal_id: str | None) -> None:
+        assert proposal_id is not None
+        _approve_and_activate(http, instance_id, reviewer, proposal_id)
+        cx.refresh()
+
+    for pending in client.list_proposals(instance_id).entries:
+        if pending.status not in {"activated", "accepted", "superseded", "withdrawn", "rejected"}:
+            accept(pending.proposal_id)
+
+    with cx.tx(because="Seed V1 schema under review policy", accept="never") as tx:
+        tx.schema(SucItemV1)
+    assert tx.receipt is not None
+    accept(tx.receipt.proposal_id)
+
+    reducer_v1 = tmp_path / "reducer_v1.py"
+    reducer_v1.write_text(
+        "def build_rows_v1(feed):\n"
+        "    data = feed.json()\n"
+        "    return [{'id': r['id'], 'status': r['status']} for r in data['items']]\n",
+        encoding="utf-8",
+    )
+
+    def build_rows_v1(feed: Any) -> list[dict[str, Any]]:
+        return [{"id": r["id"], "status": r["status"]} for r in feed.json()["items"]]
+
+    pipe_v1 = cx.pipeline(
+        "suc.triage",
+        inputs=[
+            cx.file_input(
+                "feed",
+                path="feed.json",
+                capture_contract="suc.feed_raw",
+                logical_source="suc.feed",
+            )
+        ],
+        outputs=SucItemV1.emit(cx, role="normative"),
+        fn=build_rows_v1,
+    )
+    with cx.tx(because="Register initial V1 pipeline", accept="never") as tx:
+        tx.stage(pipe_v1)
+    assert tx.receipt is not None
+    accept(tx.receipt.proposal_id)
+
+    pub1 = pipe_v1.publish_provider(reducer_v1, runtime_wheel=runtime)
+    assert pub1.install.status == "awaiting_approval"
+    accept(pub1.install.proposal_id)
+
+    with cx.tx(because="Bind V1 Line and settle Mandate m1", accept="never") as tx:
+        tx.stage(
+            cx.pipeline(
+                "suc.triage",
+                inputs=[
+                    cx.file_input(
+                        "feed",
+                        path="feed.json",
+                        capture_contract="suc.feed_raw",
+                        logical_source="suc.feed",
+                    )
+                ],
+                outputs=SucItemV1.emit(cx, role="normative"),
+                fn=build_rows_v1,
+            ),
+            provider=pub1.install.build,
+            mandate="settle",
+            mandate_name="m1",
+            expires_at="2028-06-01T00:00:00Z",
+        )
+    assert tx.receipt is not None
+    accept(tx.receipt.proposal_id)
+    cx.line("suc.triage").enable()
+    run1 = cx.line("suc.triage").run()
+    assert run1.gate_outcome is not None and run1.gate_outcome.status == "settled"
+
+    with cx.tx(because="Add severity field to suc.item schema", accept="never") as tx:
+        tx.schema(SucItemV2)
+    assert tx.receipt is not None
+    accept(tx.receipt.proposal_id)
+
+    reducer_v2 = tmp_path / "reducer_v2.py"
+    reducer_v2.write_text(
+        "def build_rows_v2(feed, existing):\n"
+        "    by_id = {row['subject_id']: row for row in existing}\n"
+        "    rows = []\n"
+        "    for r in feed.json()['items']:\n"
+        "        prior = by_id.get(r['id'])\n"
+        "        status = 'triaged' if prior and prior.get('status') == 'open' else r['status']\n"
+        "        rows.append({'id': r['id'], 'status': status, 'severity': r['severity']})\n"
+        "    return rows\n",
+        encoding="utf-8",
+    )
+
+    def build_rows_v2(feed: Any, existing: Any) -> list[dict[str, Any]]:
+        by_id = {row["subject_id"]: row for row in existing}
+        rows: list[dict[str, Any]] = []
+        for r in feed.json()["items"]:
+            prior = by_id.get(r["id"])
+            status = "triaged" if prior and prior.get("status") == "open" else r["status"]
+            rows.append({"id": r["id"], "status": status, "severity": r["severity"]})
+        return rows
+
+    def make_v2() -> Any:
+        return cx.pipeline(
+            "suc.triage",
+            inputs=[
+                cx.file_input(
+                    "feed",
+                    path="feed.json",
+                    capture_contract="suc.feed_raw",
+                    logical_source="suc.feed",
+                ),
+                cx.state_input("existing", model=SucItemV2),
+            ],
+            outputs=SucItemV2.emit(cx, role="normative"),
+            fn=build_rows_v2,
+        )
+
+    proc_before = cx._get("Procedure:suc.triage", "proof", None, None).proof  # noqa: SLF001
+    assert isinstance(proc_before, dict)
+    head_before_v2 = client.head(instance_id).coordinate
+
+    # 1. Dry run submits nothing and builds no wheel.
+    draft_v2 = make_v2()
+    dry1 = draft_v2.publish_provider(reducer_v2, runtime_wheel=runtime, dry_run=True)
+    assert isinstance(dry1, Intent) and not dry1.refused and dry1.proposal_id is None
+    assert client.head(instance_id).coordinate == head_before_v2
+
+    # 2. Submit provider definitions -> awaiting approval (no wheel build, Procedure untouched).
+    defs1 = draft_v2.publish_provider(reducer_v2, runtime_wheel=runtime)
+    assert isinstance(defs1, Intent) and defs1.proposal_id is not None
+    assert (
+        cx._get("Procedure:suc.triage", "proof", None, None).proof["artifact_digest"]
+        == (  # noqa: SLF001
+            proc_before["artifact_digest"]
+        )
+    )
+
+    # 3. Withdraw defs1 and restart with fresh draft -> re-submits definitions cleanly.
+    client.withdraw_proposal(instance_id, defs1.proposal_id, reason="Retry definitions cleanly")
+    assert client.head(instance_id).coordinate == head_before_v2
+    defs2 = make_v2().publish_provider(reducer_v2, runtime_wheel=runtime)
+    assert isinstance(defs2, Intent)
+    assert defs2.proposal_id is not None
+    accept(defs2.proposal_id)
+
+    # 4. After definitions are approved, fresh draft has ONLY QueryDefinition left to create.
+    candidate = make_v2()
+    assert candidate.plan().created_artifacts == ("QueryDefinition:suc.triage.state.existing",)
+    assert "Procedure:suc.triage" in candidate.plan().revised_artifacts
+
+    proposals_before_wheel = {p.proposal_id for p in client.list_proposals(instance_id).entries}
+    # Dry run must NOT raise empty-changeset ValueError or create a proposal.
+    dry2 = candidate.publish_provider(reducer_v2, runtime_wheel=runtime, dry_run=True)
+    assert dry2.install.status == "would_install"
+    assert dry2.install.proposal_id is None
+    assert {
+        p.proposal_id for p in client.list_proposals(instance_id).entries
+    } == proposals_before_wheel
+
+    # Publish wheel submits exactly ONE install proposal (no empty definitions proposal).
+    pub2 = candidate.publish_provider(reducer_v2, runtime_wheel=runtime)
+    assert pub2.install.status == "awaiting_approval"
+    assert pub2.install.proposal_id is not None
+    proposals_after_wheel = {p.proposal_id for p in client.list_proposals(instance_id).entries}
+    assert proposals_after_wheel - proposals_before_wheel == {pub2.install.proposal_id}
+    accept(pub2.install.proposal_id)
+
+    # 5. Restart BEFORE tx.stage: retrying publish_provider on fresh draft is idempotent with
+    # zero new proposals and zero throwaway builds.
+    head_after_install = client.head(instance_id).coordinate
+    proposals_after_install = {p.proposal_id for p in client.list_proposals(instance_id).entries}
+    after_restart = make_v2()
+    pub2_retry = after_restart.publish_provider(reducer_v2, runtime_wheel=runtime)
+    assert pub2_retry.install.status == "ready"
+    assert pub2_retry.install.build == pub2.install.build
+    assert client.head(instance_id).coordinate == head_after_install
+    assert {
+        p.proposal_id for p in client.list_proposals(instance_id).entries
+    } == proposals_after_install
+
+    # 6. Final stage carries Line, demotes Mandate safely to propose (no silent authority gain),
+    # then explicit renewal restores settle and live run consumes `existing`.
+    with cx.tx(because="Stage V2 successor under review policy", accept="never") as tx:
+        tx.stage(after_restart, carry_lines=True, provider=pub2_retry.install.build)
+    assert tx.receipt is not None
+    accept(tx.receipt.proposal_id)
+    mandate_after_stage = cx._get("ProcedureMandate:m1", "proof", None, None).proof["envelope"]  # noqa: SLF001
+    assert mandate_after_stage["grants"] == "propose"
+    live_mandates = [
+        row["name"] for row in cx.query("ProcedureMandate").rows if row.get("lifecycle") == "live"
+    ]
+    assert live_mandates == ["m1"]
+
+    with cx.tx(
+        at="head",
+        because="Explicitly authorize V2 build to settle expanded scope",
+        accept="never",
+    ) as renew_tx:
+        renew_tx.renew_mandate(
+            "m1",
+            grants="settle",
+            expires="P30D",
+            scope=[
+                {
+                    "claim_type": "ClaimType:suc.item.status",
+                    "changes": {
+                        "create": {"basis": ["extracted", "derived"]},
+                        "revise": {"basis": ["extracted", "derived"]},
+                    },
+                    "binds": "subject",
+                },
+                {
+                    "claim_type": "ClaimType:suc.item.severity",
+                    "changes": {
+                        "create": {"basis": ["extracted", "derived"]},
+                        "revise": {"basis": ["extracted", "derived"]},
+                    },
+                    "binds": "subject",
+                },
+            ],
+        )
+    assert renew_tx.receipt is not None
+    accept(renew_tx.receipt.proposal_id)
+
+    cx.line("suc.triage").enable()
+    run2 = cx.line("suc.triage").run()
+    assert run2.gate_outcome is not None and run2.gate_outcome.status == "settled"
+    item_after = cx.get(SucItemV2, "i1")
+    assert item_after.status == "triaged"
+    assert item_after.severity == "high"
