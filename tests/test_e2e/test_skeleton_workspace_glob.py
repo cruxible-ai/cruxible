@@ -270,6 +270,8 @@ def _counted(tmp_path: Path, files: int, monkeypatch: pytest.MonkeyPatch) -> dic
         held["window"] = None
     assert state.status == "succeeded", state.terminal
     assert not window.unexplained, window.unexplained
+    (call,) = (node for node in state.nodes if node.node == "files")
+    assert call.summary.captures == files
     return {
         "provider_calls": state.receipt.budget.observed.provider_calls,
         "sql_statements": window.counts["sql_statements"],
@@ -289,11 +291,10 @@ def test_a_glob_costs_the_same_per_file_at_any_count(
         (tmp_path / f"n{size}").mkdir()
         measured[size] = _counted(tmp_path / f"n{size}", size, monkeypatch)
     small, middle, large = (measured[size] for size in sizes)
-    assert [measured[size]["provider_calls"] for size in sizes] == list(sizes), measured
-    # One run-value hash per matched file (F1): the run-state reconstruction
-    # folds each derived request's digest in once, never re-hashing the
-    # others at every later invocation start.
-    assert [measured[size]["hash_calls"] for size in sizes] == list(sizes), measured
+    # The glob issues a single batched request and hashes it once. The
+    # member count above still requires a capture for every matched file.
+    assert all(row["provider_calls"] == 1 for row in measured.values()), measured
+    assert all(row["hash_calls"] == 1 for row in measured.values()), measured
     for counter in (
         "sql_statements",
         "file_opens",
