@@ -3620,16 +3620,7 @@ class PlaybillInstance:
         # Naming the manifest needs only this coordinate. The replay-proven
         # coordinates of every generation are built only for a rebuild, so a
         # bind at a base behind the head costs the same at any history length.
-        assembler = ProjectionAssembler(
-            self._ledger,
-            accepted=verified,
-            publication_directory=directory,
-            bodies=ContentAddressedBodyStore(paths["cas"]),
-        )
-        request = assembler.request(
-            output_staging_directory=directory / f".stage-historical-bind-{secrets.token_hex(12)}"
-        )
-        manifest_path = directory / projection_manifest_name(request)
+        manifest_path = directory / self._manifest_name_for_coordinate(verified, directory)
         retried_trust = False
         for _attempt in range(3):
             if manifest_path.exists():
@@ -3660,7 +3651,7 @@ class PlaybillInstance:
                     directory=directory,
                     coordinate=verified,
                     ledger=self._ledger,
-                    bodies=ContentAddressedBodyStore(paths["cas"]),
+                    bodies=self._disk_body_store(),
                     accepted_coordinates_by_sequence=self._accepted_coordinates_by_sequence,
                     history_reader_factory=lambda at_coord: self.accepted_history_reader(
                         at=at_coord
@@ -3671,8 +3662,16 @@ class PlaybillInstance:
             rebuilt = False
             with retention_lock(directory):
                 if not manifest_path.exists():
-                    assembler.accepted_coordinates_by_sequence = (
-                        self._accepted_coordinates_by_sequence()
+                    assembler = ProjectionAssembler(
+                        self._ledger,
+                        accepted=verified,
+                        publication_directory=directory,
+                        bodies=self._disk_body_store(),
+                        accepted_coordinates_by_sequence=self._accepted_coordinates_by_sequence(),
+                    )
+                    request = assembler.request(
+                        output_staging_directory=directory
+                        / f".stage-historical-bind-{secrets.token_hex(12)}"
                     )
                     assembler.assemble(request)
                     rebuilt = True

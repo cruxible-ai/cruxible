@@ -177,7 +177,7 @@ def _build_evicted_world(
 
 @pytest.mark.parametrize("subject_count", [6, 20])
 def test_law_bounded_historical_reads_two_scales_reuse_parity_and_cleanup(
-    tmp_path: Path, subject_count: int
+    tmp_path: Path, subject_count: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Zero builds for head/retained; <= 1 build across paginated, missing & derived reads."""
     instance, evicted_1, _evicted_2, retained_coord = _build_evicted_world(
@@ -201,6 +201,21 @@ def test_law_bounded_historical_reads_two_scales_reuse_parity_and_cleanup(
     )
     assert len(retained_page.rows) == 3
     assert coord_mgr.stats().builds_started == 0
+
+    # Reopening the CAS would allocate three directory descriptors and run landing
+    # reconciliation again, even if no historical build is necessary.
+    instance._disk_body_store()
+    with instance.bind_accepted_projection(evicted_1):
+        pass
+    with monkeypatch.context() as patch:
+
+        def no_reopen(*args: Any, **kwargs: Any) -> None:
+            pytest.fail("warm historical binds must reuse the instance body store")
+
+        patch.setattr(ContentAddressedBodyStore, "__init__", no_reopen)
+        for _ in range(3):
+            with instance.bind_accepted_projection(evicted_1):
+                pass
 
     # 2. Paginated query across multiple sequential pages at evicted_1 -> at most 1 build.
     seen_ids: list[str] = []
@@ -2269,4 +2284,53 @@ def test_failed_cleanup_wakes_slot_waiter_and_scoped_clear_retries_alias(
             mgr.clear(publication_directory=directory)
             assert not failed[0].exists()
             assert mgr.stats().deleting_temp_bytes == 0
+    assert mgr.stats().total_temp_bytes == 0
+
+
+def test_direct_historical_named_query_reuses_one_build_without_idle_cache(tmp_path: Path) -> None:
+    from datetime import datetime
+
+    from cruxible_client.contracts.claim_types import claim_type_path, parse_claim_type
+    from cruxible_core.service.discovery.query import service_run_playbill_query
+    from tests.core_support._candidate_support import submit_query_definition_candidate
+    from tests.core_support._knowledge_loop_support import (
+        PREDICATE,
+        QUERY_NAME,
+        TIMESTAMP,
+        accept_proposal,
+        work_item_query,
+    )
+
+    instance, owner = seed_write_surface(tmp_path)
+    _write(instance, _set(WI1, "status", "ready"))
+    path = claim_type_path(PREDICATE)
+    claim_type = parse_claim_type(
+        instance.tree_at(instance.accepted_coordinate().git_oid)[path], path=path
+    )
+    inspection = submit_query_definition_candidate(
+        instance,
+        query=work_item_query(claim_type=claim_type),
+        actor_id="owner",
+        proposal_name="evicted-work-item-query",
+        timestamp=TIMESTAMP,
+    )
+    accept_proposal(instance, owner, inspection)
+    original = instance.accepted_coordinate()
+    expected = service_run_playbill_query(
+        instance, name=QUERY_NAME, evaluation_time=datetime.fromisoformat(TIMESTAMP)
+    )
+    for i in range(10):
+        _write(instance, _set(WI1, "status", "blocked" if i % 2 == 0 else "ready"))
+    with pytest.raises(ProjectionEvicted):
+        instance.bind_retained_accepted_projection(original)
+    mgr = HistoricalProjectionCoordinator(budget=HistoricalProjectionBudget(cache_max_bytes=0))
+    instance.set_historical_projection_coordinator(mgr)
+    actual = service_run_playbill_query(
+        instance,
+        name=QUERY_NAME,
+        evaluation_time=datetime.fromisoformat(TIMESTAMP),
+        at=AcceptedCoordinate.from_internal(original),
+    )
+    assert actual.result == expected.result
+    assert mgr.stats().builds_started == 1
     assert mgr.stats().total_temp_bytes == 0
