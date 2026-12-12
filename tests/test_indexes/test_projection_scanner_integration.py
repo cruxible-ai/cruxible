@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -272,13 +273,14 @@ def test_real_client_server_path_preserves_full_proofs_at_gen2_scale(tmp_path: P
     assert len(sources) == 40
     assert client.last_result is not None
     assert sum(len(span.cards) for span in client.last_result.spans) == 680
-    # One proof per span per Capture commitment: the cited span's and the
-    # Subject's key Claim's own words.
-    assert all(
-        len(span.commitment_scan_proofs) == 2
-        and len({proof.commitment_digest for proof in span.commitment_scan_proofs}) == 2
-        for span in client.last_result.spans
-    )
+    # Served reads scan only observed sources. The unrelated key Claim
+    # contributes no proof. Require the exact cited bytes on every source.
+    expected_digest = "sha256:" + hashlib.sha256(NEEDLE).hexdigest()
+    assert len(client.last_result.spans) == len(sources)
+    for span in client.last_result.spans:
+        (proof,) = span.commitment_scan_proofs
+        assert proof.source == span.request.source and proof.complete
+        assert (proof.commitment_digest, proof.byte_length) == (expected_digest, len(NEEDLE))
     assert len(sources[0]["occurrences"]) == 17
     row = next(item for item in result.items if item.reason == "citation_drifted")
     assert row.detail["drift_state"] == "ambiguous"  # type: ignore[index]
@@ -302,13 +304,14 @@ def test_six_source_default_budget_keeps_every_local_proof(tmp_path: Path) -> No
     assert len(sources) == 6
     assert client.last_result is not None
     assert sum(len(span.cards) for span in client.last_result.spans) == 48
-    # One proof per span per Capture commitment: the cited span's and the
-    # Subject's key Claim's own words.
-    assert all(
-        len(span.commitment_scan_proofs) == 2
-        and len({proof.commitment_digest for proof in span.commitment_scan_proofs}) == 2
-        for span in client.last_result.spans
-    )
+    # Served reads scan only observed sources. The unrelated key Claim
+    # contributes no proof. Require the exact cited bytes on every source.
+    expected_digest = "sha256:" + hashlib.sha256(NEEDLE).hexdigest()
+    assert len(client.last_result.spans) == len(sources)
+    for span in client.last_result.spans:
+        (proof,) = span.commitment_scan_proofs
+        assert proof.source == span.request.source and proof.complete
+        assert (proof.commitment_digest, proof.byte_length) == (expected_digest, len(NEEDLE))
     assert len(sources[0]["occurrences"]) == 8
 
 
