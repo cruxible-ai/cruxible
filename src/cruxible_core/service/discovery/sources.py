@@ -21,14 +21,18 @@ payload or envelope is lost since is listed ``unavailable``, by its run.
 A Capture that names no logical source (a Procedure's emitted output) is in
 no row.
 
-C14 body access: before reading a latest landing's Capture envelope, each
-latest Capture on the page is authorized once in a batch through
-``CaptureAccessResolver``. When a Capture is withheld from the caller
-(restricted kind, derived from a restricted kind, or unresolved kind without
-``cruxible_body_read_restricted``), its envelope is never read: ``observed_at``,
-``size``, ``status_detail``, and ``erased`` are omitted, and ``status`` comes
-from landing presence alone (matching ``capture_card`` for uncited restricted
-Captures).
+C14 body access: internal landing-index projection
+(``JournalIndex._project_landings`` -> ``capture_selectors.landing_logical_source``)
+indexes each fresh landing's ``logical_source`` once under daemon service access
+so the source-name index stays maintained. When serving a caller's page,
+``source_page`` authorizes each latest Capture once in a batch through
+``CaptureAccessResolver`` before opening its envelope for ``latest``. When a
+Capture is withheld from the caller (restricted kind, derived from a restricted
+kind, or unresolved kind without ``cruxible_body_read_restricted``),
+``source_page`` does not read its envelope to populate ``latest``: ``observed_at``,
+``size``, ``status_detail``, and ``erased`` are omitted, ``status`` comes from
+landing presence alone (matching ``capture_card`` for uncited restricted
+Captures), and Capture body bytes are never read or returned.
 """
 
 from __future__ import annotations
