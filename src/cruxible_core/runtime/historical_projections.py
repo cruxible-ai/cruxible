@@ -305,16 +305,17 @@ class _InFlightBuild:
 def _directory_size(path: Path) -> int:
     """Return total file bytes under ``path``; ignore only vanished staging entries."""
 
+    def onerror(error: OSError) -> None:
+        if not isinstance(error, FileNotFoundError):
+            raise error
+
     total = 0
-    try:
-        for root, _dirs, files in os.walk(path):
-            for name in files:
-                try:
-                    total += os.path.getsize(os.path.join(root, name))
-                except FileNotFoundError:
-                    continue
-    except FileNotFoundError:
-        return 0
+    for root, _dirs, files in os.walk(path, onerror=onerror):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except FileNotFoundError:
+                continue
     return total
 
 
@@ -353,15 +354,22 @@ def _close_fd(fd: int | None) -> None:
             pass
 
 
-def _cleanup_ephemeral_directory(ephemeral_dir: Path, lock_fd: int | None = None) -> None:
-    """Remove an ephemeral directory and scrub all associated in-process metadata."""
+def _cleanup_ephemeral_directory(ephemeral_dir: Path, lock_fd: int | None = None) -> bool:
+    """Close the descriptor once and confirm removal before releasing any byte charge."""
 
     try:
         forget_ephemeral_directory_metadata(ephemeral_dir)
     finally:
         _close_fd(lock_fd)
-        shutil.rmtree(ephemeral_dir, ignore_errors=True)
-        forget_ephemeral_directory_metadata(ephemeral_dir)
+        try:
+            shutil.rmtree(ephemeral_dir, ignore_errors=True)
+        finally:
+            forget_ephemeral_directory_metadata(ephemeral_dir)
+    try:
+        ephemeral_dir.lstat()
+    except FileNotFoundError:
+        return True
+    return False
 
 
 def _is_sqlite_full(exc: BaseException) -> bool:
@@ -511,6 +519,7 @@ class HistoricalProjectionCoordinator:
         self._pending_gc_releases: deque[_SnapshotEntry] = deque()
         # Bytes belonging to directories currently undergoing physical deletion outside lock.
         self._deleting_bytes = 0
+        self._failed_cleanups: dict[Path, int] = {}
         self._closed = False
         self._expiry_timer: threading.Timer | None = None
 
@@ -605,6 +614,7 @@ class HistoricalProjectionCoordinator:
 
         to_clean: list[tuple[Path, int | None, int]] = []
         with self._lock:
+            self._retry_cleanups_locked(to_clean)
             self._drain_gc_releases_locked(to_clean)
             now = self._clock()
             self._drain_gc_releases_locked(to_clean)
@@ -629,6 +639,7 @@ class HistoricalProjectionCoordinator:
                 pub_filter = str(publication_directory)
         to_clean: list[tuple[Path, int | None, int]] = []
         with self._lock:
+            self._retry_cleanups_locked(to_clean, pub_filter)
             self._drain_gc_releases_locked(to_clean)
             for key, entry in list(self._ready.items()):
                 if pub_filter is not None and key.publication_directory != pub_filter:
@@ -652,6 +663,7 @@ class HistoricalProjectionCoordinator:
         with self._lock:
             self._closed = True
             self._cancel_expiry_timer_locked()
+            self._retry_cleanups_locked(to_clean)
             self._drain_gc_releases_locked(to_clean)
             for key, entry in list(self._ready.items()):
                 if entry.refcount == 0 and entry.pending_waiters == 0:
@@ -710,8 +722,7 @@ class HistoricalProjectionCoordinator:
                         os.close(pfd)
                     if held:
                         break
-                if not held:
-                    _cleanup_ephemeral_directory(entry)
+                if not held and _cleanup_ephemeral_directory(entry):
                     removed += 1
         return removed
 
@@ -729,10 +740,8 @@ class HistoricalProjectionCoordinator:
                 return False
             return False
         try:
-            _cleanup_ephemeral_directory(entry, fd)
-            return True
+            return _cleanup_ephemeral_directory(entry, fd)
         except OSError:
-            _close_fd(fd)
             return False
 
     def bind_historical_projection(
@@ -943,10 +952,17 @@ class HistoricalProjectionCoordinator:
                                     min(remaining, 0.05) if cancel_event is not None else remaining
                                 )
                                 self._slot_cond.wait(timeout=wait_slice)
+                            except BaseException as exc:
+                                # Run pending deletions outside the lock before propagating.
+                                raise_exc = exc
                             finally:
                                 self._active_waiters -= 1
                                 self._drain_gc_releases_locked(to_clean)
-                            if cancel_event is not None and cancel_event.is_set():
+                            if (
+                                raise_exc is None
+                                and cancel_event is not None
+                                and cancel_event.is_set()
+                            ):
                                 self._builds_refused_timeout += 1
                                 raise_exc = _refusal_wait_timeout(
                                     timeout_seconds=self._budget.wait_timeout_seconds,
@@ -1621,12 +1637,20 @@ class HistoricalProjectionCoordinator:
     ) -> None:
         """Evict LRU idle cached entries until ``needed_bytes`` fits within ``max_temp_bytes``."""
 
-        while True:
-            _st, reserved, deleting, active_snap, cached = self._byte_breakdown_locked()
-            if reserved + deleting + active_snap + cached + needed_bytes <= (
-                self._budget.max_temp_bytes
-            ):
-                return
+        _st, reserved, deleting, active_snap, cached = self._byte_breakdown_locked()
+        # Count planned removals only for selecting victims. Admission still
+        # charges all bytes until the directories have actually disappeared.
+        planned = sum(charge for _, _, charge in to_clean)
+        shortfall = (
+            reserved
+            + deleting
+            + active_snap
+            + cached
+            + needed_bytes
+            - self._budget.max_temp_bytes
+            - planned
+        )
+        while shortfall > 0:
             victim = next(
                 (
                     (k, e)
@@ -1639,6 +1663,7 @@ class HistoricalProjectionCoordinator:
                 return
             v_key, v_entry = victim
             self._remove_ready_entry_locked(v_key, v_entry, to_clean)
+            shortfall -= v_entry.byte_size
             self._cache_evictions_lru += 1
 
     def _sweep_expired_locked(self, now: float) -> list[tuple[Path, int | None, int]]:
@@ -1671,21 +1696,28 @@ class HistoricalProjectionCoordinator:
         self._deleting_bytes += entry.byte_size
         to_clean.append((entry.ephemeral_dir, fd, entry.byte_size))
 
+    def _retry_cleanups_locked(
+        self, to_clean: list[tuple[Path, int | None, int]], pub_filter: str | None = None
+    ) -> None:
+        # Retry once per sweep, never spin in the admission loop. The first
+        # attempt already closed the lock descriptor.
+        for path in list(self._failed_cleanups):
+            if pub_filter is None or str(path.parent) == pub_filter:
+                to_clean.append((path, None, self._failed_cleanups.pop(path)))
+
     def _perform_cleanups(self, to_clean: list[tuple[Path, int | None, int]]) -> None:
-        if not to_clean:
-            return
-        freed_total = 0
-        try:
-            for path, fd, byte_charge in to_clean:
-                try:
-                    _cleanup_ephemeral_directory(path, fd)
-                finally:
-                    freed_total += byte_charge
-        finally:
-            if freed_total:
-                with self._lock:
-                    self._deleting_bytes = max(0, self._deleting_bytes - freed_total)
+        for path, fd, byte_charge in to_clean:
+            try:
+                deleted = _cleanup_ephemeral_directory(path, fd)
+            except OSError:
+                deleted = False
+            with self._lock:
+                if deleted:
+                    self._deleting_bytes -= byte_charge
                     self._slot_cond.notify_all()
+                    continue
+                self._failed_cleanups[path] = byte_charge
+            logger.warning("historical_projection_cleanup_pending", directory=str(path))
 
     def _cancel_expiry_timer_locked(self) -> None:
         if self._expiry_timer is not None:

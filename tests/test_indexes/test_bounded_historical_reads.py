@@ -423,6 +423,30 @@ def test_distinct_build_cap_bounded_waiting_and_concurrent_cheap_head_reads(
         )
         assert entered.wait(timeout=10.0)
 
+        # A cancellation after expiry has removed an entry from the cache
+        # still has to delete that entry and release the disk reservation.
+        expired = tmp_path / "expired"
+        expired.mkdir()
+
+        def expire_one(now: float) -> list[tuple[Path, int | None, int]]:
+            coord_mgr._deleting_bytes += 100
+            return [(expired, None, 100)]
+
+        def interrupt(timeout: float) -> None:
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(coord_mgr, "_sweep_expired_locked", expire_one)
+            patch.setattr(coord_mgr._slot_cond, "wait", interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                service_playbill_get(
+                    instance,
+                    request=GetRequest(ref=WI1, at=evicted_2.git_oid),
+                    access=access,
+                )
+        assert not expired.exists()
+        assert coord_mgr._deleting_bytes == coord_mgr._active_waiters == 0
+
         # 2nd distinct coordinate queues in the single waiter slot.
         f2 = pool.submit(
             service_playbill_get,
@@ -1465,3 +1489,56 @@ def test_sqlite_full_survives_secondary_savepoint_errors() -> None:
         assert not _is_sqlite_full(unrelated)
     finally:
         db.close()
+
+
+def test_unreadable_historical_directory_is_not_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_core.runtime import historical_projections as hp
+
+    def deny(path: Path) -> None:
+        raise PermissionError("unreadable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", deny)
+        with pytest.raises(PermissionError, match="unreadable"):
+            hp._directory_size(tmp_path)
+    assert hp._directory_size(tmp_path / "vanished") == 0
+
+
+def test_eviction_plans_minimal_reclaim_and_charges_until_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_core.runtime import historical_projections as hp
+
+    mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(max_temp_bytes=300), clock=lambda: 0.0
+    )
+    for i in range(3):
+        path = tmp_path / str(i)
+        path.mkdir()
+        (path / "piece").write_bytes(bytes(100))
+        key = hp.HistoricalSnapshotKey("i", str(tmp_path), "repo", "sha1", str(i), "s", "g", "c", 1)
+        entry = hp._SnapshotEntry(key, path, path / "manifest", None, 100, 0, 0, 0.0, 0.0)
+        mgr._ready[key] = entry
+        mgr._entries[id(entry)] = entry
+        mgr._live_dirs.add(path)
+    pending: list[tuple[Path, int | None, int]] = []
+    with mgr._lock:
+        mgr._evict_cache_for_bytes_locked(90, pending)
+        # A second pass within the same plan must account for scheduled work.
+        mgr._evict_cache_for_bytes_locked(100, pending)
+    assert pending == [(tmp_path / "0", None, 100)]
+    assert mgr.stats().total_temp_bytes == 300
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hp.shutil, "rmtree", lambda *args, **kwargs: None)
+        mgr._perform_cleanups(pending)
+        assert mgr.stats().total_temp_bytes == 300
+        assert mgr._deleting_bytes == 100
+    mgr.sweep_expired()
+    assert not (tmp_path / "0").exists()
+    assert mgr._deleting_bytes == 0
+    assert mgr.stats().total_temp_bytes == 200
+    mgr.clear()
+    assert mgr.stats().total_temp_bytes == 0
