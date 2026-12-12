@@ -417,30 +417,30 @@ def stage_daemon_successor_key(credentials_directory: Path) -> GeneratedKeyMater
     """Generate and stage a fresh Ed25519 successor daemon key inside managed custody."""
 
     staged_dir = credentials_directory / DAEMON_STAGED_DIR
-    with _open_secure_directory(credentials_directory, create=False):
-        pass
-    with _open_secure_directory(staged_dir, create=True) as dir_fd:
-        private_key = Ed25519PrivateKey.generate()
-        pub_hex = _public_key_hex(private_key)
-        priv_name, pub_name = _staged_daemon_filenames(pub_hex)
-        private_path = staged_dir / priv_name
-        public_path = staged_dir / pub_name
-        if _exists_or_symlink_at(dir_fd, priv_name) or _exists_or_symlink_at(dir_fd, pub_name):
-            raise SigningKeyError("refusing to overwrite existing staged daemon key material")
-        public_bytes = _serialize_public(private_key, "daemon")
-        created: list[tuple[str, tuple[int, int]]] = []
-        try:
-            priv_id = _exclusive_write(
-                private_path, _serialize_private(private_key), 0o600, dir_fd=dir_fd
-            )
-            created.append((priv_name, priv_id))
-            pub_id = _exclusive_write(public_path, public_bytes, 0o644, dir_fd=dir_fd)
-            created.append((pub_name, pub_id))
-        except BaseException:
-            for filename, identity in reversed(created):
-                _unlink_at(dir_fd, filename, expected_identity=identity)
-            raise
-        os.fsync(dir_fd)
+    with _open_secure_directory(credentials_directory, create=False) as creds_fd:
+        with _open_secure_directory(staged_dir, create=True) as dir_fd:
+            private_key = Ed25519PrivateKey.generate()
+            pub_hex = _public_key_hex(private_key)
+            priv_name, pub_name = _staged_daemon_filenames(pub_hex)
+            private_path = staged_dir / priv_name
+            public_path = staged_dir / pub_name
+            if _exists_or_symlink_at(dir_fd, priv_name) or _exists_or_symlink_at(dir_fd, pub_name):
+                raise SigningKeyError("refusing to overwrite existing staged daemon key material")
+            public_bytes = _serialize_public(private_key, "daemon")
+            created: list[tuple[str, tuple[int, int]]] = []
+            try:
+                priv_id = _exclusive_write(
+                    private_path, _serialize_private(private_key), 0o600, dir_fd=dir_fd
+                )
+                created.append((priv_name, priv_id))
+                pub_id = _exclusive_write(public_path, public_bytes, 0o644, dir_fd=dir_fd)
+                created.append((pub_name, pub_id))
+            except BaseException:
+                for filename, identity in reversed(created):
+                    _unlink_at(dir_fd, filename, expected_identity=identity)
+                raise
+            os.fsync(dir_fd)
+        os.fsync(creds_fd)
     return GeneratedKeyMaterial(
         principal=PrincipalRecord(
             principal_id="daemon",

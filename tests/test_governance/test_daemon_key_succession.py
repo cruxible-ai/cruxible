@@ -1035,3 +1035,31 @@ def test_clean_open_confines_historical_daemon_key_walk_to_recovery(
     reopened = PlaybillInstance.open(instance_root, trust_root=instance.trust_root)
     assert reopened.accepted_coordinate().git_oid == instance.accepted_coordinate().git_oid
     assert historical_daemon_lookups == 0
+
+
+def test_stage_daemon_successor_key_fsyncs_staged_and_parent_credentials_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from cruxible_core.governance import keys as keys_mod
+
+    cred_dir = tmp_path / "credentials"
+    cred_dir.mkdir(mode=0o700)
+    fsynced_inodes: list[tuple[int, int]] = []
+    real_fsync = os.fsync
+
+    def _recording_fsync(fd: int) -> None:
+        st = os.fstat(fd)
+        fsynced_inodes.append((st.st_dev, st.st_ino))
+        real_fsync(fd)
+
+    monkeypatch.setattr(keys_mod.os, "fsync", _recording_fsync)
+    staged = keys_mod.stage_daemon_successor_key(cred_dir)
+    staged_dir = cred_dir / DAEMON_STAGED_DIR
+    cred_stat = cred_dir.stat()
+    staged_stat = staged_dir.stat()
+    assert (staged_stat.st_dev, staged_stat.st_ino) in fsynced_inodes
+    assert (cred_stat.st_dev, cred_stat.st_ino) in fsynced_inodes
+    assert staged.private_key_path.exists() and staged.public_key_path.exists()
