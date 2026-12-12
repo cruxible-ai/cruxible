@@ -80,6 +80,8 @@ from cruxible_core.providers.package_metadata import read_package_registration
 from cruxible_core.providers.package_probe import run_package_probe
 from cruxible_core.providers.package_registration import PackageRegistrationDocumentV1
 from cruxible_core.providers.provider_local_runtime import (
+    AllowedProviderBuildKey,
+    provider_build_identity_tuple,
     verification_format_upgrade,
     verify_provider_installation,
 )
@@ -270,6 +272,126 @@ class ExpectedProviderBuild:
     lock_sha256: str
 
 
+def _operator_operational_config(operator: ProviderRuntimeOperator) -> Any:
+    require_fn = getattr(operator, "require_operational_config", None)
+    if callable(require_fn):
+        try:
+            return require_fn()
+        except ProviderLocalRuntimeRefused:
+            _refuse_unavailable_lane(operator)
+            raise
+    return operator.config
+
+
+def _allowed_builds_from_config(config: Any) -> frozenset[AllowedProviderBuildKey] | None:
+    keys_fn = getattr(config, "allowed_provider_build_keys", None)
+    if callable(keys_fn):
+        return cast("frozenset[AllowedProviderBuildKey] | None", keys_fn())
+    raw = getattr(config, "allowed_provider_builds", None)
+    if raw is None:
+        return None
+    return frozenset(item.key() for item in raw)
+
+
+def _refuse_disallowed_provider_build(detail: str) -> None:
+    raise RequestRefusedError(
+        "cruxible.provider.build_not_allowed",
+        f"{detail}; nothing was prepared, registered or proposed",
+        repair=HandEditRepair(
+            hand_edit=HandEditInstruction(
+                target=str(PROVIDER_RUNTIME_CONFIG_PATH),
+                required_change=(
+                    "Add the exact {package, version, wheel_sha256, lock_sha256} entry to "
+                    "allowed_provider_builds in the daemon's provider runtime configuration, "
+                    "or install an allowlisted provider build."
+                ),
+            )
+        ),
+    )
+
+
+def _require_allowed_partial(
+    allowed_builds: frozenset[AllowedProviderBuildKey] | None,
+    *,
+    package: str | None = None,
+    version: str | None = None,
+    wheel_sha256: str | None = None,
+    lock_sha256: str | None = None,
+) -> None:
+    """Fail closed before fetching or building when no allowlist entry can match."""
+
+    if allowed_builds is None:
+        return
+    if not allowed_builds:
+        _refuse_disallowed_provider_build(
+            "daemon allowed_provider_builds is empty and permits no external provider builds"
+        )
+    for entry_pkg, entry_ver, entry_wheel, entry_lock in allowed_builds:
+        if package is not None and entry_pkg != package:
+            continue
+        if version is not None and entry_ver != version:
+            continue
+        if wheel_sha256 is not None and entry_wheel != wheel_sha256:
+            continue
+        if lock_sha256 is not None and entry_lock != lock_sha256:
+            continue
+        return
+    parts: list[str] = []
+    if package is not None:
+        parts.append(f"package={package}")
+    if version is not None:
+        parts.append(f"version={version}")
+    if wheel_sha256 is not None:
+        parts.append(f"wheel={wheel_sha256[:19]}")
+    if lock_sha256 is not None:
+        parts.append(f"lock={lock_sha256[:19]}")
+    label = ", ".join(parts) if parts else "requested build"
+    _refuse_disallowed_provider_build(
+        f"provider build ({label}) is not permitted by daemon allowed_provider_builds"
+    )
+
+
+def _require_allowed_exact_build(
+    allowed_builds: frozenset[AllowedProviderBuildKey] | None,
+    *,
+    package: str,
+    version: str,
+    wheel_sha256: str,
+    lock_sha256: str,
+) -> None:
+    if allowed_builds is None:
+        return
+    if (package, version, wheel_sha256, lock_sha256) in allowed_builds:
+        return
+    _refuse_disallowed_provider_build(
+        f"provider build {package}=={version} (wheel {wheel_sha256[:19]}, "
+        f"lock {lock_sha256[:19]}) is not permitted by daemon allowed_provider_builds"
+    )
+
+
+def _require_allowed_provider_artifact(
+    allowed_builds: frozenset[AllowedProviderBuildKey] | None,
+    provider: ProviderAny,
+) -> None:
+    if allowed_builds is None:
+        return
+    key = provider_build_identity_tuple(provider)
+    if key is None:
+        _refuse_disallowed_provider_build(
+            f"provider {provider.identity.name} lacks exact distribution and lock identity "
+            "required by daemon allowed_provider_builds"
+        )
+    assert key is not None
+    package, version, wheel_sha256, lock_sha256 = key
+    _require_allowed_exact_build(
+        allowed_builds,
+        package=package,
+        version=version,
+        wheel_sha256=wheel_sha256,
+        lock_sha256=lock_sha256,
+    )
+
+
 def _refuse_unexpected_build(package: str, what: str, served: str, expected: str) -> None:
     if served == expected:
         return
@@ -296,6 +418,7 @@ def _index_source_files(
     expected: ExpectedProviderBuild | None = None,
     *,
     offline: bool = False,
+    allowed_builds: frozenset[AllowedProviderBuildKey] | None = None,
 ) -> tuple[Path, Path, tuple[Path, ...]]:
     transport = _index_transport(index_urls, offline=offline)
     wheel = custody / release.filename
@@ -307,6 +430,15 @@ def _index_source_files(
         # Before any sibling is fetched or any environment prepared.
         _refuse_unexpected_build(
             release.name, "an embedded lock", locked.lock_sha256, expected.lock_sha256
+        )
+    if allowed_builds is not None:
+        wheel_pin = toolchain("wheels").wheel_pin(wheel)
+        _require_allowed_exact_build(
+            allowed_builds,
+            package=wheel_pin.name,
+            version=wheel_pin.version,
+            wheel_sha256=wheel_pin.artifact_id,
+            lock_sha256=locked.lock_sha256,
         )
     # The lock names the provider's first-party siblings (its runtime) by path.
     # Each comes from the index that listed the provider, at its locked version.
@@ -328,11 +460,18 @@ def _source_files(
     custody: Path,
     release: IndexRelease | None,
     expected: ExpectedProviderBuild | None = None,
+    *,
+    allowed_builds: frozenset[AllowedProviderBuildKey] | None = None,
 ) -> tuple[Path, Path, tuple[Path, ...]]:
     enforce_customer_code_execution_supported()
     if release is not None:
         return _index_source_files(
-            release, _index_urls(operator), custody, expected, offline=request.offline
+            release,
+            _index_urls(operator),
+            custody,
+            expected,
+            offline=request.offline,
+            allowed_builds=allowed_builds,
         )
     if request.package is None:
         assert request.wheel is not None and request.lock_digest is not None
@@ -341,8 +480,19 @@ def _source_files(
             _write(custody / item.filename, instance.body_store().read(item.digest, access=access))
         lock = custody / "uv.lock"
         _write(lock, instance.body_store().read(request.lock_digest, access=access))
+        wheel_path = custody / request.wheel.filename
+        if allowed_builds is not None:
+            wheel_pin = toolchain("wheels").wheel_pin(wheel_path)
+            locked = toolchain("resolution").load_uv_lock(lock)
+            _require_allowed_exact_build(
+                allowed_builds,
+                package=wheel_pin.name,
+                version=wheel_pin.version,
+                wheel_sha256=wheel_pin.artifact_id,
+                lock_sha256=locked.lock_sha256,
+            )
         return (
-            custody / request.wheel.filename,
+            wheel_path,
             lock,
             tuple(custody / item.filename for item in request.dependencies),
         )
@@ -353,6 +503,11 @@ def _source_files(
     lock = custody / "uv.lock"
     _write(lock, (project / "uv.lock").read_bytes())
     locked = toolchain("resolution").load_uv_lock(lock)
+    _require_allowed_partial(
+        allowed_builds,
+        package=request.package,
+        lock_sha256=locked.lock_sha256,
+    )
     # The root and every local dependency come from this configured repository;
     # all other dependencies remain constrained by lock hashes and index policy.
     names = {request.package}
@@ -378,6 +533,15 @@ def _source_files(
         wheels[name] = custody / built[0].name
         _write(wheels[name], built[0].read_bytes())
         shutil.rmtree(output, ignore_errors=True)
+    if allowed_builds is not None:
+        wheel_pin = toolchain("wheels").wheel_pin(wheels[request.package])
+        _require_allowed_exact_build(
+            allowed_builds,
+            package=wheel_pin.name,
+            version=wheel_pin.version,
+            wheel_sha256=wheel_pin.artifact_id,
+            lock_sha256=locked.lock_sha256,
+        )
     return (
         wheels[request.package],
         lock,
@@ -721,9 +885,13 @@ def service_install_provider(
 
     instance.require_writable()
     enforce_customer_code_execution_supported()
+    op_config = _operator_operational_config(operator)
+    allowed_builds = _allowed_builds_from_config(op_config)
+    if allowed_builds is not None and not allowed_builds:
+        _require_allowed_partial(allowed_builds)
     source: str | dict[str, str] | None = None
     release = None
-    if request.package and operator.config.provider_repository is not None:
+    if request.package and op_config.provider_repository is not None:
         if request.version is not None:
             raise ConfigError(
                 "a configured provider repository installs its checkout version, never an "
@@ -736,9 +904,15 @@ def service_install_provider(
                     else ""
                 )
             )
+        _require_allowed_partial(allowed_builds, package=request.package)
         with package_preparation_errors():
             source = _repository_fingerprint(operator, request.package)
     elif request.package:
+        _require_allowed_partial(
+            allowed_builds,
+            package=request.package,
+            version=request.version,
+        )
         index_urls = _index_urls(operator)
         if request.offline:
             local_index_urls = tuple(url for url in index_urls if url.startswith("file:"))
@@ -756,7 +930,19 @@ def service_install_provider(
             _refuse_unexpected_build(
                 release.name, "a wheel", "sha256:" + release.sha256, expected_build.wheel_sha256
             )
+        _require_allowed_partial(
+            allowed_builds,
+            package=release.name,
+            version=release.version,
+            wheel_sha256="sha256:" + release.sha256,
+        )
         source = {"index": release.index_url, "wheel": release.filename, "sha256": release.sha256}
+    elif request.wheel is not None and request.lock_digest is not None:
+        _require_allowed_partial(
+            allowed_builds,
+            wheel_sha256=request.wheel.digest,
+            lock_sha256=request.lock_digest,
+        )
     if expected_build is not None and release is None:
         raise ConfigError("an expected build pins only an install by name from a provider index")
     identifier = "sha256:" + canonical_digest(
@@ -784,7 +970,14 @@ def service_install_provider(
     ) as mode:
         if mode.previewing:
             return _preview_installation(
-                instance, mode, request, identifier, directory, actor_id, timestamp
+                instance,
+                mode,
+                request,
+                identifier,
+                directory,
+                actor_id,
+                timestamp,
+                allowed_builds=allowed_builds,
             )
     refuse_write_while_previewing("provider installation")
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -803,6 +996,7 @@ def service_install_provider(
                 release,
                 mode=mode,
                 expected_build=expected_build,
+                allowed_builds=allowed_builds,
             )
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
@@ -816,6 +1010,8 @@ def _preview_installation(
     directory: Path,
     actor_id: str,
     timestamp: str,
+    *,
+    allowed_builds: frozenset[AllowedProviderBuildKey] | None = None,
 ) -> ProviderInstallResult:
     """What an install would do, with nothing fetched, built, registered or proposed (R12).
 
@@ -835,6 +1031,32 @@ def _preview_installation(
         "coordinate": AcceptedCoordinate.from_internal(mode.head),
     }
     if not prepared_path.is_file():
+        if (
+            allowed_builds is not None
+            and request.package is None
+            and request.wheel is not None
+            and request.lock_digest is not None
+        ):
+            access = BodyAccessContext(principal_id="provider-installation", can_read_body=True)
+            with tempfile.TemporaryDirectory(prefix="cruxible-allowlist-preview-") as tmpdir:
+                wheel_path = Path(tmpdir) / request.wheel.filename
+                lock_path = Path(tmpdir) / "uv.lock"
+                wheel_path.write_bytes(
+                    instance.body_store().read(request.wheel.digest, access=access)
+                )
+                lock_path.write_bytes(
+                    instance.body_store().read(request.lock_digest, access=access)
+                )
+                with package_preparation_errors():
+                    wheel_pin = toolchain("wheels").wheel_pin(wheel_path)
+                    locked = toolchain("resolution").load_uv_lock(lock_path)
+            _require_allowed_exact_build(
+                allowed_builds,
+                package=wheel_pin.name,
+                version=wheel_pin.version,
+                wheel_sha256=wheel_pin.artifact_id,
+                lock_sha256=locked.lock_sha256,
+            )
         return ProviderInstallResult(
             installation_id=identifier,
             provider_id=name,
@@ -850,6 +1072,7 @@ def _preview_installation(
             ),
         )
     document, provider = _retained_registration(prepared_path)
+    _require_allowed_provider_artifact(allowed_builds, provider)
     candidate_tree, changed, build = _definition_changes(
         instance, document, provider, mode.head.git_oid
     )
@@ -935,7 +1158,7 @@ def _registration_suffix(
 def _refuse_unavailable_lane(operator: ProviderRuntimeOperator) -> None:
     """Refuse with the lane's own cause and repair when it cannot hold deployments."""
 
-    if operator.process_leases is not None:
+    if operator.process_leases is not None and operator.unavailable_reason is None:
         return
     refusal = operator.lane_refusal()
     message = refusal.refusal_message
@@ -1149,6 +1372,8 @@ def _prepare_installation(
     source: str | dict[str, str] | None,
     release: IndexRelease | None,
     expected_build: ExpectedProviderBuild | None,
+    *,
+    allowed_builds: frozenset[AllowedProviderBuildKey] | None = None,
 ) -> _PreparedInstallation:
     """The retained preparation of this installation, or a fresh one (fetch, build, verify)."""
 
@@ -1160,6 +1385,7 @@ def _prepare_installation(
         saved = json.loads(prepared_path.read_bytes())
         document = PackageRegistrationDocumentV1.model_validate(saved["document"])
         provider = _prepared_provider(saved["provider"])
+        _require_allowed_provider_artifact(allowed_builds, provider)
         configured = ProviderDeploymentConfigV1.model_validate(saved["deployment"])
         _pin_prepared_environment(cache_root, env_pins, configured, provider)
         # If publication completed before a crash updating prepared.json, reuse
@@ -1211,7 +1437,13 @@ def _prepare_installation(
         custody.mkdir(exist_ok=True, mode=0o700)
         with package_preparation_errors():
             wheel, lock_path, dependencies = _source_files(
-                instance, operator, request, custody, release, expected_build
+                instance,
+                operator,
+                request,
+                custody,
+                release,
+                expected_build,
+                allowed_builds=allowed_builds,
             )
             if (
                 release is None
@@ -1246,6 +1478,7 @@ def _prepare_installation(
                 cache_root, staging=custody, published=custody, files=custody_files()
             )
         document, provider, deployment = prepared.document, prepared.provider, prepared.deployment
+        _require_allowed_provider_artifact(allowed_builds, provider)
         shared_runtime_dir = operator.state_root / "provider-environments" / "runtimes"
         verification = verify_provider_installation(
             provider, deployment, shared_runtime_dir=shared_runtime_dir
@@ -1296,6 +1529,7 @@ def _install_locked(
     *,
     mode: ChangeMode,
     expected_build: ExpectedProviderBuild | None = None,
+    allowed_builds: frozenset[AllowedProviderBuildKey] | None = None,
 ) -> ProviderInstallResult:
     prepared_path = directory / "prepared.json"
     cache_root = operator.state_root / "provider-environments"
@@ -1305,19 +1539,32 @@ def _install_locked(
         env_pins = batch._env_pins if batched and batch is not None else local_pins
         pin_token = _ACTIVE_ENV_PINS.set(env_pins)
         try:
-            prepared = _prepare_installation(
-                instance,
-                operator,
-                request,
-                directory,
-                source,
-                release,
-                expected_build,
-            )
+            if allowed_builds is None:
+                prepared = _prepare_installation(
+                    instance,
+                    operator,
+                    request,
+                    directory,
+                    source,
+                    release,
+                    expected_build,
+                )
+            else:
+                prepared = _prepare_installation(
+                    instance,
+                    operator,
+                    request,
+                    directory,
+                    source,
+                    release,
+                    expected_build,
+                    allowed_builds=allowed_builds,
+                )
         finally:
             _ACTIVE_ENV_PINS.reset(pin_token)
         document, provider, configured = prepared.document, prepared.provider, prepared.configured
         deployment, rewrite_prepared = prepared.deployment, prepared.rewrite_prepared
+        _require_allowed_provider_artifact(allowed_builds, provider)
         _pin_prepared_environment(cache_root, env_pins, configured, provider)
         # Before the deployment is registered: the Provider law holds against the
         # Contracts its operations pin.
@@ -1327,6 +1574,7 @@ def _install_locked(
             candidate_tree, changed, build = _definition_changes(
                 instance, document, provider, batch.base_oid
             )
+            _require_allowed_provider_artifact(allowed_builds, build)
             _pin_prepared_environment(cache_root, env_pins, configured, build)
             registered = not changed
             path = provider_path(build.identity.name)
@@ -1367,6 +1615,7 @@ def _install_locked(
         candidate_tree, changed, build = _definition_changes(
             instance, document, provider, base.git_oid
         )
+        _require_allowed_provider_artifact(allowed_builds, build)
         _pin_prepared_environment(cache_root, env_pins, configured, build)
         registered = not changed
         move = _InstallMove()

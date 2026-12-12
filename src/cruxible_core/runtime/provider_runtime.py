@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -22,6 +23,7 @@ from pydantic import (
 
 from cruxible_client.contracts import ProviderLaneUnavailableCode
 from cruxible_client.contracts.artifacts import ArtifactPin
+from cruxible_client.contracts.canonical import Sha256Value
 from cruxible_client.contracts.provider_execution import (
     ProviderSecretResolutionPlan,
     VerifiedProviderBinding,
@@ -34,13 +36,16 @@ from cruxible_core.providers.builtin_runtime import (
     builtin_provider_binding,
 )
 from cruxible_core.providers.provider_local_runtime import (
+    AllowedProviderBuildKey,
     EnvironmentProviderSecretResolver,
     FileProviderSecretStore,
     LocalProviderDeploymentV1,
     LocalProviderExecutionDriver,
     ProviderInstallationVerification,
     ProviderLocalRuntimeInvoker,
+    ProviderSecretResolverProtocol,
     ProviderSecretResolverRegistry,
+    require_provider_build_allowed_for_runtime,
     verification_format_upgrade,
     verify_provider_installation,
 )
@@ -62,6 +67,13 @@ from cruxible_core.providers.provider_process_leases import (
     ProviderProcessRecoveryResultV1,
 )
 from cruxible_core.runtime.instance import PlaybillInstance
+from cruxible_core.runtime.secret_resolvers import (
+    PROVIDER_SECRET_RESOLVER_ENTRY_POINT_GROUP,
+    discover_provider_secret_resolvers,
+    provider_secret_resolver_registry_generation,
+    register_provider_secret_resolver,
+    registered_provider_secret_resolvers,
+)
 from cruxible_core.storage.preview_fence import refuse_write_while_previewing
 
 PROVIDER_RUNTIME_CONFIG_PATH = Path("daemon/provider-runtime.json")
@@ -95,8 +107,44 @@ _CONSTRUCTION_STAGE_DEPENDENTS: Mapping[
 }
 
 
+_ALLOWED_PROVIDER_PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+_ALLOWED_PROVIDER_VERSION_RE = re.compile(r"^[0-9A-Za-z.+_-]+$")
+
+
 class _StrictOperationalModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class AllowedProviderBuildV1(_StrictOperationalModel):
+    """One exact provider build permitted by daemon-wide allowlist policy."""
+
+    package: str = Field(min_length=1, max_length=128)
+    version: str = Field(min_length=1, max_length=64)
+    wheel_sha256: str
+    lock_sha256: str
+
+    @field_validator("package")
+    @classmethod
+    def _package(cls, value: str) -> str:
+        if _ALLOWED_PROVIDER_PACKAGE_RE.fullmatch(value) is None:
+            raise ValueError("allowed provider package must be a lowercase distribution name")
+        return value
+
+    @field_validator("version")
+    @classmethod
+    def _version(cls, value: str) -> str:
+        if _ALLOWED_PROVIDER_VERSION_RE.fullmatch(value) is None:
+            raise ValueError("allowed provider version must be a distribution version")
+        return value
+
+    @field_validator("wheel_sha256", "lock_sha256")
+    @classmethod
+    def _digest(cls, value: str) -> str:
+        Sha256Value.from_tagged(value)
+        return value
+
+    def key(self) -> AllowedProviderBuildKey:
+        return (self.package, self.version, self.wheel_sha256, self.lock_sha256)
 
 
 class ProviderDeploymentConfigV1(_StrictOperationalModel):
@@ -176,6 +224,14 @@ class ProviderRuntimeOperationalConfigV1(_StrictOperationalModel):
     workspace_allowed_roots: tuple[str, ...] = ()
     provider_repository: str | None = None
     provider_index_urls: tuple[str, ...] = ()
+    #: Optional daemon-wide provider-build allowlist. Unset (null) keeps the local
+    #: unrestricted default; set (including an empty list) fails closed at install
+    #: and bind for every non-builtin provider not listed with exact package,
+    #: version, wheel_sha256, and lock_sha256.
+    allowed_provider_builds: tuple[AllowedProviderBuildV1, ...] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
     #: Where Capture uploads stage (a daemon-owned directory outside the state
     #: root). Unset, the daemon refuses uploads.
     upload_root: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -239,6 +295,35 @@ class ProviderRuntimeOperationalConfigV1(_StrictOperationalModel):
             raise ValueError("Provider deployments must be digest-sorted and unique")
         return value
 
+    @field_validator("allowed_provider_builds")
+    @classmethod
+    def _allowed_provider_builds(
+        cls, value: tuple[AllowedProviderBuildV1, ...] | None
+    ) -> tuple[AllowedProviderBuildV1, ...] | None:
+        if value is None:
+            return None
+        keys = tuple(item.key() for item in value)
+        if len(keys) != len(set(keys)):
+            raise ValueError("Allowed provider builds must be unique")
+        return tuple(
+            sorted(
+                value,
+                key=lambda item: (
+                    item.package.encode("utf-8"),
+                    item.version.encode("utf-8"),
+                    item.wheel_sha256.encode("ascii"),
+                    item.lock_sha256.encode("ascii"),
+                ),
+            )
+        )
+
+    def allowed_provider_build_keys(self) -> frozenset[AllowedProviderBuildKey] | None:
+        """Exact allowed ``(package, version, wheel_sha256, lock_sha256)`` keys, or None."""
+
+        if self.allowed_provider_builds is None:
+            return None
+        return frozenset(item.key() for item in self.allowed_provider_builds)
+
 
 PROVIDER_LANE_NOT_APPLICABLE_DETAIL = (
     "this hosted profile runs no installed Provider code: the lane is out of scope here, "
@@ -293,8 +378,13 @@ def pinned_provider_catalogs(
 class ProviderRuntimeOperator:
     """One daemon process's local custody, leases, and installed deployments."""
 
-    def __init__(self, state_root: Path) -> None:
-        self._initialize_degraded(state_root)
+    def __init__(
+        self,
+        state_root: Path,
+        *,
+        extra_secret_resolvers: Sequence[ProviderSecretResolverProtocol] = (),
+    ) -> None:
+        self._initialize_degraded(state_root, extra_secret_resolvers=extra_secret_resolvers)
         if not self._initialize_state_root():
             self._pending_construction_stages.update(_FILESYSTEM_CONSTRUCTION_STAGES)
             return
@@ -309,7 +399,12 @@ class ProviderRuntimeOperator:
         operator.mark_unavailable("provider_runtime_recovery_failed", message, retryable=True)
         return operator
 
-    def _initialize_degraded(self, state_root: Path) -> None:
+    def _initialize_degraded(
+        self,
+        state_root: Path,
+        *,
+        extra_secret_resolvers: Sequence[ProviderSecretResolverProtocol] = (),
+    ) -> None:
         """Initialize every field needed by refusal and status paths without filesystem I/O."""
 
         self.state_root = state_root
@@ -345,11 +440,42 @@ class ProviderRuntimeOperator:
         self.config = ProviderRuntimeOperationalConfigV1()
         self.process_leases: ProviderProcessLeaseStore | None = None
         self.secret_store: FileProviderSecretStore | None = None
-        self.secret_resolvers = ProviderSecretResolverRegistry(
-            (EnvironmentProviderSecretResolver(),)
+        self._env_secret_resolver = EnvironmentProviderSecretResolver()
+        self._extra_secret_resolvers: tuple[ProviderSecretResolverProtocol, ...] = tuple(
+            extra_secret_resolvers
         )
+        self._secret_resolvers_override: ProviderSecretResolverRegistry | None = None
+        self._secret_resolvers_generation = -1
+        self._secret_resolvers = self._build_secret_resolver_registry_locked()
         self.driver = LocalProviderExecutionDriver()
         self.deployments: dict[str, LocalProviderDeploymentV1] = {}
+
+    def _build_secret_resolver_registry_locked(self) -> ProviderSecretResolverRegistry:
+        registered = registered_provider_secret_resolvers()
+        generation = provider_secret_resolver_registry_generation()
+        ordered: list[ProviderSecretResolverProtocol] = list(registered.values())
+        ordered.extend(self._extra_secret_resolvers)
+        ordered.append(self._env_secret_resolver)
+        if self.secret_store is not None:
+            ordered.append(self.secret_store)
+        registry = ProviderSecretResolverRegistry(tuple(ordered))
+        self._secret_resolvers_generation = generation
+        return registry
+
+    @property
+    def secret_resolvers(self) -> ProviderSecretResolverRegistry:
+        with self._lock:
+            if self._secret_resolvers_override is not None:
+                return self._secret_resolvers_override
+            if self._secret_resolvers_generation != provider_secret_resolver_registry_generation():
+                self._secret_resolvers = self._build_secret_resolver_registry_locked()
+            return self._secret_resolvers
+
+    @secret_resolvers.setter
+    def secret_resolvers(self, value: ProviderSecretResolverRegistry) -> None:
+        with self._lock:
+            self._secret_resolvers_override = value
+            self._secret_resolvers = value
 
     def _initialize_state_root(self) -> bool:
         try:
@@ -419,10 +545,10 @@ class ProviderRuntimeOperator:
                     self.state_root / "daemon" / "provider-secrets",
                     anchor=self.state_root,
                 )
-                self.secret_store = secret_store
-                self.secret_resolvers = ProviderSecretResolverRegistry(
-                    (EnvironmentProviderSecretResolver(), secret_store)
-                )
+                with self._lock:
+                    self.secret_store = secret_store
+                    if self._secret_resolvers_override is None:
+                        self._secret_resolvers = self._build_secret_resolver_registry_locked()
             except (OSError, ProviderLocalRuntimeRefused) as exc:
                 self._mark_construction_failure("secret store", exc)
             else:
@@ -735,6 +861,18 @@ class ProviderRuntimeOperator:
     ]:
         return self._lane_status_snapshot
 
+    def require_operational_config(self) -> ProviderRuntimeOperationalConfigV1:
+        """Return validated operational config, failing closed if config load failed."""
+
+        with self._lock:
+            self._lazy_rearm_locked()
+            if (
+                "operational config" in self._construction_failures
+                or "state root" in self._construction_failures
+            ):
+                raise self.lane_refusal()
+            return self.config
+
     def invoker_for(
         self,
         instance: PlaybillInstance,
@@ -758,6 +896,7 @@ class ProviderRuntimeOperator:
                     _UnavailableProviderRuntimeInvoker(refusal=self.lane_refusal())
                 )
             assert self.process_leases is not None
+            allowed_builds = self.config.allowed_provider_build_keys()
         selected = tuple(pin for pin in pins if pin.target.kind == "Provider")
         providers = (
             pinned_provider_catalogs(instance, instance.coordinate_for_oid(accepted_oid), selected)
@@ -770,6 +909,7 @@ class ProviderRuntimeOperator:
             secret_resolvers=self.secret_resolvers,
             process_leases=self.process_leases,
             driver=self.driver,
+            allowed_provider_builds=allowed_builds,
         )
         return BuiltinDispatchingInvoker(_OperatorBoundProviderRuntimeInvoker(self, invoker))
 
@@ -794,6 +934,8 @@ class ProviderRuntimeOperator:
             self._lazy_rearm_locked()
             if self.unavailable_reason is not None:
                 raise self.lane_refusal()
+            allowed_builds = self.config.allowed_provider_build_keys()
+            require_provider_build_allowed_for_runtime(accepted_provider.provider, allowed_builds)
             candidates = tuple(
                 deployment
                 for _digest, deployment in sorted(self.deployments.items())
@@ -807,6 +949,7 @@ class ProviderRuntimeOperator:
                     operation,
                     implementation_digest,
                     deployment,
+                    allowed_provider_builds=allowed_builds,
                 ).binding
             except ProviderLocalRuntimeRefused as exc:
                 last_refusal = exc
@@ -1050,9 +1193,14 @@ class _UnavailableProviderRuntimeInvoker:
 
 
 __all__ = [
+    "AllowedProviderBuildV1",
     "PROVIDER_RUNTIME_CONFIG_PATH",
+    "PROVIDER_SECRET_RESOLVER_ENTRY_POINT_GROUP",
     "ProviderDeploymentConfigV1",
     "ProviderRuntimeOperationalConfigV1",
     "ProviderRuntimeOperator",
     "ProviderRecoveryFoldDisposition",
+    "discover_provider_secret_resolvers",
+    "register_provider_secret_resolver",
+    "registered_provider_secret_resolvers",
 ]

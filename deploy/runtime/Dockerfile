@@ -1,6 +1,10 @@
 # syntax=docker/dockerfile:1.7
 
+FROM ghcr.io/astral-sh/uv:0.13.7 AS uv
+
 FROM ghcr.io/astral-sh/uv:0.8.15-python3.11-bookworm-slim AS builder
+
+COPY --from=uv --chown=root:root /uv /usr/local/bin/uv
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy
@@ -43,11 +47,14 @@ RUN groupadd --system cruxible \
 WORKDIR /app
 
 COPY --from=builder --chown=cruxible:cruxible /app/.venv /app/.venv
+COPY --from=uv --chown=root:root /uv /usr/local/bin/uv
 COPY --from=oras --chown=root:root /bin/oras /usr/local/bin/oras
 COPY --chown=root:root deploy/runtime/entrypoint.sh /usr/local/bin/cruxible-runtime-entrypoint
 
-RUN chmod 0755 /usr/local/bin/cruxible-runtime-entrypoint /usr/local/bin/oras \
-    && oras version
+RUN chmod 0755 /usr/local/bin/cruxible-runtime-entrypoint /usr/local/bin/oras /usr/local/bin/uv \
+    && oras version \
+    && uv --version \
+    && /usr/local/bin/uv --version
 
 USER cruxible
 

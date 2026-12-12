@@ -154,6 +154,10 @@ from cruxible_core.providers.package_inspection import (
     InspectedProviderPackage,
     inspect_provider_package,
 )
+from cruxible_core.providers.provider_local_runtime import (
+    AllowedProviderBuildKey,
+    provider_build_identity_tuple,
+)
 from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.service.authoring.documents import (
     activation_not_permitted_detail,
@@ -168,6 +172,8 @@ from cruxible_core.service.change_preview import (
 from cruxible_core.service.procedures.provider_installation import (
     BatchedProviderPreparations,
     ExpectedProviderBuild,
+    _require_allowed_exact_build,
+    _require_allowed_provider_artifact,
     collect_provider_preparations,
 )
 from cruxible_core.service.proposals.proposals import open_proposal_at_target
@@ -2308,6 +2314,8 @@ def _default_implementers(
     tree: Mapping[str, bytes],
     provider: KitProvider,
     contents: Mapping[str, bytes],
+    *,
+    allowed_provider_builds: frozenset[AllowedProviderBuildKey] | None = None,
 ) -> tuple[str, ...]:
     """The live builds here that stand in for an index default, or none.
 
@@ -2376,6 +2384,11 @@ def _default_implementers(
                 if row.effect != need.capability.effect:
                     continue
                 build = builds(row.build, row.build_digest)
+                if allowed_provider_builds is not None and (
+                    build is None
+                    or provider_build_identity_tuple(build) not in allowed_provider_builds
+                ):
+                    continue
                 operation = (
                     None
                     if build is None
@@ -2401,6 +2414,7 @@ def _provider_steps(
     inspected: Mapping[str, InspectedProviderPackage] | None = None,
     *,
     contents: Mapping[str, bytes],
+    allowed_provider_builds: frozenset[AllowedProviderBuildKey] | None = None,
 ) -> tuple[list[KitProviderStep], list[KitProvider]]:
     """One step per provider package, and the ones still to install.
 
@@ -2426,9 +2440,19 @@ def _provider_steps(
         implementers = (
             ()
             if state == "installed"
-            else _default_implementers(connection, tree, provider, contents)
+            else _default_implementers(
+                connection,
+                tree,
+                provider,
+                contents,
+                allowed_provider_builds=allowed_provider_builds,
+            )
         )
         if state == "installed":
+            if allowed_provider_builds is not None:
+                held_path = provider_path(provider.build)
+                held = parse_provider(tree[held_path], path=held_path)
+                _require_allowed_provider_artifact(allowed_provider_builds, held)
             steps.append(KitProviderStep(**named, action="unchanged"))
         elif implementers:
             steps.append(
@@ -2443,6 +2467,14 @@ def _provider_steps(
             # S7: the consumer retired this build; the kit keeps that retirement.
             steps.append(KitProviderStep(**named, action="kept_retired", detail="kept retired"))
         elif state == "missing":
+            if allowed_provider_builds is not None:
+                _require_allowed_exact_build(
+                    allowed_provider_builds,
+                    package=provider.package,
+                    version=provider.version,
+                    wheel_sha256=provider.wheel.sha256,
+                    lock_sha256=provider.lock.sha256,
+                )
             missing.append(provider)
             steps.append(
                 KitProviderStep(
@@ -2896,6 +2928,7 @@ def service_add_kit(
     timestamp: str,
     install_provider: ProviderInstaller | None = None,
     may_activate: bool = True,
+    allowed_provider_builds: frozenset[AllowedProviderBuildKey] | None = None,
 ) -> KitChangeResult:
     """Propose the diff that brings this instance to one kit release.
 
@@ -2934,6 +2967,7 @@ def service_add_kit(
             timestamp=timestamp,
             install_provider=install_provider,
             may_activate=may_activate,
+            allowed_provider_builds=allowed_provider_builds,
         )
         previewing = mode.previewing
     template = request.bundle.manifest.automation_template
@@ -2976,6 +3010,7 @@ def _add_kit(
     timestamp: str,
     install_provider: ProviderInstaller | None = None,
     may_activate: bool = True,
+    allowed_provider_builds: frozenset[AllowedProviderBuildKey] | None = None,
 ) -> KitChangeResult:
     assert mode.head is not None
     bundle = request.bundle
@@ -3087,7 +3122,12 @@ def _add_kit(
             )
     with instance.bind_accepted_projection(mode.head) as projection:
         steps, missing = _provider_steps(
-            projection.typed.connection, tree, manifest, inspected, contents=contents
+            projection.typed.connection,
+            tree,
+            manifest,
+            inspected,
+            contents=contents,
+            allowed_provider_builds=allowed_provider_builds,
         )
     described: dict[str, object] = {
         "transition": transition,
@@ -3337,6 +3377,24 @@ def _add_kit(
     described["repins"] = repins
     described["stops"] = stops
     described["automation_carries"] = automation_carries
+    if allowed_provider_builds is not None:
+        for path, content in sorted(writes.items()):
+            state = parse_dependency_artifact(path, content, by_name=True)
+            if state is None:
+                continue
+            for pin in state.pins:
+                if not isinstance(pin, ArtifactPin) or pin.target.kind != "Provider":
+                    continue
+                if _builtin("Provider", pin.target.name, pin.artifact_digest):
+                    continue
+                prov_path = provider_path(pin.target.name)
+                raw_provider = effective_tree.get(prov_path)
+                if raw_provider is None:
+                    continue
+                _require_allowed_provider_artifact(
+                    allowed_provider_builds,
+                    parse_provider(raw_provider, path=prov_path),
+                )
     plan = tuple(sorted(diff.plan, key=lambda item: item.path))
     if blocked:
         return KitChangeResult(

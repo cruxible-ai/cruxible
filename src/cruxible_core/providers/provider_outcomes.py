@@ -71,6 +71,7 @@ _MAPPING: dict[str, tuple[str, str]] = {
 }
 _LOCAL_MAPPING: dict[str, tuple[str, str]] = {
     "provider_unavailable": ("node_refusal", "executor"),
+    "provider_build_not_allowed": ("node_refusal", "deployment"),
     # The lane precondition is the operator's environment, not a fence fault.
     "provider_runtime_directory_unavailable": ("operational", "deployment"),
     "secret_epoch_unavailable": ("operational", "custody"),
