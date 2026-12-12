@@ -9,11 +9,11 @@ and ambiguity without enumerating a name's retained builds.
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 
+from cruxible_client.contracts.primitives import canonical_json
 from cruxible_client.contracts.providers import parse_provider, provider_build_key, provider_digest
 from cruxible_core.indexes.sql_batch import execute_in, execute_values, insert_rows, select_in
 from cruxible_core.ledger.git import _proven_blob_entries
@@ -334,7 +334,7 @@ def refresh_provider_heads(
                         for touch_seq, reg_seq, path in scored
                         if (touch_seq, reg_seq) == best_key
                     )
-                    last_retired_json = json.dumps(ret_paths, separators=(",", ":"))
+                    last_retired_json = canonical_json(ret_paths)
                 else:
                     last_retired_json = "[]"
         elif amb_int:
@@ -347,10 +347,10 @@ def refresh_provider_heads(
                     (pname_str, int(first_seq)),
                 )
             ]
-            paths_json = json.dumps(tied_paths, separators=(",", ":"))
+            paths_json = canonical_json(tied_paths)
             last_retired_json = "[]"
         else:
-            paths_json = json.dumps([str(head_path)], separators=(",", ":"))
+            paths_json = canonical_json([str(head_path)])
             last_retired_json = "[]"
         heads.append((pname, ident, amb_int, paths_json, last_retired_json))
     insert_rows(
