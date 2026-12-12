@@ -18,8 +18,12 @@ from cruxible_client.authoring.examples import (
     AUTHORING_EXAMPLE_FACTORIES,
     claim_flow_a_example,
 )
-from cruxible_client.authoring.inputs import AuthoringInput, ClaimDispositionInput, ClaimInput
 from cruxible_client.authoring.sdk_types import Disposition
+from cruxible_client.contracts.authoring.inputs import (
+    AuthoringInput,
+    ClaimDispositionInput,
+    ClaimInput,
+)
 from cruxible_client.contracts.authoring.models import AuthoringExistingClaimDisposition
 
 

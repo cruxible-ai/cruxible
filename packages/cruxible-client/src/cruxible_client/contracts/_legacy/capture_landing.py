@@ -1,4 +1,4 @@
-"""Partitioned operational landing journal for inert Capture envelopes."""
+"""Minimal frozen verifier for v1/v2 Capture landing events, cursors, and replay."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ _RAW_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class CaptureJournalError(FormatError):
-    """A landing append violates partition, idempotency, or chain law."""
+    """A frozen Capture landing event or replay chain violates its digest or link law."""
 
 
 class _StrictJournalModel(BaseModel):
@@ -32,6 +32,8 @@ class _StrictJournalModel(BaseModel):
 
 
 class CaptureLandingEventV1(_StrictJournalModel):
+    """Frozen v1 Capture landing event wire format."""
+
     tag: Literal["playbill-capture-landing-v1"] = "playbill-capture-landing-v1"
     instance_id: str
     partition_id: str
@@ -79,7 +81,7 @@ class CaptureLandingEventV1(_StrictJournalModel):
 
 
 class CaptureLandingEvent(_StrictJournalModel):
-    """Landing successor whose sequence and cursor read SETTLEMENT ORDER.
+    """Frozen v2 Capture landing event whose sequence reads SETTLEMENT ORDER.
 
     ``landed_at`` reads EVALUATION INSTANT.
     """
@@ -141,6 +143,8 @@ CaptureLandingEventAny: TypeAlias = Annotated[
 
 
 class CaptureCursor(_StrictJournalModel):
+    """Frozen v1 Capture landing cursor grammar."""
+
     tag: Literal["playbill-capture-cursor-v1"] = "playbill-capture-cursor-v1"
     partition_id: str
     sequence: int = Field(ge=0, le=(2**64) - 1)
@@ -154,7 +158,7 @@ class CaptureCursor(_StrictJournalModel):
         return value
 
     @classmethod
-    def parse(cls, value: str) -> "CaptureCursor":
+    def parse(cls, value: str) -> CaptureCursor:
         prefix = "playbill-capture-cursor-v1:"
         if not value.startswith(prefix):
             raise CaptureJournalError("Capture cursor has an unsupported version")
@@ -223,44 +227,79 @@ def capture_landing_event_id(event: CaptureLandingEventAny) -> str:
     return typed_digest(Sha256Value, domain, payload).value
 
 
-def _event_receipt_digest(event: CaptureLandingEventAny) -> str:
-    return (
-        event.run_receipt_digest
-        if isinstance(event, CaptureLandingEventV1)
-        else event.producer_receipt_digest
+def build_capture_landing_event(
+    *,
+    instance_id: str,
+    envelope: CaptureEnvelopeAny,
+    sequence: int,
+    previous_event_digest: str | None,
+    landed_at: datetime,
+    idempotency_key: str,
+) -> CaptureLandingEventAny:
+    """Construct one frozen v1 or v2 Capture landing event matching its envelope."""
+
+    expected_key = capture_landing_idempotency_key(instance_id=instance_id, envelope=envelope)
+    if idempotency_key != expected_key:
+        raise CaptureJournalError("landing idempotency key does not match its exact preimage")
+    partition_id = capture_partition_id(instance_id=instance_id, envelope=envelope)
+    common = {
+        "instance_id": instance_id,
+        "partition_id": partition_id,
+        "sequence": sequence,
+        "event_id": "0" * 64,
+        "idempotency_key": idempotency_key,
+        "capture_digest": capture_digest(envelope).tagged,
+        "capture_contract_digest": envelope.capture_contract_digest,
+        "run_coordinate": envelope.run_coordinate,
+        "producer_binding_digest": envelope.producer_binding_digest,
+        "previous_event_digest": previous_event_digest,
+        "landed_at": landed_at,
+    }
+    provisional: CaptureLandingEventAny = (
+        CaptureLandingEventV1.model_validate(
+            {**common, "run_receipt_digest": envelope.run_receipt_digest}
+        )
+        if isinstance(envelope, CaptureEnvelopeV1)
+        else CaptureLandingEvent.model_validate(
+            {**common, "producer_receipt_digest": envelope.producer_receipt_digest}
+        )
     )
+    return provisional.model_copy(update={"event_id": capture_landing_event_id(provisional)})
 
 
 def _envelope_receipt_digest(envelope: CaptureEnvelopeAny) -> str:
-    return (
-        envelope.run_receipt_digest
-        if isinstance(envelope, CaptureEnvelopeV1)
-        else envelope.producer_receipt_digest
-    )
+    if isinstance(envelope, CaptureEnvelope):
+        return envelope.producer_receipt_digest
+    return envelope.run_receipt_digest
 
 
-class InMemoryCaptureLandingJournal:
-    """Reference semantics for an append-only per-partition journal."""
+def _event_receipt_digest(event: CaptureLandingEventAny) -> str:
+    if isinstance(event, CaptureLandingEvent):
+        return event.producer_receipt_digest
+    return event.run_receipt_digest
 
-    def __init__(self) -> None:
-        self._partitions: dict[str, list[CaptureLandingEventAny]] = {}
-        self._idempotency: dict[str, CaptureLandingEventAny] = {}
 
-    def append(
-        self,
-        *,
-        instance_id: str,
-        envelope: CaptureEnvelopeAny,
-        landed_at: datetime,
-        idempotency_key: str,
-    ) -> CaptureLandingEventAny:
+def verify_capture_landing_replay(
+    events: Sequence[CaptureLandingEventAny],
+    *,
+    envelopes: Mapping[str, CaptureEnvelopeAny],
+) -> tuple[CaptureLandingEventAny, ...]:
+    """Verify a mixed v1/v2 Capture landing chain from genesis against its exact envelopes."""
+
+    partitions: dict[str, list[CaptureLandingEventAny]] = {}
+    by_idempotency_key: dict[str, CaptureLandingEventAny] = {}
+    replayed: list[CaptureLandingEventAny] = []
+    for event in events:
+        envelope = envelopes.get(event.capture_digest)
+        if envelope is None or capture_digest(envelope).tagged != event.capture_digest:
+            raise CaptureJournalError("Capture landing replay lacks its exact envelope")
         expected_key = capture_landing_idempotency_key(
-            instance_id=instance_id,
+            instance_id=event.instance_id,
             envelope=envelope,
         )
-        if idempotency_key != expected_key:
+        if event.idempotency_key != expected_key:
             raise CaptureJournalError("landing idempotency key does not match its exact preimage")
-        existing = self._idempotency.get(idempotency_key)
+        existing = by_idempotency_key.get(event.idempotency_key)
         if existing is not None:
             if (
                 existing.capture_digest != capture_digest(envelope).tagged
@@ -269,113 +308,42 @@ class InMemoryCaptureLandingJournal:
                 or existing.producer_binding_digest != envelope.producer_binding_digest
             ):
                 raise CaptureJournalError("landing retry reuses a key with a different payload")
-            return existing
-        partition_id = capture_partition_id(instance_id=instance_id, envelope=envelope)
-        partition = self._partitions.setdefault(partition_id, [])
-        sequence = len(partition)
-        previous = partition[-1].event_id if partition else None
-        common = {
-            "instance_id": instance_id,
-            "partition_id": partition_id,
-            "sequence": sequence,
-            "event_id": "0" * 64,
-            "idempotency_key": idempotency_key,
-            "capture_digest": capture_digest(envelope).tagged,
-            "capture_contract_digest": envelope.capture_contract_digest,
-            "run_coordinate": envelope.run_coordinate,
-            "producer_binding_digest": envelope.producer_binding_digest,
-            "previous_event_digest": previous,
-            "landed_at": landed_at,
-        }
-        provisional: CaptureLandingEventAny = (
-            CaptureLandingEventV1.model_validate(
-                {**common, "run_receipt_digest": envelope.run_receipt_digest}
-            )
-            if isinstance(envelope, CaptureEnvelopeV1)
-            else CaptureLandingEvent.model_validate(
-                {**common, "producer_receipt_digest": envelope.producer_receipt_digest}
-            )
-        )
-        event = provisional.model_copy(update={"event_id": capture_landing_event_id(provisional)})
-        partition.append(event)
-        self._idempotency[idempotency_key] = event
-        return event
-
-    def events_after(self, cursor: str | None = None) -> tuple[CaptureLandingEventAny, ...]:
-        if cursor is None:
-            return tuple(
-                event
-                for partition_id in sorted(self._partitions)
-                for event in self._partitions[partition_id]
-            )
-        parsed = CaptureCursor.parse(cursor)
-        partition = self._partitions.get(parsed.partition_id)
-        if partition is None or parsed.sequence >= len(partition):
-            raise CaptureJournalError("Capture cursor does not resolve in this journal")
-        anchor = partition[parsed.sequence]
-        if anchor.event_id != parsed.event_id:
-            raise CaptureJournalError("Capture cursor event does not match its partition chain")
-        return tuple(partition[parsed.sequence + 1 :])
-
-    def vector_cursor(self) -> tuple[CaptureCursor, ...]:
-        return tuple(
-            CaptureCursor(
-                partition_id=partition_id,
-                sequence=events[-1].sequence,
-                event_id=events[-1].event_id,
-            )
-            for partition_id, events in sorted(self._partitions.items())
-            if events
-        )
-
-    def verify(self) -> None:
-        for partition_id, partition in self._partitions.items():
-            previous: str | None = None
-            for sequence, event in enumerate(partition):
-                if (
-                    event.partition_id != partition_id
-                    or event.sequence != sequence
-                    or event.previous_event_digest != previous
-                    or capture_landing_event_id(event.model_copy(update={"event_id": "0" * 64}))
-                    != event.event_id
-                ):
-                    raise CaptureJournalError("Capture landing partition chain is corrupt")
-                previous = event.event_id
-
-    @classmethod
-    def replay_from_genesis(
-        cls,
-        events: Sequence[CaptureLandingEventAny],
-        *,
-        envelopes: Mapping[str, CaptureEnvelopeAny],
-    ) -> "InMemoryCaptureLandingJournal":
-        """Rebuild each event under the exact wire version its Capture carries."""
-
-        replayed = cls()
-        for event in events:
-            envelope = envelopes.get(event.capture_digest)
-            if envelope is None or capture_digest(envelope).tagged != event.capture_digest:
-                raise CaptureJournalError("Capture landing replay lacks its exact envelope")
-            rebuilt = replayed.append(
-                instance_id=event.instance_id,
-                envelope=envelope,
-                landed_at=event.landed_at,
-                idempotency_key=event.idempotency_key,
-            )
-            if rebuilt != event:
+            if existing != event:
                 raise CaptureJournalError("Capture landing replay changed an event object")
-        replayed.verify()
-        return replayed
+            continue
+        partition_id = capture_partition_id(instance_id=event.instance_id, envelope=envelope)
+        partition = partitions.setdefault(partition_id, [])
+        previous = partition[-1].event_id if partition else None
+        rebuilt = build_capture_landing_event(
+            instance_id=event.instance_id,
+            envelope=envelope,
+            sequence=len(partition),
+            previous_event_digest=previous,
+            landed_at=event.landed_at,
+            idempotency_key=event.idempotency_key,
+        )
+        if rebuilt != event:
+            raise CaptureJournalError("Capture landing replay changed an event object")
+        if (
+            capture_landing_event_id(rebuilt.model_copy(update={"event_id": "0" * 64}))
+            != rebuilt.event_id
+        ):
+            raise CaptureJournalError("Capture landing partition chain is corrupt")
+        partition.append(rebuilt)
+        by_idempotency_key[rebuilt.idempotency_key] = rebuilt
+        replayed.append(rebuilt)
+    return tuple(replayed)
 
 
 __all__ = [
     "CaptureCursor",
     "CaptureJournalError",
-    "CaptureLandingEventV1",
     "CaptureLandingEvent",
     "CaptureLandingEventAny",
-    "InMemoryCaptureLandingJournal",
+    "CaptureLandingEventV1",
+    "build_capture_landing_event",
     "capture_landing_event_id",
     "capture_landing_idempotency_key",
     "capture_partition_id",
+    "verify_capture_landing_replay",
 ]

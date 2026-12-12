@@ -373,12 +373,12 @@ def test_repin_http_route_enforces_permission_tiers(
 
 def _define_workspace_backed_field(instance: Any, field: str) -> None:
     """Register a ClaimType on KIND admitting own-words and workspace file citations."""
-    from cruxible_client.authoring.inputs import (
+    from cruxible_client.contracts.artifacts import ArtifactRef
+    from cruxible_client.contracts.authoring.inputs import (
         ChangeSetInput,
         ClaimTypeInput,
         lower_authoring_input,
     )
-    from cruxible_client.contracts.artifacts import ArtifactRef
     from cruxible_client.contracts.captures import COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT
     from cruxible_client.contracts.policies import (
         CAPTURE_CONTRACT_REF_ROLE,

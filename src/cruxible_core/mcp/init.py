@@ -27,11 +27,11 @@ from cruxible_client.authoring.folder_identity import (
     write_folder_identity,
 )
 from cruxible_client.authoring.principal_settings import principal_key
+from cruxible_client.authoring.schema_stub import render_schema_stub_for, write_schema_stub
 from cruxible_client.authoring.workspace import (
     validate_workspace_config_write,
     write_workspace_config,
 )
-from cruxible_client.authoring.world_stub import render_world_stub_for, write_world_stub
 from cruxible_client.compatibility import require_authoring_compatibility
 from cruxible_client.contracts.approval_policy import ApprovalPolicyMode
 from cruxible_client.contracts.get_reads import GetRequest
@@ -358,10 +358,10 @@ def run_mcp_init(
         root, instance_id=result.instance_id, principal_id=owner, key_dir=key_dir, replace=True
     )
     rendered = call(
-        lambda client: render_world_stub_for(client, result.instance_id, workspace=root),
+        lambda client: render_schema_stub_for(client, result.instance_id, workspace=root),
         "cruxible_init",
     )
-    write_world_stub(root, rendered)
+    write_schema_stub(root, rendered)
     return McpInitResult(
         status="initialized",
         instance_id=result.instance_id,

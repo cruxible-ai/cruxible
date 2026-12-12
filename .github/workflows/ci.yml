@@ -56,7 +56,10 @@ jobs:
       - name: Start the job clock
         run: echo "CRUXIBLE_TEST_DEADLINE=$(( $(date +%s) + (45 - 3) * 60 ))" >> "$GITHUB_ENV"
 
+      # Full history lets test_trailer_free_commits_law.py inspect every PR commit.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
 
       # cruxible-providers is public, so this is an ordinary second checkout and
       # needs no credential. CRUXIBLE_PROVIDERS_REQUIRED makes its tests fail,

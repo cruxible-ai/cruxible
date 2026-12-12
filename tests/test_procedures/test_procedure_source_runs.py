@@ -23,8 +23,8 @@ from typing import Any, cast, get_args
 
 import pytest
 
-from cruxible_client.authoring.inputs import ProcedureInput
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactPin
+from cruxible_client.contracts.authoring.inputs import ProcedureInput
 from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.captures import (
     CanonicalDuration,

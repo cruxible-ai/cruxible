@@ -19,10 +19,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cruxible_client import Cruxible
-from cruxible_client.authoring.inputs import ProcedureInput
 from cruxible_client.contracts import ClaimViewRecord
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactPin
-from cruxible_client.contracts.authoring.inputs import lower_authoring_input
+from cruxible_client.contracts.authoring.inputs import ProcedureInput, lower_authoring_input
 from cruxible_client.contracts.authoring.models import SubjectKindAuthoringPayload
 from cruxible_client.contracts.capture_reads import CaptureReadRequest
 from cruxible_client.contracts.captures import capture_contract_digest

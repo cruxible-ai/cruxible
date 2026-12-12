@@ -5,11 +5,12 @@ from __future__ import annotations
 from datetime import timedelta
 from pathlib import Path
 
-from cruxible_client.contracts.capture_journal import (
+from cruxible_client.contracts._legacy.capture_landing import (
     CaptureLandingEvent,
     CaptureLandingEventV1,
-    InMemoryCaptureLandingJournal,
+    build_capture_landing_event,
     capture_landing_idempotency_key,
+    verify_capture_landing_replay,
 )
 from cruxible_client.contracts.captures import (
     CaptureEnvelope,
@@ -53,19 +54,22 @@ def test_mixed_v1_v2_replay_from_genesis_preserves_every_event_object(
         observed_at=envelope_v2.observed_at,
         source_effective_time=envelope_v2.source_effective_time,
     )
-    journal = InMemoryCaptureLandingJournal()
-    first = journal.append(
+    first = build_capture_landing_event(
         instance_id="inst-b4",
         envelope=envelope_v1,
+        sequence=0,
+        previous_event_digest=None,
         landed_at=NOW,
         idempotency_key=capture_landing_idempotency_key(
             instance_id="inst-b4",
             envelope=envelope_v1,
         ),
     )
-    second = journal.append(
+    second = build_capture_landing_event(
         instance_id="inst-b4",
         envelope=envelope_v2,
+        sequence=1,
+        previous_event_digest=first.event_id,
         landed_at=NOW + timedelta(seconds=1),
         idempotency_key=capture_landing_idempotency_key(
             instance_id="inst-b4",
@@ -83,8 +87,8 @@ def test_mixed_v1_v2_replay_from_genesis_preserves_every_event_object(
     assert first.partition_id == second.partition_id
     assert second.sequence == 1
     assert second.previous_event_digest == first.event_id
-    original = journal.events_after()
-    replayed = InMemoryCaptureLandingJournal.replay_from_genesis(
+    original = (first, second)
+    replayed = verify_capture_landing_replay(
         original,
         envelopes={
             first.capture_digest: envelope_v1,
@@ -92,6 +96,5 @@ def test_mixed_v1_v2_replay_from_genesis_preserves_every_event_object(
         },
     )
 
-    assert replayed.events_after() == original
-    assert replayed.events_after()[0].model_dump(mode="json") == first.model_dump(mode="json")
-    replayed.verify()
+    assert replayed == original
+    assert replayed[0].model_dump(mode="json") == first.model_dump(mode="json")

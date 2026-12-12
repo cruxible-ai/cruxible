@@ -62,14 +62,14 @@ for _candidate in (REPOSITORY_ROOT, REPOSITORY_ROOT / "src"):
     if str(_candidate) not in sys.path:
         sys.path.insert(0, str(_candidate))
 
-from click.testing import CliRunner  # noqa: E402
-
-from cruxible_client.authoring.seed import (  # noqa: E402
+from benchmarks.playbill_taubench._seed_planner import (  # noqa: E402
     SEED_BODY_DIRECTORY,
     plan_seed_bundle,
     plan_seed_directory,
     seed_plan_digest,
 )
+from click.testing import CliRunner  # noqa: E402
+
 from cruxible_core.cli.commands import _common  # noqa: E402
 from cruxible_core.cli.context import load_cli_context  # noqa: E402
 from cruxible_core.cli.main import cli  # noqa: E402

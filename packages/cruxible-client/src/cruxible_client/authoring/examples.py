@@ -5,7 +5,11 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Callable, Final, cast
 
-from cruxible_client.authoring.inputs import (
+from cruxible_client.contracts import AuthoringExampleName as AuthoringExampleName
+from cruxible_client.contracts.approval_policy import ApprovalPolicy
+from cruxible_client.contracts.artifacts import ArtifactIdentity
+from cruxible_client.contracts.artifacts import ArtifactLifecycle as _ArtifactLifecycle
+from cruxible_client.contracts.authoring.inputs import (
     ApprovalPolicyInput,
     AuthoringInput,
     CapabilityInput,
@@ -30,10 +34,6 @@ from cruxible_client.authoring.inputs import (
     TriggerInput,
     WorkingSelectionInput,
 )
-from cruxible_client.contracts import AuthoringExampleName as AuthoringExampleName
-from cruxible_client.contracts.approval_policy import ApprovalPolicy
-from cruxible_client.contracts.artifacts import ArtifactIdentity
-from cruxible_client.contracts.artifacts import ArtifactLifecycle as _ArtifactLifecycle
 from cruxible_client.contracts.authoring.models import ClaimTypeSuccessionDependent
 from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.claim_types import ClaimType

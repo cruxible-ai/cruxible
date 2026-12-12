@@ -210,8 +210,7 @@ def test_line_grant_refuses_a_procedure_that_writes_a_normative_claim_type(
     assert f"{PREDICATE} permits normative, observation" in refused.stderr
 
     # The daemon's own lowering refuses the same payload, whoever sends it.
-    from cruxible_client.authoring.inputs import ChangeSetInput
-    from cruxible_client.contracts.authoring.inputs import ProcedureMandateInput
+    from cruxible_client.contracts.authoring.inputs import ChangeSetInput, ProcedureMandateInput
 
     preview = transport.preview_authoring_input(
         instance_id,

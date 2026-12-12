@@ -14,7 +14,7 @@ from pydantic import TypeAdapter, ValidationError
 import cruxible_client
 from cruxible_client import Cruxible, CruxibleClient
 from cruxible_client.advanced import AccessProfile, ClaimRef
-from cruxible_client.authoring.inputs import AuthoringInput, AuthoringInputError
+from cruxible_client.contracts.authoring.inputs import AuthoringInput, AuthoringInputError
 from cruxible_client.contracts.errors import FormatError
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from tests.support.preflight_results import stub_diagnostic, stub_preflight_result

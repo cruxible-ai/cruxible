@@ -16,14 +16,14 @@ CORE_ROOT = ROOT / "src" / "cruxible_core"
 # the daemon half of D2; the closed list prevents that exception from spreading.
 # `adapters/` holds caller-side code the CLI and MCP surfaces share (it
 # belongs to neither surface alone).
-CLIENT_ADAPTER_PREFIXES = ("adapters/", "cli/", "client/", "mcp/")
+CLIENT_ADAPTER_PREFIXES = ("adapters/", "cli/", "mcp/")
 LEGACY_CLIENT_SIGNING_BRIDGES = {"ledger/signing.py"}
 # This workspace-output consumer reuses the floor writer, and the world-stub
 # renderer and writer it delivers beside the floor; it imports neither transport
 # nor signing. Keep the exception to this one module and these imports.
 WORKSPACE_OUTPUT_ADAPTER_IMPORTS = {
     ("consumers/floor.py", "cruxible_client.authoring.workspace"),
-    ("consumers/floor.py", "cruxible_client.authoring.world_stub"),
+    ("consumers/floor.py", "cruxible_client.authoring.schema_stub"),
 }
 LEGACY_ERROR_BRIDGES = {"errors.py", "server/errors.py"}
 

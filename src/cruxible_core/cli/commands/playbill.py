@@ -226,13 +226,13 @@ if TYPE_CHECKING:
         root_aliases,
     )
     from cruxible_client.authoring.folder_identity import write_folder_identity
-    from cruxible_client.authoring.inputs import (
-        AuthoringInput,
-        ClaimInput,
-    )
     from cruxible_client.authoring.principal_settings import (
         principal_key,
         principal_key_missing,
+    )
+    from cruxible_client.authoring.schema_stub import (
+        render_schema_stub_for,
+        write_schema_stub,
     )
     from cruxible_client.authoring.sdk_types import SourceSelectionError
     from cruxible_client.authoring.selectors import WorkspaceFiles
@@ -255,15 +255,15 @@ if TYPE_CHECKING:
         write_workspace_floor,
         write_workspace_floor_delta,
     )
-    from cruxible_client.authoring.world_stub import (
-        render_world_stub_for,
-        write_world_stub,
-    )
     from cruxible_client.authoring.write_evidence import rebind_evidence
     from cruxible_client.compatibility import require_authoring_compatibility
     from cruxible_client.contracts._root import ProposalReview
     from cruxible_client.contracts.artifacts import parse_artifact_identity
     from cruxible_client.contracts.attestations import ApprovalStatement
+    from cruxible_client.contracts.authoring.inputs import (
+        AuthoringInput,
+        ClaimInput,
+    )
     from cruxible_client.contracts.authoring.models import BlockSyncResult
     from cruxible_client.contracts.authoring_landing import AuthoringAccept
     from cruxible_client.contracts.builtin_claim_types import (
@@ -450,7 +450,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "ApprovalStatement": ("cruxible_client.contracts.attestations", "ApprovalStatement"),
     "AuthoringAccept": ("cruxible_client.contracts.authoring_landing", "AuthoringAccept"),
     "AuthoringExampleName": ("cruxible_client.authoring.examples", "AuthoringExampleName"),
-    "AuthoringInput": ("cruxible_client.authoring.inputs", "AuthoringInput"),
+    "AuthoringInput": ("cruxible_client.contracts.authoring.inputs", "AuthoringInput"),
     "BUILTIN_CLAIM_TYPES": ("cruxible_client.contracts.builtin_claim_types", "BUILTIN_CLAIM_TYPES"),
     "BaseModel": ("pydantic", "BaseModel"),
     "BlockSyncResult": ("cruxible_client.contracts.authoring.models", "BlockSyncResult"),
@@ -464,7 +464,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
         "CaptureContractInputRecord",
     ),
     "Change": ("cruxible_client.contracts.write", "Change"),
-    "ClaimInput": ("cruxible_client.authoring.inputs", "ClaimInput"),
+    "ClaimInput": ("cruxible_client.contracts.authoring.inputs", "ClaimInput"),
     "ClaimStance": ("cruxible_client.contracts.claim_attestations", "ClaimStance"),
     "ClaimTypeInputRecord": ("cruxible_core.claims.claim_type_inputs", "ClaimTypeInputRecord"),
     "ClaimTypeMigrationRequest": (
@@ -693,7 +693,10 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     ),
     "render_repair": ("cruxible_client.contracts.repair_spelling", "render_repair"),
     "render_review_summary": ("cruxible_client.contracts.text_display", "render_review_summary"),
-    "render_world_stub_for": ("cruxible_client.authoring.world_stub", "render_world_stub_for"),
+    "render_schema_stub_for": (
+        "cruxible_client.authoring.schema_stub",
+        "render_schema_stub_for",
+    ),
     "repin_projection_block": ("cruxible_client.authoring.blocks", "repin_projection_block"),
     "require_authoring_compatibility": (
         "cruxible_client.compatibility",
@@ -744,7 +747,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
         "cruxible_client.authoring.workspace",
         "write_workspace_floor_delta",
     ),
-    "write_world_stub": ("cruxible_client.authoring.world_stub", "write_world_stub"),
+    "write_schema_stub": ("cruxible_client.authoring.schema_stub", "write_schema_stub"),
 }
 
 
@@ -1368,16 +1371,16 @@ def _write_world_stub(workspace: Path, instance_id: str) -> None:
     With floor delivery on, the daemon keeps it current from then on; `cruxible
     stub` writes it explicitly.
     """
-    _ensure("render_world_stub_for", "write_world_stub")
+    _ensure("render_schema_stub_for", "write_schema_stub")
 
     rendered = _dispatch_cli(
-        lambda client: render_world_stub_for(client, instance_id, workspace=workspace),
+        lambda client: render_schema_stub_for(client, instance_id, workspace=workspace),
         lambda: None,
         allow_local=False,
         command_name="cruxible stub",
     )
     if rendered is not None:
-        write_world_stub(workspace, rendered)
+        write_schema_stub(workspace, rendered)
 
 
 def _active_server_transport() -> str:
@@ -7950,7 +7953,7 @@ def retire_claim_type(
     """
     _ensure("printable")
 
-    from cruxible_client.authoring.inputs import ChangeSetInput, ClaimTypeSuccessionInput
+    from cruxible_client.contracts.authoring.inputs import ChangeSetInput, ClaimTypeSuccessionInput
     from cruxible_client.contracts.claim_types import ClaimType, retired_successor
     from cruxible_client.contracts.get_reads import GetRequest
 
@@ -12241,8 +12244,7 @@ def grant_line(
     """
     _ensure("ValidationError", "printable")
 
-    from cruxible_client.authoring.inputs import ChangeSetInput
-    from cruxible_client.contracts.authoring.inputs import ProcedureMandateInput
+    from cruxible_client.contracts.authoring.inputs import ChangeSetInput, ProcedureMandateInput
     from cruxible_client.contracts.observation_settle import (
         OBSERVATION_SETTLE_NAMESPACE,
         ObservationSettleRefusal,
@@ -13160,10 +13162,10 @@ def world_stub(out_path: str | None) -> None:
     `workspace attach` write it to .cruxible/schema.py, and floor delivery keeps
     that file current; this command writes it explicitly (stdout or --out).
     """
-    _ensure("render_world_stub_for")
+    _ensure("render_schema_stub_for")
 
     rendered = _server_call(
-        lambda client, instance_id: render_world_stub_for(
+        lambda client, instance_id: render_schema_stub_for(
             client,
             instance_id,
             workspace=Path.cwd(),

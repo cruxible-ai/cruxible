@@ -11,7 +11,8 @@ from pydantic import ValidationError
 
 from cruxible_client.authoring.bind import bind_working_selection_input
 from cruxible_client.authoring.examples import query_claims_by_type_example
-from cruxible_client.authoring.inputs import (
+from cruxible_client.contracts.artifacts import ArtifactIdentity
+from cruxible_client.contracts.authoring.inputs import (
     AuthoringInputError,
     ChangeSetInput,
     ClaimInput,
@@ -21,7 +22,6 @@ from cruxible_client.authoring.inputs import (
     WorkingSelectionInput,
     lower_authoring_input,
 )
-from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.captures import (
     DIRECT_SELF_ASSERTED_CAPTURE_CONTRACT,
     capture_contract_digest,
@@ -617,7 +617,7 @@ def test_a_zero_attestation_threshold_lints_as_a_disabled_rule(tmp_path: Path) -
 
 
 def test_subject_kind_omitted_uniqueness_lowers_to_unique(tmp_path: Path) -> None:
-    from cruxible_client.authoring.inputs import ClaimTypeInput, SubjectKindInput
+    from cruxible_client.contracts.authoring.inputs import ClaimTypeInput, SubjectKindInput
     from cruxible_client.contracts.subject_kinds import SubjectKindKeys, parse_subject_kind
     from tests.core_support._subject_kind_support import plain_key_rules
 
@@ -653,7 +653,7 @@ def test_subject_kind_omitted_uniqueness_lowers_to_unique(tmp_path: Path) -> Non
 
 
 def test_subject_kind_and_claim_type_description_lints_reach_preflight(tmp_path: Path) -> None:
-    from cruxible_client.authoring.inputs import ClaimTypeInput, SubjectKindInput
+    from cruxible_client.contracts.authoring.inputs import ClaimTypeInput, SubjectKindInput
     from cruxible_core.runtime.playbill_api import _authoring_preflight_result
 
     instance, _owner = initialize_local(tmp_path)

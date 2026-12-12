@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from cruxible_client.authoring.inputs import ClaimInput, ProcedureInput
 from cruxible_client.contracts.approval_policy import ApprovalPolicy
+from cruxible_client.contracts.authoring.inputs import ClaimInput, ProcedureInput
 from cruxible_client.contracts.candidates import (
     CandidateMemberLawEvidence,
     DependencyProofReference,
