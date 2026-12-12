@@ -39,10 +39,6 @@ from cruxible_client.contracts.repairs import (
 )
 from cruxible_client.errors import ErrorResponse, response_to_error
 from cruxible_core.authoring.store import AuthoringIntentRefused
-from cruxible_core.curation.review_operational import (
-    ReviewOperationalConcurrentChangeError,
-    ReviewOperationalStoreError,
-)
 from cruxible_core.derived.derived_runtime import BuildCapacityError
 from cruxible_core.errors import (
     AuthenticationError,
@@ -64,6 +60,10 @@ from cruxible_core.errors import (
     RuntimeCredentialNotFoundError,
 )
 from cruxible_core.evidence.claim_attestation_store import ClaimAttestationStoreError
+from cruxible_core.exhaust.review_operational import (
+    ReviewOperationalConcurrentChangeError,
+    ReviewOperationalStoreError,
+)
 from cruxible_core.service.claims.claim_types import ClaimTypeNotFoundError
 from cruxible_core.service.discovery.audit import AuditError
 from cruxible_core.service.discovery.block_observations import BlockObservationInvalid

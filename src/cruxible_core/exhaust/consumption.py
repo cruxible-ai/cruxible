@@ -32,7 +32,7 @@ from cruxible_client.contracts.errors import FormatError
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.temporal import ensure_utc, format_datetime
 from cruxible_core.claims.closure import parse_dependency_artifact
-from cruxible_core.curation.review_operational import (
+from cruxible_core.exhaust.review_operational import (
     REVIEW_OPERATIONAL_APPEND_BATCH_LIMIT,
     PlaybillReviewOperationalEventV1,
     ReviewOperationalConcurrentChangeError,

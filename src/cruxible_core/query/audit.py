@@ -19,7 +19,7 @@ from cruxible_client.contracts.canonical import Sha256Value, canonical_bytes, ty
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.read_values import ClaimLine
 from cruxible_core.claims.closure import dependency_artifacts
-from cruxible_core.curation.curation_calibration import (
+from cruxible_core.query.audit_calibration import (
     AUDIT_BUDGET_DEFAULT_MAX_BYTES,
     AUDIT_BUDGET_DEFAULT_MAX_ROWS,
     AUDIT_BUDGET_MAX_MAX_BYTES,

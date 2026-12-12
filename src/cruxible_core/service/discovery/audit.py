@@ -35,7 +35,15 @@ from cruxible_client.contracts.providers import ProviderV1
 from cruxible_client.contracts.query.definitions import QueryEvaluationPolicy
 from cruxible_core.coverage.contracts import CoverageAccessProfile
 from cruxible_core.coverage.indexes import accepted_logical_source
-from cruxible_core.curation.audit import (
+from cruxible_core.exhaust.consumption import consumption_audit_touch_counts
+from cruxible_core.exhaust.review_operational import (
+    ReviewOperationalHeadV1,
+    ReviewOperationalStoreError,
+    build_review_operational_head,
+)
+from cruxible_core.governance.actor_context import GovernedActorContext
+from cruxible_core.indexes.projection import AcceptedProjectionCoordinate
+from cruxible_core.query.audit import (
     AUDIT_PARTITION_ID,
     AuditBudgetV1,
     AuditClaimFactorsV1,
@@ -54,7 +62,7 @@ from cruxible_core.curation.audit import (
     build_audit_run,
     build_reverse_dependency_index,
 )
-from cruxible_core.curation.curation_calibration import (
+from cruxible_core.query.audit_calibration import (
     AUDIT_CONSUMPTION_STAKE_WEIGHT,
     AUDIT_CORROBORATED_CONTROL_COMPONENT_MINIMUM,
     AUDIT_DEPENDENT_STAKE_WEIGHT,
@@ -67,14 +75,6 @@ from cruxible_core.curation.curation_calibration import (
     AUDIT_WEAKNESS_BASE,
     AUDIT_WEAKNESS_SIGNAL_WEIGHT,
 )
-from cruxible_core.curation.review_operational import (
-    ReviewOperationalHeadV1,
-    ReviewOperationalStoreError,
-    build_review_operational_head,
-)
-from cruxible_core.exhaust.consumption import consumption_audit_touch_counts
-from cruxible_core.governance.actor_context import GovernedActorContext
-from cruxible_core.indexes.projection import AcceptedProjectionCoordinate
 from cruxible_core.query.backends import ClaimFactRowV1, claim_row_visibility
 from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.service.discovery.claim_lines import claim_line, live_predicates

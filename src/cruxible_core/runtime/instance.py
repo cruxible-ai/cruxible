@@ -98,7 +98,6 @@ from cruxible_core.compiler.projection_tree import (
     read_registered_delta,
     read_registered_tree,
 )
-from cruxible_core.curation.review_operational import ReviewOperationalStore
 from cruxible_core.derived.derived_runtime import BoundedCache
 from cruxible_core.derived.derived_state import (
     ClaimPredicateKey,
@@ -114,6 +113,7 @@ from cruxible_core.exhaust.producer_receipts import (
     requested_verification_context,
     verification_request,
 )
+from cruxible_core.exhaust.review_operational import ReviewOperationalStore
 from cruxible_core.governance.keys import (
     ALLOWED_SIGNERS_FILE,
     DAEMON_PRIVATE_KEY_FILE,

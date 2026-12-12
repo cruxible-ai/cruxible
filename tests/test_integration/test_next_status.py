@@ -598,17 +598,9 @@ def test_an_internal_action_no_trigger_schedules_is_status_with_an_authoring_rep
     }
 
 
-def test_next_never_runs_or_waits_on_curation_detection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Curation is beta and off the primary path: next only reads what is recorded."""
+def test_next_never_runs_or_waits_on_curation_detection(tmp_path: Path) -> None:
+    """Curation detection is unserved and absent: next never schedules or waits on it."""
 
-    from cruxible_core.service.discovery import curation as curation_service
-
-    def forbidden(*_args, **_kwargs):  # type: ignore[no-untyped-def]
-        raise AssertionError("next must never run curation detection")
-
-    monkeypatch.setattr(curation_service, "run_playbill_curation_detection", forbidden)
     instance, _owner = initialize_local(tmp_path)
 
     status = _status(instance, _request(instance))

@@ -14,8 +14,8 @@ from cruxible_client import CruxibleClient
 from cruxible_client.authoring.sdk import Cruxible
 from cruxible_client.contracts import AuditFactors
 from cruxible_core.cli.main import cli
-from cruxible_core.curation.audit import AuditBudgetV1
-from cruxible_core.curation.curation_calibration import (
+from cruxible_core.query.audit import AuditBudgetV1
+from cruxible_core.query.audit_calibration import (
     AUDIT_BUDGET_DEFAULT_MAX_BYTES,
     AUDIT_BUDGET_DEFAULT_MAX_ROWS,
     AUDIT_BUDGET_MAX_MAX_BYTES,
@@ -105,7 +105,7 @@ def test_calibration_exports_survive_concurrent_import_during_reload() -> None:
         import threading
         from concurrent.futures import ThreadPoolExecutor
 
-        name = 'cruxible_core.curation.curation_calibration'
+        name = 'cruxible_core.query.audit_calibration'
         calibration = importlib.import_module(name)
         expected = set(calibration.__all__)
         iterating = threading.Event()
