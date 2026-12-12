@@ -189,6 +189,7 @@ from cruxible_core.service.authoring.documents import (
 )
 from cruxible_core.service.authoring.documents import (
     service_activate_playbill_proposal,
+    service_propose_daemon_key_rotation,
     service_propose_playbill_document,
     service_propose_playbill_principal_change,
     service_store_playbill_body,
@@ -1362,6 +1363,31 @@ def playbill_propose_principal_change(
             lambda: service_propose_playbill_principal_change(
                 get_playbill_manager().get(instance_id),
                 principal=principal,
+                actor_id=_attributed_actor_id(instance_id),
+                proposal_name=proposal_name,
+                timestamp=canonical_candidate_timestamp(utc_now()),
+                base=base,
+                dry_run=dry_run,
+                at=at,
+            ),
+        )
+        return contracts.ProposalInspection.model_validate(result.model_dump(mode="json"))
+
+
+def playbill_propose_daemon_key_rotation(
+    instance_id: str,
+    *,
+    proposal_name: str,
+    base: AcceptedCoordinate | None = None,
+    dry_run: bool | None = None,
+    at: str | None = None,
+) -> contracts.ProposalInspection:
+    check_permission("cruxible_principal_change", instance_id=instance_id)
+    with change_entry(dry_run, "direct"):
+        result = _proposal_validation_boundary(
+            "principal",
+            lambda: service_propose_daemon_key_rotation(
+                get_playbill_manager().get(instance_id),
                 actor_id=_attributed_actor_id(instance_id),
                 proposal_name=proposal_name,
                 timestamp=canonical_candidate_timestamp(utc_now()),

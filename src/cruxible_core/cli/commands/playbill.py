@@ -6310,9 +6310,46 @@ def principal_group() -> None:
     help="Closed principal kind; daemon is instance-owned.",
 )
 @click.option(
+    "--algorithm",
+    type=click.Choice(("ed25519-v1", "webauthn-es256-v1")),
+    default="ed25519-v1",
+    show_default=True,
+    help="Signature algorithm for the new principal.",
+)
+@click.option(
     "--key-dir",
-    required=True,
-    help="New principal's custody directory: receives its key and its cruxible.env settings.",
+    default=None,
+    help=(
+        "New Ed25519 principal's custody directory: receives its key and its cruxible.env "
+        "settings. Required for ed25519-v1; forbidden for webauthn-es256-v1."
+    ),
+)
+@click.option(
+    "--public-key",
+    "public_key_hex",
+    default=None,
+    help="Uncompressed 65-byte P-256 public key hex (required for webauthn-es256-v1).",
+)
+@click.option(
+    "--rp-id",
+    default=None,
+    help="Pinned WebAuthn relying-party DNS hostname (required for webauthn-es256-v1).",
+)
+@click.option(
+    "--origin",
+    default=None,
+    help="Pinned WebAuthn canonical origin (required for webauthn-es256-v1).",
+)
+@click.option(
+    "--credential-id",
+    default=None,
+    help="Pinned WebAuthn unpadded base64url credential ID (required for webauthn-es256-v1).",
+)
+@click.option(
+    "--no-user-verification",
+    is_flag=True,
+    default=False,
+    help="Allow WebAuthn assertions without the UV flag (webauthn-es256-v1 only).",
 )
 @click.option(
     "--name", "proposal_name", default=None, help="Proposal name (default: add-PRINCIPAL_ID)."
@@ -6344,7 +6381,13 @@ def principal_group() -> None:
 def add_principal(
     principal_id: str,
     kind: str,
-    key_dir: str,
+    algorithm: str,
+    key_dir: str | None,
+    public_key_hex: str | None,
+    rp_id: str | None,
+    origin: str | None,
+    credential_id: str | None,
+    no_user_verification: bool,
     proposal_name: str | None,
     signer_key: str | None,
     permission_mode: str,
@@ -6352,15 +6395,14 @@ def add_principal(
     at: str | None,
     output_json: bool,
 ) -> None:
-    """Set up one principal (an agent) in one command.
+    """Set up one principal (Ed25519 key or WebAuthn passkey).
 
-    Generates the principal's key in `--key-dir`, proposes its registration,
-    and, with `--signer-key` (your own key), approves and activates it. When
-    the daemon runs with auth it also mints the principal's bearer credential,
-    signed with the new key. Everything the agent needs -- connection settings,
-    principal ID, key path, and that credential -- lands in `DIR/cruxible.env`.
-    `--dry-run` evaluates the registration and writes nothing: no key, no
-    settings, no proposal.
+    For `ed25519-v1`, generates the principal's key in `--key-dir`, proposes its
+    registration, and with `--signer-key` approves, activates, and mints its
+    credential into `DIR/cruxible.env`. For `webauthn-es256-v1`, registers a
+    hardware/passkey public key pinned to `--rp-id`, `--origin`, and
+    `--credential-id` with zero private key custody on the CLI or daemon.
+    `--dry-run` evaluates the registration and writes nothing.
     """
     _ensure(
         "PrincipalKind",
@@ -6379,6 +6421,81 @@ def add_principal(
         ref_name = canonical_proposal_ref_name(proposal_name or f"add-{principal_id}")
     except ValueError as exc:
         raise click.BadParameter(str(exc), param_hint="--name") from exc
+
+    if algorithm == "webauthn-es256-v1":
+        if key_dir is not None:
+            raise click.UsageError(
+                "--key-dir is not used with --algorithm webauthn-es256-v1; "
+                "passkey private keys stay on the user's authenticator"
+            )
+        missing_opts = [
+            flag
+            for flag, value in (
+                ("--public-key", public_key_hex),
+                ("--rp-id", rp_id),
+                ("--origin", origin),
+                ("--credential-id", credential_id),
+            )
+            if not value
+        ]
+        if missing_opts:
+            raise click.UsageError(
+                f"--algorithm webauthn-es256-v1 requires {', '.join(missing_opts)}"
+            )
+        from cruxible_client.contracts.types import PrincipalRecord
+        from cruxible_client.contracts.webauthn import WebAuthnCredentialBinding
+
+        assert public_key_hex is not None
+        assert rp_id is not None
+        assert origin is not None
+        assert credential_id is not None
+        try:
+            webauthn_record = PrincipalRecord(
+                principal_id=principal_id,
+                algorithm="webauthn-es256-v1",
+                public_key=public_key_hex,
+                kind=principal_kind,
+                webauthn=WebAuthnCredentialBinding(
+                    rp_id=rp_id,
+                    origin=origin,
+                    credential_id=credential_id,
+                    require_user_verification=not no_user_verification,
+                ),
+            )
+        except Exception as exc:
+            raise click.ClickException(str(exc)) from exc
+
+        def _call_webauthn(
+            client: CruxibleClient, instance_id: str
+        ) -> contracts.ProposalInspection:
+            require_authoring_compatibility(client)
+            return client.propose_principal_change(
+                instance_id,
+                principal=webauthn_record.model_dump(mode="json"),
+                proposal_name=ref_name,
+                dry_run=dry_run,
+                at=at,
+            )
+
+        webauthn_result = _server_call(_call_webauthn, command_name="cruxible principal add")
+        if output_json:
+            _emit_json(webauthn_result.model_dump(mode="json"))
+        elif dry_run:
+            _emit_principal_preview(webauthn_result, output_json=False)
+        else:
+            _echo_proposal(webauthn_result, webauthn_result.lint, principal_change=True)
+        return
+
+    if (
+        any(value is not None for value in (public_key_hex, rp_id, origin, credential_id))
+        or no_user_verification
+    ):
+        raise click.UsageError(
+            "--public-key, --rp-id, --origin, --credential-id, and --no-user-verification "
+            "require --algorithm webauthn-es256-v1"
+        )
+    if key_dir is None:
+        raise click.UsageError("--key-dir is required for --algorithm ed25519-v1")
     custody = Path(key_dir).expanduser()
     signer_key_path = None if signer_key is None else Path(signer_key).expanduser()
     mode = cast(contracts.RuntimeCredentialPermissionMode, permission_mode)
@@ -7396,14 +7513,21 @@ def _successor_settings(
 
 @principal_group.command("rotate")
 @click.argument("principal_id")
-@click.option("--key-dir", required=True)
+@click.option(
+    "--key-dir",
+    default=None,
+    help=(
+        "Successor key directory for a client principal. Omit when rotating `daemon`, "
+        "whose signing key stays in daemon-managed custody."
+    ),
+)
 @click.option("--name", "proposal_name", required=True)
 @change_control_options
 @json_option
 @handle_errors
 def rotate_principal(
     principal_id: str,
-    key_dir: str,
+    key_dir: str | None,
     proposal_name: str,
     dry_run: bool | None,
     at: str | None,
@@ -7411,10 +7535,42 @@ def rotate_principal(
 ) -> None:
     """Propose a new key for PRINCIPAL_ID; activation needs your own key's signature.
 
-    What the change records depends on who is acting: when you are PRINCIPAL_ID
+    For `daemon`, the daemon stages a fresh Ed25519 key in managed custody and
+    proposes governed succession without `--key-dir`. For client principals,
+    what the change records depends on who is acting: when you are PRINCIPAL_ID
     it is a rotation; when another principal proposes it, a recovery.
     `principal recover` proposes the same change.
     """
+
+    if principal_id == "daemon":
+        if key_dir is not None:
+            raise click.UsageError(
+                "daemon signing keys stay in daemon-managed custody; omit --key-dir"
+            )
+        _ensure("require_authoring_compatibility")
+
+        def _rotate_daemon(
+            client: CruxibleClient, instance_id: str
+        ) -> contracts.ProposalInspection:
+            require_authoring_compatibility(client)
+            return client.propose_daemon_key_rotation(
+                instance_id,
+                proposal_name=proposal_name,
+                dry_run=dry_run,
+                at=at,
+            )
+
+        result = _server_call(_rotate_daemon, command_name="cruxible principal rotate")
+        if output_json:
+            _emit_json(result.model_dump(mode="json"))
+        elif dry_run:
+            _emit_principal_preview(result, output_json=False)
+        else:
+            _echo_proposal(result, result.lint, principal_change=True)
+        return
+
+    if key_dir is None:
+        raise click.UsageError("--key-dir is required when rotating a client principal")
 
     _principal_successor(
         target_id=principal_id,

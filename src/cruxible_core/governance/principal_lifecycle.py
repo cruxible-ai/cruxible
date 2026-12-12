@@ -57,23 +57,41 @@ def _classify(
     proposed: PrincipalRecord,
     *,
     actor: PrincipalRecord,
+    allow_daemon_rotation: bool = True,
 ) -> PrincipalLifecycleAction | None:
     if previous is None:
         if proposed.status != "active" or proposed.kind == "daemon":
             return None
         return "register"
     if previous.principal_id == "daemon" or proposed.principal_id == "daemon":
-        return None
+        if not allow_daemon_rotation:
+            return None
+        if (
+            previous.principal_id != "daemon"
+            or proposed.principal_id != "daemon"
+            or previous.kind != "daemon"
+            or proposed.kind != "daemon"
+            or previous.status != "active"
+            or proposed.status != "active"
+            or proposed.algorithm != "ed25519-v1"
+            or previous.public_key == proposed.public_key
+        ):
+            return None
+        return "recover" if actor.kind == "recovery" else "rotate"
     if previous.kind != proposed.kind:
         return None
     if previous.status == "active" and proposed.status == "active":
-        if previous.public_key == proposed.public_key:
+        if previous == proposed:
             return None
         if actor.principal_id == previous.principal_id:
             return "rotate"
         return "recover"
     if previous.status == "active" and proposed.status == "revoked":
-        if previous.public_key != proposed.public_key:
+        if (
+            previous.algorithm != proposed.algorithm
+            or previous.public_key != proposed.public_key
+            or previous.webauthn != proposed.webauthn
+        ):
             return None
         return "revoke"
     if previous.status == "revoked" and proposed.status == "active":
@@ -94,6 +112,8 @@ def evaluate_principal_lifecycle(
     current: AcceptedProjectionCoordinate,
     path: str,
     actor_id: str | None,
+    allow_daemon_rotation: bool = True,
+    allow_webauthn: bool = True,
 ) -> PrincipalLifecycleEvaluation:
     """Evaluate one control-plane principal mutation under parent-root key state."""
 
@@ -111,13 +131,23 @@ def evaluate_principal_lifecycle(
         )
     except PrincipalIntegrityError as exc:
         return _refused("cruxible.principal.format_invalid", str(exc))
+    if not allow_webauthn and proposed.algorithm != "ed25519-v1":
+        return _refused(
+            "cruxible.principal.transition_unauthorized",
+            "Principal algorithm is outside historical revision 6 policy.",
+        )
     actor = _actor(principals, actor_id)
     if actor is None or actor.kind == "daemon":
         return _refused(
             "cruxible.principal.actor_unauthorized",
             "Principal lifecycle actor is absent, revoked, or daemon-only at the parent root.",
         )
-    action = _classify(previous, proposed, actor=actor)
+    action = _classify(
+        previous,
+        proposed,
+        actor=actor,
+        allow_daemon_rotation=allow_daemon_rotation,
+    )
     if actor.kind == "recovery" and action != "recover":
         action = None
     if action is None:

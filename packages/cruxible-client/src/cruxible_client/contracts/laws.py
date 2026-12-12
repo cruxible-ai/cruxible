@@ -57,7 +57,9 @@ DOCUMENT_LAW = _document_law_coordinate()
 DOCUMENT_LAW_V3 = _document_law_coordinate(3)
 
 
-def _principal_lifecycle_law_coordinate() -> AcceptanceLawCoordinate:
+def _principal_lifecycle_law_coordinate(
+    semantic_revision: int = 7,
+) -> AcceptanceLawCoordinate:
     return AcceptanceLawCoordinate(
         identifier=PRINCIPAL_LIFECYCLE_LAW_IDENTIFIER,
         digest=typed_digest(
@@ -66,13 +68,15 @@ def _principal_lifecycle_law_coordinate() -> AcceptanceLawCoordinate:
             {
                 "identifier": PRINCIPAL_LIFECYCLE_LAW_IDENTIFIER,
                 "artifact_tag": "playbill-principal-v1",
-                "semantic_revision": 6,
+                "semantic_revision": semantic_revision,
             },
         ).tagged,
     )
 
 
 PRINCIPAL_LIFECYCLE_LAW = _principal_lifecycle_law_coordinate()
+#: The Principal lifecycle law before WebAuthn ES256 and governed daemon rotation: replay only.
+PRINCIPAL_LIFECYCLE_LAW_V6 = _principal_lifecycle_law_coordinate(6)
 
 
 def _subject_law_coordinate() -> AcceptanceLawCoordinate:
@@ -285,6 +289,11 @@ PROCEDURE_RUNTIME_POLICY_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
 )
 PRINCIPAL_LIFECYCLE_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
     coordinate=PRINCIPAL_LIFECYCLE_LAW,
+    artifact_kind="principal-lifecycle",
+    artifact_tag="playbill-principal-v1",
+)
+PRINCIPAL_LIFECYCLE_V6_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
+    coordinate=PRINCIPAL_LIFECYCLE_LAW_V6,
     artifact_kind="principal-lifecycle",
     artifact_tag="playbill-principal-v1",
 )
@@ -587,7 +596,7 @@ ACCEPTANCE_LAWS = AcceptanceLawRegistry(
         SUBJECT_ACCEPTANCE_LAW,
         COMPILER_UPGRADE_ACCEPTANCE_LAW,
     ),
-    historical=(DOCUMENT_V3_ACCEPTANCE_LAW,),
+    historical=(DOCUMENT_V3_ACCEPTANCE_LAW, PRINCIPAL_LIFECYCLE_V6_ACCEPTANCE_LAW),
 )
 
 

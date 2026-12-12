@@ -708,6 +708,16 @@ def _rederive_prefix(
             parent_generation_root=parent.generation_root.value,
         )
         if any(path.startswith(_PRINCIPAL_PATH_PREFIX) for path in record.candidate.scope):
+            if "principals/daemon.json" in record.candidate.scope:
+                parent_daemon = parent.principals.require_active("daemon")
+                if not ledger.verify_commit_with_public_key(
+                    oid,
+                    principal_id="daemon",
+                    public_key_hex=parent_daemon.public_key,
+                ):
+                    raise ReplayCheckpointError(
+                        "checkpoint prefix daemon rotation signature does not verify"
+                    )
             # Registry transitions are rare and each one is read from exactly the
             # generation that made it, so the timeline never drifts.
             snapshot = _principals_at(ledger, oid=oid, semantic_root=semantic_root.tagged)

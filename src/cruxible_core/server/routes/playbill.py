@@ -116,6 +116,7 @@ from cruxible_core.server.playbill_request_models import (
     ProposePrincipalRequest,
     ResolveCoverageRequest,
     ReviewRequest,
+    RotateDaemonKeyRequest,
     StoreBodyRequest,
 )
 from cruxible_core.server.routes import resolve_server_instance_id
@@ -451,6 +452,23 @@ def propose_principal(
     return playbill_api.playbill_propose_principal_change(
         resolve_server_instance_id(instance_id),
         principal=req.principal,
+        proposal_name=req.proposal_name,
+        base=req.base,
+        dry_run=req.dry_run,
+        at=req.at,
+    )
+
+
+@router.post(
+    "/{instance_id}/principals/daemon/rotate",
+    response_model=contracts.ProposalInspection,
+)
+def propose_daemon_key_rotation(
+    instance_id: str,
+    req: RotateDaemonKeyRequest,
+) -> contracts.ProposalInspection:
+    return playbill_api.playbill_propose_daemon_key_rotation(
+        resolve_server_instance_id(instance_id),
         proposal_name=req.proposal_name,
         base=req.base,
         dry_run=req.dry_run,

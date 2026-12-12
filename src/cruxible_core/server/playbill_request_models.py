@@ -147,6 +147,13 @@ class ProposePrincipalRequest(_StrictPlaybillRequest):
     at: PreviewAt = None
 
 
+class RotateDaemonKeyRequest(_StrictPlaybillRequest):
+    proposal_name: CallerText
+    base: AcceptedCoordinate | None = None
+    dry_run: DryRun = None
+    at: PreviewAt = None
+
+
 class ApprovalRequest(_StrictPlaybillRequest):
     attestation: AnyApprovalAttestation
     #: Sign only: leave activating a now-complete candidate to someone else.

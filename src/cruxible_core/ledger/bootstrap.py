@@ -250,9 +250,11 @@ def verify_genesis(
 
     if ledger.parent_of(oid) is not None:
         raise BootstrapError("genesis commit unexpectedly has a Git parent")
-    if ledger.allowed_signer_public_key_hex("daemon") != trust_root.daemon_public_key:
-        raise BootstrapError("allowed daemon signer differs from bootstrap key")
-    if not ledger.verify_commit(oid):
+    if not ledger.verify_commit_with_public_key(
+        oid,
+        principal_id="daemon",
+        public_key_hex=trust_root.daemon_public_key,
+    ):
         raise BootstrapError("genesis is not signed by the bootstrap daemon key")
 
     tree = ledger.read_tree(oid)
