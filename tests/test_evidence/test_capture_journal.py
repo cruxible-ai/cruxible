@@ -1,12 +1,19 @@
+"""Frozen verifier tests for retired Capture landing cursors, partitions, and replay."""
+
 from __future__ import annotations
 
-from datetime import timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from cruxible_client.contracts.capture_journal import (
+import pytest
+
+from cruxible_client.contracts._legacy.capture_landing import (
     CaptureCursor,
-    InMemoryCaptureLandingJournal,
+    CaptureJournalError,
+    build_capture_landing_event,
     capture_landing_idempotency_key,
+    capture_partition_id,
+    verify_capture_landing_replay,
 )
 from cruxible_client.contracts.captures import build_cas_capture
 from tests.core_support._pc_c_support import (
@@ -35,32 +42,31 @@ def _capture(tmp_path: Path, run_id: str = "provider-run-1"):
     return result.envelope
 
 
-def test_landing_retry_returns_same_event_and_cursor() -> None:
-    from pathlib import Path
-    from tempfile import TemporaryDirectory
-
+def test_frozen_landing_event_cursor_round_trips_and_replays() -> None:
     with TemporaryDirectory() as directory:
         envelope = _capture(Path(directory))
-        journal = InMemoryCaptureLandingJournal()
         key = capture_landing_idempotency_key(
             instance_id="inst-journal",
             envelope=envelope,
         )
-        first = journal.append(
+        event = build_capture_landing_event(
             instance_id="inst-journal",
             envelope=envelope,
+            sequence=0,
+            previous_event_digest=None,
             landed_at=NOW,
             idempotency_key=key,
         )
-        retry = journal.append(
-            instance_id="inst-journal",
-            envelope=envelope,
-            landed_at=NOW + timedelta(seconds=5),
-            idempotency_key=key,
-        )
-        assert retry == first
-        assert CaptureCursor.parse(first.cursor).render() == first.cursor
-        journal.verify()
+        assert capture_landing_idempotency_key(instance_id="inst-journal", envelope=envelope) == key
+        assert CaptureCursor.parse(event.cursor).render() == event.cursor
+        assert verify_capture_landing_replay(
+            (event,), envelopes={event.capture_digest: envelope}
+        ) == (event,)
+        with pytest.raises(CaptureJournalError):
+            verify_capture_landing_replay(
+                (event.model_copy(update={"event_id": "1" * 64}),),
+                envelopes={event.capture_digest: envelope},
+            )
 
 
 def test_partitions_have_independent_sequences(tmp_path: Path) -> None:
@@ -68,20 +74,32 @@ def test_partitions_have_independent_sequences(tmp_path: Path) -> None:
     second_envelope = first_envelope.model_copy(
         update={"producer_binding_digest": digest("test-binding", "other")}
     )
-    journal = InMemoryCaptureLandingJournal()
-    events = []
-    for envelope in (first_envelope, second_envelope):
-        events.append(
-            journal.append(
+    assert capture_partition_id(
+        instance_id="inst-journal", envelope=first_envelope
+    ) != capture_partition_id(instance_id="inst-journal", envelope=second_envelope)
+    events = tuple(
+        build_capture_landing_event(
+            instance_id="inst-journal",
+            envelope=envelope,
+            sequence=0,
+            previous_event_digest=None,
+            landed_at=NOW,
+            idempotency_key=capture_landing_idempotency_key(
                 instance_id="inst-journal",
                 envelope=envelope,
-                landed_at=NOW,
-                idempotency_key=capture_landing_idempotency_key(
-                    instance_id="inst-journal",
-                    envelope=envelope,
-                ),
-            )
+            ),
         )
+        for envelope in (first_envelope, second_envelope)
+    )
     assert [event.sequence for event in events] == [0, 0]
     assert events[0].partition_id != events[1].partition_id
-    assert len(journal.vector_cursor()) == 2
+    assert (
+        verify_capture_landing_replay(
+            events,
+            envelopes={
+                events[0].capture_digest: first_envelope,
+                events[1].capture_digest: second_envelope,
+            },
+        )
+        == events
+    )

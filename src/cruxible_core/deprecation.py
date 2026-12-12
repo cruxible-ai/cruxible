@@ -12,12 +12,12 @@ import sys
 from dataclasses import asdict, dataclass
 from typing import TextIO
 
-DEFAULT_REMOVAL_VERSION = "0.6.0"
+DEFAULT_REMOVAL_VERSION = "0.9.0"
 """Earliest release a NEWLY registered deprecation may honestly name.
 
-0.5 is the release under development, so a notice that took the old default
-promised removal in the very release it was born into -- past due on day one.
-The default now names the release after that; anything else states its own.
+0.8 is the release series under development, so a notice taking the default
+promises removal in the release after that rather than being past due on day
+one; anything else states its own.
 """
 
 

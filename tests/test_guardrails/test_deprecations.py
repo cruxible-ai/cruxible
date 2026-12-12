@@ -11,6 +11,7 @@ import pytest
 
 from cruxible_core import __version__
 from cruxible_core.deprecation import (
+    DEFAULT_REMOVAL_VERSION,
     DEPRECATION_REGISTRY,
     emit_cli_deprecation,
 )
@@ -67,6 +68,10 @@ def test_removed_050_surfaces_are_absent_from_code_and_registry() -> None:
 
 def _release_tuple(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in version.split(".")[:3])
+
+
+def test_default_removal_version_is_in_a_future_release() -> None:
+    assert _release_tuple(__version__) < _release_tuple(DEFAULT_REMOVAL_VERSION)
 
 
 @pytest.mark.parametrize("notice", DEPRECATION_REGISTRY)
