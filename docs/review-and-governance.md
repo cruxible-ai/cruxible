@@ -398,6 +398,29 @@ principal a process names is a claim, not proof. Start the daemon with
 `--auth` (required on TCP) when you need credentials to mean something, such as
 an agent that may propose but not approve.
 
+### Signature algorithms and daemon key succession
+
+Ordinary and recovery principals can register either an Ed25519 key
+(`ed25519-v1`, the default for local keys and agents) or a hardware/passkey
+WebAuthn ES256 credential (`webauthn-es256-v1`):
+
+- **WebAuthn ES256 (`webauthn-es256-v1`)**: `cruxible principal add` records the
+  NIST P-256 public key together with the governed `rp_id`, `origin`,
+  `credential_id`, and `require_user_verification` (true by default) directly in
+  `principals/<id>.json`. Neither the daemon nor a control plane holds the
+  private key. Proposals and runtime credential mint proofs carry explicit-algorithm
+  v2 envelopes (`cruxible-attest-v2`, `cruxible-runtime-credential-proof-v2`)
+  whose WebAuthn assertions verify offline against the governed principal record
+  on both live submission and cold replay.
+- **Daemon key succession**: the instance-owned `daemon` principal signs
+  accepted ledger generations with Ed25519. `cruxible principal rotate daemon
+  --name NAME` stages a fresh Ed25519 key inside managed custody and submits a
+  governed `principals/daemon.json` succession proposal. The rotation generation
+  is signed by the predecessor key before custody promotes to the successor key,
+  so full replay from genesis verifies every historical generation against the
+  daemon key active at its parent generation.
+
+
 ## A propose-only agent
 
 Give an agent a `governed_write` credential, and everything it changes waits

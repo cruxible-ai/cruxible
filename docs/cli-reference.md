@@ -5784,7 +5784,11 @@ runs the same diff against `origin/main`; see [ledger](#ledger) for what the mir
 ~~~text
 cruxible principal add PRINCIPAL_ID --key-dir DIR [--signer-key PATH]
   [--mode governed_write] [--kind ordinary] [--name NAME] [--dry-run|--commit] [--at OID] [--json]
+cruxible principal add PRINCIPAL_ID --algorithm webauthn-es256-v1 --public-key HEX
+  --rp-id HOST --origin ORIGIN --credential-id B64URL [--no-user-verification]
+  [--kind ordinary] [--name NAME] [--dry-run|--commit] [--at OID] [--json]
 cruxible principal rotate PRINCIPAL_ID --key-dir DIR --name NAME [--dry-run|--commit] [--at OID] [--json]
+cruxible principal rotate daemon --name NAME [--dry-run|--commit] [--at OID] [--json]
 cruxible principal revoke PRINCIPAL_ID --name NAME [--dry-run|--commit] [--at OID] [--json]
 cruxible principal recover PRINCIPAL_ID --key-dir DIR --name NAME [--dry-run|--commit] [--at OID] [--json]
 cruxible whoami [--json]
@@ -5811,6 +5815,17 @@ grants authority immediately nor sends a private key to the daemon. Other
 non-creator principals may record additional voluntary approvals. `--kind`
 is explicit and may be `ordinary` or `recovery`; the daemon kind is
 instance-owned. Recovery principals cannot approve ordinary Document candidates.
+With `--algorithm webauthn-es256-v1`, `principal add` registers a hardware or
+passkey NIST P-256 public key pinned to `--rp-id`, `--origin`, and
+`--credential-id` (with user verification required by default unless
+`--no-user-verification` is explicitly governed); no private key enters the CLI
+or daemon, and approval/credential-mint assertions verify offline against the
+governed principal record. `principal rotate daemon --name NAME` asks the
+daemon to stage a fresh Ed25519 signing key inside managed custody (never
+client `--key-dir`) and submit a governed `principals/daemon.json` succession
+proposal; once approved and activated, the rotation generation is signed by the
+predecessor daemon key and subsequent generations sign with the promoted
+successor key while preserving full historical replay from genesis.
 
 `principal add` is the one command that sets up an agent. With `--signer-key`
 (your own private key; also `CRUXIBLE_PRINCIPAL_KEY`) it proposes the

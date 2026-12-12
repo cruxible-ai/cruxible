@@ -52715,11 +52715,14 @@
           },
           "PrincipalRecord": {
             "additionalProperties": false,
-            "description": "One public principal record stored in the signed genesis tree.",
+            "description": "One public principal record stored in the signed ledger tree.",
             "properties": {
               "algorithm": {
-                "const": "ed25519-v1",
                 "default": "ed25519-v1",
+                "enum": [
+                  "ed25519-v1",
+                  "webauthn-es256-v1"
+                ],
                 "title": "Algorithm",
                 "type": "string"
               },
@@ -52754,6 +52757,17 @@
                 "default": "playbill-principal-v1",
                 "title": "Tag",
                 "type": "string"
+              },
+              "webauthn": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WebAuthnCredentialBinding"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
               }
             },
             "required": [
@@ -52882,6 +52896,36 @@
               "nodes_done"
             ],
             "title": "RunRow",
+            "type": "object"
+          },
+          "WebAuthnCredentialBinding": {
+            "additionalProperties": false,
+            "description": "Governed WebAuthn credential anchors pinned on a ``webauthn-es256-v1`` principal.",
+            "properties": {
+              "credential_id": {
+                "title": "Credential Id",
+                "type": "string"
+              },
+              "origin": {
+                "title": "Origin",
+                "type": "string"
+              },
+              "require_user_verification": {
+                "default": true,
+                "title": "Require User Verification",
+                "type": "boolean"
+              },
+              "rp_id": {
+                "title": "Rp Id",
+                "type": "string"
+              }
+            },
+            "required": [
+              "rp_id",
+              "origin",
+              "credential_id"
+            ],
+            "title": "WebAuthnCredentialBinding",
             "type": "object"
           }
         },
