@@ -113,10 +113,19 @@ def _read_query_rows_as_procedure_runtime(
     query_name: str,
     *,
     parameters: dict[str, Any] | None = None,
+    at: Any = None,
 ) -> list[dict[str, Any]]:
     """Execute the synthesized QueryDefinition through the exact Procedure read_state path."""
     instance = get_playbill_manager().get(instance_id)
-    head = instance.accepted_coordinate()
+    if at is None:
+        head = instance.accepted_coordinate()
+    else:
+        head = instance.resolve_accepted_coordinate(
+            git_oid=at.git_oid,
+            semantic_root=at.semantic_root,
+            generation_root=at.generation_root,
+            compiler_digest=at.compiler_digest,
+        )
     from cruxible_client.contracts.projection import AcceptedCoordinate
 
     coord = AcceptedCoordinate.from_internal(head)
@@ -214,11 +223,13 @@ def test_law_model_pipeline_state_symmetry(
     def reduce_state(
         all_items: list[dict[str, Any]],
         one_item: list[dict[str, Any]],
+        second_item: list[dict[str, Any]],
         missing_item: list[dict[str, Any]],
         subset_items: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
         captured_test_rows["all_items"] = all_items
         captured_test_rows["one_item"] = one_item
+        captured_test_rows["second_item"] = second_item
         captured_test_rows["missing_item"] = missing_item
         captured_test_rows["subset_items"] = subset_items
         return [
@@ -228,6 +239,7 @@ def test_law_model_pipeline_state_symmetry(
                     {
                         "all": all_items,
                         "one": one_item,
+                        "second": second_item,
                         "missing": missing_item,
                         "subset": subset_items,
                     },
@@ -241,6 +253,7 @@ def test_law_model_pipeline_state_symmetry(
         inputs=[
             cx.state_input("all_items", model=Item),
             cx.state_input("one_item", model=Item, subject=ref(Item, "item-a")),
+            cx.state_input("second_item", model=Item, subject=ref(Item, "item-b")),
             cx.state_input("missing_item", model=Item, subject="item-missing"),
             cx.state_input("subset_items", model=Item, fields=["status", "tags"], max_rows=50),
         ],
@@ -253,6 +266,7 @@ def test_law_model_pipeline_state_symmetry(
     assert "Contract:sym.mirror.state.all_items.row@1" in plan.created_artifacts
     assert "QueryDefinition:sym.mirror.state.all_items" in plan.created_artifacts
     assert "QueryDefinition:sym.mirror.state.one_item" in plan.created_artifacts
+    assert "QueryDefinition:sym.mirror.state.second_item" in plan.created_artifacts
     assert "QueryDefinition:sym.mirror.state.missing_item" in plan.created_artifacts
     assert "QueryDefinition:sym.mirror.state.subset_items" in plan.created_artifacts
 
@@ -274,11 +288,14 @@ def test_law_model_pipeline_state_symmetry(
     assert outcome == GateOutcome(status="settled", cause="settled")
     assert doc is not None
 
-    # Run exact Procedure runtime state-tap reader for all 4 synthesized queries and assert
+    # Run exact Procedure runtime state-tap reader for all 5 synthesized queries and assert
     # byte-for-byte row equality with pipe.test()!
     runtime_all = _read_query_rows_as_procedure_runtime(instance_id, "sym.mirror.state.all_items")
     runtime_one = _read_query_rows_as_procedure_runtime(
         instance_id, "sym.mirror.state.one_item", parameters={"subject_id": "item-a"}
+    )
+    runtime_second = _read_query_rows_as_procedure_runtime(
+        instance_id, "sym.mirror.state.second_item", parameters={"subject_id": "item-b"}
     )
     runtime_missing = _read_query_rows_as_procedure_runtime(
         instance_id, "sym.mirror.state.missing_item", parameters={"subject_id": "item-missing"}
@@ -289,6 +306,7 @@ def test_law_model_pipeline_state_symmetry(
 
     assert captured_test_rows["all_items"] == runtime_all
     assert captured_test_rows["one_item"] == runtime_one
+    assert captured_test_rows["second_item"] == runtime_second
     assert captured_test_rows["missing_item"] == runtime_missing == []
     assert captured_test_rows["subset_items"] == runtime_subset
 
@@ -340,6 +358,7 @@ def test_law_model_pipeline_state_symmetry(
         inputs=[
             cx_fresh.state_input("all_items", model=Item),
             cx_fresh.state_input("one_item", model=Item, subject="item-a"),
+            cx_fresh.state_input("second_item", model=Item, subject="item-b"),
             cx_fresh.state_input("missing_item", model=Item, subject="item-missing"),
             cx_fresh.state_input(
                 "subset_items", model=Item, fields=["status", "tags"], max_rows=50
@@ -368,6 +387,102 @@ def test_law_model_pipeline_state_symmetry(
     assert after_ev.value == "triaged"
     after_independent = [c.capture for c in after_ev.captures if c.origin == "independent"]
     assert primary_caps[0] in after_independent
+
+    # 3. Live model input parity after retirement (live-model-input-parity-073):
+    # Retiring item-b must exclude it (no identity-only row) from cx.list, pipe.test(),
+    # and live Procedure state-tap reads — both multi-Subject and subject-filtered — while
+    # preserving pinned historical reads before retirement and explicit retired reads.
+    before_retire = cx.refresh().coordinate
+    row_a_triaged = {**row_a, "status": "triaged"}
+
+    with cx.tx(because="Retire item-b for live-model-input-parity regression") as tx:
+        tx.retire(Item, "item-b", with_claims=True, reason="superseded")
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+
+    # cx.list(Item) sees only live survivor item-a.
+    live_listed = cx.list(Item)
+    assert [item.id for item in live_listed] == ["item-a"]
+
+    # pipe.test() and Procedure runtime state-tap agree after retirement (multi-Subject & filtered).
+    doc_after_retire, outcome_after_retire = pipe.test()
+    assert outcome_after_retire == GateOutcome(status="settled", cause="settled")
+    assert doc_after_retire is not None
+
+    runtime_all_after = _read_query_rows_as_procedure_runtime(
+        instance_id, "sym.mirror.state.all_items"
+    )
+    runtime_one_after = _read_query_rows_as_procedure_runtime(
+        instance_id, "sym.mirror.state.one_item", parameters={"subject_id": "item-a"}
+    )
+    runtime_second_after = _read_query_rows_as_procedure_runtime(
+        instance_id, "sym.mirror.state.second_item", parameters={"subject_id": "item-b"}
+    )
+    runtime_subset_after = _read_query_rows_as_procedure_runtime(
+        instance_id, "sym.mirror.state.subset_items"
+    )
+
+    assert captured_test_rows["all_items"] == runtime_all_after == [row_a_triaged]
+    assert captured_test_rows["one_item"] == runtime_one_after == [row_a_triaged]
+    assert captured_test_rows["second_item"] == runtime_second_after == []
+    assert (
+        captured_test_rows["subset_items"]
+        == runtime_subset_after
+        == [{"subject_id": "item-a", "status": "triaged", "tags": ["alpha", "zeta"]}]
+    )
+    assert all(r["subject_id"] != "item-b" for r in runtime_all_after)
+
+    # Interactive named query also excludes retired Subjects by default.
+    named_res = cx.query(name="sym.mirror.state.all_items")
+    assert [r["subject_id"] for r in named_res.rows] == ["item-a"]
+
+    # Explicit retired reads remain preserved.
+    with_retired_ids = {item.id for item in cx.list(Item, include_retired=True)}
+    assert with_retired_ids == {"item-a", "item-b"}
+    from cruxible_core.service.discovery.query import service_run_playbill_query
+
+    explicit_retired_run = service_run_playbill_query(
+        get_playbill_manager().get(instance_id),
+        name="sym.mirror.state.all_items",
+        evaluation_time=datetime.now(UTC),
+        live_subjects_only=False,
+    )
+    assert [r.bindings[0].subject_id for r in explicit_retired_run.result.rows] == [
+        "item-a",
+        "item-b",
+    ]
+
+    # Pinned historical reads before retirement still see BOTH item-a and item-b.
+    hist_listed = cx.list(Item, at=before_retire)
+    assert sorted(item.id for item in hist_listed) == ["item-a", "item-b"]
+
+    cx_before = cx.at(before_retire)
+    pipe_before = cx_before.pipeline(
+        "sym.mirror",
+        inputs=[
+            cx_before.state_input("all_items", model=Item),
+            cx_before.state_input("one_item", model=Item, subject="item-a"),
+            cx_before.state_input("second_item", model=Item, subject="item-b"),
+            cx_before.state_input("missing_item", model=Item, subject="item-missing"),
+            cx_before.state_input(
+                "subset_items", model=Item, fields=["status", "tags"], max_rows=50
+            ),
+        ],
+        outputs=Summary.emit(cx_before, role="normative"),
+        fn=reduce_state,
+    )
+    pipe_before.test()
+    runtime_all_before = _read_query_rows_as_procedure_runtime(
+        instance_id, "sym.mirror.state.all_items", at=before_retire
+    )
+    runtime_second_before = _read_query_rows_as_procedure_runtime(
+        instance_id,
+        "sym.mirror.state.second_item",
+        parameters={"subject_id": "item-b"},
+        at=before_retire,
+    )
+    assert captured_test_rows["all_items"] == runtime_all_before == [row_a_triaged, row_b]
+    assert captured_test_rows["one_item"] == [row_a_triaged]
+    assert captured_test_rows["second_item"] == runtime_second_before == [row_b]
 
 
 def test_keep_citations_preserves_non_self_captures_and_checks_admission_policy(
@@ -752,7 +867,7 @@ def test_live_line_run_state_input_model_accumulate_and_run_source_captures(
     primary_doc = workspace / "primary.txt"
     primary_doc.write_text("Primary citation before line migration.\n", encoding="utf-8")
 
-    with cx.tx(because="Seed item-a with primary citation") as tx:
+    with cx.tx(because="Seed item-a and item-b with primary citation") as tx:
         o1 = tx.put(Owner(id="o1", name="Alice"))
         tx.put(
             Item(
@@ -764,6 +879,12 @@ def test_live_line_run_state_input_model_accumulate_and_run_source_captures(
             ),
             cite=cite(primary_doc, whole=True),
         )
+        tx.put(
+            Item(
+                id="item-b",
+                status="closed",
+            )
+        )
     assert tx.receipt is not None and tx.receipt.status == "accepted"
 
     before_ev = cx.get("sym.item/item-a#status", detail="evidence").value
@@ -772,7 +893,7 @@ def test_live_line_run_state_input_model_accumulate_and_run_source_captures(
 
     reducer_src = (
         "import json\n"
-        "def reduce(feed, items, single_item):\n"
+        "def reduce(feed, items, single_item, retired_item):\n"
         "    payload = json.loads(feed.text)\n"
         "    return {\n"
         "        'item': [\n"
@@ -788,7 +909,12 @@ def test_live_line_run_state_input_model_accumulate_and_run_source_captures(
         "            {\n"
         "                'id': 'echo',\n"
         "                'digest_json': json.dumps(\n"
-        "                    {'items': items, 'single': single_item}, sort_keys=True\n"
+        "                    {\n"
+        "                        'items': items,\n"
+        "                        'single': single_item,\n"
+        "                        'retired': retired_item,\n"
+        "                    },\n"
+        "                    sort_keys=True,\n"
         "                ),\n"
         "            }\n"
         "        ],\n"
@@ -815,6 +941,7 @@ def test_live_line_run_state_input_model_accumulate_and_run_source_captures(
             ),
             cx.state_input("items", model=Item),
             cx.state_input("single_item", model=Item, subject="item-a"),
+            cx.state_input("retired_item", model=Item, subject="item-b"),
         ],
         outputs=[
             Item.emit(cx, fields=["status", "tags", "aliases"], role="normative"),
@@ -865,6 +992,37 @@ def test_live_line_run_state_input_model_accumulate_and_run_source_captures(
     all_caps = cx.run_source_captures(run.run_id, include_derived=True)
     assert len(all_caps) == 2
     assert {c.grade for c in all_caps} == {"observed", "derived"}
+
+    # 4. Retire item-b and verify cx.list, pipe.test(), and live Line run all agree (survivor only,
+    # no identity-only row for item-b) while pinned historical read before retirement sees both!
+    before_retire = cx.refresh().coordinate
+    with cx.tx(because="Retire item-b before second live Line run") as tx:
+        tx.retire(Item, "item-b", with_claims=True, reason="superseded")
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+
+    assert [item.id for item in cx.list(Item)] == ["item-a"]
+    assert sorted(item.id for item in cx.list(Item, at=before_retire)) == ["item-a", "item-b"]
+    assert sorted(item.id for item in cx.list(Item, include_retired=True)) == ["item-a", "item-b"]
+
+    feed_path.write_text(json.dumps({"next_status": "closed"}), encoding="utf-8")
+
+    class _FakeFeedAfter:
+        text = feed_path.read_text(encoding="utf-8")
+
+    test_doc_after, test_outcome_after = pipe.test(feed=_FakeFeedAfter())
+    assert test_outcome_after == GateOutcome(status="settled", cause="settled")
+    assert test_doc_after is not None
+    test_echo_after = test_doc_after["summary"][0]["digest_json"]
+
+    run_after = cx.line("sym.live_pipe").run()
+    assert run_after.succeeded, (run_after.status, run_after.outcome.terminal)
+    live_summary_after = cx.get(Summary, "echo")
+    assert live_summary_after.digest_json == test_echo_after
+
+    parsed_echo = json.loads(live_summary_after.digest_json)
+    assert [r["subject_id"] for r in parsed_echo["items"]] == ["item-a"]
+    assert [r["subject_id"] for r in parsed_echo["single"]] == ["item-a"]
+    assert parsed_echo["retired"] == []
 
     # Verify detail="evidence" payload is dramatically smaller than detail="proof".
     ev_bytes = len(

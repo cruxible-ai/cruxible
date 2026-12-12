@@ -480,7 +480,7 @@ def _paginate_kind_subject_ids(
     if at is not None:
         query_kwargs["at"] = at
     if include_retired:
-        query_kwargs["include_retired"] = True
+        query_kwargs["status"] = ("live", "retired")
 
     first_page = cx.query(kind, **query_kwargs)
     subject_ids: list[str] = []

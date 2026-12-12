@@ -2278,7 +2278,7 @@ def _hydrate_model_state_input(
     model_fields = model.subject_fields()
     field_names = inp.fields if inp.fields is not None else tuple(model_fields.keys())
     limit = inp.all if inp.all is not None else default_limit
-    read_at: AcceptedCoordinate | str | None = cx.coordinate if cx._pinned else None
+    read_at: AcceptedCoordinate | str | None = cx._read_at(None) if cx._pinned else None
 
     subject_ids: list[str] = []
     seen_sids: set[str] = set()
