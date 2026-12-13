@@ -752,24 +752,14 @@ def test_cardinality_many_mirror_absence_preserves_subject_filtered_out_of_for_e
         mappings=[{"type": imports_pred, "value": "$item.fields.import_names"}]
     ).model_dump(mode="python", by_alias=True)
     raw["steps"][-2]["records"] = "entries_counted"
-    extract_step = raw["steps"][-2]
     claims_step = raw["steps"][-1]
-    filter_step = {
-        "transform": "only_open",
-        "kind": "filter",
-        "spec": {
-            "input": {"$ref": "step", "step": extract_step["extract"], "path": ["records"]},
-            "where": {
-                "op": "eq",
-                "left": {"$ref": "item", "path": ["fields", "status"]},
-                "right": {"literal": "open"},
-            },
-        },
+    claims_step["where"] = {
+        "op": "eq",
+        "left": {"$ref": "item", "path": ["fields", "status"]},
+        "right": {"literal": "open"},
     }
-    claims_step["for_each"] = {"$ref": "step", "step": "only_open", "path": ["records"]}
     claims_step["claims"][0]["when_absent"] = "mirror"
     claims_step["expect"] = {"$ref": "step", "step": "watched", "path": ["rows"]}
-    raw["steps"].insert(-1, filter_step)
     raw["steps"].insert(0, {"read": "watched", "query": "security.watched-vulnerabilities"})
     install(instance, procedure_spec(base=raw))
 

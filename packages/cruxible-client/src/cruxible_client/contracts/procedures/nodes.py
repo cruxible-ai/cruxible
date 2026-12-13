@@ -6,6 +6,7 @@ Moved out of :mod:`~cruxible_client.contracts.procedures.models`, which keeps
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
 from typing import Annotated, Literal, TypeAlias, cast
 
@@ -14,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from cruxible_client.contracts.artifacts import ArtifactNameRef
 from cruxible_client.contracts.canonical import normalize_canonical
 from cruxible_client.contracts.line_inbox import INBOX_RUN_ITEM_CAP_MAX
+from cruxible_client.contracts.procedures.acquisition_rules import LineAcquisitionRule
 from cruxible_client.contracts.procedures.claims import ClaimsNode
 from cruxible_client.contracts.procedures.layout_extract import LayoutExtractNode
 from cruxible_client.contracts.procedures.model_base import (
@@ -80,13 +82,18 @@ def _slot_name(value: str) -> str:
     return validate_slot_name(value)
 
 
-class ReadNode(_StrictProcedureModel):
-    """A read of accepted state: one named Query, or one ClaimType's Claims about a Subject.
+_SOURCE_ID_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,255}$")
 
-    Exactly one of ``query`` and ``claim_type`` is set. A read runs to the end:
-    it evaluates under the run's Procedure read ceiling, never the Query's
-    interactive budgets, and refuses ``read_ceiling_exceeded`` rather than
-    returning a clipped result.
+
+class ReadNode(_StrictProcedureModel):
+    """A read of accepted state (Query or ClaimType) or a governed SourceRegistration.
+
+    Exactly one of ``query``, ``claim_type``, and ``source_id`` is set.
+    An accepted-state read runs to the end under the run's Procedure read ceiling
+    and refuses ``read_ceiling_exceeded`` rather than returning a clipped result.
+    A Source read binds a governed ``SourceRegistration`` at admission into the
+    landed-capture plane under its pinned ``capture_contract`` (exposing field
+    ``capture``), replacing legacy fake workspace-file sentinel bindings.
     """
 
     kind: Literal["read"] = "read"
@@ -100,6 +107,17 @@ class ReadNode(_StrictProcedureModel):
     limit: int | None = Field(
         default=None, ge=1, le=2**31 - 1, exclude_if=lambda value: value is None
     )
+    source_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    source_class: Literal["workspace", "snapshot", "remote"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    capture_contract: ArtifactNameRef | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    logical_source: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    acquisition: LineAcquisitionRule | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     as_: str = Field(alias="as")
     next: str | None = None
 
@@ -108,8 +126,47 @@ class ReadNode(_StrictProcedureModel):
 
     @model_validator(mode="after")
     def _one_selection(self) -> ReadNode:
-        if (self.query is None) == (self.claim_type is None):
-            raise ValueError("a read names exactly one of query and claim_type")
+        selected = (
+            (self.query is not None) + (self.claim_type is not None) + (self.source_id is not None)
+        )
+        if selected != 1:
+            raise ValueError("a read names exactly one of query, claim_type and source_id")
+        if self.source_id is not None:
+            if not _SOURCE_ID_RE.fullmatch(self.source_id):
+                raise ValueError(f"source_id {self.source_id!r} is not canonical")
+            if self.capture_contract is None:
+                raise ValueError("a Source read names its capture_contract")
+            if self.logical_source is not None and not self.logical_source.strip():
+                raise ValueError("logical_source must be non-empty when declared")
+            if self.acquisition is not None and (
+                self.acquisition.on_stale == "omit"
+                or self.acquisition.on_unavailable == "omit"
+                or self.acquisition.on_oversized == "omit"
+            ):
+                raise ValueError(
+                    "a Source read requires a Capture at admission and does not support "
+                    "on_stale, on_unavailable, or on_oversized='omit'"
+                )
+            if (
+                self.parameters != {}
+                or self.subject_kind is not None
+                or self.subject_id is not None
+                or self.cardinality != "one"
+                or self.limit is not None
+            ):
+                raise ValueError(
+                    "a Source read names source_id and capture_contract, not Query or Claim fields"
+                )
+            return self
+        if (
+            self.source_class is not None
+            or self.capture_contract is not None
+            or self.logical_source is not None
+            or self.acquisition is not None
+        ):
+            raise ValueError(
+                "source_class, capture_contract, logical_source and acquisition require source_id"
+            )
         if self.query is not None:
             if (
                 self.subject_kind is not None
@@ -130,6 +187,10 @@ class ReadNode(_StrictProcedureModel):
     @property
     def reads_claims(self) -> bool:
         return self.claim_type is not None
+
+    @property
+    def reads_source(self) -> bool:
+        return self.source_id is not None
 
 
 class CallNode(_StrictProcedureModel):

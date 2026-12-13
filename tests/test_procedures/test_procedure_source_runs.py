@@ -662,12 +662,12 @@ def _run(  # type: ignore[no-untyped-def]
 
 
 def test_source_is_served_on_the_direct_lane_and_terminals_only_on_a_line() -> None:
-    """A Source reads; it runs on its own. Every terminal waits for a Line."""
+    """A Source reads; it runs on its own. Every active terminal waits for a Line."""
 
     assert "call" in DIRECT_NODE_KINDS
     # Terminals and post_inbox stay dark on the direct lane.
     assert DIRECT_NODE_KINDS.isdisjoint({"emit_capture", "post_inbox", "claims"})
-    assert {"emit_capture", "claims"} <= LINE_NODE_KINDS
+    assert {"post_inbox", "claims"} == LINE_NODE_KINDS
 
 
 def test_the_sdk_authors_a_source_node(tmp_path: Path) -> None:
@@ -1326,23 +1326,34 @@ def test_a_direct_run_reaches_a_terminal_under_an_ephemeral_propose_capped_line(
     than being pre-empted.
     """
 
-    from cruxible_client.contracts.procedures.models import CaptureEgressNode
+    from cruxible_client.contracts.procedures.models import InboxEgressNode
+    from cruxible_client.contracts.shapes import ContractRef, contract_digest
 
     instance, owner, procedure, root, _policy_artifact = _world(tmp_path, accept_procedure=False)
     source = procedure.definition.nodes[0]
     assert isinstance(source, CallNode)
+    _input_contract, output_contract = _contracts()
     definition = procedure.definition.model_copy(
         update={
             "nodes": (
-                source.model_copy(update={"next": "emit"}),
-                CaptureEgressNode(
-                    node_id="emit",
-                    capture_contract=source.captures["capture"],
-                    input=f"$steps.{SOURCE_ALIAS}",
-                    result=f"$steps.{SOURCE_ALIAS}",
+                source.model_copy(update={"next": "shape"}),
+                ProjectNode(
+                    node_id="shape",
+                    fields={"severity": f"$steps.{SOURCE_ALIAS}.capture"},
+                    as_="result",
+                    next="post",
+                ),
+                InboxEgressNode(
+                    node_id="post",
+                    contract=ContractRef(
+                        name=output_contract.name,
+                        version=output_contract.version,
+                        digest=contract_digest(output_contract).tagged,
+                    ),
+                    fields={"severity": "$steps.result.severity"},
                 ),
             ),
-            "returns": SOURCE_ALIAS,
+            "returns": "result",
         }
     )
     with_terminal = procedure.model_copy(
@@ -1365,23 +1376,21 @@ def test_a_direct_run_reaches_a_terminal_under_an_ephemeral_propose_capped_line(
         name=PROCEDURE_NAME,
         request=ProcedureReadinessRequestV1(),
     )
-    assert [row.kind for row in readiness.unsupported_nodes] == ["emit_capture"]
+    assert [row.kind for row in readiness.unsupported_nodes] == ["post_inbox"]
     assert readiness.runnable == "line"
 
     state, invoker = _run(instance, root)
 
     # Admission is no longer the lane that stops this run: the Source runs
-    # (the Provider is spawned) and the terminal itself is reached. This
-    # fixture's CaptureContract does not permit CAS storage, so the terminal
-    # node refuses on that unrelated ground -- not because the direct lane
-    # pre-empted it.
+    # (the Provider is spawned) and the post_inbox terminal itself is reached
+    # under the ephemeral propose-capped Line.
     assert state.status != "admission_refused", state.terminal
     assert state.run_id is not None
     assert invoker.spawn_calls == 1
     assert journal_root.exists()
     assert state.status == "node_refused", state.terminal
     assert isinstance(state.terminal, ProcedureNodeRefusal)
-    assert state.terminal.node_id == "emit"
+    assert state.terminal.node_id == "post"
     assert state.terminal.code == "terminal_egress_unverified"
 
 

@@ -96,8 +96,6 @@ from cruxible_client.contracts.procedures.models import (
     ProcedureBudget,
     ProcedureDefinition,
     ProcedureHardCaps,
-    RepeatBodyNode,
-    RepeatNode,
     authority_for_rung,
     caps_budget,
     required_authority,
@@ -234,7 +232,6 @@ from cruxible_core.procedures.egress import (
     EPHEMERAL_RUN_RUNG_CEILING,
     SERVED_AUTHORITY_TERMS,
     ActiveTerminalEgressReceipt,
-    CaptureTerminalEgressSink,
     PreparedTerminalEgressV1,
     TerminalEgressError,
     TerminalEgressReceiptV1,
@@ -311,7 +308,6 @@ from cruxible_core.runtime.permissions import PermissionMode, get_capability_cei
 from cruxible_core.runtime.phase_timing import line_run_phase, line_run_timing
 from cruxible_core.runtime.request_scope import projection_request
 from cruxible_core.service.procedures.capture_observations import InstanceCaptureObservations
-from cruxible_core.service.procedures.nested_runs import ServedNestedProcedureRunner
 from cruxible_core.service.procedures.procedures import (
     PlaybillProcedureStateTapReader,
     service_execute_direct_procedure,
@@ -327,7 +323,6 @@ from cruxible_core.service.read_refusals import nearest as read_nearest
 from cruxible_core.storage.cas import BodyAccessContext
 from cruxible_core.storage.material_reservations import (
     ProcedureMaterialReservationStore,
-    ReservedCaptureStore,
     reserve_admission_material_body,
 )
 from cruxible_core.triggers.cadence import timer_due
@@ -1737,55 +1732,8 @@ def _line_state_materials(
 
 def _provider_nodes(
     definition: ProcedureDefinition,
-) -> tuple[tuple[CallNode | RepeatBodyNode, str | None], ...]:
-    result: list[tuple[CallNode | RepeatBodyNode, str | None]] = []
-    for node in definition.nodes:
-        if isinstance(node, CallNode):
-            result.append((node, None))
-        elif isinstance(node, RepeatNode):
-            result.extend((body, node.node_id) for body in node.body if body.operation == "call")
-    return tuple(result)
-
-
-def _plan_nested_secret_plans(
-    bindings: Mapping[str, LineBinding] | None,
-    *,
-    provider_runtime_operator: ProviderRuntimeOperatorProtocol | None,
-    pre_admitted_secret_plans: Mapping[str, ProviderSecretResolutionPlan] | None = None,
-) -> dict[str, ProviderSecretResolutionPlan]:
-    """Resolve (or validate pre-admitted) secret plans for all invoked descendant slots."""
-
-    if pre_admitted_secret_plans:
-        nested_pre = sorted(
-            ((path, plan) for path, plan in pre_admitted_secret_plans.items() if "." in path),
-            key=lambda item: item[0].encode("utf-8"),
-        )
-        if nested_pre:
-            if provider_runtime_operator is None:
-                raise ProviderLocalRuntimeRefused(
-                    "provider_unavailable", "No daemon Provider runtime operator is installed."
-                )
-            validate_fn = getattr(provider_runtime_operator, "validate_secret_plan", None)
-            if callable(validate_fn):
-                for _path, plan in nested_pre:
-                    validate_fn(plan)
-            return dict(nested_pre)
-    if not bindings:
-        return {}
-    nested_with_secrets = sorted(
-        ((path, binding) for path, binding in bindings.items() if "." in path and binding.secrets),
-        key=lambda item: item[0].encode("utf-8"),
-    )
-    if not nested_with_secrets:
-        return {}
-    if provider_runtime_operator is None:
-        raise ProviderLocalRuntimeRefused(
-            "provider_unavailable", "No daemon Provider runtime operator is installed."
-        )
-    return {
-        path: provider_runtime_operator.admit_secret_plan(binding.secrets)
-        for path, binding in nested_with_secrets
-    }
+) -> tuple[tuple[CallNode, str | None], ...]:
+    return tuple((node, None) for node in definition.nodes if isinstance(node, CallNode))
 
 
 def _plan_external_occurrences(
@@ -2010,9 +1958,19 @@ def procedure_acquisition_rules(
     accepted: AcceptedProcedure,
     line_rules: Mapping[str, LineAcquisitionRule] | None = None,
 ) -> dict[str, AcquisitionRule]:
-    """The run's acquisition rule per capture output: the Line's, else the core default."""
+    """The run's acquisition rule per capture output: Line > Source binding > core default."""
 
-    return resolve_acquisition_rules(_source_input_names(accepted), line_rules=line_rules or {})
+    from cruxible_core.service.procedures.source_inputs import (
+        _effective_binding_rule,
+        governed_source_bindings,
+    )
+
+    rules = resolve_acquisition_rules(_source_input_names(accepted), line_rules=line_rules or {})
+    for binding in governed_source_bindings(accepted):
+        output_key = binding.get("output_key")
+        if isinstance(output_key, str) and output_key in rules:
+            rules[output_key] = _effective_binding_rule(rules, output_key, binding)
+    return rules
 
 
 def _plan_selection_decision(
@@ -3720,11 +3678,6 @@ def _plan_direct_external_run(
             pre_admitted_secret_plans=local_pre_admitted,
             supplied_source_inputs=supplied_source_inputs,
         )
-        nested_secret_plans = _plan_nested_secret_plans(
-            all_bindings,
-            provider_runtime_operator=provider_runtime_operator,
-            pre_admitted_secret_plans=pre_admitted_secret_plans,
-        )
     except ProviderLocalRuntimeRefused as exc:
         status, terminal = _provider_admission_terminal(
             exc,
@@ -3787,7 +3740,6 @@ def _plan_direct_external_run(
             selection_decision_digest=selection_digest,
             external_occurrences=external_occurrences,
             ephemeral_spec_digest=ephemeral_spec_digest,
-            nested_secret_plans=nested_secret_plans,
         )
     except ValidationError as exc:
         # A planned occurrence whose effect class cannot occupy its node (a
@@ -3823,6 +3775,7 @@ def _prepare_direct_external_run(
     all_bindings: Mapping[str, LineBinding] | None = None,
     pre_admitted_secret_plans: Mapping[str, ProviderSecretResolutionPlan] | None = None,
     can_read_restricted: bool = True,
+    workspace_file_reader: WorkspaceFileReader | None = None,
 ) -> (
     tuple[
         PreparedProcedureRun,
@@ -3865,6 +3818,7 @@ def _prepare_direct_external_run(
                 max_bytes=budget.max_capture_bytes,
                 actor_context=actor_context,
                 can_read_restricted=can_read_restricted,
+                workspace_file_reader=workspace_file_reader,
             )
         )
         in_contract = accepted_contract_resolver(instance, coordinate)(
@@ -4215,6 +4169,7 @@ def service_run_playbill_procedure(
                 parameters=request.parameters,
                 all_bindings=spec_bindings,
                 can_read_restricted=can_read_restricted,
+                workspace_file_reader=workspace_file_reader,
             )
             if isinstance(planned, ProcedureRunStateV2):
                 return planned
@@ -4284,19 +4239,6 @@ def service_run_playbill_procedure(
             ephemeral_spec_digest=ephemeral_spec_digest,
         )
         direct_egress_sink = _LineTerminalEgressSink(
-            capture=CaptureTerminalEgressSink(
-                store=ReservedCaptureStore(
-                    bodies=instance.body_store(),
-                    reservations=ProcedureMaterialReservationStore(
-                        instance.body_store().reservation_root
-                    ),
-                    admission=prepared.admission,
-                    event_kind="terminal_egress",
-                ),
-                contracts=capture_contracts,
-                producer=accepted.procedure.identity,
-                producer_binding_digest=accepted.artifact_digest,
-            ),
             proposal=ProposalTerminalEgressSink(instance=instance, accepted_mandates={}),
         )
     direct_reservations = []
@@ -4353,22 +4295,6 @@ def service_run_playbill_procedure(
                 instance=instance, evaluation_time=evaluation_time
             ),
             clock=_DeterministicClock(evaluation_time),
-            nested_runner=ServedNestedProcedureRunner(
-                instance,
-                coordinate,
-                head_at_admission,
-                evaluation_time,
-                provider_runtime_operator,
-                workspace_file_reader,
-                _DeterministicClock(evaluation_time),
-                bindings=spec_bindings,
-                acquisition=dict(request.acquisition),
-                secret_plans=(
-                    dict(prepared.acquisition_plan.nested_secret_plans)
-                    if prepared.acquisition_plan is not None
-                    else {}
-                ),
-            ),
         )
     except ProcedureBoundaryRefused as exc:
         return _direct_refusal_state(
@@ -4487,11 +4413,9 @@ class _LineTerminalEgressSink:
     def __init__(
         self,
         *,
-        capture: CaptureTerminalEgressSink,
         proposal: ProposalTerminalEgressSink,
         inbox: InboxTerminalEgressSink | None = None,
     ) -> None:
-        self.capture = capture
         self.proposal = proposal
         self.inbox = inbox
         self.finding_kinds = () if inbox is None else inbox.finding_kinds
@@ -4547,8 +4471,6 @@ class _LineTerminalEgressSink:
     def deliver_terminal_egress(
         self, *, request: TerminalEgressRequestV1, admission: ProcedureRunAdmission | None = None
     ) -> ActiveTerminalEgressReceipt:
-        if request.kind == "emit_capture":
-            return self.capture.deliver_terminal_egress(request=request)
         return self.proposal.deliver_terminal_egress(request=request, admission=admission)
 
 
@@ -4747,6 +4669,23 @@ def _run_playbill_line_body(
         ),
         caller_rung=caller_rung,
     )
+    readiness = _readiness(accepted, coordinate=coordinate)
+    if readiness.runnable == "unsupported":
+        return _line_refusal_state(
+            accepted,
+            accepted_line,
+            coordinate=coordinate,
+            head_at_admission=head_at_admission,
+            evaluation_time=evaluation_time,
+            code="unsupported_node",
+            message="Procedure contains node kinds no run lane executes.",
+            details={
+                "runnable": readiness.runnable,
+                "unsupported_nodes": [
+                    item.model_dump(mode="json") for item in readiness.unsupported_nodes
+                ],
+            },
+        )
     if (
         expected_line_artifact_digest is not None
         and accepted_line.artifact_digest != expected_line_artifact_digest
@@ -5225,6 +5164,7 @@ def _run_playbill_line_body(
             actor_context=actor_context.model_copy(update={"timestamp": evaluation_time}),
             already_bound={item.input.input_name: item for item in landed_materials},
             can_read_restricted=True,
+            workspace_file_reader=workspace_file_reader,
         )
     except TriggerCaptureRefused as exc:
         return _line_refusal_state(
@@ -5259,10 +5199,6 @@ def _run_playbill_line_body(
             runtime_policy=runtime_policy,
             budget=budget,
             extra_supplied_source_inputs=extra_supplied,
-        )
-        nested_secret_plans = _plan_nested_secret_plans(
-            accepted_line.line.bindings,
-            provider_runtime_operator=provider_runtime_operator,
         )
     except ProviderLocalRuntimeRefused as exc:
         status, terminal = _provider_admission_terminal(
@@ -5360,7 +5296,6 @@ def _run_playbill_line_body(
             selection_decision=selection,
             selection_decision_digest=selection_digest,
             external_occurrences=external_occurrences,
-            nested_secret_plans=nested_secret_plans,
         )
     except ValidationError as exc:
         # Same binding-closure defect as the direct-run planner: a planned
@@ -5592,19 +5527,7 @@ def _run_playbill_line_body(
                 )
             }
         )
-        capture_store = ReservedCaptureStore(
-            bodies=instance.body_store(),
-            reservations=ProcedureMaterialReservationStore(instance.body_store().reservation_root),
-            admission=prepared.admission,
-            event_kind="terminal_egress",
-        )
         egress_sink = _LineTerminalEgressSink(
-            capture=CaptureTerminalEgressSink(
-                store=capture_store,
-                contracts=capture_contracts,
-                producer=accepted.procedure.identity,
-                producer_binding_digest=accepted.artifact_digest,
-            ),
             proposal=ProposalTerminalEgressSink(
                 instance=instance, accepted_mandates=dict(run_mandates)
             ),
@@ -5670,19 +5593,6 @@ def _run_playbill_line_body(
                     instance=instance, evaluation_time=evaluation_time
                 ),
                 clock=_DeterministicClock(evaluation_time),
-                nested_runner=ServedNestedProcedureRunner(
-                    instance,
-                    coordinate,
-                    head_at_admission,
-                    evaluation_time,
-                    provider_runtime_operator,
-                    workspace_file_reader,
-                    _DeterministicClock(evaluation_time),
-                    mandates=dict(run_mandates),
-                    bindings=dict(accepted_line.line.bindings),
-                    acquisition=dict(accepted_line.line.acquisition),
-                    secret_plans=dict(nested_secret_plans),
-                ),
             )
         except ProcedureBoundaryRefused as exc:
             return _line_refusal_state(
@@ -5697,9 +5607,6 @@ def _run_playbill_line_body(
             )
         finally:
             LINE_ARM_ADMISSION_GATE.reset(admission_gate)
-        if result.status == "succeeded":
-            # The terminal and finalization are durable before staged bodies are released.
-            capture_store.release()
         return _state_from_records(
             instance,
             run_id=prepared.admission.run_id,

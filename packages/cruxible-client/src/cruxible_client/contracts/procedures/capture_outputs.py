@@ -35,6 +35,7 @@ from cruxible_client.contracts.procedures.layout_extract import (
 from cruxible_client.contracts.procedures.models import (
     CallNode,
     ProcedureDefinition,
+    ReadNode,
 )
 from cruxible_client.contracts.provider_operations import capture_fields, capture_list_fields
 from cruxible_client.contracts.shapes import ANY_CAPTURE_KIND, Contract, ContractRef
@@ -74,10 +75,21 @@ class CaptureOutputDescriptor(BaseModel):
 def capture_output_descriptors(
     definition: ProcedureDefinition,
 ) -> tuple[CaptureOutputDescriptor, ...]:
-    """Every capture output of the graph's acquiring calls, by node then field."""
+    """Every capture output of the graph's acquiring calls and Source reads, by node then field."""
 
     found: list[CaptureOutputDescriptor] = []
     for node in definition.nodes:
+        if isinstance(node, ReadNode) and node.reads_source and node.capture_contract is not None:
+            found.append(
+                CaptureOutputDescriptor(
+                    node_path=node.node_id,
+                    alias=node.as_,
+                    field="capture",
+                    capture_kind=node.capture_contract.target.name,
+                    acquisition_key=f"{node.as_}.capture",
+                )
+            )
+            continue
         if not isinstance(node, CallNode) or not node.acquires:
             continue
         for field, capture in node.captures.items():
@@ -155,6 +167,19 @@ def procedure_capture_problem(
     """
 
     calls = {node.as_: node for node in definition.nodes if isinstance(node, CallNode)}
+    source_reads = {
+        node.as_: node
+        for node in definition.nodes
+        if isinstance(node, ReadNode) and node.reads_source
+    }
+    for source_node in source_reads.values():
+        assert source_node.capture_contract is not None
+        if capture_lookup(source_node.capture_contract.target.name) is None:
+            return (
+                "cruxible.procedure.capture_contract_unresolved",
+                f"read {source_node.node_id!r}: names CaptureContract "
+                f"{source_node.capture_contract.target.name!r}, which is not accepted",
+            )
     #: Per call alias, its ``list<capture<K>>`` fields: each member is a Capture (D-R37 a1).
     list_fields: dict[str, frozenset[str]] = {}
     for node in calls.values():
@@ -250,6 +275,10 @@ def procedure_capture_problem(
             continue
         producer = calls.get(extract.capture_alias)
         reference = None if producer is None else producer.captures.get(extract.capture_field)
+        if reference is None and extract.capture_field == "capture":
+            source_producer = source_reads.get(extract.capture_alias)
+            if source_producer is not None:
+                reference = source_producer.capture_contract
         contract = None if reference is None else capture_lookup(reference.target.name)
         decoding = getattr(contract, "decoding", None)
         if decoding is None:

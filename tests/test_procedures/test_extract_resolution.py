@@ -23,9 +23,8 @@ from cruxible_client.contracts.capture_contract_inputs import (
     CaptureContractInputRecord,
     lower_capture_contract_input,
 )
-from cruxible_client.contracts.capture_layouts import evaluate_layout_law
 from cruxible_client.contracts.content_memo import seal
-from cruxible_client.contracts.procedures.extract import ExtractNode
+from cruxible_client.contracts.procedures.extract import ExtractNode, evaluate_layout_law
 from cruxible_client.contracts.procedures.layout_extract import (
     EXTRACT_FORMAT_UNSUPPORTED,
     EXTRACT_LAYOUT_UNDECLARED,

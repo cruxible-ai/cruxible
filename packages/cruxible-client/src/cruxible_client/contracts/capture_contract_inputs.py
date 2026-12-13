@@ -14,7 +14,6 @@ from pydantic import (
 )
 
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactLifecycle
-from cruxible_client.contracts.capture_layouts import CaptureLayout
 from cruxible_client.contracts.captures import (
     COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT,
     CanonicalDuration,
@@ -36,6 +35,7 @@ from cruxible_client.contracts.captures import (
     capture_retention_policy,
     capture_shape_components,
 )
+from cruxible_client.contracts.procedures.extract import CaptureLayout
 from cruxible_client.contracts.temporal import parse_iso_duration_microseconds
 
 
@@ -62,7 +62,7 @@ class CaptureContractInputRecord(BaseModel):
         description="The documents' declared shape, which an extract names: {header?: {<name>: "
         "<field rule>}, records: {<set>: {at, key?: {<part>: <field rule>}, row: 'name@N', "
         "fields: {<row field>: <field rule>}, count_at?}}}. A field rule is {at, type?, parse?, "
-        "project?, canonicalize?, presence?}. Needs a json or csv decoding; a successor may "
+        "project?, canonicalize?, presence?}. Needs a json decoding; a successor may "
         "only add header fields, record sets and optional row fields.",
     )
     body_access: CaptureBodyAccess | None = Field(
@@ -117,6 +117,15 @@ def _lower_capture_contract_input(
     if predecessor is None:
         if record.shape is None:
             raise CaptureFormatError("a new CaptureContract requires shape")
+        if record.decoding is not None and record.decoding.format == "csv":
+            if (record.grade or "observed") == "derived":
+                raise CaptureFormatError(
+                    "derived grade requires json decoding; parse CSV through a provider operation"
+                )
+            if record.layout is not None:
+                raise CaptureFormatError(
+                    "extract layouts require json decoding; parse CSV through a provider operation"
+                )
         replay: CaptureReplay = record.replay or (
             "attested" if record.shape == "http_response" else "exact"
         )
@@ -227,6 +236,20 @@ def _lower_capture_contract_input(
         ),
     )
     contract = CaptureContract.model_validate({**predecessor.model_dump(mode="python"), **updates})
+    if (
+        contract.lifecycle.state != "retired"
+        and contract.decoding is not None
+        and contract.decoding.format == "csv"
+        and bool(record.model_fields_set & {"decoding", "layout", "grade"})
+    ):
+        if contract.epistemic_grade == "derived":
+            raise CaptureFormatError(
+                "derived grade requires json decoding; parse CSV through a provider operation"
+            )
+        if contract.layout is not None:
+            raise CaptureFormatError(
+                "extract layouts require json decoding; parse CSV through a provider operation"
+            )
     broken = capture_contract_successor_break(predecessor, contract)
     if broken and (contract.lifecycle.state != "retired" or broken == "body_access"):
         raise CaptureFormatError(

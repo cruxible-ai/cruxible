@@ -52,7 +52,6 @@ from cruxible_core.procedures.execution import (
     StateTapReaderProtocol,
     StateTapReadResultV1,
 )
-from cruxible_core.procedures.nested import NestedProcedureRunner, ParentInvocationContext
 from cruxible_core.procedures.ports import ResolvedAcquisitionRules
 from cruxible_core.procedures.run_index import ProcedureRunIndex
 from cruxible_core.runtime.instance import PlaybillInstance
@@ -560,8 +559,6 @@ def service_execute_direct_procedure(
     effective_rung: EffectiveRungV1 | None = None,
     egress_sink: TerminalEgressSinkProtocol | None = None,
     clock: ProcedureClockProtocol | None = None,
-    nested_runner: NestedProcedureRunner | None = None,
-    parent_context: ParentInvocationContext | None = None,
     ephemeral_spec_digest: str | None = None,
     enum_resolver: EnumResolver | None = None,
     contract_resolver: Callable[[ContractRef], Contract | None] | None = None,
@@ -599,8 +596,6 @@ def service_execute_direct_procedure(
             effective_rung=effective_rung,
             egress_sink=egress_sink,
             clock=clock,
-            nested_runner=nested_runner,
-            parent_context=parent_context,
             enum_resolver=enum_resolver,
             contract_resolver=contract_resolver,
             key_rules=key_rules,

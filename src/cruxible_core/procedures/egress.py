@@ -28,7 +28,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 from datetime import datetime
-from typing import TYPE_CHECKING, Literal, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -43,21 +43,8 @@ from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactPin
 from cruxible_client.contracts.canonical import (
     ProposalDigest,
     Sha256Value,
-    canonical_bytes,
     normalize_canonical,
     typed_digest,
-)
-from cruxible_client.contracts.captures import (
-    CaptureContractAny as CaptureContract,
-)
-from cruxible_client.contracts.captures import (
-    CaptureObjectStoreProtocol,
-    CaptureRunCoordinate,
-    build_cas_capture,
-    build_procedure_capture_v2,
-    capture_contract_digest,
-    contract_materialization_modes,
-    contract_source_kinds,
 )
 from cruxible_client.contracts.claim_evidence import (
     ClaimEvidenceReceipt,
@@ -1414,141 +1401,6 @@ def verify_terminal_egress_receipt(
         raise TerminalEgressError("claims egress that changes state requires its v2 request")
 
 
-class CaptureTerminalEgressSink:
-    """Rung-0 egress: inert Capture emission through the accepted Capture machinery.
-
-    This sink deliberately serves ``emit_capture`` alone.  Inbox, proposal, and
-    settlement egress traverse governed surfaces the run plane does not own, and
-    a sink that quietly served them here would be a second authority.
-    """
-
-    def __init__(
-        self,
-        *,
-        store: CaptureObjectStoreProtocol,
-        contracts: Mapping[str, CaptureContract],
-        producer: ArtifactIdentity,
-        producer_binding_digest: str,
-    ) -> None:
-        self.store = store
-        self.contracts = dict(contracts)
-        self.producer = producer
-        self.producer_binding_digest = producer_binding_digest
-
-    def deliver_terminal_egress(
-        self,
-        *,
-        request: TerminalEgressRequestV1,
-    ) -> TerminalEgressReceiptV1 | TerminalEgressReceiptV2:
-        if request.kind != "emit_capture":
-            raise TerminalEgressError(
-                f"the Capture egress sink serves emit_capture only, not {request.kind!r}"
-            )
-        pin = request.bound_artifact_pin
-        if pin is None:  # pragma: no cover - request law binds the contract
-            raise TerminalEgressError("emit_capture egress requires its pinned CaptureContract")
-        contract = self.contracts.get(pin.artifact_digest)
-        if contract is None or capture_contract_digest(contract).tagged != pin.artifact_digest:
-            raise TerminalEgressError("no accepted CaptureContract reproduces this egress pin")
-        if "cas" not in contract_source_kinds(
-            contract
-        ) or "cas" not in contract_materialization_modes(contract):
-            raise TerminalEgressError("emit_capture requires a CaptureContract permitting CAS")
-        if len(request.items) > contract.selection_budget.max_items or any(
-            len(canonical_bytes(item.value)) > contract.selection_budget.max_bytes
-            for item in request.items
-        ):
-            raise TerminalEgressError("emit_capture output exceeds its CaptureContract budget")
-        if contract.epistemic_grade == "derived":
-            raise TerminalEgressError(
-                "emit_capture cannot satisfy a derived CaptureContract without reducer "
-                "and input receipt-set proof"
-            )
-        request_v2 = request if isinstance(request, TerminalEgressRequestV2) else None
-        if request_v2 is not None and (
-            self.producer != request.procedure_identity
-            or self.producer_binding_digest != request.procedure_artifact_digest
-        ):
-            raise TerminalEgressError(
-                "Capture egress sink producer differs from the Procedure request"
-            )
-        run_coordinate = (
-            CaptureRunCoordinate(
-                run_kind="procedure",
-                run_id=request.run_id,
-                bound_generation=request.accepted_coordinate.generation_root,
-                executable_identity=self.producer,
-                executable_digest=self.producer_binding_digest,
-            )
-            if request_v2 is not None
-            else CaptureRunCoordinateV1(
-                run_kind="procedure",
-                run_id=request.run_id,
-                bound_generation=request.accepted_coordinate.generation_root,
-                executable_identity=self.producer,
-                executable_digest=self.producer_binding_digest,
-            )
-        )
-        children: list[TerminalEgressChildReceiptV1] = []
-        producer_receipt_digest = (
-            procedure_producer_receipt_digest(request_v2.producer_receipt)
-            if request_v2 is not None and request_v2.producer_receipt is not None
-            else None
-        )
-        capture_observed_at = (
-            request_v2.evaluation_time if request_v2 is not None else request.prepared_at
-        )
-        for item in request.items:
-            built = (
-                build_procedure_capture_v2(
-                    store=self.store,
-                    contract=contract,
-                    source_body=canonical_bytes(item.value),
-                    run_coordinate=cast(CaptureRunCoordinate, run_coordinate),
-                    producer_receipt_digest=producer_receipt_digest,
-                    producer=self.producer,
-                    producer_binding_digest=self.producer_binding_digest,
-                    observed_at=capture_observed_at,
-                )
-                if producer_receipt_digest is not None
-                else build_cas_capture(
-                    store=self.store,
-                    contract=contract,
-                    source_body=canonical_bytes(item.value),
-                    run_coordinate=cast(CaptureRunCoordinateV1, run_coordinate),
-                    run_receipt_digest=request.admission_binding_digest,
-                    producer=self.producer,
-                    producer_binding_digest=self.producer_binding_digest,
-                    observed_at=request.prepared_at,
-                )
-            )
-            children.append(
-                TerminalEgressChildReceiptV1(
-                    child_index=item.child_index,
-                    item_key=item.item_key,
-                    egress_digest=built.capture_digest,
-                )
-            )
-        if producer_receipt_digest is not None:
-            return TerminalEgressReceiptV2(
-                kind="emit_capture",
-                run_id=request.run_id,
-                node_id=request.node_id,
-                disposition="emitted",
-                bound_artifact_digest=pin.artifact_digest,
-                children=tuple(children),
-                producer_receipt_digest=producer_receipt_digest,
-            )
-        return TerminalEgressReceiptV1(
-            kind="emit_capture",
-            run_id=request.run_id,
-            node_id=request.node_id,
-            disposition="emitted",
-            bound_artifact_digest=pin.artifact_digest,
-            children=tuple(children),
-        )
-
-
 # ---------------------------------------------------------------------------
 # The v1 effect gate
 # ---------------------------------------------------------------------------
@@ -1605,7 +1457,6 @@ __all__ = [
     "TERMINAL_EGRESS_DISPOSITIONS",
     "TERMINAL_EGRESS_FALLBACK_DISPOSITIONS",
     "ActiveTerminalEgressReceipt",
-    "CaptureTerminalEgressSink",
     "EffectiveRungTermReadingV1",
     "EffectiveRungTermV1",
     "EffectiveRungV1",

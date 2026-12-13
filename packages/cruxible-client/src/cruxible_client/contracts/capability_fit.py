@@ -41,7 +41,7 @@ from cruxible_client.contracts.shapes import (
 )
 
 if TYPE_CHECKING:
-    from cruxible_client.contracts.capture_layouts import LayoutGap, RowFit, TypeFit
+    from cruxible_client.contracts.procedures.extract import LayoutGap, RowFit, TypeFit
 
 #: How a fitting pair fits: the same Contract digests, or by shape.
 FitKind = Literal["identical", "structural"]
@@ -152,7 +152,7 @@ def render_unfit(reason: BindingUnfitReason, *, slot: str) -> str:
 #: layout is not covered by a Contract's digest), once per kind per call. It passes
 #: ``K`` and the fit rule for one field type and for two row Contracts (each over the
 #: same resolvers and memo as the call itself), which is what
-#: ``capture_layouts.layout_covers`` takes. The caller wires it over its two
+#: ``procedures.extract.layout_covers`` takes. The caller wires it over its two
 #: declarations of ``K``, the sender side's as producer, and may answer ``None``
 #: itself when the two declarations have equal digests:
 #: ``lambda kind, type_fits, row_fits: layout_covers(sent[kind], received[kind],

@@ -10,7 +10,12 @@ from typing import Any, cast
 
 from pydantic import TypeAdapter
 
-from cruxible_client.contracts.canonical import Sha256Value, canonical_bytes, typed_digest
+from cruxible_client.contracts.canonical import (
+    Sha256Value,
+    canonical_bytes,
+    normalize_canonical,
+    typed_digest,
+)
 from cruxible_client.contracts.canonical_forms import canonicalize_literal
 from cruxible_client.contracts.claim_types import effective_canonical_form
 from cruxible_client.contracts.claims import (
@@ -19,12 +24,19 @@ from cruxible_client.contracts.claims import (
     ClaimStatement,
     claim_unit_key,
 )
+from cruxible_client.contracts.errors import ExecutionError
 from cruxible_client.contracts.semantic import SemanticAddress
 from cruxible_client.contracts.shapes import (
+    FieldAbsent,
     FieldInvalid,
+    FieldPresent,
+    Predicate,
+    Problem,
     SubjectType,
+    Truth,
     check_value,
     claim_has_line_break,
+    evaluate_predicate,
 )
 from cruxible_client.contracts.temporal import ensure_utc
 from cruxible_core.errors import CoreError
@@ -520,3 +532,62 @@ def resolve_value(
         "kind": "literal",
         "value": canonicalize_literal(literal, effective_canonical_form(claim_type)),
     }, None
+
+
+def coerce_record(item: object, index: int, label: str) -> dict[str, Any]:
+    """Read one extracted record or plain row mapping into field-result form."""
+
+    if (
+        isinstance(item, Mapping)
+        and isinstance(item.get("fields"), Mapping)
+        and isinstance(item.get("record"), str)
+    ):
+        return dict(item)
+    if isinstance(item, Mapping):
+        locator = f"/{index}"
+        return {
+            "record": locator,
+            "key": {},
+            "fields": {
+                str(name): {
+                    "tag": "present",
+                    "value": normalize_canonical(member),
+                    "at": f"{locator}/{name}",
+                }
+                for name, member in item.items()
+                if member is not None
+            },
+        }
+    raise ExecutionError(f"{label} item {index} is not a record")
+
+
+def _problem_extra(problem: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: problem[key] for key in ("field", "lexeme") if problem.get(key) is not None}
+
+
+def _field_results(
+    record: Mapping[str, Any],
+) -> dict[str, FieldPresent | FieldAbsent | FieldInvalid]:
+    found: dict[str, FieldPresent | FieldAbsent | FieldInvalid] = {}
+    for name, result in record["fields"].items():
+        tag = result.get("tag") if isinstance(result, Mapping) else None
+        if tag == "present":
+            found[name] = FieldPresent(value=result.get("value"), at=str(result.get("at", "")))
+        elif tag == "absent":
+            found[name] = FieldAbsent()
+        else:
+            problem = result.get("problem", {}) if isinstance(result, Mapping) else {}
+            found[name] = FieldInvalid(
+                problem=Problem.model_validate(
+                    {"code": problem.get("code", "type_mismatch"), **_problem_extra(problem)}
+                )
+            )
+    return found
+
+
+def evaluate_record_predicate(
+    predicate: Predicate, record: Mapping[str, Any], parameters: Mapping[str, object] | None
+) -> Truth:
+    """Evaluate a three-valued Claims ``where``/``when`` predicate on one record."""
+
+    return evaluate_predicate(predicate, fields=_field_results(record), parameters=parameters or {})

@@ -350,7 +350,7 @@ def test_lazy_contract_submodules_import_in_fresh_process_without_cycles() -> No
             if module_name != "cruxible_client.contracts._root"
         }
         | {
-            "cruxible_client.contracts.capture_layouts",
+            "cruxible_client.contracts.procedures.extract",
             "cruxible_client.contracts.capture_contract_inputs",
             "cruxible_client.contracts.provider_installation",
             "cruxible_client.contracts.providers",

@@ -701,7 +701,7 @@ def _procedure_detail(
     from cruxible_client.contracts.procedures.artifacts import ProcedureArtifact
     from cruxible_client.contracts.procedures.claims import ClaimsNode
     from cruxible_client.contracts.procedures.layout_extract import LayoutExtractNode
-    from cruxible_client.contracts.procedures.nodes import CallNode
+    from cruxible_client.contracts.procedures.nodes import CallNode, ReadNode
 
     proc = ProcedureArtifact.model_validate(artifact)
     defn = proc.definition
@@ -762,10 +762,18 @@ def _procedure_detail(
                 field_name = _capture_field(extract_node.capture)
                 if isinstance(call_node, CallNode) and field_name is not None:
                     pin = call_node.captures.get(field_name)
-                    if pin is not None:
-                        cc_name = public_name(pin.target.qualified).removeprefix("CaptureContract:")
-                        if cc_name not in captures:
-                            captures.append(cc_name)
+                elif (
+                    isinstance(call_node, ReadNode)
+                    and call_node.reads_source
+                    and field_name == "capture"
+                ):
+                    pin = call_node.capture_contract
+                else:
+                    pin = None
+                if pin is not None:
+                    cc_name = public_name(pin.target.qualified).removeprefix("CaptureContract:")
+                    if cc_name not in captures:
+                        captures.append(cc_name)
             grades = sorted(
                 {g for cc_name in captures if (g := _capture_grade(cc_name)) is not None}
             )

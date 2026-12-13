@@ -109,8 +109,8 @@ def definition(*, early=False):
 
 
 @pytest.mark.parametrize("early", [False, True])
-@pytest.mark.parametrize("choice,expected", [(True, 1), (False, 2)])
-def test_join_and_early_returns_execute_selected_branch(tmp_path, early, choice, expected):
+@pytest.mark.parametrize("choice", [True, False])
+def test_historical_guard_and_select_refuse_at_execution(tmp_path, early, choice):
     accepted = definition(early=early)
     fixture = _fixture(tmp_path)
     executor = ProcedureExecutor(
@@ -123,10 +123,8 @@ def test_join_and_early_returns_execute_selected_branch(tmp_path, early, choice,
     )
     prepared = _prepare(accepted, fixture, _StateReader(), invocation_input={"choice": choice})
     result = executor.execute(prepared, accepted)
-    assert result.status == "succeeded", result
-    assert result.output == {"value": expected}
-    replayed = executor.execute(prepared, accepted)
-    assert replayed.output == result.output
+    assert result.status == "failed", result
+    assert result.output is None
 
 
 @pytest.mark.parametrize(

@@ -244,15 +244,10 @@ def _accepted(
     )
 
 
-def _state_procedure(*, false_branch: bool = False, max_items: int = 100) -> AcceptedProcedure:
+def _state_procedure(*, max_items: int = 100) -> AcceptedProcedure:
     contract_in = _pin("contract-in", "Contract", "input/v1")
     contract_out = _pin("contract-out", "Contract", "output/v1")
     query = _pin("query", "QueryDefinition", "accepted-items")
-    predicate = Comparison(
-        op="gt",
-        left=step_ref("rows", *("result", "truncation", "returned_result_count")),
-        right=LiteralOperand(literal=100 if false_branch else 0),
-    )
     definition = procedure_definition(
         name="state-procedure",
         contract_in=named(contract_in),
@@ -263,15 +258,7 @@ def _state_procedure(*, false_branch: bool = False, max_items: int = 100) -> Acc
                 query=named(query),
                 parameters={"status": "accepted"},
                 as_="rows",
-                next="gate",
-            ),
-            GuardNode(
-                node_id="gate",
-                predicate=predicate,
-                on_true="project",
-                on_false="$abort",
-                refusal_code="no-items",
-                message="No accepted items satisfy the query.",
+                next="project",
             ),
             ProjectNode(
                 node_id="project",
@@ -1928,62 +1915,6 @@ def test_distinct_semantic_refusals_have_distinct_result_digests(tmp_path) -> No
     )
 
 
-def test_a_repeat_body_runs_a_closed_transform_per_attempt(tmp_path) -> None:
-    accepted = _repeat_transform_procedure()
-    fixture = _fixture(tmp_path)
-    result = ProcedureExecutor(
-        journal=fixture.journal,
-        bodies=fixture.bodies,
-        run_index=fixture.run_index,
-        fencing_token="writer",
-        activation_authority=_Authority(accepted.artifact_digest),
-        contract_validator=_Contracts(),
-    ).execute(_prepare(accepted, fixture, _StateReader()), accepted)
-
-    assert result.status == "succeeded"
-    assert isinstance(result.output, dict)
-    (attempt,) = result.output["attempts"]
-    assert attempt["attempt"] == 1 and attempt["until"] is True
-    shaped = result.output["final"]["shaped"]
-    assert shaped["rows"] == [{"identifier": "a"}, {"identifier": "b"}]
-    assert shaped["complete"] is True and shaped["count"] == 2
-    branch_payloads = [
-        parse_journal_payload(
-            fixture.bodies.read(
-                stored.record.payload_digest,
-                access=BodyAccessContext(principal_id="test", can_read_body=True),
-            )
-        )
-        for stored in fixture.journal.all_records(fixture.stream, "runs")
-        if stored.record.event_kind == "branch_evaluated"
-    ]
-    assert len(branch_payloads) == 1
-    branch = branch_payloads[0]
-    assert isinstance(branch, dict)
-    assert branch["repeat_attempt"] == 1
-    assert branch["body_lineage"]["shaped"]["items"] is None  # type: ignore[index]
-
-
-def test_a_repeat_body_transform_is_held_to_no_intermediate_items_budget(tmp_path) -> None:
-    """max_items is enforced at boundaries only: a transform's two shaped rows
-    inside a repeat body pass a one-item budget (this return declares no list)."""
-
-    accepted = _repeat_transform_procedure(max_items=1)
-    fixture = _fixture(tmp_path)
-    result = ProcedureExecutor(
-        journal=fixture.journal,
-        bodies=fixture.bodies,
-        run_index=fixture.run_index,
-        fencing_token="writer",
-        activation_authority=_Authority(accepted.artifact_digest),
-        contract_validator=_Contracts(),
-    ).execute(_prepare(accepted, fixture, _StateReader()), accepted)
-
-    assert result.status == "succeeded", result.refusal
-    assert isinstance(result.output, dict)
-    assert result.output["final"]["shaped"]["count"] == 2
-
-
 @pytest.mark.parametrize(
     ("boundary", "expected_boundary"),
     (("return", "contract-out:list-return/v1"),),
@@ -2066,8 +1997,6 @@ def test_successful_state_run_binds_inputs_and_logs_every_path(tmp_path) -> None
     assert kinds == [
         "attempt_started",
         "admission_bound",
-        "node_fired",
-        "branch_evaluated",
         "node_fired",
         "node_fired",
         "attempt_finalized",
@@ -2353,142 +2282,6 @@ def test_wall_clock_exhaustion_uses_typed_classification(tmp_path) -> None:
     assert _final_payload(fixture)["failure_code"] == "wall_clock_exhausted"
 
 
-def test_false_guard_is_a_typed_refusal_with_complete_finalize(tmp_path) -> None:
-    fixture = _fixture(tmp_path)
-    accepted = _state_procedure(false_branch=True)
-    prepared = _prepare(accepted, fixture, _StateReader())
-    result = ProcedureExecutor(
-        journal=fixture.journal,
-        bodies=fixture.bodies,
-        run_index=fixture.run_index,
-        fencing_token="writer",
-        activation_authority=_Authority(accepted.artifact_digest),
-        contract_validator=_Contracts(),
-    ).execute(prepared, accepted)
-    assert result.status == "refused"
-    assert result.refusal is not None and result.refusal.code == "guard_refused"
-    assert result.refusal.detail_code == "no-items"
-    assert fixture.journal.all_records(fixture.stream, "runs")[-1].record.event_kind == (
-        "attempt_finalized"
-    )
-
-
-def test_count_guard_selects_mutually_exclusive_arms_with_production_validator(
-    tmp_path: Path,
-) -> None:
-    cases = (
-        ("gt", "succeeded", "on_true", {"count": 1}),
-        ("eq", "halted", "on_false", None),
-    )
-    for operator, expected_status, expected_arm, expected_output in cases:
-        root = tmp_path / operator
-        root.mkdir()
-        fixture = _fixture(root)
-        accepted = _guarded_filter_procedure(operator=operator)
-        result = ProcedureExecutor(
-            journal=fixture.journal,
-            bodies=fixture.bodies,
-            run_index=fixture.run_index,
-            fencing_token="writer",
-            activation_authority=_Authority(accepted.artifact_digest),
-            contract_validator=_production_validator(accepted),
-        ).execute(
-            _prepare(
-                accepted,
-                fixture,
-                _StateReader(),
-                invocation_input={},
-                run_id=f"run-{operator}",
-            ),
-            accepted,
-        )
-
-        branch_records = [
-            parse_journal_payload(
-                fixture.bodies.read(
-                    stored.record.payload_digest,
-                    access=BodyAccessContext(principal_id="test", can_read_body=True),
-                )
-            )
-            for stored in fixture.journal.all_records(fixture.stream, "runs")
-            if stored.record.event_kind == "branch_evaluated"
-        ]
-        assert result.status == expected_status
-        assert result.output == expected_output
-        assert len(branch_records) == 1
-        branch_record = branch_records[0]
-        assert isinstance(branch_record, dict)
-        assert branch_record["selected_arm"] == expected_arm
-
-
-def test_scalar_step_guard_returns_through_true_arm_with_production_validator(
-    tmp_path: Path,
-) -> None:
-    fixture = _fixture(tmp_path)
-    accepted = _guarded_scalar_procedure()
-    result = ProcedureExecutor(
-        journal=fixture.journal,
-        bodies=fixture.bodies,
-        run_index=fixture.run_index,
-        fencing_token="writer",
-        activation_authority=_Authority(accepted.artifact_digest),
-        contract_validator=_production_validator(accepted),
-    ).execute(
-        _prepare(accepted, fixture, _StateReader(), invocation_input={}),
-        accepted,
-    )
-
-    assert result.status == "succeeded"
-    assert result.refusal is None
-    assert result.output == {"count": 1}
-
-
-def test_explicit_next_into_guard_arm_halt_remains_authoritative(
-    tmp_path: Path,
-) -> None:
-    fixture = _fixture(tmp_path)
-    accepted = _guarded_filter_procedure(operator="gt", result_next="stop")
-    result = ProcedureExecutor(
-        journal=fixture.journal,
-        bodies=fixture.bodies,
-        run_index=fixture.run_index,
-        fencing_token="writer",
-        activation_authority=_Authority(accepted.artifact_digest),
-        contract_validator=_production_validator(accepted),
-    ).execute(
-        _prepare(accepted, fixture, _StateReader(), invocation_input={}),
-        accepted,
-    )
-
-    assert result.status == "halted"
-    assert result.output is None
-    assert result.refusal is None
-
-
-def test_unresolved_step_guard_operand_is_typed_refusal_not_false_branch(
-    tmp_path: Path,
-) -> None:
-    fixture = _fixture(tmp_path)
-    accepted = _guarded_scalar_procedure(path=("missing",))
-    result = ProcedureExecutor(
-        journal=fixture.journal,
-        bodies=fixture.bodies,
-        run_index=fixture.run_index,
-        fencing_token="writer",
-        activation_authority=_Authority(accepted.artifact_digest),
-        contract_validator=_production_validator(accepted),
-    ).execute(
-        _prepare(accepted, fixture, _StateReader(), invocation_input={}),
-        accepted,
-    )
-
-    assert result.status == "refused"
-    assert result.output is None
-    assert result.refusal is not None
-    assert result.refusal.code == "runtime_reference_unresolved"
-    assert result.refusal.node_id == "gate"
-
-
 def test_guard_missing_alias_is_rejected_by_static_law() -> None:
     with pytest.raises(ProcedureGraphFormatError, match="R15: guard.*missing"):
         _guarded_scalar_procedure(alias="missing")
@@ -2659,40 +2452,3 @@ def test_resource_budget_intersection_and_replay_identity(tmp_path):
     legacy = _prepare(accepted, fixture, _StateReader())
     assert "resource_budget" not in legacy.admission.model_dump(mode="json")
     assert "max_result_bytes" not in _budget().model_dump(mode="json")
-
-
-def test_repeat_above_legacy_ceiling_uses_admitted_policy(tmp_path):
-    from cruxible_client.contracts.procedure_runtime_policy import ProcedureRuntimePolicy
-    from cruxible_core.procedures.execution import ProcedureBoundaryRefused
-
-    fixture = _fixture(tmp_path)
-    original = _repeat_transform_procedure()
-    definition = original.procedure.definition
-    definition = definition.model_copy(
-        update={
-            "nodes": (definition.nodes[0].model_copy(update={"max_attempts": 30}),),
-            "hard_caps": definition.hard_caps.model_copy(update={"max_repeat_attempts": 30}),
-        }
-    )
-    accepted = _accepted(definition, pins=original.procedure.pins)  # the original's bound pins
-    policy = ProcedureRuntimePolicy(
-        provider_output_bytes_cap=1024, result_bytes_cap=10000, repeat_attempts_cap=30
-    )
-    prepared = _prepare(accepted, fixture, _StateReader(), runtime_policy=policy)
-    executor = ProcedureExecutor(
-        journal=fixture.journal,
-        bodies=fixture.bodies,
-        run_index=fixture.run_index,
-        fencing_token="writer",
-        activation_authority=_Authority(accepted.artifact_digest),
-        contract_validator=_Contracts(),
-    )
-    assert executor.execute(prepared, accepted).status == "succeeded"
-    smaller = _prepare(
-        accepted,
-        fixture,
-        _StateReader(),
-        runtime_policy=policy.model_copy(update={"repeat_attempts_cap": 25}),
-    )
-    with pytest.raises(ProcedureBoundaryRefused, match="Repeat exceeds"):
-        executor.execute(smaller, accepted)

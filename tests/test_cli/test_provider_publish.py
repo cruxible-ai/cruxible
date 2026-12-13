@@ -564,8 +564,11 @@ def test_the_pool_is_what_the_operations_reach_from_the_instance_under_declares(
 
 
 def test_instance_pool_discovers_structured_row_contracts_transitively() -> None:
-    from cruxible_client.contracts.capture_layouts import CaptureLayout, LayoutRecordSet
-    from cruxible_client.contracts.procedures.extract import ExtractField
+    from cruxible_client.contracts.procedures.extract import (
+        CaptureLayout,
+        ExtractField,
+        LayoutRecordSet,
+    )
     from cruxible_client.contracts.shapes import ContractRef
 
     digest = "sha256:" + "a" * 64

@@ -176,65 +176,6 @@ def test_list_projection_requires_an_explicit_segment() -> None:
         )
 
 
-@pytest.mark.parametrize("role", ["observation", "derivation"])
-def test_computing_extracted_values_requires_a_derivation_role(tmp_path: Path, role: str) -> None:
-    from cruxible_client.contracts.policies import ClaimEvidenceAdmissionPolicy
-    from tests.test_procedures.test_claims_terminal import claim_type
-
-    ct = claim_type()
-    ct = ct.model_copy(
-        update={
-            "evidence_admission_policy": ClaimEvidenceAdmissionPolicy(
-                rules=tuple(
-                    rule.model_copy(
-                        update={"admission": "derivational" if role == "derivation" else "direct"}
-                    )
-                    for rule in ct.evidence_admission_policy.rules
-                )
-            )
-        }
-    )
-    instance, root = claims_world(
-        tmp_path, {"entries": [{"id": "CVE-2026-0001", "status": "open"}]}, types=(ct,)
-    )
-    base = claims_spec().model_dump(mode="json", by_alias=True)
-    from tests.support.procedures import refs
-
-    base["steps"].insert(
-        -1,
-        refs(
-            {
-                "transform": "computed",
-                "kind": "derive",
-                "spec": {
-                    "input": {"rows": "$steps.entries.records"},
-                    "cases": [
-                        {
-                            "when": {"op": "eq", "left": {"literal": 1}, "right": {"literal": 1}},
-                            "value": "closed",
-                        }
-                    ],
-                    "else": "open",
-                },
-            }
-        ),
-    )
-    base["steps"][-1]["claims"][0].update(
-        value=step_ref("computed", "result").model_dump(mode="json", by_alias=True), role=role
-    )
-    install(instance, procedure_spec(base=base))
-    state = run(instance, root)
-    assert state.status == "succeeded", state.terminal
-    if role == "derivation":
-        (claim,) = candidate_claims(instance, state)
-        assert claim.statement.object.value == "closed"
-        assert claim.backing.procedure_evidence.value.basis == "derived"
-        assert claim.backing.procedure_evidence.value.transform_node_ids == ("computed",)
-    else:
-        assert state.terminal_egress[0].proposal_id is None
-        assert state.findings[0].problem == "derived_role_required"
-
-
 def test_static_projection_preserves_the_projected_element_type() -> None:
     from cruxible_client.contracts.procedures.authored import (
         ProcedureSpecError,

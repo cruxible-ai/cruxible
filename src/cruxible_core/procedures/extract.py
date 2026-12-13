@@ -29,8 +29,6 @@ key.
 
 from __future__ import annotations
 
-import csv
-import io
 import json
 import re
 import unicodedata
@@ -163,9 +161,13 @@ def extract_spec(node: LayoutExtractNode, kind: Any, row: Contract | None = None
 def extract_capture_ref(
     node: LayoutExtractNode, aliases: Mapping[str | None, object]
 ) -> ArtifactNameRef | None:
-    """The CaptureKind reference of the call field ``node`` reads, or ``None``."""
+    """The CaptureKind reference of the call or Source read field ``node`` reads, or ``None``."""
 
-    captures = getattr(aliases.get(node.capture_alias), "captures", None)
+    producer = aliases.get(node.capture_alias)
+    if getattr(producer, "reads_source", False) and node.capture_field == "capture":
+        source_cc = getattr(producer, "capture_contract", None)
+        return source_cc if isinstance(source_cc, ArtifactNameRef) else None
+    captures = getattr(producer, "captures", None)
     if not isinstance(captures, Mapping):
         return None
     found = captures.get(node.capture_field)
@@ -263,61 +265,23 @@ def _depth(value: object, limit: int) -> None:
             pending.extend((member, level + 1) for member in members)
 
 
-@dataclass(frozen=True)
-class _CsvTable:
-    header: tuple[str, ...] | None
-    rows: tuple[tuple[str, ...], ...]
-    #: Data rows read to the end of the bytes, the header present when declared.
-    complete: bool
-
-
 def _decode(content: bytes, decoding: CaptureDecoding) -> object:
+    if decoding.format != "json":
+        raise ExtractRefused(
+            "extract_format_unsupported",
+            f"core extracts flat typed JSON records only, not {decoding.format}",
+        )
     raw = _decoded_bytes(content, decoding)
-    if decoding.format == "bytes":
-        return raw
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ExtractRefused("decode_invalid", "the Capture is not UTF-8 text") from exc
-    if decoding.format == "text":
-        return text
-    if decoding.format == "json":
-        try:
-            document = json.loads(text, parse_float=Decimal, parse_constant=_no_constant)
-        except ValueError as exc:
-            raise ExtractRefused("decode_invalid", f"the Capture is not JSON: {exc}") from exc
-        _depth(document, decoding.limits.depth)
-        return document
-    dialect = decoding.csv
-    assert dialect is not None  # the decoding law pairs csv with its dialect
-    reader = csv.reader(io.StringIO(text, newline=""), strict=True)
-    rows: list[tuple[str, ...]] = []
-    header: tuple[str, ...] | None = None
     try:
-        for line in reader:
-            if (
-                dialect.comment_prefix is not None
-                and line
-                and line[0].startswith(dialect.comment_prefix)
-            ):
-                continue
-            if dialect.header and header is None:
-                header = tuple(line)
-                continue
-            rows.append(tuple(line))
-            if len(rows) > decoding.limits.records:
-                raise ExtractRefused(
-                    "decoded_limit_exceeded",
-                    f"the CSV holds more than its {decoding.limits.records}-record limit",
-                    details={"limit": decoding.limits.records, "dimension": "records"},
-                )
-    except csv.Error as exc:
-        raise ExtractRefused("decode_invalid", f"the Capture is not CSV: {exc}") from exc
-    return _CsvTable(
-        header=header,
-        rows=tuple(rows),
-        complete=not dialect.header or header is not None,
-    )
+        document = json.loads(text, parse_float=Decimal, parse_constant=_no_constant)
+    except ValueError as exc:
+        raise ExtractRefused("decode_invalid", f"the Capture is not JSON: {exc}") from exc
+    _depth(document, decoding.limits.depth)
+    return document
 
 
 def _no_constant(name: str) -> object:
@@ -731,7 +695,6 @@ class _Index:
     duplicate_of: dict[str, str]
     by_key: dict[bytes, list[str]]
     header_source: object
-    csv_complete: bool
     selector_matched: bool
 
 
@@ -807,58 +770,30 @@ def _index(
         return d_key, cached
     STATS.decodes += 1
     document = _decode(content, decoding)
-    csv_complete = True
     header_source: object = document
-    columns: dict[str, int] = {}
     selector_matched = True
-    if isinstance(document, _CsvTable):
-        csv_complete = document.complete
-        header_source = {}
-        if document.header is not None:
-            columns = {name: index for index, name in enumerate(document.header)}
-        records: list[tuple[str, object]] = []
-        width = None if document.header is None else len(document.header)
-        for index, row in enumerate(document.rows):
-            locator = f"/rows/{index}"
-            if width is not None and len(row) != width:
-                records.append((locator, _RaggedRow(len(row), width)))
-                continue
-            records.append(
-                (locator, {name: row[i] for name, i in columns.items()} if columns else list(row))
-            )
-    elif isinstance(document, dict | list):
-        found = _enumerate_json(document, node.records)
-        selector_matched = found is not None
-        records = [] if found is None else found
-        if len(records) > decoding.limits.records:
-            raise ExtractRefused(
-                "decoded_limit_exceeded",
-                f"the selector matches more than its {decoding.limits.records}-record limit",
-                details={"limit": decoding.limits.records, "dimension": "records"},
-            )
-    else:
+    if not isinstance(document, dict | list):
         raise ExtractRefused(
             "extract_format_unsupported",
-            f"core extracts records from json and csv, not {decoding.format}",
+            f"core extracts flat typed JSON objects/arrays only, not {type(document).__name__}",
+        )
+    found = _enumerate_json(document, node.records)
+    selector_matched = found is not None
+    records = [] if found is None else found
+    if len(records) > decoding.limits.records:
+        raise ExtractRefused(
+            "decoded_limit_exceeded",
+            f"the selector matches more than its {decoding.limits.records}-record limit",
+            details={"limit": decoding.limits.records, "dimension": "records"},
         )
     keys: dict[str, dict[str, object]] = {}
     problems: dict[str, tuple[Problem, ...]] = {}
-    json_records = not isinstance(document, _CsvTable)
     for locator, record in records:
-        if json_records and not isinstance(record, dict):
+        if not isinstance(record, dict):
             # A JSON record is an object (D-R40): anything else is refused alone,
             # its siblings still read, and the extract is incomplete.
             problems[locator] = (
                 Problem(code="not_an_object", field=None, lexeme=_json_kind(record)),
-            )
-            continue
-        if isinstance(record, _RaggedRow):
-            problems[locator] = (
-                Problem(
-                    code="type_mismatch",
-                    field=None,
-                    lexeme=f"{record.cells} cells in a {record.width}-column row",
-                ),
             )
             continue
         values: dict[str, object] = {}
@@ -915,7 +850,6 @@ def _index(
         duplicate_of=duplicate_of,
         by_key=by_key,
         header_source=header_source,
-        csv_complete=csv_complete,
         selector_matched=selector_matched,
     )
     return d_key, _D.remember(d_key, built)
@@ -935,17 +869,9 @@ def _json_kind(value: object) -> str:
     return "number"
 
 
-@dataclass(frozen=True)
-class _RaggedRow:
-    cells: int
-    width: int
-
-
 def _read(record: object, at: str) -> object:
     if isinstance(record, dict) and at in record and "/" not in at:
         return record[at]
-    if isinstance(record, list):
-        return record[int(at)] if at.isdigit() and int(at) < len(record) else _MISSING
     return _at(record, _pointer(at))
 
 
@@ -986,7 +912,7 @@ def _evaluate(
             resolve=None,
             keys=typing.keys,
         )
-    held = index.csv_complete and index.selector_matched
+    held = index.selector_matched
     result = None
     if node.complete_when is not None:
         stated = _read(index.header_source, node.complete_when.count_at)
@@ -1223,13 +1149,19 @@ def _canonical_only_key(
 ) -> Mapping[str, object] | None:
     """A watched key as the record index holds keys: each ``key<K>`` part canonicalized.
 
-    A watched value that is not a key of its kind can name no record (every
-    indexed key is canonical), so it selects nothing.
+    Projects to the extract's declared key parts so Query rows carrying extra
+    columns (e.g. ``subject_id``) match directly without a reshape step. A
+    watched value missing a declared key part or not matching its kind can name
+    no record (every indexed key is canonical), so it selects nothing.
     """
 
+    if not keys_typed:
+        return dict(key)
     canonical: dict[str, object] = {}
-    for name, value in key.items():
-        field_type = keys_typed.get(name)
+    for name, field_type in keys_typed.items():
+        if name not in key:
+            return None
+        value = key[name]
         if isinstance(field_type, KeyType | KeyPartType):
             checked = check_key_value(
                 value, field_type, at="", field=name, keys=typing.keys, convert=True
@@ -1267,6 +1199,11 @@ def run_extract(
         raise ExtractRefused(
             "extract_decoding_undeclared",
             "the Capture's CaptureContract declares no decoding",
+        )
+    if EXTRACTOR_VERSIONS.get(decoding.format) == "unsupported" or decoding.format != "json":
+        raise ExtractRefused(
+            "extract_format_unsupported",
+            f"core extracts flat typed JSON records only, not {decoding.format}",
         )
     typing = _Typing(resolve, enums, keys)
     types = {name: row.fields[name].type for name in node.fields}
@@ -1468,7 +1405,7 @@ def merge_outcomes(
     return merged, tuple(members)
 
 
-Extractor = Literal["json-pointer-v1", "csv-cell-v1"]
+Extractor = Literal["json-pointer-v1"]
 
 __all__ = [
     "STATS",

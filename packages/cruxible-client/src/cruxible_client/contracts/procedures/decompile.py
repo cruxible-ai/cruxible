@@ -233,6 +233,19 @@ def decompile_procedure(
                 duplicates=node.duplicates,
                 only_keys=typed_template(node.only_keys),
             )
+        elif isinstance(node, ReadNode) and node.reads_source:
+            assert node.source_id is not None and node.capture_contract is not None
+            step = dict(
+                read=node.as_,
+                source_id=node.source_id,
+                capture_contract=_name(node.capture_contract),
+            )
+            if node.source_class is not None:
+                step["source_class"] = node.source_class
+            if node.logical_source is not None:
+                step["logical_source"] = node.logical_source
+            if node.acquisition is not None:
+                step["acquisition"] = node.acquisition.model_dump(mode="json")
         elif isinstance(node, ReadNode) and node.claim_type is not None:
             step = dict(
                 read=node.as_,

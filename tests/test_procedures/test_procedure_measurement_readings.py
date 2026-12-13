@@ -56,7 +56,6 @@ from cruxible_client.contracts.procedures.measurements import (
     ProcedureMeasurementExpectation,
 )
 from cruxible_client.contracts.procedures.models import (
-    GuardNode,
     ProjectNode,
     ReadNode,
 )
@@ -65,8 +64,6 @@ from cruxible_client.contracts.procedures.readings import (
     ProcedureReadingsRequest,
 )
 from cruxible_client.contracts.query.definitions import query_definition_digest
-from cruxible_client.contracts.refs import step_ref
-from cruxible_client.contracts.shapes import Comparison, CountOperand, LiteralOperand
 from cruxible_core.governance.actor_context import GovernedActorContext
 from cruxible_core.procedures.readings import procedure_reading_partition_id
 from cruxible_core.procedures.resolution import (
@@ -190,29 +187,14 @@ def _measurements(
             expires_after=_duration(86_400),
         ),
         ProcedureMeasurementDeclaration(
-            name="hot-arm-attested",
-            subject_grain="arm",
+            name="hot-node-attested",
+            subject_grain="node",
             node_id="hot",
-            from_node_id="gate",
-            arm_label="on_true",
             measurement=ClaimAttestationProcedureMeasurement(
                 claim_statement=address,
                 claim_statement_digest=digest,
                 stances=("support",),
                 expect=ProcedureMeasurementExpectation(min_count=1),
-            ),
-            check_after=_duration(0),
-            expires_after=_duration(86_400),
-        ),
-        ProcedureMeasurementDeclaration(
-            name="cold-arm-empty",
-            subject_grain="arm",
-            node_id="cold",
-            from_node_id="gate",
-            arm_label="on_false",
-            measurement=AcceptedQueryProcedureMeasurement(
-                query=query_pin,
-                expect=ProcedureMeasurementExpectation(max_count=0),
             ),
             check_after=_duration(0),
             expires_after=_duration(86_400),
@@ -251,27 +233,11 @@ def _procedure(
         contract_in=named(contract_in),
         contract_out=named(contract_out),
         nodes=(
-            ReadNode(node_id="read", query=named(query), parameters={}, as_="query", next="gate"),
-            GuardNode(
-                node_id="gate",
-                predicate=Comparison(
-                    op="gt",
-                    left=CountOperand(count=step_ref("query")),
-                    right=LiteralOperand(literal=0),
-                ),
-                on_true="hot",
-                on_false="cold",
-            ),
+            ReadNode(node_id="read", query=named(query), parameters={}, as_="query", next="hot"),
             ProjectNode(
                 node_id="hot",
                 fields={"rows": "$steps.query.rows"},
                 as_="hot_result",
-                next="finish",
-            ),
-            ProjectNode(
-                node_id="cold",
-                fields={"rows": "$steps.query.rows"},
-                as_="cold_result",
                 next="finish",
             ),
             ProjectNode(
@@ -512,21 +478,12 @@ def test_all_kinds_and_grains_resolve_from_real_evidence_and_credit_the_run(
     expected = compute_procedure_node_digests(procedure.definition)
     assert node.reading.subject.selector.scheme == "procedure-node-v1"
 
-    arm = rows["hot-arm-attested"]
-    assert arm.resolution is not None and arm.resolution.verdict == "satisfied"
-    assert arm.resolution.value["count"] == 1  # type: ignore[index]
-    assert arm.reading is not None and arm.reading.arm_label == "on_true"
-    assert arm.reading.from_node_id == "gate" and arm.reading.node_id == "hot"
-    assert len(arm.reading.claim_attestation_digests) == 1
-    assert arm.reading.subject.selector.value == "gate:on_true:hot"
-
-    # The untaken arm resolves (contradicted: two rows, max_count 0) but earns
-    # no reading, because the run never went that way.
-    cold = rows["cold-arm-empty"]
-    assert cold.resolution is not None and cold.resolution.verdict == "contradicted"
-    assert cold.resolution.note
-    assert cold.reading_status == "grain_not_occurred" and cold.reading is None
-    assert "on_true" in (cold.detail or "")
+    attested = rows["hot-node-attested"]
+    assert attested.resolution is not None and attested.resolution.verdict == "satisfied"
+    assert attested.resolution.value["count"] == 1  # type: ignore[index]
+    assert attested.reading is not None and attested.reading.node_id == "hot"
+    assert len(attested.reading.claim_attestation_digests) == 1
+    assert attested.reading.subject.selector.scheme == "procedure-node-v1"
 
     # Window law: before check_at is pending, after expires_at is expired;
     # neither writes, and neither can grade a reading.
@@ -563,8 +520,8 @@ def test_execution_outcome_and_measurement_verdict_stay_distinct(tmp_path: Path)
     instance, _owner, procedure = _world(tmp_path)
     run = _run(instance, procedure)
 
-    result = _measure(instance, procedure, run_id=run.run_id, names=("hot-arm-attested",))
-    row = _rows(result)["hot-arm-attested"]
+    result = _measure(instance, procedure, run_id=run.run_id, names=("hot-node-attested",))
+    row = _rows(result)["hot-node-attested"]
 
     # No attestation exists: the frozen law forbids a proof-less contradiction,
     # so the honest answer is indeterminate, and the arm still gets its reading
@@ -771,11 +728,10 @@ def test_run_not_final_and_run_mismatch_are_explicit(tmp_path: Path) -> None:
     assert grain.finalized and grain.invocation_origin == "actor"
     assert grain.node_verdicts == {
         "read": "succeeded",
-        "gate": "succeeded",
         "hot": "succeeded",
         "finish": "succeeded",
     }
-    assert grain.selected_arms == {"gate": ("on_true",)}
+    assert grain.selected_arms == {}
 
     with pytest.raises(ProcedureRunNotFound):
         service_measure_playbill_procedure(
@@ -1233,7 +1189,7 @@ def test_attestation_evidence_is_selected_at_the_observed_instant(tmp_path: Path
     store = instance.claim_attestation_evidence_store()
     assert len(store.fold_events(at_head=store.head())) == 1, "the fold keeps the latest only"
 
-    row = _rows(_measure(instance, procedure, names=("hot-arm-attested",)))["hot-arm-attested"]
+    row = _rows(_measure(instance, procedure, names=("hot-node-attested",)))["hot-node-attested"]
     assert row.resolution is not None and row.resolution.verdict == "satisfied"
     value = row.resolution.value
     assert isinstance(value, dict) and value["count"] == 1
@@ -1255,7 +1211,7 @@ def test_a_contradiction_that_stood_at_the_observation_is_the_principals_word(
         stance="contradict",
         attested_at=OBSERVE_AT - timedelta(minutes=10),
     )
-    row = _rows(_measure(instance, procedure, names=("hot-arm-attested",)))["hot-arm-attested"]
+    row = _rows(_measure(instance, procedure, names=("hot-node-attested",)))["hot-node-attested"]
     assert row.resolution is not None and row.resolution.verdict == "indeterminate"
     assert row.resolution.evidence_refs == ()
 
@@ -1582,11 +1538,11 @@ def test_an_expired_standing_word_neither_counts_nor_revives_what_it_superseded(
         _measure(
             instance,
             procedure,
-            names=("hot-arm-attested",),
+            names=("hot-node-attested",),
             at=RUN_TIME + timedelta(minutes=observe_minutes),
             recorded=RUN_TIME + timedelta(minutes=observe_minutes, seconds=1),
         )
-    )["hot-arm-attested"]
+    )["hot-node-attested"]
     assert row.resolution is not None and row.resolution.verdict == expected
     if expected == "satisfied":
         items = row.resolution.value["items"]  # type: ignore[index]

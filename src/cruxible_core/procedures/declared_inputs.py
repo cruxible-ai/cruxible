@@ -17,14 +17,15 @@ names its parameter from them, and ``next`` indexes the workspace files.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from cruxible_client.contracts.capabilities import CapabilityLookup
 from cruxible_client.contracts.procedures.line_specs import LineSpec
-from cruxible_client.contracts.procedures.nodes import CallNode
+from cruxible_client.contracts.procedures.nodes import CallNode, ReadNode
 from cruxible_client.contracts.shapes import Contract
+from cruxible_client.contracts.sources import WORKSPACE_ROOT_DEFAULT, WorkspaceSourceSpec
 from cruxible_client.contracts.workspace_file import (
     WORKSPACE_FILES_OPERATION,
     WorkspaceFilesRequest,
@@ -181,19 +182,58 @@ def declared_inputs(
     line: LineSpec | None,
     *,
     capabilities: CapabilityLookup | None = None,
+    sources: Callable[[str], Any] | None = None,
 ) -> tuple[DeclaredInput, ...]:
-    """Every external input the Procedure's top-level acquiring calls declare, in node order.
+    """Every external input the Procedure's top-level acquiring calls and Source reads declare.
 
-    Workspace reads are recognised from the slot alone. A fetch is a call whose
-    slot's capability is ``external_read`` (``capabilities`` resolves it), or
-    whose input names a ``url``; a caller that reads only workspace inputs may
-    leave ``capabilities`` out.
+    Workspace reads are recognised from the slot alone or, for native Source
+    reads (``ReadNode(source_id=...)``), by resolving the accepted
+    ``SourceRegistration`` through ``sources``. A fetch is a call whose slot's
+    capability is ``external_read`` (``capabilities`` resolves it), or whose
+    input names a ``url``; a caller that reads only workspace inputs may leave
+    ``capabilities`` out.
     """
 
     parameters = effective_parameters(definition, line)
     governed_non_workspace_aliases = _non_workspace_source_binding_aliases(definition)
     found: list[DeclaredInput] = []
     for node in definition.nodes:
+        if isinstance(node, ReadNode) and node.reads_source and node.source_id is not None:
+            output_key = f"{node.as_}.capture"
+            capture = None if node.capture_contract is None else node.capture_contract.target.name
+            trigger_bound = line is not None and line.trigger_input == output_key
+            if trigger_bound:
+                assert line is not None and line.trigger_event is not None
+                found.append(
+                    DeclaredInput(
+                        node_id=node.node_id,
+                        kind="trigger_capture",
+                        location=None,
+                        parameter=None,
+                        workspace=None,
+                        capture_contract=line.trigger_event.capture_contract_identity.name,
+                    )
+                )
+                continue
+            source = None if sources is None else sources(node.source_id)
+            spec = getattr(source, "spec", None)
+            if (
+                source is not None
+                and getattr(getattr(source, "lifecycle", None), "state", "live") == "live"
+                and isinstance(spec, WorkspaceSourceSpec)
+            ):
+                workspace = None if spec.root == WORKSPACE_ROOT_DEFAULT else spec.root
+                found.append(
+                    DeclaredInput(
+                        node_id=node.node_id,
+                        kind="workspace_file",
+                        location=spec.path,
+                        parameter=None,
+                        workspace=workspace,
+                        capture_contract=capture,
+                    )
+                )
+            continue
         if not isinstance(node, CallNode) or not node.acquires:
             continue
         if node.as_ in governed_non_workspace_aliases:

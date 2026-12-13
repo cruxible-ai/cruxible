@@ -101,8 +101,9 @@ def test_a_procedures_read_rows_cap_bounds_all_its_reads_together(
 def test_an_invoked_child_reads_only_what_its_parent_has_left(
     tmp_path: Path, read_rows: int, refused: bool
 ) -> None:
-    """F9: the parent reads one Claim; its child's read draws on the same budget."""
+    """Historical InvokeNode Procedures refuse at admission after nested execution retirement."""
 
+    del refused
     instance, _ = seed_claims(tmp_path)
     author_procedure(instance, _reading("test.child-read", ("wi-43",)), name="child")
     parent = procedure_spec(
@@ -121,11 +122,8 @@ def test_an_invoked_child_reads_only_what_its_parent_has_left(
 
     state = _run(instance, "test.parent-read")
 
-    if refused:
-        assert state.status != "succeeded"
-        assert "read_ceiling_exceeded" in _refusal(state)
-    else:
-        assert state.status == "succeeded", _refusal(state)
+    assert state.status == "admission_refused"
+    assert "unsupported_node" in _refusal(state)
 
 
 def _line(instance: Any, *, max_read_rows: int | None) -> None:

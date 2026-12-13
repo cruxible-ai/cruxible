@@ -256,58 +256,16 @@ def test_input_value_is_inadmissible_not_extracted(tmp_path: Path, capture: bool
     assert diagnostic.kind == "extract_refused" and diagnostic.problem == "basis_unsupported"
 
 
-@pytest.mark.parametrize("value_source", ["read", "literal", "params"])
-def test_query_joined_basis_and_unchanged_constant_handling(
-    tmp_path: Path, value_source: str
-) -> None:
+@pytest.mark.parametrize("value_source", ["literal", "params"])
+def test_extracted_constant_and_param_value_handling(tmp_path: Path, value_source: str) -> None:
     from tests.test_pilot.support import kev_spec, pilot_world
 
     base = kev_spec().model_dump(mode="python", by_alias=True)
     base["procedure"] = "test.query-joined"
     base["params"]["constant"] = "string{max_len: 256}"
-    base["steps"].insert(
-        -1,
-        {
-            "transform": "keyed",
-            "kind": "shape",
-            "spec": {
-                "input": "$steps.entries.records",
-                "fields": {"cve_id": {"from": "$item.key.cve_id"}},
-            },
-        },
-    )
-    base["steps"].insert(
-        -1,
-        {
-            "transform": "joined",
-            "kind": "join",
-            "spec": {
-                "left": "$steps.keyed.records",
-                "right": "$steps.watched.rows",
-                "left_field": "cve_id",
-                "right_field": "cve_id",
-                "right_fields": {"from_read": "subject_id"},
-            },
-        },
-    )
-    base["steps"].insert(
-        -1,
-        {
-            "transform": "typed",
-            "kind": "shape",
-            "spec": {
-                "input": "$steps.joined.records",
-                "fields": {
-                    "from_read": {"from": "$item.fields.from_read", "as": "string{max_len: 256}"}
-                },
-            },
-        },
-    )
     terminal = base["steps"][-1]
-    terminal["for_each"] = "$steps.typed.records"
     terminal["subject"]["key"] = {"cve_id": "CVE-2026-0001"}
     value = {
-        "read": "$item.fields.from_read",
         "literal": "A declared constant.",
         "params": "$params.constant",
     }[value_source]
@@ -336,17 +294,11 @@ def test_query_joined_basis_and_unchanged_constant_handling(
     )
     state = run(instance, root, line="test.joined")
     assert state.status == "succeeded", state.terminal
-    if value_source == "read":
-        assert state.terminal_egress[0].proposal_id is None
-        assert {d.problem for d in state.terminal_egress[0].claims_diagnostics} == {
-            "basis_unsupported"
-        }
-    else:
-        (claim,) = candidate_claims(instance, state)
-        assert claim.backing.procedure_evidence.value.basis == "extracted"
-        assert claim.statement.object.value == (
-            value if value_source == "literal" else "A declared parameter."
-        )
+    (claim,) = candidate_claims(instance, state)
+    assert claim.backing.procedure_evidence.value.basis == "extracted"
+    assert claim.statement.object.value == (
+        value if value_source == "literal" else "A declared parameter."
+    )
 
 
 def test_diagnostics_are_typed_bounded_and_not_reposted(tmp_path: Path) -> None:

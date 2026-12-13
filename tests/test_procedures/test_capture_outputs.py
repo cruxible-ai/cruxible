@@ -618,15 +618,13 @@ def test_a_refused_runs_result_digest_commits_the_selected_siblings_fetched_byte
 def test_a_halted_runs_result_digest_commits_an_omitted_fields_fetched_bytes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """D-R37 f1 fix: a fetch-then-halt still commits what it fetched.
+    """D-R37 f1 fix: an omitted field's fetched bytes are still committed in the result digest.
 
     ``doc.right`` is stale and omitted: built and journaled as acquired, but
-    never bound or consumed (only ``doc.left`` is selected; ``_bind_omission``
-    never touches ``consumed_captures``). The Procedure halts right after the
-    call. The halted run's result digest still commits the omitted field's
-    fetched bytes: changing them -- simulated by swapping its digest --
-    changes the digest, even though ``doc.right`` was never selected or
-    consumed.
+    never bound or consumed (only ``doc.left`` is selected and returned;
+    ``_bind_omission`` never touches ``consumed_captures``). Both the live run's
+    result digest and a frozen historical halted digest commit the omitted
+    field's fetched bytes: swapping or dropping its digest changes the digest.
     """
 
     from cruxible_core.procedures.execution import procedure_semantic_result_digest
@@ -634,13 +632,13 @@ def test_a_halted_runs_result_digest_commits_an_omitted_fields_fetched_bytes(
     observed = _spy_on_fetched_captures(monkeypatch)
     instance = _paired_world(
         tmp_path,
+        returned=("left",),
         acquisition={"doc.right": {"max_age": "PT1M", "on_stale": "omit"}},
-        halt_after_call=True,
     )
     output = _paired_output(right_observed_at="2026-10-29T11:00:00Z")
     state, _ = run_line(instance, invoker=Invoker(output=output), name=LINE_NAME)
 
-    assert state.status == "halted", state.terminal
+    assert state.status == "succeeded", state.terminal
     decisions = {
         item["input_name"]: item["decision"]["disposition"]
         for item in _journal(instance, state.run_id, "source_acquisition")
@@ -659,10 +657,9 @@ def test_a_halted_runs_result_digest_commits_an_omitted_fields_fetched_bytes(
     def result(fetched_captures: Any) -> str:
         return procedure_semantic_result_digest(
             semantic_replay_key_digest=state.semantic_replay_key_digest,
-            status="halted",
-            output=None,
+            status="succeeded",
+            output=state.result,
             refusal=None,
-            halt=final["halt"],
             fetched_captures=fetched_captures,
         )
 
@@ -672,6 +669,26 @@ def test_a_halted_runs_result_digest_commits_an_omitted_fields_fetched_bytes(
     # The omitted field's fetched bytes are not dropped just because they
     # were never selected or consumed.
     assert result([produced[0]["capture_digest"]]) != digest
+
+    # Frozen historical halted result digests commit omitted fetched bytes too.
+    halt = {"node_id": "stop", "reason": "stop after fetch"}
+    halted_both = procedure_semantic_result_digest(
+        semantic_replay_key_digest=state.semantic_replay_key_digest,
+        status="halted",
+        output=None,
+        refusal=None,
+        halt=halt,
+        fetched_captures=sorted(fetched),
+    )
+    halted_selected_only = procedure_semantic_result_digest(
+        semantic_replay_key_digest=state.semantic_replay_key_digest,
+        status="halted",
+        output=None,
+        refusal=None,
+        halt=halt,
+        fetched_captures=[produced[0]["capture_digest"]],
+    )
+    assert halted_both != halted_selected_only
 
 
 def test_an_out_contract_refusal_commits_the_captures_built_before_it(

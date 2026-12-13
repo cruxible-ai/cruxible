@@ -368,8 +368,8 @@ def _setup_status_feed_line(
     from cruxible_client.contracts.capture_contract_inputs import (
         CaptureContractInputRecord as _CCRec,
     )
-    from cruxible_client.contracts.capture_layouts import CaptureLayout
     from cruxible_client.contracts.procedures.authored import CallStep, ClaimsStep
+    from cruxible_client.contracts.procedures.extract import CaptureLayout
     from tests.core_support._light_capture_support import JSON_DECODING
     from tests.support.layouts import record_set, thin_step
     from tests.support.procedures import procedure_spec, ref

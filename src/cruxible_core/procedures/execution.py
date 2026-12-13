@@ -13,46 +13,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, Callable, Final, Literal, NoReturn, Protocol, cast
-
-from cruxible_client.contracts.captures import (
-    capture_retention_policy,
-    observed_content,
-    parse_capture_envelope,
-)
-from cruxible_client.contracts.cas_contracts import CasObjectMetadata
-from cruxible_client.contracts.claim_evidence import (
-    ClaimEvidenceReceipt,
-    ClaimsDiagnostic,
-    CompleteWhenResult,
-    FindingKind,
-    RunCompleteness,
-)
-from cruxible_client.contracts.procedures.claims import ClaimsNode
-from cruxible_client.contracts.refs import Ref
-from cruxible_client.contracts.shapes import (
-    AllOf,
-    AnyOf,
-    Contract,
-    ContractRef,
-    CountOperand,
-    LiteralOperand,
-    Membership,
-    Not,
-    Predicate,
-    Presence,
-    requires_complete_input,
-)
-from cruxible_core.procedures.claims_context import ClaimsContext
-from cruxible_core.procedures.claims_units import (
-    CreationIdentity,
-    claims_item_change_digest,
-    finalize_creation_identities,
-)
-from cruxible_core.storage.capture_envelope_index import ENVELOPE_HEAD, capture_content_key
-
-if TYPE_CHECKING:
-    from cruxible_core.procedures.nested import NestedProcedureRunner, ParentInvocationContext
+from typing import Any, Callable, Final, Literal, NoReturn, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -78,11 +39,22 @@ from cruxible_client.contracts.captures import (
     build_provider_external_capture_v2,
     capture_contract_digest,
     capture_receipt_digest,
+    capture_retention_policy,
     derive_input_template_digest,
+    observed_content,
+    parse_capture_envelope,
     validate_provider_external_capture_result,
 )
 from cruxible_client.contracts.captures import (
     CaptureContractAny as CaptureContract,
+)
+from cruxible_client.contracts.cas_contracts import CasObjectMetadata
+from cruxible_client.contracts.claim_evidence import (
+    ClaimEvidenceReceipt,
+    ClaimsDiagnostic,
+    CompleteWhenResult,
+    FindingKind,
+    RunCompleteness,
 )
 from cruxible_client.contracts.errors import (
     CasError,
@@ -109,6 +81,7 @@ from cruxible_client.contracts.procedures.artifacts import (
     AcceptedProcedure,
     procedure_artifact_digest,
 )
+from cruxible_client.contracts.procedures.claims import ClaimsNode
 from cruxible_client.contracts.procedures.contracts import (
     ProcedureContractItemBudgetExceeded,
     ValidatedProcedureContract,
@@ -125,31 +98,21 @@ from cruxible_client.contracts.procedures.line_specs import (
     line_identity_digest,
 )
 from cruxible_client.contracts.procedures.models import (
-    CLOSED_TRANSFORM_KINDS,
     TERMINAL_REQUIRED_RUNGS,
     CallNode,
-    CaptureEgressNode,
-    GuardNode,
-    HaltNode,
     InboxEgressNode,
-    InvokeNode,
     LayoutExtractNode,
     ProcedureBudget,
     ProcedureDefinition,
     ProcedureHardCaps,
     ProjectNode,
     ReadNode,
-    RepeatBodyNode,
-    RepeatNode,
-    SelectNode,
-    TransformNode,
     authority_for_rung,
     budget_within_caps,
     caps_budget,
     is_terminal_node,
     iter_references,
     iter_role_references,
-    predicate_step_aliases,
 )
 from cruxible_client.contracts.procedures.node_summary import (
     ClaimsDelivery,
@@ -157,7 +120,6 @@ from cruxible_client.contracts.procedures.node_summary import (
     NodeRunSummary,
     ReadRunSummary,
     ReobservationRefusalReason,
-    RepeatRunSummary,
 )
 from cruxible_client.contracts.procedures.reads import effective_read_rows
 from cruxible_client.contracts.procedures.results import (
@@ -208,9 +170,12 @@ from cruxible_client.contracts.query.grammar import QueryBudgets
 from cruxible_client.contracts.resolution_contracts import InvestigationBinding
 from cruxible_client.contracts.shapes import (
     ANY_CAPTURE_KIND,
+    Contract,
+    ContractRef,
     EnumResolver,
     InvalidRecordArm,
     KeyCanonicalizer,
+    requires_complete_input,
 )
 from cruxible_client.contracts.source_references import (
     CasSourceReference,
@@ -272,12 +237,17 @@ from cruxible_core.procedures.acquisition import (
     disallowed_origin,
 )
 from cruxible_core.procedures.claims_changes import CoreClaimsChange
+from cruxible_core.procedures.claims_context import ClaimsContext
 from cruxible_core.procedures.claims_diagnostics import ClaimsDiagnostics
+from cruxible_core.procedures.claims_units import (
+    CreationIdentity,
+    claims_item_change_digest,
+    finalize_creation_identities,
+)
 from cruxible_core.procedures.completeness import (
     Completeness,
     CompletenessProbe,
     Read,
-    dropped_rows,
 )
 from cruxible_core.procedures.egress import (
     RUNG_REQUIRED_OPERATIONS,
@@ -328,11 +298,8 @@ from cruxible_core.procedures.node_summaries import (
     claims_delivery,
     claims_summary,
     extract_summary,
-    guard_summary,
-    halt_summary,
     record_summary,
     row_count,
-    transform_summary,
 )
 from cruxible_core.procedures.ports import (
     WORKSPACE_FILE_BUILTIN,
@@ -341,7 +308,6 @@ from cruxible_core.procedures.ports import (
     bound_operation,
 )
 from cruxible_core.procedures.query_rows import (
-    ROW_PRESERVING_TRANSFORMS,
     offered_value,
     query_row_items,
 )
@@ -361,7 +327,6 @@ from cruxible_core.procedures.terminal_dependencies import (
     DependencyEvidenceFactsV1,
     DependencyToken,
     TerminalChildReceiptV2,
-    TerminalItemDependencyManifestV1,
     TerminalItemDependencyManifestV2,
     TerminalItemDerivedFactsV2,
     accepted_state_token,
@@ -373,7 +338,6 @@ from cruxible_core.procedures.terminal_dependencies import (
     citable_captures,
     derive_terminal_item_facts,
     exhaust_token,
-    manifest_dependency_tokens,
     policy_token,
     produced_capture_token,
     receipt_token,
@@ -391,10 +355,6 @@ from cruxible_core.procedures.terminal_payloads import (
     split_source_capture_associations,
     split_terminal_egress_payload,
     splits_terminal_egress,
-)
-from cruxible_core.procedures.transforms import (
-    TransformInputInvalid,
-    apply_closed_transform,
 )
 from cruxible_core.providers.provider_local_runtime import (
     BoundLocalProviderV1,
@@ -416,6 +376,7 @@ from cruxible_core.providers.provider_runtime_contract import (
     ProviderRuntimeWireError,
 )
 from cruxible_core.runtime.phase_timing import line_run_phase
+from cruxible_core.storage.capture_envelope_index import ENVELOPE_HEAD, capture_content_key
 from cruxible_core.storage.cas import BodyAccessContext, ContentAddressedBodyStore
 from cruxible_core.storage.material_reservations import (
     PendingAdmissionMaterialReservationV1,
@@ -2576,7 +2537,7 @@ def bind_accepted_state_materials(
     for node in accepted.procedure.definition.nodes:
         if isinstance(node, ProjectNode) and node.literal is not None:
             values[node.as_] = normalize_canonical(node.literal)
-        if not isinstance(node, ReadNode) or node.as_ in late:
+        if not isinstance(node, ReadNode) or node.reads_source or node.as_ in late:
             continue
         read_parameters = state_tap_parameters(
             node, invocation_input=invocation_input, parameters=parameters, values=values
@@ -2951,20 +2912,6 @@ class _InternalFailure(Exception):
         self.details = normalize_canonical({} if details is None else details)
 
 
-class _Halted(Exception):
-    def __init__(self, *, node_id: str, reason: str | None, message: str | None = None) -> None:
-        super().__init__("Procedure halted")
-        self.node_id = node_id
-        self.reason = reason
-        self.message = message
-
-
-class _TransformInputInvalid(ExecutionError):
-    def __init__(self, message: str, *, slot: str) -> None:
-        super().__init__(message)
-        self.slot = slot
-
-
 #: The journaled consumption record's version. A node or final record without
 #: it was written before C14 provenance and is read as unknown (fail closed).
 #: Version 1 lists the consumed Captures inline; version 2 cites them as one
@@ -3115,13 +3062,9 @@ class _RunState:
     parameters: CanonicalValue
     provenance: dict[str, AliasProvenanceV1] = dataclass_field(default_factory=dict)
     facts: dict[str, DependencyEvidenceFactsV1] = dataclass_field(default_factory=dict)
-    #: Per filter/dedupe alias: the rows it was given and each kept record's
-    #: position in them, so a Query row's offers follow it.
-    row_inputs: dict[str, tuple[object, tuple[int, ...]]] = dataclass_field(default_factory=dict)
     outcomes: dict[str, AcquisitionInputOutcomeV1] = dataclass_field(default_factory=dict)
     control: frozenset[DependencyToken] = frozenset()
     return_tokens: frozenset[DependencyToken] = frozenset()
-    terminal_capture: str | None = None
     provider_calls: int = 0
     capture_bytes: int = 0
     max_items_high_water: int = 0
@@ -3321,8 +3264,6 @@ class ProcedureExecutor:
         declared_effect_grants: tuple[str, ...] = (),
         workspace_file_reader: WorkspaceFileReader | None = None,
         clock: ProcedureClockProtocol | None = None,
-        nested_runner: NestedProcedureRunner | None = None,
-        parent_context: ParentInvocationContext | None = None,
         ephemeral_spec_digest: str | None = None,
         enum_resolver: EnumResolver | None = None,
         contract_resolver: Callable[[ContractRef], Contract | None] | None = None,
@@ -3361,8 +3302,6 @@ class ProcedureExecutor:
         self.declared_effect_grants = declared_effect_grants
         self.workspace_file_reader = workspace_file_reader
         self.clock = clock or SystemProcedureClock()
-        self.nested_runner = nested_runner
-        self.parent_context = parent_context
         # F12: a direct run's ephemeral Line spec digest (ruling C4), recorded
         # on its attempt_started event -- the Admission itself never carries
         # it (PC-E1 reserves line/mandate/calibration coordinates for Line
@@ -3465,10 +3404,6 @@ class ProcedureExecutor:
                 + terminal_state
             )
         self._require_current(admission)
-        if any(isinstance(node, InvokeNode) for node in accepted.procedure.definition.nodes):
-            if self.nested_runner is None:
-                raise ExecutionError("nested Procedure runner is unavailable")
-            self.nested_runner.preflight(accepted, admission)
         if prepared.acquisition_plan is not None:
             self._preflight_source_runtime(prepared, accepted)
             active_reservations = {
@@ -3484,17 +3419,8 @@ class ProcedureExecutor:
                 )
         records: list[StoredProcedureJournalRecordV1] = []
         started_ns = self.clock.monotonic_ns()
-        if self.parent_context is not None and self.parent_context.deadline_ns is not None:
-            # Child planning also consumes the ancestor's remaining time. Its
-            # execution clock cannot restart that deadline after planning ends.
-            started_ns = min(
-                started_ns,
-                self.parent_context.deadline_ns - admission.budget.wall_clock.microseconds * 1000,
-            )
 
-        # An automatic Line dispatch orders this admission against a disarm; a
-        # child run inherits its parent's admission and is never gated again.
-        gate = LINE_ARM_ADMISSION_GATE.get() if self.parent_context is None else None
+        gate = LINE_ARM_ADMISSION_GATE.get()
         with gate() if gate is not None else nullcontext():
             attempt_started_payload: dict[str, object] = {
                 "attempt": admission.attempt,
@@ -3597,15 +3523,6 @@ class ProcedureExecutor:
         except _RunRefusal as exc:
             status = "refused"
             refusal = exc.refusal
-        except _Halted as exc:
-            status = "halted"
-            halt = normalize_canonical(
-                {
-                    "node_id": exc.node_id,
-                    "reason": exc.reason,
-                    **({"message": exc.message} if exc.message is not None else {}),
-                }
-            )
         except _BudgetExceeded as exc:
             if exc.budget_kind == "wall_clock":
                 status = "failed"
@@ -3680,7 +3597,7 @@ class ProcedureExecutor:
                         for token in state.return_tokens
                         if token.digest in state.facts
                     },
-                    "terminal_capture": state.terminal_capture,
+                    "terminal_capture": None,
                     # Recorded only when incomplete, so complete runs keep their bytes.
                     **(
                         {"return_complete": False}
@@ -3776,7 +3693,8 @@ class ProcedureExecutor:
         sources = tuple(
             node
             for node in accepted.procedure.definition.nodes
-            if isinstance(node, CallNode) and node.acquires
+            if (isinstance(node, CallNode) and node.acquires)
+            or (isinstance(node, ReadNode) and node.reads_source)
         )
         if not sources:
             return
@@ -3801,10 +3719,19 @@ class ProcedureExecutor:
                 and occurrence.repeat_node_id is None
             )
             # Each capture field is pinned, ruled and decided on its own.
-            pins = {
-                field: self._pin(reference, label=f"call {node.node_id!r} captures")
-                for field, reference in node.captures.items()
-            }
+            if isinstance(node, ReadNode):
+                assert node.capture_contract is not None
+                pins = {
+                    "capture": self._pin(
+                        node.capture_contract,
+                        label=f"read {node.node_id!r} capture_contract",
+                    )
+                }
+            else:
+                pins = {
+                    field: self._pin(reference, label=f"call {node.node_id!r} captures")
+                    for field, reference in node.captures.items()
+                }
             contracts = {
                 field: self.capture_contracts.get(pin.artifact_digest)
                 for field, pin in pins.items()
@@ -3824,7 +3751,7 @@ class ProcedureExecutor:
                 if item.input_name.partition(".")[0] == node.as_
             )
             if supplied:
-                # Only a one-field call is substituted: its one capture output.
+                # A one-field call or native Source read is substituted: its one capture output.
                 field, contract_pin = next(iter(pins.items()))
                 key = f"{node.as_}.{field}"
                 selected = next(
@@ -3853,6 +3780,11 @@ class ProcedureExecutor:
                         "source_acquisition_plan_mismatch: supplied Source closure differs"
                     )
                 continue
+            if isinstance(node, ReadNode):
+                raise ExecutionError(
+                    "source_acquisition_plan_mismatch: governed Source read was not bound "
+                    "at admission"
+                )
             if len(matches) != 1:
                 raise ExecutionError(
                     "source_acquisition_plan_mismatch: Source occurrence is not exact"
@@ -4122,13 +4054,7 @@ class ProcedureExecutor:
                 "Procedure admission and accepted artifact differ.",
             )
         if admission.parent_binding is not None:
-            if self.parent_context is None:
-                raise ExecutionError("nested admission requires its executing parent")
-            self.parent_context.verify(admission, accepted)
-            if self.effective_rung != self.parent_context.child_rung(accepted):
-                raise ExecutionError("nested invocation changed the parent effective rung")
-        elif self.parent_context is not None:
-            raise ExecutionError("a child cannot execute under a standalone admission")
+            raise ExecutionError("nested Procedure execution is retired")
         if admission.invocation_origin == "actor":
             if procedure.pins != admission.full_pins:
                 raise ProcedureBoundaryRefused(
@@ -4149,16 +4075,6 @@ class ProcedureExecutor:
                 "pin_binding_mismatch",
                 "Procedure node pins changed after admission.",
             )
-        if admission.resource_budget is not None:
-            for node in procedure.definition.nodes:
-                if (
-                    isinstance(node, RepeatNode)
-                    and node.max_attempts > admission.resource_budget.repeat_attempts_cap
-                ):
-                    raise ProcedureBoundaryRefused(
-                        "budget_max_repeat_attempts_exceeded",
-                        "Repeat exceeds admitted instance ceiling.",
-                    )
         self._verify_effective_rung(admission)
         self._verify_input_planes(admission, accepted)
         retained_values = {
@@ -4189,7 +4105,7 @@ class ProcedureExecutor:
                 ),
             )
             for node in procedure.definition.nodes
-            if isinstance(node, ReadNode) and node.as_ not in late
+            if isinstance(node, ReadNode) and not node.reads_source and node.as_ not in late
         }
         actual_state_inputs = {item.input_name: item for item in admission.accepted_state_inputs}
         if set(actual_state_inputs) != set(expected_state_inputs):
@@ -4259,7 +4175,10 @@ class ProcedureExecutor:
         nodes: dict[str, tuple[ReadNode | CallNode, str | None]] = {}
         for node in accepted.procedure.definition.nodes:
             if isinstance(node, ReadNode):
-                nodes[node.as_] = (node, None)
+                if node.reads_source:
+                    nodes[f"{node.as_}.capture"] = (node, "capture")
+                else:
+                    nodes[node.as_] = (node, None)
             elif isinstance(node, CallNode):
                 for name in node.captures:
                     nodes[f"{node.as_}.{name}"] = (node, name)
@@ -4299,18 +4218,24 @@ class ProcedureExecutor:
             node, field = found
             try:
                 validate_node_input_plane(node, run_input)
-                if (
-                    isinstance(run_input, LandedCaptureRunInputV1)
-                    and isinstance(node, CallNode)
-                    and field is not None
-                    and run_input.capture_contract_digest
-                    != self._pin(
-                        node.captures[field], label=f"call {node.node_id!r} captures"
-                    ).artifact_digest
-                ):
-                    raise ValueError(
-                        "landed Capture does not match its capture field's CaptureContract"
+                if isinstance(run_input, LandedCaptureRunInputV1) and field is not None:
+                    expected_cc = (
+                        node.capture_contract
+                        if isinstance(node, ReadNode) and node.reads_source
+                        else node.captures[field]
+                        if isinstance(node, CallNode)
+                        else None
                     )
+                    if (
+                        expected_cc is not None
+                        and run_input.capture_contract_digest
+                        != self._pin(
+                            expected_cc, label=f"{node.kind} {node.node_id!r} captures"
+                        ).artifact_digest
+                    ):
+                        raise ValueError(
+                            "landed Capture does not match its capture field's CaptureContract"
+                        )
             except ValueError as exc:
                 raise ProcedureBoundaryRefused(
                     "input_material_mismatch",
@@ -4423,7 +4348,7 @@ class ProcedureExecutor:
                 node_id=node.node_id,
             )
             try:
-                branch = self._execute_node(
+                self._execute_node(
                     node,
                     accepted=accepted,
                     admission=admission,
@@ -4438,7 +4363,7 @@ class ProcedureExecutor:
                     node_id=node.node_id,
                     wall_clock=not isinstance(
                         node,
-                        ClaimsNode | CaptureEgressNode | InboxEgressNode,
+                        ClaimsNode | InboxEgressNode,
                     ),
                 )
                 self._track_completeness(node, state)
@@ -4458,8 +4383,6 @@ class ProcedureExecutor:
                         **({} if summary is None else {"summary": summary.model_dump(mode="json")}),
                     },
                 )
-                if isinstance(node, HaltNode):
-                    raise _Halted(node_id=node.node_id, reason=node.reason, message=node.message)
             except _RunRefusal:
                 self._append_event(
                     admission,
@@ -4473,8 +4396,6 @@ class ProcedureExecutor:
                         **self._consumed(state),
                     },
                 )
-                raise
-            except _Halted:
                 raise
             except Exception:
                 self._append_event(
@@ -4492,19 +4413,8 @@ class ProcedureExecutor:
                 raise
 
             edges = graph.edges[node.node_id]
-            target: str | None
-            if isinstance(node, GuardNode):
-                target = edges[branch or "on_false"]
-            else:
-                target = edges.get("next")
+            target = edges.get("next")
             if target == "$abort":
-                if isinstance(node, GuardNode):
-                    raise _RunRefusal(
-                        "guard_refused",
-                        node.message or "Procedure guard refused.",
-                        node_id=node.node_id,
-                        detail_code=node.refusal_code or "guard_refused",
-                    )
                 raise _RunRefusal(
                     "guard_refused",
                     "Procedure reached an explicit abort edge.",
@@ -4525,24 +4435,6 @@ class ProcedureExecutor:
                     ):
                         result = {}
                         state.return_tokens = state.control
-                    elif isinstance(node, CaptureEgressNode):
-                        result = _resolve_node_template(
-                            node.result,
-                            node_id=node.node_id,
-                            input_payload=state.input_payload,
-                            parameters=state.parameters,
-                            outputs=state.outputs,
-                        )
-                        state.return_tokens = _base_tokens(
-                            node, state, node.result, self.references
-                        )
-                        state.return_complete = state.completeness.at_sink(
-                            _referenced_reads(node.result)
-                        )
-                        if state.terminal_capture is not None:
-                            state.return_tokens |= frozenset(
-                                {produced_capture_token(state.terminal_capture)}
-                            )
                     else:
                         if definition.returns is None:
                             raise ExecutionError("Procedure must finish at an explicit return path")
@@ -4602,18 +4494,25 @@ class ProcedureExecutor:
         state: _RunState,
         records: list[StoredProcedureJournalRecordV1],
         started_ns: int,
-    ) -> Literal["on_true", "on_false"] | None:
-        if isinstance(node, InvokeNode):
-            self._run_child(
-                node,
-                accepted=accepted,
-                admission=admission,
-                state=state,
-                records=records,
-                started_ns=started_ns,
-            )
-            return None
+    ) -> None:
         if isinstance(node, ReadNode):
+            if node.reads_source:
+                if node.as_ not in state.outputs:
+                    raise _RunRefusal(
+                        "source_acquisition_unavailable",
+                        f"Governed source {node.source_id!r} ({node.as_!r}) was not bound at "
+                        "admission.",
+                        node_id=node.node_id,
+                    )
+                record_summary(
+                    state.node_summaries,
+                    node.node_id,
+                    lambda: call_summary(("capture",), state.outputs.get(node.as_)),
+                )
+                self._extend_alias(
+                    state, node.as_, _node_policy_tokens(node, self.references) | state.control
+                )
+                return None
             if node.as_ in late_state_taps(accepted.procedure.definition):
                 self._run_late_read(node, accepted=accepted, admission=admission, state=state)
             if node.as_ not in state.outputs:
@@ -4634,9 +4533,6 @@ class ProcedureExecutor:
             return None
         if isinstance(node, ClaimsNode):
             self._run_claims(node, admission=admission, state=state, records=records)
-            return None
-        if isinstance(node, HaltNode):
-            record_summary(state.node_summaries, node.node_id, lambda: halt_summary(node.reason))
             return None
         if isinstance(node, CallNode) and node.acquires:
             self._run_acquiring_call(node, admission=admission, state=state, records=records)
@@ -4662,24 +4558,11 @@ class ProcedureExecutor:
                 lambda: call_summary(node.captures, state.outputs.get(node.as_)),
             )
             return None
-        if isinstance(node, TransformNode):
-            self._run_closed_transform(node, state=state)
-            return None
-        if isinstance(node, ProjectNode | SelectNode):
-            if isinstance(node, SelectNode):
-                present = [alias for alias in node.sources if alias in state.outputs]
-                if len(present) != 1:
-                    raise ProcedureBoundaryRefused(
-                        "compiler_invariant_broken",
-                        "A branch join must select exactly one available producer.",
-                        details={"node_id": node.node_id},
-                    )
-                fields: object = "$steps." + present[0]
-            else:
-                fields = node.template
+        if isinstance(node, ProjectNode):
+            fields = node.template
             value = (
                 normalize_canonical(node.literal)
-                if isinstance(node, ProjectNode) and node.literal is not None
+                if node.literal is not None
                 else _resolve_node_template(
                     fields,
                     node_id=node.node_id,
@@ -4688,64 +4571,15 @@ class ProcedureExecutor:
                     outputs=state.outputs,
                 )
             )
-            # An intermediate value is typed as it flows: a project or select pins
-            # no Contract, and the run's item budget is enforced at boundaries.
             state.outputs[node.as_] = normalize_canonical(value)
-            provenance_fields = fields
             state.provenance[node.as_] = _projected_provenance(
-                provenance_fields,
+                fields,
                 state=state,
-                base=_base_tokens(node, state, provenance_fields, self.references),
+                base=_base_tokens(node, state, fields, self.references),
                 value=state.outputs[node.as_],
             )
             return None
-        if isinstance(node, GuardNode):
-            try:
-                verdict, trace = _evaluate_predicate(
-                    node.predicate,
-                    input_payload=state.input_payload,
-                    outputs=state.outputs,
-                    parameters=state.parameters,
-                )
-            except ExecutionError as exc:
-                raise _RunRefusal(
-                    "runtime_reference_unresolved",
-                    "A guard runtime reference did not resolve.",
-                    node_id=node.node_id,
-                ) from exc
-            state.control = (
-                state.control
-                | _node_policy_tokens(node, self.references)
-                | state.alias_tokens(frozenset(predicate_step_aliases(node.predicate)))
-            )
-            self._append_event(
-                admission,
-                records,
-                "branch_evaluated",
-                {
-                    "node_id": node.node_id,
-                    "verdict": verdict,
-                    "selected_arm": "on_true" if verdict else "on_false",
-                    "operands": trace,
-                },
-            )
-            record_summary(
-                state.node_summaries, node.node_id, lambda: guard_summary(verdict, trace)
-            )
-            return "on_true" if verdict else "on_false"
-        if isinstance(node, RepeatNode):
-            self._run_repeat(
-                node,
-                admission=admission,
-                state=state,
-                records=records,
-                started_ns=started_ns,
-            )
-            return None
-        if isinstance(
-            node,
-            CaptureEgressNode | InboxEgressNode,
-        ):
+        if isinstance(node, InboxEgressNode):
             self._run_terminal(node, admission=admission, state=state, records=records)
             return None
         raise ExecutionError(f"unsupported Procedure node {type(node).__name__}")
@@ -6420,125 +6254,18 @@ class ProcedureExecutor:
             items_path="items" if items is None else "records",
         )
 
-    def _apply_closed(
-        self,
-        node_id: str,
-        kind: str,
-        spec: object,
-        *,
-        outputs: dict[str, CanonicalValue],
-        state: _RunState,
-        rows_in: list[int | None] | None = None,
-        kept: list[int] | None = None,
-    ) -> tuple[CanonicalValue, bool]:
-        """One closed transform over ``outputs``: its value, and whether it is complete.
-
-        ``rows_in``, when given, receives the row count of each record input as
-        the transform resolved it (a length read, never a second resolution).
-        """
-
-        # Identities, so a union of many inputs checks each in constant time.
-        record_inputs = frozenset() if rows_in is None else frozenset(map(id, _record_inputs(spec)))
-
-        def resolve(reference: object) -> object:
-            resolved = _resolve_node_template(
-                reference,
-                node_id=node_id,
-                input_payload=state.input_payload,
-                parameters=state.parameters,
-                outputs=outputs,
-            )
-            if rows_in is not None and id(reference) in record_inputs:
-                rows_in.append(row_count(resolved))
-            return resolved
-
-        try:
-            return apply_closed_transform(
-                kind,
-                spec,
-                resolve,
-                parameters=state.parameters if isinstance(state.parameters, dict) else None,
-                enums=self.enum_resolver,
-                keys=self.key_rules,
-                kept=kept,
-            )
-        except TransformInputInvalid as exc:
-            raise _RunRefusal(
-                "contract_input_refused",
-                f"The {kind} transform input is invalid: {exc}",
-                node_id=node_id,
-            ) from exc
-
-    def _run_closed_transform(
-        self,
-        node: TransformNode,
-        *,
-        state: _RunState,
-    ) -> None:
-        """One closed transform over records: typed, three-valued, completeness carried."""
-
-        rows_in: list[int | None] = []
-        kept: list[int] = []
-        value, complete = self._apply_closed(
-            node.node_id,
-            node.transform_kind,
-            node.spec,
-            outputs=state.outputs,
-            state=state,
-            rows_in=rows_in,
-            kept=kept,
-        )
-        aliases = _referenced_aliases(node.spec)
-        state.outputs[node.as_] = value
-        if node.transform_kind in ROW_PRESERVING_TRANSFORMS:
-            # Which input row each kept record is, beside the value (query_rows).
-            state.row_inputs[node.as_] = (getattr(node.spec, "input", None), tuple(kept))
-        record_summary(
-            state.node_summaries,
-            node.node_id,
-            lambda: transform_summary(node.transform_kind, rows_in, value),
-        )
-        state.completeness.mark(
-            node.as_,
-            complete
-            and state.completeness.reads_complete(_referenced_reads(node.spec), records_kept=True),
-        )
-        if node.as_ in state.completeness.incomplete:
-            state.completeness.note(
-                node.node_id,
-                "unknown_predicate" if not complete else "upstream_incomplete",
-                aliases,
-            )
-        # Like an extract's, a closed transform's rows view drops invalid fields.
-        state.completeness.drop(node.as_, dropped_rows(value))
-        state.provenance[node.as_] = AliasProvenanceV1(
-            whole=_node_policy_tokens(node, self.references)
-            | state.control
-            | state.alias_tokens(aliases)
-        )
-
     def _track_completeness(self, node: object, state: _RunState) -> None:
         """Carry the completeness law past one node.
 
-        ``extract``, the closed transforms, ``invoke`` and ``repeat`` set their
-        own outputs' completeness as they run; every other node's output is the
-        AND of what it reads (a ``call``'s, acquiring or not, included).
+        ``extract`` sets its own output's completeness as it runs; every other
+        node's output is the AND of what it reads (a ``call``'s, acquiring or
+        not, included).
         """
 
         tracker = state.completeness
-        if isinstance(node, GuardNode):
-            tracker.guard(_predicate_reads(node.predicate))
+        if isinstance(node, LayoutExtractNode):
             return
-        if isinstance(node, LayoutExtractNode | InvokeNode | RepeatNode) or (
-            isinstance(node, TransformNode) and node.transform_kind in CLOSED_TRANSFORM_KINDS
-        ):
-            return
-        if isinstance(node, SelectNode):
-            reads: tuple[Read, ...] = tuple(
-                (alias, ()) for alias in node.sources if alias in state.outputs
-            )
-        else:
-            reads = _node_reads(node)
+        reads = _node_reads(node)
         if is_terminal_node(node):
             node_id = getattr(node, "node_id", "")
             if self.completeness_probe is not None:
@@ -6589,7 +6316,7 @@ class ProcedureExecutor:
             and occurrence.operation_signature_digest == binding.operation_signature_digest
         )
 
-    def _acquisition_rule(self, node: CallNode, field: str) -> AcquisitionRule | None:
+    def _acquisition_rule(self, node: CallNode | ReadNode, field: str) -> AcquisitionRule | None:
         if self.acquisition_rules is None:
             return None
         # Each capture output's rule is named <alias>.<field>.
@@ -6953,223 +6680,6 @@ class ProcedureExecutor:
             ),
         ).record.payload_digest
 
-    def _run_child(
-        self,
-        node: InvokeNode,
-        *,
-        accepted: AcceptedProcedure,
-        admission: ProcedureRunAdmission,
-        state: _RunState,
-        records: list[StoredProcedureJournalRecordV1],
-        started_ns: int,
-    ) -> None:
-        from cruxible_core.procedures.nested import ParentInvocationContext
-
-        if self.nested_runner is None:
-            raise ExecutionError("nested Procedure invocation requires an admitted runner")
-        remaining_us = (
-            admission.budget.wall_clock.microseconds
-            - (self.clock.monotonic_ns() - started_ns) // 1000
-        )
-        if remaining_us <= 0:
-            raise _BudgetExceeded(
-                "wall_clock",
-                limit=admission.budget.wall_clock.microseconds,
-                observed=admission.budget.wall_clock.microseconds + 1,
-                node_id=node.node_id,
-            )
-        remaining = admission.budget.model_copy(
-            update={
-                "wall_clock": admission.budget.wall_clock.model_copy(
-                    update={"microseconds": remaining_us}
-                ),
-                "max_provider_calls": max(
-                    0, admission.budget.max_provider_calls - state.provider_calls
-                ),
-                "max_capture_bytes": max(
-                    0, admission.budget.max_capture_bytes - state.capture_bytes
-                ),
-                # Reads are cumulative: the child reads what this run has left.
-                "max_read_rows": max(
-                    0,
-                    effective_read_rows(
-                        admission.budget.max_read_rows, admission.hard_caps.max_read_rows
-                    )
-                    - state.read_rows,
-                ),
-            }
-        )
-        context = ParentInvocationContext(
-            admission,
-            accepted,
-            node,
-            remaining,
-            self.effective_rung,
-            deadline_ns=started_ns + admission.budget.wall_clock.microseconds * 1000,
-        )
-        value = _resolve_node_template(
-            node.input,
-            node_id=node.node_id,
-            input_payload=state.input_payload,
-            parameters=state.parameters,
-            outputs=state.outputs,
-        )
-        child_parameters = _resolve_node_template(
-            node.parameters,
-            node_id=node.node_id,
-            input_payload=state.input_payload,
-            parameters=state.parameters,
-            outputs=state.outputs,
-        )
-        self._append_event(
-            admission,
-            records,
-            "child_invocation",
-            {
-                "node_id": node.node_id,
-                "verdict": "started",
-                "procedure": self._pin(node.procedure, label=f"invoke {node.node_id!r}").model_dump(
-                    mode="json"
-                ),
-                "input_digest": run_value_digest("nested-input", value),
-                "remaining_budget": remaining.model_dump(mode="json"),
-            },
-        )
-        result = self.nested_runner.run(context, value, child_parameters)
-        child_records = [
-            row
-            for row in self.journal.all_records(result.receipt.stream, result.receipt.partition_id)
-            if row.record.run_id == result.run_id
-        ]
-        if (
-            not child_records
-            or tuple(row.record_digest for row in child_records) != result.receipt.record_digests
-        ):
-            raise ExecutionError("nested receipt does not reproduce retained child records")
-        access = BodyAccessContext(principal_id="nested-procedure", can_read_body=True)
-        admission_records = [
-            row for row in child_records if row.record.event_kind == "admission_bound"
-        ]
-        if len(admission_records) != 1:
-            raise ExecutionError("nested receipt requires exactly one child admission")
-        bound_child = read_admission_payload(
-            self.bodies, admission_records[0].record.payload_digest, access=access
-        )
-        if isinstance(bound_child, UnavailablePayload):
-            raise _OperationalFailure(
-                "replay_material_unavailable", details={"payload_digest": bound_child.digest}
-            )
-        admitted = bound_child.admission
-        if admitted.parent_binding != context.binding:
-            raise ExecutionError("nested receipt is not bound to this parent occurrence")
-        if (
-            admitted.procedure_identity != node.procedure.target
-            or admitted.procedure_artifact_digest
-            != self._pin(node.procedure, label=f"invoke {node.node_id!r}").artifact_digest
-            or admitted.run_id != result.run_id
-            or admitted.admission_binding_digest != result.receipt.admission_binding_digest
-            or admitted.journal_stream != result.receipt.stream
-            or admitted.journal_partition_id != result.receipt.partition_id
-        ):
-            raise ExecutionError("nested receipt names another Procedure")
-        final = read_payload(self.bodies, child_records[-1].record.payload_digest, access=access)
-        if isinstance(final, UnavailablePayload):
-            raise _OperationalFailure(
-                "replay_material_unavailable", details={"payload_digest": final.digest}
-            )
-        if child_records[-1].record.event_kind != "attempt_finalized" or not isinstance(
-            final, dict
-        ):
-            raise ExecutionError("nested execution has no durable completion")
-        if final.get("status") != result.status or final.get("output") != result.output:
-            raise ExecutionError("nested completion differs from returned result")
-        # The child's completion records an incomplete return (data or control
-        # lineage); the invoke's output is that AND the inputs it passed.
-        child_complete = final.get("return_complete", True) is not False
-        try:
-            consumed = consumed_captures(
-                final.get("consumption"),
-                lambda digest: bytes(self.bodies.read(digest, access=access)),
-            )
-        except (CasError, OSError) as exc:
-            raise _OperationalFailure(
-                "replay_material_unavailable",
-                details={"payload_digest": child_records[-1].record.payload_digest},
-            ) from exc
-        if consumed is None:
-            raise ExecutionError("nested completion records no Capture consumption")
-        state.consumed_captures.update(consumed)
-        budget = ProcedureRunBudget.model_validate(final["budget"]).observed
-        state.provider_calls += budget.provider_calls
-        state.capture_bytes += budget.capture_bytes
-        state.read_rows += budget.read_rows
-        state.observe_items(
-            budget.max_items.high_water, "child:" + node.node_id, budget.max_items.field_path or ""
-        )
-        state.observe_result_bytes(
-            budget.result_bytes.high_water,
-            "child:" + node.node_id,
-            budget.result_bytes.field_path or "",
-        )
-        digest = procedure_run_receipt_digest(result.receipt)
-        returned_manifest = TerminalItemDependencyManifestV1.model_validate(
-            final["return_manifest"]
-        )
-        if returned_manifest.run_id != result.run_id:
-            raise ExecutionError("nested return lineage names another run")
-        returned_tokens = manifest_dependency_tokens(returned_manifest)
-        retained_facts = final.get("dependency_facts", {})
-        if not isinstance(retained_facts, dict):
-            raise ExecutionError("nested return facts must be an object")
-        for key, facts in retained_facts.items():
-            state.facts[key] = DependencyEvidenceFactsV1.model_validate(facts)
-        tokens = (
-            _base_tokens(node, state, node.input, self.references)
-            | returned_tokens
-            | frozenset({receipt_token(digest)})
-        )
-        state.provenance[node.as_] = AliasProvenanceV1(whole=tokens)
-        outcome: dict[str, object] = {
-            "succeeded": result.status == "succeeded",
-            "status": result.status,
-            "receipt": {
-                "run_id": result.run_id,
-                "procedure_identity": admitted.procedure_identity.qualified,
-                "procedure_artifact_digest": admitted.procedure_artifact_digest,
-                "receipt_digest": digest,
-            },
-        }
-        if result.status == "succeeded":
-            outcome["value"] = result.output
-            if final.get("terminal_capture") is not None:
-                capture = final["terminal_capture"]
-                if not isinstance(capture, str):
-                    raise ExecutionError("nested capture reference must name an exact capture")
-                if produced_capture_token(capture) not in returned_tokens:
-                    raise ExecutionError("nested capture has no retained dependency binding")
-                outcome["terminal"] = {"capture": {"capture_digest": capture}}
-        state.outputs[node.as_] = normalize_canonical(outcome)
-        state.completeness.mark(
-            node.as_,
-            child_complete and state.completeness.reads_complete(_referenced_reads(node.input)),
-        )
-        if node.as_ in state.completeness.incomplete:
-            state.completeness.note(
-                node.node_id, "upstream_incomplete", _referenced_aliases(node.input)
-            )
-        self._append_event(
-            admission,
-            records,
-            "child_invocation",
-            {
-                "node_id": node.node_id,
-                "verdict": "completed",
-                "status": result.status,
-                "procedure": admitted.procedure_identity.model_dump(mode="json"),
-                "receipt": result.receipt.model_dump(mode="json"),
-            },
-        )
-
     def _run_claims(
         self,
         node: ClaimsNode,
@@ -7311,7 +6821,7 @@ class ProcedureExecutor:
 
     def _run_terminal(
         self,
-        node: CaptureEgressNode | InboxEgressNode | ClaimsNode,
+        node: InboxEgressNode | ClaimsNode,
         *,
         admission: ProcedureRunAdmission,
         state: _RunState,
@@ -7322,7 +6832,7 @@ class ProcedureExecutor:
 
     def _run_terminal_body(
         self,
-        node: CaptureEgressNode | InboxEgressNode | ClaimsNode,
+        node: InboxEgressNode | ClaimsNode,
         *,
         admission: ProcedureRunAdmission,
         state: _RunState,
@@ -7647,41 +7157,10 @@ class ProcedureExecutor:
                 and child.reobservation_refused is not None
             ),
         )
-        if isinstance(request, TerminalEgressRequestV2) and request.kind == "emit_capture":
-            assert isinstance(receipt, TerminalEgressReceiptV2)  # verified above
-            for child in receipt.children:
-                if isinstance(node, CaptureEgressNode) and len(receipt.children) == 1:
-                    state.terminal_capture = child.egress_digest
-                    derived = derive_terminal_item_facts(
-                        manifest_dependency_tokens(manifests[child.item_key]),
-                        manifest=manifests[child.item_key],
-                        child_index=child.child_index,
-                        facts=state.facts,
-                        outcomes=tuple(state.outcomes.values()),
-                    )
-                    state.facts[child.egress_digest] = DependencyEvidenceFactsV1(
-                        epistemic_grade=derived.epistemic_grade,
-                        provenance_grade=derived.provenance_grade,
-                        taint_labels=derived.taint_labels,
-                        selector_privacy=derived.selector_privacy,
-                    )
-                self._append_event(
-                    admission,
-                    records,
-                    "produced_capture",
-                    {
-                        "tag": "playbill-procedure-produced-capture-v1",
-                        "node_id": node.node_id,
-                        "capture_digest": child.egress_digest,
-                        "capture_contract_digest": receipt.bound_artifact_digest,
-                        "producer_receipt_digest": receipt.producer_receipt_digest,
-                        "observed_at": format_datetime(request.evaluation_time),
-                    },
-                )
 
     @staticmethod
     def _note_delivery(
-        node: CaptureEgressNode | InboxEgressNode | ClaimsNode,
+        node: InboxEgressNode | ClaimsNode,
         state: _RunState,
         *,
         delivery: ClaimsDelivery,
@@ -7761,7 +7240,7 @@ class ProcedureExecutor:
 
     def _terminal_egress_request(
         self,
-        node: CaptureEgressNode | InboxEgressNode | ClaimsNode,
+        node: InboxEgressNode | ClaimsNode,
         *,
         admission: ProcedureRunAdmission,
         rung: EffectiveRungV1,
@@ -7786,12 +7265,6 @@ class ProcedureExecutor:
         restated what is already live keeps its v1 request: nothing is proposed.
         """
 
-        bound_pin: ArtifactPin | None = None
-        if isinstance(node, CaptureEgressNode):
-            bound_pin = self._pin(
-                node.capture_contract,
-                label=f"emit_capture {node.node_id!r} CaptureContract",
-            )
         # The authority asked for: a capped settle asks for propose's alone.
         required_rung = 2 if capped_by is not None else TERMINAL_REQUIRED_RUNGS[node.kind]
         request = TerminalEgressRequestV1(
@@ -7807,7 +7280,7 @@ class ProcedureExecutor:
             limiting_term=rung.limiting_term,
             granted_operation=RUNG_REQUIRED_OPERATIONS[required_rung],
             capped_by=capped_by,
-            bound_artifact_pin=bound_pin,
+            bound_artifact_pin=None,
             inbox_dedupe_key=node.dedupe_key if isinstance(node, InboxEgressNode) else (),
             actor_context=admission.actor_context,
             items=tuple(
@@ -7848,17 +7321,6 @@ class ProcedureExecutor:
         # An overridden Line run's authority basis is its override (D-R39), as a
         # direct run's is its ephemeral spec (C4): propose, never settle.
         ephemeral_authority = self.ephemeral_spec_digest or admission.parameter_override_digest
-        if v2_capable and isinstance(node, CaptureEgressNode):
-            return (
-                build_terminal_egress_request_v2(
-                    request,
-                    admission=admission,
-                    procedure_mandate_digest=None,
-                    calibration_reading_digests=(),
-                    target_paths=(),
-                ),
-                None,
-            )
         if (
             v2_capable
             and isinstance(node, ClaimsNode)
@@ -7905,7 +7367,7 @@ class ProcedureExecutor:
 
     def _record_terminal_items(
         self,
-        node: CaptureEgressNode | InboxEgressNode | ClaimsNode,
+        node: InboxEgressNode | ClaimsNode,
         *,
         admission: ProcedureRunAdmission,
         state: _RunState,
@@ -7928,8 +7390,6 @@ class ProcedureExecutor:
             values, item_tokens = state.claims_items[node.node_id]
         elif isinstance(node, InboxEgressNode):
             values, item_tokens = self._inbox_items(node, state=state)
-        elif isinstance(node, CaptureEgressNode):
-            values, item_tokens = _terminal_items(_terminal_item_templates(node), state=state)
         else:
             raise ExecutionError("Claims must be expanded by the claims executor")
         # Check the selected rows before inbox clipping, dependency journaling,
@@ -8768,209 +8228,6 @@ class ProcedureExecutor:
             whole=_base_tokens(node, state, node.input, self.references)
         )
 
-    def _run_repeat(
-        self,
-        node: RepeatNode,
-        *,
-        admission: ProcedureRunAdmission,
-        state: _RunState,
-        records: list[StoredProcedureJournalRecordV1],
-        started_ns: int,
-    ) -> None:
-        attempts: list[CanonicalValue] = []
-        # Repeat is the AND over the attempts used: every body output of every
-        # attempt, each its own completeness AND that of what it read.
-        attempts_complete = True
-        # Each attempt's body outputs carry the completeness law locally: what
-        # each holds incomplete, and the invalid fields its rows view drops.
-        attempt_trackers: list[Completeness] = []
-        for attempt in range(1, node.max_attempts + 1):
-            local_outputs: dict[str, CanonicalValue] = {}
-            local_provenance: dict[str, AliasProvenanceV1] = {}
-            local = Completeness()
-            attempt_trackers.append(local)
-            for body in node.body:
-                own_complete = self._run_repeat_body(
-                    body,
-                    repeat_node_id=node.node_id,
-                    admission=admission,
-                    state=state,
-                    local_outputs=local_outputs,
-                    local_provenance=local_provenance,
-                    records=records,
-                )
-                records_kept = body.operation == "transform"
-                body_complete = own_complete and all(
-                    (
-                        local
-                        if alias in local_outputs and alias != body.as_
-                        else state.completeness
-                    ).reads_complete(((alias, path),), records_kept=records_kept)
-                    for alias, path in _referenced_reads(body.spec)
-                )
-                local.mark(body.as_, body_complete)
-                if records_kept:
-                    local.drop(body.as_, dropped_rows(local_outputs[body.as_]))
-                if not body_complete:
-                    attempts_complete = False
-                self._check_budget(
-                    admission,
-                    state,
-                    started_ns=started_ns,
-                    node_id=body.node_id,
-                )
-            try:
-                verdict, trace = _evaluate_predicate(
-                    node.until,
-                    input_payload=state.input_payload,
-                    outputs=local_outputs,
-                    parameters=state.parameters,
-                )
-            except ExecutionError as exc:
-                raise _RunRefusal(
-                    "runtime_reference_unresolved",
-                    "A repeat-until runtime reference did not resolve.",
-                    node_id=node.node_id,
-                ) from exc
-            attempt_value = normalize_canonical(
-                {"attempt": attempt, "outputs": local_outputs, "until": verdict}
-            )
-            attempts.append(attempt_value)
-            self._append_event(
-                admission,
-                records,
-                "branch_evaluated",
-                {
-                    "node_id": node.node_id,
-                    "repeat_attempt": attempt,
-                    "verdict": verdict,
-                    "operands": trace,
-                    "body_lineage": {
-                        alias: _alias_provenance_payload(provenance)
-                        for alias, provenance in sorted(local_provenance.items())
-                    },
-                },
-            )
-            if verdict:
-                used = attempt
-                record_summary(
-                    state.node_summaries, node.node_id, lambda: RepeatRunSummary(attempts=used)
-                )
-                state.outputs[node.as_] = normalize_canonical(
-                    {"attempts": attempts, "final": local_outputs}
-                )
-                state.completeness.mark(node.as_, attempts_complete)
-                if not attempts_complete:
-                    state.completeness.note(
-                        node.node_id, "upstream_incomplete", (body.as_ for body in node.body)
-                    )
-                # The repeat's value keeps each body output's lossy rows view,
-                # under the attempt it came from and, for the last, ``final``.
-                for index, tracker in enumerate(attempt_trackers):
-                    for body_alias, views in tracker.dropped.items():
-                        for at, rows in views.items():
-                            places: list[tuple[str, ...]] = [
-                                ("attempts", str(index), "outputs", body_alias)
-                            ]
-                            if index == len(attempt_trackers) - 1:
-                                places.append(("final", body_alias))
-                            for place in places:
-                                state.completeness.drop(node.as_, rows, at=(*place, *at))
-                repeated_tokens = frozenset(
-                    token for provenance in local_provenance.values() for token in provenance.whole
-                )
-                state.provenance[node.as_] = AliasProvenanceV1(
-                    whole=_base_tokens(
-                        node, state, tuple(body.spec for body in node.body), self.references
-                    )
-                    | repeated_tokens
-                )
-                return
-        raise _RunRefusal(
-            "repeat_exhausted",
-            "Procedure repeat exhausted its declared attempt bound.",
-            node_id=node.node_id,
-        )
-
-    def _run_repeat_body(
-        self,
-        body: RepeatBodyNode,
-        *,
-        repeat_node_id: str,
-        admission: ProcedureRunAdmission,
-        state: _RunState,
-        local_outputs: dict[str, CanonicalValue],
-        local_provenance: dict[str, AliasProvenanceV1],
-        records: list[StoredProcedureJournalRecordV1],
-    ) -> bool:
-        """Run one repeat body operation; return whether its own output is complete.
-
-        A transform body is a closed transform over the run's and this
-        attempt's outputs (an ``unknown`` predicate makes it incomplete); a call
-        body's completeness is decided by what it reads and its operation.
-        """
-
-        combined = {**state.outputs, **local_outputs}
-        local_state = _RunState(
-            outputs=combined,
-            input_payload=state.input_payload,
-            parameters=state.parameters,
-            provenance={**state.provenance, **local_provenance},
-            facts=state.facts,
-            outcomes=state.outcomes,
-            control=state.control,
-            provider_calls=state.provider_calls,
-            capture_bytes=state.capture_bytes,
-            # One set: a repeat body's consumption is the run's.
-            consumed_captures=state.consumed_captures,
-            # One set: a repeat body's fetched evidence is the run's (D-R37 f1).
-            fetched_captures=state.fetched_captures,
-        )
-        if body.operation == "transform":
-            if body.transform_kind is None or not isinstance(body.spec, BaseModel):
-                raise ExecutionError("a repeat transform body carries a closed transform spec")
-            value, complete = self._apply_closed(
-                body.node_id,
-                body.transform_kind,
-                body.spec,
-                outputs=combined,
-                state=state,
-            )
-            local_outputs[body.as_] = value
-            local_provenance[body.as_] = AliasProvenanceV1(
-                whole=_base_tokens(body, local_state, body.spec, self.references)
-            )
-            return complete
-        spec = _resolve_node_template(
-            body.spec,
-            node_id=body.node_id,
-            input_payload=state.input_payload,
-            parameters=state.parameters,
-            outputs=combined,
-        )
-        if body.operation == "call":
-            with line_run_phase("provider"):
-                local_outputs[body.as_], _receipt, _receipt_digest = self._invoke_provider_v4(
-                    node_id=body.node_id,
-                    slot=body.slot,
-                    repeat_node_id=repeat_node_id,
-                    effect_policy=body.effect_policy,
-                    payload=spec,
-                    contract_out=None,
-                    admission=admission,
-                    state=state,
-                    records=records,
-                )
-            local_provenance[body.as_] = AliasProvenanceV1(
-                whole=_base_tokens(body, local_state, body.spec, self.references)
-            )
-            return not (
-                self.plan is not None
-                and body.slot is not None
-                and self.plan.definition.slots[body.slot].may_truncate
-            )
-        raise ExecutionError(f"unsupported repeat operation {body.operation!r}")
-
     def _consumed(self, state: _RunState) -> dict[str, object]:
         """The run's consumed Captures so far, versioned: an empty set is proven empty.
 
@@ -9273,23 +8530,6 @@ def _node_policy_tokens(node: object, resolved: Mapping[str, str]) -> frozenset[
     )
 
 
-def _record_inputs(spec: object) -> tuple[object, ...]:
-    """A closed transform's record inputs, as authored references.
-
-    A ``derive`` reads named values, not records: it has none.
-    """
-
-    if getattr(spec, "tag", None) == "cruxible-transform-derive-spec-v1":
-        return ()
-    for name in ("input", "inputs"):
-        found = getattr(spec, name, None)
-        if found is not None:
-            return tuple(found) if name == "inputs" else (found,)
-    return tuple(
-        found for name in ("left", "right") if (found := getattr(spec, name, None)) is not None
-    )
-
-
 def _referenced_aliases(value: object) -> frozenset[str]:
     """Return every step alias a declared template actually reads."""
 
@@ -9350,31 +8590,6 @@ def _node_reads(node: object) -> tuple[Read, ...]:
     for _field, template in reference_templates(node):  # type: ignore[arg-type]
         reads.update(dict.fromkeys(_referenced_reads(template)))
     return tuple(reads)
-
-
-def _predicate_reads(predicate: Predicate) -> tuple[Read, ...]:
-    """The reads a run predicate's step references make; a count reads no field."""
-
-    found: list[Read] = []
-    pending: list[Predicate] = [predicate]
-    while pending:
-        item = pending.pop()
-        if isinstance(item, AllOf | AnyOf):
-            pending.extend(item.of)
-            continue
-        if isinstance(item, Not):
-            pending.append(item.of)
-            continue
-        if isinstance(item, Presence):
-            operands: tuple[object, ...] = (item.of,)
-        else:
-            operands = (item.left, item.right)
-        for operand in operands:
-            if isinstance(operand, CountOperand) and operand.count.step is not None:
-                found.append((operand.count.step, None))
-            elif isinstance(operand, Ref) and operand.step is not None:
-                found.append((operand.step, tuple(operand.path)))
-    return tuple(found)
 
 
 def _template_alias(value: object) -> str | None:
@@ -9781,10 +8996,6 @@ def _inbox_cap(node: InboxEgressNode) -> tuple[int, Literal["declared", "default
     return INBOX_RUN_ITEM_CAP_DEFAULT, "default"
 
 
-def _terminal_item_templates(node: CaptureEgressNode) -> object:
-    return node.input
-
-
 _CAPTURE_SLOTS = frozenset({"produced_capture", "admitted_capture"})
 
 
@@ -9823,7 +9034,7 @@ def _fan_out_list(
         )
     values = [normalize_canonical(item) for item in resolved]
     # A Query read's rows also offer each row's Subject and bindings (query_rows).
-    offered = query_row_items(template, state.outputs, values, getattr(state, "row_inputs", None))
+    offered = query_row_items(template, state.outputs, values)
     if offered is not None:
         values = cast(list[CanonicalValue], offered)
     alias = _template_alias(template)
@@ -10121,49 +9332,6 @@ def _check_inbox_bytes(values: list[CanonicalValue], *, state: _RunState, node_i
     return total
 
 
-def _terminal_items(
-    declared: object,
-    *,
-    state: _RunState,
-) -> tuple[list[CanonicalValue], tuple[frozenset[DependencyToken], ...]]:
-    """Fan one terminal node out into deterministic children with exact provenance."""
-
-    resolved = _resolve_template(
-        declared,
-        input_payload=state.input_payload,
-        parameters=state.parameters,
-        outputs=state.outputs,
-    )
-    if isinstance(declared, list | tuple):
-        values = list(resolved) if isinstance(resolved, list) else [resolved]
-        tokens = tuple(
-            state.alias_tokens(_referenced_aliases(member)) for member in declared[: len(values)]
-        )
-        return values, tokens + tuple(frozenset() for _ in range(len(values) - len(tokens)))
-    if isinstance(declared, dict) and "items" in declared:
-        template = declared["items"]
-        shared = state.alias_tokens(
-            _referenced_aliases({key: item for key, item in declared.items() if key != "items"})
-        )
-    else:
-        template = declared
-        shared = frozenset()
-    source = resolved.get("items") if isinstance(resolved, dict) else resolved
-    nested = source.get("items") if isinstance(source, dict) else None
-    if isinstance(source, list):
-        values = [normalize_canonical(item) for item in source]
-    elif isinstance(nested, list):
-        values = [normalize_canonical(item) for item in nested]
-    else:
-        return [resolved], (state.alias_tokens(_referenced_aliases(declared)),)
-    if _template_alias(template) is None:
-        fallback = shared | state.alias_tokens(_referenced_aliases(template))
-        return values, tuple(fallback for _ in values)
-    return values, tuple(
-        shared | _item_closure(state, template, index) for index in range(len(values))
-    )
-
-
 def _decision_digest(run_id: str, decision: AcquisitionInputDecision) -> str:
     return typed_digest(
         Sha256Value,
@@ -10439,133 +9607,6 @@ def _check_return_budget(
             observed=size,
             node_id=node_id,
         )
-
-
-_NOT_RESOLVED = object()
-
-
-def _ref_value(
-    ref: Ref,
-    *,
-    input_payload: CanonicalValue,
-    outputs: dict[str, CanonicalValue],
-    parameters: CanonicalValue,
-) -> object:
-    """The run value a reference names, or ``_NOT_RESOLVED`` when it names none."""
-
-    if ref.root == "input":
-        current: object = input_payload
-    elif ref.root == "param":
-        current = parameters if isinstance(parameters, dict) else {}
-    elif ref.root == "step":
-        if ref.step not in outputs:
-            return _NOT_RESOLVED
-        current = outputs[str(ref.step)]
-    else:
-        return _NOT_RESOLVED
-    for member in ref.path:
-        if isinstance(current, dict) and member in current:
-            current = current[member]
-        elif isinstance(current, list) and member.isdigit() and int(member) < len(current):
-            current = current[int(member)]
-        else:
-            return _NOT_RESOLVED
-    return current
-
-
-def _operand_value(
-    operand: object,
-    *,
-    input_payload: CanonicalValue,
-    outputs: dict[str, CanonicalValue],
-    parameters: CanonicalValue,
-) -> CanonicalValue:
-    if isinstance(operand, LiteralOperand):
-        return normalize_canonical(operand.literal)
-    ref = operand.count if isinstance(operand, CountOperand) else operand
-    assert isinstance(ref, Ref)
-    value = _ref_value(ref, input_payload=input_payload, outputs=outputs, parameters=parameters)
-    if value is _NOT_RESOLVED:
-        raise ExecutionError(f"guard operand {ref.render()!r} is absent")
-    if isinstance(operand, CountOperand):
-        return _item_count(normalize_canonical(value))
-    return normalize_canonical(value)
-
-
-def _compare(left: CanonicalValue, operator: str, right: CanonicalValue) -> bool:
-    if operator == "eq":
-        return left == right
-    if operator == "ne":
-        return left != right
-    if isinstance(left, bool) or isinstance(right, bool):
-        raise ExecutionError("ordered guard operands cannot be booleans")
-    if isinstance(left, int) and isinstance(right, int):
-        comparable_left: int | str = left
-        comparable_right: int | str = right
-    elif isinstance(left, str) and isinstance(right, str):
-        comparable_left = left
-        comparable_right = right
-    else:
-        raise ExecutionError("ordered guard operands must share an int or string type")
-    if operator == "gt":
-        return comparable_left > comparable_right  # type: ignore[operator]
-    if operator == "ge":
-        return comparable_left >= comparable_right  # type: ignore[operator]
-    if operator == "lt":
-        return comparable_left < comparable_right  # type: ignore[operator]
-    if operator == "le":
-        return comparable_left <= comparable_right  # type: ignore[operator]
-    raise ExecutionError(f"unknown guard operator {operator!r}")
-
-
-def _evaluate_predicate(
-    predicate: Predicate,
-    *,
-    input_payload: CanonicalValue,
-    outputs: dict[str, CanonicalValue],
-    parameters: CanonicalValue,
-) -> tuple[bool, CanonicalValue]:
-    """A run predicate's two-valued verdict and its operand trace.
-
-    A guard reads run values, not field results: a reference that resolves to
-    nothing refuses (``present``/``absent`` test exactly that).
-    """
-
-    values = {"input_payload": input_payload, "outputs": outputs, "parameters": parameters}
-    if isinstance(predicate, Presence):
-        found = _ref_value(predicate.of, **values) is not _NOT_RESOLVED  # type: ignore[arg-type]
-        verdict = found == (predicate.op == "present")
-        return verdict, normalize_canonical(
-            {"operator": predicate.op, "ref": predicate.of.render(), "present": found}
-        )
-    if isinstance(predicate, Not):
-        child, trace = _evaluate_predicate(predicate.of, **values)  # type: ignore[arg-type]
-        return not child, {"not": trace}
-    if isinstance(predicate, AllOf | AnyOf):
-        results = [
-            _evaluate_predicate(child, **values)  # type: ignore[arg-type]
-            for child in predicate.of
-        ]
-        verdicts = [item[0] for item in results]
-        every = isinstance(predicate, AllOf)
-        return (all(verdicts) if every else any(verdicts)), normalize_canonical(
-            {"all" if every else "any": [item[1] for item in results]}
-        )
-    left = _operand_value(predicate.left, **values)  # type: ignore[arg-type]
-    if isinstance(predicate, Membership):
-        if isinstance(predicate.right, Ref):
-            members = _operand_value(predicate.right, **values)  # type: ignore[arg-type]
-            if not isinstance(members, list):
-                raise ExecutionError("a membership guard reads a list")
-        else:
-            members = [normalize_canonical(member) for member in predicate.right]
-        inside = left in members
-        return inside == (predicate.op == "in"), normalize_canonical(
-            {"left": left, "operator": predicate.op, "right": members}
-        )
-    right = _operand_value(predicate.right, **values)  # type: ignore[arg-type]
-    verdict = _compare(left, predicate.op, right)
-    return verdict, normalize_canonical({"left": left, "operator": predicate.op, "right": right})
 
 
 __all__ = [

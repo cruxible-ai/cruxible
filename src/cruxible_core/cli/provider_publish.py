@@ -388,8 +388,11 @@ def _contract_ref_spelling(value: Any) -> str | None:
 def _layout_references(layout: Any) -> tuple[list[str], list[str]]:
     """Contract spellings and CaptureKind names reached through one CaptureKind layout."""
 
-    from cruxible_client.contracts.capture_layouts import CaptureLayout, LayoutRecordSet
-    from cruxible_client.contracts.procedures.extract import ExtractField
+    from cruxible_client.contracts.procedures.extract import (
+        CaptureLayout,
+        ExtractField,
+        LayoutRecordSet,
+    )
     from cruxible_client.contracts.shapes import ContractField, parse_type, type_refs
 
     contracts: list[str] = []

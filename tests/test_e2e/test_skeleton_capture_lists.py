@@ -526,13 +526,13 @@ def test_a_key_in_two_pages_writes_nothing_for_it(tmp_path: Path, absence: bool)
 
 
 def test_a_list_extract_narrowed_before_claims_stays_refused(tmp_path: Path) -> None:
-    """a8: list extract -> filter -> claims keeps no per-record lineage; narrow in derive."""
+    """Historical filter TransformNode before claims refuses at admission; narrow in derive."""
 
     instance = pages_world(tmp_path)
     install(instance, list_spec(narrow=True), line="test.kev-pages-narrow-line")
     state = run_pages(instance, Pages(split(catalog())), line="test.kev-pages-narrow-line")
-    assert state.status != "succeeded"
-    assert state.terminal.code == "proposal_item_evidence_ambiguous", state.terminal
+    assert state.status == "admission_refused"
+    assert state.terminal is not None and state.terminal.code == "unsupported_node", state.terminal
 
 
 @pytest.mark.parametrize("declared", ["header", "complete_when"])

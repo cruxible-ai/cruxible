@@ -114,47 +114,12 @@ def test_g11_epss_na_is_inadmissible_and_percentile_writes(tmp_path: Path) -> No
     assert receipt.field_path.endswith("/percentile")
 
 
-def test_g18_invalid_status_filter_count_derive_cannot_launder_a_negative(tmp_path: Path) -> None:
+def test_g18_invalid_status_extract_cannot_launder_a_negative(tmp_path: Path) -> None:
     base = kev_spec().model_dump(mode="python", by_alias=True)
     from tests.support.procedures import refs
 
     base["steps"] = list(base["steps"][:-1]) + refs(
         [
-            {
-                "transform": "kept",
-                "kind": "filter",
-                "spec": {
-                    "input": "$steps.entries.records",
-                    "where": {
-                        "op": "eq",
-                        "left": {"$ref": "item", "path": ["fields", "ransomware_use"]},
-                        "right": {"literal": "Known"},
-                    },
-                },
-            },
-            {
-                "transform": "count",
-                "kind": "aggregate",
-                "spec": {"input": "$steps.kept", "op": "count"},
-            },
-            {
-                "transform": "verdict",
-                "kind": "derive",
-                "spec": {
-                    "input": {"open": "$steps.count"},
-                    "cases": [
-                        {
-                            "when": {
-                                "op": "eq",
-                                "left": {"$ref": "item", "path": ["fields", "open"]},
-                                "right": {"literal": 0},
-                            },
-                            "value": "fixed",
-                        }
-                    ],
-                    "else": "affected",
-                },
-            },
             {
                 "id": "write",
                 "for_each": "$steps.entries.records",
@@ -162,8 +127,8 @@ def test_g18_invalid_status_filter_count_derive_cannot_launder_a_negative(tmp_pa
                 "claims": [
                     {
                         "type": KIND + ".closure",
-                        "value": "$steps.verdict.result",
-                        "role": "derivation",
+                        "value": "fixed",
+                        "role": "observation",
                     }
                 ],
             },
@@ -177,23 +142,12 @@ def test_g18_invalid_status_filter_count_derive_cannot_launder_a_negative(tmp_pa
     from tests.test_procedures.test_claims_terminal import claims_world
 
     document = json.loads((FIXTURES / "kev-invalid.json").read_bytes())
+    document["count"] = len(document["vulnerabilities"]) + 1
     closure = claim_type(
         KIND + ".closure",
         "enum[affected, fixed, unknown]",
         requires_complete_input=("fixed",),
         incomplete_fallback="unknown",
-    )
-    from cruxible_client.contracts.policies import ClaimEvidenceAdmissionPolicy
-
-    closure = closure.model_copy(
-        update={
-            "evidence_admission_policy": ClaimEvidenceAdmissionPolicy(
-                rules=tuple(
-                    rule.model_copy(update={"admission": "derivational"})
-                    for rule in closure.evidence_admission_policy.rules
-                )
-            )
-        }
     )
     instance, root = claims_world(
         tmp_path,
@@ -202,7 +156,7 @@ def test_g18_invalid_status_filter_count_derive_cannot_launder_a_negative(tmp_pa
         rows=KEV_ROW,
         records=pilot_records(True),
     )
-    (root / "data/kev-invalid.json").write_bytes((FIXTURES / "kev-invalid.json").read_bytes())
+    (root / "data/kev-invalid.json").write_text(json.dumps(document))
     _watched(instance)
     install(
         instance,
@@ -214,13 +168,12 @@ def test_g18_invalid_status_filter_count_derive_cannot_launder_a_negative(tmp_pa
     assert {c.statement.object.value for c in claims} == {"unknown"}
     for claim in claims:
         receipt = claim.backing.procedure_evidence.value
-        assert receipt.basis == "derived"
-        assert receipt.transform_node_ids == ("kept", "count", "verdict")
-        assert len(receipt.extractions) == 1
-        assert receipt.extractions[0].capture_digest in claim.backing.capture_digests
+        assert receipt.basis == "extracted"
+        assert receipt.transform_node_ids == ()
+        assert receipt.capture_digest in claim.backing.capture_digests
 
     assert {d.kind for d in state.terminal_egress[0].claims_diagnostics} == {"incomplete_source"}
-    assert all(d.input == "verdict" for d in state.terminal_egress[0].claims_diagnostics)
+    assert all(d.input == "entries" for d in state.terminal_egress[0].claims_diagnostics)
 
 
 def test_g20_epss_header_datetime_is_projected_to_utc_date(tmp_path: Path) -> None:

@@ -16,7 +16,6 @@ from cruxible_client.contracts.claim_evidence import (
 from cruxible_client.contracts.procedures.node_summary import (
     NODE_RUN_SUMMARY_ADAPTER,
     NODE_SUMMARY_CAPTURE_DIGESTS_MAX,
-    NODE_SUMMARY_GUARD_OPERANDS_MAX,
     NODE_SUMMARY_INT_MAX,
     NODE_SUMMARY_MAX_BYTES,
     NODE_SUMMARY_TEXT_MAX,
@@ -47,11 +46,8 @@ from cruxible_core.procedures.node_summaries import (
     claims_delivery,
     claims_summary,
     extract_summary,
-    guard_summary,
-    halt_summary,
     record_summary,
     row_count,
-    transform_summary,
 )
 from cruxible_core.service.procedures.procedure_runs import run_node
 
@@ -142,41 +138,11 @@ def test_claims_delivery_reads_the_receipt_kind() -> None:
     assert claims_delivery(object()) == "delivered"
 
 
-def test_guard_summary_keeps_numeric_and_bool_operands_only() -> None:
-    trace = {
-        "all": [
-            {"left": 3, "operator": "gt", "right": 1},
-            {"left": "secret", "operator": "eq", "right": "value"},
-            {"left": "kev", "operator": "in", "right": ["kev", "epss"]},
-            {"not": {"operator": "present", "ref": "$steps.x", "present": True}},
-            {"any": [{"left": True, "operator": "eq", "right": "yes"}]},
-        ]
-    }
-    summary = guard_summary(False, trace)
-    assert summary.branch == "else"
-    assert summary.operands == (
-        GuardOperand(operator="gt", left=3, right=1),
-        GuardOperand(operator="present", left=True),
-        GuardOperand(operator="eq", left=True),
-    )
-    assert "secret" not in summary.model_dump_json() and "kev" not in summary.model_dump_json()
-    wide = guard_summary(
-        True, {"any": [{"left": n, "operator": "eq", "right": n} for n in range(11)]}
-    )
-    assert len(wide.operands) == NODE_SUMMARY_GUARD_OPERANDS_MAX
-    assert wide.operands_truncated == 11 - NODE_SUMMARY_GUARD_OPERANDS_MAX
-
-
 def test_counts_of_records_rows_and_captures() -> None:
     assert row_count([1, 2]) == 2
     assert row_count({"records": [1], "rows": [1], "count": 1}) == 1
     assert row_count({"rows": [1, 2, 3]}) == 3
     assert row_count({"value": {}, "result": 4}) is None
-    shaped = transform_summary("join", [2, 1], {"records": [1, 2]})
-    assert (shaped.rows_in, shaped.rows_out) == (3, 2)
-    aggregated = transform_summary("aggregate", [2], {"value": {}, "result": 2})
-    assert (aggregated.rows_in, aggregated.rows_out) == (2, None)
-    assert transform_summary("derive", [], {"value": {}}).rows_in is None
     many = {f"f{n}": f"sha256:{n:064x}" for n in range(10)}
     call = call_summary(many, {**many, "other": "sha256:" + "b" * 64})
     assert call.captures == 10 and len(call.capture_digests) == NODE_SUMMARY_CAPTURE_DIGESTS_MAX
@@ -208,17 +174,8 @@ def _worst_cases() -> list[Any]:
     many = {f"f{n}": DIGEST for n in range(100)}
     return [
         extract_summary(extract),  # type: ignore[arg-type]
-        transform_summary("aggregate", [HUGE, HUGE], {"records": [1]}),
         ReadRunSummary(rows=big),
         call_summary(many, many),
-        guard_summary(
-            False,
-            {"any": [{"left": -HUGE, "operator": "not_in", "right": HUGE} for _ in range(20)]},
-        ),
-        guard_summary(
-            True,
-            {"all": [{"left": -big, "operator": "ge", "right": big} for _ in range(20)]},
-        ),
         claims_summary(
             [],
             SimpleNamespace(counts=dict.fromkeys(kinds, HUGE), same=HUGE),  # type: ignore[arg-type]
@@ -227,7 +184,6 @@ def _worst_cases() -> list[Any]:
             reobservations_refused=dict.fromkeys(get_args(ReobservationRefusalReason), HUGE),
         ),
         EgressRunSummary(kind="post_inbox", emitted=big, unposted=big),
-        halt_summary(WIDE_TEXT),
         RepeatRunSummary(attempts=big),
     ]
 
@@ -240,15 +196,11 @@ def test_every_summary_kind_is_bounded_and_round_trips(summary: Any) -> None:
 
 
 def test_oversized_source_values_are_left_out_and_marked() -> None:
-    extract, *_, guard, _, _, _, halt, _ = _worst_cases()
+    extract, *_ = _worst_cases()
     check = extract.complete_when
     assert check.count_at == WIDE_TEXT[:NODE_SUMMARY_TEXT_MAX] and check.count_at_truncated
     assert check.expected is None and check.observed is None and check.out_of_range
     assert extract.invalid_records == NODE_SUMMARY_INT_MAX
-    (first, *_) = guard.operands
-    assert first == GuardOperand(operator="not_in", out_of_range=True)
-    assert guard.operands_truncated == 20 - NODE_SUMMARY_GUARD_OPERANDS_MAX
-    assert halt.reason_truncated and len(halt.reason) == NODE_SUMMARY_TEXT_MAX
 
 
 def test_the_contract_refuses_unbounded_scalars() -> None:
@@ -388,67 +340,6 @@ def test_run_detail_prints_a_node_line_per_finished_node(capsys: Any) -> None:
     )
 
 
-@pytest.mark.parametrize("size", [5, 200])
-def test_transform_rows_are_counted_from_the_inputs_the_transform_resolved(
-    tmp_path: Any, monkeypatch: Any, size: int
-) -> None:
-    """The summary reads each input's length once: no second resolution, no record walk."""
-
-    from cruxible_core.procedures import execution
-    from tests.test_procedures.test_closed_transforms import _feed, _returned, _run, _status
-    from tests.test_procedures.test_closed_transforms import _transform as transform
-
-    resolved: list[tuple[str, object]] = []
-    counted: list[object] = []
-    summaries: list[Any] = []
-    real_resolve, real_count, real_summary = (
-        execution._resolve_node_template,
-        execution.row_count,
-        execution.transform_summary,
-    )
-
-    def resolve(reference: object, **kwargs: Any) -> object:
-        value = real_resolve(reference, **kwargs)
-        resolved.append((kwargs["node_id"], value))
-        return value
-
-    def count(value: object) -> int | None:
-        counted.append(value)
-        return real_count(value)
-
-    def summary(*args: Any) -> Any:
-        summaries.append(found := real_summary(*args))
-        return found
-
-    monkeypatch.setattr(execution, "_resolve_node_template", resolve)
-    monkeypatch.setattr(execution, "row_count", count)
-    monkeypatch.setattr(execution, "transform_summary", summary)
-    records = tuple(_status("open") for _ in range(size))
-    nodes = (
-        _feed(*records),
-        transform(
-            "kept",
-            "filter",
-            {
-                "input": "$steps.feed.rows",
-                "where": {"op": "present", "of": {"$ref": "item", "path": ["fields", "status"]}},
-            },
-        ),
-        _returned("kept"),
-    )
-    result, _sinks = _run(nodes, tmp_path)
-    assert result.status == "succeeded", result
-    (filtered,) = summaries
-    assert (filtered.rows_in, filtered.rows_out) == (size, size)
-    # The filter resolved its one input once, and the summary counted that very value.
-    kept = [value for node_id, value in resolved if node_id == "kept"]
-    assert len(kept) == 1
-    assert any(value is kept[0] for value in counted)
-    # Constant work whatever the size: the filter's and the result's one resolution
-    # each, and one length read for the summary.
-    assert len(resolved) == 2 and len(counted) == 1
-
-
 class _V1ClaimsSink:
     """A sink that is no preparer: it could only receive an unprepared v1 claims request."""
 
@@ -513,62 +404,6 @@ def test_a_negative_source_expectation_keeps_the_extract_summary() -> None:
     summary = summaries["entries"]
     assert summary.complete_when.expected == -1 and summary.complete_when.observed == 3
     assert not summary.complete_when.held and not summary.complete_when.out_of_range
-
-
-class _CountingInputs(tuple):  # type: ignore[type-arg]
-    """A transform's record inputs that count how many of them the summary looks at."""
-
-    seen = 0
-
-    def __iter__(self) -> Any:
-        for item in super().__iter__():
-            type(self).seen += 1
-            yield item
-
-
-@pytest.mark.parametrize("fan_in", [4, 64])
-def test_union_fan_in_is_matched_in_constant_time_per_input(
-    tmp_path: Any, monkeypatch: Any, fan_in: int
-) -> None:
-    from cruxible_core.procedures import execution
-    from tests.test_procedures.test_closed_transforms import _returned, _run, _status
-    from tests.test_procedures.test_closed_transforms import _transform as transform
-
-    real_inputs = execution._record_inputs
-    _CountingInputs.seen = 0
-    monkeypatch.setattr(
-        execution, "_record_inputs", lambda spec: _CountingInputs(real_inputs(spec))
-    )
-    summaries: list[Any] = []
-    real_summary = execution.transform_summary
-
-    def summary(*args: Any) -> Any:
-        summaries.append(found := real_summary(*args))
-        return found
-
-    monkeypatch.setattr(execution, "transform_summary", summary)
-    from cruxible_client.contracts.procedures.models import ProjectNode
-
-    # Distinct authored inputs: one feed per input, so no two references are one object.
-    feeds = tuple(
-        ProjectNode(
-            node_id=f"feed{n}",
-            literal={"rows": {"records": [_status("open"), _status("closed")], "complete": True}},
-            as_=f"feed{n}",
-        )
-        for n in range(fan_in)
-    )
-    nodes = (
-        *feeds,
-        transform("merged", "union", {"inputs": [f"$steps.feed{n}.rows" for n in range(fan_in)]}),
-        _returned("merged"),
-    )
-    result, _sinks = _run(nodes, tmp_path)
-    assert result.status == "succeeded", result
-    (merged,) = summaries
-    assert (merged.rows_in, merged.rows_out) == (2 * fan_in, 2 * fan_in)
-    # Each input is looked at once (to build the identity set), not once per resolution.
-    assert _CountingInputs.seen == fan_in
 
 
 def test_run_counts_deduplicated_routed_holds_do_not_require_attention() -> None:

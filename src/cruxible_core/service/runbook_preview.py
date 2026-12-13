@@ -184,7 +184,7 @@ def _reads(reader: DefinitionReader, definition: Any) -> tuple[RunbookPreviewRea
     late = late_state_taps(definition)
     reads = []
     for node in definition.nodes:
-        if not isinstance(node, ReadNode):
+        if not isinstance(node, ReadNode) or node.reads_source:
             continue
         query_name: str | None = None
         kinds: set[str] = set()
@@ -320,7 +320,12 @@ def _inputs(
     line: LineSpec,
     workspace_reader: WorkspaceFileReader | None,
 ) -> tuple[RunbookPreviewInput, ...]:
-    declared = declared_inputs(definition, line, capabilities=lambda ref: _capability(reader, ref))
+    declared = declared_inputs(
+        definition,
+        line,
+        capabilities=lambda ref: _capability(reader, ref),
+        sources=lambda source_id: reader.source(f"Source:{source_id}"),
+    )
     if not declared:
         return ()
     contract: Contract | None = None
