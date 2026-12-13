@@ -50,6 +50,9 @@ from cruxible_client.contracts.claim_evidence import (
     ClaimsDiagnostic,
     FindingKind,
 )
+from cruxible_client.contracts.claim_evidence_attachments import (
+    mandate_namespace_target_paths,
+)
 from cruxible_client.contracts.errors import FormatError, ProjectionIntegrityError
 from cruxible_client.contracts.procedure_mandates import (
     ProcedureMandate,
@@ -1132,6 +1135,8 @@ def require_procedure_mandate(
     *,
     admission: ProcedureRunAdmission,
     accepted_mandates: Mapping[str, ProcedureMandateAny],
+    current_tree: Mapping[str, bytes] | None = None,
+    candidate_tree: Mapping[str, bytes] | None = None,
     delegation: ProcedureDelegation | None = None,
 ) -> ProcedureMandateAny | None:
     """Resolve and evaluate authority before any effectful adapter is invoked.
@@ -1210,13 +1215,22 @@ def require_procedure_mandate(
             repair_kind="create_mandate",
             repair=PROCEDURE_MANDATE_REPAIR,
         )
+    namespace_targets = (
+        mandate_namespace_target_paths(
+            scope=request.target_paths,
+            current_tree=current_tree,
+            candidate_tree=candidate_tree,
+        )
+        if current_tree is not None and candidate_tree is not None
+        else request.target_paths
+    )
     evaluation = evaluate_procedure_mandate(
         mandate,
         ProcedureMandateInvocation(
             line_identity=line_identity,
             line_artifact_digest=line_digest,
             requested_rung=request.required_rung,  # type: ignore[arg-type]
-            target_paths=request.target_paths,
+            target_paths=namespace_targets,
             evaluation_time=request.prepared_at,
             accepted_mandate_digest=digest,
         ),
@@ -1237,6 +1251,8 @@ def require_procedure_mandate_at_head(
     *,
     admission: ProcedureRunAdmission,
     projection: ProjectionHandle,
+    current_tree: Mapping[str, bytes] | None = None,
+    candidate_tree: Mapping[str, bytes] | None = None,
     delegation: ProcedureDelegation | None = None,
 ) -> ProcedureMandateAny | None:
     """Re-establish the bound mandate against the accepted tree an effect is about to touch.
@@ -1281,7 +1297,12 @@ def require_procedure_mandate_at_head(
             repair=PROCEDURE_MANDATE_REPAIR,
         )
     return require_procedure_mandate(
-        request, admission=admission, accepted_mandates=mandates, delegation=delegation
+        request,
+        admission=admission,
+        accepted_mandates=mandates,
+        current_tree=current_tree,
+        candidate_tree=candidate_tree,
+        delegation=delegation,
     )
 
 

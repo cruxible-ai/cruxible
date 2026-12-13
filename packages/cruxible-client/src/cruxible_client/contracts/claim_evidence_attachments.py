@@ -14,7 +14,7 @@ revising those artifacts never incurs O(attachments) closure work.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -47,7 +47,13 @@ from cruxible_client.contracts.captures import (
     producer_version_admitted,
     verify_capture,
 )
-from cruxible_client.contracts.claim_types import AcceptedClaimType
+from cruxible_client.contracts.claim_types import (
+    AcceptedClaimType,
+    claim_type_digest,
+    claim_type_path,
+    effective_revision_evidence,
+    parse_claim_type,
+)
 from cruxible_client.contracts.claim_verdicts import (
     CaptureVerdictEvidence,
     claim_adjudication_rule,
@@ -69,21 +75,25 @@ from cruxible_client.contracts.claims import (
     _required_pin,
     _stored_capture_envelope,
     capture_citation_eligible,
+    claim_artifact_digest,
     claim_citation_id,
     claim_path,
+    claim_replaces_attachments,
     claim_statement_address,
     evaluate_capture_evidence_admissions,
+    parse_claim,
     projection_window_cited,
 )
 from cruxible_client.contracts.content_memo import ParseMemo, seal, sealed_memo
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
-from cruxible_client.contracts.errors import FormatError
+from cruxible_client.contracts.errors import CruxibleError, FormatError
 from cruxible_client.contracts.governance import ActivationPolicy, PermissionTier
 from cruxible_client.contracts.providers import ProviderAny, provider_digest
 from cruxible_client.contracts.semantic import SemanticAddress
 from cruxible_client.contracts.source_references import EvidenceCommitment
 from cruxible_client.contracts.subjects import AcceptedSubject
 
+CLAIM_EVIDENCE_PREFIX = "claim-evidence/"
 CLAIM_EVIDENCE_ID_PATTERN = r"^CEV-[0-9a-f]{32}$"
 CLAIM_EVIDENCE_ID_RE = re.compile(CLAIM_EVIDENCE_ID_PATTERN)
 CLAIM_EVIDENCE_PATH_RE = re.compile(r"^claim-evidence/[0-9a-f]{2}/CEV-[0-9a-f]{32}\.json$")
@@ -982,20 +992,312 @@ def evaluate_claim_evidence_law(
     )
 
 
+@dataclass(frozen=True)
+class RequiredAttachmentRetirementProof:
+    """Compiler proof whether retiring one ClaimEvidenceAttachment is required by a Claim revision.
+
+    A mandate authorizing a Claim revision extends ONLY to retirements of that
+    Claim's own ``ClaimEvidenceAttachment``s that Core independently proves are
+    strictly required by that exact Claim revision under the owning ClaimType's
+    revision policy (``claim_replaces_attachments``).
+    """
+
+    required: bool
+    owner_claim_path: str | None = None
+    reason: str | None = None
+
+
+def prove_required_attachment_retirement(
+    attachment_path: str,
+    *,
+    scope: Collection[str],
+    current_tree: Mapping[str, bytes],
+    candidate_tree: Mapping[str, bytes],
+) -> RequiredAttachmentRetirementProof:
+    """Independently prove against accepted state whether retiring ``attachment_path`` is required.
+
+    Checks against ``current_tree`` (accepted parent) and ``candidate_tree``:
+    1. ``attachment_path`` is an existing live ``ClaimEvidenceAttachment`` retired
+       with its exact accepted predecessor digest and unchanged payload/backing/pins.
+    2. Its owning Claim is revised in this same ``scope`` (live -> live) with its
+       exact accepted predecessor digest and unchanged slot (subject, claim_type,
+       predicate, qualifier).
+    3. The owning ClaimType at accepted state pins the same digest and
+       ``claim_replaces_attachments`` proves attachment retirement is strictly
+       required (not optional under ``accumulate``, not a same-statement rebind,
+       not standalone, not another Claim's attachment).
+    """
+
+    if not CLAIM_EVIDENCE_PATH_RE.fullmatch(attachment_path):
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            reason=f"{attachment_path!r} is not a canonical ClaimEvidenceAttachment path.",
+        )
+    prev_raw = current_tree.get(attachment_path)
+    if prev_raw is None:
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            reason=(
+                f"ClaimEvidenceAttachment {attachment_path!r} is new; a Claim revision "
+                "mandate covers only required retirements of existing live attachments."
+            ),
+        )
+    cand_raw = candidate_tree.get(attachment_path)
+    if cand_raw is None:
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            reason=f"ClaimEvidenceAttachment {attachment_path!r} is deleted rather than retired.",
+        )
+    try:
+        prev_att = parse_claim_evidence(prev_raw, path=attachment_path)
+    except ClaimFormatError:
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            reason=f"Accepted ClaimEvidenceAttachment {attachment_path!r} is not parseable.",
+        )
+    try:
+        cand_att = parse_claim_evidence(cand_raw, path=attachment_path)
+    except ClaimFormatError:
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            reason=f"Candidate ClaimEvidenceAttachment {attachment_path!r} is not parseable.",
+        )
+    if prev_att.lifecycle.state != "live":
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            reason=(
+                f"ClaimEvidenceAttachment {attachment_path!r} is not live at the accepted parent."
+            ),
+        )
+    if cand_att.lifecycle.state != "retired":
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            reason=(
+                f"ClaimEvidenceAttachment {attachment_path!r} is not retired "
+                f"(candidate state is {cand_att.lifecycle.state!r})."
+            ),
+        )
+    if cand_att.lifecycle.predecessor_digest != claim_evidence_digest(prev_att).tagged:
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            reason=(
+                f"ClaimEvidenceAttachment {attachment_path!r} retirement does not pin "
+                "its exact accepted predecessor digest."
+            ),
+        )
+    if (
+        cand_att.identity != prev_att.identity
+        or cand_att.claim != prev_att.claim
+        or cand_att.claim_artifact_digest != prev_att.claim_artifact_digest
+        or cand_att.claim_statement_digest != prev_att.claim_statement_digest
+        or cand_att.backing != prev_att.backing
+        or cand_att.pins != prev_att.pins
+    ):
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            reason=(
+                f"ClaimEvidenceAttachment {attachment_path!r} retirement mutates fields "
+                "other than lifecycle state."
+            ),
+        )
+
+    owner_path = claim_path(prev_att.claim.name)
+    if owner_path not in scope:
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            owner_claim_path=owner_path,
+            reason=(
+                f"ClaimEvidenceAttachment {attachment_path!r} belongs to "
+                f"{prev_att.claim.qualified} ({owner_path!r}), which is not revised "
+                "in this change set."
+            ),
+        )
+    prev_claim_raw = current_tree.get(owner_path)
+    cand_claim_raw = candidate_tree.get(owner_path)
+    if prev_claim_raw is None or cand_claim_raw is None:
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            owner_claim_path=owner_path,
+            reason=(
+                f"Owning Claim {owner_path!r} for ClaimEvidenceAttachment "
+                f"{attachment_path!r} is not an existing revised Claim."
+            ),
+        )
+    if prev_claim_raw == cand_claim_raw:
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            owner_claim_path=owner_path,
+            reason=(
+                f"Owning Claim {owner_path!r} for ClaimEvidenceAttachment "
+                f"{attachment_path!r} is unchanged in this change set."
+            ),
+        )
+    try:
+        prev_claim = parse_claim(prev_claim_raw, path=owner_path)
+        cand_claim = parse_claim(cand_claim_raw, path=owner_path)
+    except ClaimFormatError:
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            owner_claim_path=owner_path,
+            reason=(
+                f"Owning Claim {owner_path!r} for ClaimEvidenceAttachment "
+                f"{attachment_path!r} is not a parseable Claim."
+            ),
+        )
+    if prev_claim.identity != prev_att.claim or cand_claim.identity != prev_att.claim:
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            owner_claim_path=owner_path,
+            reason=(
+                f"ClaimEvidenceAttachment {attachment_path!r} owner {prev_att.claim.qualified} "
+                f"does not match Claim {owner_path!r}."
+            ),
+        )
+    if prev_claim.lifecycle.state != "live" or cand_claim.lifecycle.state != "live":
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            owner_claim_path=owner_path,
+            reason=(
+                f"ClaimEvidenceAttachment {attachment_path!r} retirement is not required "
+                f"unless owning Claim {owner_path!r} is a live-to-live revision."
+            ),
+        )
+    if cand_claim.lifecycle.predecessor_digest != claim_artifact_digest(prev_claim).tagged:
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            owner_claim_path=owner_path,
+            reason=(
+                f"Owning Claim {owner_path!r} for ClaimEvidenceAttachment "
+                f"{attachment_path!r} does not pin its exact accepted predecessor digest."
+            ),
+        )
+    if (
+        cand_claim.statement.subject != prev_claim.statement.subject
+        or cand_claim.statement.claim_type != prev_claim.statement.claim_type
+        or cand_claim.statement.predicate != prev_claim.statement.predicate
+        or cand_claim.statement.qualifier != prev_claim.statement.qualifier
+    ):
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            owner_claim_path=owner_path,
+            reason=(
+                f"Owning Claim {owner_path!r} for ClaimEvidenceAttachment "
+                f"{attachment_path!r} does not match its accepted slot, subject, or predicate."
+            ),
+        )
+
+    ct_path = claim_type_path(cand_claim.statement.predicate)
+    ct_raw = current_tree.get(ct_path)
+    if ct_raw is None:
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            owner_claim_path=owner_path,
+            reason=(
+                f"Owning ClaimType {cand_claim.statement.predicate!r} for "
+                f"ClaimEvidenceAttachment {attachment_path!r} is absent at the accepted parent."
+            ),
+        )
+    try:
+        claim_type = parse_claim_type(ct_raw, path=ct_path)
+    except (CruxibleError, ValueError):
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            owner_claim_path=owner_path,
+            reason=(
+                f"Owning ClaimType {cand_claim.statement.predicate!r} for "
+                f"ClaimEvidenceAttachment {attachment_path!r} is not parseable."
+            ),
+        )
+    expected_ct_digest = claim_type_digest(claim_type).tagged
+    if (
+        claim_type.lifecycle.state != "live"
+        or claim_type.identity != cand_claim.statement.claim_type
+        or claim_type.predicate != cand_claim.statement.predicate
+        or prev_claim.statement.claim_type_digest != expected_ct_digest
+        or cand_claim.statement.claim_type_digest != expected_ct_digest
+    ):
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            owner_claim_path=owner_path,
+            reason=(
+                f"Owning ClaimType {cand_claim.statement.predicate!r} for "
+                f"ClaimEvidenceAttachment {attachment_path!r} does not match the accepted "
+                "ClaimType pinned by the revised Claim."
+            ),
+        )
+    revision_evidence = effective_revision_evidence(claim_type)
+    if not claim_replaces_attachments(
+        statement=cand_claim.statement,
+        predecessor_statement=prev_claim.statement,
+        revision_evidence=revision_evidence,
+    ):
+        return RequiredAttachmentRetirementProof(
+            required=False,
+            owner_claim_path=owner_path,
+            reason=(
+                f"ClaimEvidenceAttachment {attachment_path!r} retirement is not required "
+                f"by the revision of {owner_path!r} under ClaimType "
+                f"{claim_type.predicate} (revision_evidence={revision_evidence!r})."
+            ),
+        )
+    return RequiredAttachmentRetirementProof(
+        required=True,
+        owner_claim_path=owner_path,
+    )
+
+
+def mandate_namespace_target_paths(
+    *,
+    scope: tuple[str, ...],
+    current_tree: Mapping[str, bytes],
+    candidate_tree: Mapping[str, bytes],
+) -> tuple[str, ...]:
+    """Return paths ``evaluate_procedure_mandate`` must verify against ``mandate.namespace``.
+
+    Every path remains verbatim EXCEPT a ``claim-evidence/`` path that Core
+    independently proves is a strictly required attachment retirement of a
+    revised Claim in ``scope`` (whose own ``claims/`` path stays in the returned
+    tuple and is checked against ``mandate.namespace``). Any unproved, standalone,
+    optional, or unrelated ``claim-evidence/`` path remains verbatim so namespace
+    enforcement refuses it.
+    """
+
+    if not any(path.startswith(CLAIM_EVIDENCE_PREFIX) for path in scope):
+        return scope
+    scope_set = frozenset(scope)
+    checked: list[str] = []
+    for path in scope:
+        if path.startswith(CLAIM_EVIDENCE_PREFIX):
+            proof = prove_required_attachment_retirement(
+                path,
+                scope=scope_set,
+                current_tree=current_tree,
+                candidate_tree=candidate_tree,
+            )
+            if proof.required:
+                continue
+        checked.append(path)
+    return tuple(checked)
+
+
 __all__ = [
     "AcceptedClaimEvidence",
     "CLAIM_EVIDENCE_ID_PATTERN",
     "CLAIM_EVIDENCE_ID_RE",
     "CLAIM_EVIDENCE_PATH_RE",
+    "CLAIM_EVIDENCE_PREFIX",
     "CLAIM_EVIDENCE_PROVENANCE_ROLES",
     "ClaimEvidenceAttachment",
     "ClaimEvidenceLawEvidence",
     "ClaimEvidenceLawResult",
+    "RequiredAttachmentRetirementProof",
     "claim_evidence_digest",
     "claim_evidence_id",
     "claim_evidence_path",
     "evaluate_claim_evidence_law",
+    "mandate_namespace_target_paths",
     "parse_claim_evidence",
     "parse_claim_evidence_law_evidence",
+    "prove_required_attachment_retirement",
     "render_claim_evidence",
 ]

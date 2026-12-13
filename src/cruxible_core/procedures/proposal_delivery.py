@@ -68,6 +68,9 @@ from cruxible_client.contracts.captures import (
     parse_capture_envelope,
 )
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
+from cruxible_client.contracts.claim_evidence_attachments import (
+    mandate_namespace_target_paths,
+)
 from cruxible_client.contracts.claim_types import ClaimType, claim_type_path, parse_claim_type
 from cruxible_client.contracts.claims import (
     SubjectClaimObject,
@@ -1330,6 +1333,8 @@ def select_procedure_mandate(
     admission: ProcedureRunAdmission,
     accepted_mandates: Mapping[str, ProcedureMandateAny],
     target_paths: tuple[str, ...],
+    base_tree: Mapping[str, bytes] | None = None,
+    candidate_tree: Mapping[str, bytes] | None = None,
     delegation: ProcedureDelegation | None = None,
 ) -> str | None:
     """Bind the one live mandate that covers this request, else the closest.
@@ -1352,6 +1357,15 @@ def select_procedure_mandate(
     line_identity, line_digest = authority_line(admission, delegation)
     if line_identity is None or line_digest is None:
         return None
+    namespace_targets = (
+        mandate_namespace_target_paths(
+            scope=target_paths,
+            current_tree=base_tree,
+            candidate_tree=candidate_tree,
+        )
+        if base_tree is not None and candidate_tree is not None
+        else target_paths
+    )
     ranked: list[tuple[int, bool, str]] = []
     for digest, mandate in sorted(accepted_mandates.items(), key=lambda item: item[0]):
         evaluation = evaluate_procedure_mandate(
@@ -1360,7 +1374,7 @@ def select_procedure_mandate(
                 line_identity=line_identity,
                 line_artifact_digest=line_digest,
                 requested_rung=request.required_rung,  # type: ignore[arg-type]
-                target_paths=target_paths,
+                target_paths=namespace_targets,
                 evaluation_time=evaluation_time,
                 accepted_mandate_digest=digest,
             ),
@@ -1401,6 +1415,11 @@ def select_settle_mandate(
     """
 
     line_identity, line_digest = authority_line(admission, delegation)
+    namespace_targets = mandate_namespace_target_paths(
+        scope=target_paths,
+        current_tree=base_tree,
+        candidate_tree=candidate_tree,
+    )
     covering: list[str] = []
     partial: list[tuple[int, str, tuple[SettleScopeGap, ...]]] = []
     for digest, mandate in sorted(accepted_mandates.items(), key=lambda item: item[0]):
@@ -1414,7 +1433,7 @@ def select_settle_mandate(
                 line_identity=line_identity,
                 line_artifact_digest=line_digest,
                 requested_rung=3,
-                target_paths=target_paths,
+                target_paths=namespace_targets,
                 evaluation_time=request.prepared_at,
                 accepted_mandate_digest=digest,
             ),
@@ -1944,6 +1963,8 @@ class ProposalTerminalEgressSink:
                 admission=admission,
                 accepted_mandates=self.accepted_mandates,
                 target_paths=target_paths,
+                base_tree=self.instance.immutable_tree_at(request.accepted_coordinate.git_oid),
+                candidate_tree=lowered.proposed_tree,
                 delegation=self.delegation,
             )
         prepared = PreparedTerminalEgressV1(
@@ -2648,6 +2669,7 @@ class ProposalTerminalEgressSink:
                 candidate_tree=prepared.candidate_tree,
                 accepted_mandates=self.accepted_mandates,
                 rationale=prepared.rationale,
+                base_tree=self.instance.immutable_tree_at(request.accepted_coordinate.git_oid),
                 changed_paths=prepared.prepared.target_paths,
                 delegation=self.delegation,
                 settle_submission=submission,
