@@ -125,7 +125,6 @@ from cruxible_client.contracts.procedures.line_specs import (
     line_identity_digest,
 )
 from cruxible_client.contracts.procedures.models import (
-    CLOSED_TRANSFORM_KINDS,
     TERMINAL_REQUIRED_RUNGS,
     CallNode,
     CaptureEgressNode,
@@ -142,7 +141,6 @@ from cruxible_client.contracts.procedures.models import (
     RepeatBodyNode,
     RepeatNode,
     SelectNode,
-    TransformNode,
     authority_for_rung,
     budget_within_caps,
     caps_budget,
@@ -332,7 +330,6 @@ from cruxible_core.procedures.node_summaries import (
     halt_summary,
     record_summary,
     row_count,
-    transform_summary,
 )
 from cruxible_core.procedures.ports import (
     WORKSPACE_FILE_BUILTIN,
@@ -341,7 +338,6 @@ from cruxible_core.procedures.ports import (
     bound_operation,
 )
 from cruxible_core.procedures.query_rows import (
-    ROW_PRESERVING_TRANSFORMS,
     offered_value,
     query_row_items,
 )
@@ -391,10 +387,6 @@ from cruxible_core.procedures.terminal_payloads import (
     split_source_capture_associations,
     split_terminal_egress_payload,
     splits_terminal_egress,
-)
-from cruxible_core.procedures.transforms import (
-    TransformInputInvalid,
-    apply_closed_transform,
 )
 from cruxible_core.providers.provider_local_runtime import (
     BoundLocalProviderV1,
@@ -2959,12 +2951,6 @@ class _Halted(Exception):
         self.message = message
 
 
-class _TransformInputInvalid(ExecutionError):
-    def __init__(self, message: str, *, slot: str) -> None:
-        super().__init__(message)
-        self.slot = slot
-
-
 #: The journaled consumption record's version. A node or final record without
 #: it was written before C14 provenance and is read as unknown (fail closed).
 #: Version 1 lists the consumed Captures inline; version 2 cites them as one
@@ -3115,9 +3101,6 @@ class _RunState:
     parameters: CanonicalValue
     provenance: dict[str, AliasProvenanceV1] = dataclass_field(default_factory=dict)
     facts: dict[str, DependencyEvidenceFactsV1] = dataclass_field(default_factory=dict)
-    #: Per filter/dedupe alias: the rows it was given and each kept record's
-    #: position in them, so a Query row's offers follow it.
-    row_inputs: dict[str, tuple[object, tuple[int, ...]]] = dataclass_field(default_factory=dict)
     outcomes: dict[str, AcquisitionInputOutcomeV1] = dataclass_field(default_factory=dict)
     control: frozenset[DependencyToken] = frozenset()
     return_tokens: frozenset[DependencyToken] = frozenset()
@@ -4667,9 +4650,6 @@ class ProcedureExecutor:
                 node.node_id,
                 lambda: call_summary(node.captures, state.outputs.get(node.as_)),
             )
-            return None
-        if isinstance(node, TransformNode):
-            self._run_closed_transform(node, state=state)
             return None
         if isinstance(node, ProjectNode | SelectNode):
             if isinstance(node, SelectNode):
@@ -6426,118 +6406,19 @@ class ProcedureExecutor:
             items_path="items" if items is None else "records",
         )
 
-    def _apply_closed(
-        self,
-        node_id: str,
-        kind: str,
-        spec: object,
-        *,
-        outputs: dict[str, CanonicalValue],
-        state: _RunState,
-        rows_in: list[int | None] | None = None,
-        kept: list[int] | None = None,
-    ) -> tuple[CanonicalValue, bool]:
-        """One closed transform over ``outputs``: its value, and whether it is complete.
-
-        ``rows_in``, when given, receives the row count of each record input as
-        the transform resolved it (a length read, never a second resolution).
-        """
-
-        # Identities, so a union of many inputs checks each in constant time.
-        record_inputs = frozenset() if rows_in is None else frozenset(map(id, _record_inputs(spec)))
-
-        def resolve(reference: object) -> object:
-            resolved = _resolve_node_template(
-                reference,
-                node_id=node_id,
-                input_payload=state.input_payload,
-                parameters=state.parameters,
-                outputs=outputs,
-            )
-            if rows_in is not None and id(reference) in record_inputs:
-                rows_in.append(row_count(resolved))
-            return resolved
-
-        try:
-            return apply_closed_transform(
-                kind,
-                spec,
-                resolve,
-                parameters=state.parameters if isinstance(state.parameters, dict) else None,
-                enums=self.enum_resolver,
-                keys=self.key_rules,
-                kept=kept,
-            )
-        except TransformInputInvalid as exc:
-            raise _RunRefusal(
-                "contract_input_refused",
-                f"The {kind} transform input is invalid: {exc}",
-                node_id=node_id,
-            ) from exc
-
-    def _run_closed_transform(
-        self,
-        node: TransformNode,
-        *,
-        state: _RunState,
-    ) -> None:
-        """One closed transform over records: typed, three-valued, completeness carried."""
-
-        rows_in: list[int | None] = []
-        kept: list[int] = []
-        value, complete = self._apply_closed(
-            node.node_id,
-            node.transform_kind,
-            node.spec,
-            outputs=state.outputs,
-            state=state,
-            rows_in=rows_in,
-            kept=kept,
-        )
-        aliases = _referenced_aliases(node.spec)
-        state.outputs[node.as_] = value
-        if node.transform_kind in ROW_PRESERVING_TRANSFORMS:
-            # Which input row each kept record is, beside the value (query_rows).
-            state.row_inputs[node.as_] = (getattr(node.spec, "input", None), tuple(kept))
-        record_summary(
-            state.node_summaries,
-            node.node_id,
-            lambda: transform_summary(node.transform_kind, rows_in, value),
-        )
-        state.completeness.mark(
-            node.as_,
-            complete
-            and state.completeness.reads_complete(_referenced_reads(node.spec), records_kept=True),
-        )
-        if node.as_ in state.completeness.incomplete:
-            state.completeness.note(
-                node.node_id,
-                "unknown_predicate" if not complete else "upstream_incomplete",
-                aliases,
-            )
-        # Like an extract's, a closed transform's rows view drops invalid fields.
-        state.completeness.drop(node.as_, dropped_rows(value))
-        state.provenance[node.as_] = AliasProvenanceV1(
-            whole=_node_policy_tokens(node, self.references)
-            | state.control
-            | state.alias_tokens(aliases)
-        )
-
     def _track_completeness(self, node: object, state: _RunState) -> None:
         """Carry the completeness law past one node.
 
-        ``extract``, the closed transforms, ``invoke`` and ``repeat`` set their
-        own outputs' completeness as they run; every other node's output is the
-        AND of what it reads (a ``call``'s, acquiring or not, included).
+        ``extract``, ``invoke`` and ``repeat`` set their own outputs'
+        completeness as they run; every other node's output is the AND of what
+        it reads (a ``call``'s, acquiring or not, included).
         """
 
         tracker = state.completeness
         if isinstance(node, GuardNode):
             tracker.guard(_predicate_reads(node.predicate))
             return
-        if isinstance(node, LayoutExtractNode | InvokeNode | RepeatNode) or (
-            isinstance(node, TransformNode) and node.transform_kind in CLOSED_TRANSFORM_KINDS
-        ):
+        if isinstance(node, LayoutExtractNode | InvokeNode | RepeatNode):
             return
         if isinstance(node, SelectNode):
             reads: tuple[Read, ...] = tuple(
@@ -8933,20 +8814,7 @@ class ProcedureExecutor:
             fetched_captures=state.fetched_captures,
         )
         if body.operation == "transform":
-            if body.transform_kind is None or not isinstance(body.spec, BaseModel):
-                raise ExecutionError("a repeat transform body carries a closed transform spec")
-            value, complete = self._apply_closed(
-                body.node_id,
-                body.transform_kind,
-                body.spec,
-                outputs=combined,
-                state=state,
-            )
-            local_outputs[body.as_] = value
-            local_provenance[body.as_] = AliasProvenanceV1(
-                whole=_base_tokens(body, local_state, body.spec, self.references)
-            )
-            return complete
+            raise ExecutionError("unsupported Procedure node TransformNode")
         spec = _resolve_node_template(
             body.spec,
             node_id=body.node_id,
@@ -9276,23 +9144,6 @@ def _node_policy_tokens(node: object, resolved: Mapping[str, str]) -> frozenset[
 
     return frozenset(
         policy_token(resolved[reference.target.qualified]) for reference in iter_references(node)
-    )
-
-
-def _record_inputs(spec: object) -> tuple[object, ...]:
-    """A closed transform's record inputs, as authored references.
-
-    A ``derive`` reads named values, not records: it has none.
-    """
-
-    if getattr(spec, "tag", None) == "cruxible-transform-derive-spec-v1":
-        return ()
-    for name in ("input", "inputs"):
-        found = getattr(spec, name, None)
-        if found is not None:
-            return tuple(found) if name == "inputs" else (found,)
-    return tuple(
-        found for name in ("left", "right") if (found := getattr(spec, name, None)) is not None
     )
 
 
@@ -9829,7 +9680,7 @@ def _fan_out_list(
         )
     values = [normalize_canonical(item) for item in resolved]
     # A Query read's rows also offer each row's Subject and bindings (query_rows).
-    offered = query_row_items(template, state.outputs, values, getattr(state, "row_inputs", None))
+    offered = query_row_items(template, state.outputs, values)
     if offered is not None:
         values = cast(list[CanonicalValue], offered)
     alias = _template_alias(template)

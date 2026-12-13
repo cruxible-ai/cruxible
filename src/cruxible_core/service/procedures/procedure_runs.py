@@ -4746,6 +4746,23 @@ def _run_playbill_line_body(
         ),
         caller_rung=caller_rung,
     )
+    readiness = _readiness(accepted, coordinate=coordinate)
+    if readiness.runnable == "unsupported":
+        return _line_refusal_state(
+            accepted,
+            accepted_line,
+            coordinate=coordinate,
+            head_at_admission=head_at_admission,
+            evaluation_time=evaluation_time,
+            code="unsupported_node",
+            message="Procedure contains node kinds no run lane executes.",
+            details={
+                "runnable": readiness.runnable,
+                "unsupported_nodes": [
+                    item.model_dump(mode="json") for item in readiness.unsupported_nodes
+                ],
+            },
+        )
     if (
         expected_line_artifact_digest is not None
         and accepted_line.artifact_digest != expected_line_artifact_digest

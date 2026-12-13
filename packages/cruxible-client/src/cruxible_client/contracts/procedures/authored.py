@@ -953,14 +953,12 @@ class ProcedureSpecError(ValueError):
         super().__init__(f"{self.code} at {path}: {message}")
 
 
-#: The Procedure template (D-R37): ``read -> fetch -> derive* -> extract -> claims``,
-#: with filter/dedupe narrowing and inbox egress. Computation lives in provider
-#: code, never in Procedure syntax, so authoring refuses every other step kind
-#: for every Procedure (template-slice h1). Each closed kind names where its
-#: work goes instead. The executor keeps its handlers until they are deleted
-#: post-v1 (h3); only authoring is closed.
+#: The 4-primitive Procedure core (D-R37): ``read -> fetch -> derive* -> extract -> claims``
+#: (plus inbox egress). Computation lives in provider derive code (or ``claims.where`` /
+#: ``when``), never in Procedure syntax, so authoring refuses every other step kind
+#: for every Procedure. Each closed kind names where its work goes instead.
 CLOSED_STEP_KINDS: dict[str, str] = {
-    "guard": "a branch on run values: decide it in a derive, or narrow records with filter",
+    "guard": "a branch on run values: decide it in a derive, or filter rows in claims.where",
     "halt": "an early end: a derive returns the empty result; a claims step over none "
     "writes nothing",
     "select": "a choice between sources: a derive chooses",
@@ -971,14 +969,17 @@ CLOSED_STEP_KINDS: dict[str, str] = {
     "project": "an intermediate record: a derive computes it; the run's own value is "
     "'returns: {fields: ...}'",
     "transform.shape": "a reshaped record: a derive computes it",
+    "transform.filter": "a row filter: a derive filters records, or claims.where / when filters "
+    "on the terminal",
+    "transform.dedupe": "a deduplication: a derive deduplicates its input records",
     "transform.join": "a join: a derive joins this run's Captures and read rows",
     "transform.aggregate": "an aggregate: a derive computes it",
     "transform.union": "a union: a derive combines its inputs",
     "transform.derive": "a computed field: a provider derive (a call to a pure operation) "
     "computes it",
 }
-#: The transforms the template keeps: narrowing between extract and claims.
-OPEN_TRANSFORM_KINDS = frozenset({"filter", "dedupe"})
+#: All transform kinds are closed; narrowing belongs in a derive or ``claims.where``.
+OPEN_TRANSFORM_KINDS: frozenset[str] = frozenset()
 _CLOSED_STEP_TYPES: dict[type[BaseModel], str] = {
     GuardStep: "guard",
     HaltStep: "halt",
@@ -999,10 +1000,9 @@ def closed_step_kind(step: BaseModel) -> str | None:
 
 
 def refuse_closed_steps(spec: ProcedureSpec) -> None:
-    """Refuse the first authored step outside the Procedure template, typed (h1).
+    """Refuse the first authored step outside the 4-primitive Procedure core.
 
-    Allowed: read, call (fetch and derive), extract, claims, the filter and
-    dedupe transforms, and inbox egress.
+    Allowed: read, call (fetch and derive), extract, claims, and inbox egress.
     """
 
     for index, step in enumerate(spec.steps):
@@ -1013,9 +1013,8 @@ def refuse_closed_steps(spec: ProcedureSpec) -> None:
             "procedure_step_closed",
             f"$.steps[{index}]",
             f"The {kind.replace('.', ' ')} step is closed: a Procedure is read, call "
-            "(fetch, then derive), extract and claims, with filter/dedupe narrowing and "
-            "inbox egress. Computation lives in a provider derive, not in Procedure "
-            f"syntax; this step is {CLOSED_STEP_KINDS[kind]}.",
+            "(fetch and derive), extract, claims and inbox egress. Computation lives in "
+            f"a provider derive, not in Procedure syntax; this step is {CLOSED_STEP_KINDS[kind]}.",
             repair="Move this step's computation into a derive: a call to a pure provider "
             "operation over this run's Captures and read rows, whose output is a derived "
             "Capture that extract reads.",

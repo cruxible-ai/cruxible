@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable, Mapping
-from typing import TYPE_CHECKING, Any, cast, get_args
+from typing import TYPE_CHECKING, cast, get_args
 
 from cruxible_client.contracts.claim_evidence import CompleteWhenResult, FindingKind
 from cruxible_client.contracts.procedures.node_summary import (
@@ -31,7 +31,6 @@ from cruxible_client.contracts.procedures.node_summary import (
     HaltRunSummary,
     NodeRunSummary,
     ReobservationRefusalReason,
-    TransformRunSummary,
 )
 from cruxible_client.contracts.shapes import DuplicateArm
 from cruxible_core.procedures.claims_changes import (
@@ -125,20 +124,6 @@ def extract_summary(outcome: ExtractOutcome) -> ExtractRunSummary:
         invalid_fields=_count(sum(outcome.invalid_fields.values())),
         complete=outcome.complete,
         complete_when=None if check is None else complete_when_summary(check),
-    )
-
-
-def transform_summary(
-    transform_kind: str, rows_in: Iterable[int | None], value: object
-) -> TransformRunSummary:
-    """``rows_in`` counts each record input as the transform itself resolved it."""
-
-    counted = [count for count in rows_in if count is not None]
-    rows_out = row_count(value)
-    return TransformRunSummary(
-        transform_kind=cast(Any, transform_kind),
-        rows_in=_count(sum(counted)) if counted else None,
-        rows_out=None if rows_out is None else _count(rows_out),
     )
 
 
@@ -313,5 +298,4 @@ __all__ = [
     "halt_summary",
     "record_summary",
     "row_count",
-    "transform_summary",
 ]

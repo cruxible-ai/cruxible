@@ -28,8 +28,6 @@ from cruxible_client.contracts.shapes import SubjectType
 _STEPS = "$steps."
 _SUBJECT_PREFIX = "Subject:"
 ITEM_REFERENCE_UNRESOLVED = "cruxible.procedure.item_reference_unresolved"
-#: Closed transforms that keep the records they are given whole.
-ROW_PRESERVING_TRANSFORMS = frozenset({"filter", "dedupe"})
 
 
 def rows_alias(for_each: object) -> str | None:
@@ -89,15 +87,8 @@ def _offer(whole: Mapping[str, Any]) -> dict[str, object]:
 def row_offers(
     for_each: object,
     outputs: Mapping[str, object],
-    row_inputs: Mapping[str, tuple[object, Sequence[int]]],
 ) -> list[dict[str, object] | None] | None:
-    """Per element of ``for_each``, what its Query row offers; ``None`` when not Query rows.
-
-    ``$steps.<read>.rows`` of a Query read: each served row's. Of a filter or
-    dedupe, ``row_inputs`` names the rows it was given and the position in
-    them of each record it kept, recorded by the transform itself -- never
-    read from a record's locator, which a projected column may spell.
-    """
+    """Per element of ``for_each``, what its Query row offers; ``None`` when not Query rows."""
 
     alias = rows_alias(for_each)
     view = None if alias is None else outputs.get(alias)
@@ -109,25 +100,17 @@ def row_offers(
         if not isinstance(served, list):
             return None
         return [_offer(whole) if isinstance(whole, Mapping) else None for whole in served]
-    given = row_inputs.get(alias)
-    if given is None:
-        return None
-    source, kept = given
-    upstream = row_offers(source, outputs, row_inputs)
-    if upstream is None or any(index >= len(upstream) for index in kept):
-        return None
-    return [upstream[index] for index in kept]
+    return None
 
 
 def query_row_items(
     for_each: object,
     outputs: Mapping[str, object],
     rows: Sequence[object],
-    row_inputs: Mapping[str, tuple[object, Sequence[int]]] | None = None,
 ) -> list[object] | None:
     """``rows`` as :class:`RowItem` values with their offers; ``None`` when not Query rows."""
 
-    offers = row_offers(for_each, outputs, row_inputs or {})
+    offers = row_offers(for_each, outputs)
     if offers is None or len(offers) != len(rows):
         return None
     return [
@@ -310,35 +293,16 @@ def _offer_text(query: Any) -> str:
 
 
 def _row_source(for_each: object, producers: Mapping[object, object]) -> tuple[Any, str | None]:
-    """The Query read whose rows ``for_each`` reaches, and the step that dropped them.
+    """The Query read whose rows ``for_each`` directly names, or ``(None, None)``."""
 
-    ``$steps.<a>.rows`` of a read is its rows; of a filter or dedupe, the rows
-    it was given (followed back). Through any other transform the rows are
-    rebuilt, so the read is returned with that step's id: it does not carry a
-    row's Subject and bindings. ``(None, None)`` when no Query read is reached.
-    """
+    from cruxible_client.contracts.procedures.models import ReadNode
 
-    from cruxible_client.contracts.procedures.models import ReadNode, TransformNode
-
-    seen: set[str] = set()
-    reference = for_each
-    while (alias := rows_alias(reference)) is not None and alias not in seen:
-        seen.add(alias)
-        producer = producers.get(alias)
-        if isinstance(producer, ReadNode):
-            return (producer, None) if producer.query is not None else (None, None)
-        if not isinstance(producer, TransformNode):
-            return None, None
-        spec = producer.spec
-        if producer.transform_kind in ROW_PRESERVING_TRANSFORMS:
-            reference = getattr(spec, "input", None)
-            continue
-        inputs = getattr(spec, "inputs", None) or (getattr(spec, "input", None),)
-        for member in inputs:
-            read, _lost = _row_source(member, producers)
-            if read is not None:
-                return read, producer.node_id
+    alias = rows_alias(for_each)
+    if alias is None:
         return None, None
+    producer = producers.get(alias)
+    if isinstance(producer, ReadNode) and producer.query is not None:
+        return producer, None
     return None, None
 
 
@@ -454,7 +418,6 @@ def validate_row_references(definition: Any, lookup: Callable[[Any], Any]) -> No
 
 __all__ = [
     "ITEM_REFERENCE_UNRESOLVED",
-    "ROW_PRESERVING_TRANSFORMS",
     "ItemReferenceUnresolved",
     "RowItem",
     "offered_value",

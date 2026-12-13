@@ -116,35 +116,14 @@ def reinstall(instance, raw, name="safety-followup"):
 def test_enumerated_presence_survives_a_skipped_write(tmp_path: Path, policy, skip):
     instance, root, raw = safety_world(tmp_path, policy, subject_value=skip == "unresolved_subject")
     if skip == "within":
-        raw["steps"].insert(
-            -1,
-            {
-                "transform": "ineligible",
-                "kind": "filter",
-                "spec": {
-                    "input": "$steps.watched.rows",
-                    "where": {"op": "eq", "left": {"literal": 0}, "right": {"literal": 1}},
-                },
-            },
-        )
+        raw["steps"].insert(-1, {"project": "ineligible", "literal": {"rows": []}})
         raw["steps"][-1]["subject"]["within"] = {
             "$ref": "step",
             "step": "ineligible",
             "path": ["rows"],
         }
     elif skip == "for_each":
-        raw["steps"].insert(
-            -1,
-            {
-                "transform": "selected",
-                "kind": "filter",
-                "spec": {
-                    "input": "$steps.entries.records",
-                    "where": {"op": "eq", "left": {"literal": 0}, "right": {"literal": 1}},
-                },
-            },
-        )
-        raw["steps"][-1]["for_each"] = "$steps.selected.records"
+        raw["steps"][-1]["where"] = {"op": "eq", "left": {"literal": 0}, "right": {"literal": 1}}
     else:
         raw["steps"][-1]["claims"][0]["value"] = {"kind": KIND, "key": {"cve_id": "CVE-2099-9999"}}
     reinstall(instance, raw)
@@ -387,21 +366,7 @@ def test_mirror_and_inverse_need_no_count_declaration(tmp_path: Path, policy):
 def test_absence_obeys_within_and_counts_expected_subjects_outside_it(tmp_path: Path, policy):
     """D-R22/D-R24: one write fence; an expected Subject outside within is only counted."""
     instance, root, raw = safety_world(tmp_path, policy)
-    raw["steps"].insert(
-        -1,
-        {
-            "transform": "eligible",
-            "kind": "filter",
-            "spec": {
-                "input": "$steps.watched.rows",
-                "where": {
-                    "op": "eq",
-                    "left": {"$ref": "item", "path": ["fields", "cve_id"]},
-                    "right": {"literal": "CVE-2026-0001"},
-                },
-            },
-        },
-    )
+    raw["steps"].insert(-1, {"project": "eligible", "literal": {"rows": ["cve-2026-0001"]}})
     raw["steps"][-1]["subject"]["within"] = {"$ref": "step", "step": "eligible", "path": ["rows"]}
     reinstall(instance, raw)
     (root / "data/doc.json").write_text(json.dumps({"entries": [], "count": 0}))
@@ -434,85 +399,30 @@ def test_surface_without_a_count_declaration_keeps_existing_completeness(tmp_pat
     assert not proposed_claims(instance, result)
 
 
-def shaped_mirror(raw, *, rename=False):
-    field = "renamed" if rename else "status"
-    raw["steps"].insert(
-        -1,
-        {
-            "transform": "typed",
-            "kind": "shape",
-            "spec": {
-                "input": "$steps.entries.records",
-                "fields": {field: {"from": "$item.fields.status", "as": "int"}},
-            },
-        },
-    )
-    raw["steps"][-1]["for_each"] = "$steps.typed.records"
-    raw["steps"][-1]["claims"][0]["value"] = "$item.fields." + field
-
-
-@pytest.mark.parametrize("rename", (False, True), ids=("cast", "renamed-cast"))
-def test_covered_shape_cast_is_refused_at_authoring(tmp_path: Path, rename):
-    from cruxible_core.authoring.lowering import AuthoringLoweringError
-
-    instance, _root, raw = safety_world(tmp_path, numeric=True)
-    shaped_mirror(raw, rename=rename)
-    before = instance.accepted_coordinate()
-    with pytest.raises(AuthoringLoweringError) as caught:
-        reinstall(instance, raw)
-    assert caught.value.code == "cruxible.authoring.claims_enumeration_invalid"
-    assert "for_each" in str(caught.value)
-    assert instance.accepted_coordinate() == before
-
-
-@pytest.mark.parametrize("rename", (False, True), ids=("cast", "renamed-cast"))
-def test_covered_shape_cast_is_refused_at_runtime(tmp_path: Path, monkeypatch, rename):
+def test_historical_transform_before_claims_is_refused_at_admission(tmp_path: Path, monkeypatch):
+    """A historical Procedure with a TransformNode cannot run and never proposes absence."""
     from cruxible_core.procedures import claims_typing
 
-    instance, root, raw = safety_world(tmp_path, numeric=True)
-    shaped_mirror(raw, rename=rename)
-    # Simulate a Procedure accepted before this rail: runtime must independently
-    # refuse it, before a renamed template raises or a cast causes a retirement.
-    with monkeypatch.context() as old_acceptance:
-        old_acceptance.setattr(
-            claims_typing, "absence_enumeration", lambda _node, aliases: aliases["entries"]
-        )
-        reinstall(instance, raw)
-    before = instance.accepted_coordinate()
-    result = run(instance, root, minute=1, line="safety-followup")
-    assert result.status == "node_refused", result.terminal
-    assert result.terminal.code == "claims_enumeration_invalid"
-    assert "for_each" in result.terminal.message
-    assert not proposed_claims(instance, result)
-    assert instance.accepted_coordinate() == before
-
-
-def test_covered_filter_dedupe_chain_preserves_presence(tmp_path: Path):
     instance, root, raw = safety_world(tmp_path)
-    raw["steps"].insert(
-        -1,
-        {
-            "transform": "unique",
-            "kind": "dedupe",
-            "spec": {"input": "$steps.entries.records", "keys": ["status"]},
-        },
-    )
     raw["steps"].insert(
         -1,
         {
             "transform": "selected",
             "kind": "filter",
             "spec": {
-                "input": "$steps.unique.records",
+                "input": "$steps.entries.records",
                 "where": {"op": "eq", "left": {"literal": 0}, "right": {"literal": 1}},
             },
         },
     )
     raw["steps"][-1]["for_each"] = "$steps.selected.records"
-    reinstall(instance, raw)
+    # Simulate a historical Procedure accepted before TransformNode retirement.
+    with monkeypatch.context() as old_acceptance:
+        old_acceptance.setattr(claims_typing, "validate_claims_templates", lambda _d, _l: None)
+        reinstall(instance, raw)
     before = instance.accepted_coordinate()
     result = run(instance, root, minute=1, line="safety-followup")
-    assert result.status == "succeeded", result.terminal
+    assert result.status == "admission_refused", result.terminal
+    assert result.terminal is not None and result.terminal.code == "unsupported_node"
     assert not proposed_claims(instance, result)
-    assert not any(f.kind == "claim_not_in_source" for f in result.findings)
     assert instance.accepted_coordinate() == before

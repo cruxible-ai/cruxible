@@ -107,13 +107,18 @@ def append_absence(
     key, its identity finalized from lowering (``pend_object``); a missing X
     without ``create`` refuses that item (``value_invalid``), never the run.
     """
+    from cruxible_core.procedures.claims_units import (
+        coerce_record as _record,
+    )
+    from cruxible_core.procedures.claims_units import (
+        evaluate_record_predicate as _truth,
+    )
     from cruxible_core.procedures.execution import (
         _exact_evidence,
         _mentions_item_reference,
         _referenced_reads,
         _RunRefusal,
     )
-    from cruxible_core.procedures.transforms import _record, _truth
 
     def refuse(message: str) -> NoReturn:
         raise _RunRefusal(message.split(":", 1)[0], message, node_id=node.node_id)

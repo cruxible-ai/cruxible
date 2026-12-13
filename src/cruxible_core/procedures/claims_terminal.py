@@ -37,7 +37,6 @@ from cruxible_client.contracts.procedures.models import (
     InvokeNode,
     ReadNode,
     RepeatNode,
-    TransformNode,
 )
 from cruxible_client.contracts.shapes import (
     FieldInvalid,
@@ -125,6 +124,12 @@ def expand_claims(
     state: _RunState,
     context: ClaimsContext,
 ) -> ExpandedClaims:
+    from cruxible_core.procedures.claims_units import (
+        coerce_record as _record,
+    )
+    from cruxible_core.procedures.claims_units import (
+        evaluate_record_predicate as _truth,
+    )
     from cruxible_core.procedures.execution import (
         _budget_refusal,
         _exact_evidence,
@@ -135,7 +140,6 @@ def expand_claims(
         _resolve_template,
         _RunRefusal,
     )
-    from cruxible_core.procedures.transforms import _record, _truth
 
     def resolve(value: object, row: CanonicalValue | None = None) -> Any:
         return _resolve_template(
@@ -311,8 +315,6 @@ def expand_claims(
                 unsupported |= blocked
             if isinstance(producer, CallNode):
                 sources = {producer.node_id: producer}
-            elif isinstance(producer, TransformNode):
-                transforms[producer.node_id] = None
             found = (tuple(sources.values()), tuple(transforms), unsupported)
         source_cache[alias] = found
         return found
@@ -882,20 +884,6 @@ def expand_claims(
                         )
                         continue
                     extractors = [n for n in sources.values() if isinstance(n, LayoutExtractNode)]
-                    computed = any(
-                        isinstance(n, TransformNode)
-                        and n.node_id in transforms
-                        and n.transform_kind in {"derive", "aggregate"}
-                        for n in nodes.values()
-                    )
-                    if computed and role != "derivation":
-                        report(
-                            "extract_refused",
-                            target,
-                            field=str(mapping.value),
-                            problem="derived_role_required",
-                        )
-                        continue
 
                     if inputs and not any(
                         t.slot in {"produced_capture", "admitted_capture"} for t in own
@@ -1003,12 +991,6 @@ def expand_claims(
                                 "transform_node_ids": list(transforms),
                             }
                         )
-                    if computed and basis["basis"] == "extracted":
-                        basis = {
-                            "basis": "derived",
-                            "extractions": [basis],
-                            "transform_node_ids": list(transforms),
-                        }
                     if role == "derivation" and basis["basis"] != "derived":
                         report(
                             "extract_refused",

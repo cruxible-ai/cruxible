@@ -165,7 +165,6 @@ DIRECT_NODE_KINDS = frozenset(
     {
         "read",
         "extract",
-        "transform",
         "project",
         "guard",
         "repeat",

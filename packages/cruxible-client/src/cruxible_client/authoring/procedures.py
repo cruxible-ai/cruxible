@@ -30,16 +30,13 @@ from cruxible_client.contracts.procedures.artifacts import (
 )
 from cruxible_client.contracts.procedures.authored import (
     EXTRACT_VIEW_FIELDS,
-    OPEN_TRANSFORM_KINDS,
     CallStep,
     ClaimsExpectBySpec,
     ClaimsStep,
     ClaimsSubjectSpec,
     ClaimsTargetGroupSpec,
     ClaimTemplateSpec,
-    DedupeSpec,
     FieldType,
-    FilterSpec,
     InboxStep,
     ProcedureLimits,
     ProcedureSpec,
@@ -49,7 +46,6 @@ from cruxible_client.contracts.procedures.authored import (
     ReturnFrom,
     Step,
     Template,
-    TransformStep,
     lower_procedure_spec,
     refuse_closed_steps,
 )
@@ -437,30 +433,6 @@ class Sequence:
         )
         return self._add(step, name, EXTRACT_VIEW_FIELDS)
 
-    def transform(
-        self,
-        name: str,
-        *,
-        kind: Literal["filter", "dedupe"],
-        spec: FilterSpec | DedupeSpec,
-        id: str | None = None,
-        next: str | None = None,
-    ) -> Handle:
-        """Narrow records with a filter or dedupe; their records are typed as they flow.
-
-        The other transform kinds are closed (computation lives in a derive).
-        """
-
-        if kind not in OPEN_TRANSFORM_KINDS:
-            raise ProcedureSpecError(
-                "procedure_step_closed",
-                name,
-                f"The {kind} transform is closed: a Procedure narrows with filter and "
-                "dedupe only. Computation lives in a provider derive.",
-            )
-        step = TransformStep(transform=name, kind=kind, spec=spec, id=id, next=next)
-        return self._add(step, name, None)
-
     def inbox(
         self,
         contract: str,
@@ -836,8 +808,6 @@ def preview_procedure_spec(
 
 __all__ = [
     "CompositionDiagnostic",
-    "DedupeSpec",
-    "FilterSpec",
     "Handle",
     "ProcedureCompositionError",
     "ProcedureLimits",

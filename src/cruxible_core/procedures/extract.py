@@ -1223,13 +1223,19 @@ def _canonical_only_key(
 ) -> Mapping[str, object] | None:
     """A watched key as the record index holds keys: each ``key<K>`` part canonicalized.
 
-    A watched value that is not a key of its kind can name no record (every
-    indexed key is canonical), so it selects nothing.
+    Projects to the extract's declared key parts so Query rows carrying extra
+    columns (e.g. ``subject_id``) match directly without a reshape step. A
+    watched value missing a declared key part or not matching its kind can name
+    no record (every indexed key is canonical), so it selects nothing.
     """
 
+    if not keys_typed:
+        return dict(key)
     canonical: dict[str, object] = {}
-    for name, value in key.items():
-        field_type = keys_typed.get(name)
+    for name, field_type in keys_typed.items():
+        if name not in key:
+            return None
+        value = key[name]
         if isinstance(field_type, KeyType | KeyPartType):
             checked = check_key_value(
                 value, field_type, at="", field=name, keys=typing.keys, convert=True

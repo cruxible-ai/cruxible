@@ -24,6 +24,7 @@ from cruxible_client.contracts.authoring.inputs import (
 from cruxible_client.contracts.authoring.models import ProcedureAuthoringPayload
 from cruxible_client.contracts.procedures.authored import (
     CLOSED_STEP_KINDS,
+    OPEN_TRANSFORM_KINDS,
     EmitStep,
     GuardStep,
     HaltStep,
@@ -31,6 +32,7 @@ from cruxible_client.contracts.procedures.authored import (
     ProcedureSpec,
     ProcedureSpecError,
     ProjectStep,
+    ReadStep,
     RepeatStep,
     SelectStep,
     TransformStep,
@@ -64,7 +66,7 @@ def _closed(kind: str) -> Any:
 
 @pytest.mark.parametrize("kind", sorted(CLOSED_STEP_KINDS))
 def test_every_closed_kind_refuses_at_its_step_pointing_to_derive(kind: str) -> None:
-    open_step = TransformStep.model_construct(transform="narrow", kind="filter")
+    open_step = ReadStep.model_construct()
     spec = ProcedureSpec.model_construct(procedure="p", steps=(open_step, _closed(kind)))
 
     assert closed_step_kind(spec.steps[1]) == kind
@@ -75,21 +77,20 @@ def test_every_closed_kind_refuses_at_its_step_pointing_to_derive(kind: str) -> 
     assert "derive" in caught.value.message and "derive" in caught.value.repair
 
 
-def test_the_template_kinds_and_narrowing_transforms_stay_open() -> None:
+def test_the_template_kinds_stay_open_and_all_transforms_are_closed() -> None:
     from cruxible_client.contracts.procedures.authored import (
         CallStep,
         ClaimsStep,
         InboxStep,
         LayoutExtractStep,
-        ReadStep,
     )
 
+    assert OPEN_TRANSFORM_KINDS == frozenset()
+    assert {"transform.filter", "transform.dedupe"} <= set(CLOSED_STEP_KINDS)
     steps = (
         ReadStep.model_construct(),
         CallStep.model_construct(),
         LayoutExtractStep.model_construct(),
-        TransformStep.model_construct(transform="f", kind="filter"),
-        TransformStep.model_construct(transform="d", kind="dedupe"),
         ClaimsStep.model_construct(),
         InboxStep.model_construct(),
     )
@@ -115,16 +116,23 @@ def test_the_sdk_preview_names_the_closed_step() -> None:
 
 
 def test_the_sdk_has_no_builder_for_a_closed_step_kind() -> None:
-    """R-ON4: the closed step kinds' builder methods are cut before 0.5.0."""
+    """Every closed step kind (including transform) is cut from the Sequence builder."""
 
     import cruxible_client.authoring.procedures as builder
 
-    for method in ("project", "guard", "halt", "invoke", "select", "repeat", "emit"):
+    for method in ("project", "guard", "halt", "invoke", "select", "repeat", "emit", "transform"):
         assert not hasattr(Sequence, method), method
-    for helper in ("abort", "goto", "halt", "ShapeSpec", "JoinSpec", "DeriveSpec"):
+    for helper in (
+        "abort",
+        "goto",
+        "halt",
+        "ShapeSpec",
+        "JoinSpec",
+        "DeriveSpec",
+        "FilterSpec",
+        "DedupeSpec",
+    ):
         assert helper not in builder.__all__, helper
-    with pytest.raises(ValueError):
-        Sequence("demo").transform("shaped", kind="shape", spec={"fields": {}})  # type: ignore[arg-type]
 
 
 def test_the_service_authoring_path_refuses_below_the_input(tmp_path) -> None:
