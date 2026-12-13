@@ -22,7 +22,6 @@ from cruxible_client.advanced import (
 )
 from cruxible_client.authoring.bind import bind_working_selection_input
 from cruxible_client.authoring.examples import authoring_example
-from cruxible_client.authoring.sdk import ClaimTypeDraft
 from cruxible_client.contracts import ClaimViewRecord
 from cruxible_client.contracts.artifacts import (
     ArtifactIdentity,

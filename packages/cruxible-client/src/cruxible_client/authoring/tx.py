@@ -2189,7 +2189,7 @@ class Tx:
         findings: Any = None,
         enable: bool = False,
     ) -> Tx:
-        """Stage a ``PipelineDraft`` for registration or single-tx succession inside this tx.
+        """Stage a ``Pipeline`` for registration or single-tx succession inside this tx.
 
         Pass ``replace_mandate="old_mandate", mandate_name="new_mandate", expires=...`` (or
         call ``tx.retire_mandate("old_mandate")`` before ``tx.stage(..., mandate_name=...)``)

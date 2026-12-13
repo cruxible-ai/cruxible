@@ -2,10 +2,10 @@
 
 ``cx.pipeline(...)`` synthesizes and pins the governed Contracts, derived
 CaptureContract, pure Capability, optional refusal detail Contract, optional
-additive ClaimType evidence rules, and Procedure graph from typed ``World``
-targets (``w.<kind>.emit(...)``) and typed inputs (``cx.file_input(...)``,
-``cx.source_input(...)``, ``cx.state_input(...)``), without replacing the
-underlying ledger artifacts or the low-level ``ChangeSetDraft`` API.
+additive ClaimType evidence rules, and Procedure graph from typed ``Subject``
+targets and typed inputs (``cx.file_input(...)``, ``cx.source_input(...)``,
+``cx.state_input(...)``), staged atomically through ``with cx.tx(...) as tx:
+tx.stage(pipe, ...)``.
 """
 
 from __future__ import annotations
@@ -62,7 +62,7 @@ from cruxible_client.contracts.authoring.models import (
     AuthoringTriggerSchedule,
     MandateScopeAuthoring,
 )
-from cruxible_client.contracts.canonical import CanonicalValue, canonical_bytes
+from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.capabilities import Capability
 from cruxible_client.contracts.capture_contract_inputs import (
     CaptureContractInputRecord,
@@ -146,19 +146,12 @@ from cruxible_client.contracts.workspace_file import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
-    from cruxible_client.authoring.automation import AutomationSuccessionDraft
-    from cruxible_client.authoring.procedures import CompositionDiagnostic
     from cruxible_client.authoring.schema import Subject
-    from cruxible_client.authoring.sdk import (
-        ChangeSetDraft,
-        Cruxible,
-        DraftPreview,
-        Intent,
-    )
-    from cruxible_client.authoring.sdk_types import ClaimRole, Diagnostic
+    from cruxible_client.authoring.sdk import Cruxible
+    from cruxible_client.authoring.sdk_types import ClaimRole
     from cruxible_client.contracts.orient import OrientSubjectKind
     from cruxible_client.contracts.provider_installation import ProviderInstallResult
-    from cruxible_client.contracts.write import WriteAccept, WriteDefinitionInput
+    from cruxible_client.contracts.write import WriteDefinitionInput
 
 
 class _HasProviderInstall(Protocol):
@@ -225,7 +218,7 @@ class PipelineError(ValueError):
 
 
 class PipelineStalePreviewError(PipelineError):
-    """The accepted head advanced since ``PipelineDraft.preview()`` ran."""
+    """The accepted head advanced since ``Pipeline`` was constructed."""
 
     def __init__(
         self,
@@ -238,9 +231,9 @@ class PipelineStalePreviewError(PipelineError):
         self.previewed = previewed
         self.current = current
         super().__init__(
-            f"pipeline {pipeline!r}: accepted head moved since preview() "
-            f"(previewed at {previewed.git_oid[:12]}, current head is {current.git_oid[:12]}); "
-            "re-run preview() before prepare() or submit()"
+            f"pipeline {pipeline!r}: accepted head moved since pipeline construction "
+            f"(built at {previewed.git_oid[:12]}, current head is {current.git_oid[:12]}); "
+            "rebuild the pipeline at the current head before staging it in cx.tx(...)"
         )
 
 
@@ -546,35 +539,6 @@ class PipelinePlan:
     @property
     def capability_ref(self) -> str:
         return f"{self.capability_name}@{self.capability_version}"
-
-
-@dataclass(frozen=True)
-class PipelinePreview:
-    """Single-pass preview of a declarative pipeline (plan + local + daemon preflight)."""
-
-    plan: PipelinePlan
-    draft_preview: DraftPreview
-    coordinate: AcceptedCoordinate | None
-
-    @property
-    def ready(self) -> bool:
-        return self.draft_preview.ready
-
-    @property
-    def refused(self) -> bool:
-        return self.draft_preview.refused
-
-    @property
-    def intent(self) -> Intent:
-        return self.draft_preview.intent
-
-    @property
-    def diagnostics(self) -> tuple[Diagnostic, ...]:
-        return self.draft_preview.diagnostics
-
-    @property
-    def local_diagnostics(self) -> tuple[CompositionDiagnostic, ...]:
-        return self.draft_preview.local_diagnostics
 
 
 def _normalize_inputs(
@@ -2003,7 +1967,7 @@ def _format_expires(
     raise PipelineError(f"unsupported expires value: {type(expires).__name__}")
 
 
-def _pipeline_scope_items(pipe: PipelineDraft) -> tuple[MandateScopeAuthoring, ...]:
+def _pipeline_scope_items(pipe: Pipeline) -> tuple[MandateScopeAuthoring, ...]:
     """Compile the explicit settle Mandate scope from a pipeline's emitted ClaimTypes."""
 
     predicates = sorted({f.predicate for _rs, target in pipe.outputs for f in target.fields})
@@ -2022,7 +1986,7 @@ def _pipeline_scope_items(pipe: PipelineDraft) -> tuple[MandateScopeAuthoring, .
 
 
 def _validate_preserved_scope_covers_pipeline(
-    pipe: PipelineDraft,
+    pipe: Pipeline,
     scope_items: Sequence[MandateScopeAuthoring],
     *,
     mandate_name: str,
@@ -2400,8 +2364,8 @@ def _has_provider_definitions(synth: _SynthesizedMembers) -> bool:
     )
 
 
-class PipelineDraft:
-    """Declarative single-coordinate pipeline builder over Cruxible automation."""
+class Pipeline:
+    """Declarative single-coordinate pipeline builder staged via ``tx.stage(pipe, ...)``."""
 
     def __init__(
         self,
@@ -2469,7 +2433,6 @@ class PipelineDraft:
                 "World coordinate"
             )
         self._coordinate: AcceptedCoordinate = next(iter(coords))
-        self._last_preview: PipelinePreview | None = None
         self._cached_synth: _SynthesizedMembers | None = None
 
     @property
@@ -3862,54 +3825,8 @@ class PipelineDraft:
 
         return self._synthesize().plan
 
-    def _provider_definitions(
-        self,
-        rationale: str | None = None,
-        *,
-        synth: _SynthesizedMembers | None = None,
-    ) -> ChangeSetDraft:
-        """Stage only additive shapes and the Capability needed to publish a reducer."""
-
-        resolved = synth if synth is not None else self._synthesize()
-        draft = self._pinned_reader().change_set(rationale=rationale or self.rationale)
-        for c_name, c_ver, c_fields, c_desc in resolved.contracts_to_author:
-            draft.contract(c_name, version=c_ver, fields=c_fields, description=c_desc)
-        for input_cc in resolved.input_capture_contracts_to_author:
-            draft.capture_contract(input_cc)
-        if resolved.capture_contract_to_author is not None:
-            draft.capture_contract(resolved.capture_contract_to_author)
-        if resolved.capability_to_author is not None:
-            cap_name, cap_ver, cap_desc, in_ref, out_ref = resolved.capability_to_author
-            draft.capability(
-                cap_name,
-                version=cap_ver,
-                description=cap_desc,
-                effect="pure",
-                in_=in_ref,
-                out=out_ref,
-            )
-        return draft
-
-    def change_set(self, *, rationale: str | None = None) -> ChangeSetDraft:
-        """Build the atomic ``ChangeSetDraft`` staging all synthesized pipeline artifacts."""
-
-        synth = self._synthesize()
-        draft = self._provider_definitions(rationale, synth=synth)
-        for q_spec in synth.query_definitions_to_author:
-            draft.query_definition(
-                QueryDefinitionInput(kind="query_definition", query_definition=q_spec)
-            )
-        for successor_ct in synth.claim_type_successions:
-            draft.succeed_claim_type(successor_ct, carry_all=True)
-        draft.procedure(definition=synth.procedure_sequence)
-        return draft
-
     def _assert_coordinate_current(self) -> None:
-        expected = (
-            self._last_preview.coordinate
-            if self._last_preview is not None and self._last_preview.coordinate is not None
-            else self._coordinate
-        )
+        expected = self._coordinate
         head = self._cx._client.head(self._cx._instance_id)
         if head.coordinate is None:
             return
@@ -3920,231 +3837,6 @@ class PipelineDraft:
                 previewed=expected,
                 current=current,
             )
-
-    def preview(self) -> PipelinePreview:
-        """Run unified single-pass local + daemon preflight without submitting."""
-
-        self._assert_coordinate_current()
-        synth = self._synthesize()
-        draft_preview = self.change_set().preview()
-        if (
-            draft_preview.coordinate is not None
-            and draft_preview.coordinate.git_oid != self._coordinate.git_oid
-        ):
-            raise PipelineStalePreviewError(
-                self.name,
-                previewed=self._coordinate,
-                current=draft_preview.coordinate,
-            )
-        result = PipelinePreview(
-            plan=synth.plan,
-            draft_preview=draft_preview,
-            coordinate=self._coordinate,
-        )
-        self._last_preview = result
-        return result
-
-    def prepare(self) -> Intent:
-        """Compile and preflight the pipeline changeset, refusing a stale coordinate or preview."""
-
-        self._assert_coordinate_current()
-        intent = self.change_set().prepare()
-        coord = (
-            None if intent._preflight is None else intent._preflight.certificate.accepted_coordinate
-        )
-        if coord is not None and coord.git_oid != self._coordinate.git_oid:
-            raise PipelineStalePreviewError(
-                self.name,
-                previewed=self._coordinate,
-                current=coord,
-            )
-        return intent
-
-    def submit(self, *, accept: WriteAccept = "if_allowed") -> Intent:
-        """Compile and submit the pipeline changeset atomically, refusing a stale coordinate."""
-
-        intent = self.prepare()
-        if intent.refused:
-            return intent
-        return intent.submit(accept=accept)
-
-    def succeed(
-        self,
-        *,
-        carry_lines: bool = True,
-        bindings: Mapping[str, str] | None = None,
-        line_overrides: Mapping[str, Mapping[str, Any]] | None = None,
-        renew_mandate: bool = False,
-        mandate_expires: str | timedelta | datetime | None = None,
-        mandate_expires_at: str | datetime | None = None,
-        rationale: str | None = None,
-    ) -> AutomationSuccessionDraft:
-        """Build an atomic succession draft carrying affected Lines and Mandates cleanly."""
-
-        from cruxible_client.authoring.automation import AutomationSuccessionDraft
-
-        return AutomationSuccessionDraft(
-            self._cx,
-            name=self.name,
-            procedure=self,
-            carry_lines=carry_lines,
-            bindings=bindings,
-            line_overrides=line_overrides,
-            renew_mandate=renew_mandate,
-            mandate_expires=mandate_expires,
-            mandate_expires_at=mandate_expires_at,
-            rationale=rationale or self.rationale,
-        )
-
-    def bind_line(
-        self,
-        name: str | None = None,
-        *,
-        max_authority: Literal["observe", "propose", "settle"] = "propose",
-        provider: str | _HasProviderInstall | ProviderInstallResult | None = None,
-        operation: str | None = None,
-        bindings: Mapping[str, str] | None = None,
-        parameters: CanonicalValue | None = None,
-        budgets: Mapping[str, int] | None = None,
-        acquisition: Mapping[str, Mapping[str, object]] | None = None,
-        trigger_input: str | None = None,
-        findings: LineFindings | None = None,
-        mandate: Literal["propose", "settle"] | None = None,
-        mandate_name: str | None = None,
-        allow_create: bool | Sequence[str] = False,
-        expires: str | timedelta | datetime | None = "P30D",
-        expires_at: str | datetime | None = None,
-        valid_from: str | datetime | None = None,
-        subjects: Literal["expected"] | None = None,
-        trigger: tuple[str, AuthoringTriggerSchedule] | None = None,
-        rationale: str | None = None,
-    ) -> ChangeSetDraft:
-        """Build a ``ChangeSetDraft`` binding a Line (and optional Mandate/Trigger) to this
-        pipeline.
-
-        When ``provider`` is omitted and ``bindings`` does not bind ``reduce``,
-        Line lowering automatically fits the sole live provider operation serving
-        ``<pipeline>.reduce``. Pass ``provider="dist[/build]"`` (and optional
-        ``operation``) to pin a specific build when multiple builds exist.
-        """
-
-        line_name = name or self.name
-        line_bindings: dict[str, str] = {} if bindings is None else dict(bindings)
-        provider_str = _coerce_provider_ref(provider)
-        if provider_str is not None and "reduce" not in line_bindings:
-            op_name = operation or f"{self.name}.reduce"
-            _, has_op_sep, _ = provider_str.partition("#")
-            line_bindings["reduce"] = provider_str if has_op_sep else f"{provider_str}#{op_name}"
-
-        # Use the latest head coordinate so newly published providers / Procedures are visible.
-        head = self._cx._client.head(self._cx._instance_id)
-        ctx = (
-            self._cx.at(AcceptedCoordinate.model_validate(head.coordinate.model_dump(mode="json")))
-            if head.coordinate is not None
-            else self._cx
-        )
-        merged_acquisition: dict[str, Mapping[str, object]] = {}
-        for inp in self.inputs:
-            if isinstance(inp, SourcePipelineInput) and inp.source_id is not None:
-                rule_entry: dict[str, object] = {}
-                if inp.max_age is not None:
-                    rule_entry["max_age"] = inp.max_age
-                if inp.on_stale is not None:
-                    rule_entry["on_stale"] = inp.on_stale
-                if inp.on_unavailable is not None:
-                    rule_entry["on_unavailable"] = inp.on_unavailable
-                if inp.on_oversized is not None:
-                    rule_entry["on_oversized"] = inp.on_oversized
-                if inp.origins is not None:
-                    rule_entry["origins"] = list(inp.origins)
-                if rule_entry:
-                    merged_acquisition[f"fetch_{inp.name}.capture"] = rule_entry
-        if acquisition is not None:
-            merged_acquisition.update(acquisition)
-
-        draft = ctx.change_set(rationale=rationale or f"Bind line {line_name} to {self.name}.")
-        draft.line(
-            name=line_name,
-            procedure=self.name,
-            bindings=line_bindings or None,
-            findings=findings or LineFindings(inbox=("item_held",)),
-            acquisition=merged_acquisition or None,
-            max_authority=max_authority,
-            trigger_input=trigger_input,
-            parameters=parameters,
-            budgets=budgets,
-        )
-
-        if mandate is not None:
-            grants = mandate
-            if grants == "settle" and max_authority != "settle":
-                raise PipelineError(
-                    f"bind_line({line_name!r}): mandate='settle' requires max_authority='settle'"
-                )
-            m_name = mandate_name or f"{line_name}.mandate"
-            parsed_valid_from = (
-                None if valid_from is None else _parse_iso_datetime(valid_from, label="valid_from=")
-            )
-            if expires_at is not None:
-                expires_str: str | None = None
-                expires_dt: datetime | None = _parse_iso_datetime(expires_at, label="expires_at=")
-            else:
-                expires_str, expires_dt = _format_expires(expires)
-            if isinstance(allow_create, bool):
-                create_kinds: tuple[str, ...] = (
-                    tuple(
-                        sorted(
-                            {
-                                target.subject_kind
-                                for _, target in self.outputs
-                                if target.create != "never"
-                            }
-                        )
-                    )
-                    if allow_create
-                    else ()
-                )
-            else:
-                create_kinds = tuple(sorted(set(allow_create)))
-
-            if grants == "propose":
-                namespaces = ["claims"]
-                for kind in create_kinds:
-                    ns = f"subjects/{kind}"
-                    if ns not in namespaces:
-                        namespaces.append(ns)
-                mandate_input = ProcedureMandateInput(
-                    kind="procedure_mandate",
-                    name=m_name,
-                    line_name=line_name,
-                    grants="propose",
-                    namespace=tuple(namespaces),
-                    valid_from=parsed_valid_from,
-                    expires=expires_str,
-                    expires_at=expires_dt,
-                )
-            else:
-                scope_items = _pipeline_scope_items(self)
-                mandate_input = ProcedureMandateInput(
-                    kind="procedure_mandate",
-                    name=m_name,
-                    line_name=line_name,
-                    grants="settle",
-                    namespace=("claims",),
-                    valid_from=parsed_valid_from,
-                    expires=expires_str,
-                    expires_at=expires_dt,
-                    scope=scope_items,
-                    subjects=subjects,
-                    subject_creation=create_kinds,
-                )
-            draft.procedure_mandate(mandate_input)
-
-        if trigger is not None:
-            trig_name, trig_schedule = trigger
-            draft.trigger(name=trig_name, schedule=trig_schedule, line=line_name)
-
-        return draft
 
     def publish_provider(
         self,
@@ -4167,9 +3859,9 @@ class PipelineDraft:
     ) -> Any:
         """Build and install a plain reducer file against this pipeline via the installed publisher.
 
-        On a successor, submit its additive reducer definitions first. When approval
-        is pending, return that Intent. Rebuild the draft at the accepted head and
-        publish again. A dry run with pending definitions returns their preflight Intent.
+        On a successor, submit its additive reducer definitions first via ``cx.tx``.
+        When approval is pending or on a dry run with pending definitions, return that
+        ``TxReceipt``. Rebuild the pipeline at the accepted head and publish again.
 
         Discovers the ``cruxible.publisher`` ``provider_file`` entry point rather
         than duplicating wheel packaging inside ``cruxible-client`` or importing
@@ -4187,7 +3879,7 @@ class PipelineDraft:
             )
         publish_provider_file = publisher_ep.load()
 
-        # Default fn from the bound Python function on this PipelineDraft when omitted.
+        # Default fn from the bound Python function on this Pipeline when omitted.
         effective_fn = fn
         if effective_fn is None and self._fn is not None:
             bound_name = getattr(self._fn, "__name__", None)
@@ -4240,7 +3932,6 @@ class PipelineDraft:
                         self._coordinate = AcceptedCoordinate.model_validate(
                             receipt.coordinate.model_dump(mode="json")
                         )
-                        self._last_preview = None
                         self._cached_synth = None
 
         published = publish_provider_file(
@@ -4725,7 +4416,7 @@ def _provider_definition_inputs(synth: _SynthesizedMembers) -> list[WriteDefinit
     return out
 
 
-def _synth_to_inputs(pipe: PipelineDraft) -> list[WriteDefinitionInput]:
+def _synth_to_inputs(pipe: Pipeline) -> list[WriteDefinitionInput]:
     synth = pipe._synthesize()
     out: list[WriteDefinitionInput] = _provider_definition_inputs(synth)
     for q_spec in synth.query_definitions_to_author:
@@ -4801,7 +4492,7 @@ def _merge_staged_pipeline_definitions(
     existing_defs: list[WriteDefinitionInput],
     new_defs: Sequence[WriteDefinitionInput],
     *,
-    pipeline: PipelineDraft,
+    pipeline: Pipeline,
     auto_input_capture_contracts: dict[str, str] | None = None,
 ) -> list[WriteDefinitionInput]:
     """Filter duplicate synthesized definitions when staging multiple Lines in one tx.
@@ -4895,22 +4586,20 @@ def _same_instance_session(left: Cruxible, right: Cruxible) -> bool:
     return True
 
 
-def _assert_pipeline_belongs_to(cx: Cruxible, pipe: PipelineDraft) -> None:
+def _assert_pipeline_belongs_to(cx: Cruxible, pipe: Pipeline) -> None:
     if not _same_instance_session(pipe._cx, cx):
         raise PipelineError(
-            f"PipelineDraft {pipe.name!r} was created on instance {pipe._cx._instance_id!r} "
+            f"Pipeline {pipe.name!r} was created on instance {pipe._cx._instance_id!r} "
             f"and cannot be staged on a transaction for instance {cx._instance_id!r}."
         )
 
 
-def _expected_pipeline_coordinate(pipe: PipelineDraft) -> AcceptedCoordinate:
-    if pipe._last_preview is not None and pipe._last_preview.coordinate is not None:
-        return pipe._last_preview.coordinate
+def _expected_pipeline_coordinate(pipe: Pipeline) -> AcceptedCoordinate:
     return pipe._coordinate
 
 
 def _resolve_allow_create(
-    pipe: PipelineDraft,
+    pipe: Pipeline,
     allow_create: bool | Sequence[str | type[Subject]],
 ) -> tuple[str, ...]:
     """Normalize ``allow_create=`` for ``tx.stage()`` / ``compile_pipeline_definitions()``."""
@@ -4947,7 +4636,7 @@ def _normalize_mandate_name(name: str) -> str:
 
 
 def _resolve_scope_option(
-    pipe: PipelineDraft,
+    pipe: Pipeline,
     scope: Literal["preserve", "from_pipeline"] | Sequence[Any] | None,
     *,
     default_mode: Literal["preserve", "from_pipeline"],
@@ -4989,7 +4678,7 @@ def _resolve_scope_option(
 
 def compile_pipeline_definitions(
     cx: Cruxible,
-    pipe: PipelineDraft,
+    pipe: Pipeline,
     *,
     bindings: Mapping[str, str] | None = None,
     provider: str | _HasProviderInstall | ProviderInstallResult | None = None,
@@ -5012,9 +4701,9 @@ def compile_pipeline_definitions(
     prior_retired_mandates: frozenset[str] = frozenset(),
 ) -> tuple[str, tuple[WriteDefinitionInput, ...]]:
     """Compile a new pipeline registration or atomic single-tx pipeline succession."""
-    if not isinstance(pipe, PipelineDraft):
+    if not isinstance(pipe, Pipeline):
         raise TypeError(
-            f"tx.stage() expects a PipelineDraft from cx.pipeline(...), got {type(pipe).__name__}"
+            f"tx.stage() expects a Pipeline from cx.pipeline(...), got {type(pipe).__name__}"
         )
     _assert_pipeline_belongs_to(cx, pipe)
     pipe._assert_coordinate_current()
@@ -5534,14 +5223,13 @@ def compile_pipeline_definitions(
 
 __all__ = [
     "FilePipelineInput",
-    "PipelineDraft",
+    "Pipeline",
     "PipelineError",
     "PipelineFieldSpec",
     "PipelineInput",
     "PipelineKeyPartSpec",
     "PipelineMandateMode",
     "PipelinePlan",
-    "PipelinePreview",
     "PipelineRefusalSpec",
     "PipelineStalePreviewError",
     "PipelineTarget",

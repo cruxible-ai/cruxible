@@ -76,17 +76,17 @@ def test_receipt_snapshot_reads_exact_acceptance_after_head_moves_again(connecti
     assert pb.coordinate.git_oid == "c" * 40
 
 
-def test_snapshot_and_draft_do_not_share_the_live_coordinate_cell(connection):
+def test_snapshot_and_tx_do_not_share_the_live_coordinate_cell(connection):
     pb, client = connection
     snapshot = pb.at(pb.coordinate)
-    draft = pb.changes(rationale="keep observed inputs stable")
+    tx = snapshot.tx(because="keep observed inputs stable")
     old = snapshot.coordinate
     client.coordinate = _MOVED_COORDINATE
     pb.refresh()
     assert snapshot.coordinate == old
     snapshot.get("sec.vulnerability/cve-2026-69247")
     assert client.gets[-1].at.git_oid == old.git_oid
-    assert draft._playbill.coordinate == old
+    assert tx._at is not None and tx._at.git_oid == old.git_oid
 
 
 def test_pinned_snapshot_and_refresh_keep_coordinate_without_reorienting_parent(connection):

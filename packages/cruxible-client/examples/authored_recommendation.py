@@ -1,20 +1,12 @@
 """Author a recommendation once; derive Claims, retained input, and prose.
 
 Application vocabulary example, not a generic SDK record API. The caller supplies
-accepted typed Subject/ClaimType refs for two string-valued normative predicates,
-or refs staged in the same ChangeSetDraft.
+accepted typed Subject/ClaimType refs for two string-valued normative predicates
+and stages changes into an atomic ``Tx`` (``with cx.tx(because=...) as tx:``).
 The vocabulary must admit authored recommendations under its explicit evidence
 policy. Acceptance records the recommendation; it does not adopt the policy.
 
-Create with stage(cx, subject, fields, Recommendation(...)).prepare().submit().
-Review intent.proposal through the ordinary governed workflow. After acceptance,
-read the two fields from a fresh world and pass those ClaimViews to render().
-Publish the resulting body using the existing block API. This renderer itself
-does not produce a publication or Procedure execution receipt.
-
-To revise, supply the previous typed record and exact Claim refs for changed
-fields. Those refs must come from the coordinate used to read previous. The
-helper never searches for, resolves, or silently replaces competing Claims.
+To revise, supply the previous typed record and only changed fields are staged.
 """
 
 from __future__ import annotations
@@ -24,9 +16,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Literal
 
-from cruxible_client import Cruxible
-from cruxible_client.advanced import ClaimRef, ClaimRole, ClaimTypeRef, Disposition, SubjectRef
-from cruxible_client.authoring.sdk import ChangeSetDraft, ClaimView
+from cruxible_client import Tx
+from cruxible_client.advanced import ClaimTypeRef, SelfEvidence, SubjectRef
+from cruxible_client.authoring.sdk import ClaimView
+from cruxible_client.contracts.write import SetChange
 
 Field = Literal["rule", "rationale"]
 FIELDS: tuple[Field, ...] = ("rule", "rationale")
@@ -43,20 +36,14 @@ class Recommendation:
 
 
 def stage(
-    cx: Cruxible | ChangeSetDraft,
+    tx: Tx,
     subject: SubjectRef,
     fields: Mapping[Field, ClaimTypeRef],
     record: Recommendation,
     *,
     previous: Recommendation | None = None,
-    replacements: Mapping[Field, ClaimRef] | None = None,
-) -> ChangeSetDraft:
-    """Stage creation or explicitly selected replacements as one governed change.
-
-    Pass an existing changeset to compose records and vocabulary in one proposal.
-    Each replacement contradicts the named prior Claim. The caller is responsible
-    for reviewing that disposition and selecting the correct Claim for each field.
-    """
+) -> tuple[SetChange, ...]:
+    """Stage creation or changed fields onto an atomic ``Tx``."""
     if set(fields) != set(FIELDS):
         raise ValueError("Supply exactly the rule and rationale ClaimTypes")
     changed = tuple(
@@ -64,10 +51,6 @@ def stage(
         for name in FIELDS
         if previous is None or getattr(record, name) != getattr(previous, name)
     )
-    replacements = {} if replacements is None else replacements
-    expected = set() if previous is None else set(changed)
-    if set(replacements) != expected:
-        raise ValueError("Supply exact Claim replacements for changed fields only")
     if not changed:
         raise ValueError("Recommendation is unchanged; no submission is needed")
     if len({ref.address for ref in fields.values()}) != len(FIELDS):
@@ -78,20 +61,19 @@ def stage(
         sort_keys=True,
         separators=(",", ":"),
     )
-    change = cx if isinstance(cx, ChangeSetDraft) else cx.changes(rationale=record.rationale)
+    staged: list[SetChange] = []
     for name in changed:
-        replaces = replacements.get(name)
-        change.claim(
-            subject=subject,
-            predicate=fields[name],
+        change = SetChange(
+            subject=subject.address,
+            field=fields[name].address,
             value=getattr(record, name),
-            role=ClaimRole.NORMATIVE,
-            rationale=record.rationale,
-            self_source=source,
-            revises=replaces,
-            dispositions={} if replaces is None else {replaces: Disposition.CONTRADICT},
+            role="normative",
+            evidence=SelfEvidence(self=source),
+            expect=None if previous is None else getattr(previous, name),
         )
-    return change
+        tx._changes.append(change)  # noqa: SLF001
+        staged.append(change)
+    return tuple(staged)
 
 
 def render(subject: str, fields: Mapping[Field, str], rows: Sequence[ClaimView]) -> str:

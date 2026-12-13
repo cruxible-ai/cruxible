@@ -1551,7 +1551,7 @@ def _frontier_from_write(result: Any) -> DiagnosticFrontier | None:
                 offending_element=result.refusal.field_path or "definitions",
                 message=result.refusal.message,
                 owner="writer",
-                disposition="edit_and_retry" if repairs else "blocked",
+                disposition="edit_and_retry" if repairs else "terminal",
                 repairs=repairs,
             ),
         )

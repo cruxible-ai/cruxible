@@ -1457,13 +1457,14 @@ def submit_source_members(
 
     if outcome.refused:
         raw_diags = outcome.frontier.diagnostics if outcome.frontier else ()
+        err_diags: tuple[str, ...]
         if raw_diags:
-            diags = tuple(f"{item.code}: {item.message}" for item in raw_diags)
+            err_diags = tuple(f"{item.code}: {item.message}" for item in raw_diags)
         elif outcome.refusal is not None:
-            diags = (f"{outcome.refusal.code}: {outcome.refusal.message}",)
+            err_diags = (f"{outcome.refusal.code}: {outcome.refusal.message}",)
         else:
-            diags = ()
-        return "refused", None, diags, None
+            err_diags = ()
+        return "refused", None, err_diags, None
 
     landing = landing_from_write_outcome(outcome)
     if landing.status == "landed":
