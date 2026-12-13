@@ -98,13 +98,38 @@ class ClaimAttestationConsequenceRule(_StrictClaimTypeModel):
     rule_id: str
     stance: Literal["unsure", "contradict"]
     minimum_independent_control_components: int = Field(ge=0)
-    consequence: Literal["next_claim_attestation_threshold"] = "next_claim_attestation_threshold"
-    require_current: Literal[True] = True
+    # Historical single-variant fields retained as optional omitted-when-absent
+    # so existing persisted ClaimTypes verify with identical canonical bytes and
+    # digests while newly authored rules serialize flat without them.
+    consequence: Literal["next_claim_attestation_threshold"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    require_current: Literal[True] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_explicit_null_legacy_fields(cls, value: object) -> object:
+        if isinstance(value, Mapping):
+            for field_name in ("consequence", "require_current"):
+                if field_name in value and value[field_name] is None:
+                    raise ValueError(f"{field_name} must be omitted, not null")
+        return value
 
     @field_validator("rule_id")
     @classmethod
     def _rule_id(cls, value: str) -> str:
         return governance_identifier(value, label="attestation consequence rule_id")
+
+    @model_validator(mode="after")
+    def _legacy_fields_paired(self) -> "ClaimAttestationConsequenceRule":
+        if (self.consequence is None) != (self.require_current is None):
+            raise ValueError(
+                "legacy consequence and require_current fields must both be omitted or "
+                "both be present"
+            )
+        return self
 
 
 class ClaimAttestationConsequencePolicy(_StrictClaimTypeModel):

@@ -304,8 +304,76 @@ def test_a_claim_type_commits_a_canonical_attestation_consequence_policy() -> No
     rendered = render_claim_type(successor)
     assert parse_claim_type(rendered, path=claim_type_path(successor.predicate)) == successor
     assert b'"attestation_consequence_policy"' in rendered
+    assert b'"consequence"' not in rendered
+    assert b'"require_current": true' in rendered  # resolution_policy still carries require_current
+    assert successor.attestation_consequence_policy is not None
+    assert successor.attestation_consequence_policy.rules[0].model_dump(mode="json") == {
+        "tag": "playbill-claim-attestation-consequence-rule-v1",
+        "rule_id": "two-independent-unsure",
+        "stance": "unsure",
+        "minimum_independent_control_components": 2,
+    }
     assert successor.structure == original.structure
     assert claim_type_digest(successor).tagged != claim_type_digest(original).tagged
+
+
+def test_persisted_legacy_attestation_consequence_rule_keeps_exact_bytes_and_digest() -> None:
+    original = literal_claim_type()
+    legacy_payload = {
+        **original.model_dump(mode="json"),
+        "attestation_consequence_policy": {
+            "tag": "playbill-claim-attestation-consequence-policy-v1",
+            "rules": [
+                {
+                    "tag": "playbill-claim-attestation-consequence-rule-v1",
+                    "rule_id": "two-independent-unsure",
+                    "stance": "unsure",
+                    "minimum_independent_control_components": 2,
+                    "consequence": "next_claim_attestation_threshold",
+                    "require_current": True,
+                }
+            ],
+        },
+        "lifecycle": ArtifactLifecycle(
+            predecessor_digest=claim_type_digest(original).tagged
+        ).model_dump(mode="json"),
+    }
+    legacy = ClaimType.model_validate(legacy_payload)
+    rendered = render_claim_type(legacy)
+    assert parse_claim_type(rendered, path=claim_type_path(legacy.predicate)) == legacy
+    assert (
+        claim_type_digest(legacy).tagged
+        == "sha256:c9f4614605de717b6e93632a93462ae4265de33f14f3f583ddd5c2d69a0505d3"
+    )
+    assert b'"consequence": "next_claim_attestation_threshold"' in rendered
+
+    with pytest.raises(ValidationError, match="omitted, not null"):
+        ClaimAttestationConsequenceRule.model_validate(
+            {
+                "rule_id": "bad-null",
+                "stance": "unsure",
+                "minimum_independent_control_components": 1,
+                "consequence": None,
+            }
+        )
+    with pytest.raises(ValidationError, match="both be omitted or both be present"):
+        ClaimAttestationConsequenceRule.model_validate(
+            {
+                "rule_id": "half-legacy",
+                "stance": "unsure",
+                "minimum_independent_control_components": 1,
+                "consequence": "next_claim_attestation_threshold",
+            }
+        )
+    with pytest.raises(ValidationError, match="both be omitted or both be present"):
+        ClaimAttestationConsequenceRule.model_validate(
+            {
+                "rule_id": "half-legacy-2",
+                "stance": "unsure",
+                "minimum_independent_control_components": 1,
+                "require_current": True,
+            }
+        )
 
 
 def test_attestation_consequence_rules_are_nonempty_sorted_unique_and_nonnegative() -> None:
