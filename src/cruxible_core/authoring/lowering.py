@@ -3248,7 +3248,34 @@ def _lower_claim(
             reobserved_fast = False
             reobserved_fast_digests = []
         if idempotent_fast:
-            _validate_existing_capture_admissions(predecessor, all_entries)
+            if any(
+                isinstance(entry.source, ExistingCaptureCitationSource)
+                and entry.citation_role == "evidence"
+                and not subject_creation_key
+                and cit.citation_id not in reused
+                for entry, cit in all_entries
+            ):
+                virtual_idempotent = predecessor.model_copy(
+                    update={
+                        "backing": ClaimBacking(
+                            referent_context=context,
+                            capture_digests=tuple(
+                                sorted(
+                                    {entry.capture_digest for entry, _cit in all_entries},
+                                    key=lambda item: item.encode("ascii"),
+                                )
+                            ),
+                            citations=merge_claim_citations(
+                                (), tuple(cit for _entry, cit in all_entries)
+                            ),
+                            source_mappings=_source_mappings_for_entries(all_entries),
+                        ),
+                        "pins": _provenance_pins_for_entries(
+                            all_entries, previous_pins=predecessor.pins
+                        ),
+                    }
+                )
+                _validate_existing_capture_admissions(virtual_idempotent, all_entries)
             return LoweredAuthoring(
                 proposed_tree=fork_tree(candidate_base_tree),
                 resolved_authoring={
@@ -3343,7 +3370,7 @@ def _lower_claim(
                     virtual_claim = predecessor.model_copy(
                         update={"backing": attachment.backing, "pins": attachment.pins}
                     )
-                    _validate_existing_capture_admissions(virtual_claim, all_entries)
+                    _validate_existing_capture_admissions(virtual_claim, att_entries)
                     att_bytes = render_claim_evidence(attachment)
                     candidate_tree = fork_tree(candidate_base_tree)
                     member_paths = {att_path}
