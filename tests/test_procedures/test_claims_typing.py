@@ -55,9 +55,8 @@ def test_claims_refuses_a_role_or_replaces_override_outside_the_policy() -> None
         )
     with pytest.raises(ClaimsTypingRefused, match="claims_role_forbidden"):
         check(
-            claims_spec(
-                mappings=[{"type": PREDICATE, "value": "open", "role": "environment_binding"}]
-            )
+            claims_spec(mappings=[{"type": PREDICATE, "value": "open", "role": "normative"}]),
+            claim_type(permitted_roles=["observation"]),
         )
 
 

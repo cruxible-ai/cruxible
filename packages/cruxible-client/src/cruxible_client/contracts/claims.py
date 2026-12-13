@@ -76,7 +76,7 @@ from cruxible_client.contracts.claim_attestations import (
     verify_claim_attestation,
 )
 from cruxible_client.contracts.claim_evidence import AbsenceWitness, ClaimEvidenceReceipt
-from cruxible_client.contracts.claim_type_structure import ClaimRole
+from cruxible_client.contracts.claim_type_structure import HistoricalClaimRole
 from cruxible_client.contracts.claim_types import (
     AcceptedClaimType,
     ClaimInverse,
@@ -263,7 +263,7 @@ class ClaimStatement(_StrictClaimModel):
             )
         return value
 
-    role: ClaimRole
+    role: HistoricalClaimRole
     effective_from: datetime | None = None
     effective_until: datetime | None = None
     shell_context_digest: str | None = None
@@ -317,7 +317,7 @@ class ClaimStatementCard(_StrictClaimModel):
             )
         return value
 
-    role: ClaimRole
+    role: HistoricalClaimRole
     qualifier: str | None = None
     lifecycle: Literal["live", "retired"]
     predecessor_digest: str | None = None

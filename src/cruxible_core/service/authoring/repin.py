@@ -3350,7 +3350,7 @@ def build_repin_member(item: _PlannedRepin, *, because: str) -> ClaimAuthoringPa
             predicate=claim.statement.predicate,
             qualifier=claim.statement.qualifier,
             object=authored_obj,
-            role=claim.statement.role,
+            role=cast(Literal["normative", "observation", "derivation"], claim.statement.role),
             effective_from=claim.statement.effective_from,
             effective_until=claim.statement.effective_until,
         ),

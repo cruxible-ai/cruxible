@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from cruxible_client import contracts
 from cruxible_client.contracts.builtin_claim_types import concrete_subject_kinds
+from cruxible_client.contracts.claim_type_structure import active_claim_role, active_claim_roles
 from cruxible_client.contracts.claim_types import (
     ClaimType,
     claim_type_contention,
@@ -403,8 +404,8 @@ def _descriptor(
         evidence=evidence,
         evidence_requirement=None if requirement == "self" else requirement,
         subject_kinds=claim_type.allowed_subject_kinds if full else None,
-        roles=tuple(claim_type.permitted_roles) if full else None,
-        default_role=claim_type.default_role if full else None,
+        roles=active_claim_roles(claim_type.permitted_roles) if full else None,
+        default_role=active_claim_role(claim_type.default_role) if full else None,
         member_descriptions=claim_type.member_descriptions if full else (),
         revision_evidence=effective_revision_evidence(claim_type) if full else None,
         stale_after=(

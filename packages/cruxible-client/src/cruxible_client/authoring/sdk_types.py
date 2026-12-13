@@ -441,7 +441,6 @@ class Duration:
 class ClaimRole(str, Enum):
     NORMATIVE = "normative"
     OBSERVATION = "observation"
-    ENVIRONMENT_BINDING = "environment_binding"
     DERIVATION = "derivation"
 
 

@@ -111,7 +111,11 @@ from cruxible_client.contracts.claim_handles import (
     short_claim_id,
 )
 from cruxible_client.contracts.claim_type_inputs import WORKSPACE_FILE_FAMILY
-from cruxible_client.contracts.claim_type_structure import ClaimRole
+from cruxible_client.contracts.claim_type_structure import (
+    ClaimRole,
+    active_claim_role,
+    active_claim_roles,
+)
 from cruxible_client.contracts.claim_types import (
     ClaimInverseObjectKey,
     ClaimInverseObjectKeyPart,
@@ -300,7 +304,7 @@ from cruxible_core.storage.capture_metadata import capture_envelope
 from cruxible_core.storage.cas import BodyAccessContext
 from cruxible_core.storage.read_positions import read_request, unpositioned_operation
 
-_AUTHORABLE_ROLES = ("normative", "observation", "environment_binding")
+_AUTHORABLE_ROLES = ("normative", "observation")
 # The contracts a Claim's own authoring produces; they never satisfy `captured`.
 _OWN_WORDS_CONTRACTS = frozenset(
     {DIRECT_SELF_ASSERTED_CONTRACT_ID, COORDINATOR_SELF_SOURCE_CONTRACT_ID}
@@ -2255,7 +2259,11 @@ class _Planner:
         index: int,
         field_name: str,
     ) -> ClaimRole:
-        permitted = tuple(role for role in claim_type.permitted_roles if role in _AUTHORABLE_ROLES)
+        permitted = tuple(
+            role
+            for role in active_claim_roles(claim_type.permitted_roles)
+            if role in _AUTHORABLE_ROLES
+        )
         if requested is not None:
             if requested not in permitted:
                 raise _refuse(
@@ -2267,8 +2275,9 @@ class _Planner:
                     field_path=f"changes[{index}].role",
                 )
             return cast(ClaimRole, requested)
-        if claim_type.default_role is not None and claim_type.default_role in permitted:
-            return claim_type.default_role
+        default = active_claim_role(claim_type.default_role)
+        if default is not None and default in permitted:
+            return default
         if len(permitted) == 1:
             return permitted[0]
         raise _refuse(
@@ -4773,12 +4782,14 @@ class _Planner:
             )
         obj = statement.object
         authored_object: Any = obj
+        authored_role = active_claim_role(statement.role)
+        assert authored_role is not None
         authored = AuthoringClaimStatement(
             subject=statement.subject,
             predicate=statement.predicate,
             qualifier=statement.qualifier,
             object=authored_object,
-            role=statement.role,
+            role=authored_role,
             effective_from=statement.effective_from,
             effective_until=statement.effective_until,
         )

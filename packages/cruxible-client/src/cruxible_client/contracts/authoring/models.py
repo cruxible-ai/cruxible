@@ -1148,9 +1148,7 @@ class SubjectCreationAuthoringPayload(_StrictAuthoringModel):
     #: holds this key (they are different things; assert semantic.distinct_from).
     #: Without it a creation whose key a live Subject holds resolves to it.
     create_new: bool = Field(default=False, exclude_if=lambda value: value is False)
-    role: Literal["normative", "observation", "environment_binding", "derivation"] | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
+    role: ClaimRole | None = Field(default=None, exclude_if=lambda value: value is None)
     source: ClaimAuthoringSource | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

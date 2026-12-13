@@ -241,7 +241,7 @@ value of the field as a list (``[]`` when it must hold none)."""
 
 _EXPECT_DESCRIPTION = "Compare-and-set: the value(s) you read, [] for none; else slot_changed."
 
-WriteRole = Literal["normative", "observation", "environment_binding"]
+WriteRole = Literal["normative", "observation"]
 WriteAccept = Literal["if_allowed", "never"]
 
 

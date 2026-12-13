@@ -146,13 +146,13 @@ def test_a_claim_type_states_its_evidence_semantics_never_null() -> None:
 def test_default_role_must_be_permitted_and_never_derivation() -> None:
     assert v7(default_role="observation").default_role == "observation"
     with pytest.raises(ValidationError, match="permitted_roles"):
-        v7(default_role="environment_binding")
+        v7(permitted_roles=("normative",), default_role="observation")
     with pytest.raises(ValidationError, match="derivation"):
         v7(permitted_roles=("derivation", "observation"), default_role="derivation")
 
 
 def test_the_claim_type_law_refuses_an_unpermitted_default_role() -> None:
-    forged = v7().model_copy(update={"default_role": "environment_binding"})
+    forged = v7(permitted_roles=("normative",)).model_copy(update={"default_role": "observation"})
     result = evaluate_claim_type_law(forged, path=PATH, predecessor=None)
     assert [item.code for item in result.diagnostics] == [
         "cruxible.claim_type.default_role_not_permitted"
@@ -475,13 +475,13 @@ def test_an_edit_that_omits_the_meaning_fields_keeps_every_one_of_them() -> None
     edited = _lower(
         _input(
             value_type={"enum": ["done", "ready"], "type": "string"},
-            permitted_roles=["environment_binding", "normative", "observation"],
+            permitted_roles=["derivation", "normative", "observation"],
         ),
         tree,
     )
     for field in MEANING_FIELDS:
         assert getattr(edited, field) == getattr(predecessor, field), field
-    assert edited.permitted_roles == ("environment_binding", "normative", "observation")
+    assert edited.permitted_roles == ("derivation", "normative", "observation")
 
 
 def test_an_explicit_null_clears_a_meaning_field_and_survives_the_wire() -> None:

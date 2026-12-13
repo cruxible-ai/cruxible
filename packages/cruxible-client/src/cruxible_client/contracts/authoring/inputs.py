@@ -223,7 +223,7 @@ class ClaimInput(_StrictInputModel):
     predicate: str
     qualifier: str | None = None
     object: AuthoringObjectInput
-    role: Literal["normative", "observation", "environment_binding", "derivation"]
+    role: Literal["normative", "observation", "derivation"]
     effective_from: datetime | None = None
     effective_until: datetime | None = None
     rationale: str

@@ -17,7 +17,10 @@ from cruxible_client.contracts.canonical import (
     normalize_canonical,
 )
 from cruxible_client.contracts.captures import FOREIGN_SOURCE_CONTRACT_PREFIX, CaptureShape
-from cruxible_client.contracts.claim_type_structure import ClaimCardinality, ClaimRole
+from cruxible_client.contracts.claim_type_structure import (
+    ClaimCardinality,
+    HistoricalClaimRole,
+)
 from cruxible_client.contracts.content_memo import sealed_memo
 from cruxible_client.contracts.governance import governance_identifier
 
@@ -187,7 +190,7 @@ class ClaimResolutionPolicy(_StrictPolicyModel):
 
 class _EvidenceRuleBase(_StrictPolicyModel):
     rule_id: str
-    claim_roles: tuple[ClaimRole, ...]
+    claim_roles: tuple[HistoricalClaimRole, ...]
     admission: Literal["origin_only", "direct", "derivational"]
     subject_binding: Literal["exact_claim_subject", "contract_source_mapping"]
     attestation_requirement: AttestationRequirement = "none"
@@ -538,7 +541,7 @@ def evaluate_claim_admission_candidate(
 
 
 class EvidenceAdmissionInput(_StrictPolicyModel):
-    claim_role: ClaimRole
+    claim_role: HistoricalClaimRole
     capture_contract_digest: str
     #: The accepted identity of the exact contract version the Capture names.
     #: Identity rules match it; exact-digest rules ignore it.

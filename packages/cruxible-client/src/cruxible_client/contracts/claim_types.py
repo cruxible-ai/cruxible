@@ -35,7 +35,10 @@ from cruxible_client.contracts.canonical_forms import (
     is_canonical_literal,
     validate_canonical_form,
 )
-from cruxible_client.contracts.claim_type_structure import ClaimRole, ClaimTypeStructure
+from cruxible_client.contracts.claim_type_structure import (
+    ClaimTypeStructure,
+    HistoricalClaimRole,
+)
 from cruxible_client.contracts.content_memo import ParseMemo, sealed_memo
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
 from cruxible_client.contracts.errors import FormatError, path_addressable_refusal
@@ -247,33 +250,41 @@ def _member_key(member: object) -> bytes:
     return canonical_bytes(member)
 
 
+_ACTIVE_CLAIM_ROLES: Final[frozenset[str]] = frozenset({"normative", "observation", "derivation"})
+_HISTORICAL_CLAIM_ROLES: Final[frozenset[str]] = frozenset(
+    {"normative", "environment_binding", "observation", "derivation"}
+)
+
+
 class ClaimPrecedence(_StrictClaimTypeModel):
     """Highest role first; one policy governs every Procedure replacement."""
 
-    roles: tuple[ClaimRole, ...] = ("normative", "environment_binding", "observation", "derivation")
-    revisable_by_procedures: tuple[ClaimRole, ...] = (
+    roles: tuple[HistoricalClaimRole, ...] = ("normative", "observation", "derivation")
+    revisable_by_procedures: tuple[HistoricalClaimRole, ...] = (
         "normative",
-        "environment_binding",
         "observation",
         "derivation",
     )
 
     @model_validator(mode="after")
     def _roles(self) -> "ClaimPrecedence":
-        if len(set(self.roles)) != len(self.roles) or set(self.roles) != {
-            "normative",
-            "environment_binding",
-            "observation",
-            "derivation",
-        }:
+        role_set = set(self.roles)
+        if len(role_set) != len(self.roles) or role_set not in (
+            _ACTIVE_CLAIM_ROLES,
+            _HISTORICAL_CLAIM_ROLES,
+        ):
             raise ValueError("precedence.roles orders every role exactly once")
         if len(set(self.revisable_by_procedures)) != len(self.revisable_by_procedures):
             raise ValueError("revisable_by_procedures contains distinct roles")
+        if not set(self.revisable_by_procedures).issubset(role_set):
+            raise ValueError("revisable_by_procedures must name roles declared in precedence.roles")
         return self
 
     def replacements(
-        self, role: ClaimRole, override: tuple[ClaimRole, ...] | None = None
-    ) -> tuple[ClaimRole, ...]:
+        self,
+        role: HistoricalClaimRole,
+        override: tuple[HistoricalClaimRole, ...] | None = None,
+    ) -> tuple[HistoricalClaimRole, ...]:
         allowed = tuple(
             r for r in self.roles[self.roles.index(role) :] if r in self.revisable_by_procedures
         )
@@ -324,9 +335,7 @@ class ClaimType(_StrictClaimTypeModel):
         return None if value is None else coerce_field_type(value)
 
     cardinality: Literal["one", "many"]
-    permitted_roles: tuple[
-        Literal["normative", "observation", "environment_binding", "derivation"], ...
-    ]
+    permitted_roles: tuple[HistoricalClaimRole, ...]
     referent_sensitivity: Literal["identity", "shell"] = "identity"
     evidence_admission_policy: ClaimEvidenceAdmissionPolicy
     admission_policy: ClaimAdmissionPolicy
@@ -350,7 +359,9 @@ class ClaimType(_StrictClaimTypeModel):
     #: What each literal enum member means, sorted by the member's canonical bytes.
     member_descriptions: tuple[ClaimTypeMemberDescription, ...] = ()
     #: The role a write takes when it names none. Never ``derivation``.
-    default_role: ClaimRole | None = Field(default=None, exclude_if=lambda value: value is None)
+    default_role: HistoricalClaimRole | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     evidence_requirement: EvidenceRequirement = "self"
     revision_evidence: RevisionEvidence = "accumulate"
     #: The ordered transforms (``contracts.canonical_forms``) every literal value

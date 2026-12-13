@@ -30,7 +30,11 @@ from cruxible_client.contracts.canonical_forms import (
     CanonicalFormDidNotConverge,
     canonicalize_literal,
 )
-from cruxible_client.contracts.claim_type_structure import ClaimRole
+from cruxible_client.contracts.claim_type_structure import (
+    ClaimRole,
+    active_claim_role,
+    active_claim_roles,
+)
 from cruxible_client.contracts.claim_types import (
     ClaimType,
     effective_canonical_form,
@@ -701,9 +705,12 @@ def render_duration(microseconds: int) -> str:
 def implied_role(claim_type: ClaimType) -> ClaimRole | None:
     """The role a write takes when it names none: the default, or the only authorable one."""
 
-    if claim_type.default_role is not None:
-        return claim_type.default_role
-    authorable = tuple(role for role in claim_type.permitted_roles if role != "derivation")
+    default = active_claim_role(claim_type.default_role)
+    if default is not None:
+        return default
+    authorable = tuple(
+        role for role in active_claim_roles(claim_type.permitted_roles) if role != "derivation"
+    )
     return authorable[0] if len(authorable) == 1 else None
 
 

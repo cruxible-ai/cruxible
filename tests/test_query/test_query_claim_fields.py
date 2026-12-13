@@ -275,7 +275,7 @@ def test_a_claim_field_compares_and_orders_as_a_string_and_names_its_predicate()
     assert QueryOrdering(key=ref, value_type="string").key == ref
     # A definition reading a Claim field pins that predicate's ClaimType like any read.
     assert _spec(_field("priority_role", PRIORITY, "role")).referenced_predicates == (PRIORITY,)
-    assert ref.vocabulary == ("derivation", "environment_binding", "normative", "observation")
+    assert ref.vocabulary == ("derivation", "normative", "observation")
     assert QUERY_CLAIM_FIELD_VALUES["verdict"] == (
         "contradicted",
         "stale",
