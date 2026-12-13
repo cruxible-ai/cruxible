@@ -6,7 +6,7 @@ from __future__ import annotations
 # only with its audited snapshot, SDK handshake, and digest guardrail in the same
 # commit. After first public release, every contract change must succeed the version.
 AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST = (
-    "sha256:1be4a0e2c00d9fa88d5083ce3d81c6cb65b641af73a07a7ae1fdc09b2b3458e4"
+    "sha256:53eda0dbda59814155b2cc43e223ed0670404f12f97c53505a3d5264d08ede23"
 )
 
 __all__ = ["AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST"]
