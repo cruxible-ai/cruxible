@@ -438,6 +438,27 @@ def test_old_narrow_history_schema_upgrades_and_rebuilds_member_locations(tmp_pa
         assert reader.member_history(path)[0].sequence == 2
 
 
+def test_pre_links_history_schema_upgrades_and_backfills_artifact_links(tmp_path, seeded):
+    from cruxible_core.indexes.history.history_index import _BASE_SCHEMA, _REVISION_SCHEMA
+
+    path = tmp_path / "pre-links.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.executescript(_BASE_SCHEMA + _REVISION_SCHEMA)
+    index = AcceptedHistoryIndex(path)
+    with index.read(
+        seeded._recovered,
+        lambda n, _prior: [],
+        load_links=lambda seq: (
+            (("subjects/k/s.json", f"claims/aa/CLM-{seq:032x}.json", "claim_subject"),)
+            if seq == 2
+            else ()
+        ),
+    ) as reader:
+        assert reader.linked_paths(
+            target_keys=("subjects/k/s.json",), link_kinds=("claim_subject",)
+        ) == (f"claims/aa/CLM-{2:032x}.json",)
+
+
 def test_binding_includes_compiler_and_read_handle_expires(tmp_path, seeded):
     index = AcceptedHistoryIndex(tmp_path / "history.sqlite3")
     state = prefix(seeded, 1)

@@ -593,3 +593,414 @@ def test_direct_ledger_enforces_c14_restricted_capture_withholding(tmp_path: Pat
     assert batch_unpriv.withheld is not None
     assert sealed.identity.qualified in batch_unpriv.withheld.capture_kinds
     assert mgr.stats().builds_started == 0
+
+
+def test_direct_ledger_point_reads_stay_o1_in_blob_reads_across_two_sizes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Point reads (evidence, Subject summary, Claim reads) read O(1) blobs at two sizes."""
+    from cruxible_client.contracts.accepted_attestations import (
+        attestation_path,
+        render_accepted_attestation,
+    )
+    from cruxible_client.contracts.claim_attestations import claim_attestation_v2_envelope_digest
+    from cruxible_core.service.claims.claims import service_get_playbill_claim
+    from tests.test_claims.test_claim_attestation_service import _request
+
+    def _measure_size(subdir: str, subject_count: int) -> dict[str, int]:
+        work_dir = tmp_path / subdir
+        work_dir.mkdir(parents=True)
+        instance, owner = seed_write_surface(work_dir)
+        instance.retention = RetentionSettings(generations=2)
+
+        changes = []
+        for idx in range(subject_count):
+            ref = f"{KIND}/wi-{idx + 1}"
+            changes.append(_set(ref, "title", f"initial-{idx + 1}"))
+            changes.append(_set(ref, "status", "ready" if idx % 2 == 0 else "blocked"))
+        _write(instance, *changes)
+
+        # Attach accepted attestations across every Subject's title Claim so attestations/
+        # also grows 6x between small and large instances.
+        att_files: dict[str, bytes] = {}
+        target_claim_id: str | None = None
+        for idx in range(subject_count):
+            ref = f"{KIND}/wi-{idx + 1}"
+            card = service_playbill_get(
+                instance,
+                request=GetRequest(ref=ref, full_ids=True),
+                access=BodyAccessContext(principal_id="reader", can_read_body=True),
+            ).card
+            assert isinstance(card, GetSubjectCard)
+            cid = next(c.claim for c in card.claims if c.predicate == "title")
+            if idx == 0:
+                target_claim_id = cid
+            env = _request(
+                instance, owner, cid, work_dir / f"att-{idx}", stance="support"
+            ).attestation
+            att_files[attestation_path(claim_attestation_v2_envelope_digest(env))] = (
+                render_accepted_attestation(env)
+            )
+        accept_tree(instance, att_files, name=f"attestations-{subdir}")
+        evicted = instance.accepted_coordinate()
+        assert target_claim_id is not None
+
+        for step in range(4):
+            _write(instance, _set(WI1, "title", f"post-evict-{step}"))
+        instance.evict_projection_pieces()
+        assert not instance.has_retained_projection(evicted)
+
+        # Ensure history.sqlite3 is warm before counting read-path Git blob fetches.
+        with instance.accepted_history_reader():
+            pass
+
+        mgr = HistoricalProjectionCoordinator(
+            budget=HistoricalProjectionBudget(prefer_direct_ledger=True, cache_max_bytes=0)
+        )
+        instance.set_historical_projection_coordinator(mgr)
+        access = BodyAccessContext(principal_id="reader", can_read_body=True)
+
+        blob_reads = 0
+        orig_blobs_at = PlaybillInstance.blobs_at
+
+        def _counting_blobs_at(
+            self: PlaybillInstance, git_oid: str, paths: Any
+        ) -> dict[str, bytes]:
+            nonlocal blob_reads
+            res = orig_blobs_at(self, git_oid, paths)
+            if git_oid == evicted.git_oid:
+                blob_reads += len(res)
+            return res
+
+        monkeypatch.setattr(PlaybillInstance, "blobs_at", _counting_blobs_at)
+
+        counts: dict[str, int] = {}
+
+        blob_reads = 0
+        ev_res = service_playbill_get(
+            instance,
+            request=GetRequest(ref=target_claim_id, detail="evidence", at=evicted.git_oid),
+            access=access,
+        )
+        assert isinstance(ev_res.evidence, GetEvidence)
+        assert len(ev_res.evidence.attestations) == 1
+        counts["narrow_evidence"] = blob_reads
+
+        blob_reads = 0
+        subj_res = service_playbill_get(
+            instance,
+            request=GetRequest(ref=WI1, detail="summary", at=evicted.git_oid),
+            access=access,
+        )
+        assert isinstance(subj_res.card, GetSubjectCard)
+        counts["subject_summary"] = blob_reads
+
+        from cruxible_core.indexes.projection import AcceptedCoordinate as InternalCoordinate
+
+        blob_reads = 0
+        claim_res = service_get_playbill_claim(
+            instance,
+            identity=f"Claim:{target_claim_id}",
+            at=InternalCoordinate.from_internal(evicted),
+        )
+        assert claim_res.envelope["identity"] == f"Claim:{target_claim_id}"
+        counts["get_claim"] = blob_reads
+
+        blob_reads = 0
+        batch_res = service_read_claim_batch(
+            instance,
+            request=ClaimReadBatchRequest(
+                at=evicted.git_oid,
+                claim_ids=(f"Claim:{target_claim_id}",),
+            ),
+            access=access,
+        )
+        assert len(batch_res.claims) == 1
+        counts["claim_batch_id"] = blob_reads
+
+        blob_reads = 0
+        client_at = ClientAcceptedCoordinate(
+            git_oid=evicted.git_oid,
+            semantic_root=evicted.semantic_root,
+            generation_root=evicted.generation_root,
+            compiler_digest=evicted.compiler.rule_digest,
+        )
+        values_res = service_read_claim_values(
+            instance,
+            request=ClaimValuesRequest(
+                at=client_at,
+                subject_paths=(f"subjects/{KIND}/wi-1.json",),
+            ),
+        )
+        assert values_res.values
+        counts["claim_values_subject"] = blob_reads
+
+        assert mgr.stats().builds_started == 0
+        return counts
+
+    small = _measure_size("small", subject_count=4)
+    large = _measure_size("large", subject_count=24)
+
+    for key in (
+        "narrow_evidence",
+        "subject_summary",
+        "get_claim",
+        "claim_batch_id",
+        "claim_values_subject",
+    ):
+        assert large[key] == small[key], (
+            f"{key} grew with instance size: small={small} large={large}"
+        )
+
+
+def test_direct_ledger_shares_coordinator_build_slot_admission_and_memory_temp_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct-ledger reads enforce shared ``max_active_builds`` and ``PRAGMA temp_store=MEMORY``."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from cruxible_core.runtime import direct_ledger as dl_mod
+
+    instance, evicted, _claim_id = _build_evicted_fixture(tmp_path)
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+
+    # 1. Verify PRAGMA temp_store = MEMORY (2) on the direct-ledger SQLite handle.
+    scope = dl_mod.scope_for_get(GetRequest(ref=WI1, detail="summary", at=evicted.git_oid))
+    with dl_mod.direct_ledger_projection_context(
+        instance, evicted, scope=scope, fallback_reason="direct_ledger_preferred"
+    ):
+        handle = dl_mod.active_direct_ledger_handle(instance, evicted)
+        assert handle is not None
+        assert tuple(handle.typed.connection.execute("PRAGMA temp_store").fetchone()) == (2,)
+
+    # 2. Verify concurrent direct-ledger reads share max_active_builds / max_waiters admission.
+    mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            prefer_direct_ledger=True,
+            max_active_builds=1,
+            max_waiters=0,
+            wait_timeout_seconds=5.0,
+            cache_max_bytes=0,
+        )
+    )
+    instance.set_historical_projection_coordinator(mgr)
+
+    entered = threading.Event()
+    release = threading.Event()
+    orig_build = dl_mod._build_scoped_in_memory_handle
+
+    def _gated_build(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        assert release.wait(timeout=10.0)
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(dl_mod, "_build_scoped_in_memory_handle", _gated_build)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(
+            service_playbill_get,
+            instance,
+            request=GetRequest(ref=WI1, detail="summary", at=evicted.git_oid),
+            access=access,
+        )
+        assert entered.wait(timeout=10.0)
+        assert mgr.stats().active_builds == 1
+
+        # Second concurrent direct-ledger read refuses (max_active_builds=1, max_waiters=0).
+        with pytest.raises(ReadRefusalError) as busy_exc:
+            service_playbill_get(
+                instance,
+                request=GetRequest(ref=WI1, detail="summary", at=evicted.git_oid),
+                access=access,
+            )
+        assert busy_exc.value.error_code == "cruxible.read.historical_build_busy"
+        assert busy_exc.value.http_status == 503
+
+        # Ephemeral projection acquisition ALSO sees the slot occupied by the direct-ledger build.
+        with pytest.raises(ReadRefusalError) as proj_busy:
+            with instance.bind_accepted_projection(evicted):
+                pass
+        assert proj_busy.value.error_code == "cruxible.read.historical_build_busy"
+
+        release.set()
+        res = first.result(timeout=10.0)
+    assert isinstance(res.card, GetSubjectCard)
+    stats = mgr.stats()
+    assert stats.active_builds == 0
+    assert stats.peak_active_builds == 1
+    assert stats.builds_refused_busy >= 2
+    assert stats.peak_estimated_sqlite_memory_bytes > 0
+
+
+def test_direct_ledger_canonical_prefixes_and_evicted_named_query_parity(
+    tmp_path: Path,
+) -> None:
+    """Canonical ``ARTIFACT_KINDS`` prefixes preserve evicted named ``QueryDefinition`` reads."""
+    from cruxible_client.contracts.claim_types import parse_claim_type
+    from cruxible_client.contracts.query.definitions import (
+        query_definition_path,
+        render_query_definition,
+    )
+    from cruxible_core.compiler.projection_artifacts import ARTIFACT_KINDS
+    from cruxible_core.runtime.direct_ledger import _ALL_SEMANTIC_PREFIXES
+    from tests.core_support._knowledge_loop_support import work_item_query
+
+    assert "query-definitions" in _ALL_SEMANTIC_PREFIXES
+    assert "procedure-mandates" in _ALL_SEMANTIC_PREFIXES
+    assert "exhaust-promotions" in _ALL_SEMANTIC_PREFIXES
+    assert "changesets" not in _ALL_SEMANTIC_PREFIXES
+    assert "queries" not in _ALL_SEMANTIC_PREFIXES
+    assert "mandates" not in _ALL_SEMANTIC_PREFIXES
+    assert "promotions" not in _ALL_SEMANTIC_PREFIXES
+    for entry in ARTIFACT_KINDS.entries():
+        if entry.kind == "changeset":
+            continue
+        lead = entry.pattern.pattern.removeprefix("^").split("/", 1)[0].removesuffix("$")
+        lead = lead.replace("\\.", ".")
+        assert lead in _ALL_SEMANTIC_PREFIXES, entry.kind
+
+    instance, _owner = seed_write_surface(tmp_path)
+    instance.retention = RetentionSettings(generations=2)
+    _write(instance, _set(WI1, "title", "named-query-target"), _set(WI1, "status", "ready"))
+
+    tree = instance.tree_at(instance.accepted_coordinate().git_oid)
+    ct_path = next(p for p in tree if p.startswith("claim-types/") and p.endswith("/title.json"))
+    ct = parse_claim_type(tree[ct_path], path=ct_path)
+    qdef = work_item_query(claim_type=ct)
+    accept_tree(
+        instance,
+        {query_definition_path(qdef.identity.name): render_query_definition(qdef)},
+        name="accept-named-query",
+    )
+    evicted = instance.accepted_coordinate()
+
+    for step in range(4):
+        _write(instance, _set(WI1, "title", f"later-title-{step}"))
+    instance.evict_projection_pieces()
+    assert not instance.has_retained_projection(evicted)
+
+    fixed_time = "2026-12-13T00:00:00Z"
+    proj_mgr = HistoricalProjectionCoordinator()
+    instance.set_historical_projection_coordinator(proj_mgr)
+    projected = service_playbill_query(
+        instance,
+        request=QueryRequest(
+            name=qdef.identity.name, at=evicted.git_oid, evaluation_time=fixed_time
+        ),
+    )
+    instance.clear_ephemeral_projections()
+
+    direct_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(prefer_direct_ledger=True, cache_max_bytes=0)
+    )
+    instance.set_historical_projection_coordinator(direct_mgr)
+    direct = service_playbill_query(
+        instance,
+        request=QueryRequest(
+            name=qdef.identity.name, at=evicted.git_oid, evaluation_time=fixed_time
+        ),
+    )
+    assert direct_mgr.stats().builds_started == 0
+    assert direct.rows == projected.rows
+    assert direct.receipt.coordinate == projected.receipt.coordinate
+
+
+def test_direct_ledger_claim_ref_semantics_and_wrong_shard_path_parity(
+    tmp_path: Path,
+) -> None:
+    """Qualified, abbreviated, malformed batch IDs and wrong-shard paths match projected reads."""
+    from cruxible_client.contracts.claims import claim_path
+    from cruxible_client.contracts.errors import ClaimNotFoundError
+
+    instance, evicted, short_claim_id = _build_evicted_fixture(tmp_path)
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+    full_card = service_playbill_get(
+        instance,
+        request=GetRequest(ref=WI1, at=evicted.git_oid, full_ids=True),
+        access=access,
+    ).card
+    assert isinstance(full_card, GetSubjectCard)
+    claim_id = next(c.claim for c in full_card.claims if c.predicate == "title")
+    assert claim_id.startswith(short_claim_id)
+    canonical_path = claim_path(claim_id)
+    bad_shard = "ff" if claim_id[4:6] != "ff" else "00"
+    wrong_shard_path = f"claims/{bad_shard}/{claim_id}.json"
+
+    proj_mgr = HistoricalProjectionCoordinator()
+    instance.set_historical_projection_coordinator(proj_mgr)
+    proj_qualified = service_read_claim_batch(
+        instance,
+        request=ClaimReadBatchRequest(at=evicted.git_oid, claim_ids=(f"Claim:{claim_id}",)),
+        access=access,
+    )
+    proj_abbrev = service_read_claim_batch(
+        instance,
+        request=ClaimReadBatchRequest(at=evicted.git_oid, claim_ids=(claim_id[:16],)),
+        access=access,
+    )
+    proj_canonical_get = service_playbill_get(
+        instance,
+        request=GetRequest(ref=canonical_path, detail="evidence", at=evicted.git_oid),
+        access=access,
+    )
+    instance.clear_ephemeral_projections()
+
+    direct_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(prefer_direct_ledger=True, cache_max_bytes=0)
+    )
+    instance.set_historical_projection_coordinator(direct_mgr)
+
+    # 1. Qualified Claim:CLM-... and abbreviated prefixes resolve cleanly (no ClaimFormatError).
+    direct_qualified = service_read_claim_batch(
+        instance,
+        request=ClaimReadBatchRequest(at=evicted.git_oid, claim_ids=(f"Claim:{claim_id}",)),
+        access=access,
+    )
+    direct_abbrev = service_read_claim_batch(
+        instance,
+        request=ClaimReadBatchRequest(at=evicted.git_oid, claim_ids=(claim_id[:16],)),
+        access=access,
+    )
+    direct_qual_abbrev = service_read_claim_batch(
+        instance,
+        request=ClaimReadBatchRequest(at=evicted.git_oid, claim_ids=(f"Claim:{claim_id[:16]}",)),
+        access=access,
+    )
+    assert direct_qualified.model_dump(mode="json", exclude={"evaluation_time"}) == (
+        proj_qualified.model_dump(mode="json", exclude={"evaluation_time"})
+    )
+    assert direct_abbrev.model_dump(mode="json", exclude={"evaluation_time"}) == (
+        proj_abbrev.model_dump(mode="json", exclude={"evaluation_time"})
+    )
+    assert direct_qual_abbrev.model_dump(mode="json", exclude={"evaluation_time"}) == (
+        proj_abbrev.model_dump(mode="json", exclude={"evaluation_time"})
+    )
+
+    # 2. Malformed / too-short batch ID raises ClaimNotFoundError (not ClaimFormatError).
+    with pytest.raises(ClaimNotFoundError):
+        service_read_claim_batch(
+            instance,
+            request=ClaimReadBatchRequest(at=evicted.git_oid, claim_ids=("CLM-zz",)),
+            access=access,
+        )
+
+    # 3. Canonical Claim path resolves; wrong-shard path is REFUSED (never silently rewritten).
+    direct_canonical = service_playbill_get(
+        instance,
+        request=GetRequest(ref=canonical_path, detail="evidence", at=evicted.git_oid),
+        access=access,
+    )
+    assert direct_canonical.evidence == proj_canonical_get.evidence
+    for detail in ("evidence", "summary"):
+        with pytest.raises(ReadRefusalError) as bad_path_exc:
+            service_playbill_get(
+                instance,
+                request=GetRequest(ref=wrong_shard_path, detail=detail, at=evicted.git_oid),
+                access=access,
+            )
+        assert bad_path_exc.value.error_code == "cruxible.get.ref_not_found"
+        assert bad_path_exc.value.http_status == 404
+    assert direct_mgr.stats().builds_started == 0
