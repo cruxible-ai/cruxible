@@ -45,10 +45,14 @@ Cruxible already records almost every fact needed for observed source history ac
 
 ### 2.1 Existing per-class observation paths
 
-- **Workspace single file (`workspace.file@1` or native `ReadNode(source_id=...)`):**
+- **Workspace single file via `workspace.file@1` acquiring provider calls:**
   - Daemon `WorkspaceFileReader.read(...)` produces a `SourceReadReceipt` (`bytes_digest`, `byte_length`, kernel-confirmed `relative_path`, `workspace_binding_digest`, `logical_source`, `read_at`) and journals `source_read`.
-  - Acquiring calls journal `source_acquisition` (citing a chunked, run-free members CAS body) with each member's fetch `observed_at` instant. If bytes are new, `produced_capture` is journaled; if bytes match an earlier reusable Capture, `produced_capture` is skipped while `source_read`, `source_acquisition`, and `capture_observations.observe(...)` are still recorded.
-  - Direct admissions via `service_admit_source_capture` store the Capture envelope and journal `produced_capture` under partition `source:<source_id>`.
+  - Acquiring calls journal `source_acquisition` citing a chunked, run-free `ACQUIRED_MEMBERS_BODY_V1` CAS body (`src/cruxible_core/procedures/execution.py:6344`). By design, the members body omits run IDs and per-member timestamps so unchanged calls reproduce the same content-addressed body; the enclosing `source_acquisition` record stores only the call-level observation span (`earliest_observed_at` / `latest_observed_at`). If bytes are new, `produced_capture` is journaled; if bytes match an earlier reusable Capture, `produced_capture` is skipped while `source_read`, `source_acquisition`, and `capture_observations.observe(...)` are still recorded.
+- **Native workspace `ReadNode(source_id=...)` binding (`src/cruxible_core/service/procedures/source_inputs.py`):**
+  - `bind_governed_source_inputs` calls `WorkspaceFileReader.read(...)` to obtain a verified `SourceReadReceipt`, stores the raw bytes and constructed Capture envelope in CAS, and binds the `LandedCaptureRunInputV1` material into the run admission record.
+  - Unlike `workspace.file@1` provider calls, native `ReadNode(source_id=...)` workspace binding currently stores the CAS body and Capture envelope **without** journaling `source_read` or `produced_capture` (cataloged as Gap 5 below).
+- **Direct admissions via `service_admit_source_capture`:**
+  - Store the Capture envelope and journal `produced_capture` under partition `source:<source_id>`.
 - **Workspace wildcard glob (`workspace.files@1`):**
   - `WorkspaceFileReader` produces a `SourceReadManifest` referencing `entries_digest` (the CAS digest of sorted `SourceReadManifestEntries`, with `entry_count == 0` for an empty match) and journals `source_read`.
   - Acquiring calls journal `source_acquisition` (carrying `empty_glob` metadata when zero files matched) and track `empty_glob_receipts` / `dropped_members` in run state.
@@ -63,7 +67,7 @@ Cruxible already records almost every fact needed for observed source history ac
 
 ## 3. Minimum Missing Facts
 
-Inspecting the inventory above reveals **four narrow gaps** that prevent faithful revision folding today—specifically around **confirmed absence vs. unknown intervals** and **reused observations**:
+Inspecting the inventory above reveals **six narrow gaps** that prevent faithful revision folding today—specifically around **confirmed absence vs. unknown intervals**, **reused observations**, **native `ReadNode(source_id=...)` workspace journaling**, and **per-member acquisition timestamps**:
 
 ### Gap 1: Unsuccessful reads before acquisition journaling
 
@@ -103,7 +107,27 @@ Today, `SourceReadManifestEntries` records only the files that were opened and h
 
 Because Capture reuse intentionally skips `produced_capture` when bytes are unchanged, the existing `capture_selectors` / `source_capture_landings` tables only see *newly committed* Capture envelopes, not reused re-observations.
 
-- **Minimum design change (no new journal event required for happy-path reuse):** The 0.9.0 derived history projector consumes `source_acquisition`, `source_read`, direct `source:*` `produced_capture` events, and `source_observation_outcome`, using each event's **fetch/read instant** (`SourceReadReceipt.read_at`, `SourceReadManifest.read_at`, or `source_acquisition` member `observed_at`) rather than the reused Capture envelope's original `observed_at`.
+- **Minimum design change:** The 0.9.0 derived history projector consumes `source_read`, `source_acquisition`, direct `source:*` `produced_capture` events, and `source_observation_outcome`, ordering each observation by its **fetch/read instant** (recovered per Gap 5 and Gap 6 below) rather than the reused Capture envelope's original creation `observed_at`.
+
+### Gap 5: Native `ReadNode(source_id=...)` workspace binding journals no `source_read` event
+
+In 0.8.0, `bind_governed_source_inputs` (`src/cruxible_core/service/procedures/source_inputs.py`) invokes `WorkspaceFileReader.read(...)` and stores the resulting bytes and Capture envelope in CAS, but does **not** append a `source_read` (or `produced_capture`) record to `procedure-exhaust-v1`. Only the run's admission `LandedCaptureRunInputV1` binding and CAS envelope exist, and failed reads produce only `attempt_finalized` refusals.
+
+- **Why it matters:** Without a journaled observation record on native workspace binding, a rebuild of `journal_index.sqlite` from `procedure-exhaust-v1` cannot observe native `ReadNode(source_id=...)` workspace reads uniformly alongside `workspace.file@1` reads, nor distinguish repeated identical reads from a single read.
+- **0.9.0 recording and recovery rule:**
+  - **New 0.9.0 runs:** `bind_governed_source_inputs` appends a durable `source_read` (citing `SourceReadReceipt`, `source_key = ("source", source_id, "")`, `bytes_digest`, `byte_length`, `capture_digest`, and `read_at`) on every successful native workspace read (whether new or reused), and emits `source_observation_outcome` (`confirmed_absent` or `read_failed`) when `WorkspaceFileReader.read(...)` refuses.
+  - **Historical pre-0.9.0 runs:** The 0.9.0 cold projector recovers pre-0.9.0 native workspace observations only where a durable run `attempt_started` / `LandedCaptureRunInputV1` (`landing_cursor = "source-workspace:<source_id>:..."`) cites a retained CAS Capture envelope (using that envelope's `observed_at` and the `attempt_started` `record_digest`), and never synthesizes missing pre-0.9.0 intermediate observations or failed-read records that were not journaled.
+
+### Gap 6: `source_acquisition` retains only a call-level observation span, not per-member timestamps
+
+In `src/cruxible_core/procedures/execution.py:6344`, `_journal_acquisition` deliberately keeps `ACQUIRED_MEMBERS_BODY_V1` run-free and time-free so unchanged calls content-address to the exact same CAS body. The enclosing `source_acquisition` journal record retains only the call-level `(earliest_observed_at, latest_observed_at)` observation span across all acquired members, not individual per-member timestamps.
+
+- **Why it matters:** When a single acquiring call fetches multiple distinct members (or multiple Capture outputs) at different instants, `source_acquisition` alone cannot assign distinct `observed_at` timestamps to individual members, and cannot distinguish exact member fetch times during a cold rebuild.
+- **0.9.0 recording and recovery rule (preserving run-free `ACQUIRED_MEMBERS_BODY_V1`):**
+  - **Workspace reads (`workspace.file@1`, `workspace.files@1`, and 0.9.0 native `ReadNode`):** Recover the exact read instant from `SourceReadReceipt.read_at` or `SourceReadManifest.read_at` on the paired `source_read` record (joined by `receipt_digest`).
+  - **Single-member acquiring calls:** Recover the exact fetch instant directly from `source_acquisition` because `earliest_observed_at == latest_observed_at` (zero additional journal bytes).
+  - **Multi-member acquiring calls (`earliest_observed_at != latest_observed_at` or distinct per-member fetch times):** Keep `ACQUIRED_MEMBERS_BODY_V1` completely unchanged (still run-free and time-free for CAS deduplication) and record per-member `(member_key, observed_at)` in the run-scoped `source_observation_outcome` (or an optional `member_observed_at` map on a v2 acquisition header) emitted alongside `source_acquisition`.
+  - **Historical pre-0.9.0 multi-member `source_acquisition` records:** When no paired `source_read` or per-member timestamp map exists and `earliest_observed_at != latest_observed_at`, deterministically fall back to the record's `latest_observed_at` (with `record_digest` and `member_selector` breaking ties in `order_key`).
 
 ---
 
@@ -162,7 +186,7 @@ order_key = (
 Properties guaranteed by `order_key`:
 
 1. **Rebuild invariance:** Rebuilding the SQLite index from raw journal partitions in any partition scan order yields the exact same `order_key` sequence and the exact same revision numbers.
-2. **Reuse fidelity:** A reused Capture's observation uses the current fetch's `observed_at_utc_us` (from `source_read.receipt.read_at` or `source_acquisition` fetch timestamp), never the older envelope creation time.
+2. **Reuse fidelity:** A reused Capture's observation uses the current fetch's `observed_at_utc_us` (from `source_read.receipt.read_at` / `SourceReadManifest.read_at`, the single-member `source_acquisition` span, or the 0.9.0 per-member timestamp record from Gap 6—falling back to `source_acquisition.latest_observed_at` only for historical pre-0.9.0 multi-member records), never the older reused envelope creation time.
 3. **Concurrent / overlapping reads:** If Run 1 reads `source_key` at `t1` and journals slowly while Run 2 reads at `t2 > t1` and journals first, `order_key` places `t1` before `t2`. On live incremental catch-up, an out-of-order insertion at `t1` triggers a local suffix refold for **only that single `source_key`** starting from `t1`—O(suffix of one source), never touching other sources.
 4. **Snapshot immutability:** A `SnapshotSourceSpec` uses its immutable acceptance timestamp (`_snapshot_observed_at`), so repeated runs against an unchanged snapshot never manufacture fake later timestamps or spurious revisions.
 
@@ -348,7 +372,9 @@ Authorized Capture erasure (`CaptureErasureRecord`, `erasure: authorized_by_rule
 
 When implementing this design in 0.9.0:
 
-1. **Exhaust schema addition:** Add `source_observation_outcome` event payload (for refused single reads, confirmed exact-target absence, empty glob selections, and glob `refused_members`) without modifying frozen `SourceReadReceipt` v1 or `SourceReadManifest` v1 wire formats.
+1. **Exhaust schema and recording additions (closing Gaps 1–6):**
+   - Add `source_observation_outcome` event payload (for refused single reads, confirmed exact-target absence, empty glob selections, glob `refused_members`, and per-member timestamps for multi-member acquiring calls) without modifying frozen `SourceReadReceipt` v1, `SourceReadManifest` v1, or run-free `ACQUIRED_MEMBERS_BODY_V1` wire formats.
+   - Emit `source_read` / `source_observation_outcome` from native workspace `ReadNode(source_id=...)` binding (`bind_governed_source_inputs`), with deterministic fallback recovery for pre-0.9.0 runs.
 2. **Journal index schema v17:** Add `source_observations`, `source_revisions`, and `source_history_progress` to `src/cruxible_core/exhaust/journal_index.py`, with incremental catch-up and full cold-rebuild support.
 3. **Served read surface:** Expose bounded, keyset-paginated read endpoints and SDK methods (`source history` / `source revisions`) respecting C14 `can_read_restricted` redaction and `body_status` (`available` | `not_materialized` | `erased` | `unavailable`).
 4. **Required 0.9.0 verification tests:**
