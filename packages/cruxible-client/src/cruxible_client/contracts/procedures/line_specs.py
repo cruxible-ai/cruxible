@@ -1352,17 +1352,26 @@ def _claims_source_capture_contract_name(
     """Resolve the CaptureContract name extracted by ``for_each``, if statically known."""
 
     from cruxible_client.contracts.procedures.layout_extract import LayoutExtractNode
-    from cruxible_client.contracts.procedures.nodes import CallNode, ReadNode
+    from cruxible_client.contracts.procedures.nodes import CallNode, ReadNode, TransformNode
     from cruxible_client.contracts.shapes import ANY_CAPTURE_KIND, CaptureType, ListType
 
     aliases = {getattr(n, "as_", None): n for n in definition.nodes}
+    ref: object = for_each
+    seen: set[str] = set()
     extract_node: LayoutExtractNode | None = None
-    if isinstance(for_each, str) and for_each.startswith("$steps."):
-        parts = for_each.split(".")
-        if len(parts) >= 2:
-            producer = aliases.get(parts[1])
-            if isinstance(producer, LayoutExtractNode):
-                extract_node = producer
+    while isinstance(ref, str) and ref.startswith("$steps."):
+        parts = ref.split(".")
+        if len(parts) < 2 or parts[1] in seen:
+            break
+        seen.add(parts[1])
+        producer = aliases.get(parts[1])
+        if isinstance(producer, LayoutExtractNode):
+            extract_node = producer
+            break
+        if isinstance(producer, TransformNode):
+            ref = getattr(producer.spec, "input", None)
+            continue
+        break
     if extract_node is None:
         return None
     capture_ref = extract_node.capture

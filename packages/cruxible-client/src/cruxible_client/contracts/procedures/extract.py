@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from cruxible_client.contracts._capture_decodings import (
     DERIVED_CAPTURE_DECODINGS,
+    CaptureCsvDecoding,
     CaptureDecoding,
 )
 from cruxible_client.contracts.canonical import ArtifactDigest, normalize_canonical, typed_digest
@@ -344,13 +345,25 @@ class CaptureLayout(_Shape):
 
 
 def layout_decoding_problem(layout: CaptureLayout, decoding: CaptureDecoding | None) -> str | None:
-    """Why ``layout`` cannot sit on a kind with ``decoding``, or ``None`` (JSON only)."""
+    """Why ``layout`` cannot sit on a kind with ``decoding``, or ``None``.
 
-    del layout
+    Retains frozen CSV layout validation so historical CSV CaptureContracts and
+    DeclaredCaptureKinds parse and verify cleanly; new authoring and live
+    extraction are JSON-only.
+    """
+
     if decoding is None:
-        return "a layout needs the kind's json decoding"
+        return "a layout needs the kind's decoding (json or csv)"
     if decoding.format not in DERIVED_CAPTURE_DECODINGS:
-        return f"core reads a layout over json only, not {decoding.format}"
+        return f"core reads a layout over json or csv, not {decoding.format}"
+    if decoding.format == "csv":
+        if layout.header:
+            return "a CSV layout declares no header fields"
+        for name, item in layout.records.items():
+            if item.at != "/*":
+                return f"CSV record set {name!r} is at /*: every data row"
+            if item.count_at is not None:
+                return f"CSV record set {name!r} declares no count_at"
     return None
 
 
@@ -605,10 +618,18 @@ def _rule_gap(
     return None
 
 
+def _render_decoding_value(value: object) -> str:
+    if value is None:
+        return ABSENT
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
 def _decoding_gap(
     producer: CaptureDecoding | None, reader: CaptureDecoding | None
 ) -> LayoutGap | None:
-    """The first decoding entry that differs: format, then encoding (JSON layouts)."""
+    """The first decoding entry that differs: format, encoding, then CSV dialect."""
 
     produced_format = ABSENT if producer is None else producer.format
     read_format = ABSENT if reader is None else reader.format
@@ -620,6 +641,16 @@ def _decoding_gap(
         return LayoutGap(
             entry="decoding.encoding", producer=producer.encoding, reader=reader.encoding
         )
+    if producer.csv is None or reader.csv is None:
+        return None
+    for field in CaptureCsvDecoding.model_fields:
+        offered, wanted = getattr(producer.csv, field), getattr(reader.csv, field)
+        if offered != wanted:
+            return LayoutGap(
+                entry=f"decoding.dialect.{field}",
+                producer=_render_decoding_value(offered),
+                reader=_render_decoding_value(wanted),
+            )
     return None
 
 

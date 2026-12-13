@@ -117,6 +117,15 @@ def _lower_capture_contract_input(
     if predecessor is None:
         if record.shape is None:
             raise CaptureFormatError("a new CaptureContract requires shape")
+        if record.decoding is not None and record.decoding.format == "csv":
+            if (record.grade or "observed") == "derived":
+                raise CaptureFormatError(
+                    "derived grade requires json decoding; parse CSV through a provider operation"
+                )
+            if record.layout is not None:
+                raise CaptureFormatError(
+                    "extract layouts require json decoding; parse CSV through a provider operation"
+                )
         replay: CaptureReplay = record.replay or (
             "attested" if record.shape == "http_response" else "exact"
         )
@@ -227,6 +236,20 @@ def _lower_capture_contract_input(
         ),
     )
     contract = CaptureContract.model_validate({**predecessor.model_dump(mode="python"), **updates})
+    if (
+        contract.lifecycle.state != "retired"
+        and contract.decoding is not None
+        and contract.decoding.format == "csv"
+        and bool(record.model_fields_set & {"decoding", "layout", "grade"})
+    ):
+        if contract.epistemic_grade == "derived":
+            raise CaptureFormatError(
+                "derived grade requires json decoding; parse CSV through a provider operation"
+            )
+        if contract.layout is not None:
+            raise CaptureFormatError(
+                "extract layouts require json decoding; parse CSV through a provider operation"
+            )
     broken = capture_contract_successor_break(predecessor, contract)
     if broken and (contract.lifecycle.state != "retired" or broken == "body_access"):
         raise CaptureFormatError(

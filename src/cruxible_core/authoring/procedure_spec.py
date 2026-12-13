@@ -180,6 +180,15 @@ def resolve_procedure_spec(
             kind = source(
                 "CaptureContract:" + kind_name.removeprefix("CaptureContract:"), path + ".capture"
             )
+            decoding = getattr(kind, "decoding", None)
+            if decoding is not None and decoding.format != "json":
+                raise ProcedureSpecError(
+                    "extract_format_unsupported",
+                    path + ".capture",
+                    f"core extracts json only, not {decoding.format}",
+                    repair="Parse CSV through a provider operation and emit JSON, or use a json "
+                    "CaptureContract.",
+                )
             node = LayoutExtractNode.model_validate(
                 {
                     "node_id": step.id or step.extract,

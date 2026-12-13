@@ -175,9 +175,9 @@ from cruxible_client.contracts.procedures.artifacts import (
     AcceptedProcedure,
     ProcedureFormatError,
     evaluate_procedure_law,
+    historical_procedure_runnability,
     parse_procedure,
     procedure_artifact_digest,
-    procedure_runnability,
 )
 from cruxible_client.contracts.procedures.extract import LAYOUT_REF_UNRESOLVED
 from cruxible_client.contracts.procedures.line_specs import (
@@ -2157,7 +2157,7 @@ def _procedure_member(context: _MemberContext) -> _MemberVerdict:
         result={
             "artifact_digest": law.artifact_digest,
             "definition_digest": procedure.definition_digest,
-            "runnable": procedure_runnability(procedure.definition)[0],
+            "runnable": historical_procedure_runnability(procedure.definition)[0],
             "verdict": "accepted",
         },
         retired=procedure.lifecycle.state == "retired",

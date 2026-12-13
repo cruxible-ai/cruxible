@@ -287,10 +287,10 @@ def procedure_capture_problem(
                 f"extract {extract.node_id!r} reads {extract.capture!r}, whose CaptureContract "
                 "declares no decoding; declare its decoding (a v4 CaptureContract)",
             )
-        if decoding.format != "json":
+        if decoding.format not in {"json", "csv"}:
             return (
                 "cruxible.procedure.extract_format_unsupported",
-                f"extract {extract.node_id!r}: core extracts json only, not {decoding.format}",
+                f"extract {extract.node_id!r}: core extracts json and csv, not {decoding.format}",
             )
         if extract.row is None:
             # Accepted Procedures pin each extract's row (ruling L1); authoring adds it.

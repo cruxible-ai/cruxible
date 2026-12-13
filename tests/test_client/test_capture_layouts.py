@@ -160,21 +160,24 @@ def test_a_layout_refuses_bad_shapes(data: dict[str, Any]) -> None:
         CaptureLayout.model_validate(data)
 
 
-def test_a_declared_kind_needs_a_json_decoding_for_a_layout() -> None:
+def test_a_declared_kind_needs_a_json_or_csv_decoding_for_a_layout() -> None:
     raw = DeclaredCaptureKind.model_validate({"name": "acme.raw"})
     assert raw.model_dump(mode="json") == {"name": "acme.raw"}
 
-    with pytest.raises(ValidationError, match="needs the kind's json decoding"):
+    with pytest.raises(ValidationError, match="needs the kind's decoding"):
         DeclaredCaptureKind.model_validate({"name": "acme.hits", "layout": _layout()})
     text = JSON.model_copy(update={"format": "text"})
-    with pytest.raises(ValidationError, match="json only"):
+    with pytest.raises(ValidationError, match="json or csv"):
         _kind(decoding=text)
-    with pytest.raises(ValidationError, match="json only"):
+    with pytest.raises(ValidationError, match="no header fields"):
         _kind(decoding=CSV)
     csv_layout = CaptureLayout.model_validate({"records": {"rows": _hits(at="/*", count_at=None)}})
-    with pytest.raises(ValidationError, match="json only"):
-        _kind(csv_layout, decoding=CSV)
-    # Historical CaptureCsvDecoding still parses on CaptureDecoding for frozen envelopes.
+    # Historical CSV layouts remain parseable for frozen provenance verification.
+    assert _kind(csv_layout, decoding=CSV).layout == csv_layout
+    with pytest.raises(ValidationError, match="at /\\*"):
+        _kind(
+            CaptureLayout.model_validate({"records": {"rows": _hits(count_at=None)}}), decoding=CSV
+        )
     assert set(CaptureCsvDecoding.model_fields) == {"comment_prefix", "header"}
 
 

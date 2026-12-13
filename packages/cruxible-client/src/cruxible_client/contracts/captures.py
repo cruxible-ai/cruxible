@@ -385,7 +385,7 @@ def _derived_kind_law(grade: str, shape: str, decoding: CaptureDecoding | None) 
     if shape not in DERIVED_CAPTURE_SHAPES:
         raise ValueError("derived grade requires procedure_output, http_response or foreign_span")
     if decoding is None or decoding.format not in DERIVED_CAPTURE_DECODINGS:
-        raise ValueError("derived grade requires json decoding")
+        raise ValueError("derived grade requires json or csv decoding")
 
 
 class CaptureContract(_StrictCaptureModel):

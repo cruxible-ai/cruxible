@@ -282,13 +282,16 @@ def test_derived_kind_admits_json_on_a_derivable_shape(shape, named):
 def test_derived_kind_refuses_non_json_or_no_decoding(format_, named):
     from pydantic import ValidationError
 
+    from cruxible_client.contracts.captures import CaptureFormatError
+
     record = CaptureContractInputRecord(
         name="test.derived",
         shape="procedure_output",
         grade="derived",
         **({} if format_ is None else {"decoding": _decoding(format_)}),
     )
-    with pytest.raises(ValidationError, match="derived grade requires json decoding"):
+    expected_exc = CaptureFormatError if format_ == "csv" else ValidationError
+    with pytest.raises(expected_exc, match="derived grade requires json"):
         lower_capture_contract_input(record, named=named)
 
 

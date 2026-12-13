@@ -18,6 +18,14 @@ from cruxible_client.contracts.procedures.models import (
     ProcedureDefinition,
     ProjectNode,
     ReadNode,
+    TransformNode,
+)
+from cruxible_client.contracts.procedures.nodes import (
+    TransformAggregateSpec,
+    TransformDedupeSpec,
+    TransformDeriveSpec,
+    TransformFilterSpec,
+    TransformShapeSpec,
 )
 from cruxible_client.contracts.shapes import (
     BoolType,
@@ -111,9 +119,14 @@ def absence_enumeration(
             break
         if isinstance(producer, LayoutExtractNode):
             return producer
-        break
+        if not isinstance(producer, TransformNode) or not isinstance(
+            producer.spec, TransformFilterSpec | TransformDedupeSpec
+        ):
+            break
+        reference = producer.spec.input
     raise ClaimsTypingRefused(
-        "claims_enumeration_invalid: expect requires for_each to use an extract's records directly",
+        "claims_enumeration_invalid: expect requires for_each to use an extract's "
+        "records directly or through filter/dedupe only",
         code="cruxible.procedure.claims_enumeration_invalid",
     )
 
@@ -195,6 +208,33 @@ def validate_claims_templates(
             if path and path[0] == "header" and len(path) == 2:
                 rule = read.header.get(path[1])
                 return None if rule is None else rule.field_type()
+        if isinstance(producer, TransformNode):
+            spec = producer.spec
+            name = path[-1] if path else ""
+            if isinstance(spec, TransformShapeSpec):
+                if path and path[0] == "key":
+                    return field_type(value, spec.input, trail | {alias})
+                shaped = spec.fields.get(name)
+                if shaped is not None:
+                    if shaped.as_ is not None:
+                        return parse_type(shaped.as_)
+                    if shaped.from_ is None:
+                        return literal_type(shaped.value)
+                    return field_type(shaped.from_, spec.input, trail | {alias})
+            if isinstance(spec, TransformFilterSpec | TransformDedupeSpec):
+                return (
+                    field_type(value, spec.input, trail | {alias})
+                    if value.startswith("$item")
+                    else None
+                )
+            if isinstance(spec, TransformAggregateSpec):
+                return IntType() if spec.op == "count" else None
+            if isinstance(spec, TransformDeriveSpec):
+                choices = [case.value for case in spec.cases] + [spec.else_]
+                if all(isinstance(v, str) for v in choices):
+                    return EnumType(
+                        members=tuple(sorted({v for v in choices if isinstance(v, str)}))
+                    )
         if isinstance(producer, ProjectNode):
             fields = producer.literal if producer.literal is not None else producer.fields
             if value.startswith("$item") and isinstance(each, str):

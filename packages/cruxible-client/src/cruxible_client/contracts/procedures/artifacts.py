@@ -165,6 +165,24 @@ DIRECT_NODE_KINDS = frozenset({"read", "extract", "project", "call"})
 #: Node kinds only a Line runs: they egress under the Line's authority.
 LINE_NODE_KINDS = frozenset({"claims", "post_inbox"})
 
+#: Frozen pre-0.8.0 node kinds retained strictly for historical acceptance-law
+#: evidence reproduction during ledger recovery (never for live execution).
+_HISTORICAL_DIRECT_NODE_KINDS = frozenset(
+    {
+        "read",
+        "extract",
+        "transform",
+        "project",
+        "guard",
+        "repeat",
+        "halt",
+        "call",
+        "select",
+        "invoke",
+    }
+)
+_HISTORICAL_LINE_NODE_KINDS = frozenset({"claims", "emit_capture", "post_inbox"})
+
 
 class ProcedureNodeSupport(_StrictProcedureArtifactModel):
     """One node the direct run lane does not execute, and where it can run."""
@@ -177,7 +195,7 @@ class ProcedureNodeSupport(_StrictProcedureArtifactModel):
 def procedure_runnability(
     definition: ProcedureDefinition,
 ) -> tuple[ProcedureRunnable, tuple[ProcedureNodeSupport, ...]]:
-    """The one runnability answer every surface reports, with the nodes behind it."""
+    """The one live execution runnability answer every surface reports."""
 
     rows: list[ProcedureNodeSupport] = []
     for node in definition.nodes:
@@ -186,6 +204,36 @@ def procedure_runnability(
         elif node.kind not in DIRECT_NODE_KINDS:
             rows.append(
                 ProcedureNodeSupport(node_id=node.node_id, kind=node.kind, runs_on="nowhere")
+            )
+    if any(row.runs_on == "nowhere" for row in rows):
+        return "unsupported", tuple(rows)
+    return ("line" if rows else "direct"), tuple(rows)
+
+
+def historical_procedure_runnability(
+    definition: ProcedureDefinition,
+) -> tuple[ProcedureRunnable, tuple[ProcedureNodeSupport, ...]]:
+    """Frozen pre-0.8.0 runnability classification for signed acceptance-law evidence."""
+
+    from cruxible_client.contracts.procedures.models import RepeatNode
+
+    rows: list[ProcedureNodeSupport] = []
+    for node in definition.nodes:
+        if node.kind in _HISTORICAL_LINE_NODE_KINDS:
+            rows.append(ProcedureNodeSupport(node_id=node.node_id, kind=node.kind, runs_on="line"))
+        elif node.kind not in _HISTORICAL_DIRECT_NODE_KINDS:
+            rows.append(
+                ProcedureNodeSupport(node_id=node.node_id, kind=node.kind, runs_on="nowhere")
+            )
+        if isinstance(node, RepeatNode):
+            rows.extend(
+                ProcedureNodeSupport(
+                    node_id=f"{node.node_id}.{body.node_id}",
+                    kind=body.operation,
+                    runs_on="line",
+                )
+                for body in node.body
+                if body.operation != "transform"
             )
     if any(row.runs_on == "nowhere" for row in rows):
         return "unsupported", tuple(rows)
@@ -529,6 +577,7 @@ __all__ = [
     "ProcedureLawResult",
     "evaluate_procedure_law",
     "parse_procedure",
+    "historical_procedure_runnability",
     "procedure_artifact_digest",
     "procedure_contract_refs",
     "procedure_path",

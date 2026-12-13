@@ -11,8 +11,9 @@ MAX_DECODED_BYTES = 1 << 34
 MAX_DECODED_DEPTH = 256
 MAX_DECODED_RECORDS = 10_000_000
 
-#: The decodings a derived CaptureKind or layout may declare: flat typed JSON only.
-DERIVED_CAPTURE_DECODINGS: frozenset[str] = frozenset({"json"})
+#: The decodings a stored derived CaptureKind or layout may declare (includes
+#: frozen historical CSV for provenance verification; new authoring is JSON-only).
+DERIVED_CAPTURE_DECODINGS: frozenset[str] = frozenset({"json", "csv"})
 
 
 class _StrictDecodingModel(BaseModel):
