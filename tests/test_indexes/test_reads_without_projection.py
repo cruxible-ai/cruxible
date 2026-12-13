@@ -619,6 +619,8 @@ def test_direct_ledger_point_reads_stay_o1_in_blob_reads_across_two_sizes(
             ref = f"{KIND}/wi-{idx + 1}"
             changes.append(_set(ref, "title", f"initial-{idx + 1}"))
             changes.append(_set(ref, "status", "ready" if idx % 2 == 0 else "blocked"))
+        json_subject_ref = f"{KIND}/sbom.json"
+        changes.append(_set(json_subject_ref, "title", "sbom-doc"))
         _write(instance, *changes)
 
         # Attach accepted attestations across every Subject's title Claim so attestations/
@@ -696,6 +698,26 @@ def test_direct_ledger_point_reads_stay_o1_in_blob_reads_across_two_sizes(
         assert isinstance(subj_res.card, GetSubjectCard)
         counts["subject_summary"] = blob_reads
 
+        blob_reads = 0
+        canonical_subj_res = service_playbill_get(
+            instance,
+            request=GetRequest(
+                ref=f"subjects/{KIND}/wi-1.json", detail="summary", at=evicted.git_oid
+            ),
+            access=access,
+        )
+        assert isinstance(canonical_subj_res.card, GetSubjectCard)
+        counts["subject_canonical_path"] = blob_reads
+
+        blob_reads = 0
+        json_subj_res = service_playbill_get(
+            instance,
+            request=GetRequest(ref=json_subject_ref, detail="summary", at=evicted.git_oid),
+            access=access,
+        )
+        assert isinstance(json_subj_res.card, GetSubjectCard)
+        counts["subject_json_suffix"] = blob_reads
+
         from cruxible_core.indexes.projection import AcceptedCoordinate as InternalCoordinate
 
         blob_reads = 0
@@ -745,6 +767,8 @@ def test_direct_ledger_point_reads_stay_o1_in_blob_reads_across_two_sizes(
     for key in (
         "narrow_evidence",
         "subject_summary",
+        "subject_canonical_path",
+        "subject_json_suffix",
         "get_claim",
         "claim_batch_id",
         "claim_values_subject",
@@ -752,6 +776,13 @@ def test_direct_ledger_point_reads_stay_o1_in_blob_reads_across_two_sizes(
         assert large[key] == small[key], (
             f"{key} grew with instance size: small={small} large={large}"
         )
+
+    from cruxible_core.runtime.direct_ledger import scope_for_get
+
+    canonical_scope = scope_for_get(GetRequest(ref="subjects/dev.item/abc.json", detail="summary"))
+    assert canonical_scope.target_subject_paths == frozenset({"subjects/dev.item/abc.json"})
+    json_id_scope = scope_for_get(GetRequest(ref="dev.item/abc.json", detail="summary"))
+    assert json_id_scope.target_subject_paths == frozenset({"subjects/dev.item/abc.json.json"})
 
 
 def test_direct_ledger_shares_coordinator_build_slot_admission_and_memory_temp_store(
@@ -1003,4 +1034,96 @@ def test_direct_ledger_claim_ref_semantics_and_wrong_shard_path_parity(
             )
         assert bad_path_exc.value.error_code == "cruxible.get.ref_not_found"
         assert bad_path_exc.value.http_status == 404
+    assert direct_mgr.stats().builds_started == 0
+
+
+def test_direct_ledger_preserves_historical_pair_facts_on_evicted_subject_reads(
+    tmp_path: Path,
+) -> None:
+    """W3B R2 #2: evicted Subject cards and detail='pairs' retain pair facts identically to MVCC."""
+    from tests.core_support._pair_world import (
+        COMPONENT,
+        EXPOSURE,
+        VULN,
+        create,
+        pair_world,
+    )
+    from tests.core_support._pair_world import write as pair_write
+
+    instance = pair_world(tmp_path)
+    instance.retention = RetentionSettings(generations=2)
+    pair_write(
+        instance,
+        create("c1", COMPONENT, "pkg:pypi/requests@2.31.0"),
+        create("v0", VULN, "CVE-2024-0"),
+        create(
+            "e0",
+            EXPOSURE,
+            {"component": {"created": "c1"}, "vulnerability": {"created": "v0"}},
+        ),
+        {
+            "op": "set",
+            "subject": {"created": "e0"},
+            "field": "justification",
+            "value": "vulnerable_code_not_present",
+        },
+        because="Seed component, vulnerability, and exposure pair fact.",
+    )
+    evicted = instance.accepted_coordinate()
+    comp_ref = f"{COMPONENT}/pkg-pypi-requests-2.31.0"
+
+    for idx in range(4):
+        pair_write(
+            instance,
+            create(f"vx{idx}", VULN, f"CVE-2025-{idx}"),
+            because=f"Advance generation {idx}.",
+        )
+    instance.evict_projection_pieces()
+    assert not instance.has_retained_projection(evicted)
+
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+    fixed_time = "2026-12-13T00:00:00Z"
+
+    proj_mgr = HistoricalProjectionCoordinator()
+    instance.set_historical_projection_coordinator(proj_mgr)
+    proj_summary = service_playbill_get(
+        instance,
+        request=GetRequest(
+            ref=comp_ref, detail="summary", at=evicted.git_oid, evaluation_time=fixed_time
+        ),
+        access=access,
+    )
+    proj_pairs = service_playbill_get(
+        instance,
+        request=GetRequest(
+            ref=comp_ref, detail="pairs", at=evicted.git_oid, evaluation_time=fixed_time
+        ),
+        access=access,
+    )
+    instance.clear_ephemeral_projections()
+
+    direct_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(prefer_direct_ledger=True, cache_max_bytes=0)
+    )
+    instance.set_historical_projection_coordinator(direct_mgr)
+    direct_summary = service_playbill_get(
+        instance,
+        request=GetRequest(
+            ref=comp_ref, detail="summary", at=evicted.git_oid, evaluation_time=fixed_time
+        ),
+        access=access,
+    )
+    direct_pairs = service_playbill_get(
+        instance,
+        request=GetRequest(
+            ref=comp_ref, detail="pairs", at=evicted.git_oid, evaluation_time=fixed_time
+        ),
+        access=access,
+    )
+
+    assert isinstance(proj_summary.card, GetSubjectCard) and proj_summary.card.pairs
+    assert isinstance(direct_summary.card, GetSubjectCard)
+    assert direct_summary.card.pairs == proj_summary.card.pairs
+    assert proj_pairs.pairs is not None and proj_pairs.pairs.groups
+    assert direct_pairs.pairs == proj_pairs.pairs
     assert direct_mgr.stats().builds_started == 0

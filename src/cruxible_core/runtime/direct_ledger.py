@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-import json
 import re
 import sqlite3
 import time
@@ -73,6 +72,8 @@ from cruxible_client.contracts.errors import (
     ReadRefusalError,
 )
 from cruxible_client.contracts.principals import parse_principal_record
+from cruxible_client.contracts.shapes import subject_value_kinds
+from cruxible_client.contracts.subject_kinds import parse_subject_kind
 from cruxible_core.compiler.compiler import require_installed_compiler
 from cruxible_core.compiler.projection_artifacts import ARTIFACT_KINDS
 from cruxible_core.indexes.projection import (
@@ -1387,34 +1388,41 @@ def scope_for_get(request: Any) -> DirectLedgerReadScope:
             include_backlinks=False,
             label=f"get_claim_{detail}",
         )
-    # Exact Subject ref (kind/id or kind/id#field)
+    # Exact Subject ref: canonical artifact path (`subjects/<kind>/<id>.json`),
+    # or shorthand `<kind>/<id>` / `<kind>/<id>#<field>` (including `.json`-suffixed IDs).
     base_ref = ref.split("#", 1)[0].removeprefix("Subject:").removeprefix("@")
-    if (
-        "/" in base_ref
-        and not base_ref.startswith(("claims/", "subjects/", "refs/", "sha256:"))
-        and not base_ref.endswith(".json")
-    ):
+    subject_scope: tuple[str, str, bool] | None = None
+    if base_ref.startswith("subjects/") and base_ref.endswith(".json"):
+        inner = base_ref[len("subjects/") : -len(".json")]
+        if "/" in inner:
+            kind, _sep, sid = inner.partition("/")
+            if kind and sid and ":" not in kind:
+                subject_scope = (kind, base_ref, False)
+    elif "/" in base_ref and not base_ref.startswith(("claims/", "subjects/", "refs/", "sha256:")):
         kind, _sep, sid = base_ref.partition("/")
-        if kind and sid and ":" not in kind:
-            prefixes = (
-                *_BASE_VOCABULARY_PREFIXES,
-                _ARTIFACT_KIND_PREFIXES["subject"],
-                _ARTIFACT_KIND_PREFIXES["claim"],
-                _ARTIFACT_KIND_PREFIXES["attestation"],
-                _ARTIFACT_KIND_PREFIXES["note"],
-                _ARTIFACT_KIND_PREFIXES["document"],
-                _ARTIFACT_KIND_PREFIXES["procedure"],
-            )
-            return DirectLedgerReadScope(
-                tree_prefixes=prefixes,
-                target_subject_paths=(
-                    frozenset() if full_claim_graph else frozenset({f"subjects/{kind}/{sid}.json"})
-                ),
-                target_subject_kinds=frozenset() if full_claim_graph else frozenset({kind}),
-                allow_alias_fallback=not full_claim_graph,
-                include_backlinks=detail in {"summary", "backlinks", "notes"},
-                label=f"get_subject_{detail}",
-            )
+        if kind and sid and ":" not in kind and ("." in kind or not base_ref.endswith(".json")):
+            subject_scope = (kind, f"subjects/{kind}/{sid}.json", True)
+    if subject_scope is not None:
+        kind, subject_artifact_path, allow_alias = subject_scope
+        prefixes = (
+            *_BASE_VOCABULARY_PREFIXES,
+            _ARTIFACT_KIND_PREFIXES["subject"],
+            _ARTIFACT_KIND_PREFIXES["claim"],
+            _ARTIFACT_KIND_PREFIXES["attestation"],
+            _ARTIFACT_KIND_PREFIXES["note"],
+            _ARTIFACT_KIND_PREFIXES["document"],
+            _ARTIFACT_KIND_PREFIXES["procedure"],
+        )
+        return DirectLedgerReadScope(
+            tree_prefixes=prefixes,
+            target_subject_paths=(
+                frozenset() if full_claim_graph else frozenset({subject_artifact_path})
+            ),
+            target_subject_kinds=frozenset() if full_claim_graph else frozenset({kind}),
+            allow_alias_fallback=allow_alias and not full_claim_graph,
+            include_backlinks=detail in {"summary", "backlinks", "notes"},
+            label=f"get_subject_{detail}",
+        )
     if base_ref.startswith(("CLM-", "Claim:CLM-")):
         cid = base_ref.removeprefix("Claim:")
         prefixes = (
@@ -1746,29 +1754,21 @@ def _build_scoped_in_memory_handle(
                 for path, raw in sources.items():
                     if path.startswith("claim-types/"):
                         try:
-                            ct_doc = json.loads(raw)
-                        except ValueError:
+                            ct = parse_claim_type(raw, path=path)
+                        except Exception:
                             continue
-                        obj_spec = ct_doc.get("object") if isinstance(ct_doc, dict) else None
-                        if isinstance(obj_spec, dict) and obj_spec.get("kind") == "subject":
-                            pred = ct_doc.get("predicate")
-                            if isinstance(pred, str):
-                                subject_valued_predicates.add(pred)
+                        if subject_value_kinds(ct.value):
+                            subject_valued_predicates.add(ct.predicate)
                 pair_kinds: set[str] = set()
                 if subject_valued_predicates:
                     for path, raw in sources.items():
                         if path.startswith("subject-kinds/"):
                             try:
-                                sk_doc = json.loads(raw)
-                            except ValueError:
+                                parsed_sk = parse_subject_kind(raw, path=path)
+                            except Exception:
                                 continue
-                            keys = sk_doc.get("keys") if isinstance(sk_doc, dict) else None
-                            if isinstance(keys, list) and any(
-                                k in subject_valued_predicates for k in keys
-                            ):
-                                pair_kinds.add(
-                                    path.removeprefix("subject-kinds/").removesuffix(".json")
-                                )
+                            if any(k in subject_valued_predicates for k in parsed_sk.keys):
+                                pair_kinds.add(parsed_sk.subject_kind)
                 if pair_kinds:
                     matched_pair_subjects: set[str] = set()
                     for path, raw in list(sources.items()):
