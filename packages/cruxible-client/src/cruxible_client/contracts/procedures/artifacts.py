@@ -46,6 +46,7 @@ from cruxible_client.contracts.procedures.models import (
     InboxEgressNode,
     LayoutExtractNode,
     ProcedureDefinition,
+    ReadNode,
 )
 from cruxible_client.contracts.semantic import SemanticAddress
 from cruxible_client.contracts.shapes import (
@@ -501,12 +502,18 @@ def slot_capability_problem(
 def acquisition_keys(definition: ProcedureDefinition) -> set[str]:
     """Every capture output, ``<alias>.<field>``: what acquisition rules key."""
 
-    return {
+    keys = {
         f"{node.as_}.{field}"
         for node in definition.nodes
         if isinstance(node, CallNode)
         for field in node.captures
     }
+    keys.update(
+        f"{node.as_}.capture"
+        for node in definition.nodes
+        if isinstance(node, ReadNode) and node.reads_source
+    )
+    return keys
 
 
 __all__ = [

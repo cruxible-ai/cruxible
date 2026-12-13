@@ -38,6 +38,7 @@ from pydantic_core import PydanticUndefined
 
 from cruxible_client.contracts.canonical import normalize_canonical
 from cruxible_client.contracts.captures import CanonicalDuration
+from cruxible_client.contracts.procedures.acquisition_rules import LineAcquisitionRule
 from cruxible_client.contracts.procedures.authored_base import (
     Name,
     NodeId,
@@ -60,6 +61,7 @@ from cruxible_client.contracts.shapes import (
     AllOf,
     AnyOf,
     BoolType,
+    CaptureType,
     Contract,
     ContractField,
     ContractRef,
@@ -156,10 +158,13 @@ def _record_predicate(value: Any) -> Any:
 
 
 class ReadStep(StepOptions):
-    """A read of accepted state: a named ``query`` with ``params``, or one ClaimType.
+    """A read of accepted state (``query`` or ``claim_type``) or a governed Source (``source_id``).
 
+    A Query read names ``query`` and optional ``params``.
     A Claim read names ``claim_type`` and its ``subject`` (and optionally its
     ``subject_kind``); ``all: N`` reads at most N Claims instead of one.
+    A Source read names ``source_id`` and ``capture_contract`` (and optionally
+    ``source_class``, ``logical_source``, and ``acquisition``).
     """
 
     read: StepId
@@ -169,6 +174,11 @@ class ReadStep(StepOptions):
     subject: Template = None
     subject_kind: str | None = None
     all: Annotated[int, Field(strict=True, ge=1)] | None = None
+    source_id: str | None = None
+    source_class: Literal["workspace", "snapshot", "remote"] | None = None
+    capture_contract: str | None = None
+    logical_source: str | None = None
+    acquisition: LineAcquisitionRule | None = None
 
 
 class CallStep(StepOptions):
@@ -1508,12 +1518,62 @@ def lower_procedure_spec(spec: ProcedureSpec, *, resolve: Resolver | None = None
                     ContractRef.model_validate(details["row"]), spec.hard_caps.items or 5000
                 )
             alias = step.extract
-        elif isinstance(step, ReadStep) and step.query is not None:
-            if step.claim_type is not None or step.subject is not None or step.all is not None:
+        elif isinstance(step, ReadStep) and step.source_id is not None:
+            if (
+                step.query is not None
+                or step.claim_type is not None
+                or step.params
+                or step.subject is not None
+                or step.subject_kind is not None
+                or step.all is not None
+            ):
                 raise ProcedureSpecError(
                     "procedure_step_invalid",
                     path,
-                    "A read names exactly one of query and claim_type",
+                    "A read names exactly one of query, claim_type and source_id",
+                )
+            if step.capture_contract is None:
+                raise ProcedureSpecError(
+                    "procedure_step_invalid",
+                    path + ".capture_contract",
+                    "A Source read names its capture_contract",
+                )
+            details = {} if resolve is None else resolve("source", step)
+            resolved_cc = details.get("capture_contract") if isinstance(details, dict) else None
+            clean_cc: str = (
+                resolved_cc
+                if isinstance(resolved_cc, str)
+                else step.capture_contract.removeprefix("CaptureContract:")
+            )
+            node.update(
+                kind="read",
+                source_id=step.source_id,
+                capture_contract=_ref("CaptureContract", clean_cc),
+            )
+            if step.source_class is not None:
+                node["source_class"] = step.source_class
+            if step.logical_source is not None:
+                node["logical_source"] = step.logical_source
+            if step.acquisition is not None:
+                node["acquisition"] = step.acquisition.model_dump(mode="json")
+            capture_field = ContractField(type=CaptureType(capture_kind=clean_cc))
+            output = {"capture": capture_field}
+            output_shape = {"capture": capture_field}
+            alias = step.read
+        elif isinstance(step, ReadStep) and step.query is not None:
+            if (
+                step.claim_type is not None
+                or step.subject is not None
+                or step.all is not None
+                or step.source_class is not None
+                or step.capture_contract is not None
+                or step.logical_source is not None
+                or step.acquisition is not None
+            ):
+                raise ProcedureSpecError(
+                    "procedure_step_invalid",
+                    path,
+                    "A read names exactly one of query, claim_type and source_id",
                 )
             query = None if resolve is None else resolve("query", step)
             node.update(
@@ -1535,11 +1595,19 @@ def lower_procedure_spec(spec: ProcedureSpec, *, resolve: Resolver | None = None
                 output = {**output, **view(output_shape)}
             alias = step.read
         elif isinstance(step, ReadStep):
-            if step.claim_type is None or step.subject is None:
+            if (
+                step.claim_type is None
+                or step.subject is None
+                or step.source_class is not None
+                or step.capture_contract is not None
+                or step.logical_source is not None
+                or step.acquisition is not None
+            ):
                 raise ProcedureSpecError(
                     "procedure_step_invalid",
                     path,
-                    "A read names a query, or a claim_type and its subject",
+                    "A read names a query, a claim_type and its subject, or a source_id and "
+                    "capture_contract",
                 )
             details = {} if resolve is None else resolve("claim", step)
             output = details.get("output")

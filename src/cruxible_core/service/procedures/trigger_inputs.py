@@ -61,7 +61,16 @@ def bind_trigger_capture(
             "trigger_capture_invalid",
             "trigger_capture_input: the capture output has no acquisition rule",
         )
-    contract = contracts.get(resolved_pin(procedure, node.captures[output.field]).artifact_digest)
+    from cruxible_client.contracts.procedures.nodes import ReadNode
+
+    capture_ref = (
+        node.capture_contract if isinstance(node, ReadNode) else node.captures[output.field]
+    )
+    contract = (
+        None
+        if capture_ref is None
+        else contracts.get(resolved_pin(procedure, capture_ref).artifact_digest)
+    )
     if contract is None or contract.identity != selector.capture_contract_identity:
         raise TriggerCaptureRefused(
             "trigger_capture_invalid",

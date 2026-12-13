@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 from cruxible_client.contracts.artifacts import ArtifactNameRef, ArtifactPin
 from cruxible_client.contracts.authoring.inputs import ProcedureInput
 from cruxible_client.contracts.capabilities import Capability
+from cruxible_client.contracts.procedures.acquisition_rules import LineAcquisitionRule
 from cruxible_client.contracts.procedures.artifacts import (
     ProcedureArtifact,
 )
@@ -367,6 +368,37 @@ class Sequence:
         )
         return self._add(step, name, None)
 
+    def read_source(
+        self,
+        name: str,
+        *,
+        source_id: str,
+        capture_contract: str,
+        source_class: Literal["workspace", "snapshot", "remote"] | None = None,
+        logical_source: str | None = None,
+        acquisition: LineAcquisitionRule | Mapping[str, object] | None = None,
+        id: str | None = None,
+        next: str | None = None,
+    ) -> Handle:
+        """Bind a governed ``SourceRegistration`` natively into the landed-capture plane."""
+
+        rule = (
+            LineAcquisitionRule.model_validate(acquisition)
+            if isinstance(acquisition, Mapping)
+            else acquisition
+        )
+        step = ReadStep(
+            read=name,
+            source_id=source_id,
+            source_class=source_class,
+            capture_contract=capture_contract,
+            logical_source=logical_source,
+            acquisition=rule,
+            id=id,
+            next=next,
+        )
+        return self._add(step, name, ("capture",))
+
     def call(
         self,
         name: str,
@@ -617,6 +649,11 @@ def preview_procedure_spec(
     calls_by_alias: dict[str, CallStep] = {
         step.call: step for step in spec.steps if isinstance(step, CallStep)
     }
+    source_reads_by_alias: dict[str, ReadStep] = {
+        step.read: step
+        for step in spec.steps
+        if isinstance(step, ReadStep) and step.source_id is not None
+    }
 
     for step in spec.steps:
         step_label = getattr(step, "id", None) or getattr(
@@ -642,6 +679,10 @@ def preview_procedure_spec(
             cc_name = (
                 None if call is None or capture_field is None else call.captures.get(capture_field)
             )
+            if cc_name is None and alias is not None and capture_field == "capture":
+                source_read = source_reads_by_alias.get(alias)
+                if source_read is not None:
+                    cc_name = source_read.capture_contract
             if cc_name is not None:
                 cc_obj = cc_map.get(cc_name.removeprefix("CaptureContract:"))
                 if cc_obj is not None:

@@ -1610,7 +1610,14 @@ def _procedure_summary_lines(proc: ProcedureArtifact) -> dict[str, list[str]]:
 
     for node in proc.definition.nodes:
         if isinstance(node, ReadNode):
-            if node.query is not None:
+            if node.reads_source:
+                cc = (
+                    public_name(node.capture_contract.target.name)
+                    if node.capture_contract is not None
+                    else ""
+                )
+                inputs.append(f"{node.node_id}: source {node.source_id} captures=[{cc}]")
+            elif node.query is not None:
                 inputs.append(f"{node.node_id}: query {node.query.target.name}")
             elif node.claim_type is not None:
                 inputs.append(

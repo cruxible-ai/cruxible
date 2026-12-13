@@ -184,7 +184,7 @@ def _reads(reader: DefinitionReader, definition: Any) -> tuple[RunbookPreviewRea
     late = late_state_taps(definition)
     reads = []
     for node in definition.nodes:
-        if not isinstance(node, ReadNode):
+        if not isinstance(node, ReadNode) or node.reads_source:
             continue
         query_name: str | None = None
         kinds: set[str] = set()

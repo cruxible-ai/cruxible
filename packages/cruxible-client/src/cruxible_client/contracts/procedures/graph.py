@@ -126,6 +126,8 @@ def _reference_templates(
             )
             yield "where", node.where
     if isinstance(node, ReadNode):
+        if node.reads_source:
+            return
         if node.reads_claims:
             yield "subject_id", node.subject_id
         else:
@@ -450,7 +452,7 @@ def late_state_taps(definition: ProcedureDefinition) -> frozenset[str]:
     for node in definition.nodes:
         if isinstance(node, ProjectNode) and node.literal is not None:
             admission.add(node.as_)
-        if not isinstance(node, ReadNode):
+        if not isinstance(node, ReadNode) or node.reads_source:
             continue
         if _read_aliases(node) <= admission:
             admission.add(node.as_)

@@ -2536,7 +2536,7 @@ def bind_accepted_state_materials(
     for node in accepted.procedure.definition.nodes:
         if isinstance(node, ProjectNode) and node.literal is not None:
             values[node.as_] = normalize_canonical(node.literal)
-        if not isinstance(node, ReadNode) or node.as_ in late:
+        if not isinstance(node, ReadNode) or node.reads_source or node.as_ in late:
             continue
         read_parameters = state_tap_parameters(
             node, invocation_input=invocation_input, parameters=parameters, values=values
@@ -3692,7 +3692,8 @@ class ProcedureExecutor:
         sources = tuple(
             node
             for node in accepted.procedure.definition.nodes
-            if isinstance(node, CallNode) and node.acquires
+            if (isinstance(node, CallNode) and node.acquires)
+            or (isinstance(node, ReadNode) and node.reads_source)
         )
         if not sources:
             return
@@ -3717,10 +3718,19 @@ class ProcedureExecutor:
                 and occurrence.repeat_node_id is None
             )
             # Each capture field is pinned, ruled and decided on its own.
-            pins = {
-                field: self._pin(reference, label=f"call {node.node_id!r} captures")
-                for field, reference in node.captures.items()
-            }
+            if isinstance(node, ReadNode):
+                assert node.capture_contract is not None
+                pins = {
+                    "capture": self._pin(
+                        node.capture_contract,
+                        label=f"read {node.node_id!r} capture_contract",
+                    )
+                }
+            else:
+                pins = {
+                    field: self._pin(reference, label=f"call {node.node_id!r} captures")
+                    for field, reference in node.captures.items()
+                }
             contracts = {
                 field: self.capture_contracts.get(pin.artifact_digest)
                 for field, pin in pins.items()
@@ -3740,7 +3750,7 @@ class ProcedureExecutor:
                 if item.input_name.partition(".")[0] == node.as_
             )
             if supplied:
-                # Only a one-field call is substituted: its one capture output.
+                # A one-field call or native Source read is substituted: its one capture output.
                 field, contract_pin = next(iter(pins.items()))
                 key = f"{node.as_}.{field}"
                 selected = next(
@@ -3769,6 +3779,11 @@ class ProcedureExecutor:
                         "source_acquisition_plan_mismatch: supplied Source closure differs"
                     )
                 continue
+            if isinstance(node, ReadNode):
+                raise ExecutionError(
+                    "source_acquisition_plan_mismatch: governed Source read was not bound "
+                    "at admission"
+                )
             if len(matches) != 1:
                 raise ExecutionError(
                     "source_acquisition_plan_mismatch: Source occurrence is not exact"
@@ -4095,7 +4110,7 @@ class ProcedureExecutor:
                 ),
             )
             for node in procedure.definition.nodes
-            if isinstance(node, ReadNode) and node.as_ not in late
+            if isinstance(node, ReadNode) and not node.reads_source and node.as_ not in late
         }
         actual_state_inputs = {item.input_name: item for item in admission.accepted_state_inputs}
         if set(actual_state_inputs) != set(expected_state_inputs):
@@ -4165,7 +4180,10 @@ class ProcedureExecutor:
         nodes: dict[str, tuple[ReadNode | CallNode, str | None]] = {}
         for node in accepted.procedure.definition.nodes:
             if isinstance(node, ReadNode):
-                nodes[node.as_] = (node, None)
+                if node.reads_source:
+                    nodes[f"{node.as_}.capture"] = (node, "capture")
+                else:
+                    nodes[node.as_] = (node, None)
             elif isinstance(node, CallNode):
                 for name in node.captures:
                     nodes[f"{node.as_}.{name}"] = (node, name)
@@ -4205,18 +4223,24 @@ class ProcedureExecutor:
             node, field = found
             try:
                 validate_node_input_plane(node, run_input)
-                if (
-                    isinstance(run_input, LandedCaptureRunInputV1)
-                    and isinstance(node, CallNode)
-                    and field is not None
-                    and run_input.capture_contract_digest
-                    != self._pin(
-                        node.captures[field], label=f"call {node.node_id!r} captures"
-                    ).artifact_digest
-                ):
-                    raise ValueError(
-                        "landed Capture does not match its capture field's CaptureContract"
+                if isinstance(run_input, LandedCaptureRunInputV1) and field is not None:
+                    expected_cc = (
+                        node.capture_contract
+                        if isinstance(node, ReadNode) and node.reads_source
+                        else node.captures[field]
+                        if isinstance(node, CallNode)
+                        else None
                     )
+                    if (
+                        expected_cc is not None
+                        and run_input.capture_contract_digest
+                        != self._pin(
+                            expected_cc, label=f"{node.kind} {node.node_id!r} captures"
+                        ).artifact_digest
+                    ):
+                        raise ValueError(
+                            "landed Capture does not match its capture field's CaptureContract"
+                        )
             except ValueError as exc:
                 raise ProcedureBoundaryRefused(
                     "input_material_mismatch",
@@ -4477,6 +4501,23 @@ class ProcedureExecutor:
         started_ns: int,
     ) -> None:
         if isinstance(node, ReadNode):
+            if node.reads_source:
+                if node.as_ not in state.outputs:
+                    raise _RunRefusal(
+                        "source_acquisition_unavailable",
+                        f"Governed source {node.source_id!r} ({node.as_!r}) was not bound at "
+                        "admission.",
+                        node_id=node.node_id,
+                    )
+                record_summary(
+                    state.node_summaries,
+                    node.node_id,
+                    lambda: call_summary(("capture",), state.outputs.get(node.as_)),
+                )
+                self._extend_alias(
+                    state, node.as_, _node_policy_tokens(node, self.references) | state.control
+                )
+                return None
             if node.as_ in late_state_taps(accepted.procedure.definition):
                 self._run_late_read(node, accepted=accepted, admission=admission, state=state)
             if node.as_ not in state.outputs:
@@ -6280,7 +6321,7 @@ class ProcedureExecutor:
             and occurrence.operation_signature_digest == binding.operation_signature_digest
         )
 
-    def _acquisition_rule(self, node: CallNode, field: str) -> AcquisitionRule | None:
+    def _acquisition_rule(self, node: CallNode | ReadNode, field: str) -> AcquisitionRule | None:
         if self.acquisition_rules is None:
             return None
         # Each capture output's rule is named <alias>.<field>.

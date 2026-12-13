@@ -3764,6 +3764,7 @@ def _prepare_direct_external_run(
     all_bindings: Mapping[str, LineBinding] | None = None,
     pre_admitted_secret_plans: Mapping[str, ProviderSecretResolutionPlan] | None = None,
     can_read_restricted: bool = True,
+    workspace_file_reader: WorkspaceFileReader | None = None,
 ) -> (
     tuple[
         PreparedProcedureRun,
@@ -3806,6 +3807,7 @@ def _prepare_direct_external_run(
                 max_bytes=budget.max_capture_bytes,
                 actor_context=actor_context,
                 can_read_restricted=can_read_restricted,
+                workspace_file_reader=workspace_file_reader,
             )
         )
         in_contract = accepted_contract_resolver(instance, coordinate)(
@@ -4156,6 +4158,7 @@ def service_run_playbill_procedure(
                 parameters=request.parameters,
                 all_bindings=spec_bindings,
                 can_read_restricted=can_read_restricted,
+                workspace_file_reader=workspace_file_reader,
             )
             if isinstance(planned, ProcedureRunStateV2):
                 return planned
@@ -5150,6 +5153,7 @@ def _run_playbill_line_body(
             actor_context=actor_context.model_copy(update={"timestamp": evaluation_time}),
             already_bound={item.input.input_name: item for item in landed_materials},
             can_read_restricted=True,
+            workspace_file_reader=workspace_file_reader,
         )
     except TriggerCaptureRefused as exc:
         return _line_refusal_state(

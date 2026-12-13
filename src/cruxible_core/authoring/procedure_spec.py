@@ -154,17 +154,32 @@ def resolve_procedure_spec(
                 None,
             )
             kind_name = None if call is None else call.captures.get(field)
-            if call is None or kind_name is None:
-                # The graph law names a capture no acquiring call commits.
+            reads_list = False
+            if call is not None and kind_name is not None:
+                slot = spec.slots.get(call.slot)
+                if slot is not None:
+                    out = contract(slot_capability(call.slot, slot).out, path)
+                    reads_list = field in {name for name, _kind, _cap in capture_list_fields(out)}
+            elif field == "capture":
+                from cruxible_client.contracts.procedures.authored import ReadStep
+
+                source_read = next(
+                    (
+                        item
+                        for item in spec.steps
+                        if isinstance(item, ReadStep)
+                        and item.read == alias
+                        and item.source_id is not None
+                    ),
+                    None,
+                )
+                kind_name = None if source_read is None else source_read.capture_contract
+            if kind_name is None:
+                # The graph law names a capture no acquiring call or source read commits.
                 return {}
             kind = source(
                 "CaptureContract:" + kind_name.removeprefix("CaptureContract:"), path + ".capture"
             )
-            reads_list = False
-            slot = spec.slots.get(call.slot)
-            if slot is not None:
-                out = contract(slot_capability(call.slot, slot).out, path)
-                reads_list = field in {name for name, _kind, _cap in capture_list_fields(out)}
             node = LayoutExtractNode.model_validate(
                 {
                     "node_id": step.id or step.extract,
@@ -195,6 +210,28 @@ def resolve_procedure_spec(
             return {"row": row.model_dump(mode="json")}
 
         def resolve(kind: str, name: Any) -> Any:
+            if kind == "source":
+                authored_path = step_paths[id(name)]
+                resolved_source = source(
+                    "Source:" + name.source_id.removeprefix("Source:"),
+                    authored_path + ".source_id",
+                )
+                resolved_cc = source(
+                    "CaptureContract:" + name.capture_contract.removeprefix("CaptureContract:"),
+                    authored_path + ".capture_contract",
+                )
+                if (
+                    name.source_class is not None
+                    and getattr(resolved_source, "source_class", None) != name.source_class
+                ):
+                    raise ProcedureSpecError(
+                        "procedure_step_invalid",
+                        authored_path + ".source_class",
+                        f"Source:{name.source_id} has source_class "
+                        f"{getattr(resolved_source, 'source_class', None)!r}, not "
+                        f"{name.source_class!r}",
+                    )
+                return {"capture_contract": resolved_cc.identity.name}
             if kind == "query":
                 return source(
                     "QueryDefinition:" + name.query.removeprefix("QueryDefinition:"),

@@ -2700,6 +2700,17 @@ class PipelineDraft:
         needs_workspace_file = False
         file_step_specs: list[tuple[str, str, str | None, str | None, str, str, str | None]] = []
         # (step_name, input_field_name, path_param, literal_path, logical_source, cc, workspace)
+        source_step_specs: list[
+            tuple[
+                str,
+                str,
+                str,
+                Literal["workspace", "snapshot", "remote"],
+                str,
+                str,
+                dict[str, object],
+            ]
+        ] = []
         direct_capture_inputs: list[tuple[str, str]] = []  # (input_field_name, proc_param)
         state_step_specs: list[tuple[StatePipelineInput, str | None, str | None]] = []
         query_definitions_to_author: list[QueryDefinitionSpec] = []
@@ -2895,28 +2906,19 @@ class PipelineDraft:
                             }
                         )
                     elif isinstance(src_reg.spec, SnapshotSourceSpec | RemoteSourceSpec):
-                        # Non-workspace governed SourceRegistration: bound into
-                        # landed_capture_inputs at admission time; never reads disk.
-                        needs_workspace_file = True
-                        file_step_specs.append(
+                        # Non-workspace governed SourceRegistration: bound natively via
+                        # ReadNode(source_id=...) into landed_capture_inputs at admission;
+                        # never allocates a fake workspace.file@1 slot or sentinel path.
+                        source_step_specs.append(
                             (
                                 step_name,
                                 inp.name,
-                                None,
-                                f"__cruxible_source__/{inp.source_id}",
+                                inp.source_id,
+                                src_reg.source_class,
                                 logical,
                                 cc_clean,
-                                None,
+                                dict(rule_meta),
                             )
-                        )
-                        source_bindings_meta.append(
-                            {
-                                "source_id": inp.source_id,
-                                "source_class": src_reg.source_class,
-                                "output_key": f"{step_name}.capture",
-                                "logical_source": logical,
-                                **rule_meta,
-                            }
                         )
                     else:
                         raise PipelineError(
@@ -3439,6 +3441,25 @@ class PipelineDraft:
                 captures={capture_field: cc_clean},
             )
             reduce_call_inputs[inp_name] = fetched[capture_field]
+
+        for (
+            step_name,
+            inp_name,
+            source_id,
+            source_class,
+            logical_source,
+            cc_clean,
+            src_rule_meta,
+        ) in source_step_specs:
+            fetched = seq.read_source(
+                step_name,
+                source_id=source_id,
+                source_class=source_class,
+                capture_contract=cc_clean,
+                logical_source=logical_source,
+                acquisition=src_rule_meta or None,
+            )
+            reduce_call_inputs[inp_name] = fetched["capture"]
 
         for inp_name, param_name in direct_capture_inputs:
             reduce_call_inputs[inp_name] = seq.input[param_name]

@@ -244,6 +244,21 @@ def test_snapshot_source_bridge_and_retirement_fail_closed(
     assert pipe_intent.proposal_id is not None, pipe_intent.diagnostics
     _approve_and_activate(http, instance_id, reviewer, pipe_intent.proposal_id)
 
+    # Snapshot source_input compiles to native ReadNode(source_id=...) with no sentinel.
+    snap_inst = get_playbill_manager().get(instance_id)
+    snap_raw = snap_inst.blob_at(
+        snap_inst.accepted_coordinate().git_oid, "procedures/sec.snap_triage.json"
+    )
+    assert snap_raw is not None
+    assert b"__cruxible_source__" not in snap_raw
+    snap_doc = json.loads(snap_raw)
+    assert "read_file" not in snap_doc["definition"].get("slots", {})
+    assert any(
+        n.get("kind") == "read" and n.get("source_id") == "snap-advisories"
+        for n in snap_doc["definition"]["nodes"]
+    )
+    assert "source_bindings" not in snap_doc["definition"]["annotations"]["cruxible_pipeline_v1"]
+
     reducer_file = tmp_path / "snap_reducer.py"
     reducer_file.write_text(
         """def reduce(feed):
@@ -411,6 +426,23 @@ def test_remote_source_bridge_origin_freshness_budget_and_direct_capture_input(
     pipe_intent = pipe.submit(accept="never")
     assert pipe_intent.proposal_id is not None, pipe_intent.diagnostics
     _approve_and_activate(http, instance_id, reviewer, pipe_intent.proposal_id)
+
+    # Remote source_input compiles to native ReadNode(source_id=...) with no sentinel.
+    rem_inst = get_playbill_manager().get(instance_id)
+    rem_raw = rem_inst.blob_at(
+        rem_inst.accepted_coordinate().git_oid, "procedures/sec.remote_triage.json"
+    )
+    assert rem_raw is not None
+    assert b"__cruxible_source__" not in rem_raw
+    rem_doc = json.loads(rem_raw)
+    assert "read_file" not in rem_doc["definition"].get("slots", {})
+    assert any(
+        n.get("kind") == "read"
+        and n.get("source_id") == "remote-advisories"
+        and n.get("source_class") == "remote"
+        for n in rem_doc["definition"]["nodes"]
+    )
+    assert "source_bindings" not in rem_doc["definition"]["annotations"]["cruxible_pipeline_v1"]
 
     reducer_file = tmp_path / "remote_reducer.py"
     reducer_file.write_text(

@@ -19,7 +19,7 @@ from cruxible_client.contracts.procedures.capture_outputs import (
     TriggerTargetRefused,
     trigger_capture_output,
 )
-from cruxible_client.contracts.procedures.nodes import CallNode
+from cruxible_client.contracts.procedures.nodes import CallNode, ReadNode
 
 if TYPE_CHECKING:
     from cruxible_client.contracts.procedures.line_specs import LineSpec
@@ -27,8 +27,8 @@ if TYPE_CHECKING:
 
 def trigger_capture_target(
     line: LineSpec, procedure: AcceptedProcedure
-) -> tuple[CallNode, CaptureOutputDescriptor]:
-    """The acquiring call and the one capture output the Line's trigger substitutes."""
+) -> tuple[CallNode | ReadNode, CaptureOutputDescriptor]:
+    """The acquiring call or Source read and the capture output the Line's trigger substitutes."""
 
     if line.trigger_input is None:
         raise ValueError("this Line binds no trigger input")
@@ -37,11 +37,17 @@ def trigger_capture_target(
     node = next(
         item
         for item in definition.nodes
-        if isinstance(item, CallNode) and item.node_id == descriptor.node_path
+        if (isinstance(item, CallNode) or (isinstance(item, ReadNode) and item.reads_source))
+        and item.node_id == descriptor.node_path
     )
     selector = line.trigger_event
-    if selector is None or node.captures[descriptor.field].target != (
-        selector.capture_contract_identity
+    capture_ref = (
+        node.capture_contract if isinstance(node, ReadNode) else node.captures[descriptor.field]
+    )
+    if (
+        selector is None
+        or capture_ref is None
+        or capture_ref.target != (selector.capture_contract_identity)
     ):
         raise ValueError("trigger input CaptureContract differs from the event selector")
     return node, descriptor

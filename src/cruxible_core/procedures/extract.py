@@ -163,9 +163,13 @@ def extract_spec(node: LayoutExtractNode, kind: Any, row: Contract | None = None
 def extract_capture_ref(
     node: LayoutExtractNode, aliases: Mapping[str | None, object]
 ) -> ArtifactNameRef | None:
-    """The CaptureKind reference of the call field ``node`` reads, or ``None``."""
+    """The CaptureKind reference of the call or Source read field ``node`` reads, or ``None``."""
 
-    captures = getattr(aliases.get(node.capture_alias), "captures", None)
+    producer = aliases.get(node.capture_alias)
+    if getattr(producer, "reads_source", False) and node.capture_field == "capture":
+        source_cc = getattr(producer, "capture_contract", None)
+        return source_cc if isinstance(source_cc, ArtifactNameRef) else None
+    captures = getattr(producer, "captures", None)
     if not isinstance(captures, Mapping):
         return None
     found = captures.get(node.capture_field)

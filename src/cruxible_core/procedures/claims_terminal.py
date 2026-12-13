@@ -296,7 +296,7 @@ def expand_claims(
         producer = nodes.get(alias)
         if isinstance(producer, LayoutExtractNode):
             found: tuple[tuple[Any, ...], tuple[str, ...], bool] = ((producer,), (), False)
-        elif producer is None or isinstance(producer, ReadNode):
+        elif producer is None or (isinstance(producer, ReadNode) and not producer.reads_source):
             # Accepted-state reads and opaque computations cannot be receipted
             # as extraction. A derivation must bind its exact Claim inputs.
             found = ((), (), True)
@@ -311,7 +311,9 @@ def expand_claims(
                 sources.update((n.node_id, n) for n in parents)
                 transforms.update(dict.fromkeys(chain))
                 unsupported |= blocked
-            if isinstance(producer, CallNode):
+            if isinstance(producer, CallNode) or (
+                isinstance(producer, ReadNode) and producer.reads_source
+            ):
                 sources = {producer.node_id: producer}
             found = (tuple(sources.values()), tuple(transforms), unsupported)
         source_cache[alias] = found
