@@ -344,9 +344,9 @@ evidence: [catalog.quotes]
 ~~~
 
 ~~~text
-$ cruxible claim-type propose --input lead-time.yaml --name add-lead-time
-admitted  sha256:5f33eb98…  verdict=candidate
-landed: accepted at f91d19c76229
+$ cruxible write lead-time.yaml --because "Add lead-time field."
+status: accepted
+coordinate: f91d19c76229
 ~~~
 
 Each contract in `evidence` is admitted for the field's permitted roles
@@ -374,8 +374,8 @@ with the authored form:
 {"name": "catalog.fetched", "shape": "http_response"}
 ~~~
 
-`cruxible capture-contract propose --template` prints this form;
-`--template --expanded` includes its defaults. Propose it with `--input FILE`.
+`cruxible write --schema` prints the full definition schema including defaults;
+submit a `capture_contract` entry in `definitions` via `cruxible write`.
 The shapes are `http_response`, `procedure_output`, `foreign_span` and
 `database_snapshot`. Grade defaults to `observed`; a `derived` kind (a
 provider derive's output) is declared on `procedure_output`, `http_response`
@@ -595,8 +595,8 @@ contradiction back for review:
 
 ~~~text
 $ cruxible next
-repair  claim_contradicting_evidence_available  Claim:CLM-ef7f11e2…  next=cruxible.authoring.example
-  repair: cruxible authoring example claim-revision
+repair  claim_contradicting_evidence_available  Claim:CLM-ef7f11e2…  next=cruxible.write
+  repair: cruxible write --example
   or: cruxible retire CLM-ef7f11e2…
 ~~~
 

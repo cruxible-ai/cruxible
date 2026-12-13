@@ -1964,9 +1964,8 @@ def _closure_summary(message: str, tree: Mapping[str, bytes], *, removal: bool) 
     steps = []
     if others:
         steps.append(
-            "retire the definitions you authored over the kit in one authored change "
-            '("retire": true on each Line, Mandate, Trigger and Runbook; cruxible authoring '
-            "submit)"
+            "retire the definitions you authored over the kit in one write "
+            '("retire": true on each Line, Mandate, Trigger and Runbook via `cruxible write`)'
         )
     if claims:
         steps.append(
@@ -2516,7 +2515,7 @@ BASE_KIT_ID = "base"
 KIT_BASE_REQUIRED = "cruxible.kit.base_required"
 KIT_BASE_REQUIRED_REPAIR = (
     "Leave the base kit installed; to stop using one of its definitions, retire that "
-    "definition in an authored change (cruxible authoring submit)."
+    "definition in a write (`cruxible write` or `cx.tx(...)`)."
 )
 
 

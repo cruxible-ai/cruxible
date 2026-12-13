@@ -335,12 +335,12 @@ layout:
 ~~~
 
 ~~~text
-$ cruxible authoring submit row.json --brief
+$ cruxible write row.json --brief
 outcome: accepted
 ...
-$ cruxible capture-contract propose --input supplier-file.yaml
-admitted  sha256:6f108ce0…  verdict=candidate
-landed: accepted at f5091acc7af1
+$ cruxible write supplier-file.json --brief
+outcome: accepted
+...
 ~~~
 
 A layout needs a `json` or `csv` decoding. A CSV record set is every data row
@@ -504,7 +504,7 @@ go in through authoring as one change set, saved here as `automation.json`:
 ~~~
 
 ~~~text
-$ cruxible authoring submit automation.json --brief
+$ cruxible write automation.json --brief
 outcome: accepted
 ...
 ~~~

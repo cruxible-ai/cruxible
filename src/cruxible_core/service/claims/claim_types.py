@@ -273,7 +273,7 @@ class BuiltinClaimTypeSuperseded(FormatError):
             f"{self.error_code}: this instance holds a ClaimType {builtin} that differs from "
             "the built-in (an edit or an earlier version), so adopting would replace it; "
             f"read it with `cruxible get ClaimType:{builtin}` and change it with "
-            "`cruxible claim-type propose --input`"
+            "`cruxible write` (or `cruxible vocabulary apply`)"
         )
 
 

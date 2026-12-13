@@ -152,8 +152,7 @@ _HEADER = (
     "# Cruxible vocabulary: each kind and its fields (ClaimTypes).",
     "# Written by `cruxible vocabulary export`. Edit it, then `cruxible vocabulary plan`",
     "# and `cruxible vocabulary apply`. A kind or field left out is untouched; only",
-    "# `retired: true` retires. A field states what differs from the defaults",
-    "# (`cruxible claim-type propose --template --expanded` shows them).",
+    "# `retired: true` retires. A field states only what differs from the defaults.",
 )
 
 

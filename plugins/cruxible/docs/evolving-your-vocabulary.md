@@ -326,8 +326,8 @@ entry: `value` (below), `description`, `default_role`, `permitted_roles`,
 `evidence_admission_policy`,
 `evidence_freshness` (`{stale_after: P30D}`), `inverse`, `requires_complete_input`
 and `incomplete_fallback`, `allowed_subject_kinds` (for a field several kinds
-share), and the rest that `cruxible claim-type propose --template --expanded`
-prints with their defaults. Anything shorthand cannot say is written this way,
+share), and the rest of the ClaimType definition fields with their defaults
+(which `cruxible vocabulary export` renders faithfully). Anything shorthand cannot say is written this way,
 so an export never loses meaning (a ClaimType's `inverse` included; when some
 field cannot be written faithfully, export refuses once, naming each one).
 Export writes every field's `permitted_roles`, and `evidence_requirement:

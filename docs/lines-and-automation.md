@@ -333,12 +333,12 @@ layout:
 ~~~
 
 ~~~text
-$ cruxible authoring submit row.json --brief
-outcome: accepted
+$ cruxible write row.json --because "Add discontinued-line row contract."
+status: accepted
 ...
-$ cruxible capture-contract propose --input supplier-file.yaml
-admitted  sha256:6f108ce0…  verdict=candidate
-landed: accepted at f5091acc7af1
+$ cruxible write supplier-file.yaml --because "Add supplier capture contract."
+status: accepted
+coordinate: f5091acc7af1
 ~~~
 
 A layout needs a `json` or `csv` decoding. A CSV record set is every data row
@@ -502,8 +502,8 @@ go in through authoring as one change set, saved here as `automation.json`:
 ~~~
 
 ~~~text
-$ cruxible authoring submit automation.json --brief
-outcome: accepted
+$ cruxible write automation.json --because "Add Acme discontinued automation."
+status: accepted
 ...
 ~~~
 
@@ -545,7 +545,7 @@ it authorizes. Its validity is `expires_at` (an instant) or `expires` (a span:
 the change was prepared, and the span counts from it. The accepted Mandate
 holds both as instants, so a template with `expires` is portable and its
 window starts when it is submitted. Cron schedules are always UTC: 06:00 UTC, here. `cruxible
-authoring example line`, `trigger` and `procedure-mandate` print templates.
+write --schema` prints the `line`, `trigger`, and `procedure_mandate` definition schemas.
 
 ### Run it once
 

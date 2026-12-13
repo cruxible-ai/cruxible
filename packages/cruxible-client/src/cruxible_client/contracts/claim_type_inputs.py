@@ -673,7 +673,7 @@ def claim_type_input_defaults(
         raise ClaimTypeInputIncomplete(
             f"{ClaimTypeInputIncomplete.error_code}: a new ClaimType states "
             f"{', '.join(missing)}; every other field has a default "
-            "(`cruxible claim-type propose --template --expanded` shows them)"
+            "(`cruxible vocabulary export` shows live fields)"
         )
     if "allowed_subject_kinds" not in stated:
         data["allowed_subject_kinds"] = [value.predicate.rpartition(".")[0]]

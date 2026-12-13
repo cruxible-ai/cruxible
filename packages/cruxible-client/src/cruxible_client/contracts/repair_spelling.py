@@ -87,6 +87,78 @@ def _write_changes(values: Mapping[str, object]) -> list[dict[str, object]]:
     return [dict(item) for item in changes if isinstance(item, Mapping)]
 
 
+_AUTHORING_EXAMPLE_IMPORT = "from cruxible_client.authoring.examples import authoring_example; "
+_DOOR_EXAMPLE_NAMES: frozenset[str] = frozenset(
+    {
+        "claim-adjudicate-contradicting-evidence",
+        "claim-cite-supporting-evidence",
+        "claim-adjudicate-unreviewed-evidence",
+    }
+)
+_EXAMPLE_TO_DEFINITION_KIND: Mapping[str, str] = {
+    "claim-revision": "claim",
+    "claim-subject-relation": "claim",
+    "claim-type": "claim_type",
+    "claim-type-succession": "claim_type_succession",
+    "subject-kind": "subject_kind",
+    "procedure-mandate": "procedure_mandate",
+    "approval-policy": "approval_policy",
+    "procedure-runtime-policy": "procedure_runtime_policy",
+    "query-definition": "query_definition",
+    "query-claims-by-type": "query_definition",
+    "query-ontology": "query_definition",
+    "query-procedures": "query_definition",
+    "capture-contract": "capture_contract",
+    "line": "line",
+    "trigger": "trigger",
+    "procedure": "procedure",
+    "runbook": "runbook",
+}
+
+
+def _mcp_write_example_call(
+    example: str,
+    values: Mapping[str, object],
+    operands: tuple[str, ...],
+) -> str:
+    effective_operands = operands if "because" in operands else (*operands, "because")
+    if example == "change-set":
+        return _mcp_call(
+            "cruxible_write",
+            changes=placeholder("CHANGES"),
+            **_because(effective_operands),
+        )
+    kind = _EXAMPLE_TO_DEFINITION_KIND.get(example, example.replace("-", "_"))
+    stub: dict[str, object] = {"kind": kind}
+    claim_id = values.get("claim_id")
+    if example == "claim-revision" and isinstance(claim_id, str) and claim_id:
+        stub["revises"] = claim_id
+    if example == "procedure-mandate":
+        mandate_name = values.get("mandate_name")
+        line = values.get("line")
+        if isinstance(mandate_name, str) and mandate_name:
+            stub["name"] = mandate_name
+        if isinstance(line, str) and line:
+            stub["line_name"] = line
+    return _mcp_call("cruxible_write", definitions=[stub], **_because(effective_operands))
+
+
+def _sdk_write_example_call(example: str, values: Mapping[str, object]) -> str:
+    kwargs: dict[str, object] = {}
+    if example in _DOOR_EXAMPLE_NAMES:
+        claim_id = values.get("claim_id")
+        capture_digest = values.get("capture_digest")
+        if (
+            isinstance(claim_id, str)
+            and claim_id
+            and isinstance(capture_digest, str)
+            and capture_digest
+        ):
+            kwargs["claim_id"] = claim_id
+            kwargs["capture_digest"] = capture_digest
+    return _AUTHORING_EXAMPLE_IMPORT + _sdk_call("authoring_example", example, **kwargs)
+
+
 def _write_definitions(values: Mapping[str, object]) -> list[dict[str, object]]:
     definitions = values.get("definitions")
     if not isinstance(definitions, list | tuple):
@@ -256,6 +328,8 @@ def _mcp_repair_call(
             return _mcp_call("cruxible_write", changes=changes, **_because(operands))
         if definitions := _write_definitions(values):
             return _mcp_call("cruxible_write", definitions=definitions, **_because(operands))
+        if example := text("example"):
+            return _mcp_write_example_call(example, values, operands)
         return None
     if operation == "cruxible.get" and text("ref"):
         return _mcp_call("cruxible_get", ref=text("ref"))
@@ -387,6 +461,8 @@ def _sdk_repair_call(
                 )
                 + ".commit()"
             )
+        if example := text("example"):
+            return _sdk_write_example_call(example, values)
         return None
     if operation == "cruxible.get" and (ref := text("ref")):
         return _sdk_call("cx.get", ref)
@@ -601,6 +677,9 @@ def next_repair_command(
                 + " - <<< "
                 + shlex.quote(canonical_json({"definitions": definitions}))
             )
+        example = values.get("example")
+        if isinstance(example, str) and example:
+            return "cruxible write --example"
         return None
     elif operation == "cruxible.get":
         ref = values.get("ref")

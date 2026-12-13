@@ -187,7 +187,8 @@ def test_a_contract_that_does_not_authorize_erasure_refuses_with_the_repair(
     assert "retention_erasure_policy" not in text and "playbill." not in text
     assert isinstance(error.repair, HandEditRepair)
     assert error.repair.hand_edit.target == world.contract.identity.qualified
-    assert "capture-contract propose" in error.repair.hand_edit.required_change
+    assert "cruxible write" in error.repair.hand_edit.required_change
+    assert "capture-contract propose" not in error.repair.hand_edit.required_change
     status, body = error_to_response(error)
     assert status == 409 and body.error_code == "cruxible.capture.erasure_prohibited"
     assert body.repair == error.repair

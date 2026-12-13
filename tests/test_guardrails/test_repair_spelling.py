@@ -326,3 +326,44 @@ def test_next_rows_built_by_the_previous_derivation_are_rebuilt() -> None:
     # At least the rebuild that changed the rows' commands (16; 17 moved freshness).
     assert facts.FORMAT >= 16
     assert f"CHECK(v={facts.FORMAT})" in "".join(facts._SCHEMA)
+
+
+def test_example_only_write_repairs_emit_commands_on_all_three_surfaces() -> None:
+    """W2A R1 #5: example-only cruxible.write repairs compose usable next commands everywhere."""
+
+    from cruxible_client.contracts.repair_spelling import next_repair_command
+
+    for example, extra in (
+        ("line", {}),
+        ("trigger", {}),
+        ("subject-kind", {}),
+        ("procedure-mandate", {}),
+        ("claim-revision", {"claim_id": "CLM-" + "a" * 32}),
+    ):
+        args = {"example": example, **extra}
+        cli_cmd = next_repair_command("cruxible.write", arguments=args, surface="cli")
+        mcp_cmd = next_repair_command("cruxible.write", arguments=args, surface="mcp")
+        sdk_cmd = next_repair_command("cruxible.write", arguments=args, surface="sdk")
+        assert cli_cmd == "cruxible write --example", (example, cli_cmd)
+        assert mcp_cmd is not None and mcp_cmd.startswith("cruxible_write("), (example, mcp_cmd)
+        assert "<TEXT>" in mcp_cmd, (example, mcp_cmd)
+        assert sdk_cmd is not None and "authoring_example(" in sdk_cmd, (example, sdk_cmd)
+
+
+def test_sdk_create_repair_uses_valid_put_raw_create_key() -> None:
+    """W2A R1 #5: _sdk_create_repair emits create_key= (not key=) matching Tx.put_raw."""
+
+    from cruxible_client.authoring.tx import Tx
+    from cruxible_client.contracts.write import CreateChange
+    from cruxible_core.service.authoring.write_verbs import _sdk_create_repair
+
+    rendered = _sdk_create_repair("dev.item", ("dev.item.slug",), "dev.item/abc")
+    assert 'tx.put_raw("dev.item", create_key={"slug": <value>})' in rendered
+    assert ", key={" not in rendered
+
+    # Calling Tx.put_raw with the exact rendered keyword produces a valid CreateChange.
+    tx = Tx(None, because="test")  # type: ignore[arg-type]
+    tx._resolve_existing_subject_id = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    tx.put_raw("dev.item", create_key={"slug": "abc"})
+    assert len(tx._changes) == 1
+    assert isinstance(tx._changes[0], CreateChange)

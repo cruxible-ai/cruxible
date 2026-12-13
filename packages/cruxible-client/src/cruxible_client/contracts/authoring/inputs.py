@@ -908,8 +908,9 @@ def _claim_payload(value: ClaimInput) -> ClaimAuthoringPayload:
         raise AuthoringInputError(
             "cruxible.authoring.working_selection_requires_bind",
             "input.source",
-            "compile and submit cannot observe local working-source bytes.",
-            "Run cruxible authoring bind with this input and the selected local file.",
+            "Server-side definition lowering cannot observe local working-source bytes.",
+            "Observe the local file client-side through `cruxible write` (or `cx.tx(...)` "
+            "file/section evidence) and pass the resulting evidence or existing_capture digest.",
         )
     if isinstance(value.source, ExistingCaptureInput):
         if value.citation_role is None:
@@ -975,8 +976,8 @@ def lower_bound_claim_input(
         raise AuthoringInputError(
             "cruxible.authoring.bind_requires_working_selection",
             "input.source",
-            "authoring bind accepts only a working_selection source.",
-            "Use create or compile for self_source input.",
+            "lower_bound_claim_input accepts only a working_selection source.",
+            "Submit self_source inputs directly through `cruxible write` or `cx.tx(...)`.",
         )
     if observation.source_id != value.source.source_id:
         raise AuthoringInputError(

@@ -635,7 +635,7 @@ def _sdk_create_repair(kind: str, keys: Sequence[str], named: str) -> str:
     parts = ", ".join(
         f"{json.dumps(predicate.removeprefix(kind + '.'))}: <value>" for predicate in keys
     )
-    key = f", key={{{parts}}}" if keys else ""
+    key = f", create_key={{{parts}}}" if keys else ""
     return (
         f"Create it in this transaction: new = tx.put_raw({json.dumps(kind)}{key}), and pass new "
         f"where this change names {named}"
@@ -2518,8 +2518,8 @@ class _Planner:
                 change=index,
                 repair=(
                     f"Declare `inverse` on ClaimType {claim_type.predicate} (its "
-                    "key and evidence_rules) through claim-type propose; or retire the values "
-                    "that no longer hold"
+                    "key and evidence_rules) through `cruxible write` (or `cruxible vocabulary "
+                    "apply`); or retire the values that no longer hold"
                 ),
                 field_path=path,
             )

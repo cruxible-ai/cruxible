@@ -144,8 +144,8 @@ query_definition:
 ~~~
 
 ~~~text
-$ cruxible authoring submit parts-in-category.yaml --brief
-outcome: accepted
+$ cruxible write parts-in-category.yaml --because "Add parts-in-category query."
+status: accepted
 ...
 $ cruxible query --name catalog.parts_in_category --param category=brakes
 subject               title                     flags

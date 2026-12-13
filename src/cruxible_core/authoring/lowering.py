@@ -1655,8 +1655,8 @@ def _refuse_citation_into_projection_window(
             "were not presented, so this span cannot be proved outside them.",
             repair_kind="present_source_content",
             repair_description=(
-                "Cite through the SDK or `authoring bind`, which hand over the page "
-                "(`source_content_base64`) when it declares a block."
+                "Cite through `cruxible write` or the SDK (`cx.tx(...)`), which hand over the "
+                "page (`source_content_base64`) when it declares a block."
             ),
         )
     stamped = {window.block_id for window in stamped_projection_windows(page)}
