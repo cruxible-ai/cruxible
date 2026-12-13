@@ -22,11 +22,6 @@ from cruxible_client.advanced import (
 )
 from cruxible_client.authoring.bind import bind_working_selection_input
 from cruxible_client.authoring.examples import authoring_example
-from cruxible_client.authoring.inputs import (
-    ClaimInput,
-    ProcedureInput,
-    QueryDefinitionInput,
-)
 from cruxible_client.authoring.sdk import ClaimTypeDraft
 from cruxible_client.contracts import ClaimViewRecord
 from cruxible_client.contracts.artifacts import (
@@ -34,6 +29,11 @@ from cruxible_client.contracts.artifacts import (
     ArtifactLifecycle,
 )
 from cruxible_client.contracts.attestations import ApprovalStatement
+from cruxible_client.contracts.authoring.inputs import (
+    ClaimInput,
+    ProcedureInput,
+    QueryDefinitionInput,
+)
 from cruxible_client.contracts.authoring.models import PreflightResult
 from cruxible_client.contracts.captures import (
     COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT,

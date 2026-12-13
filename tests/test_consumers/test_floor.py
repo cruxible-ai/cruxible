@@ -715,13 +715,13 @@ def test_delivery_keeps_the_world_stub_current_rendering_only_on_vocabulary_chan
     instance_id = instance.descriptor.instance_id
     registry.set_floor_delivery(instance_id, True)
     renders = []
-    real = floor.render_vocabulary_stub
+    real = floor.render_schema_stub
 
     def counted(envelopes, **values):
         renders.append(values["coordinate"].git_oid)
         return real(envelopes, **values)
 
-    monkeypatch.setattr(floor, "render_vocabulary_stub", counted)
+    monkeypatch.setattr(floor, "render_schema_stub", counted)
     stub = workspace / ".cruxible" / "schema.py"
 
     refresh_floor(instance, instance_id)

@@ -42,7 +42,7 @@ def pages_world(
     acquisition: dict[str, Any] | None = None,
     trigger_input: str | None = None,
 ) -> Any:
-    from cruxible_client.authoring.inputs import LineInput
+    from cruxible_client.contracts.authoring.inputs import LineInput
     from cruxible_client.contracts.captures import capture_contract_path, render_capture_contract
     from cruxible_client.contracts.providers import (
         ProviderDistributionRef,

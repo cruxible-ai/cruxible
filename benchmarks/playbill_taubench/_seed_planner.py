@@ -1,66 +1,9 @@
-"""The seed bundle: a directory of authoring JSONs, grouped into proposals.
+"""Benchmark-local offline seed bundle planner for the §11.8 TauBench arm recipe.
 
-§10.5 already says what a bundle *is* -- "a namespaced seed bundle/manifest
-containing ClaimTypes, Subjects, Claims, QueryDefinitions, Procedures,
-Documents, and dependencies. Installing or upgrading it generates an ordinary
-dependency-closed change set" -- and every word of that is a statement about
-existing machinery. This module adds no admission path, no operation, and no
-authority. It reads a bundle's bytes and answers exactly one question:
-
-    which of the served operations that already exist, in which order, carrying
-    which entries, is the *fewest* proposals this bundle can legally become?
-
-Why the answer is not "one"
----------------------------
-A change set settles as one indivisible generation, so the temptation is to want
-one proposal for the whole bundle. Two facts make that impossible and both are
-load-bearing:
-
-*The frozen v1 plan grammar grouped expert Claims under one plural operation.*
-That authoring operation has since retired, and legacy-shaped Claim payloads
-now refuse at plan time rather than grouping under the retired name. Seed
-application is no longer a sanctioned write surface; this module renders the
-deterministic plan for ClaimInput-shaped bundles only.
-
-*A proposal settles against the base it was admitted at.* Two proposals opened
-against one accepted head cannot both activate -- the second refuses with
-"settlement base is not the current main ref" -- so a plan is a **sequence** and
-the caller must approve and activate each group before the next is submitted.
-That is why applying a bundle is one group per invocation and why approval and
-activation stay outside this module entirely: they are separate governed acts
-and a seeding convenience may not perform them.
-
-Where the minimization actually comes from
-------------------------------------------
-Legacy Claim payloads declared dependency closures. A ClaimType or Subject that
-one of those payloads carries needs no separate group in the frozen plan. So
-the plan is:
-
-* every Claim in the bundle -> its own authoring group;
-* carried entries are a frozen-grammar concept with no reachable producer
-  (legacy dependency-closure payloads refuse), so ``plan.carried`` is always
-  empty in any returned plan;
-* everything else -> one proposal each, on the operation that already exists
-  for it.
-
-The minimization is therefore a fact about the bundle's own declared closures,
-not a judgment this module makes. It never rewrites an authoring to add a
-closure, because deciding that a Claim should carry a Subject is exactly the
-kind of authoring decision the closure laws exist to adjudicate at admission.
-
-Refusing rather than guessing
------------------------------
-A bundle that declares a ClaimType at top level *and* carries a different
-ClaimType for the same predicate inside a Claim is asking for two byte strings
-at one canonical path in one generation. There is no later moment at which those
-could be reconciled, which is precisely the cross-authoring conflict
-the former apply surface refused before reaching the proposal service. This
-module still refuses it at plan time so the pure plan remains deterministic.
-
-Nothing here touches a filesystem, a clock, or a network. The CLI reads the
-directory and drives the operations; this module maps bytes to a plan, exactly
-as the render lens maps accepted state to a tree and the stash maps regions to a
-record.
+Reuses the frozen v1 seed-plan and seed-group identity verifier in
+``cruxible_client.contracts._legacy.seed_identity`` so run manifests continue
+to record identical frozen ``plan_digest`` values without keeping the retired
+offline planner inside ``packages/cruxible-client``.
 """
 
 from __future__ import annotations
@@ -70,10 +13,21 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict
 
-from cruxible_client.authoring.inputs import ClaimInput, ProcedureInput
-from cruxible_client.contracts.canonical import Sha256Value, canonical_bytes, typed_digest
+from cruxible_client.contracts._legacy.seed_identity import (
+    SEED_BUNDLE_DIGEST_DOMAIN,
+    SEED_GROUP_OPERATION_DIGEST_DOMAIN,
+    SeedCarriedEntry,
+    SeedEntryKind,
+    SeedPlan,
+    SeedProposalGroup,
+    seed_group_operation_digest,
+    seed_group_proposal_name,
+    seed_plan_digest,
+)
+from cruxible_client.contracts.authoring.inputs import ClaimInput, ProcedureInput
+from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.claim_types import ClaimType
 from cruxible_client.contracts.claims import ClaimStatement
 from cruxible_client.contracts.documents import DocumentShell
@@ -82,26 +36,7 @@ from cruxible_client.contracts.query.definitions import validate_query_definitio
 from cruxible_client.contracts.query.grammar import byte_sorted
 from cruxible_client.contracts.subjects import SubjectShell
 
-SEED_BUNDLE_DIGEST_DOMAIN: Final = "playbill-seed-plan-v1"
-SEED_GROUP_OPERATION_DIGEST_DOMAIN: Final = "playbill-seed-group-operation-v1"
-
 SEED_BODY_DIRECTORY: Final = "bodies"
-"""Raw bytes stored through the ordinary body-store operation before any propose.
-
-A foreign-source citation names a content digest, and a Document names a body
-digest; both must already be in the instance's CAS when the artifact citing them
-is proposed. Committing the bytes beside the authoring that cites them is what
-makes a bundle self-contained and its digests checkable by anyone reading it.
-"""
-
-SeedEntryKind = Literal[
-    "claim_type",
-    "subject",
-    "document",
-    "claim",
-    "query_definition",
-    "procedure",
-]
 
 SEED_ENTRY_DIRECTORIES: Final[Mapping[str, SeedEntryKind]] = {
     "claim-types": "claim_type",
@@ -111,8 +46,6 @@ SEED_ENTRY_DIRECTORIES: Final[Mapping[str, SeedEntryKind]] = {
     "query-definitions": "query_definition",
     "procedures": "procedure",
 }
-"""Bundle subdirectory -> what the JSONs inside it author. There is no manifest
-file: the layout *is* the manifest, and the plan below is its rendering."""
 
 SEED_GROUP_OPERATIONS: Final[Mapping[SeedEntryKind, str]] = {
     "claim_type": "playbill_propose_claim_type_input",
@@ -121,9 +54,6 @@ SEED_GROUP_OPERATIONS: Final[Mapping[SeedEntryKind, str]] = {
     "query_definition": "playbill_authoring_submit",
     "procedure": "playbill_authoring_submit",
 }
-"""The served operation each group submits through. Every one of these existed
-before this module did; the table is written out so that "zero new served ops"
-is readable rather than asserted."""
 
 _GROUP_ORDER: Final[tuple[SeedEntryKind, ...]] = (
     "claim_type",
@@ -133,10 +63,8 @@ _GROUP_ORDER: Final[tuple[SeedEntryKind, ...]] = (
     "query_definition",
     "procedure",
 )
-"""Dependency order. Uncarried ClaimTypes and Subjects have to be accepted before
-the Claims that reference without carrying them; a QueryDefinition pins the
-ClaimType digests it projects, so it comes last. Documents depend on nothing in
-the bundle but their own stored body, and sort where they are harmless."""
+
+_REF_SAFE: Final = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_.-")
 
 
 class SeedBundleError(CruxibleError):
@@ -157,86 +85,6 @@ class SeedBundleEntry(_StrictSeedModel):
     payload: dict[str, Any]
 
 
-_REF_SAFE: Final = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_.-")
-
-
-def proposal_slug(group_id: str) -> str:
-    """Fold one group id into the seed-plan v1 presentation-slug grammar.
-
-    A group id names an artifact and is written for a person to select --
-    `query_definition:project.work_items`. The v1 plan retains its short slug for
-    byte compatibility and human display, but proposal refs are now machine-owned
-    content addresses from :func:`seed_group_proposal_name`.
-    """
-
-    folded = "".join(item if item in _REF_SAFE else "-" for item in group_id.lower())
-    trimmed = folded.strip("-.") or "group"
-    return trimmed if trimmed[0].isalpha() else f"g-{trimmed}"
-
-
-class SeedProposalGroup(_StrictSeedModel):
-    """One proposal the plan will submit, and the reason it is exactly one."""
-
-    tag: Literal["playbill-seed-proposal-group-v1"] = "playbill-seed-proposal-group-v1"
-    group_id: str
-    proposal_slug: str
-    kind: SeedEntryKind
-    operation: str
-    entry_paths: tuple[str, ...] = Field(min_length=1)
-    rationale: str
-
-    @field_validator("entry_paths")
-    @classmethod
-    def _entry_paths(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        if value != byte_sorted(value):
-            raise ValueError("a seed group's entry paths must be sorted and unique")
-        return value
-
-
-class SeedCarriedEntry(_StrictSeedModel):
-    """One bundle entry that needs no proposal because a Claim already carries it."""
-
-    tag: Literal["playbill-seed-carried-entry-v1"] = "playbill-seed-carried-entry-v1"
-    path: str
-    kind: SeedEntryKind
-    identity: str
-    carried_by: str
-    """The Claim authoring whose declared closure admits it."""
-
-
-class SeedPlan(_StrictSeedModel):
-    """The whole grouping, before a byte is stored or a proposal is opened.
-
-    Deterministic in the bundle's bytes alone: no clock, no accepted state, no
-    instance. That is what lets `--plan` answer offline and lets a run manifest
-    pin `plan_digest` as evidence that two arms seeded the same world.
-    """
-
-    tag: Literal["playbill-seed-plan-v1"] = "playbill-seed-plan-v1"
-    proposal_name: str
-    body_paths: tuple[str, ...] = ()
-    groups: tuple[SeedProposalGroup, ...] = ()
-    carried: tuple[SeedCarriedEntry, ...] = ()
-
-    @field_validator("body_paths")
-    @classmethod
-    def _body_paths(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        if value != byte_sorted(value):
-            raise ValueError("seed body paths must be sorted and unique")
-        return value
-
-    @property
-    def group_ids(self) -> tuple[str, ...]:
-        return tuple(item.group_id for item in self.groups)
-
-    def group(self, group_id: str) -> SeedProposalGroup:
-        for item in self.groups:
-            if item.group_id == group_id:
-                return item
-        named = ", ".join(self.group_ids) or "none"
-        raise SeedBundleError(f"no seed group named {group_id}; this bundle plans: {named}")
-
-
 class SeedPlanResult(_StrictSeedModel):
     tag: Literal["playbill-seed-plan-result-v1"] = "playbill-seed-plan-result-v1"
     plan: SeedPlan
@@ -244,53 +92,12 @@ class SeedPlanResult(_StrictSeedModel):
     rendered: tuple[str, ...]
 
 
-_UNDIGESTED_PLAN_FIELDS: Final = frozenset({"tag", "proposal_name"})
-"""What the plan digest deliberately leaves out.
+def proposal_slug(group_id: str) -> str:
+    """Fold one group id into the seed-plan v1 presentation-slug grammar."""
 
-The digest answers "is this the same world?", so it commits to the bundle's
-entries, bodies, and grouping and to nothing about the invocation. The proposal
-name is the operator's label for one application; two harnesses seeding the
-identical bundle under different names have seeded the identical world, and a
-digest that disagreed would be measuring the wrong thing."""
-
-
-def seed_plan_digest(plan: SeedPlan) -> Sha256Value:
-    """Digest the plan, so a run manifest can pin the world it seeds."""
-
-    return typed_digest(
-        Sha256Value,
-        SEED_BUNDLE_DIGEST_DOMAIN,
-        {
-            key: value
-            for key, value in plan.model_dump(mode="json").items()
-            if key not in _UNDIGESTED_PLAN_FIELDS
-        },
-    )
-
-
-def seed_group_operation_digest(
-    plan: SeedPlan,
-    group: SeedProposalGroup,
-) -> Sha256Value:
-    """Bind one planned group to its exact, name-independent bundle content."""
-
-    return typed_digest(
-        Sha256Value,
-        SEED_GROUP_OPERATION_DIGEST_DOMAIN,
-        {
-            "plan_digest": seed_plan_digest(plan).tagged,
-            "group_id": group.group_id,
-        },
-    )
-
-
-def seed_group_proposal_name(plan: SeedPlan, group: SeedProposalGroup) -> str:
-    """Return the machine-owned proposal-ref leaf for one seed operation."""
-
-    return f"seed-{seed_group_operation_digest(plan, group).value}"
-
-
-# -- reading a bundle -------------------------------------------------------
+    folded = "".join(item if item in _REF_SAFE else "-" for item in group_id.lower())
+    trimmed = folded.strip("-.") or "group"
+    return trimmed if trimmed[0].isalpha() else f"g-{trimmed}"
 
 
 def _decode(path: str, content: bytes) -> dict[str, Any]:
@@ -304,19 +111,6 @@ def _decode(path: str, content: bytes) -> dict[str, Any]:
 
 
 def _identity_of(path: str, kind: SeedEntryKind, payload: Mapping[str, Any]) -> str:
-    """Name one entry by the identity its grouping turns on, and nothing more.
-
-    Deliberately partial. Grouping needs each entry's canonical identity and,
-    for a Claim, the statement that identity comes from; it does not need the
-    entry to be *admissible*, and checking that here would mean re-implementing
-    the admission laws in a seeding convenience. A bundle whose ClaimType is
-    well-formed but unacceptable is refused by the propose operation, with the
-    law's own diagnostics, which is the only place that answer is authoritative.
-
-    So the models validated here are exactly the ones this module reads fields
-    out of, and every one of them lives inside this package.
-    """
-
     try:
         if kind == "claim_type":
             return ClaimType.model_validate(payload).predicate
@@ -340,13 +134,6 @@ def _identity_of(path: str, kind: SeedEntryKind, payload: Mapping[str, Any]) -> 
 
 
 def read_seed_bundle(files: Mapping[str, bytes]) -> tuple[SeedBundleEntry, ...]:
-    """Read a bundle's files into typed, byte-sorted entries.
-
-    ``files`` is keyed by bundle-relative POSIX path. A file outside the known
-    directories refuses rather than being ignored: silently skipping part of a
-    bundle would make "this bundle was applied" untrue in a way nobody could see.
-    """
-
     entries: list[SeedBundleEntry] = []
     for path in byte_sorted(tuple(files)):
         if path.startswith(f"{SEED_BODY_DIRECTORY}/"):
@@ -372,20 +159,9 @@ def read_seed_bundle(files: Mapping[str, bytes]) -> tuple[SeedBundleEntry, ...]:
     return tuple(entries)
 
 
-# -- grouping ---------------------------------------------------------------
-
-
 def _carried_closures(
     entries: tuple[SeedBundleEntry, ...],
 ) -> tuple[dict[str, tuple[bytes, str]], dict[str, tuple[bytes, str]]]:
-    """Index what the bundle's Claims already declare they carry.
-
-    Returns `(claim types, subjects)`, each mapping identity -> (canonical bytes,
-    the Claim path that carries it). Two Claims carrying byte-identical copies
-    deduplicate exactly as the batch service deduplicates them; two carrying
-    different bytes is the cross-authoring conflict, refused here by name.
-    """
-
     claim_types: dict[str, tuple[bytes, str]] = {}
     subjects: dict[str, tuple[bytes, str]] = {}
 
@@ -428,8 +204,6 @@ def _carried_closures(
 
 
 def plan_seed_bundle(files: Mapping[str, bytes], *, proposal_name: str) -> SeedPlan:
-    """Group one bundle into the fewest proposals its own closures allow."""
-
     if not proposal_name.strip():
         raise SeedBundleError("a seed bundle application needs a proposal name")
     entries = read_seed_bundle(files)
@@ -529,8 +303,6 @@ def plan_seed_bundle(files: Mapping[str, bytes], *, proposal_name: str) -> SeedP
 
 
 def render_seed_plan(plan: SeedPlan) -> tuple[str, ...]:
-    """The human rendering: what will be proposed, in order, and what rides along."""
-
     lines = [
         f"Seed plan for {plan.proposal_name}: {len(plan.groups)} proposal(s), "
         f"{len(plan.body_paths)} body file(s), digest {seed_plan_digest(plan).tagged}"
@@ -544,8 +316,6 @@ def render_seed_plan(plan: SeedPlan) -> tuple[str, ...]:
 
 
 def read_seed_bundle_files(root: Path) -> dict[str, bytes]:
-    """Read one bundle without following symlinks or escaping its root."""
-
     try:
         bundle_root = root.expanduser().resolve(strict=True)
     except OSError as exc:
@@ -578,8 +348,8 @@ def plan_seed_directory(root: Path, *, proposal_name: str) -> SeedPlanResult:
 __all__ = [
     "SEED_BODY_DIRECTORY",
     "SEED_BUNDLE_DIGEST_DOMAIN",
-    "SEED_GROUP_OPERATION_DIGEST_DOMAIN",
     "SEED_ENTRY_DIRECTORIES",
+    "SEED_GROUP_OPERATION_DIGEST_DOMAIN",
     "SEED_GROUP_OPERATIONS",
     "SeedBundleEntry",
     "SeedBundleError",

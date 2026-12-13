@@ -17,9 +17,9 @@ from cruxible_client.contracts.claims import (
     render_claim,
 )
 from cruxible_client.contracts.semantic import SemanticAddress
-from cruxible_core.compiler.assembler import PYTHON_REFERENCE_ASSEMBLER
 from cruxible_core.compiler.projection_artifacts import parse_projection_tree
-from cruxible_core.indexes.sqlite import ProjectionHandle, initialize_projection_database
+from cruxible_core.indexes.sqlite import ProjectionHandle
+from cruxible_core.indexes.typed_sqlite import populate_logical_connection
 from cruxible_core.indexes.typed_state import TypedStateReader
 from tests.test_claims.test_claim_type_migrations import _accepted_claim_world
 
@@ -44,19 +44,18 @@ def _stored_claim(claim_world, tmp_path, claim):
         {path: content},
         bodies=instance.body_store(),
     )
-    database = tmp_path / "values.sqlite"
-    initialize_projection_database(
-        database,
-        request=request,
-        parsed=parsed,
-        sources={path: content},
-        assembler_implementation=PYTHON_REFERENCE_ASSEMBLER,
-        bodies=instance.body_store(),
-    )
     oid = hashlib.new(
         request.git_object_format, b"blob " + str(len(content)).encode("ascii") + b"\0" + content
     ).hexdigest()
-    with closing(sqlite3.connect(database)) as connection:
+    with closing(sqlite3.connect(":memory:")) as connection:
+        populate_logical_connection(
+            connection,
+            request=request,
+            parsed=parsed,
+            sources={path: content},
+            repository=instance._ledger,
+            bodies=instance.body_store(),
+        )
         connection.row_factory = sqlite3.Row
         reader = TypedStateReader(
             connection,
@@ -172,16 +171,15 @@ def test_filtered_claim_selection_distinguishes_selectors_before_materialization
         {path: content},
         bodies=instance.body_store(),
     )
-    database = tmp_path / "filter.sqlite"
-    initialize_projection_database(
-        database,
-        request=request,
-        parsed=parsed,
-        sources={path: content},
-        assembler_implementation=PYTHON_REFERENCE_ASSEMBLER,
-        bodies=instance.body_store(),
-    )
-    with closing(sqlite3.connect(database)) as connection:
+    with closing(sqlite3.connect(":memory:")) as connection:
+        populate_logical_connection(
+            connection,
+            request=request,
+            parsed=parsed,
+            sources={path: content},
+            repository=instance._ledger,
+            bodies=instance.body_store(),
+        )
         connection.row_factory = sqlite3.Row
         materialized = []
 

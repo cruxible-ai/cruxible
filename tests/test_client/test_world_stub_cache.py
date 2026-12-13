@@ -9,10 +9,10 @@ from typing import Any
 
 import pytest
 
-from cruxible_client.authoring.world_stub_cache import (
-    WORLD_STUB_MODULE,
-    cached_world_stub,
-    world_stub_cache_directory,
+from cruxible_client.authoring.schema_stub import (
+    SCHEMA_STUB_MODULE,
+    cached_schema_stub,
+    schema_stub_cache_directory,
 )
 from cruxible_client.contracts.orient import OrientPredicate, OrientSubjectKind
 
@@ -75,16 +75,16 @@ def context_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def test_the_stub_lives_beside_the_cli_context_keyed_by_instance(context_path: Path) -> None:
     client, render = _Client(), _Render()
-    cached = cached_world_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
+    cached = cached_schema_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
 
     assert cached.path == context_path.parent.resolve() / "stubs" / "inst_a" / "schema.py"
-    assert cached.directory == world_stub_cache_directory("inst_a")
-    assert WORLD_STUB_MODULE == "schema"
+    assert cached.directory == schema_stub_cache_directory("inst_a")
+    assert SCHEMA_STUB_MODULE == "schema"
     assert cached.status == "rendered"
     assert cached.path.read_text(encoding="utf-8") == _stub("1")
     assert cached.vocabulary_digest == "sha256:" + "1" * 64
     # An id that is not a safe path component never names a path of its own.
-    assert world_stub_cache_directory("../x").name.startswith("sha256-")
+    assert schema_stub_cache_directory("../x").name.startswith("sha256-")
 
 
 def test_an_unchanged_head_reuses_the_stub_from_any_cwd_with_one_head_read(
@@ -96,10 +96,10 @@ def test_an_unchanged_head_reuses_the_stub_from_any_cwd_with_one_head_read(
     second_worktree.mkdir()
 
     monkeypatch.chdir(first_repo)
-    first = cached_world_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
+    first = cached_schema_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
     orients_after_first = len(client.orients)
     monkeypatch.chdir(second_worktree)
-    second = cached_world_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
+    second = cached_schema_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
 
     assert second.status == "reused"
     assert second.path == first.path
@@ -112,23 +112,23 @@ def test_a_moved_head_rereads_the_listing_and_renders_only_when_the_vocabulary_m
     context_path: Path,
 ) -> None:
     client, render = _Client(), _Render()
-    cached_world_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
+    cached_schema_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
 
     # Claims were written: the head moved and the per-Claim counters moved.
     client.git_oid = "b" * 40
     client.live_claims = 40
-    moved = cached_world_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
+    moved = cached_schema_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
     assert moved.status == "revalidated"
     assert render.calls == 1
     # The new head was recorded: the next use is a plain reuse.
-    again = cached_world_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
+    again = cached_schema_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
     assert again.status == "reused"
 
     # An enum member was added: the vocabulary moved, so the stub renders again.
     client.git_oid = "c" * 40
     client.severity_members = ("critical", "high", "low")
     render.tag = "2"
-    changed = cached_world_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
+    changed = cached_schema_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
     assert changed.status == "rendered"
     assert render.calls == 2
     assert changed.path.read_text(encoding="utf-8") == _stub("2")
@@ -136,15 +136,15 @@ def test_a_moved_head_rereads_the_listing_and_renders_only_when_the_vocabulary_m
 
 def test_another_endpoint_or_a_damaged_stub_renders_again(context_path: Path) -> None:
     client, render = _Client(), _Render()
-    cached = cached_world_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
+    cached = cached_schema_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
 
     # Instance ids are not unique across daemons.
-    other = cached_world_stub(client, "inst_a", transport="http://remote", render=render)  # type: ignore[arg-type]
+    other = cached_schema_stub(client, "inst_a", transport="http://remote", render=render)  # type: ignore[arg-type]
     assert other.status == "rendered"
     assert render.calls == 2
 
     cached.path.write_text("edited by hand\n", encoding="utf-8")
-    repaired = cached_world_stub(client, "inst_a", transport="http://remote", render=render)  # type: ignore[arg-type]
+    repaired = cached_schema_stub(client, "inst_a", transport="http://remote", render=render)  # type: ignore[arg-type]
     assert repaired.status == "rendered"
     assert repaired.path.read_text(encoding="utf-8") == _stub("1")
 
@@ -155,7 +155,7 @@ def _state_path(cached_path: Path) -> Path:
 
 def test_a_v1_state_without_the_renderer_key_renders_once(context_path: Path) -> None:
     client, render = _Client(), _Render()
-    cached = cached_world_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
+    cached = cached_schema_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
     state = json.loads(_state_path(cached.path).read_text(encoding="utf-8"))
     # What a cache written before the renderer key looks like: same head, same
     # vocabulary, same stub on disk.
@@ -163,23 +163,23 @@ def test_a_v1_state_without_the_renderer_key_renders_once(context_path: Path) ->
     state["format"] = "cruxible-world-stub-cache-v1"
     _state_path(cached.path).write_text(json.dumps(state), encoding="utf-8")
 
-    again = cached_world_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
+    again = cached_schema_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
     assert again.status == "rendered"
     assert render.calls == 2
     assert "renderer" in json.loads(_state_path(cached.path).read_text(encoding="utf-8"))
     # Recorded now: the next use is a plain reuse.
-    third = cached_world_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
+    third = cached_schema_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
     assert third.status == "reused"
 
 
 def test_a_current_format_state_missing_the_renderer_key_renders(context_path: Path) -> None:
     client, render = _Client(), _Render()
-    cached = cached_world_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
+    cached = cached_schema_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
     state = json.loads(_state_path(cached.path).read_text(encoding="utf-8"))
     state.pop("renderer")
     _state_path(cached.path).write_text(json.dumps(state), encoding="utf-8")
 
-    again = cached_world_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
+    again = cached_schema_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
     assert again.status == "rendered"
     assert render.calls == 2
 
@@ -188,7 +188,7 @@ def test_another_renderer_renders_again_on_an_unchanged_head_and_vocabulary(
     context_path: Path,
 ) -> None:
     client, render = _Client(), _Render()
-    first = cached_world_stub(
+    first = cached_schema_stub(
         client,
         "inst_a",
         transport="unix:///s",
@@ -196,7 +196,7 @@ def test_another_renderer_renders_again_on_an_unchanged_head_and_vocabulary(
         renderer_key="sha256:" + "a" * 64,
     )
     assert first.status == "rendered"
-    same = cached_world_stub(
+    same = cached_schema_stub(
         client,
         "inst_a",
         transport="unix:///s",
@@ -209,7 +209,7 @@ def test_another_renderer_renders_again_on_an_unchanged_head_and_vocabulary(
     # The package was upgraded (or the renderer edited): git_oid and the
     # vocabulary fingerprint are unchanged, the stub still renders again.
     render.tag = "2"
-    upgraded = cached_world_stub(
+    upgraded = cached_schema_stub(
         client,
         "inst_a",
         transport="unix:///s",
@@ -222,8 +222,8 @@ def test_another_renderer_renders_again_on_an_unchanged_head_and_vocabulary(
 
 
 def test_the_default_renderer_key_is_stable_and_names_the_client_version() -> None:
-    from cruxible_client.authoring.world_stub_cache import world_stub_renderer_key
+    from cruxible_client.authoring.schema_stub import schema_stub_renderer_key
 
-    key = world_stub_renderer_key()
+    key = schema_stub_renderer_key()
     assert key.startswith("sha256:") and len(key) == len("sha256:") + 64
-    assert world_stub_renderer_key() == key
+    assert schema_stub_renderer_key() == key

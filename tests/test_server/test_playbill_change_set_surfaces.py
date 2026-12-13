@@ -9,7 +9,9 @@ from fastapi.testclient import TestClient
 
 from cruxible_client import Cruxible
 from cruxible_client.authoring.examples import authoring_example
-from cruxible_client.authoring.inputs import (
+from cruxible_client.authoring.sdk import ChangeSetDraft, carry, re_author, rescind, retire
+from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactLifecycle
+from cruxible_client.contracts.authoring.inputs import (
     ChangeSetInput,
     ClaimInput,
     ClaimRetirementInput,
@@ -19,8 +21,6 @@ from cruxible_client.authoring.inputs import (
     SelfSourceInput,
     SubjectInput,
 )
-from cruxible_client.authoring.sdk import ChangeSetDraft, carry, re_author, rescind, retire
-from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactLifecycle
 from cruxible_client.contracts.authoring.models import ClaimTypeSuccessionDependent
 from cruxible_client.contracts.claim_types import ClaimType, claim_type_digest
 from cruxible_client.transport.http import CruxibleClient

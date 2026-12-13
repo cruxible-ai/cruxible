@@ -7,15 +7,15 @@ from pathlib import Path
 
 import pytest
 
-from cruxible_client.authoring.inputs import (
-    ClaimInput,
-    LiteralObjectInput,
-    SelfSourceInput,
-)
 from cruxible_client.contracts.artifacts import (
     ArtifactIdentity,
     ArtifactLifecycle,
     ArtifactPin,
+)
+from cruxible_client.contracts.authoring.inputs import (
+    ClaimInput,
+    LiteralObjectInput,
+    SelfSourceInput,
 )
 from cruxible_client.contracts.claim_types import (
     CLAIM_TYPE_FORMAT,

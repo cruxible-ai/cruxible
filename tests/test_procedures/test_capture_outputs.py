@@ -57,7 +57,7 @@ def _paired_world(
     note_type: str = "string",
     query_parameter: bool = False,
 ) -> Any:
-    from cruxible_client.authoring.inputs import LineInput
+    from cruxible_client.contracts.authoring.inputs import LineInput
     from cruxible_client.contracts.captures import capture_contract_path, render_capture_contract
     from cruxible_client.contracts.providers import (
         ProviderDistributionRef,

@@ -16,7 +16,7 @@ from cruxible_core.compiler.compiler import CURRENT_COMPILER
 from cruxible_core.compiler.projection_artifacts import parse_projection_tree
 from cruxible_core.derived.derived_state import SnapshotTree
 from cruxible_core.indexes.evaluated_state import derive_indexed_state
-from cruxible_core.indexes.sqlite import initialize_projection_database
+from cruxible_core.indexes.typed_sqlite import populate_logical_connection
 from cruxible_core.indexes.typed_state import TypedStateReader
 from cruxible_core.proposals.proposals import (
     advance_tree_members,
@@ -49,13 +49,18 @@ def _fixture(tmp_path, sources):
         sources,
     )
     path = directory / "fixture.sqlite"
-    initialize_projection_database(
-        path,
-        request=request,
-        parsed=parsed,
-        assembler_implementation="test",
-        sources=sources,
-    )
+    init_conn = sqlite3.connect(path)
+    try:
+        populate_logical_connection(
+            init_conn,
+            request=request,
+            parsed=parsed,
+            sources=sources,
+            repository=repository,
+        )
+        init_conn.commit()
+    finally:
+        init_conn.close()
     blobs = {
         hashlib.new(
             coordinate.git_object_format, b"blob " + str(len(body)).encode() + b"\0" + body

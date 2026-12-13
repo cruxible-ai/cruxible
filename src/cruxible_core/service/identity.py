@@ -15,10 +15,10 @@ from cruxible_client.contracts.principals import (
     AuthoringRefusalCode,
 )
 from cruxible_client.contracts.repairs import RepairOperation, hand_edit_repair
-from cruxible_core.actor_vocabulary import LOCAL_OPERATOR_ACTOR_ID
 from cruxible_core.errors import PrincipalRefusedError
 from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.runtime.permissions import PermissionMode
+from cruxible_core.server.actor_identity import LOCAL_OPERATOR_ACTOR_ID
 
 PrincipalStanding = Literal["active", "revoked", "absent"]
 

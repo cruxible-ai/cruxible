@@ -42,7 +42,7 @@ def world_stub_needs_a_real_client(monkeypatch: pytest.MonkeyPatch) -> None:
     """
 
     from cruxible_client import CruxibleClient
-    from cruxible_client.authoring.world_stub import write_world_stub
+    from cruxible_client.authoring.schema_stub import write_schema_stub
     from cruxible_core.cli.commands import _common, playbill
 
     real = playbill._write_world_stub
@@ -51,6 +51,6 @@ def world_stub_needs_a_real_client(monkeypatch: pytest.MonkeyPatch) -> None:
         if isinstance(_common._get_client(), CruxibleClient):
             real(workspace, instance_id)
             return
-        write_world_stub(workspace, "# playbill-world-stub-v2: written against a CLI fake\n")
+        write_schema_stub(workspace, "# playbill-world-stub-v2: written against a CLI fake\n")
 
     monkeypatch.setattr(playbill, "_write_world_stub", write)

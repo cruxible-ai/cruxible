@@ -44,11 +44,11 @@ from cruxible_core.claims.claim_type_inputs import ClaimTypeInputRecord
 from cruxible_core.coverage.adapter import WorkingSourceObservation
 from cruxible_core.coverage.contracts import CoverageCardBudget
 from cruxible_core.coverage.indexes import CoverageScanBudget
-from cruxible_core.curation.curation_calibration import (
+from cruxible_core.indexes.projection import AcceptedCoordinate
+from cruxible_core.query.audit_calibration import (
     AUDIT_BUDGET_DEFAULT_MAX_BYTES,
     AUDIT_BUDGET_DEFAULT_MAX_ROWS,
 )
-from cruxible_core.indexes.projection import AcceptedCoordinate
 
 
 class _StrictPlaybillRequest(BaseModel):

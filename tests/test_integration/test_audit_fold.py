@@ -31,13 +31,6 @@ from cruxible_core.coverage.contracts import (
     CoverageAccessProfile,
     LogicalSourceIdentity,
 )
-from cruxible_core.curation.audit import (
-    AuditBudgetV1,
-    AuditDependentRefV1,
-    AuditScopeV1,
-    audit_row_order,
-    build_reverse_dependency_index,
-)
 from cruxible_core.exhaust.consumption import (
     ConsumptionContextV1,
     consumption_aggregate,
@@ -45,6 +38,13 @@ from cruxible_core.exhaust.consumption import (
     record_consumption,
 )
 from cruxible_core.governance.actor_context import GovernedActorContext
+from cruxible_core.query.audit import (
+    AuditBudgetV1,
+    AuditDependentRefV1,
+    AuditScopeV1,
+    audit_row_order,
+    build_reverse_dependency_index,
+)
 from cruxible_core.query.backends import ClaimQueryFactsV1
 from cruxible_core.query.impact import (
     DependencyImpactRequestV1,
@@ -209,7 +209,7 @@ def test_pagination_commits_actual_coverage_and_cursor_rejects_operational_drift
     bare = first.model_copy(
         update={"rows": tuple(row.model_copy(update={"statement": None}) for row in first.rows)}
     )
-    from cruxible_core.curation.audit import audit_result_digest
+    from cruxible_core.query.audit import audit_result_digest
 
     assert audit_result_digest(bare) == first.result_digest
     assert first.coverage.candidate_claim_count == 3
@@ -909,7 +909,7 @@ def test_history_index_carries_backing_only_verification_and_resets_on_statement
 def test_reverse_index_matches_dependency_impact_and_builds_tree_index_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import cruxible_core.curation.audit as audit_module
+    import cruxible_core.query.audit as audit_module
 
     subject_row = subject("project.work_item", "wi-42")
     source = claim_fact(5, subject_row=subject_row, predicate=PREDICATE, value="ready")

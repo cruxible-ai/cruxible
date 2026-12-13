@@ -10,7 +10,7 @@ import pytest
 from cruxible_client import contracts
 from cruxible_client.authoring.bind import AuthoringBindError
 from cruxible_client.authoring.examples import AuthoringExampleName, authoring_example
-from cruxible_client.authoring.inputs import ClaimInput
+from cruxible_client.contracts.authoring.inputs import ClaimInput
 from cruxible_core.mcp import handlers
 from cruxible_core.mcp.tool_prompts import tool_description
 from tests.core_support._claim_type_support import claim_type_input_example

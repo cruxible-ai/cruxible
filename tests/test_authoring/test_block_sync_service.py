@@ -100,7 +100,7 @@ class _ServiceClient:
 
     def observe_blocks(self, instance_id, *, pages):  # type: ignore[no-untyped-def]
         from cruxible_core.governance.actor_context import GovernedActorContext
-        from cruxible_core.service.discovery.curation import (
+        from cruxible_core.service.discovery.block_observations import (
             PlaybillBlockObserveRequestV1,
             service_observe_playbill_blocks,
         )

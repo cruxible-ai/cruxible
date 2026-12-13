@@ -454,7 +454,7 @@ def test_sdk_source_retains_and_reads_acquisition(
 def test_sdk_call_uses_universal_protocol_without_producing_a_capture(
     playbill_http, tmp_path, monkeypatch, defaulted
 ):
-    from cruxible_client.authoring.inputs import ProcedureInput
+    from cruxible_client.contracts.authoring.inputs import ProcedureInput
 
     http, instance_id, reviewer = playbill_http
     manager = get_playbill_manager()

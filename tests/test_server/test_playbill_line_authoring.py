@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cruxible_client.authoring.examples import authoring_example as served_example
-from cruxible_client.authoring.inputs import (
+from cruxible_client.contracts.authoring.inputs import (
     ChangeSetInput,
     LineInput,
     ProcedureInput,

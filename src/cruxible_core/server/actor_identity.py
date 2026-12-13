@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
+from typing import Final, Literal
+
 from cruxible_client.contracts.primitives import new_id
 from cruxible_client.contracts.temporal import utc_now
-from cruxible_core.actor_vocabulary import (
-    LOCAL_OPERATOR_ACTOR_ID as LOCAL_OPERATOR_ACTOR_ID,
-)
-from cruxible_core.actor_vocabulary import (
-    LOCAL_OPERATOR_ACTOR_TYPE as LOCAL_OPERATOR_ACTOR_TYPE,
-)
-from cruxible_core.actor_vocabulary import LOCAL_OPERATOR_ORG_ID as LOCAL_OPERATOR_ORG_ID
 from cruxible_core.governance.actor_context import GovernedActorContext
+
+LOCAL_OPERATOR_ACTOR_ID: Final = "operator"
+LOCAL_OPERATOR_ACTOR_TYPE: Final[Literal["human_user"]] = "human_user"
+LOCAL_OPERATOR_ORG_ID: Final = "local"
 
 
 def local_operator_actor_context(*, request_id: str | None = None) -> GovernedActorContext:

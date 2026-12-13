@@ -33,7 +33,6 @@ from cruxible_client.contracts.policies import (
 )
 from cruxible_core.coverage.contracts import CoverageAccessProfile
 from cruxible_core.exhaust.consumption import consumption_artifacts_for_paths
-from cruxible_core.indexes import logical_digest
 from cruxible_core.indexes import sqlite as playbill_projection
 from cruxible_core.indexes.projection import AcceptedCoordinate
 from cruxible_core.ledger.git import GitLedger
@@ -180,20 +179,13 @@ def test_a_serving_piece_is_verified_once_and_a_tampered_piece_is_refused(
 
     calls = 0
     # Full verification recomputes the logical digest; a memo hit does not.
-    original = logical_digest.verify_logical_digest
     original_mvcc = mvcc.compute_mvcc_table_sums
-
-    def counting(*args: Any) -> Any:
-        nonlocal calls
-        calls += 1
-        return original(*args)
 
     def counting_mvcc(*args: Any, **kwargs: Any) -> Any:
         nonlocal calls
         calls += 1
         return original_mvcc(*args, **kwargs)
 
-    monkeypatch.setattr(logical_digest, "verify_logical_digest", counting)
     monkeypatch.setattr(mvcc, "compute_mvcc_table_sums", counting_mvcc)
     piece: Path | None = None
     for _ in range(3):

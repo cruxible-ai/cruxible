@@ -9,9 +9,9 @@ from cruxible_client.contracts.projection_extensions import ProjectionExtensionR
 from cruxible_core.compiler import sealed_members
 from cruxible_core.compiler.assembler import PYTHON_REFERENCE_ASSEMBLER
 from cruxible_core.compiler.projection_artifacts import parse_projection_tree
+from cruxible_core.indexes.mvcc import initialize_mvcc_database
 from cruxible_core.indexes.sqlite import (
     canonical_logical_export,
-    initialize_projection_database,
     projection_logical_digest,
 )
 from tests.core_support._retirement_support import retire_claim
@@ -33,19 +33,23 @@ def _parse(instance, *, blobs=None):
     return parsed, request
 
 
-def _assert_same_rows_and_digest(tmp_path, cold, warm):
+def _assert_same_rows_and_digest(tmp_path, instance, cold, warm):
     assert cold[:2] == warm[:2]
     exports, digests = [], []
     for label, (parsed, request) in zip(("cold", "warm"), (cold, warm), strict=True):
-        path = tmp_path / f"{label}.sqlite"
-        initialize_projection_database(
-            path,
+        pub = tmp_path / label
+        pub.mkdir()
+        manifest, _manifest_path = initialize_mvcc_database(
+            pub,
             request=request,
             parsed=parsed,
+            sources=instance.tree_at(request.git_oid),
+            repository=instance._ledger,
             assembler_implementation=PYTHON_REFERENCE_ASSEMBLER,
         )
-        exports.append(canonical_logical_export(path))
-        digests.append(projection_logical_digest(path))
+        db_path = pub / manifest.pieces[0].name
+        exports.append(canonical_logical_export(db_path))
+        digests.append(projection_logical_digest(db_path))
     assert exports[0] == exports[1]
     assert digests[0] == digests[1]
 
@@ -54,7 +58,7 @@ def test_full_reconstruction_is_repeatable_and_detached(tmp_path):
     instance, _claim_id, _owner = _accepted_claim_world(tmp_path)
     cold = _parse(instance)
     repeated = _parse(instance)
-    _assert_same_rows_and_digest(tmp_path, cold, repeated)
+    _assert_same_rows_and_digest(tmp_path, instance, cold, repeated)
     value = next(
         f.value for f in repeated[0].semantic_facts if f.schema_id == "cruxible.claim.backing"
     )
@@ -91,7 +95,7 @@ def test_retirement_misses_old_bytes_and_rebuilds_lifecycle_revision_and_proofs(
     keys = fixture_key_claims(instance.tree_at(instance.accepted_coordinate().git_oid))
     assert [path for path in calls if path not in keys] == [claim_path(claim_id)]
     cold = _parse(instance)
-    _assert_same_rows_and_digest(tmp_path, cold, changed)
+    _assert_same_rows_and_digest(tmp_path, instance, cold, changed)
     assert f"Claim:{claim_id}" in changed[0].retired_identities
     before = next(e for e in old.envelopes if e.identity == f"Claim:{claim_id}")
     after = next(e for e in changed[0].envelopes if e.identity == f"Claim:{claim_id}")

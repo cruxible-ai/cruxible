@@ -218,12 +218,7 @@ _CHANGE_CALLS = {"change_scope", "state_change_scope", "ChangeMode", "_pin", "Ch
 
 #: Source kept in the tree but served by no surface in this release: its repairs
 #: name commands that do not exist now, and nothing can raise them to a client.
-UNSERVED_SOURCES = frozenset(
-    {
-        # Curation (ruling 13, 2026-11-16): the domain package stays, unwired.
-        "src/cruxible_core/service/discovery/curation.py",
-    }
-)
+UNSERVED_SOURCES: frozenset[str] = frozenset()
 
 
 def _producers() -> Iterator[tuple[str, str, ast.Call, str | None]]:

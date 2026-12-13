@@ -265,7 +265,7 @@ def test_each_pass_handles_only_the_generations_that_crossed_the_cutoff(
 def test_a_held_population_is_tried_again_only_as_its_holds_are_released(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cruxible_core.indexes import sqlite
+    from cruxible_core.indexes import mvcc as mvcc_module
     from cruxible_core.runtime import instance as instance_module
 
     instance, _owner = seed_write_surface(tmp_path)
@@ -273,6 +273,7 @@ def test_a_held_population_is_tried_again_only_as_its_holds_are_released(
     instance.retention = RetentionSettings(generations=1)
     instance.evict_projection_pieces()
     directory = _projections(instance)
+    dkey = mvcc_module._dir_key(directory)
     tried: list[str] = []
 
     def counted(directory: Path, name: str, sequence: int, **_keywords: Any) -> Any:
@@ -282,27 +283,32 @@ def test_a_held_population_is_tried_again_only_as_its_holds_are_released(
     monkeypatch.setattr(instance_module, "evict_or_wait", counted)
     probes: dict[int, list[int]] = {}
     for size in (64, 512):
-        held = [directory / f"projection-held-{size}-{index}.json" for index in range(size)]
-        # Each piece is held here and was skipped as held at an earlier pass.
-        for manifest in held:
-            sqlite._HOLDS.taken(sqlite._hold_key(manifest))
-            with sqlite.held_here(manifest, 0) as here:
-                assert here
+        held = [
+            (10_000 + size * 10 + index, f"projection-held-{size}-{index}.json")
+            for index in range(size)
+        ]
+        # Each generation is pinned here and was skipped as pinned at an earlier pass.
+        for gen, name in held:
+            with mvcc_module._MVCC_PINS._lock:
+                mvcc_module._MVCC_PINS._counts[(dkey, gen)] = 1
+            assert mvcc_module._MVCC_PINS.is_pinned_here(
+                directory, gen, wait_manifest=name, sequence=0
+            )
         counts: list[int] = []
         for _pass in range(3):
             tried.clear()
             instance.evict_projection_pieces()
             counts.append(len(tried))
-        # Released holds are what make a piece worth trying again: exactly those.
-        for manifest in held[:5]:
-            sqlite._HOLDS.dropped(sqlite._hold_key(manifest))
+        # Released pins are what make a generation worth trying again: exactly those.
+        for gen, _name in held[:5]:
+            mvcc_module._MVCC_PINS.release((dkey, gen))
         tried.clear()
         instance.evict_projection_pieces()
         counts.append(len(tried))
-        assert sorted(tried) == sorted(manifest.name for manifest in held[:5])
-        for manifest in held[5:]:
-            sqlite._HOLDS.dropped(sqlite._hold_key(manifest))
-        sqlite.released_pieces(directory)
+        assert sorted(tried) == sorted(name for _gen, name in held[:5])
+        for gen, _name in held[5:]:
+            mvcc_module._MVCC_PINS.release((dkey, gen))
+        mvcc_module.released_mvcc_manifests(directory)
         probes[size] = counts
     assert probes[64] == probes[512] == [0, 0, 0, 5]
 
@@ -441,23 +447,30 @@ def test_eviction_deletes_the_manifest_before_its_piece(
 def test_an_activation_hashes_its_new_piece_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cruxible_core.compiler import assembler
-    from cruxible_core.indexes import sqlite
+    from cruxible_core.indexes import mvcc as mvcc_module
+    from cruxible_core.ledger import activation as activation_module
 
     instance, _owner = seed_write_surface(tmp_path)
-    hashed: list[Any] = []
-    digest = sqlite.physical_file_digest
+    full_scans: list[int] = []
+    cold_stages: list[int] = []
+    orig_scan = mvcc_module.compute_mvcc_table_sums
+    orig_cold = activation_module.stage_mvcc_cold_successor
 
-    def counted(path: Path) -> Any:
-        hashed.append(path)
-        return digest(path)
+    def counted_scan(*args: Any, **kwargs: Any) -> Any:
+        full_scans.append(1)
+        return orig_scan(*args, **kwargs)
 
-    monkeypatch.setattr(assembler, "physical_file_digest", counted)
-    monkeypatch.setattr(sqlite, "physical_file_digest", counted)
+    def counted_cold(*args: Any, **kwargs: Any) -> Any:
+        cold_stages.append(1)
+        return orig_cold(*args, **kwargs)
+
+    monkeypatch.setattr(mvcc_module, "compute_mvcc_table_sums", counted_scan)
+    monkeypatch.setattr(activation_module, "stage_mvcc_cold_successor", counted_cold)
     _write(instance, _set(WI1, "status", "ready"))
     # Under MVCC, incremental activation commits a WAL delta with incremental
-    # logical accumulators and performs zero full-file physical SHA-256 hashes.
-    assert len(hashed) == 0
+    # logical accumulators and performs zero full-table scans or cold rebuilds.
+    assert full_scans == []
+    assert cold_stages == []
 
 
 def test_a_manifest_read_that_found_it_evicted_rebinds_even_once_rebuilt(
@@ -494,6 +507,7 @@ def test_a_manifest_read_that_found_it_evicted_rebinds_even_once_rebuilt(
 
 
 def test_a_present_malformed_manifest_is_refused_not_rebuilt(tmp_path: Path) -> None:
+    from cruxible_core.indexes import mvcc as mvcc_module
     from cruxible_core.indexes import sqlite
 
     instance, _owner = seed_write_surface(tmp_path)
@@ -502,12 +516,13 @@ def test_a_present_malformed_manifest_is_refused_not_rebuilt(tmp_path: Path) -> 
     behind = _coordinate(instance, 1)
     with instance.bind_accepted_projection(behind) as handle:
         manifest = handle.manifest_path
+        mvcc_gen = handle.manifest.pieces[0].mvcc_gen
     manifest.chmod(0o600)
     manifest.write_bytes(b"{}")
     with pytest.raises(sqlite.ProjectionIntegrityError) as refused:
         instance.bind_accepted_projection(behind)
     assert not isinstance(refused.value, sqlite.ProjectionEvicted)
-    assert sqlite._hold_key(manifest) not in sqlite._HOLDS.counts
+    assert not mvcc_module._MVCC_PINS.is_pinned_here(manifest.parent, mvcc_gen)
 
 
 def test_rapid_writes_stay_within_default_retention_budget_and_evicted_at_reads_rebuild(
@@ -593,21 +608,24 @@ def test_transient_external_hold_is_retried_once_on_next_acceptance(tmp_path: Pa
 
 
 def test_released_pieces_with_cutoff_preserves_newer_entries(tmp_path: Path) -> None:
-    """Draining released holds through an older cutoff must never discard newer releases."""
+    """Draining released pins through an older cutoff must never discard newer releases."""
 
-    from cruxible_core.indexes import sqlite
+    from cruxible_core.indexes import mvcc as mvcc_module
 
     directory = tmp_path / "projections"
     directory.mkdir()
+    dkey = mvcc_module._dir_key(directory)
     older = directory / "projection-older.json"
     newer = directory / "projection-newer.json"
-    for manifest, sequence in ((older, 3), (newer, 5)):
-        sqlite._HOLDS.taken(sqlite._hold_key(manifest))
-        with sqlite.held_here(manifest, sequence) as here:
-            assert here
-        sqlite._HOLDS.dropped(sqlite._hold_key(manifest))
+    for gen, manifest, sequence in ((30, older, 3), (50, newer, 5)):
+        with mvcc_module._MVCC_PINS._lock:
+            mvcc_module._MVCC_PINS._counts[(dkey, gen)] = 1
+        assert mvcc_module._MVCC_PINS.is_pinned_here(
+            directory, gen, wait_manifest=manifest.name, sequence=sequence
+        )
+        mvcc_module._MVCC_PINS.release((dkey, gen))
 
-    assert sqlite.released_pieces(directory, through=3) == {older.name: 3}
-    assert sqlite.released_pieces(directory, through=4) == {}
-    assert sqlite.released_pieces(directory, through=5) == {newer.name: 5}
-    assert sqlite.released_pieces(directory) == {}
+    assert mvcc_module.released_mvcc_manifests(directory, through=3) == {older.name: 3}
+    assert mvcc_module.released_mvcc_manifests(directory, through=4) == {}
+    assert mvcc_module.released_mvcc_manifests(directory, through=5) == {newer.name: 5}
+    assert mvcc_module.released_mvcc_manifests(directory) == {}

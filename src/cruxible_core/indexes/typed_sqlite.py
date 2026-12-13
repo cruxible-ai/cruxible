@@ -8,7 +8,6 @@ import functools
 import hashlib
 import sqlite3
 from collections.abc import Callable, Collection, Iterable, Mapping
-from pathlib import Path
 from typing import Any
 
 from cruxible_client.contracts.canonical import file_digest, is_candidate_card_path
@@ -30,13 +29,7 @@ from cruxible_core.indexes.evidence.evidence_counts import (
     evidence_states,
     rebuild_evidence_counts,
 )
-from cruxible_core.indexes.logical_digest import (
-    NON_LOGICAL_TABLES,
-    RowDeltaRecorder,
-    compute_table_sums,
-    store_table_sums,
-    stored_table_sums,
-)
+from cruxible_core.indexes.logical_digest import compute_table_sums
 from cruxible_core.indexes.projection import (
     PROJECTION_STORAGE_SCHEMA_VERSION,
     AssemblerRequest,
@@ -343,37 +336,6 @@ def _reference_schema_objects() -> tuple[tuple[object, ...], ...]:
         reference.close()
 
 
-def verify_schema(connection: sqlite3.Connection) -> None:
-    if tuple(schema_objects(connection)) != _reference_schema_objects():
-        raise ProjectionIntegrityError("typed projection SQLite schema differs from its registry")
-
-
-def logical_export(connection: sqlite3.Connection) -> dict[str, object]:
-    verify_schema(connection)
-    tables = []
-    for object_type, name, _table, sql in schema_objects(connection):
-        if object_type != "table" or name in NON_LOGICAL_TABLES:
-            continue
-        info = connection.execute(f"PRAGMA table_info({name})").fetchall()
-        keys = [row[1] for row in sorted(info, key=lambda row: row[5]) if row[5]]
-        rows = connection.execute(f"SELECT * FROM {name} ORDER BY {','.join(keys)}").fetchall()
-        tables.append({"name": name, "sql": sql, "rows": [list(row) for row in rows]})
-    return {
-        "storage_schema_version": PROJECTION_STORAGE_SCHEMA_VERSION,
-        "schema": [list(row) for row in schema_objects(connection)],
-        "tables": tables,
-    }
-
-
-def row_counts(connection: sqlite3.Connection) -> dict[str, int]:
-    return {
-        str(name): connection.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
-        for (name,) in connection.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-        ).fetchall()
-    }
-
-
 def insert_members(
     connection: sqlite3.Connection,
     blobs: Mapping[str, bytes],
@@ -417,6 +379,7 @@ def replace_rows(
     whole_checks: bool = True,
     historical_provider_source: Callable[[str, int], bytes | None] | None = None,
     input_guard: ProjectionBuildInputGuard | None = None,
+    on_memory_check: Callable[[int], None] | None = None,
 ) -> None:
     from cruxible_core.indexes.claim_units import refresh_claim_units
     from cruxible_core.indexes.pair_units import ClaimState, refresh_pair_index
@@ -660,6 +623,10 @@ def replace_rows(
             changed_kinds=key_kinds,
         )
         refresh_stale_based_on_pins(connection, changed_claims=evidence_claims | incoming_claims)
+    if on_memory_check is not None:
+        pages = int(connection.execute("PRAGMA page_count").fetchone()[0])
+        page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
+        on_memory_check(pages * page_size)
     capture_sections: dict[str, tuple[str, tuple[str, ...], str] | None] | None = (
         {} if bodies is not None else None
     )
@@ -842,200 +809,47 @@ def check_whole_projection(connection: sqlite3.Connection, *, request: Assembler
         raise ProjectionIntegrityError("typed projection has invalid ownership references")
 
 
-def _row_counts_from_sums(
-    connection: sqlite3.Connection, sums: Mapping[str, tuple[int, int]]
-) -> dict[str, int]:
-    counts = {name: count for name, (count, _total) in sums.items()}
-    for name in NON_LOGICAL_TABLES:
-        counts[name] = connection.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
-    return dict(sorted(counts.items()))
-
-
-def initialize(
-    path: Path,
+def populate_logical_connection(
+    connection: sqlite3.Connection,
     *,
     request: AssemblerRequest,
     parsed: ParsedProjectionTree,
     sources: Mapping[str, bytes],
     repository: Any,
-    assembler_implementation: str,
     resolve_digest: Callable[[str], Iterable[str]] | None = None,
     bodies: Any = None,
-    max_database_bytes: int | None = None,
-    progress_check: Callable[[int], None] | None = None,
     input_guard: ProjectionBuildInputGuard | None = None,
-) -> dict[str, int]:
-    if max_database_bytes is not None and max_database_bytes < 4096:
-        raise sqlite3.OperationalError("database or disk is full (budget smaller than one page)")
-    connection = sqlite3.connect(path)
-    progress_error: list[BaseException] = []
-    try:
-        if max_database_bytes is not None:
-            page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
-            max_pages = max_database_bytes // max(page_size, 512)
-            if max_pages < 1:
-                raise sqlite3.OperationalError(
-                    "database or disk is full (budget smaller than one page)"
-                )
-            # Ephemeral staging builds live in a private disposable directory that is
-            # deleted whole on failure; keeping rollback journals and temp B-trees in
-            # memory prevents unbounded auxiliary disk files outside max_page_count,
-            # while cache_size caps SQLite's per-connection page cache at 2 MiB to
-            # match the historical coordinator's conservative SQLite memory estimate.
-            connection.execute("PRAGMA journal_mode = MEMORY")
-            connection.execute("PRAGMA temp_store = MEMORY")
-            connection.execute("PRAGMA cache_size = -2048")
-            connection.execute(f"PRAGMA max_page_count = {max_pages}")
-        if progress_check is not None:
+    on_memory_check: Callable[[int], None] | None = None,
+) -> dict[str, tuple[int, int]]:
+    """Populate all logical projection tables into ``connection`` and return table sums."""
+    from cruxible_core.indexes.provider_heads import cold_provider_source
 
-            def _progress() -> int:
-                if progress_error:
-                    return 0
-                try:
-                    try:
-                        size = path.stat().st_size
-                    except FileNotFoundError:
-                        size = 0
-                    progress_check(size)
-                except BaseException as exc:
-                    progress_error.append(exc)
-                    return 1
-                return 0
+    def _report_memory() -> None:
+        if on_memory_check is None:
+            return
+        pages = int(connection.execute("PRAGMA page_count").fetchone()[0])
+        page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
+        on_memory_check(pages * page_size)
 
-            connection.set_progress_handler(_progress, 5_000)
-        connection.execute("PRAGMA foreign_keys=ON")
-        connection.execute(f"PRAGMA user_version={PROJECTION_STORAGE_SCHEMA_VERSION}")
-        connection.executescript(complete_schema_sql())
-        if max_database_bytes is not None:
-            page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
-            max_pages = max_database_bytes // max(page_size, 512)
-            if max_pages < 1:
-                raise sqlite3.OperationalError(
-                    "database or disk is full (budget smaller than one page)"
-                )
-            connection.execute("PRAGMA journal_mode = MEMORY")
-            connection.execute("PRAGMA temp_store = MEMORY")
-            connection.execute("PRAGMA cache_size = -2048")
-            connection.execute(f"PRAGMA max_page_count = {max_pages}")
-        from cruxible_core.indexes.provider_heads import cold_provider_source
-
-        replace_rows(
-            connection,
-            historical_provider_source=cold_provider_source(repository, request.git_oid, sources),
-            request=request,
-            parsed=parsed,
-            sources=sources,
-            resolve_digest=resolve_digest,
-            bodies=bodies,
-            input_guard=input_guard,
-        )
-        if progress_check is not None:
-            page_count = int(connection.execute("PRAGMA page_count").fetchone()[0])
-            page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
-            try:
-                disk_size = path.stat().st_size
-            except FileNotFoundError:
-                disk_size = 0
-            progress_check(max(disk_size, page_count * page_size))
-        connection.execute(
-            "INSERT INTO compiler_coordinates VALUES (1,?,?)",
-            (request.schema_version, request.compiler_digest),
-        )
-        connection.execute(
-            "INSERT INTO assembler_metadata VALUES (1,?,?)",
-            (assembler_implementation, request.contract_version),
-        )
-        connection.execute(
-            "INSERT INTO generation_metadata VALUES (1,?,?,?,?,?)",
-            (
-                request.instance_id,
-                request.git_object_format,
-                request.git_oid,
-                request.semantic_root,
-                request.generation_root,
-            ),
-        )
-        # Every file of the accepted tree, cards included: the reader limits'
-        # aggregates, carried forward so a successor checks only its changes.
-        connection.execute(
-            "INSERT INTO tree_inventory VALUES (1,?,?)",
-            (len(sources), sum(len(content) for content in sources.values())),
-        )
-        store_table_sums(connection, compute_table_sums(connection))
-        connection.commit()
-        verify_schema(connection)
-        return row_counts(connection)
-    except sqlite3.Error:
-        if progress_error:
-            raise progress_error[0] from None
-        raise
-    finally:
-        if progress_check is not None:
-            try:
-                connection.set_progress_handler(None, 0)
-            except sqlite3.Error:
-                pass
-        connection.close()
-
-
-def update(
-    path: Path,
-    *,
-    parent: sqlite3.Connection | None,
-    request: AssemblerRequest,
-    parsed: ParsedProjectionTree,
-    sources: Mapping[str, bytes],
-    changed_paths: Iterable[str],
-    inventory: tuple[int, int],
-    bodies: Any = None,
-    resolve_digest: Callable[[str], Iterable[str]] | None = None,
-) -> dict[str, int]:
-    """Apply changed owners to a copy of a verified parent in O(changed rows).
-
-    ``parent`` is copied page by page unless ``path`` already holds a
-    byte-identical clone of it (``parent=None``). The logical sums are carried
-    forward through the rows the transaction touched. With foreign keys
-    enforced on every statement, a delta cannot orphan a row the verified
-    parent held, so only a changed principal registry is re-validated.
-    """
-    connection = sqlite3.connect(path)
-    try:
-        if parent is not None:
-            parent.backup(connection)
-        connection.execute("PRAGMA foreign_keys=ON")
-        recorder = RowDeltaRecorder(connection)
-        parent_sums = stored_table_sums(connection)
-        connection.execute("BEGIN IMMEDIATE")
-        replace_rows(
-            connection,
-            request=request,
-            parsed=parsed,
-            sources=sources,
-            changed_paths=changed_paths,
-            bodies=bodies,
-            resolve_digest=resolve_digest,
-            whole_checks=False,
-        )
-        sums, changed_tables = recorder.apply(parent_sums)
-        if "principals" in changed_tables:
-            principal_registry(connection, request.semantic_root)
-        store_table_sums(connection, sums)
-        connection.execute(
-            "UPDATE tree_inventory SET file_count=?,byte_total=? WHERE singleton=1", inventory
-        )
-        connection.execute(
-            "UPDATE generation_metadata SET instance_id=?,git_object_format=?,git_oid=?,semantic_root=?,generation_root=? WHERE singleton=1",
-            (
-                request.instance_id,
-                request.git_object_format,
-                request.git_oid,
-                request.semantic_root,
-                request.generation_root,
-            ),
-        )
-        connection.commit()
-        # The recorder's TEMP log and triggers go with the connection below.
-        verify_schema(connection)
-        return _row_counts_from_sums(connection, sums)
-    finally:
-        connection.close()
+    connection.execute("PRAGMA foreign_keys=ON")
+    connection.execute(f"PRAGMA user_version={PROJECTION_STORAGE_SCHEMA_VERSION}")
+    connection.executescript(complete_schema_sql())
+    _report_memory()
+    replace_rows(
+        connection,
+        historical_provider_source=cold_provider_source(repository, request.git_oid, sources),
+        request=request,
+        parsed=parsed,
+        sources=sources,
+        resolve_digest=resolve_digest,
+        bodies=bodies,
+        input_guard=input_guard,
+        on_memory_check=on_memory_check,
+    )
+    _report_memory()
+    connection.execute(
+        "INSERT INTO compiler_coordinates VALUES (1,?,?)",
+        (request.schema_version, request.compiler_digest),
+    )
+    _report_memory()
+    return compute_table_sums(connection)

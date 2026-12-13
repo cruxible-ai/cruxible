@@ -18,8 +18,8 @@ from cruxible_client.authoring.blocks import (
     render_projection_opening,
 )
 from cruxible_client.authoring.examples import claim_self_source_example
-from cruxible_client.authoring.inputs import ClaimInput
 from cruxible_client.contracts.artifacts import ArtifactIdentity
+from cruxible_client.contracts.authoring.inputs import ClaimInput
 from cruxible_client.contracts.authoring.models import WorkingSelectionObservation
 from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.declared_blocks import (

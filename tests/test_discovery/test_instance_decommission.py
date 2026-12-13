@@ -184,11 +184,6 @@ def _write_doors() -> tuple[tuple[str, object], ...]:
 
     from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
     from cruxible_core.service.authoring.documents import service_submit_playbill_approval
-    from cruxible_core.service.discovery.curation import (
-        service_accept_fixed_playbill_curation,
-        service_overrule_playbill_curation,
-        service_suppress_playbill_curation,
-    )
     from cruxible_core.service.evidence.claim_attestations import (
         service_append_claim_attestation,
     )
@@ -288,30 +283,6 @@ def _write_doors() -> tuple[tuple[str, object], ...]:
                 proposal_id="proposal-1",
                 attestation=none,  # type: ignore[arg-type]
                 authenticated_submitter="owner",
-            ),
-        ),
-        (
-            "curation_overrule",
-            lambda instance: service_overrule_playbill_curation(
-                instance,
-                request=none,  # type: ignore[arg-type]
-                actor_context=none,  # type: ignore[arg-type]
-            ),
-        ),
-        (
-            "curation_suppress",
-            lambda instance: service_suppress_playbill_curation(
-                instance,
-                request=none,  # type: ignore[arg-type]
-                actor_context=none,  # type: ignore[arg-type]
-            ),
-        ),
-        (
-            "curation_accept_fixed",
-            lambda instance: service_accept_fixed_playbill_curation(
-                instance,
-                request=none,  # type: ignore[arg-type]
-                actor_context=none,  # type: ignore[arg-type]
             ),
         ),
         (

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 import sqlite3
 from datetime import datetime, timezone
@@ -21,7 +22,6 @@ from cruxible_client.contracts.projection_extensions import (
 from cruxible_core.compiler.assembler import ProjectionAssembler
 from cruxible_core.indexes.sqlite import (
     canonical_logical_export,
-    physical_file_digest,
     projection_logical_digest,
 )
 from tests.core_support._projection_support import (
@@ -175,7 +175,10 @@ def test_logical_export_is_independent_of_sqlite_page_layout(tmp_path: Path) -> 
     finally:
         connection.close()
 
-    assert physical_file_digest(original) != physical_file_digest(repacked)
+    assert (
+        hashlib.sha256(original.read_bytes()).hexdigest()
+        != hashlib.sha256(repacked.read_bytes()).hexdigest()
+    )
     assert canonical_logical_export(original) == canonical_logical_export(repacked)
     assert projection_logical_digest(original) == projection_logical_digest(repacked)
 
@@ -188,12 +191,12 @@ def test_assembler_implementation_is_nonlogical_build_metadata(tmp_path: Path) -
         oid_seed="assembler-metadata",
     )
     original = Path(result.manifest_path).parent / result.manifest.pieces[0].name
-    alternate = tmp_path / "alternate-assembler.sqlite"
+    alternate = tmp_path / "alternate-assembler.sqlite3"
     shutil.copyfile(original, alternate)
     connection = sqlite3.connect(alternate)
     try:
         connection.execute(
-            "UPDATE assembler_metadata SET implementation = 'rust-parity' WHERE singleton = 1"
+            "UPDATE generations SET assembler_implementation = 'rust-parity' WHERE mvcc_gen = 0"
         )
         connection.commit()
     finally:
@@ -207,7 +210,7 @@ def test_assembler_implementation_is_nonlogical_build_metadata(tmp_path: Path) -
     assert all(table["name"] != "assembler_metadata" for table in exported["tables"])
     assert canonical_logical_export(alternate) == exported
     assert projection_logical_digest(alternate) == projection_logical_digest(original)
-    assert physical_file_digest(alternate) != physical_file_digest(original)
+    assert original.read_bytes() != alternate.read_bytes()
 
 
 @pytest.mark.parametrize(

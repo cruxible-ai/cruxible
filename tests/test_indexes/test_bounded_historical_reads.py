@@ -319,7 +319,9 @@ def test_law_bounded_historical_reads_two_scales_reuse_parity_and_cleanup(
     assert mvcc_retained_info(proj_dir) == retained_before
     assert _manifest_oids(instance) == manifests_before
 
-    # Cleanup removes disk directories AND associated trusted-stamp / verified-piece metadata.
+    # Cleanup removes disk directories AND associated trusted-stamp / verified-gen metadata.
+    from cruxible_core.indexes import mvcc as mvcc_module
+
     cleared = instance.clear_ephemeral_projections()
     assert cleared == 1
     assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
@@ -327,7 +329,7 @@ def test_law_bounded_historical_reads_two_scales_reuse_parity_and_cleanup(
     assert len(proj_sqlite._TRUSTED_STAMPS) == stamps_before
     assert not any(
         isinstance(k[0], str) and EPHEMERAL_DIR_PREFIX in k[0]
-        for k in list(proj_sqlite._VERIFIED_PIECES.keys())
+        for k in list(mvcc_module._VERIFIED_MVCC_GENS.keys())
     )
 
 
@@ -1195,14 +1197,15 @@ def test_memory_bound_accounts_for_working_set_and_long_history(tmp_path: Path) 
 def test_abandoned_handle_releases_fds_and_holds_and_gc_does_not_deadlock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Abandoned cyclic handle frees FDs + _HOLDS and never deadlocks if GC runs under lock."""
+    """Abandoned cyclic handle frees MVCC pins/dirs without deadlocking under lock."""
     import errno as _errno
+
+    from cruxible_core.indexes import mvcc as proj_mvcc
 
     instance, evicted_1, _evicted_2, _ret = _build_evicted_world(
         tmp_path, subject_count=3, post_generations=21
     )
     proj_dir = _projections(instance)
-    holds_before = dict(proj_sqlite._HOLDS.counts)
 
     trigger_gc = [False]
 
@@ -1220,9 +1223,11 @@ def test_abandoned_handle_releases_fds_and_holds_and_gc_does_not_deadlock(
 
     handle = instance.bind_accepted_projection(evicted_1)
     abandoned_dir = handle.manifest_path.parent
-    src_fd = handle._source_descriptor
-    hold_fd = handle._hold_descriptor
-    assert src_fd is not None and hold_fd is not None
+    pin_key = handle._mvcc_pin_key
+    assert pin_key is not None
+    mvcc_gen = pin_key[1]
+    pin_fd = proj_mvcc._MVCC_PINS._fds[pin_key]
+    assert proj_mvcc.mvcc_pin_count(abandoned_dir, mvcc_gen) == 1
     # Create a reference cycle so only cyclic gc.collect() collects the handle!
     cycle: list[Any] = [handle]
     setattr(handle, "_test_cycle", cycle)
@@ -1242,29 +1247,27 @@ def test_abandoned_handle_releases_fds_and_holds_and_gc_does_not_deadlock(
     assert done.wait(timeout=5.0), "Deadlock detected when cyclic GC ran while holding lock!"
     t.join(timeout=2.0)
 
-    # Descriptors, _HOLDS, and directory must all drain via the deferred reaper!
+    # Pin FD, MVCC pin registry, and directory must all drain via the deferred reaper!
     reap_deadline = time.monotonic() + 5.0
     while (
-        abandoned_dir.exists() or dict(proj_sqlite._HOLDS.counts) != holds_before
+        abandoned_dir.exists() or proj_mvcc.mvcc_pin_count(abandoned_dir, mvcc_gen) != 0
     ) and time.monotonic() < reap_deadline:
         time.sleep(0.01)
-    for fd in (src_fd, hold_fd):
-        with pytest.raises(OSError) as fd_exc:
-            os.fstat(fd)
-        assert fd_exc.value.errno == _errno.EBADF
-    assert dict(proj_sqlite._HOLDS.counts) == holds_before
+    with pytest.raises(OSError) as fd_exc:
+        os.fstat(pin_fd)
+    assert fd_exc.value.errno == _errno.EBADF
+    assert proj_mvcc.mvcc_pin_count(abandoned_dir, mvcc_gen) == 0
     assert not abandoned_dir.exists()
     assert mgr.stats().total_temp_bytes == 0
     assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
 
-    # Also verify failure inside attach_sources releases FDs, _HOLDS, and coordinator entry.
+    # Also verify failure inside attach_sources releases pins and coordinator entry.
     def _boom(*_args: Any, **_kwargs: Any) -> None:
         raise ProjectionIntegrityError("simulated attach_sources failure")
 
     monkeypatch.setattr(proj_sqlite.ProjectionHandle, "require_source_authentication", _boom)
     with pytest.raises(ProjectionIntegrityError, match="simulated attach_sources failure"):
         instance.bind_accepted_projection(evicted_1)
-    assert dict(proj_sqlite._HOLDS.counts) == holds_before
     assert mgr.stats().total_temp_bytes == 0
     assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
 
@@ -1592,7 +1595,6 @@ def test_cyclic_gc_finalizer_never_deadlocks_under_held_locks_and_drains_without
         tmp_path, subject_count=3, post_generations=21
     )
     proj_dir = _projections(instance)
-    holds_before = dict(proj_sqlite._HOLDS.counts)
     mgr = HistoricalProjectionCoordinator(budget=HistoricalProjectionBudget(cache_max_bytes=0))
     instance.set_historical_projection_coordinator(mgr)
 
@@ -1623,17 +1625,20 @@ def test_cyclic_gc_finalizer_never_deadlocks_under_held_locks_and_drains_without
         assert predicate(), f"Timed out waiting for deferred drain: {label}"
 
     # 1. Exact R2 reproducer: _MEMO_LOCK held while coordinator lock is available, plus
-    #    _HOLDS.lock and _TRUSTED_STAMPS_LOCK. Verify autonomous drain with ZERO further calls.
+    #    _MVCC_PINS._lock, _KNOWN_STAMPS_LOCK, and _TRUSTED_STAMPS_LOCK. Verify autonomous
+    #    drain with ZERO further calls.
     for lock, label in (
         (derived_memo._MEMO_LOCK, "_MEMO_LOCK"),
-        (proj_sqlite._HOLDS.lock, "_HOLDS.lock"),
+        (proj_mvcc._MVCC_PINS._lock, "_MVCC_PINS._lock"),
+        (proj_mvcc._KNOWN_STAMPS_LOCK, "_KNOWN_STAMPS_LOCK"),
         (proj_sqlite._TRUSTED_STAMPS_LOCK, "_TRUSTED_STAMPS_LOCK"),
     ):
         handle = instance.bind_accepted_projection(evicted_1)
         abandoned_dir = handle.manifest_path.parent
-        src_fd = handle._source_descriptor
-        hold_fd = handle._hold_descriptor
-        assert src_fd is not None and hold_fd is not None
+        pin_key = handle._mvcc_pin_key
+        assert pin_key is not None
+        mvcc_gen = pin_key[1]
+        pin_fd = proj_mvcc._MVCC_PINS._fds[pin_key]
         cycle: list[Any] = [handle]
         setattr(handle, "_test_cycle", cycle)
         del handle, cycle
@@ -1643,22 +1648,22 @@ def test_cyclic_gc_finalizer_never_deadlocks_under_held_locks_and_drains_without
         # Do NOT call any coordinator method before checking autonomous drain.
         _wait_until(lambda d=abandoned_dir: not d.exists(), f"{label}: ephemeral dir removal")
         _wait_until(
-            lambda: dict(proj_sqlite._HOLDS.counts) == holds_before,
-            f"{label}: _HOLDS release",
+            lambda d=abandoned_dir, g=mvcc_gen: proj_mvcc.mvcc_pin_count(d, g) == 0,
+            f"{label}: _MVCC_PINS release",
         )
-        for fd in (src_fd, hold_fd):
-            with pytest.raises(OSError) as fd_exc:
-                os.fstat(fd)
-            assert fd_exc.value.errno == _errno.EBADF
+        with pytest.raises(OSError) as fd_exc:
+            os.fstat(pin_fd)
+        assert fd_exc.value.errno == _errno.EBADF
         # The reaper removes the directory before publishing the accounting
         # change under the coordinator lock. stats() is a read-only snapshot.
         _wait_until(lambda: mgr.stats().total_temp_bytes == 0, f"{label}: accounting drain")
         assert not any(
             isinstance(k[0], str) and str(abandoned_dir) in k[0]
-            for k in list(proj_sqlite._VERIFIED_PIECES.keys())
+            for k in list(proj_mvcc._VERIFIED_MVCC_GENS.keys())
         )
+        assert proj_mvcc._dir_key(abandoned_dir) not in proj_mvcc._KNOWN_STAMPS
 
-    # 2. Abandoned cyclic MVCC handle under _MVCC_PINS._lock must not deadlock and must
+    # 2. Abandoned cyclic retained MVCC handle under _MVCC_PINS._lock must not deadlock and must
     #    release its MVCC pin autonomously with no further requests.
     mvcc_handle = instance.bind_accepted_projection(retained_coord)
     pin_key = mvcc_handle._mvcc_pin_key
@@ -1678,17 +1683,16 @@ def test_cyclic_gc_finalizer_never_deadlocks_under_held_locks_and_drains_without
     # 3. Explicit close() stays synchronous and deterministic (no polling needed).
     explicit_handle = instance.bind_accepted_projection(evicted_1)
     explicit_dir = explicit_handle.manifest_path.parent
-    exp_src_fd = explicit_handle._source_descriptor
-    exp_hold_fd = explicit_handle._hold_descriptor
+    exp_pin_key = explicit_handle._mvcc_pin_key
+    assert exp_pin_key is not None
+    exp_pin_fd = proj_mvcc._MVCC_PINS._fds[exp_pin_key]
     assert explicit_dir.exists()
     explicit_handle.close()
     assert not explicit_dir.exists()
-    for fd in (exp_src_fd, exp_hold_fd):
-        assert fd is not None
-        with pytest.raises(OSError) as fd_exc:
-            os.fstat(fd)
-        assert fd_exc.value.errno == _errno.EBADF
-    assert dict(proj_sqlite._HOLDS.counts) == holds_before
+    with pytest.raises(OSError) as fd_exc:
+        os.fstat(exp_pin_fd)
+    assert fd_exc.value.errno == _errno.EBADF
+    assert proj_mvcc.mvcc_pin_count(explicit_dir, exp_pin_key[1]) == 0
     assert mgr.stats().total_temp_bytes == 0
 
 
@@ -2335,3 +2339,259 @@ def test_direct_historical_named_query_reuses_one_build_without_idle_cache(tmp_p
     assert actual.result == expected.result
     assert mgr.stats().builds_started == 1
     assert mgr.stats().total_temp_bytes == 0
+
+
+def test_in_memory_logical_db_and_row_copies_accounted_in_memory_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In-memory logical staging DB pages and row-copy batches are capped and budgeted."""
+    from cruxible_core.compiler import assembler as assembler_mod
+    from cruxible_core.runtime import historical_projections as hp
+
+    instance, evicted_1, _evicted_2, _ret = _build_evicted_world(
+        tmp_path, subject_count=12, post_generations=21
+    )
+    proj_dir = _projections(instance)
+    paths = instance._validated_paths(instance.root, instance.descriptor.storage)
+    raw_tree_bytes = sum(
+        int(e.size or 0) for e in instance._ledger.list_tree_with_sizes(evicted_1.git_oid)
+    )
+    gen_count = len(instance._accepted_coordinates_by_sequence())
+
+    # 1. Probe one build and capture the reported sqlite_memory samples alongside
+    #    the persisted piece size.
+    observed_mem_samples: list[int] = []
+    orig_init = assembler_mod.initialize_mvcc_database
+
+    def spy_init(*args: Any, **kwargs: Any) -> Any:
+        cb = kwargs.get("memory_progress_check")
+        if cb is not None:
+
+            def wrapped_cb(size: int) -> None:
+                observed_mem_samples.append(size)
+                cb(size)
+
+            kwargs["memory_progress_check"] = wrapped_cb
+        return orig_init(*args, **kwargs)
+
+    monkeypatch.setattr(assembler_mod, "initialize_mvcc_database", spy_init)
+    probe_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(cache_max_bytes=0)
+    )
+    instance.set_historical_projection_coordinator(probe_mgr)
+    with instance.bind_accepted_projection(evicted_1) as handle:
+        actual_piece_bytes = handle.piece_paths[0].stat().st_size
+    monkeypatch.undo()
+
+    assert observed_mem_samples, "expected sqlite_memory samples during cold MVCC build"
+    peak_mem_sample = max(observed_mem_samples)
+    assert peak_mem_sample > 0
+
+    probe_stats = probe_mgr.stats()
+    est_without_mem_db = hp.estimate_build_memory_bytes(
+        tree_bytes=raw_tree_bytes,
+        history_generations=gen_count,
+        retained_citation_bytes=probe_stats.peak_retained_citation_bytes,
+        sqlite_db_bytes=actual_piece_bytes,
+    )
+    est_with_mem_db = hp.estimate_build_memory_bytes(
+        tree_bytes=raw_tree_bytes,
+        history_generations=gen_count,
+        retained_citation_bytes=probe_stats.peak_retained_citation_bytes,
+        extra_sqlite_memory_bytes=peak_mem_sample,
+    )
+    assert probe_stats.peak_estimated_memory_bytes >= est_with_mem_db
+    assert probe_stats.peak_estimated_memory_bytes > est_without_mem_db
+
+    # 2. A tight budget strictly above the disk-only estimate (which would have
+    #    passed without :memory: DB + row-copy accounting) must refuse cleanly.
+    tight_budget = (
+        est_without_mem_db + (probe_stats.peak_estimated_memory_bytes - est_without_mem_db) // 2
+    )
+    assert est_without_mem_db < tight_budget < probe_stats.peak_estimated_memory_bytes
+    tight_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_build_memory_bytes=tight_budget,
+            cache_max_bytes=0,
+        )
+    )
+    with pytest.raises(ReadRefusalError) as mem_exc:
+        tight_mgr.bind_historical_projection(
+            directory=proj_dir,
+            coordinate=evicted_1,
+            ledger=instance._ledger,
+            bodies=ContentAddressedBodyStore(paths["cas"]),
+            accepted_coordinates_by_sequence=instance._accepted_coordinates_by_sequence,
+            history_generations=gen_count,
+        )
+    assert mem_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+    assert "sqlite" in str(mem_exc.value).lower()
+    assert tight_mgr.stats().builds_refused_memory_budget == 1
+    assert tight_mgr.stats().total_temp_bytes == 0
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+    # 3. Verify the :memory: logical DB itself honors PRAGMA max_page_count when
+    #    max_database_bytes is too small to hold the logical tables.
+    small_disk_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_single_build_bytes=hp._PUBLICATION_OVERHEAD_BYTES + 16 * 1024,
+            cache_max_bytes=0,
+        )
+    )
+    with pytest.raises(ReadRefusalError) as disk_exc:
+        small_disk_mgr.bind_historical_projection(
+            directory=proj_dir,
+            coordinate=evicted_1,
+            ledger=instance._ledger,
+            bodies=ContentAddressedBodyStore(paths["cas"]),
+            accepted_coordinates_by_sequence=instance._accepted_coordinates_by_sequence,
+            history_generations=gen_count,
+        )
+    assert disk_exc.value.error_code == "cruxible.read.historical_build_temp_budget_exceeded"
+    assert "max_page_count" in str(disk_exc.value).lower()
+    assert small_disk_mgr.stats().builds_refused_temp_budget == 1
+    assert small_disk_mgr.stats().total_temp_bytes == 0
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+
+def test_citation_pre_read_memory_budget_includes_resident_logical_sqlite_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Citation pre-read/pre-parse memory checks include concurrently resident :memory: DB pages."""
+    from cruxible_client.contracts.captures import (
+        capture_contract_path,
+        foreign_source_capture_contract,
+        render_capture_contract,
+    )
+    from cruxible_client.contracts.write import SectionEvidence, SetChange, WriteRequest
+    from cruxible_core.runtime import historical_projections as hp
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from tests.core_support._identity_support import accept_tree
+    from tests.core_support._write_support import caller
+    from tests.test_service.test_notes import SOURCE, observed
+
+    instance, _owner = seed_write_surface(tmp_path)
+    instance.retention = RetentionSettings(generations=2)
+    contract = foreign_source_capture_contract(SOURCE)
+    accept_tree(
+        instance,
+        {capture_contract_path(contract.identity.name): render_capture_contract(contract)},
+        name="workspace-citations-combined-budget",
+    )
+    changes = []
+    for idx in range(16):
+        heading = f"CombinedSection-{idx}"
+        body = f"# {heading}\nCombined budget payload {idx} {'c' * 4096}\n".encode()
+        changes.append(
+            SetChange(
+                subject=f"{KIND}/wi-cit-comb-{idx}",
+                field="title",
+                value=f"cited-comb-{idx}",
+                evidence=SectionEvidence(
+                    file=SOURCE,
+                    section=(heading,),
+                    observation=observed(body, (heading,)),
+                ),
+            )
+        )
+    res_write = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            because="16 cited sections for combined budget", changes=tuple(changes)
+        ),
+        caller=caller(),
+    )
+    assert res_write.status == "accepted", res_write
+    evicted_cited = instance.accepted_coordinate()
+    for idx in range(5):
+        _write(instance, _set(WI1, "title", f"later-comb-{idx}"))
+    instance.evict_projection_pieces()
+    assert evicted_cited.git_oid not in _manifest_oids(instance)
+    proj_dir = _projections(instance)
+
+    raw_tree_bytes = sum(
+        int(e.size or 0) for e in instance._ledger.list_tree_with_sizes(evicted_cited.git_oid)
+    )
+    gen_count = len(instance._accepted_coordinates_by_sequence())
+
+    # Capture the live extra_sqlite_memory_bytes observed by input_guard at citation time
+    # and the total citation envelope bytes read.
+    seen_extra_at_citation: list[int] = []
+    seen_envelope_sizes: list[int] = []
+    orig_before_cit = hp._HistoricalBuildInputGuard.before_citation_envelope
+
+    def spy_before_cit(self: hp._HistoricalBuildInputGuard, digest: str, bodies: Any) -> None:
+        seen_extra_at_citation.append(self.extra_sqlite_memory_bytes)
+        size = hp._stat_cas_size(digest, bodies)
+        if size is not None:
+            seen_envelope_sizes.append(size)
+        orig_before_cit(self, digest, bodies)
+
+    monkeypatch.setattr(hp._HistoricalBuildInputGuard, "before_citation_envelope", spy_before_cit)
+    probe_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(cache_max_bytes=0)
+    )
+    instance.set_historical_projection_coordinator(probe_mgr)
+    with instance.bind_accepted_projection(evicted_cited):
+        pass
+    monkeypatch.undo()
+
+    assert seen_extra_at_citation and max(seen_extra_at_citation) > 0
+    assert seen_envelope_sizes
+    pre_citation_mem_db_bytes = max(seen_extra_at_citation)
+    peak_retained_citations = probe_mgr.stats().peak_retained_citation_bytes
+    max_envelope_bytes = max(seen_envelope_sizes)
+
+    # Budget above BOTH standalone estimates (citations alone without :memory: pages, AND
+    # :memory: pages alone without citations) yet strictly below their combined peak at citation
+    # pre-read time.
+    citations_only_est = (
+        hp.estimate_build_memory_bytes(
+            tree_bytes=raw_tree_bytes,
+            history_generations=gen_count,
+            retained_citation_bytes=peak_retained_citations,
+        )
+        + max_envelope_bytes * hp._CAS_JSON_MEMORY_AMPLIFICATION
+    )
+    mem_db_only_est = hp.estimate_build_memory_bytes(
+        tree_bytes=raw_tree_bytes,
+        history_generations=gen_count,
+        extra_sqlite_memory_bytes=pre_citation_mem_db_bytes,
+    )
+    combined_est = (
+        hp.estimate_build_memory_bytes(
+            tree_bytes=raw_tree_bytes,
+            history_generations=gen_count,
+            retained_citation_bytes=peak_retained_citations,
+            extra_sqlite_memory_bytes=pre_citation_mem_db_bytes,
+        )
+        + max_envelope_bytes * hp._CAS_JSON_MEMORY_AMPLIFICATION
+    )
+    standalone_max = max(citations_only_est, mem_db_only_est)
+    assert combined_est > standalone_max
+    tight_budget = standalone_max + (combined_est - standalone_max) // 2
+
+    read_counts: dict[str, int] = {}
+    orig_read = ContentAddressedBodyStore.read
+
+    def counting_read(self: ContentAddressedBodyStore, digest: str, *, access: Any) -> bytes:
+        read_counts[digest] = read_counts.get(digest, 0) + 1
+        return orig_read(self, digest, access=access)
+
+    monkeypatch.setattr(ContentAddressedBodyStore, "read", counting_read)
+    tight_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_build_memory_bytes=tight_budget,
+            cache_max_bytes=0,
+        )
+    )
+    instance.set_historical_projection_coordinator(tight_mgr)
+    with pytest.raises(ReadRefusalError) as exc:
+        instance.bind_accepted_projection(evicted_cited)
+    assert exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+    assert "capture envelope" in str(exc.value).lower()
+    assert "in-memory sqlite staging" in str(exc.value).lower()
+    assert len(read_counts) < len(seen_envelope_sizes)
+    assert tight_mgr.stats().builds_refused_memory_budget == 1
+    assert tight_mgr.stats().total_temp_bytes == 0
+    assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []

@@ -12,11 +12,6 @@ import pytest
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.canonical import CanonicalEncodingError, canonical_bytes
 from cruxible_client.contracts.projection import AcceptedCoordinate
-from cruxible_core.curation.review_operational import (
-    REVIEW_OPERATIONAL_APPEND_BATCH_LIMIT,
-    ReviewOperationalStore,
-    ReviewOperationalStoreError,
-)
 from cruxible_core.exhaust.consumption import (
     CONSUMPTION_EPOCH_PARTITION_ID,
     ConsumptionContextV1,
@@ -25,6 +20,11 @@ from cruxible_core.exhaust.consumption import (
     consumption_aggregate,
     ensure_consumption_epoch,
     record_consumption,
+)
+from cruxible_core.exhaust.review_operational import (
+    REVIEW_OPERATIONAL_APPEND_BATCH_LIMIT,
+    ReviewOperationalStore,
+    ReviewOperationalStoreError,
 )
 from cruxible_core.governance.actor_context import GovernedActorContext
 from tests.core_support._support import initialize_local

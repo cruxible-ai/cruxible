@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from cruxible_client.contracts.claim_types import claim_type_path, render_claim_type
+from cruxible_client.contracts.claim_types import claim_type_path
 from cruxible_client.contracts.duplicates import DuplicateSubjectGroup, DuplicateValueGroup
 from cruxible_client.contracts.write import WriteRequest
 from cruxible_core.runtime.instance import PlaybillInstance
@@ -18,7 +18,6 @@ from tests.core_support._identity_support import (
     KIND,
     OWNER,
     accept_tree,
-    identity_claim_type,
     seed_identity_surface,
 )
 
@@ -112,28 +111,6 @@ def test_an_unknown_kind_refuses_with_the_nearest(instance: PlaybillInstance) ->
     with pytest.raises(ReadRefusalError) as refused:
         service_duplicates_audit(instance, request={"kind": "inv.packag"})
     assert refused.value.error_code == "cruxible.query.unknown_kind"
-
-
-def test_the_duplicate_statement_detector_compares_canonical_statements(
-    instance: PlaybillInstance,
-) -> None:
-    from cruxible_core.curation.curation_detectors import _duplicate_statements
-
-    write(instance, {"op": "set", "subject": ALPHA, "field": "plain", "value": "Foo"})
-    write(
-        instance,
-        {"op": "set", "subject": ALPHA, "field": "plain", "value": "foo", "contend": True},
-    )
-    tree = dict(instance.tree_at(instance.accepted_coordinate().git_oid))
-    detections, _coverage = _duplicate_statements(tree=tree, generation=1)
-    assert detections == ()
-    # Under a form that folds case the two statements are one.
-    folded = identity_claim_type(
-        "plain", value_type={"type": "string"}, canonical_form=("casefold",)
-    )
-    tree[claim_type_path(folded.predicate)] = render_claim_type(folded)
-    (detection,) = _duplicate_statements(tree=tree, generation=1)[0]
-    assert len(detection.evidence_refs) == 2
 
 
 # -- review F-008 and F-009 -------------------------------------------------------

@@ -35,7 +35,6 @@ from cruxible_client.authoring.files import (
 from cruxible_client.authoring.folder_identity import (
     VerifiedFolderIdentity,
 )
-from cruxible_client.authoring.inputs import AuthoringInput, ClaimInput
 from cruxible_client.authoring.links import (
     LINK_ONE_LANE,
     GuidanceLinkOutcome,
@@ -69,6 +68,7 @@ from cruxible_client.contracts.attestations import (
     ApprovalStatement,
     parse_approval_attestation,
 )
+from cruxible_client.contracts.authoring.inputs import AuthoringInput, ClaimInput
 from cruxible_client.contracts.authoring.models import BlockDetachResult, BlockSyncResult
 from cruxible_client.contracts.authoring_landing import (
     AuthoringAccept,

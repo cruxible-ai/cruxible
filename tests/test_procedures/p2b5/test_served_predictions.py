@@ -49,14 +49,13 @@ from cruxible_core.exhaust.records import parse_journal_payload
 from cruxible_core.governance.actor_context import GovernedActorContext
 from cruxible_core.indexes.projection import AcceptedCoordinate
 from cruxible_core.procedures.resolution import (
+    ProcedureResolutionBook,
+    ProcedureResolutionV2,
     ResolutionContractActivationV3,
     SettledOutcomeRelationV2,
+    build_settled_outcome_relation,
     evaluate_prediction_correctness_condition,
-)
-from cruxible_core.procedures.settled_outcomes import (
-    SettledOutcomesAccessProfileV1,
-    SettledOutcomesQueryRequestV1,
-    query_settled_outcomes,
+    resolution_contract_partition_id,
 )
 from cruxible_core.proposals.proposals import AuthenticatedActor
 from cruxible_core.runtime.instance import PlaybillInstance
@@ -289,22 +288,20 @@ def test_observation_settlement_replays_into_existing_fold_and_survives_change(t
     assert activation.procedure_artifact_digest is None
     assert _retained_activations(instance) == (activation.model_dump(mode="json"),)
     journal, stream = _journal(instance)
-    records = {p: journal.all_records(stream, p) for p in journal.partition_ids(stream)}
-    folded, _ = query_settled_outcomes(
-        SettledOutcomesQueryRequestV1(
-            accepted_coordinate=AcceptedCoordinate.from_internal(instance.accepted_coordinate()),
-            evaluation_time=RECORDED_AT,
-            access_profile=SettledOutcomesAccessProfileV1(
-                profile_id="test",
-                can_read_resolution_bodies=True,
-                visible_proof_digests=(relation.resolution.evidence_refs[0].digest,),
-            ),
-        ),
-        activations=(activation,),
-        records_by_partition=records,
-        bodies=instance.body_store(),
+    partition_id = resolution_contract_partition_id(activation)
+    records_at = tuple(
+        stored
+        for stored in journal.all_records(stream, partition_id)
+        if stored.record.recorded_at <= RECORDED_AT
     )
-    assert folded.rows[0].relation == relation
+    book = ProcedureResolutionBook((activation,))
+    book.replay(records_at, bodies=instance.body_store())
+    replayed_resolutions = book.resolutions[activation.contract_id]
+    assert len(replayed_resolutions) == 1
+    latest = book.latest_non_overturned(activation.contract_id)
+    assert isinstance(latest, ProcedureResolutionV2)
+    assert latest == relation.resolution
+    assert build_settled_outcome_relation(activation, latest) == relation
     assert not (instance.root / instance.descriptor.storage.exhaust / "predictions").exists()
     # A later proposal cannot reinterpret the already retained settlement.
     _accept_payload(
