@@ -14,7 +14,7 @@ API reference. A Procedure is authored in one typed form, the `ProcedureSpec`;
 contract-derived records, typed query and run results, and child calls. Names and typed handles are authoring inputs; exact versions and
 hashes resolve in the daemon.
 
-Coverage: the public `Cruxible`, `Tx`, `Subject`, and `ChangeSetDraft` operations,
+Coverage: the public `Cruxible`, `Tx`, `Subject`, and `Pipeline` operations,
 returned authoring and run handles, typed values, source selectors, Procedure
 composition, projection and signing helpers, shared authoring inputs, and an
 overview of `CruxibleClient`. Use `help()` on any public symbol or
@@ -28,9 +28,9 @@ overview of `CruxibleClient`. Use `help()` on any public symbol or
 - [Reads and discovery](#reads-and-discovery)
 - [Evidence, predictions, and operational work](#evidence-predictions-and-operational-work)
 - [Procedure entry points](#procedure-entry-points)
-- [Write batches](#api-writebatch)
-- [Changesets](#api-changesetdraft)
-- [Drafts, intents, proposals, and approvals](#drafts-intents-proposals-and-approvals)
+- [Transactions and staging](#tx)
+- [Pipelines](#api-cruxible-pipeline)
+- [Proposals and approvals](#api-proposal)
 - [Source selection](#source-selection)
 - [Procedure composition and execution](#procedure-composition-and-execution)
 - [Projections and workspace](#projections-and-workspace)
@@ -348,26 +348,26 @@ capture-contract and evidence-kind parameters, with no reducer digest parameter.
 ### Defining a vocabulary
 
 A vocabulary is SubjectKinds (how Subjects of a kind are named) and ClaimTypes
-(their fields), defined together in one change set. This one defines a kind
+(their fields), defined together in one transaction. This one defines a kind
 `shop.part` keyed by its `sku`, an enum field and a relation to other parts.
-[`ChangeSetDraft.field`](#api-changesetdraft-field) gives each field the short
+`Subject` schema classes (via `tx.schema(...)`) give each field the short
 form's defaults, so it admits its writer's own words (`because`) as evidence:
 
 ```python
-changes = cx.changes(rationale="The parts vocabulary.")
-changes.field("shop.part", "sku", "string{min_len: 1, max_len: 32}",
-              description="The stock code; the key.", key=True)
-changes.field("shop.part", "status", "enum[in_stock, discontinued]",
-              description="Whether it can be ordered.",
-              members={"in_stock": "Can be ordered.", "discontinued": "No longer sold."})
-changes.field("shop.part", "replaces", "subject<shop.part>", many=True,
-              description="Parts it supersedes.")
-changes.subject_kind(name="shop.part", description="A stocked part.")
-intent = changes.submit()          # intent.outcome.status: 'landed'
+from typing import Literal
+from cruxible_client import Subject, key, set_of
+
+class Part(Subject, kind="shop.part", description="A stocked part."):
+    sku: str = key(description="The stock code; the key.", min_len=1, max_len=32)
+    status: Literal["in_stock", "discontinued"]
+    replaces: set_of["Part"]
+
+with cx.tx(because="The parts vocabulary.") as tx:
+    tx.schema(Part)
 outcome = cx.set("shop.part/bp-2210", "status", "in_stock", because="On the stock list.")
 ```
 
-`changes.prepare()` checks and lints the set without submitting. The
+Pass `dry_run=True` to `cx.tx(...)` to check and lint the transaction without submitting. The
 `create-state` agent skill (`skills/create-state`) says what makes a good kind,
 field and enum before you define them. With floor delivery on, the daemon keeps `.cruxible/schema.py`
 current: import the generated `Subject` classes (`from schema import ...`
@@ -1328,12 +1328,12 @@ pipeline(
     update_claim_type_evidence: bool = True,
     hard_caps: ProcedureLimits | None = None,
     decoding_limits: Mapping[str, int] | None = None,
-) -> PipelineDraft
+) -> Pipeline
 ```
 
-Builds a declarative single-target or multi-target pipeline anchored on typed targets (`Model.emit(cx, ...)`, `w.<kind>.emit(...)`, or inferred without `eval()` from `fn=` `*Row` `TypedDict` return annotations) and typed inputs (`cx.file_input(...)`, `cx.source_input(...)`, `cx.state_input(...)`). Synthesizes row Contracts, a derived CaptureContract, wrapper Contracts, a pure Capability, an optional refusal Contract, additive ClaimType evidence admission rules, and a Procedure graph pinned at one accepted coordinate. Call `.test(**inputs)`, `.preview()`, `.submit()`, `.publish_provider(file)`, and `.bind_line(...)` on the returned `PipelineDraft`, or stage registration/succession atomically inside `cx.tx(...)` via `tx.stage(pipe, ...)`.
+Builds a declarative single-target or multi-target pipeline anchored on typed targets (`Model.emit(cx, ...)`, `w.<kind>.emit(...)`, or inferred without `eval()` from `fn=` `*Row` `TypedDict` return annotations) and typed inputs (`cx.file_input(...)`, `cx.source_input(...)`, `cx.state_input(...)`). Synthesizes row Contracts, a derived CaptureContract, wrapper Contracts, a pure Capability, an optional refusal Contract, additive ClaimType evidence admission rules, and a Procedure graph pinned at one accepted coordinate. Call `.test(**inputs)` and `.publish_provider(file)` on the returned `Pipeline`, and stage registration, succession, and Line/Trigger/Mandate binding atomically inside `cx.tx(...)` via `tx.stage(pipe, ...)`.
 
-For an in-place reducer upgrade, `pipe.publish_provider(file, wheelhouse=directory)` stages any additive Contracts, CaptureContracts and Capability before packaging. If independent approval is required for those definitions, the call returns their `Intent`. After acceptance, construct the draft again at the new head and repeat the publish. A completed build returns a package and an install result. After registration, construct a fresh draft for `tx.stage(pipe, provider=result.install.build, carry_lines=True)`. The CLI equivalent for a previously accepted Capability is `provider publish FILE --pipeline NAME --capability NAME.reduce@N --wheelhouse DIR`.
+For an in-place reducer upgrade, `pipe.publish_provider(file, wheelhouse=directory)` stages any additive Contracts, CaptureContracts and Capability via `POST /write` before packaging. If independent approval is required for those definitions, the call returns the awaiting `WriteOutcome`. After acceptance, construct the `Pipeline` again at the new head and repeat the publish. A completed build returns a package and an install result. After registration, construct a fresh `Pipeline` for `tx.stage(pipe, provider=result.install.build, carry_lines=True)`. The CLI equivalent for a previously accepted Capability is `provider publish FILE --pipeline NAME --capability NAME.reduce@N --wheelhouse DIR`.
 
 <a id="api-cruxible-file-input"></a>
 

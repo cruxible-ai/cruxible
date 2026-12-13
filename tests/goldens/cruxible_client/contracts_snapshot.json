@@ -253,9 +253,6 @@
     },
     "NextRepairOperation": {
       "values": [
-        "cruxible.authoring.example",
-        "cruxible.authoring.submit",
-        "cruxible.authoring.bind",
         "cruxible.claim.retire",
         "cruxible.rebind",
         "cruxible.get",
@@ -44358,9 +44355,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -44437,9 +44431,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -44855,9 +44846,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -44934,9 +44922,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -45508,9 +45493,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -45587,9 +45569,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -46094,9 +46073,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -46199,9 +46175,6 @@
           "required": true,
           "schema": {
             "enum": [
-              "cruxible.authoring.example",
-              "cruxible.authoring.submit",
-              "cruxible.authoring.bind",
               "cruxible.claim.retire",
               "cruxible.rebind",
               "cruxible.get",
@@ -46420,9 +46393,6 @@
           },
           "operation": {
             "enum": [
-              "cruxible.authoring.example",
-              "cruxible.authoring.submit",
-              "cruxible.authoring.bind",
               "cruxible.claim.retire",
               "cruxible.rebind",
               "cruxible.get",
@@ -47132,9 +47102,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -47211,9 +47178,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -47917,9 +47881,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -47996,9 +47957,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",

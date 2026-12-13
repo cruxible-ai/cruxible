@@ -1521,17 +1521,36 @@ def register_tools(
         *,
         changes: Annotated[
             list[McpChange] | SkipJsonSchema[None],
-            Field(description='Use {"created": label} in subject, value, or about.subjects.'),
+            Field(
+                description='Use {"created": label} in subject, value, or about.subjects.',
+                json_schema_extra=bare_json_schema,
+            ),
         ] = None,
         definitions: Annotated[
             list[McpWriteDefinition] | SkipJsonSchema[None],
-            WithJsonSchema({"type": "array", "items": {"type": "object"}}),
+            WithJsonSchema(
+                {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {"kind": {"type": "string"}},
+                        "required": ["kind"],
+                    },
+                }
+            ),
+            Field(json_schema_extra=bare_json_schema),
         ] = None,
         because: Annotated[str, Field(description="Rationale.")],
-        docs: list[McpDocOp] | SkipJsonSchema[None] = None,
+        docs: Annotated[
+            list[McpDocOp] | SkipJsonSchema[None],
+            Field(json_schema_extra=bare_json_schema),
+        ] = None,
         subject: Annotated[
             str | SkipJsonSchema[None],
-            Field(description="Default Subject (kind/id) for changes."),
+            Field(
+                description="Default Subject (kind/id) for changes.",
+                json_schema_extra=bare_json_schema,
+            ),
         ] = None,
         dry_run: Annotated[bool, Field(description="Validate without committing.")] = False,
         accept: Annotated[
@@ -1540,7 +1559,7 @@ def register_tools(
         ] = "if_allowed",
         at: Annotated[
             str | SkipJsonSchema[None],
-            Field(description="Base coordinate; default head."),
+            Field(description="Base coordinate; default head.", json_schema_extra=bare_json_schema),
         ] = None,
     ) -> WriteOutcome:
         """Write definitions, doc sections, and Claims together."""

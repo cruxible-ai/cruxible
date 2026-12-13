@@ -119,7 +119,17 @@ def _object_properties(schema: dict[str, Any], defs: dict[str, Any]) -> list[dic
         (
             "cruxible_write",
             ["because"],
-            {"instance_id", "changes", "docs", "because", "subject", "dry_run", "accept", "at"},
+            {
+                "instance_id",
+                "changes",
+                "definitions",
+                "docs",
+                "because",
+                "subject",
+                "dry_run",
+                "accept",
+                "at",
+            },
         ),
     ],
 )

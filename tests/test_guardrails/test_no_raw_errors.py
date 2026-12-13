@@ -192,8 +192,7 @@ def http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient
 @pytest.mark.parametrize(
     ("path", "body"),
     [
-        ("/api/v1/inst_x/set", {"subject": 1, "field": [], "value": {}}),
-        ("/api/v1/inst_x/retire", {"target": "", "because": ""}),
+        ("/api/v1/inst_x/write", {"because": 123, "changes": "not-a-list"}),
         ("/api/v1/inst_x/kits/remove", {"kit_id": "Not A Kit"}),
         ("/api/v1/inst_x/runtime/credentials", {"permission_mode": "root"}),
     ],

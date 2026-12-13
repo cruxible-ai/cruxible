@@ -228,12 +228,13 @@ cruxible line dispatch catalog.supplier_sync
 cruxible line dispatch catalog.supplier_sync --resolve OCC_ID --because "Reviewed and resolved"
 ~~~
 
-When the pipeline or its Mandate needs to evolve later, re-stage `pipe` with
-`tx.stage(next_pipe, carry_lines=True, renew_mandate=True, expires="P30D")` for single-proposal
-succession, or use `cx.automation("catalog.supplier_sync").succeed(...)` and
-`cx.line("catalog.supplier_sync").renew_mandate(mandate_name, preserve_scope=True, expires="P30D").preview()`.
-Low-level `pipe.preview()`, `pipe.submit()`, `pipe.bind_line(...)`, and
-`ChangeSetDraft.merge(...)` remain available when assembling custom drafts.
+When the pipeline or its Mandate needs to evolve later, re-stage `pipe` inside
+`with cx.tx(because=...) as tx:` via
+`tx.stage(next_pipe, carry_lines=True, renew_mandate=True, expires="P30D")` for
+single-proposal succession, or renew a Mandate in place with
+`tx.renew_mandate(mandate_name, preserve_scope=True, expires="P30D")`. Use
+`dry_run=True` on `cx.tx(...)` to preview without submitting, and
+`accept="never"` to keep the proposal open for review.
 
 ## A worked example: discontinued parts
 
@@ -392,8 +393,8 @@ procedure.claims(
     subject={"kind": "catalog.part", "key": {"name": item("key", "part")}},
 )
 
-cx.changes(rationale="The Acme discontinued-parts check.") \
-    .procedure(definition=procedure).submit()
+with cx.tx(because="The Acme discontinued-parts check.") as tx:
+    tx.add_definitions(procedure.build())
 ~~~
 
 The pieces:
@@ -1154,21 +1155,19 @@ rule). The output and the
 proposal's review say which applied: `retains observation settle on ...;
 retains Line enablement`, or `settle -> propose:` and the reason.
 
-In Python, use `cx.change_set(rationale=...)` with top-level `cruxible_client`
-exports (`ContractInput`, `CapabilityInput`, `CaptureContractInputRecord`,
-`ProcedureSequence`, `LineInput`, `ProcedureMandateInput`, `TriggerInput`,
-`item_ref`) in first-install order:
+In Python, stage `ContractInput`, `CapabilityInput`, `CaptureContractInput`,
+`ProcedureSequence`, `LineInput`, `ProcedureMandateInput`, and `TriggerInput`
+(from `cruxible_client.advanced` / `cruxible_client.contracts.authoring.inputs`)
+inside `with cx.tx(because=...) as tx:` in first-install order:
 
 1. Publish and register the provider first with `cruxible provider publish FILE`
-   (either author its Contracts, `pure` Capability, CaptureContract, and
-   Procedure first via `cx.change_set(...)`, or pass the Contracts and
+   (either stage its Contracts, `pure` Capability, CaptureContract, and
+   Procedure first via `tx.add_definitions(...)`, or pass the Contracts and
    CaptureKinds in `--declares FILE` and accept the provider registration).
-2. Once the provider build is registered on the instance, submit the Line,
-   Mandate, and Trigger in `cx.change_set(rationale=...)` by chaining
-   `.line(...)`, `.procedure_mandate(...)`, and `.trigger(...)` (alongside any
-   remaining `.contract(...)`, `.capability(...)`, `.capture_contract(...)`,
-   and `.procedure(...)` members) so the Line's slot binds to the accepted
-   provider build.
+2. Once the provider build is registered on the instance, stage the `LineInput`,
+   `ProcedureMandateInput`, and `TriggerInput` via `tx.add_definitions(...)`
+   (alongside any remaining definitions) so the Line's slot binds to the
+   accepted provider build.
 
 ## Recovering missed work
 

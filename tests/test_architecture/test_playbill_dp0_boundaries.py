@@ -341,8 +341,6 @@ def test_public_registration_catalogs_are_playbill_only() -> None:
         "version",
         "daemon_identity",
         "get",
-        "set",
-        "retire",
         "write",
         "repin",
         "server_info",
