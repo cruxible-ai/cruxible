@@ -38,6 +38,11 @@ from cruxible_core.evidence.citation_relations import (
     _same_version_span_key,
     external_source_relation_subject,
 )
+from cruxible_core.indexes.evidence.evidence_counts import (
+    apply_independent_evidence_deltas,
+    remove_independent_evidence_counts,
+    replace_independent_evidence_counts,
+)
 from cruxible_core.indexes.projection import ProjectionBuildInputGuard
 from cruxible_core.indexes.sql_batch import (
     execute_in,
@@ -311,6 +316,7 @@ def remove_owner_citations(
                 keys,
                 prefix=(kind,),
             )
+        remove_independent_evidence_counts(connection, selected["Claim"])
         _prune_claim_cited_captures(connection, claim_captures)
         execute_in(
             connection,
@@ -526,6 +532,12 @@ def populate_citations(
             key_columns=("owner_kind", "owner_key", "use_key"),
             predicate="owner_kind='Claim'",
         )
+        owned_independent_counts: dict[str, int] = {}
+        for _owner_kind, owner_key, _use_key, _digest, row_origin, row_role in uses:
+            if row_origin == "independent" and row_role == "evidence":
+                key_str = str(owner_key)
+                owned_independent_counts[key_str] = owned_independent_counts.get(key_str, 0) + 1
+        replace_independent_evidence_counts(connection, owned, owned_independent_counts)
         replace_owned_rows(
             connection,
             "citation_group_members",
@@ -538,6 +550,7 @@ def populate_citations(
 
         # Incremental ClaimEvidenceAttachment updates whose target Claim was not
         # modified in this batch: O(attached citations), never touching prior citations.
+        independent_deltas: dict[str, int] = {}
         retired_candidates: list[tuple[str, str, str]] = []
         for attachment in attachments:
             claim_id = attachment.claim.qualified
@@ -547,6 +560,13 @@ def populate_citations(
                 if not _attachment_is_active(connection, claim_id):
                     continue
                 for citation in attachment.backing.citations:
+                    existing = connection.execute(
+                        "SELECT 1 FROM citation_uses "
+                        "WHERE owner_kind='Claim' AND owner_key=? AND use_key=?",
+                        (claim_id, citation.citation_id),
+                    ).fetchone()
+                    if existing is not None:
+                        continue
                     digest = citation.capture_digest
                     logical_source_id, commitment_digest, digest_kind, groups = insert_capture(
                         digest
@@ -561,6 +581,8 @@ def populate_citations(
                         "INSERT OR IGNORE INTO citation_uses VALUES ('Claim',?,?,?,?,?)",
                         (claim_id, citation.citation_id, digest, citation.origin, citation.role),
                     )
+                    if citation.origin == "independent" and citation.role == "evidence":
+                        independent_deltas[claim_id] = independent_deltas.get(claim_id, 0) + 1
                     connection.executemany(
                         "INSERT OR IGNORE INTO citation_group_members VALUES (?,?,?,?)",
                         [(kind, key, claim_id, citation.citation_id) for kind, key in groups],
@@ -600,6 +622,8 @@ def populate_citations(
                         "INSERT OR IGNORE INTO citation_uses VALUES ('Claim',?,?,?,?,?)",
                         (claim_id, citation_id, digest, origin, role),
                     )
+                    if origin == "independent" and role == "evidence":
+                        independent_deltas[claim_id] = independent_deltas.get(claim_id, 0) + 1
                     connection.executemany(
                         "INSERT OR IGNORE INTO citation_group_members VALUES (?,?,?,?)",
                         [(kind, key, claim_id, citation_id) for kind, key in groups],
@@ -615,26 +639,37 @@ def populate_citations(
                     retired_candidates.append((str(claim_id), str(citation_id), str(digest)))
 
         if retired_candidates:
-            affected_claims = sorted({claim_id for claim_id, _, _ in retired_candidates})
-            still_active_map = _active_claim_evidence_citations(connection, affected_claims)
-            still_active_pairs = {
-                (claim_id, citation_id)
-                for claim_id, items in still_active_map.items()
-                for citation_id, _d, _o, _r in items
-            }
             for claim_id, citation_id, digest in retired_candidates:
-                if (claim_id, citation_id) in still_active_pairs:
+                still_live = connection.execute(
+                    "SELECT 1 FROM claim_evidence_uses u "
+                    "JOIN claim_evidence ce ON ce.identity = u.evidence_identity "
+                    "WHERE u.claim_identity = ? AND u.citation_id = ? AND ce.lifecycle = 'live' "
+                    "LIMIT 1",
+                    (claim_id, citation_id),
+                ).fetchone()
+                if still_live is not None:
+                    continue
+                previous = connection.execute(
+                    "SELECT origin, role FROM citation_uses "
+                    "WHERE owner_kind='Claim' AND owner_key=? AND use_key=?",
+                    (claim_id, citation_id),
+                ).fetchone()
+                if previous is None:
                     continue
                 connection.execute(
                     "DELETE FROM citation_uses "
                     "WHERE owner_kind='Claim' AND owner_key=? AND use_key=?",
                     (claim_id, citation_id),
                 )
+                if previous[0] == "independent" and previous[1] == "evidence":
+                    independent_deltas[claim_id] = independent_deltas.get(claim_id, 0) - 1
                 connection.execute(
                     "DELETE FROM citation_group_members WHERE claim_identity=? AND citation_id=?",
                     (claim_id, citation_id),
                 )
                 removed_digests.append(digest)
+
+        apply_independent_evidence_deltas(connection, independent_deltas)
 
         if added_claim_captures:
             connection.executemany(

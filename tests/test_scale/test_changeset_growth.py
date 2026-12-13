@@ -921,3 +921,309 @@ def test_frozen_v3_changeset_verifier_and_mixed_v3_v4_cold_replay(tmp_path: Path
     assert "playbill-changeset-v3" in tags
     assert "playbill-changeset-v4" in tags
     assert tags[-1] == "playbill-changeset-v4"
+
+
+def test_evidence_states_constant_vm_steps_across_citation_history_on_mvcc(
+    tmp_path: Path,
+) -> None:
+    """Cover W3D R1 #6a: evidence_states stays O(1) on MVCC delta connections at 4/40/400 uses."""
+
+    from cruxible_core.indexes.evidence.evidence_counts import (
+        apply_independent_evidence_deltas,
+        evidence_states,
+        rebuild_evidence_counts,
+        replace_independent_evidence_counts,
+    )
+    from cruxible_core.indexes.mvcc import (
+        _MVCCDeltaConnection,
+        _seed_stat1,
+        mvcc_complete_schema_sql,
+    )
+
+    vm_steps_by_size: dict[int, int] = {}
+    for citation_count in (4, 40, 400):
+        db_path = tmp_path / f"mvcc_{citation_count}.sqlite"
+        import sqlite3
+
+        raw = sqlite3.connect(str(db_path))
+        try:
+            raw.executescript(mvcc_complete_schema_sql())
+            _seed_stat1(raw)
+            delta = _MVCCDeltaConnection(raw, mvcc_gen=0, head_fast_path=True)
+            claim_id = "Claim:CLM-scale-ev"
+            delta.execute(
+                "INSERT INTO claims ("
+                "identity,path,artifact_digest,format_tag,lifecycle,revision,predecessor_digest,"
+                "statement_digest,claim_type_identity,claim_type_digest,"
+                "subject_path,subject_selector_scheme,subject_selector_value,"
+                "predicate,qualifier,role,object_kind,"
+                "object_path,object_selector_scheme,object_selector_value,"
+                "literal_type,literal_text,literal_boolean,literal_integer_text,"
+                "literal_digest,none_of,effective_from_us,effective_until_us,"
+                "shell_context_digest"
+                ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    claim_id,
+                    "claims/CLM-scale-ev.json",
+                    "sha256:" + "a" * 64,
+                    "playbill-claim-v6",
+                    "live",
+                    1,
+                    None,
+                    "sha256:" + "c" * 64,
+                    "ClaimType:demo.metric",
+                    "sha256:" + "d" * 64,
+                    "subjects/demo/s1.json",
+                    "id",
+                    "s1",
+                    "demo.metric",
+                    None,
+                    "fact",
+                    "literal",
+                    None,
+                    None,
+                    None,
+                    "string",
+                    "steady",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            delta.execute(
+                "INSERT INTO source_references VALUES "
+                "(?,'cas',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,"
+                "NULL,NULL,NULL,NULL,NULL,?,NULL,NULL)",
+                ("src-1", "sha256:" + "1" * 64),
+            )
+            for idx in range(citation_count):
+                cap_hex = f"{idx + 1:064x}"
+                cap = f"sha256:{cap_hex}"
+                delta.execute(
+                    "INSERT INTO captures VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        cap,
+                        "sha256:" + "2" * 64,
+                        cap,
+                        "10",
+                        None,
+                        "src-1",
+                        "Provider:p",
+                        idx,
+                        "exact_bytes",
+                        cap,
+                    ),
+                )
+                delta.execute(
+                    "INSERT INTO citation_uses VALUES ('Claim',?,?,?,?,?)",
+                    (claim_id, f"cit-{idx:04d}", cap, "independent", "evidence"),
+                )
+            replace_independent_evidence_counts(delta, [claim_id], {claim_id: citation_count})
+            # Incremental +1 delta mimics post-insert publication check on _MVCCDeltaConnection.
+            extra_cap = f"sha256:{citation_count + 999:064x}"
+            delta.execute(
+                "INSERT INTO captures VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    extra_cap,
+                    "sha256:" + "2" * 64,
+                    extra_cap,
+                    "10",
+                    None,
+                    "src-1",
+                    "Provider:p",
+                    citation_count + 1,
+                    "exact_bytes",
+                    extra_cap,
+                ),
+            )
+            delta.execute(
+                "INSERT INTO citation_uses VALUES ('Claim',?,?,?,?,?)",
+                (claim_id, "cit-extra", extra_cap, "independent", "evidence"),
+            )
+            apply_independent_evidence_deltas(delta, {claim_id: 1})
+
+            steps = 0
+
+            def _progress() -> int:
+                nonlocal steps
+                steps += 1
+                return 0
+
+            raw.set_progress_handler(_progress, 1)
+            try:
+                states = evidence_states(delta, [claim_id])
+            finally:
+                raw.set_progress_handler(None, 0)
+            assert states == {claim_id: ("demo.metric", True)}
+            vm_steps_by_size[citation_count] = steps
+
+            # Verify parity with cold rebuild_evidence_counts.
+            rebuild_evidence_counts(delta)
+            assert evidence_states(delta, [claim_id]) == {claim_id: ("demo.metric", True)}
+            assert delta.execute(
+                "SELECT amount FROM claim_independent_evidence_counts WHERE claim_identity=?",
+                (claim_id,),
+            ).fetchone() == (citation_count + 1,)
+        finally:
+            raw.close()
+
+    # Constant VM steps across 4 -> 40 -> 400 citations (no linear scan over citation_uses).
+    assert vm_steps_by_size[40] <= int(vm_steps_by_size[4] * 1.25) + 10, vm_steps_by_size
+    assert vm_steps_by_size[400] <= int(vm_steps_by_size[4] * 1.25) + 10, vm_steps_by_size
+
+
+def test_facts_derivation_does_not_reload_attachment_blobs(
+    session: _Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover W3D R1 #6b: facts derivation & citation commitments never reload attachment blobs."""
+
+    from datetime import UTC, datetime
+
+    from cruxible_core.consumers.next.facts import _claim_facts
+    from cruxible_core.indexes.projection import AcceptedCoordinate
+    from cruxible_core.service.evidence import attachments as attachments_mod
+    from cruxible_core.service.evidence.evidence import ClaimVerdictReadContext
+
+    world = session.large
+    head = world.instance.accepted_coordinate()
+    card = service_playbill_get(
+        world.instance, request=GetRequest(ref=world.accum_claim_id, full_ids=True), access=_ACCESS
+    ).card
+    assert card is not None and hasattr(card, "claim")
+    claim_p = claim_path(str(card.claim))
+    raw = world.instance.blob_at(head.git_oid, claim_p)
+    assert raw is not None
+    claim = parse_claim(raw, path=claim_p)
+
+    # Confirm the Claim actually has >= LARGE_ROUNDS active attachments.
+    active = attachments_mod.active_claim_evidence_attachments(
+        world.instance, head, claim.identity.qualified
+    )
+    assert len(active) >= LARGE_ROUNDS
+
+    # Any call to active_claim_evidence_attachments / claim_with_active_attachments during
+    # facts derivation would reload every attachment Git blob linearly — forbid it!
+    def _forbid(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("facts derivation must not reload attachment Git blobs")
+
+    monkeypatch.setattr(attachments_mod, "active_claim_evidence_attachments", _forbid)
+    monkeypatch.setattr(attachments_mod, "claim_with_active_attachments", _forbid)
+
+    ctx = ClaimVerdictReadContext(world.instance, head)
+    with world.instance.accepted_history_reader(
+        at=AcceptedCoordinate.from_internal(head)
+    ) as history_reader:
+        facts = _claim_facts(
+            world.instance,
+            ctx,
+            claim,
+            at=datetime.now(UTC),
+            stored=None,
+            claim_types={},
+            history_reader=history_reader,
+            strict=True,
+        )
+    assert facts.row["claim_id"] == claim.identity.qualified
+    assert facts.row["visible"] == 1
+    backing_reads = [key for key in facts.reads if key.startswith("backing:")]
+    assert len(backing_reads) >= LARGE_ROUNDS + 1
+    assert len(facts.citations) >= LARGE_ROUNDS + 1
+    assert facts.unavailable_citations == ()
+
+
+def test_candidate_and_changeset_v4_gated_by_compiler_revision(tmp_path: Path) -> None:
+    """Cover W3D R1 #7: rev 73-76 defaults to v3 and refuses v4; rev 77 defaults to v4."""
+
+    from cruxible_client.contracts.errors import ProposalIntegrityError
+    from cruxible_core.compiler.compiler import COMPILER_REVISION_76
+    from cruxible_core.proposals.settlement import prepare_generation
+
+    instance, _owner = initialize_local(tmp_path)
+    base_rev77 = instance.accepted_coordinate()
+    tree = instance.tree_at(base_rev77.git_oid)
+    body = instance.store_document_body(b"# Compiler revision gating doc\n")
+    shell = DocumentShell(
+        identity="document:rev-gate-doc",
+        document_kind="design",
+        title="Rev gate doc",
+        media_type="text/markdown",
+        body_digest=body.digest,
+        authority=DocumentAuthority(required_tier="graph_write"),
+        governance_scope=("project:playbill",),
+        lifecycle=DocumentLifecycle(revision=1),
+    )
+    proposed = {**tree, "documents/rev-gate-doc.json": render_document(shell)}
+
+    # Rev 77 default produces v4 candidate + v4 changeset.
+    eval_77 = evaluate_proposal_tree(
+        base_tree=tree,
+        current_tree=tree,
+        proposed_tree=proposed,
+        current=base_rev77,
+        bodies=instance.body_store(),
+        timestamp="2026-12-03T12:00:00.000000Z",
+        rebased=False,
+        actor_id="owner",
+    )
+    assert eval_77.candidate is not None
+    assert eval_77.candidate.tag == "playbill-validated-candidate-v4"
+    cs_77 = build_change_set_record(
+        eval_77.candidate,
+        sequence=1,
+        approvals=(),
+        actor_binding=ChangeActorBinding(actor_id="owner"),
+    )
+    assert cs_77.tag == "playbill-changeset-v4"
+
+    # Simulated rev 76 base coordinate defaults to v3 candidate + v3 changeset.
+    base_rev76 = base_rev77.model_copy(update={"compiler": COMPILER_REVISION_76})
+    eval_76 = evaluate_proposal_tree(
+        base_tree=tree,
+        current_tree=tree,
+        proposed_tree=proposed,
+        current=base_rev76,
+        bodies=instance.body_store(),
+        timestamp="2026-12-03T12:00:00.000000Z",
+        rebased=False,
+        actor_id="owner",
+    )
+    assert eval_76.candidate is not None and not eval_76.diagnostics
+    assert eval_76.candidate.tag == "playbill-validated-candidate-v3"
+    cs_76 = build_change_set_record(
+        eval_76.candidate,
+        sequence=1,
+        approvals=(),
+        actor_binding=ChangeActorBinding(actor_id="owner"),
+    )
+    assert cs_76.tag == "playbill-changeset-v3"
+
+    # Explicitly forcing v4 on rev 76 refuses at evaluation and settlement.
+    with pytest.raises(ProposalIntegrityError, match="revision 77"):
+        evaluate_proposal_tree(
+            base_tree=tree,
+            current_tree=tree,
+            proposed_tree=proposed,
+            current=base_rev76,
+            bodies=instance.body_store(),
+            timestamp="2026-12-03T12:00:00.000000Z",
+            rebased=False,
+            actor_id="owner",
+            candidate_record_tag="playbill-validated-candidate-v4",
+        )
+    with pytest.raises(SettlementIntegrityError, match="revision 77"):
+        prepare_generation(
+            instance._ledger,
+            base=base_rev76,
+            candidate_tree=eval_77.tree,
+            candidate=eval_77.candidate,
+            approval_submissions=(),
+            actor_binding=ChangeActorBinding(actor_id="owner"),
+            proposal_actor_id="owner",
+            bodies=instance.body_store(),
+            sequence=1,
+        )

@@ -980,11 +980,21 @@ def _claim_facts(
         if isinstance(statement.object, SubjectClaimObject)
         else None
     )
-    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+    from cruxible_core.runtime.instance import PlaybillInstance
 
     digest = claim_artifact_digest(claim).tagged
     coordinate = context.coordinate
-    effective_claim = claim_with_active_attachments(instance, coordinate, claim)
+    backing_captures: set[str] = set(claim.backing.capture_digests)
+    if isinstance(instance, PlaybillInstance):
+        with instance.bind_accepted_projection(coordinate) as projection:
+            backing_captures.update(
+                str(row[0])
+                for row in projection.typed.connection.execute(
+                    "SELECT DISTINCT capture_digest FROM citation_uses "
+                    "WHERE owner_kind='Claim' AND owner_key=?",
+                    (identity,),
+                )
+            )
     reads = {
         f"path:{path}",
         f"law:{path}",
@@ -994,7 +1004,7 @@ def _claim_facts(
         f"reobserved:{claim.identity.name}",
         # Every Capture the Claim cites, consulted or not: a landing of one
         # reaches the Claim even when its availability was never read.
-        *(f"backing:{capture}" for capture in effective_claim.backing.capture_digests),
+        *(f"backing:{capture}" for capture in backing_captures),
     }
     if object_path is not None:
         reads.add(f"path:{object_path}")

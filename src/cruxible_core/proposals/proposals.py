@@ -5529,7 +5529,8 @@ def _evaluate_scoped_members(
     base_changes: frozenset[str] | None = None,
     candidate_record_tag: Literal[
         "playbill-validated-candidate-v3", "playbill-validated-candidate-v4"
-    ] = "playbill-validated-candidate-v4",
+    ]
+    | None = None,
 ) -> CandidateEvaluation:
     """Judge every scoped member under its own law and close the change set.
 
@@ -5648,12 +5649,13 @@ def _evaluate_scoped_members(
             pair_diagnostics,
             rebased,
         )
+    resolved_candidate_tag = _resolve_candidate_record_tag(current, candidate_record_tag)
     facts = judge_dependency_closure(
         parent=parent.dependencies,
         candidate=candidate_dependencies,
         scope=scope,
         by_name=True,
-        deduplicate_proofs=candidate_record_tag == "playbill-validated-candidate-v4",
+        deduplicate_proofs=resolved_candidate_tag == "playbill-validated-candidate-v4",
     )
     if facts.verdict == "refused":
         # Key Claims follow their keyed Subject (maintainer ruling): a succeeded
@@ -6150,7 +6152,7 @@ def _evaluate_scoped_members(
         manifest_root_value=candidate_state.merkle.root.tagged,
         timestamp=timestamp,
         approval_requirements=approval_requirements,
-        candidate_record_tag=candidate_record_tag,
+        candidate_record_tag=resolved_candidate_tag,
     )
     return CandidateEvaluation(
         candidate_tree,
@@ -6162,6 +6164,32 @@ def _evaluate_scoped_members(
     )
 
 
+def _resolve_candidate_record_tag(
+    current: AcceptedProjectionCoordinate,
+    candidate_record_tag: Literal[
+        "playbill-validated-candidate-v3", "playbill-validated-candidate-v4"
+    ]
+    | None,
+) -> Literal["playbill-validated-candidate-v3", "playbill-validated-candidate-v4"]:
+    """Resolve the candidate record tag gated by the base compiler revision."""
+
+    from cruxible_core.compiler.compiler import admits_revision_77
+
+    if candidate_record_tag is None:
+        return (
+            "playbill-validated-candidate-v4"
+            if admits_revision_77(current.compiler)
+            else "playbill-validated-candidate-v3"
+        )
+    if candidate_record_tag == "playbill-validated-candidate-v4" and not admits_revision_77(
+        current.compiler
+    ):
+        raise ProposalIntegrityError(
+            "playbill-validated-candidate-v4 requires compiler revision 77 or later"
+        )
+    return candidate_record_tag
+
+
 def _multi_member_evidence(
     accepted: list[_AcceptedMember],
     *,
@@ -6170,10 +6198,12 @@ def _multi_member_evidence(
     timestamp: str,
     candidate_record_tag: Literal[
         "playbill-validated-candidate-v3", "playbill-validated-candidate-v4"
-    ] = "playbill-validated-candidate-v4",
+    ]
+    | None = None,
 ) -> tuple[tuple[CandidateMemberLawEvidence, ...], tuple[MemberLawEvaluationRecord, ...]]:
     """Render what the member laws returned as the member/law evidence pair."""
 
+    resolved_tag = _resolve_candidate_record_tag(current, candidate_record_tag)
     law_evidence: list[MemberLawEvaluationRecord] = []
     members: list[CandidateMemberLawEvidence] = []
     evaluation_coordinate = LawEvaluationCoordinate(
@@ -6185,7 +6215,7 @@ def _multi_member_evidence(
     for item in accepted:
         proofs = closure.proofs_for(item.path)
         evidence: MemberLawEvaluationRecord
-        if candidate_record_tag == "playbill-validated-candidate-v3":
+        if resolved_tag == "playbill-validated-candidate-v3":
             evidence = MemberLawEvaluation(
                 path=item.path,
                 law_identifier=item.law_identifier,
@@ -6270,7 +6300,8 @@ def _candidate_record(
     approval_requirements: tuple[ApprovalRequirement, ...],
     candidate_record_tag: Literal[
         "playbill-validated-candidate-v3", "playbill-validated-candidate-v4"
-    ] = "playbill-validated-candidate-v4",
+    ]
+    | None = None,
 ) -> CandidateRecord:
     """Assemble the candidate this build produces: merkle root, edge root.
 
@@ -6278,6 +6309,7 @@ def _candidate_record(
     and every in-process re-verification reuse its encodings and digests.
     """
 
+    resolved_tag = _resolve_candidate_record_tag(current, candidate_record_tag)
     semantic_candidate = SemanticCandidate(
         parent_semantic_root=current.semantic_root,
         candidate_manifest_root=manifest_root_value,
@@ -6291,11 +6323,11 @@ def _candidate_record(
         closure=closure,
         current=current,
         timestamp=timestamp,
-        candidate_record_tag=candidate_record_tag,
+        candidate_record_tag=resolved_tag,
     )
-    is_v3 = candidate_record_tag == "playbill-validated-candidate-v3"
+    is_v3 = resolved_tag == "playbill-validated-candidate-v3"
     record = CandidateRecord(
-        tag=candidate_record_tag,
+        tag=resolved_tag,
         candidate=semantic_candidate,
         candidate_digest=candidate_digest(semantic_candidate).tagged,
         required_tier=_aggregate_tier([item.required_tier for item in accepted]),
@@ -6353,7 +6385,8 @@ def evaluate_proposal_tree(
     settle_condition: DelegatedAuthorityVerdict | None = None,
     candidate_record_tag: Literal[
         "playbill-validated-candidate-v3", "playbill-validated-candidate-v4"
-    ] = "playbill-validated-candidate-v4",
+    ]
+    | None = None,
 ) -> CandidateEvaluation:
     """Rebase, scope, judge every member, and close: the whole evaluation.
 
@@ -6382,6 +6415,7 @@ def evaluate_proposal_tree(
     a pending candidate is not a replay, whatever law coordinates it carries.
     """
 
+    resolved_candidate_tag = _resolve_candidate_record_tag(current, candidate_record_tag)
     candidate_tree = (
         snapshot_against(proposed_tree, current_tree)
         if not rebased and isinstance(current_tree, SnapshotTree)
@@ -6529,7 +6563,7 @@ def evaluate_proposal_tree(
             delegated_mandate_digest=delegated_mandate_digest,
             subject_assignment_authority=subject_assignment_authority,
             settle_condition=settle_condition,
-            candidate_record_tag=candidate_record_tag,
+            candidate_record_tag=resolved_candidate_tag,
         )
 
 

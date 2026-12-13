@@ -704,6 +704,16 @@ _SYNTHETIC_STAT1: tuple[tuple[str, str, str], ...] = (
     ("_mvcc_claim_evidence", "_mvcc_claim_evidence_by_claim", "2000 4 4 2 1"),
     ("_mvcc_claim_evidence_uses", "_mvcc_claim_evidence_uses", "2000 1 1"),
     ("_mvcc_claim_evidence_uses", "_mvcc_claim_evidence_uses_by_claim", "2000 4 1 1"),
+    (
+        "_mvcc_claim_independent_evidence_counts",
+        "_mvcc_claim_independent_evidence_counts",
+        "10000 1",
+    ),
+    (
+        "_mvcc_claim_type_evidence_counts",
+        "_mvcc_claim_type_evidence_counts",
+        "200 1",
+    ),
     ("_mvcc_pair_ends", "_mvcc_pair_ends_live", "4000 2 1"),
     ("_mvcc_pair_slot_live", "_mvcc_pair_slot_live_live", "4000 2 1"),
     ("_mvcc_pair_units", "_mvcc_pair_units_live", "8000 4 2 1 1"),

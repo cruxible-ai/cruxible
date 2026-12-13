@@ -526,6 +526,12 @@ def prepare_generation(
         raise SettlementIntegrityError("settlement base object format differs from ledger")
     if ledger.read_main() != base.git_oid:
         raise SettlementIntegrityError("settlement base is not the current main ref")
+    from cruxible_core.compiler.compiler import admits_revision_77
+
+    if candidate.tag == "playbill-validated-candidate-v4" and not admits_revision_77(base.compiler):
+        raise SettlementIntegrityError(
+            "playbill-validated-candidate-v4 requires compiler revision 77 or later"
+        )
     base_tree = (accepted_tree_provider or ledger.read_tree)(base.git_oid)
     expansions = claim_type_expansions_from_candidate(candidate)
     reused = (

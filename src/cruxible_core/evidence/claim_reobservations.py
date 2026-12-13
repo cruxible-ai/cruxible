@@ -1172,9 +1172,6 @@ class ClaimReobservationStore:
                 "is recorded only for a live Claim",
                 reason="claim_not_live",
             )
-        from cruxible_core.service.evidence.attachments import claim_with_active_attachments
-
-        effective_claim = claim_with_active_attachments(self.instance, coordinate, claim)
         reconfirming = (
             repeat
             and extraction is not None
@@ -1182,7 +1179,17 @@ class ClaimReobservationStore:
             and claim.backing.procedure_evidence is not None
             and claim.backing.procedure_evidence.absence is not None
         )
-        if capture_digest in effective_claim.backing.capture_digests and not reconfirming:
+        all_cited_captures: set[str] = set(claim.backing.capture_digests)
+        with self.instance.bind_accepted_projection(coordinate) as projection:
+            all_cited_captures.update(
+                str(row[0])
+                for row in projection.typed.connection.execute(
+                    "SELECT DISTINCT capture_digest FROM citation_uses "
+                    "WHERE owner_kind='Claim' AND owner_key=?",
+                    (claim.identity.qualified,),
+                )
+            )
+        if capture_digest in all_cited_captures and not reconfirming:
             raise ClaimReobservationRefused(
                 f"Claim {claim_id} already cites Capture {capture_digest}: "
                 "nothing new was observed",
@@ -1231,7 +1238,7 @@ class ClaimReobservationStore:
             if same_extraction
             and original is not None
             and (original.value.basis == "extracted" or original.value.basis == "capture")
-            else effective_claim.backing.capture_digests
+            else tuple(sorted(all_cited_captures))
         )
         for cited in cited_captures:
             try:
