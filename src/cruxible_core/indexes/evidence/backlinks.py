@@ -100,6 +100,8 @@ def refresh_backlinks(
     input_guard: ProjectionBuildInputGuard | None = None,
     capture_sections: dict[str, tuple[str, tuple[str, ...], str] | None] | None = None,
     capture_observed_at: dict[str, int] | None = None,
+    attached_live_claims: Iterable[tuple[str, tuple[tuple[str, str, str], ...]]] = (),
+    refresh_claims: Iterable[str] = (),
 ) -> None:
     """Re-derive the rows of the owners this publication replaces or writes.
 
@@ -110,14 +112,17 @@ def refresh_backlinks(
     """
 
     incoming = [row for row in parsed.envelopes if row.kind in _OWNER_KINDS]
+    extra_refresh = sorted(set(refresh_claims))
     owners = sorted(
         {identity for _path, identity, kind in replaced if kind in _OWNER_KINDS}
         | {row.identity for row in incoming}
+        | set(extra_refresh)
     )
     execute_in(connection, "DELETE FROM backlinks WHERE source_identity IN ({})", owners)
     claim_owners = sorted(
         {identity for _path, identity, kind in replaced if kind == "claim"}
         | {row.identity for row in incoming if row.kind == "claim"}
+        | set(extra_refresh)
     )
     execute_in(
         connection,
@@ -168,7 +173,8 @@ def refresh_backlinks(
                 )
                 for target in note.about
             )
-    claims = [row.identity for row in incoming if row.kind == "claim"]
+    claims = sorted({row.identity for row in incoming if row.kind == "claim"} | set(extra_refresh))
+    claims_set = set(claims)
     if bodies is not None and claims:
         rows.extend(
             _claim_section_rows(
@@ -182,7 +188,179 @@ def refresh_backlinks(
         insert_rows(
             connection, "live_file_citations", _claim_file_citation_rows(connection, claims)
         )
+    # O(attached citations) incremental backlinks & live_file_citations for
+    # live ClaimEvidenceAttachments whose target Claim was not rewritten.
+    incremental = [
+        (claim_id, items) for claim_id, items in attached_live_claims if claim_id not in claims_set
+    ]
+    if bodies is not None and incremental:
+        inc_sections, inc_file_rows = _incremental_attached_claim_rows(
+            connection,
+            incremental,
+            bodies,
+            input_guard=input_guard,
+            capture_sections=capture_sections,
+        )
+        rows.extend(inc_sections)
+        if inc_file_rows:
+            for file_row in inc_file_rows:
+                (
+                    logical_source_id,
+                    capture_digest,
+                    claim_identity,
+                    role_text,
+                    subject_path,
+                    commitment,
+                ) = file_row
+                existing = connection.execute(
+                    "SELECT role FROM live_file_citations "
+                    "WHERE logical_source_id=? AND capture_digest=? AND claim_identity=?",
+                    (logical_source_id, capture_digest, claim_identity),
+                ).fetchone()
+                if existing is None:
+                    connection.execute(
+                        "INSERT INTO live_file_citations VALUES (?,?,?,?,?,?)",
+                        file_row,
+                    )
+                elif role_text == "evidence" and str(existing[0]) != "evidence":
+                    connection.execute(
+                        "UPDATE live_file_citations SET role=? "
+                        "WHERE logical_source_id=? AND capture_digest=? AND claim_identity=?",
+                        (role_text, logical_source_id, capture_digest, claim_identity),
+                    )
     insert_rows(connection, "backlinks", rows)
+
+
+def _incremental_attached_claim_rows(
+    connection: sqlite3.Connection,
+    attached: list[tuple[str, tuple[tuple[str, str, str], ...]]],
+    bodies: Any,
+    *,
+    input_guard: ProjectionBuildInputGuard | None = None,
+    capture_sections: dict[str, tuple[str, tuple[str, ...], str] | None] | None = None,
+) -> tuple[list[tuple[object, ...]], list[tuple[str, str, str, str, str, str]]]:
+    live_subjects = {
+        str(identity): str(subject_path)
+        for identity, subject_path in select_in(
+            connection,
+            "SELECT identity, subject_path FROM claims "
+            "WHERE lifecycle = 'live' AND identity IN ({})",
+            sorted({claim_id for claim_id, _ in attached}),
+        )
+    }
+    if not live_subjects:
+        return [], []
+    digests = sorted(
+        {
+            capture_digest
+            for claim_id, items in attached
+            if claim_id in live_subjects
+            for _cit_id, capture_digest, _role in items
+        }
+    )
+    if not digests:
+        return [], []
+    captures = {
+        str(digest): (
+            None if logical_source_id is None else str(logical_source_id),
+            str(commitment_digest),
+            None if ref_key is None else str(ref_key),
+            observed,
+        )
+        for digest, logical_source_id, commitment_digest, ref_key, observed in select_in(
+            connection,
+            "SELECT capture_digest, logical_source_id, evidence_commitment_digest, "
+            "source_ref_key, observed_at_us FROM captures WHERE capture_digest IN ({})",
+            digests,
+        )
+    }
+    ref_keys = sorted({cap[2] for cap in captures.values() if cap[2] is not None})
+    foreign_refs = (
+        {
+            str(row[0])
+            for row in select_in(
+                connection,
+                "SELECT source_ref_key FROM source_references "
+                "WHERE selector_type = ? AND source_ref_key IN ({})",
+                ref_keys,
+                prefix=(FOREIGN_SOURCE_SELECTOR_TYPE,),
+            )
+        }
+        if ref_keys
+        else set()
+    )
+    sections: dict[str, tuple[str, tuple[str, ...], str] | None] = (
+        capture_sections if capture_sections is not None else {}
+    )
+    section_rows: list[tuple[object, ...]] = []
+    file_rows_map: dict[tuple[str, str, str], tuple[str, str, str, str, str, str]] = {}
+    for claim_id, items in attached:
+        subject_path = live_subjects.get(claim_id)
+        if subject_path is None:
+            continue
+        for cit_id, capture_digest, role in items:
+            # Only index citations that actually landed in citation_uses (active).
+            present = connection.execute(
+                "SELECT 1 FROM citation_uses "
+                "WHERE owner_kind='Claim' AND owner_key=? AND use_key=?",
+                (claim_id, cit_id),
+            ).fetchone()
+            if present is None:
+                continue
+            cap = captures.get(capture_digest)
+            if cap is None:
+                continue
+            logical_source_id, commitment_digest, ref_key, observed = cap
+            if logical_source_id is not None:
+                key = (logical_source_id, capture_digest, claim_id)
+                prev = file_rows_map.get(key)
+                if prev is None or (role == "evidence" and prev[3] != "evidence"):
+                    file_rows_map[key] = (
+                        logical_source_id,
+                        capture_digest,
+                        claim_id,
+                        role,
+                        subject_path,
+                        commitment_digest,
+                    )
+            if ref_key in foreign_refs:
+                if capture_digest not in sections:
+                    if input_guard is not None:
+                        input_guard.before_citation_envelope(capture_digest, bodies)
+                    raw = bodies.read(capture_digest, access=_ACCESS)
+                    if input_guard is not None:
+                        input_guard.record_retained_citation_envelope(capture_digest, len(raw))
+                    envelope = parse_capture_envelope(raw)
+                    sections[capture_digest] = capture_section(envelope)
+                found = sections[capture_digest]
+                if found is not None:
+                    source_id, section, digest = found
+                    target = section_target(source_id, section)
+                    # Avoid colliding with an existing (target, relation, owner, capture) PK.
+                    exists_bl = connection.execute(
+                        "SELECT 1 FROM backlinks "
+                        "WHERE target=? AND relation='cites' AND source_identity=? AND link_key=?",
+                        (target, claim_id, capture_digest),
+                    ).fetchone()
+                    if exists_bl is None:
+                        section_rows.append(
+                            (
+                                "cites",
+                                target,
+                                "Claim",
+                                claim_id,
+                                capture_digest,
+                                source_id,
+                                _section_text(section),
+                                digest,
+                                capture_digest,
+                                role,
+                                _subject_identity(subject_path),
+                                observed,
+                            )
+                        )
+    deduped_sections = list({(row[1], row[3], row[4]): row for row in section_rows}.values())
+    return deduped_sections, list(file_rows_map.values())
 
 
 def _claim_file_citation_rows(

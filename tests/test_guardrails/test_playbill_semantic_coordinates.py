@@ -24,6 +24,7 @@ from cruxible_client.contracts.laws import (
     CAPABILITY_ACCEPTANCE_LAW,
     CAPTURE_CONTRACT_ACCEPTANCE_LAW,
     CLAIM_ACCEPTANCE_LAW,
+    CLAIM_EVIDENCE_ACCEPTANCE_LAW,
     CLAIM_LAW,
     CLAIM_TYPE_ACCEPTANCE_LAW,
     COMPILER_UPGRADE_ACCEPTANCE_LAW,
@@ -124,6 +125,13 @@ LAW_COORDINATES: tuple[
         "playbill-claim-attestation-envelope-v2",
         1,
         "sha256:9dd4ea044be49926f2d5d82e5d265b83e10dafbd7868631ef4d95fc607effd2b",
+    ),
+    (
+        CLAIM_EVIDENCE_ACCEPTANCE_LAW,
+        "cruxible.claim-evidence.v1",
+        "cruxible-claim-evidence-v1",
+        1,
+        "sha256:a0e7a35a07c8e29f8d43603d8797cff0b8a5dbf9fac85a30ab1055ef53015322",
     ),
     (
         NOTE_ACCEPTANCE_LAW,

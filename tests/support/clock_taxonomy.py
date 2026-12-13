@@ -237,6 +237,7 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     ("ClaimInput", "effective_from"): "VALIDITY WINDOW",
     ("ClaimInput", "effective_until"): "VALIDITY WINDOW",
     ("ClaimLawEvidence", "evaluation_time"): "EVALUATION INSTANT",
+    ("ClaimEvidenceLawEvidence", "evaluation_time"): "EVALUATION INSTANT",
     ("ClaimQueryResult", "evaluated_at"): "EVALUATION INSTANT",
     ("ClaimQueryResult", "expires_at"): "VALIDITY WINDOW",
     ("ClaimReferentContext", "observed_at"): "ASSERTION TIME",

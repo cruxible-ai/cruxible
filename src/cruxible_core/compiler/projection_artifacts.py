@@ -94,6 +94,7 @@ ARTIFACT_KINDS = ArtifactKindRegistry(
             ("capture-contract", rf"^capture-contracts/{_NAME}\.json$"),
             ("changeset", r"^changesets/cs-[0-9]{20}\.json$"),
             ("claim", r"^claims/[0-9a-f]{2}/CLM-[0-9a-f]{32}\.json$"),
+            ("claim-evidence", r"^claim-evidence/[0-9a-f]{2}/CEV-[0-9a-f]{32}\.json$"),
             ("claim-type", rf"^claim-types/{_DOTTED}/[a-z][a-z0-9_]{{0,63}}\.json$"),
             ("compiler-upgrade", r"^compiler-upgrade\.json$"),
             ("contract", r"^contracts/[a-z][a-z0-9_.-]{0,127}/v[1-9][0-9]{0,8}\.json$"),
@@ -135,6 +136,7 @@ RegisteredPathKind = Literal[
     "capture-contract",
     "changeset",
     "claim",
+    "claim-evidence",
     "claim-type",
     "document",
     "exhaust-promotion",
@@ -900,6 +902,41 @@ def parse_projection_tree(
                     )
                 )
                 if source.lifecycle.state == "retired":
+                    retired_identities.append(identity)
+                continue
+            if kind == "claim-evidence":
+                from cruxible_client.contracts.claim_evidence_attachments import (
+                    claim_evidence_digest,
+                    parse_claim_evidence,
+                )
+
+                attachment = parse_claim_evidence(content, path=path)
+                identity = attachment.identity.qualified
+                if identity in identities:
+                    raise ProjectionFormatError(f"duplicate semantic identity {identity!r}")
+                identities[identity] = path
+                digest = claim_evidence_digest(attachment).tagged
+                envelopes.append(
+                    ArtifactEnvelopeRow(
+                        identity,
+                        kind,
+                        attachment.artifact_format,
+                        path,
+                        digest,
+                        attachment.lifecycle.predecessor_digest,
+                        revision(
+                            path=path,
+                            artifact_digest=digest,
+                        ),
+                    )
+                )
+                pins.extend(
+                    PinRow(
+                        identity, att_pin.target.qualified, att_pin.artifact_digest, att_pin.role
+                    )
+                    for att_pin in attachment.pins
+                )
+                if attachment.lifecycle.state == "retired":
                     retired_identities.append(identity)
                 continue
             if kind == "note":
@@ -2192,7 +2229,8 @@ def parse_projection_tree(
         # two versions of one contract pins both versions, so they key by version.
         version = (
             pin.target_digest
-            if pin.role == "capture-contract" and pin.source_identity.startswith("Claim:")
+            if pin.role == "capture-contract"
+            and pin.source_identity.startswith(("Claim:", "ClaimEvidence:"))
             else ""
         )
         key = (pin.source_identity, pin.target_identity, version)

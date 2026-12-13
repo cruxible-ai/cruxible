@@ -18,6 +18,7 @@ APPROVAL_POLICY_LAW_IDENTIFIER = "playbill.approval-policy.v1"
 PROCEDURE_RUNTIME_POLICY_LAW_IDENTIFIER = "playbill.procedure-runtime-policy.v1"
 CLAIM_TYPE_LAW_IDENTIFIER = "cruxible.claim-type.v10"
 CLAIM_LAW_IDENTIFIER = "playbill.claim.v4"
+CLAIM_EVIDENCE_LAW_IDENTIFIER = "cruxible.claim-evidence.v1"
 CAPTURE_CONTRACT_LAW_IDENTIFIER = "playbill.capture-contract.v1"
 PROVIDER_LAW_IDENTIFIER = "playbill.provider.v1"
 PROVIDER_LAW_V2_IDENTIFIER = "playbill.provider.v2"
@@ -170,6 +171,11 @@ CLAIM_LAW = _artifact_law_coordinate(
     CLAIM_LAW_IDENTIFIER,
     "playbill-claim-v4",
     semantic_revision=3,
+)
+CLAIM_EVIDENCE_LAW = _artifact_law_coordinate(
+    CLAIM_EVIDENCE_LAW_IDENTIFIER,
+    "cruxible-claim-evidence-v1",
+    semantic_revision=1,
 )
 # The one ClaimType law: a default role must be permitted and never derivation,
 # a declared evidence requirement must be satisfiable by the type's rules, and
@@ -560,6 +566,12 @@ NAMED_PROVIDER_IDENTITY_LAW = InstalledAcceptanceLaw(
     artifact_tag="cruxible-provider-identity-v3",
 )
 
+CLAIM_EVIDENCE_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
+    coordinate=CLAIM_EVIDENCE_LAW,
+    artifact_kind="claim-evidence",
+    artifact_tag="cruxible-claim-evidence-v1",
+)
+
 ACCEPTANCE_LAWS = AcceptanceLawRegistry(
     (
         *NAMED_REFERENCE_LAWS,
@@ -579,6 +591,7 @@ ACCEPTANCE_LAWS = AcceptanceLawRegistry(
         SOURCE_ACCEPTANCE_LAW,
         RESOLUTION_CONTRACT_ACCEPTANCE_LAW,
         CLAIM_ACCEPTANCE_LAW,
+        CLAIM_EVIDENCE_ACCEPTANCE_LAW,
         CLAIM_TYPE_ACCEPTANCE_LAW,
         DOCUMENT_ACCEPTANCE_LAW,
         EXHAUST_PROMOTION_ACCEPTANCE_LAW,

@@ -409,6 +409,7 @@ REMOVED_NOUNS: Final[Mapping[str, str]] = {
 
 
 _ATTESTATION_PATH_RE = re.compile(r"^attestations/[0-9a-f]{2}/[0-9a-f]{64}\.json$")
+_CLAIM_EVIDENCE_PATH_RE = re.compile(r"^claim-evidence/[0-9a-f]{2}/CEV-[0-9a-f]{32}\.json$")
 _CAPTURE_CONTRACT_PATH_RE = re.compile(r"^capture-contracts/[a-z][a-z0-9_.-]{0,255}\.json$")
 # A single-path Provider (the built-in) or one build.
 _PROVIDER_PATH_RE = re.compile(r"^providers/[a-z][a-z0-9_.-]{0,255}(?:/[0-9a-f]{64})?\.json$")
@@ -435,6 +436,7 @@ _DEPENDENCY_CLOSED_PATTERNS: Final = (
     _PROVIDER_PATH_RE,
     _PROCEDURE_MANDATE_PATH_RE,
     _CLAIM_PATH_RE,
+    _CLAIM_EVIDENCE_PATH_RE,
     _PROCEDURE_PATH_RE,
     _LINE_PATH_RE,
     _TRIGGER_PATH_RE,
@@ -4051,6 +4053,137 @@ def _claim_member(context: _MemberContext) -> _MemberVerdict:
     )
 
 
+def _claim_evidence_member(context: _MemberContext) -> _MemberVerdict:
+    from cruxible_client.contracts.claim_evidence_attachments import (
+        AcceptedClaimEvidence,
+        claim_evidence_digest,
+        evaluate_claim_evidence_law,
+        parse_claim_evidence,
+    )
+    from cruxible_client.contracts.claims import claim_path
+    from cruxible_core.compiler.compiler import admits_revision_77
+    from cruxible_core.indexes.evaluated_state import mapped_values
+
+    if not admits_revision_77(context.current.compiler):
+        return _MemberVerdict(
+            diagnostics=(
+                _diagnostic(
+                    "cruxible.proposal.unregistered_semantic_kind",
+                    "ClaimEvidenceAttachment requires compiler revision 77 or later.",
+                    context.path,
+                ),
+            )
+        )
+    try:
+        attachment = parse_claim_evidence(context.content, path=context.path)
+    except ClaimFormatError as exc:
+        return _MemberVerdict(
+            diagnostics=(
+                _diagnostic("cruxible.claim_evidence.format_invalid", str(exc), context.path),
+            )
+        )
+    predecessor: AcceptedClaimEvidence | None = None
+    if context.parent_content is not None:
+        try:
+            previous = parse_claim_evidence(context.parent_content, path=context.path)
+        except ClaimFormatError as exc:
+            raise ProposalIntegrityError(
+                "accepted ClaimEvidenceAttachment cannot be reproduced"
+            ) from exc
+        predecessor = AcceptedClaimEvidence(
+            path=context.path,
+            attachment=previous,
+            artifact_digest=claim_evidence_digest(previous).tagged,
+        )
+    installed = _installed(context, attachment.artifact_format)
+    if not isinstance(context.bodies, CaptureObjectStoreProtocol):
+        return _MemberVerdict(
+            diagnostics=(
+                _diagnostic(
+                    "cruxible.claim.capture_store_unavailable",
+                    "ClaimEvidenceAttachment evaluation requires the managed evidence CAS.",
+                    context.path,
+                ),
+            )
+        )
+    target_path = claim_path(attachment.claim.name)
+    target_raw = context.candidate_tree.get(target_path)
+    target_claim: AcceptedClaim | None = None
+    if target_raw is not None:
+        try:
+            parsed_claim = parse_claim(target_raw, path=target_path)
+        except ClaimFormatError:
+            parsed_claim = None
+        if parsed_claim is not None:
+            target_claim = AcceptedClaim(
+                path=target_path,
+                claim=parsed_claim,
+                statement_digest=claim_statement_digest(parsed_claim.statement).tagged,
+                artifact_digest=claim_artifact_digest(parsed_claim).tagged,
+            )
+    law = evaluate_claim_evidence_law(
+        attachment,
+        path=context.path,
+        target_claim=target_claim,
+        predecessor=predecessor,
+        subjects=context.resolved.subjects,
+        claim_types=context.resolved.claim_types,
+        capture_contracts=context.resolved.capture_contracts,
+        capture_store=context.bodies,
+        providers=mapped_values(context.resolved.providers, lambda accepted: accepted.provider),
+        producer_artifact_digests=_producer_versions(
+            context,
+            mapped_values(context.resolved.procedures, lambda accepted: accepted.artifact_digest),
+        ),
+        producer_receipt_resolver=context.producer_receipt_resolver,
+        law_digest=installed.coordinate.digest,
+        evaluation_time=datetime.fromisoformat(context.timestamp.replace("Z", "+00:00")),
+        historical_capture_contract=historical_capture_contract_resolver(
+            context.historical_artifact_provider,
+            context.accepted_coordinate(),
+            indexed=True,
+            staged=context.staged_capture_contracts,
+        ),
+        require_new_citation_proof=not context.replaying_accepted,
+        erasure_records=_erasure_records(context),
+        erasure_contract=_erasure_authority(context),
+    )
+    if law.verdict == "refused":
+        return _MemberVerdict(diagnostics=tuple(law.diagnostics))
+    if law.artifact_digest is None or law.required_tier is None or law.law_evidence is None:
+        raise ProposalIntegrityError("accepted ClaimEvidenceAttachment law result is incomplete")
+    assert target_claim is not None
+    claim_type = context.resolved.claim_types[
+        target_claim.claim.statement.claim_type.qualified
+    ].claim_type
+    governing_policy_digests = {
+        _canonical_model_digest(
+            "playbill-claim-admission-policy-v1",
+            claim_type.admission_policy,
+        ),
+        _canonical_model_digest(
+            claim_type.evidence_admission_policy.tag,
+            claim_type.evidence_admission_policy,
+        ),
+    }
+    return _accepted(
+        context,
+        installed,
+        predecessor_artifact_digest=None if predecessor is None else predecessor.artifact_digest,
+        candidate_artifact_digest=law.artifact_digest,
+        required_tier=law.required_tier,
+        approval_scope=(),
+        activation_policy="snapshot",
+        result={
+            "artifact_digest": law.artifact_digest,
+            "claim_evidence_attachment": law.law_evidence.model_dump(mode="json"),
+            "verdict": "accepted",
+        },
+        policy_digests=tuple(sorted(governing_policy_digests)),
+        retired=attachment.lifecycle.state == "retired",
+    )
+
+
 def _inverse_key_dependents(
     context: _MemberContext, kind: str, dropped: set[str]
 ) -> tuple[str, ...]:
@@ -4785,6 +4918,14 @@ _MEMBER_KINDS: Final[tuple[_MemberKind, ...]] = (
         evaluate=_claim_member,
     ),
     _MemberKind(
+        name="claim-evidence",
+        pattern=_CLAIM_EVIDENCE_PATH_RE,
+        removal_code="cruxible.change_set.delete_unsupported",
+        removal_message="ClaimEvidenceAttachments are retired by successor, never removed.",
+        evaluate=_claim_evidence_member,
+        format_code="cruxible.claim_evidence.format_invalid",
+    ),
+    _MemberKind(
         name="claim-type",
         pattern=_CLAIM_TYPE_PATH_RE,
         removal_code="cruxible.change_set.delete_unsupported",
@@ -4837,6 +4978,7 @@ ROLE_DEMOTED_MEMBER_FAMILIES: Final[tuple[str, ...]] = (
     "procedure-mandate",
     "capture-contract",
     "claim",
+    "claim-evidence",
     "claim-type",
     "subject",
     "document",

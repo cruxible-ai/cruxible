@@ -34,6 +34,7 @@ from cruxible_client.contracts.claim_attestations import (
     claim_attestation_v2_envelope_digest,
     claim_attestation_v2_statement_digest,
 )
+from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
 from cruxible_client.contracts.claim_types import ClaimType, parse_claim_type
 from cruxible_client.contracts.claims import claim_statement_digest, parse_claim
 from cruxible_client.contracts.codes import normalize_code
@@ -204,6 +205,17 @@ OWNER_CODECS = (
         ),
     ),
     OwnerCodec(
+        "claim-evidence",
+        "ClaimEvidence",
+        "claim_evidence",
+        parse_claim_evidence,
+        (
+            ("claim_identity", "TEXT NOT NULL"),
+            ("claim_artifact_digest", "TEXT NOT NULL"),
+            ("claim_statement_digest", "TEXT NOT NULL"),
+        ),
+    ),
+    OwnerCodec(
         "procedure",
         "Procedure",
         "procedures",
@@ -335,6 +347,10 @@ OWNER_CODECS = (
             ("object_kind", "TEXT NOT NULL"),
             ("cardinality", "TEXT NOT NULL"),
             ("referent_sensitivity", "TEXT NOT NULL"),
+            (
+                "revision_evidence",
+                "TEXT NOT NULL DEFAULT 'accumulate' CHECK(revision_evidence IN ('replace','accumulate'))",
+            ),
             # A v9 inverse's unit key (``claim_units``), NULL without one.
             (
                 "inverse_key",
@@ -600,6 +616,17 @@ def schema_sql() -> str:
             PRIMARY KEY(source_identity,line)
         ) STRICT, WITHOUT ROWID""",
             "CREATE INDEX runbook_lines_by_line ON runbook_lines(line,source_identity)",
+            """CREATE TABLE claim_evidence_uses (
+            evidence_identity TEXT NOT NULL REFERENCES claim_evidence(identity),
+            claim_identity TEXT NOT NULL,
+            citation_id TEXT NOT NULL,
+            capture_digest TEXT NOT NULL,
+            origin TEXT NOT NULL,
+            role TEXT NOT NULL,
+            PRIMARY KEY(evidence_identity,citation_id)
+        ) STRICT, WITHOUT ROWID""",
+            "CREATE INDEX claim_evidence_uses_by_claim ON claim_evidence_uses(claim_identity,citation_id,evidence_identity)",
+            "CREATE INDEX claim_evidence_by_claim ON claim_evidence(claim_identity,lifecycle,claim_artifact_digest,path)",
             """CREATE TABLE claim_type_names (
             source_identity TEXT NOT NULL REFERENCES claim_types(identity),
             kind TEXT NOT NULL CHECK(kind IN ('predicate','subject_kind')),
@@ -863,6 +890,12 @@ def owner_values(owner: OwnerCodec, source: Any) -> dict[str, SQLValue]:
                 for k in ("git_oid", "semantic_root", "generation_root", "compiler_digest")
             },
         }
+    if owner.kind == "claim-evidence":
+        return {
+            "claim_identity": source.claim.qualified,
+            "claim_artifact_digest": source.claim_artifact_digest,
+            "claim_statement_digest": source.claim_statement_digest,
+        }
     if owner.kind == "claim":
         return dict(
             sealed_derive(
@@ -935,6 +968,7 @@ def owner_values(owner: OwnerCodec, source: Any) -> dict[str, SQLValue]:
         key = None if inverse is None else inverse.key
         result.update(
             object_kind=claim_value_kind(source.value),
+            revision_evidence=getattr(source, "revision_evidence", "accumulate"),
             inverse_key=None if key is None else key.kind,
             inverse_key_predicate=getattr(key, "predicate", None),
         )
@@ -1304,6 +1338,26 @@ def insert_owners(
             targets.extend(item.qualified for item in runbook.procedures)
             runbook_lines.extend((row.identity, target) for target in dict.fromkeys(targets))
     insert_rows(connection, "runbook_lines", runbook_lines)
+    claim_evidence_uses: list[tuple[SQLValue, ...]] = []
+    for row in parsed.envelopes:
+        if row.kind != "claim-evidence":
+            continue
+        attachment = sources[row.identity]
+        if attachment.lifecycle.state != "live":
+            continue
+        claim_qual = attachment.claim.qualified
+        claim_evidence_uses.extend(
+            (
+                row.identity,
+                claim_qual,
+                citation.citation_id,
+                citation.capture_digest,
+                citation.origin,
+                citation.role,
+            )
+            for citation in attachment.backing.citations
+        )
+    insert_rows(connection, "claim_evidence_uses", claim_evidence_uses)
     consumed: list[tuple[SQLValue, ...]] = []
     for row in parsed.envelopes:
         if row.kind != "claim":

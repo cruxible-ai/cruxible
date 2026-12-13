@@ -144,6 +144,7 @@ def test_role_demotion_inventory_covers_every_candidate_member_family() -> None:
         "procedure-mandate",
         "capture-contract",
         "claim",
+        "claim-evidence",
         "claim-type",
         "subject",
         "document",

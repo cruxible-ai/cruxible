@@ -127,6 +127,7 @@ class ArtifactDependencyStateV1(_StrictClosureModel):
         "resolution-contract",
         "provider",
         "claim",
+        "claim-evidence",
         "procedure",
         "procedure-mandate",
         "line",
@@ -412,6 +413,29 @@ def _parse_dependency_artifact(
                 artifact_digest=provider_digest(provider).tagged,
                 pins=dependency_pins(provider, by_name=by_name),
                 lifecycle=provider.lifecycle,
+            )
+        if path.startswith("claim-evidence/"):
+            from cruxible_client.contracts.claim_evidence_attachments import (
+                CLAIM_EVIDENCE_PATH_RE,
+                claim_evidence_digest,
+                parse_claim_evidence,
+            )
+
+            if not CLAIM_EVIDENCE_PATH_RE.fullmatch(path):
+                return None
+            attachment = parse_claim_evidence(content, path=path)
+            return sealed_derive(
+                attachment,
+                ("core.claim_evidence_dependency_state", path),
+                lambda: ArtifactDependencyStateV1(
+                    path=path,
+                    artifact_kind="claim-evidence",
+                    artifact_tag=attachment.artifact_format,
+                    identity=attachment.identity,
+                    artifact_digest=claim_evidence_digest(attachment).tagged,
+                    pins=attachment.pins,
+                    lifecycle=attachment.lifecycle,
+                ),
             )
         if path.startswith("claims/"):
             claim = parse_claim(content, path=path)
@@ -712,6 +736,10 @@ PROVENANCE_PIN_ROLES: Final = frozenset(
         ("claim", "line"),
         ("claim", "procedure"),
         ("claim", "provider"),
+        ("claim-evidence", "capture-contract"),
+        ("claim-evidence", "line"),
+        ("claim-evidence", "procedure"),
+        ("claim-evidence", "provider"),
     }
 )
 """(source kind, pin role) pairs that record history rather than require a version.
