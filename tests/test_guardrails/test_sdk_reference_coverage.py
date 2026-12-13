@@ -1,4 +1,4 @@
-"""Every public ``Cruxible``, ``Tx``, ``Subject``, and ``ChangeSetDraft`` member is documented.
+"""Every public ``Cruxible``, ``Tx``, and ``Subject`` member is documented.
 
 The primary one-page guide (``packages/cruxible-client/README.md``) stays concise
 (<= 120 lines), while the exhaustive API reference lives in ``docs/advanced-sdk.md``.
@@ -22,7 +22,7 @@ README = REPO_ROOT / "packages" / "cruxible-client" / "README.md"
 ADVANCED_SDK = REPO_ROOT / "docs" / "advanced-sdk.md"
 
 #: The classes an SDK user writes against; each public member needs an entry.
-_REFERENCED: tuple[type, ...] = (sdk.Cruxible, tx.Tx, schema.Subject, sdk.ChangeSetDraft)
+_REFERENCED: tuple[type, ...] = (sdk.Cruxible, tx.Tx, schema.Subject)
 
 _HEADING = re.compile(r"^#{2,4}\s+(?P<text>.+?)\s*$", re.MULTILINE)
 _NAME = re.compile(r"`([A-Za-z_][\w.]*)`")

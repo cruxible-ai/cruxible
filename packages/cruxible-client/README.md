@@ -113,4 +113,4 @@ cruxible repin ... | cruxible rebind ...               # heavy >8KiB reads auto-
 
 ## Exports
 
-Primary (`cruxible_client`, 20 exports): `Cruxible`, `CruxibleClient`, `Subject`, `Ref`, `ref`, `Field`, `Tx`, `TxReceipt`, `TxRefusalError`, `TxStatus`, `cite`, `CitationSpec`, `SnapshotEvidence`, `GateOutcome`, `RunSourceCapture`, `ContendedClaimError`, `SchemaDefinitionError`, `advanced`, `contracts`, `errors`. Low-level (`cruxible_client.advanced`, `docs/advanced-sdk.md`): includes `CaptureView`, `ChangeSetDraft`, and `ProcedureSequence`.
+Primary (`cruxible_client`, 20 exports): `Cruxible`, `CruxibleClient`, `Subject`, `Ref`, `ref`, `Field`, `Tx`, `TxReceipt`, `TxRefusalError`, `TxStatus`, `cite`, `CitationSpec`, `SnapshotEvidence`, `GateOutcome`, `RunSourceCapture`, `ContendedClaimError`, `SchemaDefinitionError`, `advanced`, `contracts`, `errors`. Low-level (`cruxible_client.advanced`, `docs/advanced-sdk.md`): includes `CaptureView`, `Pipeline`, and `ProcedureSequence`.

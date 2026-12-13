@@ -80,7 +80,7 @@ def test_readme_introduces_the_served_surface() -> None:
     text = (ROOT / "README.md").read_text(encoding="utf-8")
     for command in ("cruxible init", "cruxible orient", "cruxible server start", "cruxible mcp"):
         assert command in text
-    for verb in ("`orient`", "`query`", "`get`", "`set`", "`write`", "`authoring`"):
+    for verb in ("`orient`", "`query`", "`get`", "`next`", "`set`", "`write`"):
         assert verb in text
     lowered = text.lower()
     for concept in ("claim", "subject", "procedure", "line", "kit", "principal", "credential"):

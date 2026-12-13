@@ -2445,6 +2445,54 @@ class Tx:
         self._changes.append(AboutChange(ref=note_ref, subjects=tuple(targets)))
         return self
 
+    def append_section(
+        self,
+        file: str,
+        *,
+        text: str,
+        under: str | Sequence[str] | None = None,
+        heading: str | None = None,
+        id: str | None = None,
+    ) -> Tx:
+        """Append a Markdown section to ``file`` atomically within this transaction."""
+        from cruxible_client.authoring.sdk import _under
+        from cruxible_client.contracts.write import AppendSection
+
+        self._ensure_open()
+        if under is None:
+            op = AppendSection(id=id, file=file, text=text, heading=heading)
+        else:
+            op = AppendSection(id=id, file=file, under=_under(under), text=text, heading=heading)
+        self._docs.append(op)
+        return self
+
+    def replace_section(
+        self,
+        file: str,
+        section: str | Sequence[str],
+        *,
+        text: str,
+        expect: str | None = None,
+        heading: str | None = None,
+        id: str | None = None,
+    ) -> Tx:
+        """Replace a Markdown section in ``file`` atomically within this transaction."""
+        from cruxible_client.authoring.sdk import _under
+        from cruxible_client.contracts.write import ReplaceSection
+
+        self._ensure_open()
+        self._docs.append(
+            ReplaceSection(
+                id=id,
+                file=file,
+                section=_under(section),
+                text=text,
+                expect=expect,
+                heading=heading,
+            )
+        )
+        return self
+
     def commit(self) -> TxReceipt:
         """Submit all staged definitions, value changes, and pipelines as one atomic proposal."""
         if self._closed:

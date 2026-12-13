@@ -28,23 +28,21 @@ To find something by name, grep the floor (`.cruxible/floor/`, which
 and `get` the ref a hit names; an agent without a shell searches values with
 `cruxible_query` and `contains`.
 
-`full` advertises the complete catalog below, including the `authoring_*`
-intent tools, `cruxible_query_spec`, `cruxible_since`,
-coverage, the floor, files, blocks, kits, Procedures, Lines, and the
-split approval pair
-`cruxible_proposal_approve_prepare` and `cruxible_proposal_approve_submit` for
-a signer outside the MCP process. `CRUXIBLE_MCP_TOOLS` (a comma-separated
-list) narrows the advertised set further to exactly those tools. Profiles and
-the list change discoverability only: the server's tier (`CRUXIBLE_MODE`, below)
-hides tools above it, and permission tiers still gate every call. Every tool
-not in the `default` list above is in `full` only, including `cruxible_init`,
-`cruxible_kit_add`, `cruxible_authoring_submit_file`, the Line, Runbook and
-inbox tools, `cruxible_capture_read`, `cruxible_proposal_readmit`,
-`cruxible_proposal_withdraw` and the vocabulary tools. An agent that will
-install a kit, submit an automation template or run automation needs
-`CRUXIBLE_MCP_PROFILE=full` in its MCP server's environment. There is no
-separate version tool: `cruxible_whoami` and `cruxible_server_info`
-both report the MCP adapter's package version and the daemon's (`GET /version`).
+`full` advertises the complete catalog below, including `cruxible_query_spec`,
+`cruxible_since`, coverage, the floor, files, blocks, kits, Procedures, Lines,
+and the split approval pair `cruxible_proposal_approve_prepare` and
+`cruxible_proposal_approve_submit` for a signer outside the MCP process.
+`CRUXIBLE_MCP_TOOLS` (a comma-separated list) narrows the advertised set
+further to exactly those tools. Profiles and the list change discoverability
+only: the server's tier (`CRUXIBLE_MODE`, below) hides tools above it, and
+permission tiers still gate every call. Every tool not in the `default` list
+above is in `full` only, including `cruxible_init`, `cruxible_kit_add`, the
+Line, Runbook and inbox tools, `cruxible_capture_read`,
+`cruxible_proposal_readmit`, `cruxible_proposal_withdraw` and the vocabulary
+tools. An agent that will install a kit, submit definitions or run automation
+needs `CRUXIBLE_MCP_PROFILE=full` in its MCP server's environment. There is no
+separate version tool: `cruxible_whoami` and `cruxible_server_info` both report
+the MCP adapter's package version and the daemon's (`GET /version`).
 
 **Argument names.** Each tool's schema (from `tools/list`) names its
 arguments, and some differ from the CLI flags. A preview-first tool commits
@@ -236,9 +234,8 @@ cruxible.approval.reviewed_candidate_changed: proposal sha256:5ed08a4a… was pr
 principal and no self-approval) is two CLI steps, in this order: `cruxible
 principal add reviewer --key-dir DIR --signer-key OWNER_KEY --mode graph_write`
 (the tier that may submit approvals when the daemon runs with auth), then submit the
-approval policy (`cruxible authoring example approval-policy > policy.json`,
-`cruxible authoring submit policy.json`; its mode is
-`independent_approval_required`). Add the reviewer first: once the policy
+approval policy via `cruxible write` with an `approval_policy` definition
+(mode `independent_approval_required`). Add the reviewer first: once the policy
 lands, the owner can no longer land a change alone. A new instance gets both
 at creation with `cruxible init --require-independent-approval`, which
 creates the reviewer's key and settings beside the owner's
@@ -300,8 +297,7 @@ The list is a reachability closure, not a read of the handler's own body: it
 covers the operations the handler calls itself, those of a sibling handler it
 delegates to, and those of the shared client-side code it hands the client to
 (block repin, the next-workspace observation, source compilation). An empty list
-means the tool reaches no daemon operation at all -- one tool is in that position
-today, `cruxible_authoring_example`, and it is `READ_ONLY`. A mutating tool may
+means the tool reaches no daemon operation at all. A mutating tool may
 not publish an empty list without a declared exception naming its reason
 (`tests/test_guardrails/test_playbill_v1_served_surface.py`), because an
 overlay reading `[]` as "reaches nothing" would fail open.
@@ -434,13 +430,11 @@ The principal registry is `orient(section="principals")`; one record is
 
 | Tool | Purpose | Permission |
 |---|---|---|
-| `cruxible_claim_type_propose` | Propose a governed predicate interface, or adopt a builtin (`builtin: semantic.alias` or `semantic.distinct_from`) | `GOVERNED_WRITE` |
-| `cruxible_capture_contract_propose` | Propose authored evidence: `input: {name, shape}` with optional grade, replay, retention, erasable, max_bytes, selector_privacy and body_access (`open` or `restricted`, fixed with the name); omitted edit fields keep accepted values; lands when allowed (`accept: never` keeps the proposal) | `GOVERNED_WRITE` |
 | `cruxible_claim_type_migrate` | Compose a ClaimType successor with dependent dispositions | `GOVERNED_WRITE` |
 | `cruxible_claim_attest` | Sign and append a support, contradict, or unsure observation of the current exact Claim; `because` cites your own words and `evidence` takes one of write's evidence options (self, section with `own_words`, file, capture, contract), made into Captures before signing; with neither, it cites the Claim's own evidence. Never a proposal | `GOVERNED_WRITE` |
 | `cruxible_set` | Put one value in one field of one Subject (`kind/id`), replacing the live value without its Claim ID; a missing Subject of a known kind is added; `evidence` defaults to `because` as self evidence (an exact-content value is its own evidence); accepts in the same call when policy and tier allow it, else answers `awaiting_approval` with the eligible approvers and the approve call; `dry_run` writes nothing; `at` refuses `cruxible.write.slot_changed` if the field moved since; `based_on` names the Claims the value was judged from (`CLM-...`, or `kind/id#field` for that field's one live Claim, resolved at the write's base to its `CLM-...` id) and pins each at its current version; each change carries its `verdict`, and a verdict other than `supported` comes with a warning and its repair | `GOVERNED_WRITE` |
 | `cruxible_retire` | End one live Claim, by Claim ID or by Subject and single-value field, with its dependent Claims, in one change set | `GOVERNED_WRITE` |
-| `cruxible_write` | Apply `create`, `set`, `add` (one more value in a many-valued field), `retire`, `rebind` and `about` (a note: link a section about Subjects) changes as one change set, accepted or refused together. A `create` (`label`, `subject_kind`, `key`: a one-key value, `{field: value}` for each key field, the full `[{predicate, value}]` form, or none for a minted kind) makes a Subject the other changes name `{"created": label}` in any order; a key one live Subject holds lands on it (`resolved: existing`) unless `expect_new`. File or section evidence cites a workspace file by path; one the catalog does not name is catalogued once the write is admitted (`catalogued` in the outcome). A `set` or `add` change takes `based_on` as `cruxible_set` does | `GOVERNED_WRITE` |
+| `cruxible_write` | Apply value changes (`create`, `set`, `add`, `retire`, `rebind`, `about`) and/or `definitions` (`subject_kind`, `claim_type`, `claim_type_succession`, `contract`, `capability`, `capture_contract`, `procedure`, `procedure_mandate`, `line`, `trigger`, `runbook`, `query_definition`, `source`, `approval_policy`, `procedure_runtime_policy`, `subject`, `subject_succession`, `claim`, `claim_retirement`) as one atomic change set, accepted or refused together. A `create` (`label`, `subject_kind`, `key`: a one-key value, `{field: value}` for each key field, the full `[{predicate, value}]` form, or none for a minted kind) makes a Subject the other changes name `{"created": label}` in any order; a key one live Subject holds lands on it (`resolved: existing`) unless `expect_new`. File or section evidence cites a workspace file by path; one the catalog does not name is catalogued once the write is admitted (`catalogued` in the outcome). A `set` or `add` change takes `based_on` as `cruxible_set` does | `GOVERNED_WRITE` |
 | `cruxible_link` | Link a section (`source` `FILE#Heading/Path`) `about` Subjects with `because` (a note, one write), or a whole registered page (`source` `FILE`) `guides` a ClaimType or Procedure (recorded on its catalog entry and proposed as its Document's next revision); `unlink` removes the named links. FILE is a path or a catalog name and must be in the file catalog: a page that is not refuses `cruxible.link.file_unregistered` (a section, `cruxible.doc.file_uncatalogued`) with the CLI repair `cruxible files add PATH`. Mismatched arguments refuse `cruxible.link.*`, saying which link is which | `GOVERNED_WRITE` |
 | `cruxible_backlinks` | What points into one target: `ref` a Subject (`kind/id`) for the notes and Documents linked `about` it and the workspace sections its live Claims cite; a ClaimType or Procedure for the Documents linked `guides` it (review guidance); `file` and `section` for the live Claims resting on that section. Keyset pages (`limit`, `cursor`); each section row carries `drift` (`changed_since_cited`, `unchanged`, `unknown`) checked against the MCP workspace. Notes are written with `cruxible_link` or a `cruxible_write` `about` change, and read by handle with `cruxible_get(ref="NOTE-...")` | `READ_ONLY` |
 | `cruxible_get` | Read one thing by any reference (Claim id or prefix, `kind/id` or `Subject:kind/id`, predicate (a dotted tail like `work_item.status` matches live predicates only; an exact predicate reads any lifecycle), `ClaimType:`/`Document:`/`Procedure:`/`Capability:NAME@N`/`Contract:NAME@N`/`query:`/`CaptureContract:`/`Trigger:`/`Principal:`/`Provider:NAME[/BUILD]`, `ApprovalPolicy:instance`, `ProcedureRuntimePolicy:instance`, artifact path, proposal id or 8+ hex prefix (with or without `sha256:`), a note handle `NOTE-...`, or an operational reference: `ProcedureRun:RUN-...`, `Line:<name>` or the Line identity digest `next` names, `CAP-<12+ hex>`/`Capture:<digest>`, `ResolutionContract:<name>`, `Mandate:<name>`; their operational parts are read live at the head whatever `at` names, and the answer marks them with `live: {as_of, fields}`); `detail` is `summary` (values-first card with verdict flags; a string value over 2048 characters is a TruncatedText preview `{truncated: true, preview, length, read_whole}`, never the value, and an object value is shown whole as `{object: {...}}`, where `read_whole` is the exact `cruxible_get` call `{ref, detail, at}` that returns it whole at the generation it was previewed at, and Subject rows name each value's `claim`), `evidence` (with the whole value), `why` (a Claim's verdict and law evidence, or a Subject's or Document's governance and provenance), `history` (newest first, paged by `limit` and `cursor`: a Claim's revisions each with `change` -- `stated`, `changed`, `reobserved` or `retired` with its `retirement` -- and `reason`, its Procedure item's reason or its change set's rationale; a Subject's `{kind: "subject", revisions, events}`, each event one field change with `before` for a changed value and `contended` for a competing one, `field` narrowing to one field), `incoming` (a Subject's pointing edges: one page, by `limit` and `cursor`, of the live Claims whose subject-valued object it is, each `{claim, subject, predicate, qualifier}` naming the asserting Subject), `dependents` (a Claim's or Subject's bounded transitive `based_on` and `backing_input` blast radius: every live downstream Claim pinned directly or transitively to it), `pairs` (the pair Subjects a Subject is an end of: one page, by `limit` and `cursor`, of `groups`, each `{kind, part, pairs, hidden}` in pair kind, part and id order, listing only pairs holding a visible (supported, current, positive) fact and counting the rest as `hidden`; a page examines at most `2 * limit + 8` candidates, so it may hold fewer rows than `limit` while `truncated`; a summary card lists at most five per group with `more`, and a pair's card lists its `ends`), `runs` (a Line's Procedure runs, newest admission first, paged by `limit` and `cursor` over the run journal's per-Line index, read live), `backlinks` (what points at a Subject, ClaimType or Procedure, as `cruxible_backlinks`), `proof` (the full accepted envelope and facts, with the full `accepted_coordinate`; on a Claim a summary `{verdict, captures, full}`, each cited Capture on one line), `proof_full` (alias `proof-full`: a Claim's whole envelope and facts), or `body` with a byte `range` and the whole `body_digest`; other answers carry a compact `coordinate` (12-hex git oid prefix and `generation`), either of which `at` accepts back (a history row carries both; an all-digit `at` of 11 or fewer characters is always a generation); evidence names Captures by `CAP-<12 hex>` handles; a wrong name refuses with the nearest names | `READ_ONLY` |
@@ -465,19 +459,10 @@ labels; changes resting on each other refuse `cruxible.write.based_on_cycle`. An
 revision 73 refuses `based_on` with
 `cruxible.authoring.based_on_requires_compiler_upgrade`.
 
-## Authoring intents
+## Blocks and definitions
 
 | Tool | Purpose | Permission |
 |---|---|---|
-| `cruxible_authoring_example` | Return a template for an authoring input: Claims, Subjects, SubjectKinds, named queries, Procedures, Contracts, capabilities, Lines, Triggers, mandates, approval and runtime policies, change sets and ClaimType successions | `READ_ONLY` |
-| `cruxible_authoring_get` | Read one authoring intent | `READ_ONLY` |
-| `cruxible_authoring_list` | List the caller's in-progress intents | `READ_ONLY` |
-| `cruxible_authoring_compile` | Stage a payload as an intent (new, or revising `intent_id`) and run every check | `GOVERNED_WRITE` |
-| `cruxible_authoring_bind` | Read an anchored selection of a catalogued workspace file (the stub's `source_id` must be its catalog name; `occurrence` picks one of several anchor matches), derive commitments, and compile | `GOVERNED_WRITE` |
-| `cruxible_authoring_preflight` | Produce a binding certificate and repair frontier | `GOVERNED_WRITE` |
-| `cruxible_authoring_submit` | Compile and submit a `payload` in one call, submit a staged `intent_id`, or both (revise, then submit); idempotent | `GOVERNED_WRITE` |
-| `cruxible_authoring_submit_file` | Submit the authoring input file at a workspace-relative `path` (YAML or JSON, as `cruxible authoring submit FILE`), read beneath the workspace root without following a link, at most 1 MiB; `accept="never"` keeps the proposal | `GOVERNED_WRITE` |
-| `cruxible_authoring_status` | Read the causal path to acceptance | `READ_ONLY` |
 | `cruxible_block_repin` | Stamp or refresh one projection block by its page (`file`: the workspace path or the catalog name) and `block`; a block whose body is still its one query's rendering is rendered again; the adapter computes the stamp, registers the block and records the page's declared blocks for block-churn detection; `render: true` writes the body as a table or list from its one query backing | `GOVERNED_WRITE` |
 | `cruxible_block_sync` | Check each projection block's backings (the CLI's `block sync --check`); edits no page; each row's repair names this server's tools and their arguments | `READ_ONLY` |
 | `cruxible_block_detach` | Remove retired blocks' markers from pages, keeping the prose; `dry_run` previews, `at` pins the commit to the pages' bytes; status `unchanged` when no block can be detached (the rows say why) | `GOVERNED_WRITE` |
@@ -486,39 +471,20 @@ revision 73 refuses `based_on` with
 The daemon mints every identity, digest, base, timestamp, and proposal reference.
 It reports approval conditions but never obtains or impersonates an approval.
 
-The flow is `compile` (or `bind`), then `preflight` as needed (a refused intent
-whose base the head moved past advances when it checks clean at the head), then
-`submit` and `status`, with `get` and `list` to find work again; a one-shot write
-is `cruxible_authoring_submit` with a `payload`. `cruxible_authoring_example`
-prints a template for any input kind.
-
-Every payload is one tagless input, and the
-`change_set` kind carries any mix of members -- `claim`, `claim_type`,
-`claim_type_succession`, `claim_retirement`, `subject`, `subject_kind`,
-`subject_succession`, `query_definition`, `procedure`, `procedure_mandate`, `acquisition_policy`, `line`,
-`trigger` -- as one intent that admits or refuses whole, typed to the
-offending member index. A `subject` member creates a Subject by its declared
-kind and key (`{"kind": "subject", "subject_kind": ..., "key": {...}}`), never by
-id: core assigns the id and the result reports it; a key a live Subject holds
-names it instead. Every new Subject's kind needs a `subject_kind` (keyed
-`unique`/`hint`, or `minted`); `cruxible_authoring_example` with
-`subject-kind` prints one, and the CLI reference's "Subject kinds and creation"
-gives the full rule. `approval_policy` and `procedure_runtime_policy` parse
-as members but a change set refuses them; send each as its own singleton input.
-A one-key reference can use `{"subject_kind": "sec.package", "key": "Demo"}`;
-composite keys name each part in a mapping. Claim subjects and Subject-valued
-objects can also name a same-set creation as `sec.package/Demo`; core applies
-the key's canonical form and the usual reference ambiguity rules.
-There is no second batch tool.
-A `claim_type_succession` member succeeds an accepted ClaimType and dispositions
-its whole reverse-pin closure in the same generation, so vocabulary evolution
-needs no second tool and no second generation either.
-`cruxible_authoring_example` serves `change-set` and
-`claim-type-succession` as starting points, and `procedure`, `line`,
-`trigger` and `procedure-mandate` templates that are accepted
-together. A `line` input's `parameters` is checked against its Procedure's input
-contract at authoring; its optional `acquisition` map sets per-capture-output
-rules (`<call>.<field>` to `max_age`, `on_unavailable`, `on_stale`, ...).
+All value changes and governed definitions submit through `cruxible_write` as
+one atomic change set that admits or refuses whole. A `subject` definition
+creates a Subject by its declared kind and key
+(`{"kind": "subject", "subject_kind": ..., "key": {...}}`), never by id: core
+assigns the id and the result reports it; a key a live Subject holds names it
+instead. Every new Subject's kind needs a `subject_kind` (keyed `unique`/`hint`,
+or `minted`); the CLI reference's "Subject kinds and creation" gives the full
+rule. `approval_policy` and `procedure_runtime_policy` must be submitted alone
+in `definitions` (a mixed change set refuses them). A `claim_type_succession`
+definition succeeds an accepted ClaimType and dispositions its whole
+reverse-pin closure in the same generation. A `line` definition's `parameters`
+is checked against its Procedure's input contract at write time; its optional
+`acquisition` map sets per-capture-output rules (`<call>.<field>` to `max_age`,
+`on_unavailable`, `on_stale`, ...).
 
 ## Procedures
 
