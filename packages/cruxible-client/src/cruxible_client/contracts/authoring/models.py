@@ -55,7 +55,7 @@ from cruxible_client.contracts.change_control import StateCoordinate
 from cruxible_client.contracts.claim_attestations import ClaimAttestation
 from cruxible_client.contracts.claim_evidence import AbsenceWitness, ClaimEvidenceReceipt
 from cruxible_client.contracts.claim_type_structure import ClaimRole
-from cruxible_client.contracts.claim_types import ClaimType
+from cruxible_client.contracts.claim_types import ClaimType, retired_claim_role_violations
 from cruxible_client.contracts.claims import (
     ClaimRetireDependent,
     ClaimRetirementReason,
@@ -1839,6 +1839,13 @@ class ClaimTypeAuthoringPayload(_StrictAuthoringModel):
             raise ValueError(
                 "a ClaimType definition member cannot carry a succession; "
                 "author it as a claim_type_succession member"
+            )
+        violations = retired_claim_role_violations(value)
+        if violations:
+            fields = ", ".join(violations)
+            raise ValueError(
+                f"ClaimType {fields} cannot newly author retired Claim role "
+                "'environment_binding'; use active roles (normative, observation, derivation)"
             )
         return value
 

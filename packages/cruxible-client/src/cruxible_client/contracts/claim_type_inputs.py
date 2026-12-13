@@ -48,7 +48,6 @@ from cruxible_client.contracts.captures import (
 from cruxible_client.contracts.claim_type_structure import (
     ClaimRole,
     HistoricalClaimRole,
-    active_claim_role,
     active_claim_roles,
 )
 from cruxible_client.contracts.claim_types import (
@@ -938,7 +937,7 @@ def _description_fields(
     if value.states("default_role"):
         default_role = value.default_role
     else:
-        default_role = None if predecessor is None else active_claim_role(predecessor.default_role)
+        default_role = None if predecessor is None else predecessor.default_role
     permitted = value.permitted_roles or ()
     if default_role is not None and (default_role == "derivation" or default_role not in permitted):
         raise ClaimTypeDefaultRoleNotPermitted(

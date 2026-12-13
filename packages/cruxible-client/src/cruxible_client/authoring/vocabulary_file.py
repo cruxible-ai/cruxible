@@ -42,10 +42,12 @@ from cruxible_client.contracts.claim_type_inputs import (
     lower_claim_type_input,
 )
 from cruxible_client.contracts.claim_types import (
+    ClaimPrecedence,
     ClaimType,
     claim_type_digest,
     claim_type_path,
     render_claim_type,
+    retired_claim_role_violations,
     retired_successor,
 )
 from cruxible_client.contracts.claims import ClaimArtifact, LiteralClaimObject
@@ -354,6 +356,24 @@ def lower_entry(predicate: str, entry: VocabularyField, predecessor: ClaimType |
 # -- export -----------------------------------------------------------------------------
 
 
+def _export_target(claim_type: ClaimType) -> tuple[ClaimType, bool]:
+    """Return the active-role export target and whether historical precedence was stripped.
+
+    Pre-0.8.0 instances hold ClaimTypes whose default ``precedence`` included the
+    retired ``environment_binding`` role. Exporting omits that historical default so
+    the file stays free of retired roles: applying over the accepted predecessor
+    inherits the historical precedence with zero diff, while applying to a fresh
+    instance adopts the 0.8.0 active 3-role default.
+    """
+
+    retired_fields = {
+        field.partition(".")[0] for field in retired_claim_role_violations(claim_type)
+    }
+    if retired_fields == {"precedence"}:
+        return claim_type.model_copy(update={"precedence": ClaimPrecedence()}), True
+    return claim_type, False
+
+
 def _lowers_to(candidate: Mapping[str, object], target: str) -> bool:
     try:
         lowered = lower_claim_type_input(ClaimTypeInputRecord.model_validate(candidate), tree={})
@@ -365,8 +385,11 @@ def _lowers_to(candidate: Mapping[str, object], target: str) -> bool:
 def _minimal_input(claim_type: ClaimType) -> dict[str, object]:
     """The fewest ClaimType input fields that lower back to this exact ClaimType."""
 
-    full = claim_type.model_dump(mode="json", exclude={"artifact_format", "identity", "lifecycle"})
-    target = _content_digest(claim_type)
+    export_type, stripped_historical_precedence = _export_target(claim_type)
+    full = export_type.model_dump(mode="json", exclude={"artifact_format", "identity", "lifecycle"})
+    if stripped_historical_precedence:
+        full.pop("precedence", None)
+    target = _content_digest(export_type)
     if not _lowers_to(full, target):
         raise VocabularyExportRefused(
             f"ClaimType:{claim_type.predicate} does not lower back from its own input form, so "
@@ -513,7 +536,10 @@ def _field_entry(claim_type: ClaimType, *, key: bool) -> dict[str, object]:
     entry.update(minimal)
     ordered = {name: entry[name] for name in _FIELD_ORDER if name in entry}
     parsed = VocabularyField.model_validate(ordered)
+    export_type, _ = _export_target(claim_type)
     if _content_digest(lower_entry(claim_type.predicate, parsed, None)) != _content_digest(
+        export_type
+    ) or _content_digest(lower_entry(claim_type.predicate, parsed, claim_type)) != _content_digest(
         claim_type
     ):
         raise VocabularyExportRefused(

@@ -83,6 +83,7 @@ from cruxible_client.contracts.claim_types import (
     claim_type_path,
     evaluate_claim_type_law,
     parse_claim_type,
+    retired_claim_role_violations,
 )
 from cruxible_client.contracts.claims import (
     AcceptedClaim,
@@ -4238,6 +4239,29 @@ def _claim_type_member(context: _MemberContext) -> _MemberVerdict:
         return _MemberVerdict(diagnostics=tuple(law.diagnostics))
     if law.artifact_digest is None or law.required_tier is None:
         raise ProposalIntegrityError("accepted ClaimType law result is incomplete")
+    if (
+        context.historical_law_coordinate is None
+        and not context.rechecking
+        and not context.replaying_accepted
+    ):
+        retired_fields = retired_claim_role_violations(
+            claim_type,
+            None if predecessor is None else predecessor.claim_type,
+        )
+        if retired_fields:
+            return _MemberVerdict(
+                diagnostics=(
+                    _diagnostic(
+                        "cruxible.claim_type.retired_claim_role",
+                        "ClaimType "
+                        + ", ".join(retired_fields)
+                        + " cannot newly author or widen retired Claim role "
+                        "'environment_binding'; use active roles (normative, observation, "
+                        "derivation).",
+                        path=context.path,
+                    ),
+                )
+            )
     ordered = _ordered_enum_diagnostic(context, (claim_type.value,), family="claim_type")
     if ordered is not None:
         return _MemberVerdict(diagnostics=(ordered,))

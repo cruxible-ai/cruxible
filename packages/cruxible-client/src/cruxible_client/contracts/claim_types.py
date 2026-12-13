@@ -987,7 +987,51 @@ def evaluate_claim_type_law(
     )
 
 
+def retired_claim_role_violations(
+    claim_type: ClaimType,
+    predecessor: ClaimType | None = None,
+) -> tuple[str, ...]:
+    """Return ClaimType fields that newly introduce or widen retired role ``environment_binding``.
+
+    A new ClaimType (``predecessor is None``) may not name ``environment_binding`` in any
+    role-bearing field. A successor ClaimType may preserve historical ``environment_binding``
+    entries inherited verbatim from ``predecessor``, but may not introduce or widen it.
+    """
+
+    violations: list[str] = []
+    prior_permitted = () if predecessor is None else predecessor.permitted_roles
+    if (
+        "environment_binding" in claim_type.permitted_roles
+        and "environment_binding" not in prior_permitted
+    ):
+        violations.append("permitted_roles")
+    prior_default = None if predecessor is None else predecessor.default_role
+    if claim_type.default_role == "environment_binding" and prior_default != "environment_binding":
+        violations.append("default_role")
+    prior_roles = () if predecessor is None else predecessor.precedence.roles
+    if (
+        "environment_binding" in claim_type.precedence.roles
+        and "environment_binding" not in prior_roles
+    ):
+        violations.append("precedence.roles")
+    prior_revisable = () if predecessor is None else predecessor.precedence.revisable_by_procedures
+    if (
+        "environment_binding" in claim_type.precedence.revisable_by_procedures
+        and "environment_binding" not in prior_revisable
+    ):
+        violations.append("precedence.revisable_by_procedures")
+    prior_rules = () if predecessor is None else predecessor.evidence_admission_policy.rules
+    if any(
+        "environment_binding" in rule.claim_roles
+        and not any(rule == prior for prior in prior_rules)
+        for rule in claim_type.evidence_admission_policy.rules
+    ):
+        violations.append("evidence_admission_policy")
+    return tuple(violations)
+
+
 __all__ = [
+    "retired_claim_role_violations",
     "retired_successor",
     "AcceptedClaimType",
     "CLAIM_TYPE_FORMAT",

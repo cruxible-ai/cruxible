@@ -130,13 +130,13 @@ def test_historical_procedure_claim_template_parses_retired_role_while_new_autho
 
     # Raw live proposal admission refuses retired environment_binding on Procedure Claim templates.
     instance, _owner = initialize_local(tmp_path)
-    historical_ct = claim_type(
-        permitted_roles=["derivation", "environment_binding", "normative", "observation"],
+    active_ct = claim_type(
+        permitted_roles=["derivation", "normative", "observation"],
         evidence_admission_policy=ClaimEvidenceAdmissionPolicy(
             rules=(
                 ClaimEvidenceAdmissionRule(
                     rule_id="fixture",
-                    claim_roles=("derivation", "environment_binding", "normative", "observation"),
+                    claim_roles=("derivation", "normative", "observation"),
                     capture_contracts=("test.orders-v1",),
                     admission="direct",
                     subject_binding="exact_claim_subject",
@@ -150,13 +150,13 @@ def test_historical_procedure_claim_template_parses_retired_role_while_new_autho
         claim_type_path(KIND + ".cve_id"): render_claim_type(
             claim_type(KIND + ".cve_id", "string")
         ),
-        claim_type_path(PREDICATE): render_claim_type(historical_ct),
+        claim_type_path(PREDICATE): render_claim_type(active_ct),
         contract_path(ROW.name, ROW.version): render_contract(ROW),
         capture_contract_path(capture_contract.identity.name): render_capture_contract(
             capture_contract
         ),
     }
-    accept_tree(instance, setup_tree, name="seed-historical-ct")
+    accept_tree(instance, setup_tree, name="seed-active-ct")
 
     head = instance.accepted_coordinate()
     candidate_tree = instance.tree_at(head.git_oid)
