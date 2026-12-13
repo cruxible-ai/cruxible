@@ -152,6 +152,14 @@ class _ChunkNode:
         return self.entries is not None
 
 
+@dataclass(frozen=True, slots=True)
+class _V2InteriorState:
+    """Immutable persistent state carried on each v2 directory row."""
+
+    chunk: _ChunkNode
+    folded: PersistentMap[str]
+
+
 @dataclass(frozen=True)
 class MerkleNode:
     """One trie node: either a member leaf or an interior directory node."""
@@ -225,9 +233,9 @@ class MerkleInclusionProof:
 
 
 # Frozen public dataclasses still have writable __dict__ values. Retain only
-# scalar tuples (and slotted immutable _ChunkNode for v2) internally and detach
-# public node/digest objects on each read.
-_NodeRow = tuple[str, str, str | None, tuple[str, ...] | None, _ChunkNode | None]
+# scalar tuples (and slotted immutable _V2InteriorState for v2) internally and
+# detach public node/digest objects on each read.
+_NodeRow = tuple[str, str, str | None, tuple[str, ...] | None, _V2InteriorState | None]
 
 
 def _collect_chunk_entries(node: _ChunkNode) -> list[tuple[str, str]]:
@@ -243,20 +251,22 @@ def _sorted_segments(segments: Iterable[str]) -> list[str]:
     return sorted(segments, key=lambda segment: segment.encode("utf-8"))
 
 
-def _node_row(node: MerkleNode, *, chunk: _ChunkNode | None = None) -> _NodeRow:
-    if chunk is not None:
-        return (node.prefix, node.digest.value, node.member_digest, None, chunk)
+def _node_row(node: MerkleNode, *, state: _V2InteriorState | None = None) -> _NodeRow:
+    if state is not None:
+        return (node.prefix, node.digest.value, node.member_digest, None, state)
     return (node.prefix, node.digest.value, node.member_digest, tuple(node.segments), None)
 
 
 def _row_node(row: _NodeRow) -> MerkleNode:
     segments = row[3]
     if segments is None:
-        chunk = row[4]
-        if chunk is None:
+        state = row[4]
+        if state is None:
             segments = ()
         else:
-            segments = tuple(_sorted_segments(seg for seg, _ in _collect_chunk_entries(chunk)))
+            segments = tuple(
+                _sorted_segments(seg for seg, _ in _collect_chunk_entries(state.chunk))
+            )
     return MerkleNode(row[0], MerkleNodeDigest(row[1]), row[2], segments)
 
 
@@ -681,14 +691,7 @@ class _InteriorListing:
     folded: PersistentMap[str]
 
 
-@dataclass(frozen=True, slots=True)
-class _V2InteriorState:
-    chunk: _ChunkNode
-    folded: PersistentMap[str]
-
-
 _INTERIOR_LISTINGS: OrderedDict[tuple[str, str], _InteriorListing] = OrderedDict()
-_V2_INTERIOR_FOLDED: OrderedDict[tuple[str, str], PersistentMap[str]] = OrderedDict()
 _INTERIOR_LOCK = threading.Lock()
 _INTERIOR_CAPACITY = 400_000
 _INTERIOR_ENTRIES = 0
@@ -715,31 +718,6 @@ def _remember_interior(domain: str, digest: str, listing: _InteriorListing) -> N
         ):
             _, old = _INTERIOR_LISTINGS.popitem(last=False)
             _INTERIOR_ENTRIES -= len(old.keys)
-
-
-def _remember_v2_folded(domain: str, digest: str, folded: PersistentMap[str]) -> None:
-    key = (domain, digest)
-    with _INTERIOR_LOCK:
-        _V2_INTERIOR_FOLDED.pop(key, None)
-        _V2_INTERIOR_FOLDED[key] = folded
-        while len(_V2_INTERIOR_FOLDED) > 4096:
-            _V2_INTERIOR_FOLDED.popitem(last=False)
-
-
-def _v2_folded_for(
-    domain: str,
-    digest: str,
-    chunk: _ChunkNode,
-) -> PersistentMap[str]:
-    key = (domain, digest)
-    with _INTERIOR_LOCK:
-        cached = _V2_INTERIOR_FOLDED.get(key)
-        if cached is not None:
-            _V2_INTERIOR_FOLDED.move_to_end(key)
-            return cached
-    folded = PersistentMap((seg.casefold(), seg) for seg, _ in _collect_chunk_entries(chunk))
-    _remember_v2_folded(domain, digest, folded)
-    return folded
 
 
 def _interior_listing(
@@ -783,12 +761,8 @@ def _interior_row(
             depth=0,
             domains=domains,
         )
-        _remember_v2_folded(
-            domains.node,
-            chunk.digest,
-            PersistentMap((segment.casefold(), segment) for segment in ordered),
-        )
-        return (prefix, chunk.digest, None, None, chunk)
+        folded = PersistentMap((segment.casefold(), segment) for segment in ordered)
+        return (prefix, chunk.digest, None, None, _V2InteriorState(chunk=chunk, folded=folded))
     entries = tuple(
         canonical_bytes([segment, row_digests[_join(prefix, segment)]]) for segment in ordered
     )
@@ -948,8 +922,7 @@ class _V2InteriorEdit:
             )
         if chunk is None:
             chunk = _build_chunk((), depth=0, domains=domains)
-        _remember_v2_folded(domains.node, chunk.digest, self.folded)
-        return (prefix, chunk.digest, None, None, chunk)
+        return (prefix, chunk.digest, None, None, _V2InteriorState(chunk=chunk, folded=self.folded))
 
 
 def _member_digest(path: str, value: str) -> str:
@@ -1046,22 +1019,24 @@ def merkle_manifest_v2_root(tree: Mapping[str, bytes]) -> SemanticMerkleRoot:
     return build_merkle_manifest_v2(manifest_for_tree(tree)).root
 
 
-def _v2_chunk_for_row(
+def _v2_state_for_row(
     row: _NodeRow,
     nodes: Mapping[str, MerkleNode],
     domains: MerkleDomainFamily[RootT],
-) -> _ChunkNode:
-    chunk = row[4]
-    if chunk is not None:
-        return chunk
-    # Legacy caller-supplied Mapping without attached _ChunkNode: seed once from segments.
+) -> _V2InteriorState:
+    state = row[4]
+    if state is not None:
+        return state
+    # Legacy caller-supplied Mapping without attached _V2InteriorState: seed once from segments.
     prefix = row[0]
     segments = row[3] or ()
-    return _build_chunk(
+    chunk = _build_chunk(
         [(segment, nodes[_join(prefix, segment)].digest.value) for segment in segments],
         depth=0,
         domains=domains,
     )
+    folded = PersistentMap((segment.casefold(), segment) for segment in segments)
+    return _V2InteriorState(chunk=chunk, folded=folded)
 
 
 def update_merkle_tree(
@@ -1102,9 +1077,8 @@ def update_merkle_tree(
             elif row[2] is not None:
                 raise CanonicalEncodingError(f"path is both a member and a directory: {prefix!r}")
             elif domains.is_chunked:
-                chunk = _v2_chunk_for_row(row, manifest.nodes, domains)
-                folded = _v2_folded_for(domains.node, chunk.digest, chunk)
-                dirty[prefix] = _V2InteriorEdit(chunk, folded)
+                state = _v2_state_for_row(row, manifest.nodes, domains)
+                dirty[prefix] = _V2InteriorEdit(state.chunk, state.folded)
             else:
                 dirty[prefix] = _InteriorEdit(
                     _interior_listing(_row_node(row), manifest.nodes, domains)
@@ -1336,7 +1310,7 @@ def build_merkle_inclusion_proof(
                 row = internal_rows.get(prefix)
                 if row is None:
                     raise MerkleIntegrityError(f"merkle tree has no node at {prefix!r}")
-                chunk = _v2_chunk_for_row(row, tree.nodes, domains)
+                chunk = _v2_state_for_row(row, tree.nodes, domains).chunk
             else:
                 dir_node = tree.node(prefix)
                 chunk = _build_chunk(

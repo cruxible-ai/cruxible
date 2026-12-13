@@ -291,6 +291,57 @@ def test_v2_incremental_update_does_o_log_n_chunk_hashes_on_large_directory(
     assert deleted.root == build_merkle_manifest_v2(expected_del).root
 
 
+def test_v2_incremental_update_stays_o_log_n_without_global_cache_or_chunk_enumeration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Persistent folded index on ``_NodeRow`` eliminates O(N) enumeration with empty caches."""
+    assert not hasattr(merkle_mod, "_V2_INTERIOR_FOLDED")
+
+    def _measure(size: int) -> tuple[int, int]:
+        members = {f"claims/ab/CLM-{i:06d}.json": f"{i + 1:064x}" for i in range(size)}
+        tree = build_merkle_manifest_v2(members)
+
+        # Clear every process-global interior cache before measuring updates.
+        with merkle_mod._INTERIOR_LOCK:
+            merkle_mod._INTERIOR_LISTINGS.clear()
+            merkle_mod._INTERIOR_ENTRIES = 0
+
+        enumerations = 0
+        hash_calls = 0
+        orig_collect = merkle_mod._collect_chunk_entries
+        orig_digest = merkle_mod.canonical_list_digest
+
+        def _counting_collect(node: object) -> list[tuple[str, str]]:
+            nonlocal enumerations
+            out = orig_collect(node)  # type: ignore[arg-type]
+            enumerations += len(out)
+            return out
+
+        def _counting_digest(domain: str, field: str, items: object) -> str:
+            nonlocal hash_calls
+            hash_calls += 1
+            return orig_digest(domain, field, items)  # type: ignore[arg-type]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(merkle_mod, "_collect_chunk_entries", _counting_collect)
+            patch.setattr(merkle_mod, "canonical_list_digest", _counting_digest)
+
+            t1 = update_merkle_manifest(tree, updated={"claims/ab/CLM-000000.json": "aa" * 32})
+            t2 = update_merkle_manifest(t1, updated={"claims/ab/CLM-999999.json": "bb" * 32})
+            t3 = update_merkle_manifest(t2, removed=["claims/ab/CLM-999999.json"])
+            with pytest.raises(CanonicalEncodingError):
+                update_merkle_manifest(t3, updated={"claims/ab/clm-000000.json": "cc" * 32})
+
+        assert t3.root == t1.root
+        return enumerations, hash_calls
+
+    small_enum, small_hashes = _measure(32)
+    large_enum, large_hashes = _measure(512)
+    assert small_enum == 0
+    assert large_enum == 0
+    assert large_hashes <= small_hashes + 8
+
+
 def test_v2_inclusion_proof_refuses_tampering_and_cross_domain_confusion() -> None:
     members = {f"claims/ab/CLM-{i:04d}.json": f"{i + 1:064x}" for i in range(64)}
     v1 = build_merkle_manifest(members)
