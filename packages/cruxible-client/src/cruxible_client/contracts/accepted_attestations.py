@@ -14,6 +14,7 @@ from typing import Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict
 
+from cruxible_client.contracts._legacy.claim_attestations import VerifiedClaimAttestationV1
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.canonical import (
     ArtifactDigest,
@@ -25,7 +26,6 @@ from cruxible_client.contracts.claim_attestations import (
     ClaimAttestation,
     ClaimAttestationCoverage,
     ClaimStance,
-    VerifiedClaimAttestationV1,
     claim_attestation_v2_envelope_digest,
 )
 from cruxible_client.contracts.errors import FormatError

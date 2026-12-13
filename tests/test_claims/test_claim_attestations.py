@@ -8,19 +8,21 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from cruxible_client.authoring.attestations import LocalEd25519ClaimAttestationSigner
+from cruxible_client.contracts._legacy.claim_attestations import (
+    ClaimAttestationStatementV1,
+    ClaimAttestationV1,
+    claim_attestation_statement_bytes,
+    read_claim_attestation,
+    store_claim_attestation,
+    verify_claim_attestation,
+)
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.claim_attestations import (
     ClaimAttestationError,
     ClaimAttestationStatement,
-    ClaimAttestationStatementV1,
-    ClaimAttestationV1,
-    claim_attestation_statement_bytes,
     claim_attestation_v2_envelope_digest,
     claim_attestation_v2_statement_bytes,
     claim_attestation_v2_statement_digest,
-    read_claim_attestation,
-    store_claim_attestation,
-    verify_claim_attestation,
     verify_claim_attestation_v2_principal,
     verify_claim_attestation_v2_signature,
 )

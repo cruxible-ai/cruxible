@@ -12,6 +12,11 @@ from typing import Annotated, Any, Literal, TypeAlias, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from cruxible_client.contracts._legacy.claim_attestations import (
+    VerifiedClaimAttestationV1,
+    read_claim_attestation,
+    verify_claim_attestation,
+)
 from cruxible_client.contracts.artifacts import (
     ArtifactIdentity,
     ArtifactLifecycle,
@@ -70,11 +75,6 @@ from cruxible_client.contracts.captures import (
     CaptureContractAny as CaptureContract,
 )
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
-from cruxible_client.contracts.claim_attestations import (
-    VerifiedClaimAttestationV1,
-    read_claim_attestation,
-    verify_claim_attestation,
-)
 from cruxible_client.contracts.claim_evidence import AbsenceWitness, ClaimEvidenceReceipt
 from cruxible_client.contracts.claim_type_structure import ClaimRole
 from cruxible_client.contracts.claim_types import (
