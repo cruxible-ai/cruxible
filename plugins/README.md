@@ -51,9 +51,9 @@ the server refuses to treat the plugin directory as a workspace; set
 Supported: Linux x86-64 and macOS on Apple silicon; on Windows, use WSL2.
 
 The released stdio command is `uvx --from cruxible==VERSION cruxible mcp`.
-Install uv first. The lean 26-tool MCP catalog (with compact read payloads)
+Install uv first. The lean 25-tool MCP catalog (with compact read payloads)
 includes `cruxible_init` (with optional `reviewer_id` and
-`require_independent_approval`), `cruxible_authoring_submit_file`,
+`require_independent_approval`), `cruxible_write`,
 `cruxible_kit_add` (both registry pulls like `security` or `security:1.4.0` and
 local kit directories), and `cruxible_console` (with `no_open=true` to skip
 launching a browser). Keep the matching CLI available for the primary workflow
@@ -70,8 +70,7 @@ Floor handle setup and everyday coding-agent work; the plugin's MCP tools cover
 MCP-only hosts. An agent with no shell calls `cruxible_init` instead of steps 1
 to 4 (single owner under `self_approval_allowed` by default, or pass
 `reviewer_id="reviewer"` and `require_independent_approval=true` for
-independent review) and `cruxible_authoring_submit_file` to submit a file it
-tailored.
+independent review) and `cruxible_write` to submit changes and definitions.
 `SOCKET` below is the daemon socket the MCP server auto-starts:
 `$CRUXIBLE_STATE_ROOT/run/daemon.sock`, or `~/.cruxible/run/daemon.sock` when
 `CRUXIBLE_STATE_ROOT` is unset. Use absolute paths throughout, and keep key

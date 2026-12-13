@@ -118,9 +118,6 @@ NextRepairOperand: TypeAlias = Literal["because", "file", "capture", "value"]
 #: or a repair only its ``author`` may run (a stale proposal's readmit).
 NextRepairGate: TypeAlias = Literal["tier", "profile", "authoring", "author"]
 NextRepairOperation: TypeAlias = Literal[
-    "cruxible.authoring.example",
-    "cruxible.authoring.submit",
-    "cruxible.authoring.bind",
     "cruxible.claim.retire",
     "cruxible.rebind",
     "cruxible.get",

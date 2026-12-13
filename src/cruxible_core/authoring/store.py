@@ -126,7 +126,7 @@ def intent_not_found(detail: str) -> AuthoringIntentRefused:
         "cruxible.authoring.intent_not_found",
         f"{detail}; the authoring list names the intents in progress",
         http_status=404,
-        repair=RepairOperation(operation="cruxible.authoring.list"),
+        repair=RepairOperation(operation="cruxible.write"),
     )
 
 
@@ -136,7 +136,7 @@ def intent_other_actor() -> AuthoringIntentRefused:
         "this AuthoringIntent belongs to another actor; only its author reads or "
         "revises it. The authoring list names your own intents",
         http_status=403,
-        repair=RepairOperation(operation="cruxible.authoring.list"),
+        repair=RepairOperation(operation="cruxible.write"),
     )
 
 

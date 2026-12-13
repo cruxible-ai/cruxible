@@ -184,7 +184,7 @@ def test_v3_freshness_succeeds_service_wires_and_next_queue(tmp_path: Path) -> N
     assert isinstance(explanation, PlaybillClaimExplanation)
     assert isinstance(explanation.law_evidence, ClaimLawEvidence)
     assert explanation.freshness[0].state == "expired"
-    assert explanation.freshness[0].recapture_operation.operation == "cruxible.authoring.bind"
+    assert explanation.freshness[0].recapture_operation.operation == "cruxible.rebind"
 
     expiring = service_playbill_next(
         instance,

@@ -35,18 +35,6 @@ from cruxible_client.contracts.repairs import (
 
 RepairSurface: TypeAlias = Literal["cli", "mcp", "sdk"]
 
-# Each of these needs a local file. The queue knows the path only if the row
-# carried it, so the placeholder is filled from the arguments when they name it
-# and dropped -- with the flag that introduces it -- when they do not. A bare
-# `PAYLOAD_FILE` left in the line is not a hint, it is an unrunnable command
-# presented as a runnable one, which is the one thing `command` must never be.
-_REPAIR_COMMAND_OPERANDS: Mapping[str, tuple[str, ...]] = {
-    "cruxible.authoring.bind": ("--payload-file", "PAYLOAD_FILE"),
-}
-_REPAIR_COMMAND_PLACEHOLDERS: Mapping[str, str] = {
-    "PAYLOAD_FILE": "payload_file",
-}
-
 
 def _revision_name(source: str) -> str:
     """The proposal name a modified-Document repair suggests for its source."""
@@ -61,27 +49,6 @@ def _repair_paths(values: Mapping[str, object]) -> list[str]:
     if not isinstance(paths, (list, tuple)):
         return []
     return [path for path in paths if isinstance(path, str) and path]
-
-
-def _repair_operands(operation: str, values: Mapping[str, object]) -> list[str]:
-    """Render one operation's file operands, filling or dropping each placeholder."""
-
-    rendered: list[str] = []
-    pending_flag: str | None = None
-    for operand in _REPAIR_COMMAND_OPERANDS[operation]:
-        key = _REPAIR_COMMAND_PLACEHOLDERS.get(operand)
-        if key is None:
-            pending_flag = operand
-            continue
-        supplied = values.get(key)
-        if not isinstance(supplied, str) or not supplied:
-            pending_flag = None
-            continue
-        if pending_flag is not None:
-            rendered.append(pending_flag)
-            pending_flag = None
-        rendered.append(shlex.quote(supplied))
-    return rendered
 
 
 def _restated_set(
@@ -120,28 +87,11 @@ def _write_changes(values: Mapping[str, object]) -> list[dict[str, object]]:
     return [dict(item) for item in changes if isinstance(item, Mapping)]
 
 
-def _submitted_payload(values: Mapping[str, object]) -> Mapping[str, object] | None:
-    """The authoring input a `cruxible.authoring.submit` repair carries in full, or None."""
-
-    payload = values.get("payload")
-    if not isinstance(payload, Mapping) or not isinstance(payload.get("kind"), str):
-        return None
-    return payload
-
-
-#: SDK `ChangeSetDraft.line` keywords for a Line input's fields, with each default.
-_SDK_LINE_KEYWORDS: tuple[tuple[str, str, object], ...] = (
-    ("name", "name", None),
-    ("procedure_name", "procedure", None),
-    ("bindings", "bindings", {}),
-    ("acquisition", "acquisition", {}),
-    ("max_authority", "max_authority", None),
-    ("trigger_input", "trigger_input", None),
-    ("parameters", "parameters", {}),
-    ("budgets", "budgets", None),
-    ("occurrence_epoch", "occurrence_epoch", 1),
-    ("retire", "retire", False),
-)
+def _write_definitions(values: Mapping[str, object]) -> list[dict[str, object]]:
+    definitions = values.get("definitions")
+    if not isinstance(definitions, list | tuple):
+        return []
+    return [dict(item) for item in definitions if isinstance(item, Mapping)]
 
 
 def _rebind_section(values: Mapping[str, object]) -> str | None:
@@ -260,10 +210,6 @@ def _mcp_repair_call(
             prediction_id=text("prediction_id"),
             observation=_OBSERVATION_PLACEHOLDER,
         )
-    if operation == "cruxible.authoring.example" and text("example"):
-        return _mcp_call("cruxible_authoring_example", name=text("example"))
-    if operation == "cruxible.authoring.submit" and (payload := _submitted_payload(values)):
-        return _mcp_call("cruxible_authoring_submit", payload=dict(payload))
     if operation == "cruxible.proposal.readmit" and text("proposal_id"):
         return _mcp_call("cruxible_proposal_readmit", proposal_id=text("proposal_id"))
     if operation == "cruxible.proposal.activate" and text("proposal_id"):
@@ -305,8 +251,12 @@ def _mcp_repair_call(
     ):
         # `because` (and any new value / file evidence) is the caller's to add.
         return _mcp_call("cruxible_set", **restated, **_because(operands))
-    if operation == "cruxible.write" and (changes := _write_changes(values)):
-        return _mcp_call("cruxible_write", changes=changes, **_because(operands))
+    if operation == "cruxible.write":
+        if changes := _write_changes(values):
+            return _mcp_call("cruxible_write", changes=changes, **_because(operands))
+        if definitions := _write_definitions(values):
+            return _mcp_call("cruxible_write", definitions=definitions, **_because(operands))
+        return None
     if operation == "cruxible.get" and text("ref"):
         return _mcp_call("cruxible_get", ref=text("ref"))
     if operation == "cruxible.rebind" and (change := _rebind_change(values)) is not None:
@@ -345,34 +295,6 @@ def _python_literal(value: object) -> str:
             + "}"
         )
     raise TypeError(f"no Python literal for an SDK repair operand of type {type(value).__name__}")
-
-
-#: ``authoring_example`` is a module function, not a ``Cruxible`` method: its line
-#: imports it, so it runs as printed beside a connected ``cx``.
-_AUTHORING_EXAMPLE_IMPORT = "from cruxible_client.authoring.examples import authoring_example; "
-
-
-def _sdk_example(example: object, **keywords: object) -> str:
-    return _AUTHORING_EXAMPLE_IMPORT + _sdk_call("authoring_example", example, **keywords)
-
-
-def _sdk_authoring_example(values: Mapping[str, object]) -> str:
-    example = values.get("example")
-    line = values.get("line")
-    mandate_name = values.get("mandate_name")
-    if (
-        example == "procedure-mandate"
-        and isinstance(line, str)
-        and line
-        and isinstance(mandate_name, str)
-        and mandate_name
-    ):
-        return (
-            _sdk_call("cx.line", line)
-            + _sdk_call(".renew_mandate", mandate_name, expires=placeholder("EXPIRES"))
-            + ".submit()"
-        )
-    return _sdk_example(_operand(values, "example"), **_given(values, "claim_id", "capture_digest"))
 
 
 def _sdk_call(target: str, *positional: object, **keywords: object) -> str:
@@ -425,33 +347,6 @@ def _sdk_repair_call(
         return "cx.inbox()" + _sdk_call(".list", line=line, status="unread")
     if operation == "cruxible.prediction.settle" and (prediction := text("prediction_id")):
         return _sdk_call("cx.settle", prediction, observation=_OBSERVATION_PLACEHOLDER)
-    if operation == "cruxible.authoring.example":
-        example = text("example")
-        if example is None:
-            return None
-        if (
-            example == "procedure-mandate"
-            and (line := text("line"))
-            and (mandate_name := text("mandate_name"))
-        ):
-            return (
-                _sdk_call("cx.line", line)
-                + _sdk_call(".renew_mandate", mandate_name, expires=placeholder("EXPIRES"))
-                + ".submit()"
-            )
-        return _sdk_example(example)
-    if operation == "cruxible.authoring.submit":
-        # The facade authors a Line as a changeset member; other kinds have
-        # their own builders, which no repair names yet.
-        payload = _submitted_payload(values)
-        if payload is None or payload.get("kind") != "line":
-            return None
-        keywords = {
-            keyword: payload[field]
-            for field, keyword, default in _SDK_LINE_KEYWORDS
-            if field in payload and payload[field] != default
-        }
-        return _sdk_call("cx.changes().line", **keywords) + ".submit()"
     if operation == "cruxible.proposal.activate" and (proposal := text("proposal_id")):
         return _sdk_call("cx.activate", proposal)
     if operation == "cruxible.proposal.approve" and (proposal := text("proposal_id")):
@@ -468,6 +363,30 @@ def _sdk_repair_call(
         changes = _write_changes(values)
         if len(changes) == 1 and changes[0].get("op") == "retire":
             return _sdk_call("cx.retire", changes[0]["target"], **_because(operands))
+        definitions = _write_definitions(values)
+        if len(definitions) == 1 and definitions[0].get("kind") == "line":
+            return (
+                "from cruxible_client.contracts.authoring.inputs import LineInput; "
+                + _sdk_call("cx.tx", **_because(operands))
+                + ".add_definitions("
+                + _sdk_call("LineInput.model_validate", definitions[0])
+                + ").commit()"
+            )
+        if (
+            text("example") == "procedure-mandate"
+            and (line := text("line"))
+            and (mandate_name := text("mandate_name"))
+        ):
+            return (
+                _sdk_call("cx.tx", **_because(operands or ("because",)))
+                + _sdk_call(
+                    ".renew_mandate",
+                    mandate_name,
+                    line_name=line,
+                    expires=placeholder("EXPIRES"),
+                )
+                + ".commit()"
+            )
         return None
     if operation == "cruxible.get" and (ref := text("ref")):
         return _sdk_call("cx.get", ref)
@@ -571,19 +490,6 @@ def next_repair_command(
         if not paths:
             return None
         parts.extend(shlex.quote(path) for path in paths)
-    elif operation == "cruxible.authoring.example":
-        # The runnable step is the template that starts the payload; with no
-        # example named, a bare `authoring example` lists every name.
-        example = values.get("example")
-        if isinstance(example, str) and example:
-            parts.append(shlex.quote(example))
-    elif operation == "cruxible.authoring.submit":
-        # The payload is complete, so the command carries it on stdin rather
-        # than naming a file the caller would have to write first.
-        payload = _submitted_payload(values)
-        if payload is None:
-            return None
-        parts.extend(["-", "<<<", shlex.quote(canonical_json(payload))])
     elif operation == "cruxible.compiler.upgrade":
         # No operands: the command targets the compiler the daemon runs, which
         # is the one this repair names in its facet's detail.
@@ -676,18 +582,26 @@ def next_repair_command(
         parts.extend(_because_flag(operands))
     elif operation == "cruxible.write":
         changes = _write_changes(values)
-        if not changes or any(item.get("op") != "retire" for item in changes):
-            return None
+        definitions = _write_definitions(values)
         because = "".join(f" {part}" for part in _because_flag(operands))
-        if len(changes) == 1:
-            return f"cruxible retire {shlex.quote(str(changes[0]['target']))}{because}"
-        # Several retirements are one change set; `--because` is the operand left.
-        return (
-            "cruxible write"
-            + because
-            + " - <<< "
-            + shlex.quote(canonical_json({"changes": changes}))
-        )
+        if changes and all(item.get("op") == "retire" for item in changes):
+            if len(changes) == 1:
+                return f"cruxible retire {shlex.quote(str(changes[0]['target']))}{because}"
+            # Several retirements are one change set; `--because` is the operand left.
+            return (
+                "cruxible write"
+                + because
+                + " - <<< "
+                + shlex.quote(canonical_json({"changes": changes}))
+            )
+        if definitions:
+            return (
+                "cruxible write"
+                + because
+                + " - <<< "
+                + shlex.quote(canonical_json({"definitions": definitions}))
+            )
+        return None
     elif operation == "cruxible.get":
         ref = values.get("ref")
         if not isinstance(ref, str) or not ref:
@@ -728,8 +642,6 @@ def next_repair_command(
         parts.append(shlex.quote(claim_id))
         if "because" in operands:
             parts.extend(["--because", _quoted("because")])
-    elif operation in _REPAIR_COMMAND_OPERANDS:
-        parts.extend(_repair_operands(operation, values))
     return " ".join(parts)
 
 
@@ -939,7 +851,6 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         mcp_args={"line": "line", "status": "status"},
         sdk=lambda values: "cx.inbox()" + _sdk_call(".list", **_given(values, "line", "status")),
     ),
-    "cruxible.authoring.list": RepairSpelling(cli="authoring list", mcp="cruxible_authoring_list"),
     "cruxible.kit.status": RepairSpelling(cli="kit status", mcp="cruxible_kit_status"),
     "cruxible.provider.list": RepairSpelling(cli="provider list", mcp="cruxible_provider_list"),
     "cruxible.procedure.readings": RepairSpelling(
@@ -951,35 +862,30 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         sdk=_sdk_procedure("readings"),
         required=("procedure",),
     ),
-    # Authoring.
-    "cruxible.authoring.example": RepairSpelling(
-        cli="authoring example",
-        cli_args=("example",),
-        cli_flags={"claim_id": "--attestation-claim-id", "capture_digest": "--capture-digest"},
-        mcp="cruxible_authoring_example",
-        mcp_args={"example": "name", "claim_id": "claim_id", "capture_digest": "capture_digest"},
-        sdk=_sdk_authoring_example,
-        required=("example",),
-        context=frozenset({"mandate_name", "line"}),
-    ),
-    "cruxible.authoring.compile": RepairSpelling(
-        cli="authoring compile",
-        cli_args=("payload",),
-        mcp="cruxible_authoring_compile",
-        mcp_args={"payload": "payload"},
-        required=("payload",),
-    ),
+    # Authoring and writes.
     "cruxible.write": RepairSpelling(
         cli="write",
         composed_first=True,
-        composed_keys=frozenset({"changes", "claim_ids"}),
+        composed_keys=frozenset({"changes", "definitions", "claim_ids"}),
         cli_flags=_flags(_WRITE_FLAGS, because="--because"),
         cli_stdin="changes",
         mcp="cruxible_write",
         mcp_args=_flags(_CHANGE_ARGS, changes="changes", because="because"),
-        # The SDK writes a batch change by change (cx.changes(because=...).set(...)):
-        # no one call states it, so the SDK points at another client's form.
+        # The SDK writes a transaction through cx.tx(...); no single fallback call
+        # states an arbitrary batch, while next's composer spells mandate renewal,
+        # Line demotion, and single retirements directly.
         required=("changes", "because"),
+        context=frozenset(
+            {
+                "example",
+                "mandate_name",
+                "line",
+                "claim_id",
+                "capture_digest",
+                "qualifier_field",
+                "rule_id",
+            }
+        ),
     ),
     "cruxible.set": RepairSpelling(
         cli="set",
@@ -1036,28 +942,7 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         ),
         # The new text is the re-binder's: a file citation's anchor, by default.
         required=("claim_id", "file", "because"),
-    ),
-    "cruxible.authoring.submit": RepairSpelling(
-        cli="authoring submit",
-        composed_first=True,
-        composed_keys=frozenset({"payload"}),
-        cli_args=("payload",),
-        cli_flags={"intent_id": "--intent-id", "dry_run": "--dry-run"},
-        mcp="cruxible_authoring_submit",
-        mcp_args={"payload": "payload", "intent_id": "intent_id"},
-        required=("payload",),
-        context=frozenset({"line"}),
-    ),
-    "cruxible.authoring.preflight": RepairSpelling(
-        cli="authoring preflight",
-        cli_args=("intent_id",),
-        mcp="cruxible_authoring_preflight",
-        mcp_args={"intent_id": "intent_id"},
-        sdk=lambda values: (
-            # prepare() is the SDK's preflight: it runs the checks again at the head.
-            _sdk_call("cx.resume_intent", _operand(values, "intent_id")) + ".prepare()"
-        ),
-        required=("intent_id",),
+        context=frozenset({"citation_id", "source_id"}),
     ),
     "cruxible.vocabulary.plan": RepairSpelling(
         cli="vocabulary plan",
@@ -1086,17 +971,6 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         required=("source_id", "name"),
         context=frozenset({"document_id"}),
     ),
-    "cruxible.authoring.bind": RepairSpelling(
-        cli="authoring bind",
-        composed_first=True,
-        composed_keys=frozenset({"payload_file"}),
-        cli_flags={"file": "--file", "anchor": "--anchor", "payload_file": "--payload-file"},
-        mcp="cruxible_authoring_bind",
-        mcp_args={"file": "source_path", "anchor": "anchor", "payload": "payload"},
-        required=("file", "anchor", "payload_file", "payload"),
-        # The row names the Claim and the citation to observe again, for the reader.
-        context=frozenset({"claim_id", "citation_id", "source_id"}),
-    ),
     "cruxible.floor.export": RepairSpelling(
         cli="floor export",
         composed_first=True,
@@ -1123,26 +997,12 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         mcp_args={"request": "request"},
         required=("request_file", "request"),
     ),
-    "cruxible.claim-type.propose": RepairSpelling(
-        cli="claim-type propose",
-        cli_flags=_flags(_CHANGE_FLAGS, input="--input", builtin="--builtin", name="--name"),
-        mcp="cruxible_claim_type_propose",
-        mcp_args=_flags(_CHANGE_ARGS, input="input", builtin="builtin", name="proposal_name"),
-        required=("input", "name"),
-    ),
     "cruxible.document.propose": RepairSpelling(
         cli="document propose",
         cli_flags=_flags(_CHANGE_FLAGS, envelope="--envelope", name="--name"),
         mcp="cruxible_document_propose",
         mcp_args=_flags(_CHANGE_ARGS, envelope="shell", name="proposal_name"),
         required=("envelope", "name"),
-    ),
-    "cruxible.capture-contract.propose": RepairSpelling(
-        cli="capture-contract propose",
-        cli_flags=_flags(_CHANGE_FLAGS, input="--input", name="--name"),
-        mcp="cruxible_capture_contract_propose",
-        mcp_args=_flags(_CHANGE_ARGS, input="input", name="proposal_name"),
-        required=("input", "name"),
     ),
     # Proposals.
     "cruxible.proposal.readmit": _proposal_verb(

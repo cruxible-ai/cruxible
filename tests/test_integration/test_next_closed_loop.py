@@ -169,9 +169,9 @@ EXPECTED_OPERATIONS = {
     # Read what changed first to judge/revise the dependent; retire stays secondary.
     "claim_dependency_stale": "cruxible.get",
     "claim_attestation_threshold_met": "cruxible.set",
-    "claim_contradicting_evidence_available": "cruxible.authoring.example",
-    "claim_new_evidence_supporting": "cruxible.authoring.example",
-    "claim_new_evidence_unreviewed": "cruxible.authoring.example",
+    "claim_contradicting_evidence_available": "cruxible.write",
+    "claim_new_evidence_supporting": "cruxible.write",
+    "claim_new_evidence_unreviewed": "cruxible.write",
     "document_modified": "cruxible.files.propose",
     # Restoring a bound file, or fixing its catalog locator, is a workspace edit.
     "workspace_binding_missing": "hand_edit",
@@ -179,7 +179,7 @@ EXPECTED_OPERATIONS = {
     "proposal_stale": "cruxible.proposal.readmit",
     "proposal_awaiting_approval": "cruxible.proposal.approve",
     "proposal_awaiting_activation": "cruxible.proposal.activate",
-    "mandate_expiring": "cruxible.authoring.example",
+    "mandate_expiring": "cruxible.write",
     # A stopped enablement is resumed by enabling again under authority that holds.
     "consumer_stalled": "cruxible.line.enable",
     # A carried Line resumes only after the operator enables its upgraded version.
@@ -197,8 +197,8 @@ EXPECTED_OPERATIONS = {
     ),
     # Work matched before a restart waits for an explicit dispatch.
     "line_work_pending": "cruxible.line.dispatch",
-    # Demoting the Line is a Line successor the row carries in full, ready to submit.
-    "line_settled_prior_refusals": "cruxible.authoring.submit",
+    # Demoting the Line is a Line successor the row carries in full, ready to write.
+    "line_settled_prior_refusals": "cruxible.write",
     # A Line's unread inbox items: the list shows them; judging each clears the row.
     "line_inbox_unread": "cruxible.inbox.list",
     # Placing a file in the workspace is a hand edit; the row names the path.
@@ -212,7 +212,7 @@ EXPECTED_OPERATIONS = {
     # Restoring an anchor's material is off the served verbs, like a Capture's.
     "prediction_window_unbindable": "hand_edit",
     # A kind with Subjects and no SubjectKind: authoring one lets it create again.
-    "subject_kind_undeclared": "cruxible.authoring.example",
+    "subject_kind_undeclared": "cruxible.write",
     # A recorded kit add resume whose head moved out from under it: run kit
     # add again, resolving the refusal that recorded the resume.
     "kit_resume_blocked": "cruxible.kit.add",
@@ -1749,7 +1749,7 @@ def _mandate_expiring(root: Path, _monkeypatch: pytest.MonkeyPatch) -> None:
     row = _row(instance, "mandate_expiring", _request(instance))
     assert row.subject_identity == "ProcedureMandate:triage"
     assert row.repair.operation == EXPECTED_OPERATIONS["mandate_expiring"]
-    assert row.repair.command == "cruxible authoring example procedure-mandate"
+    assert row.repair.command is None
     assert datetime.fromisoformat(row.detail["expires_at"]) == lapsing.expires_at
     hidden = NextRequest(
         at=AcceptedCoordinate.from_internal(instance.accepted_coordinate()),
@@ -1820,7 +1820,7 @@ def _subject_kind_undeclared(root: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     row = _row(instance, "subject_kind_undeclared", _request(instance))
     assert row.subject_identity == "Subject:dev.legacy/old"
     assert row.repair.operation == EXPECTED_OPERATIONS["subject_kind_undeclared"]
-    assert row.repair.command == "cruxible authoring example subject-kind"
+    assert row.repair.command is None
 
     submitted = AuthoringIntentCoordinator.for_instance(instance).compile_and_submit(
         actor=AuthenticatedActor(actor_id="owner"),
@@ -1847,22 +1847,25 @@ def _line_settled_prior_refusals(root: Path, _monkeypatch: pytest.MonkeyPatch) -
     assert row.subject_identity == line.identity.qualified
     assert row.related_identities == (f"ProcedureRun:{second.run_id}",)
     assert row.repair.operation == EXPECTED_OPERATIONS["line_settled_prior_refusals"]
-    payload = row.repair.arguments["payload"]
+    definitions = row.repair.arguments["definitions"]
+    (payload,) = definitions
     assert (payload["kind"], payload["name"], payload["max_authority"]) == (
         "line",
         line.identity.name,
         "propose",
     )
-    # The command carries the whole payload: the here-string is the payload.
+    # The command carries the whole definition: the here-string is the write payload.
     head, here = row.repair.command.split(" <<< ", 1)
-    assert head == "cruxible authoring submit -"
-    assert json.loads(shlex.split(here)[0]) == payload
+    assert head == "cruxible write --because '<TEXT>' -"
+    assert json.loads(shlex.split(here)[0]) == {"definitions": definitions}
     mcp = _row(
         instance,
         "line_settled_prior_refusals",
         _request(instance).model_copy(update={"caller_surface": "mcp"}),
     )
-    assert mcp.repair.command == f"cruxible_authoring_submit(payload={json.dumps(payload)})"
+    assert mcp.repair.command == (
+        f'cruxible_write(definitions={json.dumps(definitions)}, because="<TEXT>")'
+    )
 
     # The repair, run as emitted: the successor's count starts empty.
     settle.submit_line_repair(instance, row)

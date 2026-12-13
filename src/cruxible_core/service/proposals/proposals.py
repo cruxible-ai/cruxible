@@ -1634,7 +1634,7 @@ def author_repair(
         )
     if _target_leaf(source).startswith("claim-type-migration-"):
         return RepairOperation(operation="cruxible.claim-type.migrate")
-    return RepairOperation(operation="cruxible.authoring.list")
+    return RepairOperation(operation="cruxible.write")
 
 
 def _proposed_kit_receipt(

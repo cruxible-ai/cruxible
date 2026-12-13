@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from cruxible_client.contracts import (
     NEXT_DEFAULT_LIMIT,
@@ -13,10 +13,7 @@ from cruxible_client.contracts import (
     FloorExportPart,
 )
 from cruxible_client.contracts.attestations import AnyApprovalAttestation
-from cruxible_client.contracts.authoring.inputs import AuthoringInput
 from cruxible_client.contracts.authoring_landing import AuthoringAccept
-from cruxible_client.contracts.builtin_claim_types import BuiltinClaimTypeName
-from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.change_control import DryRun, PreviewAt
 from cruxible_client.contracts.declared_blocks import (
     DeclaredBlockPageObservation,
@@ -40,7 +37,6 @@ from cruxible_client.contracts.types import (
     PrincipalRecord,
     validate_decommission_prose,
 )
-from cruxible_core.claims.claim_type_inputs import ClaimTypeInputRecord
 from cruxible_core.coverage.adapter import WorkingSourceObservation
 from cruxible_core.coverage.contracts import CoverageCardBudget
 from cruxible_core.coverage.indexes import CoverageScanBudget
@@ -218,88 +214,6 @@ class FileProposeRequest(FileBundleRequest):
     at: PreviewAt = None
     #: if_allowed: land the change when policy and the caller allow it;
     #: never: keep the proposal.
-    accept: AuthoringAccept = "if_allowed"
-
-
-class ProposeBuiltinClaimTypeRequest(_StrictPlaybillRequest):
-    tag: Literal["cruxible-builtin-claim-type-propose-request-v1"] = (
-        "cruxible-builtin-claim-type-propose-request-v1"
-    )
-    builtin: BuiltinClaimTypeName
-    proposal_name: CallerText
-    base: AcceptedCoordinate | None = None
-    dry_run: DryRun = None
-    at: PreviewAt = None
-    #: if_allowed: land the change when policy and the caller allow it;
-    #: never: keep the proposal.
-    accept: AuthoringAccept = "if_allowed"
-
-
-class ProposeCaptureContractRequest(_StrictPlaybillRequest):
-    input: CaptureContractInputRecord
-    proposal_name: CallerText
-    base: AcceptedCoordinate | None = None
-    dry_run: DryRun = None
-    at: PreviewAt = None
-    accept: AuthoringAccept = "if_allowed"
-
-
-class ProposeClaimTypeInputRequest(_StrictPlaybillRequest):
-    tag: Literal["playbill-claim-type-input-propose-request-v1"] = (
-        "playbill-claim-type-input-propose-request-v1"
-    )
-    input: ClaimTypeInputRecord
-    proposal_name: CallerText
-    base: AcceptedCoordinate | None = None
-    dry_run: DryRun = None
-    at: PreviewAt = None
-    #: if_allowed: land the change when policy and the caller allow it;
-    #: never: keep the proposal.
-    accept: AuthoringAccept = "if_allowed"
-
-
-class AuthoringInputCompileRequest(_StrictPlaybillRequest):
-    tag: Literal["playbill-authoring-input-compile-request-v1"] = (
-        "playbill-authoring-input-compile-request-v1"
-    )
-    input: AuthoringInput
-    intent_id: str | None = None
-
-
-class AuthoringInputSubmitRequest(_StrictPlaybillRequest):
-    """Compile one tagless input and submit it, or preview it with ``dry_run``.
-
-    With ``intent_id`` the input replaces that staged intent's payload before
-    the submit. ``dry_run`` previews a new input: it returns the preflight the
-    submit would run and saves no intent, so it takes no ``intent_id``.
-    """
-
-    tag: Literal["playbill-authoring-input-submit-request-v1"] = (
-        "playbill-authoring-input-submit-request-v1"
-    )
-    input: AuthoringInput
-    intent_id: str | None = None
-    accept: AuthoringAccept = "if_allowed"
-    dry_run: bool = False
-
-    @model_validator(mode="after")
-    def _dry_run_takes_no_intent(self) -> "AuthoringInputSubmitRequest":
-        if self.dry_run and self.intent_id is not None:
-            raise ValueError("a dry run previews a new input and takes no intent_id")
-        return self
-
-
-class AuthoringPreflightRequest(_StrictPlaybillRequest):
-    tag: Literal["playbill-authoring-intent-preflight-request-v1"] = (
-        "playbill-authoring-intent-preflight-request-v1"
-    )
-
-
-class AuthoringSubmitRequest(_StrictPlaybillRequest):
-    tag: Literal["playbill-authoring-intent-submit-request-v1"] = (
-        "playbill-authoring-intent-submit-request-v1"
-    )
-
     accept: AuthoringAccept = "if_allowed"
 
 

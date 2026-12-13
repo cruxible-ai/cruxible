@@ -1,4 +1,4 @@
-"""All served authoring entry points land according to policy and caller tier."""
+"""Internal authoring landing respects policy, caller tier, and head races."""
 
 from pathlib import Path
 
@@ -9,29 +9,28 @@ from cruxible_client.contracts.authoring.inputs import ClaimInput, lower_authori
 from cruxible_client.contracts.authoring_landing import landing_for_surface
 from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
 from cruxible_core.proposals.proposals import AuthenticatedActor
-from cruxible_core.runtime import playbill_api
-from cruxible_core.runtime.permissions import PermissionMode, request_permission_scope
+from cruxible_core.service.authoring import landing
+from cruxible_core.service.authoring.landing import service_land_authoring_submit
 from tests.core_support._write_support import KIND, seed_write_surface
 from tests.test_authoring.test_authoring_program_stamp import _stamp
 
 
 @pytest.mark.parametrize("entrypoint", ["input", "compiled", "staged"])
 @pytest.mark.parametrize(
-    ("self_approval", "tier", "accept", "expected"),
+    ("self_approval", "may_activate", "accept", "expected"),
     [
-        (True, PermissionMode.GRAPH_WRITE, "if_allowed", "landed"),
-        (False, PermissionMode.GRAPH_WRITE, "if_allowed", "independent_approval_required"),
-        (True, PermissionMode.GOVERNED_WRITE, "if_allowed", "activation_not_permitted"),
-        (True, PermissionMode.GRAPH_WRITE, "never", "accept_never"),
+        (True, True, "if_allowed", "landed"),
+        (False, True, "if_allowed", "independent_approval_required"),
+        (True, False, "if_allowed", "activation_not_permitted"),
+        (True, True, "never", "accept_never"),
     ],
 )
 def test_authoring_submit_lands_when_allowed(
-    tmp_path: Path, monkeypatch, entrypoint, self_approval, tier, accept, expected
+    tmp_path: Path, entrypoint, self_approval, may_activate, accept, expected
 ) -> None:
     instance, _ = seed_write_surface(tmp_path, self_approval=self_approval)
     actor = AuthenticatedActor(actor_id="owner")
     coordinator = AuthoringIntentCoordinator.for_instance(instance)
-    monkeypatch.setattr(playbill_api, "_authoring_coordinator", lambda _: (coordinator, actor))
     value = ClaimInput.model_validate(
         {
             "kind": "claim",
@@ -44,26 +43,23 @@ def test_authoring_submit_lands_when_allowed(
         }
     )
     before = instance.accepted_coordinate()
-    with request_permission_scope(tier):
-        if entrypoint == "input":
-            submitted = playbill_api.playbill_authoring_submit_input(
-                "test", input=value, accept=accept
-            )
-        elif entrypoint == "compiled":
-            submitted = playbill_api.playbill_authoring_compile_and_submit(
-                "test",
-                payload=lower_authoring_input(value),
-                reference_expectations=(),
-                program_stamp=_stamp(),
-                accept=accept,
-            )
-        else:
-            intent = coordinator.create_input(
-                actor=actor, input=value, canonical_timestamp="2026-10-18T12:00:00.000000Z"
-            ).intent
-            submitted = playbill_api.playbill_authoring_submit(
-                "test", intent.intent_id, accept=accept
-            )
+    ts = "2026-10-18T12:00:00.000000Z"
+    if entrypoint == "input":
+        raw = coordinator.submit_input(actor=actor, input=value, canonical_timestamp=ts)
+    elif entrypoint == "compiled":
+        raw = coordinator.compile_and_submit(
+            actor=actor,
+            payload=lower_authoring_input(value),
+            reference_expectations=(),
+            program_stamp=_stamp(),
+            canonical_timestamp=ts,
+        )
+    else:
+        intent = coordinator.create_input(actor=actor, input=value, canonical_timestamp=ts).intent
+        raw = coordinator.submit(intent.intent_id, actor=actor)
+    submitted = service_land_authoring_submit(
+        coordinator, actor=actor, submitted=raw, accept=accept, may_activate=may_activate
+    )
     if expected == "landed":
         assert isinstance(submitted.outcome, contracts.AuthoringLanded), submitted
         assert submitted.status.state == "accepted"
@@ -71,9 +67,14 @@ def test_authoring_submit_lands_when_allowed(
             instance.accepted_coordinate()
         )
         assert instance.accepted_coordinate() != before
-        # A retry reports the accepted result without another generation.
-        with request_permission_scope(tier):
-            retry = playbill_api.playbill_authoring_submit("test", submitted.intent["intent_id"])
+        retry_raw = coordinator.submit(submitted.intent["intent_id"], actor=actor)
+        retry = service_land_authoring_submit(
+            coordinator,
+            actor=actor,
+            submitted=retry_raw,
+            accept="if_allowed",
+            may_activate=may_activate,
+        )
         assert retry.outcome == submitted.outcome
     else:
         assert isinstance(submitted.outcome, contracts.AuthoringProposed), submitted
@@ -87,7 +88,6 @@ def test_authoring_submit_lands_when_allowed(
             else "activate"
         )
         assert verb in submitted.outcome.next
-        # The next step is structured, so every client spells it as its own call.
         repair = submitted.outcome.next_repair
         assert repair is not None and repair.operation == f"cruxible.proposal.{verb}"
         assert repair.arguments["proposal_id"] == submitted.outcome.proposal_id
@@ -97,8 +97,6 @@ def test_authoring_submit_lands_when_allowed(
         assert f"cruxible_proposal_{verb}(" in str(mcp.next)
         assert "cx." in str(sdk.next) and "cruxible " not in str(sdk.next)
         if expected == "independent_approval_required":
-            # The next step names who can approve: an active principal other
-            # than the author, from the candidate's outstanding approvals.
             assert submitted.outcome.next.endswith("--signer-id reviewer")
             assert "one of: reviewer" in submitted.outcome.message
         assert instance.accepted_coordinate() == before
@@ -106,14 +104,12 @@ def test_authoring_submit_lands_when_allowed(
 
 def test_submit_reports_the_recompiled_candidate_after_a_head_race(tmp_path, monkeypatch):
     from cruxible_client.contracts.claims import claim_path
-    from cruxible_core.service.authoring import landing
     from cruxible_core.service.proposals.proposals import _proposal_result
     from tests.test_service.test_write_verbs import _set, _write
 
     instance, _ = seed_write_surface(tmp_path)
     actor = AuthenticatedActor(actor_id="owner")
     coordinator = AuthoringIntentCoordinator.for_instance(instance)
-    monkeypatch.setattr(playbill_api, "_authoring_coordinator", lambda _: (coordinator, actor))
     activate = landing.service_activate_playbill_proposal
     moved = []
 
@@ -135,8 +131,12 @@ def test_submit_reports_the_recompiled_candidate_after_a_head_race(tmp_path, mon
             "source": {"kind": "self_source", "body": "survives"},
         }
     )
-    with request_permission_scope(PermissionMode.GRAPH_WRITE):
-        result = playbill_api.playbill_authoring_submit_input("test", input=value)
+    raw = coordinator.submit_input(
+        actor=actor, input=value, canonical_timestamp="2026-10-18T12:00:00.000000Z"
+    )
+    result = service_land_authoring_submit(
+        coordinator, actor=actor, submitted=raw, accept="if_allowed", may_activate=True
+    )
     assert isinstance(result.outcome, contracts.AuthoringLanded)
     proposal = _proposal_result(instance, result.outcome.proposal_id)
     assert proposal.admission.readmits is not None and proposal.candidate is not None

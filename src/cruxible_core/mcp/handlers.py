@@ -13,20 +13,13 @@ from typing import Any, Literal, TypeVar, cast
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from cruxible_client import CruxibleClient, contracts
-from cruxible_client._safe_files import ContainmentError, HeldRoot
 from cruxible_client.advanced import observe_next_workspace
 from cruxible_client.artifacts import unpack_artifact
 from cruxible_client.authoring.attestations import (
     local_attestation_signer_from_environment,
 )
-from cruxible_client.authoring.bind import bind_catalogued_selection_input
 from cruxible_client.authoring.blocks import repin_projection_block, sync_projection_blocks
 from cruxible_client.authoring.doc_writes import write_workspace
-from cruxible_client.authoring.examples import (
-    authoring_example,
-    authoring_example_note,
-    normalize_authoring_example_name,
-)
 from cruxible_client.authoring.files import (
     compile_client_file_context,
     load_file_catalog,
@@ -68,7 +61,7 @@ from cruxible_client.contracts.attestations import (
     ApprovalStatement,
     parse_approval_attestation,
 )
-from cruxible_client.contracts.authoring.inputs import AuthoringInput, ClaimInput
+from cruxible_client.contracts.authoring.inputs import AuthoringInput
 from cruxible_client.contracts.authoring.models import BlockDetachResult, BlockSyncResult
 from cruxible_client.contracts.authoring_landing import (
     AuthoringAccept,
@@ -77,8 +70,6 @@ from cruxible_client.contracts.authoring_landing import (
     landing_for_surface,
 )
 from cruxible_client.contracts.backlinks import BacklinksResult
-from cruxible_client.contracts.builtin_claim_types import BuiltinClaimTypeName
-from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.capture_erasure import CaptureEraseRequest, CaptureEraseResult
 from cruxible_client.contracts.capture_reads import CaptureRead, CaptureReadRequest
 from cruxible_client.contracts.claim_attestations import (
@@ -102,7 +93,6 @@ from cruxible_client.contracts.get_reads import (
 )
 from cruxible_client.contracts.governance import governance_identifier
 from cruxible_client.contracts.kits import (
-    KIT_AUTOMATION_TEMPLATE_MAX_BYTES,
     KitAddRequest,
     KitBuildRequest,
     KitBuildResult,
@@ -161,9 +151,6 @@ from cruxible_client.kits import (
 from cruxible_client.transport.http import configured_principal_id
 from cruxible_core import __version__
 from cruxible_core.adapters.block_detach import detach_projection_pages
-from cruxible_core.claims.claim_type_inputs import (
-    ClaimTypeInputRecord,
-)
 from cruxible_core.claims.claim_type_migrations import ClaimTypeMigrationRequest
 from cruxible_core.coverage.adapter import WorkingSourceObservation
 from cruxible_core.coverage.contracts import CoverageAccessProfile, CoverageCardBudget
@@ -1273,76 +1260,6 @@ def handle_playbill_propose_principal_change(
     )
 
 
-def handle_playbill_propose_capture_contract(
-    instance_id: str,
-    input: dict[str, Any],
-    proposal_name: str,
-    *,
-    dry_run: bool | None = None,
-    at: str | None = None,
-    accept: AuthoringAccept = "if_allowed",
-) -> contracts.ProposalInspection:
-    request = CaptureContractInputRecord.model_validate(input)
-    return _daemon_call(
-        lambda client: client.propose_capture_contract_input(
-            instance_id,
-            input=request.model_dump(mode="json", exclude_unset=True),
-            proposal_name=proposal_name,
-            dry_run=dry_run,
-            at=at,
-            accept=accept,
-        ),
-        operation_name="cruxible_capture_contract_propose",
-    )
-
-
-def handle_playbill_propose_claim_type(
-    instance_id: str,
-    input: dict[str, Any],
-    proposal_name: str,
-    *,
-    dry_run: bool | None = None,
-    at: str | None = None,
-    accept: AuthoringAccept = "if_allowed",
-) -> contracts.ClaimTypeInputProposalResult:
-    request = ClaimTypeInputRecord.model_validate(input)
-    return _daemon_call(
-        lambda client: client.propose_claim_type_input(
-            instance_id,
-            input=request.model_dump(mode="json"),
-            proposal_name=proposal_name,
-            dry_run=dry_run,
-            at=at,
-            accept=accept,
-        ),
-        operation_name="cruxible_claim_type_propose",
-    )
-
-
-def handle_playbill_adopt_builtin_claim_type(
-    instance_id: str,
-    builtin: BuiltinClaimTypeName,
-    proposal_name: str,
-    *,
-    dry_run: bool | None = None,
-    at: str | None = None,
-    accept: AuthoringAccept = "if_allowed",
-) -> contracts.ClaimTypeInputProposalResult:
-    """Propose a builtin ClaimType's exact envelope on an instance that lacks it."""
-
-    return _daemon_call(
-        lambda client: client.propose_builtin_claim_type(
-            instance_id,
-            builtin=builtin,
-            proposal_name=proposal_name,
-            dry_run=dry_run,
-            at=at,
-            accept=accept,
-        ),
-        operation_name="cruxible_claim_type_propose",
-    )
-
-
 def handle_playbill_migrate_claim_type(
     instance_id: str,
     request: dict[str, Any],
@@ -1406,178 +1323,6 @@ def handle_playbill_claim_attest(
     return _daemon_call(call, operation_name="cruxible_claim_attest")
 
 
-def handle_playbill_authoring_example(
-    name: contracts.AuthoringExampleName,
-    *,
-    claim_id: str | None = None,
-    capture_digest: str | None = None,
-) -> contracts.AuthoringExampleResult:
-    normalized = cast(contracts.AuthoringExampleName, normalize_authoring_example_name(name))
-    payload = authoring_example(
-        normalized,
-        claim_id=claim_id,
-        capture_digest=capture_digest,
-    )
-    return contracts.AuthoringExampleResult(
-        name=normalized, payload=payload, note=authoring_example_note(normalized)
-    )
-
-
-def handle_playbill_authoring_get(
-    instance_id: str,
-    intent_id: str,
-) -> contracts.AuthoringIntentViewRecord:
-    return _daemon_call(
-        lambda client: client.get_authoring_intent(instance_id, intent_id),
-        operation_name="cruxible_authoring_get",
-    )
-
-
-def handle_playbill_authoring_list(
-    instance_id: str,
-) -> contracts.AuthoringIntentListRecord:
-    return _daemon_call(
-        lambda client: client.list_pending_authoring_intents(instance_id),
-        operation_name="cruxible_authoring_list",
-    )
-
-
-def handle_playbill_authoring_compile(
-    instance_id: str,
-    payload: dict[str, Any],
-    *,
-    intent_id: str | None,
-) -> contracts.AuthoringPreflightResult:
-    request = _AUTHORING_INPUT.validate_python(payload)
-    return _daemon_call(
-        lambda client: client.compile_authoring_input(
-            instance_id,
-            input=request.model_dump(mode="json"),
-            intent_id=intent_id,
-        ),
-        operation_name="cruxible_authoring_compile",
-    )
-
-
-def handle_playbill_authoring_bind(
-    instance_id: str,
-    *,
-    source_path: str,
-    anchor: str,
-    payload: ClaimInput,
-    window_lines: int | None,
-    occurrence: int | None = None,
-) -> contracts.AuthoringPreflightResult:
-    root = mcp_workspace_root()
-    path = resolve_workspace_path(source_path, root=root, kind="file")
-    bound = bind_catalogued_selection_input(
-        payload,
-        workspace=root,
-        path=path,
-        anchor=anchor,
-        window_lines=window_lines,
-        occurrence=occurrence,
-    )
-    return _daemon_call(
-        lambda client: client.compile_authoring(
-            instance_id,
-            payload=bound.model_dump(mode="json"),
-            intent_id=None,
-        ),
-        operation_name="cruxible_authoring_bind",
-    )
-
-
-def handle_playbill_authoring_preflight(
-    instance_id: str,
-    intent_id: str,
-) -> contracts.AuthoringPreflightResult:
-    return _daemon_call(
-        lambda client: client.preflight_authoring_intent(instance_id, intent_id),
-        operation_name="cruxible_authoring_preflight",
-    )
-
-
-def handle_playbill_authoring_submit(
-    instance_id: str,
-    *,
-    payload: dict[str, Any] | None = None,
-    intent_id: str | None = None,
-    accept: AuthoringAccept = "if_allowed",
-) -> contracts.AuthoringSubmitResultRecord:
-    """Submit a payload directly, a staged intent, or a payload onto a staged intent."""
-
-    if payload is None:
-        if intent_id is None:
-            raise ConfigError("cruxible_authoring_submit takes a payload, an intent_id, or both")
-        staged = intent_id
-        return _daemon_call(
-            lambda client: client.submit_authoring_intent(instance_id, staged, accept=accept),
-            operation_name="cruxible_authoring_submit",
-        )
-    request = _AUTHORING_INPUT.validate_python(payload)
-    return _daemon_call(
-        lambda client: client.submit_authoring_input(
-            instance_id,
-            input=request.model_dump(mode="json"),
-            intent_id=intent_id,
-            accept=accept,
-        ),
-        operation_name="cruxible_authoring_submit",
-    )
-
-
-#: The largest authoring file `cruxible_authoring_submit_file` reads: a kit's
-#: automation template's own cap.
-AUTHORING_FILE_MAX_BYTES = KIT_AUTOMATION_TEMPLATE_MAX_BYTES
-
-
-def handle_playbill_authoring_submit_file(
-    instance_id: str,
-    path: str,
-    *,
-    accept: AuthoringAccept = "if_allowed",
-) -> contracts.AuthoringSubmitResultRecord:
-    """Submit the authoring input file at ``path`` in the workspace, as `authoring submit FILE`.
-
-    The file (YAML or JSON, one tagless authoring input) is read beneath the
-    workspace root through held descriptors: a normalized relative path, no
-    symbolic link anywhere on it, at most ``AUTHORING_FILE_MAX_BYTES``.
-    """
-
-    import yaml
-
-    name = "cruxible_authoring_submit_file"
-    root = mcp_workspace_root()
-    try:
-        with HeldRoot(root) as held:
-            raw = held.read(path, max_bytes=AUTHORING_FILE_MAX_BYTES + 1)
-    except ContainmentError as exc:
-        raise DataValidationError(f"{name}: {exc}") from exc
-    except OSError as exc:
-        raise DataValidationError(
-            f"{name}: {path} is not a readable regular file in the workspace {root}: "
-            f"{exc.strerror or exc}"
-        ) from exc
-    if len(raw) > AUTHORING_FILE_MAX_BYTES:
-        raise DataValidationError(f"{name}: {path} is larger than {AUTHORING_FILE_MAX_BYTES} bytes")
-    try:
-        document = yaml.safe_load(raw.decode("utf-8"))
-    except (UnicodeDecodeError, yaml.YAMLError) as exc:
-        raise DataValidationError(f"{name}: {path} is not UTF-8 YAML or JSON: {exc}") from exc
-    if not isinstance(document, dict):
-        raise DataValidationError(f"{name}: {path} must contain one mapping")
-    try:
-        _AUTHORING_INPUT.validate_python(document)
-    except ValidationError as exc:
-        raise DataValidationError(
-            f"{name}: {path} is not an authoring input (`cruxible_authoring_example` shows "
-            "each shape)",
-            errors=validation_lines(exc),
-        ) from exc
-    return handle_playbill_authoring_submit(instance_id, payload=document, accept=accept)
-
-
 def handle_console(
     instance_id: str, *, stop: bool = False, no_open: bool = False
 ) -> McpConsoleResult:
@@ -1619,16 +1364,6 @@ def handle_init(
         require_independent_approval=require_independent_approval,
         target=target,
         call=call,
-    )
-
-
-def handle_playbill_authoring_status(
-    instance_id: str,
-    intent_id: str,
-) -> contracts.CandidateStatusRecord:
-    return _daemon_call(
-        lambda client: client.authoring_intent_status(instance_id, intent_id),
-        operation_name="cruxible_authoring_status",
     )
 
 

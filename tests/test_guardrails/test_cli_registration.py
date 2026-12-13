@@ -117,7 +117,8 @@ def test_every_command_registered_on_a_group_is_in_the_lazy_cli_map() -> None:
     # `skills` (the bundled agent skills) adds one; `hook` (the session-start
     # attention hook) adds one; `secret` (local Provider secret custody) adds one;
     # `source` (governed source registry) adds one.
-    assert len(groups) == 35, f"expected 35 Cruxible/host groups, found {len(groups)}"
+    # 0.8.0 W2A retired `authoring` and `capture-contract` groups (-2).
+    assert len(groups) == 33, f"expected 33 Cruxible/host groups, found {len(groups)}"
 
     problems: list[str] = []
     for group, origin in groups:
@@ -161,8 +162,10 @@ def test_every_command_defined_in_the_commands_package_is_reachable() -> None:
     # session-start|install` add two; `secret set|list|remove` add three;
     # `source ingest|add|remove|list|show|export|plan|apply` add eight while
     # `files add|remove` leave (+6 net); `repin` adds one; `line list` adds one.
-    assert len(leaf_claims) == 137, (
-        f"expected 137 Cruxible/host leaf commands, found {len(leaf_claims)}"
+    # 0.8.0 W2A retired the 8 `authoring *` commands, `capture-contract propose`,
+    # and `claim-type propose` (-10).
+    assert len(leaf_claims) == 127, (
+        f"expected 127 Cruxible/host leaf commands, found {len(leaf_claims)}"
     )
 
     reachable = set(leaf_claims)

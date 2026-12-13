@@ -1832,9 +1832,9 @@ def test_next_names_a_line_that_settles_what_was_refused_before(tmp_path: Path) 
     assert row.related_identities == (f"ProcedureRun:{second.run_id}",)
     assert row.detail["settled_items_matching_refusals"] == 1
     assert row.detail["settled_runs"] == 1
-    assert row.repair.operation == "cruxible.authoring.submit"
-    assert row.repair.command.startswith("cruxible authoring submit - <<< ")
-    assert row.repair.arguments["payload"]["max_authority"] == "propose"
+    assert row.repair.operation == "cruxible.write"
+    assert row.repair.command.startswith("cruxible write --because '<TEXT>' - <<< ")
+    assert row.repair.arguments["definitions"][0]["max_authority"] == "propose"
 
 
 def test_the_line_row_reads_a_maintained_count_not_the_runs(
@@ -1901,7 +1901,7 @@ def submit_line_repair(instance: Any, row: Any) -> Any:
     from cruxible_core.proposals.proposals import AuthenticatedActor
     from cruxible_core.service.authoring.landing import service_land_authoring_submit
 
-    payload = TypeAdapter(AuthoringInput).validate_python(row.repair.arguments["payload"])
+    payload = TypeAdapter(AuthoringInput).validate_python(row.repair.arguments["definitions"][0])
     coordinator = AuthoringIntentCoordinator.for_instance(instance)
     actor = AuthenticatedActor(actor_id="owner")
     submitted = coordinator.submit_input(

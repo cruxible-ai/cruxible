@@ -317,9 +317,6 @@ DECLARED_HAND_EDIT_CHANGES: Mapping[str, str] = {
 #: Each next repair operation's CLI verb path (``cruxible <path>``): what the
 #: daemon renders a CLI command from, and what a withheld repair is named by.
 REPAIR_COMMAND_PATHS: Mapping[str, str] = {
-    "cruxible.authoring.example": "authoring example",
-    "cruxible.authoring.submit": "authoring submit",
-    "cruxible.authoring.bind": "authoring bind",
     "cruxible.claim.retire": "retire",
     "cruxible.rebind": "rebind",
     "cruxible.get": "get",
@@ -359,23 +356,23 @@ RUNNABLE_REFUSAL_REPAIRS: Mapping[str, RepairOperation] = {
     "vocabulary_file_behind": RepairOperation(operation="cruxible.vocabulary.export"),
     "vocabulary_file_baseline_invalid": RepairOperation(operation="cruxible.vocabulary.export"),
     "line_mandate_required": RepairOperation(
-        operation="cruxible.authoring.example",
+        operation="cruxible.write",
         arguments={"example": "procedure-mandate"},
     ),
     # Subjects of the kind exist, but no SubjectKind says how a new one is named,
     # so none can be created (identity D1): author one.
     "subject_kind_undeclared": RepairOperation(
-        operation="cruxible.authoring.example",
+        operation="cruxible.write",
         arguments={"example": "subject-kind"},
     ),
     # An expiring mandate must be renewed in place or retired before it lapses.
     "mandate_expiring": RepairOperation(
-        operation="cruxible.authoring.example",
+        operation="cruxible.write",
         arguments={"example": "procedure-mandate"},
     ),
     # Demoting a Line, or repointing it at a fixed Procedure, is a Line successor.
     "line_settled_prior_refusals": RepairOperation(
-        operation="cruxible.authoring.example",
+        operation="cruxible.write",
         arguments={"example": "line"},
     ),
     # Nothing renders a block, so no sync converges one; what `block sync --all`
@@ -420,7 +417,7 @@ RUNNABLE_REFUSAL_REPAIRS: Mapping[str, RepairOperation] = {
     # deny a declared Source input; a Line successor with its acquisition
     # override is the repair, so the runnable command is the Line example.
     "source_acquisition_refused": RepairOperation(
-        operation="cruxible.authoring.example",
+        operation="cruxible.write",
         arguments={"example": "line"},
     ),
     # Measurement doors. A declaration, run, or subject that does not fit is

@@ -314,15 +314,6 @@ def test_a_composed_repair_keeps_every_control_it_carries() -> None:
     assert render_repair(plain, surface="cli") == "cruxible block repin status tiers"
 
 
-def test_the_sdk_preflight_repair_runs_preflight() -> None:
-    """Review round 2, finding 5: prepare() re-runs preflight; status() only reads it."""
-
-    preflight = RepairOperation(
-        operation="cruxible.authoring.preflight", arguments={"intent_id": "AIT-1"}
-    )
-    assert render_repair(preflight, surface="sdk") == 'cx.resume_intent("AIT-1").prepare()'
-
-
 def test_next_rows_built_by_the_previous_derivation_are_rebuilt() -> None:
     """Review round 2, finding 4: the rows' commands changed, so the stored state rebuilds.
 

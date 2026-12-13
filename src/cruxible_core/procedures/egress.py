@@ -942,7 +942,7 @@ class TerminalAuthorityRefusal(TerminalEgressError):
 
 
 PROCEDURE_MANDATE_REPAIR = RepairOperation(
-    operation="cruxible.authoring.example",
+    operation="cruxible.write",
     arguments={"example": "procedure-mandate"},
 )
 PROCEDURE_ADMISSION_REPAIR = HandEditRepair(

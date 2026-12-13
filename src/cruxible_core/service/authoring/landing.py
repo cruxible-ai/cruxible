@@ -58,14 +58,11 @@ def service_land_authoring_submit(
     elif status.state == "preflight_refused":
         # Preflight already re-checked the intent at the head, so a rerun
         # changes nothing: the diagnostics name payload faults to revise.
-        resubmit = RepairOperation(
-            operation="cruxible.authoring.submit",
-            arguments={"intent_id": submitted.intent.intent_id},
-        )
+        resubmit = RepairOperation(operation="cruxible.write")
         outcome = AuthoringRefused(
             message=(
                 "refused: the payload failed preflight and nothing was proposed; revise it "
-                "as the diagnostics say and submit it again to this intent"
+                "as the diagnostics say and submit it again"
             ),
             next=render_repair(resubmit, surface="cli"),
             next_repair=resubmit,
@@ -75,9 +72,13 @@ def service_land_authoring_submit(
             proposal_id,
             reason="not_ready_to_activate",
             message=f"not activated: the candidate is {status.state}, not ready_to_activate",
-            repair=RepairOperation(
-                operation="cruxible.authoring.preflight",
-                arguments={"intent_id": submitted.intent.intent_id},
+            repair=(
+                RepairOperation(
+                    operation="cruxible.proposal.review",
+                    arguments={"proposal_id": proposal_id},
+                )
+                if proposal_id is not None
+                else RepairOperation(operation="cruxible.write")
             ),
         )
     elif accept == "never":

@@ -132,21 +132,6 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "cruxible_principal_propose": (
         "Use when you need a governed principal registration, rotation, revocation, or recovery."
     ),
-    "cruxible_capture_contract_propose": (
-        "Use to define captured evidence: input names a contract and its shape "
-        "(http_response, procedure_output, foreign_span or database_snapshot). "
-        "Grade, replay, retention, erasure and byte budget have defaults. "
-        "Edits keep omitted fields; incompatible changes need a new name. "
-        "Lands when policy and your tier allow; accept=never proposes only."
-    ),
-    "cruxible_claim_type_propose": (
-        "Use when you need a governed ClaimType before any Claim can state that predicate; "
-        "pass a ClaimTypeInputRecord: a new one states its subject kinds, object and "
-        "cardinality, and every other field "
-        "has a default (`cruxible claim-type propose --template --expanded`); an edit states "
-        "only what changes; inverse makes it record absence (a none). Lands when policy and "
-        "your tier allow; accept=never proposes only."
-    ),
     "cruxible_claim_type_migrate": (
         "Use when a ClaimType and all of its dependent Claim dispositions must change atomically."
     ),
@@ -154,35 +139,8 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "Use when you examined a Claim and want to sign support, contradict, or unsure on it, "
         "optionally citing your own words (because) or one write evidence option (evidence)."
     ),
-    "cruxible_authoring_example": (
-        "Use when you need a model-constructed Claim, Procedure, Line, acquisition policy, "
-        "mandate, Subject, QueryDefinition, or ApprovalPolicy authoring input template."
-    ),
-    "cruxible_authoring_get": (
-        "Use when you need the current durable content and state of one authoring intent."
-    ),
-    "cruxible_authoring_list": (
-        "Use when you need to find your incomplete authoring work without remembering handles."
-    ),
-    "cruxible_authoring_compile": (
-        "Use when you want to author or revise a Claim or Procedure and learn every "
-        "refusal at once."
-    ),
-    "cruxible_authoring_bind": (
-        "Use when one exact anchor in a configured workspace file is the evidence for a "
-        "Claim you are authoring."
-    ),
-    "cruxible_authoring_preflight": (
-        "Use when you need a complete binding check of an existing authoring intent."
-    ),
     "cruxible_next": (
         "Rank repairs, conflicts and stale evidence with the exact next operation for each."
-    ),
-    "cruxible_authoring_submit": (
-        "Use when an authoring intent has passed preflight and should become one candidate."
-    ),
-    "cruxible_authoring_submit_file": (
-        "Use to submit a workspace authoring file, such as a tailored kit automation template."
     ),
     "cruxible_console": (
         "Use to open the read-only console in the user's browser (no_open=true skips the browser)."
@@ -190,9 +148,6 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "cruxible_init": (
         "Use once in a bare project folder: creates its instance and owner (optionally a reviewer "
         "and independent approval); this session then acts as the owner."
-    ),
-    "cruxible_authoring_status": (
-        "Use when you need exactly what still separates an authored candidate from acceptance."
     ),
     "cruxible_block_repin": (
         "Use to stamp a new projection block or refresh one: name the page (its path or "
@@ -223,9 +178,8 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "a Subject (kind/id): its key Claims go too, its others only with with_claims."
     ),
     "cruxible_write": (
-        "Write Claims and Markdown sections together. docs: append under or replace a section "
-        "(heading lists; [] preamble); cite it as kind=section evidence or by doc id. Docs "
-        "are written after admission."
+        "Write definitions, Claims, and Markdown sections. docs: append/replace heading lists "
+        "([] preamble); cite via kind=section or doc id; written after admission."
     ),
     "cruxible_link": (
         "Use to link an existing section about Subjects (source FILE#Heading, about, "

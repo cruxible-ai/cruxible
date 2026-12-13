@@ -634,8 +634,8 @@ def _sdk_create_repair(kind: str, keys: Sequence[str], named: str) -> str:
     )
     key = f", key={{{parts}}}" if keys else ""
     return (
-        f"Create it in this write: new = batch.create({json.dumps(kind)}{key}), and pass new "
-        f"where this change names {named} (or pass a cx.new_subject(...) draft there)"
+        f"Create it in this transaction: new = tx.put_raw({json.dumps(kind)}{key}), and pass new "
+        f"where this change names {named}"
     )
 
 

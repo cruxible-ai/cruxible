@@ -1,20 +1,13 @@
-"""MCP parity tools own derivation and reuse existing daemon operations."""
+"""MCP parity tools reuse existing daemon operations."""
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any, get_args
 
-import pytest
-
 from cruxible_client import contracts
-from cruxible_client.authoring.bind import AuthoringBindError
-from cruxible_client.authoring.examples import AuthoringExampleName, authoring_example
-from cruxible_client.contracts.authoring.inputs import ClaimInput
+from cruxible_client.authoring.examples import AuthoringExampleName
 from cruxible_core.mcp import handlers
-from cruxible_core.mcp.tool_prompts import tool_description
 from tests.core_support._claim_type_support import claim_type_input_example
-from tests.support.preflight_results import stub_preflight_result
 
 
 def _coordinate() -> contracts.AcceptedCoordinate:
@@ -26,122 +19,8 @@ def _coordinate() -> contracts.AcceptedCoordinate:
     )
 
 
-def test_examples_are_the_model_factories_not_copied_literals() -> None:
-    result = handlers.handle_playbill_authoring_example("claim-flow-a")
-
-    assert result.payload == authoring_example("claim-flow-a")
-    assert result.name == "claim-flow-a"
-
-
-def test_governed_query_example_has_mcp_client_factory_parity() -> None:
-    result = handlers.handle_playbill_authoring_example("query-claims-by-type")
-
-    assert result.payload == authoring_example("query-claims-by-type")
-    assert result.payload.kind == "query_definition"
-    assert result.payload.query_definition.artifact_format == "cruxible-query-definition-v3"
-    assert result.name == "query-claims-by-type"
-
-
 def test_public_example_vocabulary_exactly_matches_authoring_input_examples() -> None:
     assert get_args(contracts.AuthoringExampleName) == get_args(AuthoringExampleName)
-
-
-def test_claim_type_uses_typed_proposal_input_not_a_coordinator_example() -> None:
-    assert "claim-type" not in get_args(contracts.AuthoringExampleName)
-    assert "ClaimType" not in tool_description("cruxible_authoring_example")
-    description = tool_description("cruxible_claim_type_propose")
-    assert "ClaimTypeInputRecord" in description
-    assert "cruxible claim-type propose --template" in description
-
-
-def test_attestation_door_example_hints_have_mcp_client_parity() -> None:
-    claim_id = "CLM-" + "a" * 32
-    capture_digest = "sha256:" + "b" * 64
-    result = handlers.handle_playbill_authoring_example(
-        "claim-cite-supporting-evidence",
-        claim_id=claim_id,
-        capture_digest=capture_digest,
-    )
-    assert result.payload == authoring_example(
-        "claim-cite-supporting-evidence",
-        claim_id=claim_id,
-        capture_digest=capture_digest,
-    )
-    with pytest.raises(ValueError, match="require claim_id and capture_digest"):
-        authoring_example("claim-cite-supporting-evidence")
-    with pytest.raises(ValueError, match="require claim_id and capture_digest"):
-        handlers.handle_playbill_authoring_example(
-            "claim-cite-supporting-evidence",
-            claim_id=claim_id,
-        )
-    with pytest.raises(ValueError, match="require claim_id and capture_digest"):
-        handlers.handle_playbill_authoring_example(
-            "claim-cite-supporting-evidence",
-            capture_digest=capture_digest,
-        )
-    with pytest.raises(ValueError, match="apply only"):
-        handlers.handle_playbill_authoring_example(
-            "claim-flow-a",
-            claim_id=claim_id,
-            capture_digest=capture_digest,
-        )
-
-
-def test_flow_a_bind_reads_workspace_and_sends_only_the_lowered_payload(
-    monkeypatch,  # type: ignore[no-untyped-def]
-    tmp_path: Path,
-) -> None:
-    workspace = tmp_path / "workspace"
-    source = workspace / "corpus/decision.md"
-    source.parent.mkdir(parents=True)
-    source.write_text("before\nThe decision is ready.\nafter\n", encoding="utf-8")
-    payload = ClaimInput.model_validate(authoring_example("claim-flow-a").model_dump(mode="json"))
-    (workspace / ".cruxible").mkdir()
-    # The file catalog names the file; an evidence-only entry is enough to bind.
-    (workspace / ".cruxible" / "files.yaml").write_text(
-        "tag: playbill-source-catalog-v1\ncatalog_kind: portable\nentries:\n"
-        f"  - name: {payload.source.source_id}\n    locator: corpus/decision.md\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("CRUXIBLE_MCP_WORKSPACE_ROOT", str(workspace))
-    captured: dict[str, Any] = {}
-
-    class StubClient:
-        def compile_authoring(
-            self,
-            instance_id: str,
-            *,
-            payload: dict[str, Any],
-            intent_id: str | None,
-        ) -> contracts.AuthoringPreflightResult:
-            captured.update(payload)
-            return stub_preflight_result()
-
-    monkeypatch.setattr(handlers, "_get_client", lambda: StubClient())
-
-    result = handlers.handle_playbill_authoring_bind(
-        "inst_test",
-        source_path="corpus/decision.md",
-        anchor="The decision is ready.",
-        payload=payload,
-        window_lines=None,
-    )
-
-    assert result.verdict == "passed"
-    assert captured["source"]["tag"] == "playbill-working-selection-observation-v1"
-    assert "source_content_digest" in captured["source"]["coordinate"]
-
-    misnamed = payload.model_copy(
-        update={"source": payload.source.model_copy(update={"source_id": "corpus.typo"})}
-    )
-    with pytest.raises(AuthoringBindError, match="workspace source registry names"):
-        handlers.handle_playbill_authoring_bind(
-            "inst_test",
-            source_path="corpus/decision.md",
-            anchor="The decision is ready.",
-            payload=misnamed,
-            window_lines=None,
-        )
 
 
 def test_readmit_and_migration_delegate_to_existing_client_routes(
