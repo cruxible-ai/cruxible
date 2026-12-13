@@ -200,6 +200,17 @@ def test_sql_queries_logical_tables_kind_views_ctes_params_limit_and_at(
     )
     assert [r["subject_id"] for r in lit.rows] == ["d01", "d02", "d03"]
 
+    # COUNT(*) over exposed logical views and MATERIALIZED / recursive CTEs works cleanly
+    assert cx.sql("SELECT COUNT(*) AS n FROM subjects").rows == ({"n": 4},)
+    assert cx.sql("SELECT COUNT(*) AS n FROM claims").rows[0]["n"] >= 4
+    assert cx.sql(
+        "WITH m AS MATERIALIZED (SELECT subject_id FROM subjects) SELECT COUNT(*) AS n FROM m"
+    ).rows == ({"n": 4},)
+    assert cx.sql(
+        "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 4) "
+        "SELECT COUNT(*) AS n FROM r"
+    ).rows == ({"n": 4},)
+
 
 _ADVERSARIAL_SQL = (
     # Writes, DDL, PRAGMA, ATTACH, multi-statement, unsafe functions
@@ -246,10 +257,19 @@ _ADVERSARIAL_SQL = (
     "SELECT * FROM _str_dict",
     "SELECT COUNT(*) FROM _str_dict",
     "SELECT COUNT(*) FROM main._str_dict",
+    "SELECT COUNT(*) FROM '_str_dict'",
     'SELECT COUNT(*) FROM "_str_dict"',
     "SELECT COUNT(*) FROM [_str_dict]",
     "SELECT COUNT(*) FROM `_str_dict`",
     "SELECT COUNT(*) FROM subjects, main._str_dict",
+    "SELECT COUNT(*) FROM 'captures'",
+    "SELECT COUNT(*) FROM 'sqlite_master'",
+    "SELECT COUNT(*) FROM dbstat",
+    "SELECT COUNT(*) FROM json_each('[1,2]')",
+    "SELECT (WITH _str_dict AS MATERIALIZED (SELECT 1) SELECT COUNT(*) FROM _str_dict), "
+    "(SELECT COUNT(*) FROM _str_dict)",
+    "SELECT (WITH _str_dict AS MATERIALIZED (SELECT 1) SELECT 1), "
+    "(SELECT COUNT(*) FROM '_str_dict')",
     "SELECT * FROM generations",
     "SELECT * FROM mvcc_state",
     "SELECT * FROM logical_accumulators",
@@ -406,12 +426,12 @@ def test_sql_mvcc_temp_view_c14_dr37_cte_spoof_bounds_and_timeout() -> None:
         conn.executescript(
             """
             CREATE TABLE mvcc_subjects (
-                identity TEXT, kind TEXT, format_tag TEXT, path TEXT,
+                identity TEXT, format_tag TEXT, path TEXT,
                 artifact_digest TEXT, predecessor_digest TEXT, revision INTEGER,
                 lifecycle TEXT, subject_kind TEXT, subject_id TEXT
             );
             CREATE TABLE mvcc_claims (
-                identity TEXT, kind TEXT, format_tag TEXT, path TEXT,
+                identity TEXT, format_tag TEXT, path TEXT,
                 artifact_digest TEXT, predecessor_digest TEXT, revision INTEGER,
                 lifecycle TEXT, statement_digest TEXT, claim_type_identity TEXT,
                 claim_type_digest TEXT, subject_path TEXT, subject_selector_scheme TEXT,
@@ -423,7 +443,7 @@ def test_sql_mvcc_temp_view_c14_dr37_cte_spoof_bounds_and_timeout() -> None:
                 shell_context_digest TEXT
             );
             CREATE TABLE mvcc_capture_contracts (
-                identity TEXT, kind TEXT, format_tag TEXT, path TEXT,
+                identity TEXT, format_tag TEXT, path TEXT,
                 artifact_digest TEXT, predecessor_digest TEXT, revision INTEGER,
                 lifecycle TEXT, epistemic_grade TEXT, replay_policy_digest TEXT,
                 provenance_rule_digest TEXT, body_access TEXT
@@ -453,11 +473,11 @@ def test_sql_mvcc_temp_view_c14_dr37_cte_spoof_bounds_and_timeout() -> None:
             CREATE TEMP VIEW citation_uses AS SELECT * FROM main.mvcc_citation_uses;
 
             INSERT INTO mvcc_capture_contracts VALUES
-                ('CaptureContract:open.obs', 'CaptureContract', 't', 'p1', 'sha256:open',
+                ('CaptureContract:open.obs', 't', 'p1', 'sha256:open',
                  NULL, 1, 'live', 'observed', 'r', 'p', 'open'),
-                ('CaptureContract:sec.rest', 'CaptureContract', 't', 'p2', 'sha256:rest',
+                ('CaptureContract:sec.rest', 't', 'p2', 'sha256:rest',
                  NULL, 1, 'live', 'observed', 'r', 'p', 'restricted'),
-                ('CaptureContract:open.der', 'CaptureContract', 't', 'p3', 'sha256:der',
+                ('CaptureContract:open.der', 't', 'p3', 'sha256:der',
                  NULL, 1, 'live', 'derived', 'r', 'p', 'open');
             INSERT INTO mvcc_source_references VALUES
                 ('sr1', 'external', 'public.md', 'file', 'v1', 'byte', 0, 10,
@@ -540,12 +560,12 @@ def test_sql_mvcc_temp_view_c14_dr37_cte_spoof_bounds_and_timeout() -> None:
             {"owner_key": "CLM-2", "source_identity": "vault/secret.txt", "redacted": 0},
         )
 
-        # Response byte cap check
+        # Response byte cap check (including envelope accounting)
         with pytest.raises(ReadRefusalError) as size_exc:
             execute_bounded_sql(
                 conn,
                 sql="SELECT 'abcdefghij' AS s FROM citations",
-                max_response_bytes=16,
+                max_response_bytes=64,
             )
         assert size_exc.value.error_code == "cruxible.sql.response_too_large"
 
@@ -647,3 +667,116 @@ def test_mcp_cruxible_sql_tool_works_under_read_only_and_enforces_cte_safety(
     assert structured["rows"] == [{"subject_id": "m01", "value": "secops"}]
     assert structured["redacted_restricted_citations"] is True
     assert bad_is_error is True
+
+
+def test_sql_direct_complete_schema_parity() -> None:
+    """Direct ``complete_schema_sql()`` DB matches MVCC exposed columns and COUNT(*) behavior."""
+    from cruxible_core.indexes.typed_sqlite import complete_schema_sql
+    from cruxible_core.service.discovery.sql_read import (
+        _ALLOWED_DIRECT_COLUMNS,
+        _BASE_LOGICAL_TABLES,
+    )
+
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    try:
+        conn.executescript(complete_schema_sql())
+        # Exposed column allowlists match the actual logical schema with zero drift.
+        for tbl in _BASE_LOGICAL_TABLES:
+            actual_cols = {
+                r[1] for r in conn.execute(f'PRAGMA main.table_info("{tbl}")').fetchall()
+            }
+            assert set(_ALLOWED_DIRECT_COLUMNS[tbl]) == actual_cols, tbl
+
+        cols, rows, trunc = execute_bounded_sql(conn, sql="SELECT * FROM claims")
+        assert set(cols) == set(_ALLOWED_DIRECT_COLUMNS["claims"])
+        assert rows == ()
+        assert trunc is False
+
+        for tbl in (*_BASE_LOGICAL_TABLES, "citations"):
+            c_cols, c_rows, _t = execute_bounded_sql(conn, sql=f"SELECT COUNT(*) AS n FROM {tbl}")
+            assert c_cols == ("n",)
+            assert c_rows == ({"n": 0},)
+
+        _m_cols, m_rows, _m_t = execute_bounded_sql(
+            conn,
+            sql="WITH m AS MATERIALIZED (SELECT 1 AS x) SELECT COUNT(*) AS n FROM m",
+        )
+        assert m_rows == ({"n": 1},)
+
+        for forbidden in (
+            "SELECT * FROM main.claims",
+            "SELECT COUNT(*) FROM captures",
+            "SELECT COUNT(*) FROM 'captures'",
+            "SELECT COUNT(*) FROM dbstat",
+            "SELECT COUNT(*) FROM json_each('[1,2]')",
+            "SELECT COUNT(*) FROM pragma_table_info('claims')",
+        ):
+            with pytest.raises(ReadRefusalError) as exc_info:
+                execute_bounded_sql(conn, sql=forbidden)
+            assert exc_info.value.error_code == "cruxible.sql.disallowed", forbidden
+    finally:
+        conn.close()
+
+
+def test_sql_response_budget_streams_clamps_values_and_accounts_for_full_envelope(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    """Streaming aborts before later rows run, SQLite value sizes are clamped, and total
+    serialized ``SqlReadResponse`` bytes stay <= ``SQL_MAX_RESPONSE_BYTES``."""
+    from cruxible_client.contracts.sql_read import SQL_MAX_RESPONSE_BYTES
+
+    # 1. Deterministic streaming proof: row 21 raises `malformed JSON` if materialized,
+    #    but streaming aborts at row <= 6 on `response_too_large` before row 21 executes.
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    try:
+        with pytest.raises(ReadRefusalError) as stream_exc:
+            execute_bounded_sql(
+                conn,
+                sql=(
+                    "WITH RECURSIVE r(x) AS ("
+                    "  SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 500"
+                    ") "
+                    "SELECT CASE WHEN x > 20 THEN json('bad') "
+                    "ELSE ? END AS s FROM r"
+                ),
+                params=("a" * 200,),
+                limit=500,
+                max_response_bytes=1024,
+            )
+        assert stream_exc.value.error_code == "cruxible.sql.response_too_large"
+
+        # 2. Value size clamping via SQLITE_LIMIT_LENGTH refuses oversized values inside SQLite.
+        with pytest.raises(ReadRefusalError) as clamp_exc:
+            execute_bounded_sql(
+                conn,
+                sql=(
+                    "SELECT replace(replace('aaaaaaaaaa', 'a', 'bbbbbbbbbb'), "
+                    "'b', 'ccccccccccccc') AS big"
+                ),
+                max_response_bytes=1024,
+            )
+        assert clamp_exc.value.error_code == "cruxible.sql.response_too_large"
+    finally:
+        conn.close()
+
+    # 3. End-to-end envelope accounting: a single row whose payload + full SqlReadResponse
+    #    shell crosses SQL_MAX_RESPONSE_BYTES is refused, while one fitting underneath succeeds
+    #    with total serialized response bytes strictly <= SQL_MAX_RESPONSE_BYTES.
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+
+    # Construct a string near SQL_MAX_RESPONSE_BYTES inside SQLite via replace()
+    # (parameters are capped at 64 KiB by SqlReadRequest).
+    with pytest.raises(ReadRefusalError) as over_exc:
+        cx.sql(
+            "SELECT substr(replace(?, 'a', ?), 1, ?) AS x",
+            ("a" * 2048, "b" * 1024, SQL_MAX_RESPONSE_BYTES - 10),
+        )
+    assert over_exc.value.error_code == "cruxible.sql.response_too_large"
+
+    ok_res = cx.sql(
+        "SELECT substr(replace(?, 'a', ?), 1, ?) AS x",
+        ("a" * 2048, "b" * 1024, SQL_MAX_RESPONSE_BYTES - 4096),
+    )
+    assert ok_res.row_count == 1
+    assert len(ok_res.model_dump_json().encode("utf-8")) <= SQL_MAX_RESPONSE_BYTES

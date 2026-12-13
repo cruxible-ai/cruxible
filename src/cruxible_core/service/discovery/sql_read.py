@@ -61,7 +61,6 @@ _NONCE_SENTINEL = "__cx_sql_"
 _COMMON_COLS = frozenset(
     {
         "identity",
-        "kind",
         "format_tag",
         "path",
         "artifact_digest",
@@ -323,6 +322,45 @@ _CREATE_VIEW_PREFIX_RE = re.compile(
     r"(?:\"[^\"]+\"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)\s+AS\s+",
     re.IGNORECASE,
 )
+_MVCC_MAIN_TABLE_RE = re.compile(r"\bFROM\s+main\._mvcc_\w+\s+AS\s+t\b", re.IGNORECASE)
+_MVCC_DICT_ALIAS_RE = re.compile(r"\bLEFT\s+JOIN\s+main\._str_dict\s+AS\s+(_d\d+)\b", re.IGNORECASE)
+_TABLE_ANCHOR_COLS: Mapping[str, str] = {
+    "claims": "identity",
+    "subjects": "identity",
+    "claim_types": "identity",
+    "subject_kinds": "identity",
+    "pins": "source_identity",
+    "sources": "identity",
+    "capture_contracts": "identity",
+    "citation_uses": "owner_kind",
+    "captures": "capture_digest",
+    "source_references": "source_ref_key",
+}
+
+
+def _harden_select_for_authorizer(select_sql: str, *, anchor_col: str) -> str:
+    """Reference one non-rowid column on each backing source inside the trusted view.
+
+    SQLite invokes ``SQLITE_READ(table, "", dbname, outer_view)`` when a flattened
+    ``FROM`` table has zero non-rowid columns authorized during expression resolution
+    (such as ``SELECT COUNT(*)`` or an unused ``LEFT JOIN main._str_dict`` arm).
+    Adding ``typeof(col) IS NOT NULL`` (which is true for every SQLite value including
+    ``NULL`` and never constant-folds away) forces every backing table and dictionary
+    alias to authorize inside our nonce view context, eliminating any need for
+    lexical ``_str_dict`` exceptions while preserving covering-index pushdown.
+    """
+    if _MVCC_MAIN_TABLE_RE.search(select_sql) and re.search(r"\bWHERE\b", select_sql, re.I):
+        clauses = [f'typeof(t."{anchor_col}") IS NOT NULL']
+        for alias in _MVCC_DICT_ALIAS_RE.findall(select_sql):
+            clauses.append(f"typeof({alias}.val) IS NOT NULL")
+        return f"{select_sql} AND " + " AND ".join(clauses)
+    return f'SELECT * FROM ({select_sql}) WHERE typeof("{anchor_col}") IS NOT NULL'
+
+
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> tuple[str, ...]:
+    """Return column names declared on ``main."table_name"`` in schema order."""
+    rows = conn.execute(f'PRAGMA main.table_info("{table_name}")').fetchall()
+    return tuple(str(row[1]) for row in rows)
 
 
 def _extract_sql_identifiers(sql: str) -> frozenset[str]:
@@ -423,11 +461,13 @@ def _temp_view_select_map(
 
 
 def _inline_source(select_map: Mapping[str, str], name: str) -> str:
-    """Return ``(SELECT ...)`` for an MVCC TEMP VIEW or ``main."name"`` for a plain table."""
+    """Return a hardened ``(SELECT ...)`` subquery for an MVCC view or plain main table."""
+    anchor_col = _TABLE_ANCHOR_COLS[name]
     select_sql = select_map.get(name)
     if select_sql is not None:
-        return f"({select_sql})"
-    return f'main."{name}"'
+        hardened = _harden_select_for_authorizer(select_sql, anchor_col=anchor_col)
+        return f"({hardened})"
+    return f'(SELECT * FROM main."{name}" WHERE typeof("{anchor_col}") IS NOT NULL)'
 
 
 def _build_citations_select_sql(
@@ -646,6 +686,7 @@ def execute_bounded_sql(
     timeout_ms: int = 2000,
     can_read_restricted: bool = False,
     max_response_bytes: int = SQL_MAX_RESPONSE_BYTES,
+    envelope_overhead_bytes: int = 0,
 ) -> tuple[tuple[str, ...], tuple[dict[str, Any], ...], bool]:
     """Execute one CTE-safe, authorizer-confined read-only SQL query."""
     statement = _normalize_single_sql(sql)
@@ -657,7 +698,6 @@ def execute_bounded_sql(
             repair_line="Use only public logical view names without internal prefixes.",
         )
 
-    user_refs_str_dict = "_str_dict" in tokens
     # If conn is a pooled MVCCReadConnection, ensure its WAL snapshot is pinned
     # (or downgraded to temporal views) before inspecting temp views or reading.
     ensure_pinned = getattr(conn, "_ensure_snapshot_pinned", None)
@@ -675,6 +715,7 @@ def execute_bounded_sql(
     created_nonce_views: list[str] = []  # nonce-prefixed backing temp views
     allowed_public_cols: dict[str, frozenset[str]] = {}
     trusted_nonce_views: set[str] = set()
+    prev_length_limit: int | None = None
 
     timed_out = threading.Event()
     timer: threading.Timer | None = None
@@ -692,7 +733,8 @@ def execute_bounded_sql(
 
         # 2. Wrap ONLY referenced base logical views behind per-query 128-bit nonce TEMP VIEWs.
         #    When a view exists as an MVCC TEMP VIEW, preserve its exact SELECT definition
-        #    so MVCC generation visibility and indexed seeks are preserved 100%.
+        #    (hardened with non-rowid column references) so MVCC generation visibility and
+        #    indexed seeks are preserved 100% with zero authorizer bypass exceptions.
         for base_name in _BASE_LOGICAL_TABLES:
             if base_name not in tokens:
                 continue
@@ -701,20 +743,38 @@ def execute_bounded_sql(
                 continue
             nonce_name = f"{nonce_prefix}{base_name}"
             if orig_select is not None:
-                raw_conn.execute(f'CREATE TEMP VIEW "{nonce_name}" AS {orig_select}')
+                hardened_select = _harden_select_for_authorizer(
+                    orig_select, anchor_col=_TABLE_ANCHOR_COLS[base_name]
+                )
+                raw_conn.execute(f'CREATE TEMP VIEW "{nonce_name}" AS {hardened_select}')
                 created_nonce_views.append(nonce_name)
                 raw_conn.execute(f'DROP VIEW temp."{base_name}"')
                 restored_mvcc_views.append((base_name, orig_select))
+                allowed_cols = _ALLOWED_DIRECT_COLUMNS[base_name]
             else:
-                cols_sql = ", ".join(f'"{c}"' for c in sorted(_ALLOWED_DIRECT_COLUMNS[base_name]))
+                actual_cols = _table_columns(raw_conn, base_name)
+                exposed_cols = tuple(
+                    c for c in actual_cols if c in _ALLOWED_DIRECT_COLUMNS[base_name]
+                )
+                if not exposed_cols:
+                    continue
+                cols_sql = ", ".join(f'"{c}"' for c in exposed_cols)
+                anchor_col = (
+                    _TABLE_ANCHOR_COLS[base_name]
+                    if _TABLE_ANCHOR_COLS[base_name] in exposed_cols
+                    else exposed_cols[0]
+                )
                 raw_conn.execute(
-                    f'CREATE TEMP VIEW "{nonce_name}" AS SELECT {cols_sql} FROM main."{base_name}"'
+                    f'CREATE TEMP VIEW "{nonce_name}" AS '
+                    f'SELECT {cols_sql} FROM main."{base_name}" '
+                    f'WHERE typeof("{anchor_col}") IS NOT NULL'
                 )
                 created_nonce_views.append(nonce_name)
                 created_public_views.append(base_name)
+                allowed_cols = frozenset(exposed_cols)
             raw_conn.execute(f'CREATE TEMP VIEW "{base_name}" AS SELECT * FROM temp."{nonce_name}"')
             trusted_nonce_views.add(nonce_name)
-            allowed_public_cols[base_name] = _ALLOWED_DIRECT_COLUMNS[base_name]
+            allowed_public_cols[base_name] = allowed_cols
 
         # 3. Citations view (C14 & D-R37 d6 fail-closed redaction) behind its own nonce view.
         if "citations" in tokens:
@@ -752,6 +812,24 @@ def execute_bounded_sql(
         ):
             conn._dirty_temp = True  # noqa: SLF001
 
+        # Snapshot every existing table/view across main and temp plus registered
+        # virtual-table modules (e.g. json_each, dbstat) so unqualified
+        # ``SQLITE_READ(name, "", None, None)`` probes for MATERIALIZED/recursive CTEs
+        # can NEVER resolve to any real database object or eponymous virtual table.
+        db_object_names: set[str] = {
+            str(row[0]).lower()
+            for row in raw_conn.execute(
+                "SELECT name FROM sqlite_master UNION ALL SELECT name FROM sqlite_temp_master"
+            ).fetchall()
+        }
+        try:
+            db_object_names.update(
+                str(row[0]).lower() for row in raw_conn.execute("PRAGMA module_list").fetchall()
+            )
+        except sqlite3.Error:
+            pass
+        all_db_objects = frozenset(db_object_names)
+
         denied = False
 
         def _deny() -> int:
@@ -785,15 +863,21 @@ def execute_bounded_sql(
                     if dbname == "temp" and v == expected_wrapper:
                         return sqlite3.SQLITE_OK
                     return _deny()
-                # 3. SQLite's omit-noop-join optimizer emits SQLITE_READ("_str_dict", "",
-                #    "main", view_name) (with view_name=None for top-level/merged queries
-                #    or view_name=<cte> for MATERIALIZED CTEs) when flattening an MVCC
-                #    TEMP VIEW's unused LEFT JOIN main._str_dict arm. Allow that
-                #    empty-column probe ONLY when user SQL never names _str_dict.
-                if t == "_str_dict" and c == "" and dbname == "main" and not user_refs_str_dict:
-                    return sqlite3.SQLITE_OK
-                # 4. Any user query, subquery, or CTE (of any name!) reading an exposed
-                #    public logical view in schema "temp" on allowlisted columns only.
+                # 3. Unqualified empty-column probe for ephemeral CTEs (e.g.
+                #    ``WITH c AS MATERIALIZED (...) SELECT COUNT(*) FROM c`` or
+                #    ``WITH RECURSIVE r(...) AS (...) SELECT COUNT(*) FROM r``).
+                #    SQLite passes dbname=None for both CTEs and unqualified COUNT(*)
+                #    on real tables / eponymous virtual tables, so allow ONLY names
+                #    that cannot resolve to any unexposed object, module, or system table.
+                if dbname is None and c == "":
+                    if t in allowed_public_cols or (
+                        t not in all_db_objects
+                        and not t.startswith(("sqlite_", "pragma_", _NONCE_SENTINEL))
+                    ):
+                        return sqlite3.SQLITE_OK
+                    return _deny()
+                # 4. Any user query, subquery, or CTE reading an exposed public logical
+                #    view in schema "temp" on allowlisted columns only.
                 if dbname == "temp":
                     allowed_cols = allowed_public_cols.get(t)
                     if allowed_cols is not None and (c == "" or c in allowed_cols):
@@ -801,11 +885,21 @@ def execute_bounded_sql(
                 return _deny()
             return _deny()
 
+        # Clamp SQLite per-value byte length before execution so expressions like
+        # replace()/group_concat() cannot allocate multi-megabyte values in RAM.
+        if hasattr(raw_conn, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH"):
+            limit_id = sqlite3.SQLITE_LIMIT_LENGTH
+            current_limit = raw_conn.setlimit(limit_id, -1)
+            clamped = max(1, min(current_limit, max_response_bytes))
+            if clamped < current_limit:
+                prev_length_limit = raw_conn.setlimit(limit_id, clamped)
+
         timer = threading.Timer(timeout_ms / 1000.0, _interrupt)
         timer.daemon = True
         raw_conn.set_authorizer(_authorizer)
         timer.start()
 
+        cursor: sqlite3.Cursor | None = None
         try:
             cursor = raw_conn.execute(statement, tuple(params))
             if cursor.description is None:
@@ -815,9 +909,77 @@ def execute_bounded_sql(
                     repair_line="Use a single SELECT (or WITH ... SELECT) statement.",
                 )
             columns = _disambiguate_columns([desc[0] for desc in cursor.description])
-            raw_rows = cursor.fetchmany(limit + 1)
+            cols_bytes = len(
+                json.dumps(list(columns), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            )
+            if envelope_overhead_bytes > 0:
+                # envelope_overhead_bytes already includes empty "columns":[] (2 bytes)
+                total_bytes = envelope_overhead_bytes + (cols_bytes - 2)
+            else:
+                total_bytes = len(
+                    json.dumps(
+                        {
+                            "columns": list(columns),
+                            "rows": [],
+                            "row_count": limit,
+                            "truncated": True,
+                        },
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                )
+            if total_bytes > max_response_bytes:
+                raise ReadRefusalError(
+                    "cruxible.sql.response_too_large",
+                    f"SQL result exceeded maximum response size of {max_response_bytes} bytes.",
+                    repair_line="Select fewer columns, filter rows, or pass a smaller limit.",
+                )
+            result_rows: list[dict[str, Any]] = []
+            truncated = False
+            while len(result_rows) < limit:
+                raw_row = cursor.fetchone()
+                if raw_row is None:
+                    break
+                row_dict: dict[str, Any] = {}
+                for col, val in zip(columns, raw_row, strict=True):
+                    if isinstance(val, (bytes, bytearray, memoryview)):
+                        raise ReadRefusalError(
+                            "cruxible.sql.disallowed",
+                            "Binary BLOB values cannot be returned from read-only SQL.",
+                            repair_line=(
+                                "Select text, integer, real, or null columns (or wrap in hex())."
+                            ),
+                        )
+                    row_dict[col] = val
+                row_bytes = len(
+                    json.dumps(row_dict, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                )
+                sep_bytes = 1 if result_rows else 0
+                if total_bytes + sep_bytes + row_bytes > max_response_bytes:
+                    raise ReadRefusalError(
+                        "cruxible.sql.response_too_large",
+                        f"SQL result exceeded maximum response size of {max_response_bytes} bytes.",
+                        repair_line="Select fewer columns, filter rows, or pass a smaller limit.",
+                    )
+                total_bytes += sep_bytes + row_bytes
+                result_rows.append(row_dict)
+            else:
+                truncated = cursor.fetchone() is not None
         except ReadRefusalError:
             raise
+        except sqlite3.DataError as exc:
+            msg = str(exc)
+            if "too big" in msg.lower():
+                raise ReadRefusalError(
+                    "cruxible.sql.response_too_large",
+                    f"SQL value exceeded maximum response size of {max_response_bytes} bytes.",
+                    repair_line="Select fewer columns, shorter substrings, or a smaller limit.",
+                ) from exc
+            raise ReadRefusalError(
+                "cruxible.sql.invalid",
+                f"SQL query failed: {msg}",
+                repair_line="Fix the SQL syntax, table/column names, or bound parameters.",
+            ) from exc
         except sqlite3.OperationalError as exc:
             msg = str(exc)
             if timed_out.is_set() or "interrupted" in msg.lower():
@@ -826,6 +988,12 @@ def execute_bounded_sql(
                     f"SQL query exceeded timeout of {timeout_ms} ms.",
                     http_status=408,
                     repair_line="Add a WHERE filter, reduce joins, or lower limit.",
+                ) from exc
+            if "too big" in msg.lower():
+                raise ReadRefusalError(
+                    "cruxible.sql.response_too_large",
+                    f"SQL value exceeded maximum response size of {max_response_bytes} bytes.",
+                    repair_line="Select fewer columns, shorter substrings, or a smaller limit.",
                 ) from exc
             if denied or "not authorized" in msg.lower() or "prohibited" in msg.lower():
                 raise ReadRefusalError(
@@ -855,38 +1023,24 @@ def execute_bounded_sql(
                 f"SQL query rejected: {msg}",
                 repair_line="Pass one valid SELECT statement and scalar positional params.",
             ) from exc
+        finally:
+            if cursor is not None:
+                cursor.close()
 
-        truncated = len(raw_rows) > limit
-        kept = raw_rows[:limit]
-        result_rows: list[dict[str, Any]] = []
-        total_bytes = 2
-        for raw_row in kept:
-            row_dict: dict[str, Any] = {}
-            for col, val in zip(columns, raw_row, strict=True):
-                if isinstance(val, (bytes, bytearray, memoryview)):
-                    raise ReadRefusalError(
-                        "cruxible.sql.disallowed",
-                        "Binary BLOB values cannot be returned from read-only SQL.",
-                        repair_line=(
-                            "Select text, integer, real, or null columns (or wrap in hex())."
-                        ),
-                    )
-                row_dict[col] = val
-            total_bytes += len(
-                json.dumps(row_dict, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            )
-            if total_bytes > max_response_bytes:
-                raise ReadRefusalError(
-                    "cruxible.sql.response_too_large",
-                    f"SQL result exceeded maximum response size of {max_response_bytes} bytes.",
-                    repair_line="Select fewer columns, filter rows, or pass a smaller limit.",
-                )
-            result_rows.append(row_dict)
         return columns, tuple(result_rows), truncated
     finally:
         if timer is not None:
             timer.cancel()
         raw_conn.set_authorizer(None)
+        if (
+            prev_length_limit is not None
+            and hasattr(raw_conn, "setlimit")
+            and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH")
+        ):
+            try:
+                raw_conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, prev_length_limit)
+            except sqlite3.Error:
+                pass
         cleanup_failed = False
         # Drop temporary public views we created purely for this query.
         for view_name in reversed(created_public_views):
@@ -919,6 +1073,24 @@ def service_playbill_sql(
 ) -> SqlReadResponse:
     """Run one bounded, CTE-safe read-only SQL query at an accepted coordinate."""
     coordinate = resolve_read_coordinate(instance, at=request.at)
+    public_coord = AcceptedCoordinate(
+        git_oid=coordinate.git_oid,
+        semantic_root=coordinate.semantic_root,
+        generation_root=coordinate.generation_root,
+        compiler_digest=coordinate.compiler.rule_digest,
+    )
+    shell_bytes = len(
+        SqlReadResponse(
+            coordinate=public_coord,
+            columns=(),
+            rows=(),
+            row_count=request.limit,
+            truncated=True,
+            redacted_restricted_citations=not can_read_restricted,
+        )
+        .model_dump_json()
+        .encode("utf-8")
+    )
 
     def _run_sql() -> tuple[tuple[str, ...], tuple[dict[str, Any], ...], bool]:
         with instance.bind_accepted_projection(coordinate) as projection:
@@ -929,6 +1101,7 @@ def service_playbill_sql(
                 limit=request.limit,
                 timeout_ms=request.timeout_ms,
                 can_read_restricted=can_read_restricted,
+                envelope_overhead_bytes=shell_bytes,
             )
 
     (columns, rows, truncated), notices = run_with_direct_ledger_fallback(
@@ -937,13 +1110,8 @@ def service_playbill_sql(
         scope_factory=scope_for_sql,
         operation=_run_sql,
     )
-    return SqlReadResponse(
-        coordinate=AcceptedCoordinate(
-            git_oid=coordinate.git_oid,
-            semantic_root=coordinate.semantic_root,
-            generation_root=coordinate.generation_root,
-            compiler_digest=coordinate.compiler.rule_digest,
-        ),
+    response = SqlReadResponse(
+        coordinate=public_coord,
         columns=columns,
         rows=rows,
         row_count=len(rows),
@@ -951,6 +1119,13 @@ def service_playbill_sql(
         redacted_restricted_citations=not can_read_restricted,
         notices=notices,
     )
+    if len(response.model_dump_json().encode("utf-8")) > SQL_MAX_RESPONSE_BYTES:
+        raise ReadRefusalError(
+            "cruxible.sql.response_too_large",
+            f"SQL result exceeded maximum response size of {SQL_MAX_RESPONSE_BYTES} bytes.",
+            repair_line="Select fewer columns, filter rows, or pass a smaller limit.",
+        )
+    return response
 
 
 __all__ = ["execute_bounded_sql", "service_playbill_sql"]
