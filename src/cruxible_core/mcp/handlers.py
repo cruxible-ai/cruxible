@@ -2004,7 +2004,8 @@ def handle_playbill_set(instance_id: str, **fields: Any) -> WriteOutcome:
             operation_name="cruxible_set",
         )
     return _daemon_call(
-        lambda client: client.set(instance_id, request=request), operation_name="cruxible_set"
+        lambda client: client.write(instance_id, request=as_write_request(request)),
+        operation_name="cruxible_set",
     )
 
 
@@ -2013,7 +2014,8 @@ def handle_playbill_retire(instance_id: str, **fields: Any) -> WriteOutcome:
 
     request = _write_request(RetireRequest, "cruxible_retire", fields)
     return _daemon_call(
-        lambda client: client.retire(instance_id, request=request), operation_name="cruxible_retire"
+        lambda client: client.write(instance_id, request=as_write_request(request)),
+        operation_name="cruxible_retire",
     )
 
 

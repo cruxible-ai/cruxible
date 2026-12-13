@@ -4089,22 +4089,36 @@ def adopt_kit(
     if render:
         _emit_json(payload)
         return
+    from cruxible_client.contracts.authoring_landing import landing_from_write_outcome
+    from cruxible_client.contracts.write import WriteRequest
+
     label = f"{kit.kit_id}:{recipe.name}"
     members = [member for member in payload["members"] if isinstance(member, Mapping)]
+    rationale = parsed.rationale or f"kit adopt {label} ({kit.kit_id} {kit.version})"
     submit = yes or no_accept
     if not submit:
         preview = _server_call(
-            lambda client, instance_id: client.preview_authoring_input(instance_id, input=payload),
+            lambda client, instance_id: client.write(
+                instance_id,
+                request=WriteRequest(
+                    because=rationale,
+                    definitions=parsed.members,
+                    dry_run=True,
+                    surface="cli",
+                    full_coordinate=True,
+                ),
+            ),
             command_name="cruxible kit adopt",
         )
         if output_json:
             _emit_json(preview.model_dump(mode="json"))
-            _exit_if_preflight_refused(preview)
+            if preview.refused:
+                raise click.exceptions.Exit(1)
             return
         click.echo(
             f"{label} ({kit.version}): would "
-            f"{'submit' if preview.verdict == 'passed' else 'refuse'}"
-            + (" (unchanged: matches accepted state)" if preview.unchanged else "")
+            f"{'refuse' if preview.refused else 'submit'}"
+            + (" (unchanged: matches accepted state)" if preview.status == "unchanged" else "")
         )
         click.echo(f"  {printable(_adopt_target_line())}")
         groups: dict[str, list[str]] = {}
@@ -4120,13 +4134,17 @@ def adopt_kit(
                 click.echo(f"  {printable(_member_label(member))}")
                 for row in details:
                     click.echo(f"    {printable(row)}")
-        for diagnostic in preview.frontier.diagnostics:
-            click.echo(
-                f"  {diagnostic.code} at {printable(diagnostic.offending_element)}: "
-                f"{printable(diagnostic.message)}"
-            )
-        if preview.verdict != "passed" or preview.unchanged:
-            _exit_if_preflight_refused(preview)
+        if preview.frontier is not None and preview.frontier.diagnostics:
+            for diagnostic in preview.frontier.diagnostics:
+                click.echo(
+                    f"  {diagnostic.code} at {printable(diagnostic.offending_element)}: "
+                    f"{printable(diagnostic.message)}"
+                )
+        elif preview.refusal is not None:
+            click.echo(f"  {preview.refusal.code}: {printable(preview.refusal.message)}")
+        if preview.refused:
+            raise click.exceptions.Exit(1)
+        if preview.status == "unchanged":
             return
         rerun = " ".join(
             shlex.quote(part)
@@ -4147,17 +4165,50 @@ def adopt_kit(
             click.echo(f"Not submitted. Submit it later: {rerun} --yes")
             return
 
-    def call(client: CruxibleClient, instance_id: str) -> contracts.AuthoringSubmitResultRecord:
+    def call(client: CruxibleClient, instance_id: str) -> WriteOutcome:
         accept: AuthoringAccept = "never" if no_accept else "if_allowed"
-        return client.submit_authoring_input(instance_id, input=payload, accept=accept)
+        return client.write(
+            instance_id,
+            request=WriteRequest(
+                because=rationale,
+                definitions=parsed.members,
+                accept=accept,
+                surface="cli",
+                full_coordinate=True,
+            ),
+        )
 
     submitted = _server_call(call, command_name="cruxible kit adopt")
     if output_json:
         _emit_json(submitted.model_dump(mode="json"))
     else:
         click.echo(f"{label} ({kit.version}): {len(members)} member(s)")
-        _echo_submit_brief(submitted)
-    if isinstance(submitted.outcome, contracts.AuthoringRefused):
+        if submitted.refused:
+            if submitted.refusal is not None:
+                click.echo(
+                    f"refused: {submitted.refusal.code}: {printable(submitted.refusal.message)}",
+                    err=True,
+                )
+                if submitted.refusal.repair:
+                    click.echo(f"repair: {printable(submitted.refusal.repair)}", err=True)
+            else:
+                click.echo("refused", err=True)
+        else:
+            landing = landing_from_write_outcome(submitted)
+            if landing.status == "landed":
+                click.echo(
+                    f"outcome: accepted at {landing.accepted_coordinate.git_oid[:12]}"
+                    + (" (unchanged)" if landing.unchanged else "")
+                )
+                if landing.proposal_id:
+                    click.echo(f"proposal: {landing.proposal_id}")
+            elif landing.status == "proposed":
+                click.echo(f"outcome: proposed ({landing.reason})")
+                if landing.proposal_id:
+                    click.echo(f"proposal: {landing.proposal_id}")
+                if landing.next:
+                    click.echo(f"next: {printable(landing.next)}")
+    if submitted.refused:
         raise click.exceptions.Exit(1)
 
 
@@ -7948,14 +7999,15 @@ def retire_claim_type(
     """Retire one or more fields (ClaimTypes) as one change set.
 
     Each field's live Claims retire with it (--reason); it lands when policy
-    and your tier allow, like any change set. The SDK spelling is
-    ``cx.changes(rationale=...).retire_claim_type(predicate)``.
+    and your tier allow, like any change set.
     """
     _ensure("printable")
 
-    from cruxible_client.contracts.authoring.inputs import ChangeSetInput, ClaimTypeSuccessionInput
+    from cruxible_client.contracts.authoring.inputs import ClaimTypeSuccessionInput
+    from cruxible_client.contracts.authoring_landing import landing_from_write_outcome
     from cruxible_client.contracts.claim_types import ClaimType, retired_successor
     from cruxible_client.contracts.get_reads import GetRequest
+    from cruxible_client.contracts.write import WriteRequest
 
     def call(client: CruxibleClient, instance_id: str) -> Any:
         members = []
@@ -7971,29 +8023,37 @@ def retire_claim_type(
                     retire_dependents=cast(Any, reason),
                 )
             )
-        payload = ChangeSetInput(
-            kind="change_set", members=tuple(members), rationale=because
-        ).model_dump(mode="json")
-        if dry_run:
-            return client.preview_authoring_input(instance_id, input=payload)
-        return client.submit_authoring_input(
-            instance_id, input=payload, accept="never" if no_accept else "if_allowed"
+        return client.write(
+            instance_id,
+            request=WriteRequest(
+                because=because,
+                definitions=tuple(members),
+                dry_run=dry_run,
+                accept="never" if no_accept else "if_allowed",
+                surface="cli",
+                full_coordinate=True,
+            ),
         )
 
     result = _server_call(call, command_name="cruxible claim-type retire")
     if output_json:
         _emit_json(result.model_dump(mode="json"))
         return
-    if isinstance(result, contracts.AuthoringPreflightResult):
-        click.echo(f"would {'pass' if result.verdict == 'passed' else 'refuse'}")
-        for item in result.frontier.diagnostics:
-            click.echo(f"  {item.code}: {printable(item.message)}")
+    if dry_run:
+        click.echo(f"would {'refuse' if result.refused else 'pass'}")
+        if result.frontier is not None:
+            for item in result.frontier.diagnostics:
+                click.echo(f"  {item.code}: {printable(item.message)}")
+        elif result.refusal is not None:
+            click.echo(f"  {result.refusal.code}: {printable(result.refusal.message)}")
         return
-    reason_line = _submit_refusal_reason(result)
-    if reason_line is not None:
-        click.echo(f"refused: {reason_line}")
+    if result.refused:
+        if result.refusal is not None:
+            click.echo(f"refused: {result.refusal.code}: {printable(result.refusal.message)}")
+        else:
+            click.echo("refused")
         return
-    _echo_landing(result.outcome, result.warnings)
+    _echo_landing(landing_from_write_outcome(result))
 
 
 @claim_type_group.command("migrate")
@@ -9488,7 +9548,7 @@ def set_value(
         )
         return
     outcome = _server_call(
-        lambda client, instance_id: client.set(instance_id, request=request),
+        lambda client, instance_id: client.write(instance_id, request=as_write_request(request)),
         command_name="cruxible set",
     )
     _finish_write(outcome, output_json=output_json)
@@ -9743,7 +9803,7 @@ def retire(
         example='cruxible retire dev.item/tidy-cli#status --because "Wrong."',
     )
     outcome = _server_call(
-        lambda client, instance_id: client.retire(instance_id, request=request),
+        lambda client, instance_id: client.write(instance_id, request=as_write_request(request)),
         command_name="cruxible retire",
     )
     _finish_write(outcome, output_json=output_json)
@@ -12244,7 +12304,8 @@ def grant_line(
     """
     _ensure("ValidationError", "printable")
 
-    from cruxible_client.contracts.authoring.inputs import ChangeSetInput, ProcedureMandateInput
+    from cruxible_client.contracts.authoring.inputs import ProcedureMandateInput
+    from cruxible_client.contracts.authoring_landing import landing_from_write_outcome
     from cruxible_client.contracts.observation_settle import (
         OBSERVATION_SETTLE_NAMESPACE,
         ObservationSettleRefusal,
@@ -12253,6 +12314,7 @@ def grant_line(
         ProcedureMandateError,
         procedure_mandate_path,
     )
+    from cruxible_client.contracts.write import WriteRequest
 
     if not settle_observations:
         raise click.UsageError("name the grant: --settle-observations")
@@ -12281,15 +12343,16 @@ def grant_line(
         scope = _observation_grant_scope(client, instance_id, line, mandate)
         if isinstance(scope, ObservationSettleRefusal):
             return scope, None
-        payload = ChangeSetInput(
-            kind="change_set",
-            members=(mandate,),
-            rationale=f"Settle the observations Line {line} writes.",
-        ).model_dump(mode="json")
-        if dry_run:
-            return scope, client.preview_authoring_input(instance_id, input=payload)
-        return scope, client.submit_authoring_input(
-            instance_id, input=payload, accept="never" if no_accept else "if_allowed"
+        return scope, client.write(
+            instance_id,
+            request=WriteRequest(
+                because=f"Settle the observations Line {line} writes.",
+                definitions=(mandate,),
+                dry_run=dry_run,
+                accept="never" if no_accept else "if_allowed",
+                surface="cli",
+                full_coordinate=True,
+            ),
         )
 
     scope, result = _server_call(call, command_name="cruxible line grant")
@@ -12308,19 +12371,33 @@ def grant_line(
                 "result": result.model_dump(mode="json"),
             }
         )
-        if isinstance(result, contracts.AuthoringPreflightResult) and result.verdict != "passed":
+        if result.refused:
             raise click.exceptions.Exit(1)
         return
     _echo_observation_grant(mandate, scope)
-    if isinstance(result, contracts.AuthoringPreflightResult):
-        click.echo(f"would {'pass' if result.verdict == 'passed' else 'refuse'}")
-        _exit_if_preflight_refused(result)
+    if dry_run:
+        click.echo(f"would {'refuse' if result.refused else 'pass'}")
+        if result.refused:
+            if result.refusal is not None:
+                click.echo(
+                    f"refused: {result.refusal.code}: {printable(result.refusal.message)}",
+                    err=True,
+                )
+                if result.refusal.repair:
+                    click.echo(f"repair: {printable(result.refusal.repair)}", err=True)
+            raise click.exceptions.Exit(1)
         return
-    reason_line = _submit_refusal_reason(result)
-    if reason_line is not None:
-        click.echo(f"refused: {reason_line}", err=True)
+    if result.refused:
+        if result.refusal is not None:
+            click.echo(
+                f"refused: {result.refusal.code}: {printable(result.refusal.message)}", err=True
+            )
+            if result.refusal.repair:
+                click.echo(f"repair: {printable(result.refusal.repair)}", err=True)
+        else:
+            click.echo("refused", err=True)
         raise click.exceptions.Exit(1)
-    _echo_landing(result.outcome, result.warnings)
+    _echo_landing(landing_from_write_outcome(result))
 
 
 @line_group.command("evaluate")

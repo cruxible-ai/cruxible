@@ -1461,7 +1461,6 @@ def test_in_place_pipeline_provider_upgrade_and_settle_renewal(
     bound_triage_pipeline,
     offline_wheelhouse,
 ) -> None:
-    from cruxible_client.authoring.sdk import Intent
     from cruxible_core.cli.provider_publish import _resolve_pipeline_binding
     from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
 
@@ -1509,13 +1508,18 @@ def test_in_place_pipeline_provider_upgrade_and_settle_renewal(
     )
     draft = successor()
     assert draft.plan().capability_version == v1.capability_version + 1
+    from cruxible_client import TxReceipt
+
     preview = draft.publish_provider(
         reducer, wheelhouse=wheelhouse, dry_run=True, at=draft.coordinate.git_oid
     )
-    assert isinstance(preview, Intent) and not preview.refused and preview.proposal_id is None
+    assert isinstance(preview, TxReceipt)
+    assert preview.status in ("would_accept", "would_await_approval")
+    assert preview.proposal_id is None
     assert proof("Procedure:sec.triage")["artifact_digest"] == original_proc["artifact_digest"]
     definitions = draft.publish_provider(reducer, wheelhouse=wheelhouse)
-    assert isinstance(definitions, Intent)
+    assert isinstance(definitions, TxReceipt) and definitions.status == "proposed"
+    assert definitions.proposal_id is not None
     accept(definitions.proposal_id)
     assert proof("Procedure:sec.triage")["artifact_digest"] == original_proc["artifact_digest"]
     assert proof("Line:sec.triage")["envelope"] == original_line

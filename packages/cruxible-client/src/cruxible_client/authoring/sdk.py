@@ -5715,7 +5715,9 @@ class Cruxible:
             # Through the workspace write, as add and write: cited workspace files
             # and snapshots (single or multi-citation) are observed here and auto-registered.
             return self._write(as_write_request(request))
-        return self._written(self._client.set(self._instance_id, request=request))
+        return self._written(
+            self._client.write(self._instance_id, request=as_write_request(request))
+        )
 
     def add(
         self,
@@ -5972,7 +5974,9 @@ class Cruxible:
             surface="sdk",
             full_coordinate=True,
         )
-        return self._written(self._client.retire(self._instance_id, request=request))
+        return self._written(
+            self._client.write(self._instance_id, request=as_write_request(request))
+        )
 
     def claim(
         self,

@@ -2308,7 +2308,7 @@ class Tx:
         When ``line_name`` is omitted, resolves the Mandate's current Line automatically.
         """
         self._ensure_open()
-        from cruxible_client.authoring.automation import MandateRenewalDraft
+        from cruxible_client.authoring.automation import _plan_mandate_renewal
         from cruxible_client.authoring.pipeline import PipelineError
         from cruxible_client.authoring.sdk import _get_coordinate
         from cruxible_client.contracts.procedure_mandates import ProcedureMandate
@@ -2366,10 +2366,11 @@ class Tx:
                 "Mandate name."
             )
         current = ProcedureMandate.model_validate(env)
-        draft = MandateRenewalDraft(
-            self._cx.at(coord),
+        mandate_input = _plan_mandate_renewal(
+            self._cx,
             line_name=resolved_line or current.line.target.name,
             mandate_name=clean_mandate,
+            coordinate=coord,
             preserve_scope=preserve_scope,
             expires=expires,
             expires_at=expires_at,
@@ -2379,12 +2380,10 @@ class Tx:
             subject_creation=resolved_sc,
             subjects=subjects,
             suspended=suspended,
-            rationale=self._because,
         )
-        plan = draft._plan()
         if self._at is None or self._at == "head":
             self._at = coord
-        self._definitions.append(plan["mandate_input"])
+        self._definitions.append(mandate_input)
         return self
 
     def note(

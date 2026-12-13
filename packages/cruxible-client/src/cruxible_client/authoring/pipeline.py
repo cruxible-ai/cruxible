@@ -4208,11 +4208,8 @@ class PipelineDraft:
         # plan.created_artifacts so a retry when only a QueryDefinition remains to be
         # created never prepares or submits an empty changeset.
         if f"Procedure:{self.name}" in plan.revised_artifacts and _has_provider_definitions(synth):
-            definitions = self._provider_definitions(
-                f"Define reducer shapes for {plan.capability_ref}.",
-                synth=synth,
-            )
-            if definitions._members:
+            provider_defs = _provider_definition_inputs(synth)
+            if provider_defs:
                 self._assert_coordinate_current()
                 if wheelhouse is not None and not Path(wheelhouse).is_dir():
                     raise PipelineError(f"--wheelhouse {wheelhouse} is not a directory")
@@ -4225,21 +4222,26 @@ class PipelineDraft:
                         or selected.accepted_coordinate.git_oid != self.coordinate.git_oid
                     ):
                         raise PipelineError(
-                            "Staging reducer definitions requires the draft’s publish coordinate."
+                            "Staging reducer definitions requires the pipeline publish coordinate."
                         )
-                if dry_run:
-                    return definitions.prepare()
-                intent = definitions.submit()
-                if intent.outcome is None or intent.outcome.status != "landed":
-                    # Keep the existing Intent handle for approval policies requiring review.
-                    return intent
-                at = intent.outcome.accepted_coordinate.git_oid
-                if not self._cx._pinned:
-                    self._coordinate = AcceptedCoordinate.model_validate(
-                        intent.outcome.accepted_coordinate.model_dump(mode="json")
-                    )
-                    self._last_preview = None
-                    self._cached_synth = None
+                with self._cx.tx(
+                    because=f"Define reducer shapes for {plan.capability_ref}.",
+                    dry_run=bool(dry_run),
+                    at=self.coordinate,
+                ) as tx:
+                    tx.add_definitions(*provider_defs)
+                receipt = tx.receipt
+                assert receipt is not None
+                if dry_run or receipt.status not in ("accepted", "unchanged"):
+                    return receipt
+                if receipt.coordinate is not None:
+                    at = receipt.coordinate.git_oid
+                    if not self._cx._pinned:
+                        self._coordinate = AcceptedCoordinate.model_validate(
+                            receipt.coordinate.model_dump(mode="json")
+                        )
+                        self._last_preview = None
+                        self._cached_synth = None
 
         published = publish_provider_file(
             self._cx._client,
@@ -4670,8 +4672,8 @@ def build_subject_pipeline_target(
     )
 
 
-def _synth_to_inputs(pipe: PipelineDraft) -> list[WriteDefinitionInput]:
-    synth = pipe._synthesize()
+def _provider_definition_inputs(synth: _SynthesizedMembers) -> list[WriteDefinitionInput]:
+    """Return only additive reducer shapes and Capability needed to publish a reducer."""
     out: list[WriteDefinitionInput] = []
     for c_name, c_ver, c_fields, c_desc in synth.contracts_to_author:
         field_inputs = {
@@ -4720,6 +4722,12 @@ def _synth_to_inputs(pipe: PipelineDraft) -> list[WriteDefinitionInput]:
                 }
             )
         )
+    return out
+
+
+def _synth_to_inputs(pipe: PipelineDraft) -> list[WriteDefinitionInput]:
+    synth = pipe._synthesize()
+    out: list[WriteDefinitionInput] = _provider_definition_inputs(synth)
     for q_spec in synth.query_definitions_to_author:
         out.append(QueryDefinitionInput(kind="query_definition", query_definition=q_spec))
     for successor_ct in synth.claim_type_successions:
@@ -5084,6 +5092,7 @@ def compile_pipeline_definitions(
 
     if exists:
         from cruxible_client.authoring.automation import (
+            _compute_succession_closure,
             _line_acquisition_for_carry,
             _line_bindings_for_carry,
             _line_budgets_for_carry,
@@ -5091,6 +5100,7 @@ def compile_pipeline_definitions(
             _mandate_condition_to_authoring,
             _mandate_scope_to_authoring,
             _propose_namespace_for_demoted,
+            _renewed_settle_mandate_input,
         )
 
         if not carry_lines:
@@ -5101,13 +5111,14 @@ def compile_pipeline_definitions(
                 )
             return pipe.name, tuple(members)
 
-        succ = pipe.succeed(
+        closure = _compute_succession_closure(
+            cx,
+            name=pipe.name,
+            procedure=pipe,
+            coordinate=pipe.coordinate,
             carry_lines=carry_lines,
-            bindings=eff_bindings or None,
             renew_mandate=renew_mandate and eff_mandate == "settle",
-            mandate_expires=explicit_expires,
         )
-        closure = succ._compute_closure()
         if closure.affected_lines:
             affected_names = [line_summary.name for line_summary in closure.affected_lines]
             if line_name is not None:
@@ -5363,10 +5374,13 @@ def compile_pipeline_definitions(
                         default_mode="preserve",
                         preserved_mandate=(m_summary.name, preserved_scope),
                     )
-                    renewed = succ._renewed_settle_mandate_input(
-                        m_summary.name,
-                        m_summary.line,
-                        m_spec,
+                    renewed = _renewed_settle_mandate_input(
+                        cx,
+                        procedure=pipe,
+                        mandate_name=m_summary.name,
+                        line_name=m_summary.line,
+                        mandate=m_spec,
+                        mandate_expires=explicit_expires,
                         scope_override=scope_items,
                         valid_from_override=parsed_valid_from,
                     )

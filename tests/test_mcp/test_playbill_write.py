@@ -12,9 +12,7 @@ import pytest
 from cruxible_client.contracts.get_reads import GetCoordinate
 from cruxible_client.contracts.write import (
     FileEvidence,
-    RetireRequest,
     SetChange,
-    SetRequest,
     WriteOutcome,
     WriteRequest,
 )
@@ -168,8 +166,6 @@ def _capture(monkeypatch: pytest.MonkeyPatch, method: str, *, result: Any = "out
 def test_handlers_build_typed_requests_for_the_mcp_surface(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    sets = _capture(monkeypatch, "set")
-    retires = _capture(monkeypatch, "retire")
     writes = _capture(monkeypatch, "write")
 
     handlers.handle_playbill_set(
@@ -210,15 +206,15 @@ def test_handlers_build_typed_requests_for_the_mcp_surface(
         subject="dev.item/a",
     )
 
-    (set_request,) = sets
-    assert isinstance(set_request, SetRequest)
+    set_request, retire_request, write_request = writes
+    assert isinstance(set_request, WriteRequest)
     assert set_request.surface == "mcp" and set_request.dry_run and set_request.at == "0123456789ab"
-    assert set_request.expect == "ready"
-    assert set_request.evidence.capture == "CAP-0123456789ab"  # type: ignore[union-attr]
-    (retire_request,) = retires
-    assert isinstance(retire_request, RetireRequest) and retire_request.surface == "mcp"
-    assert retire_request.expect == ("done", "ready")
-    (write_request,) = writes
+    assert set_request.changes[0].op == "set"
+    assert set_request.changes[0].expect == "ready"  # type: ignore[union-attr]
+    assert set_request.changes[0].evidence.capture == "CAP-0123456789ab"  # type: ignore[union-attr]
+    assert isinstance(retire_request, WriteRequest) and retire_request.surface == "mcp"
+    assert retire_request.changes[0].op == "retire"
+    assert retire_request.changes[0].expect == ("done", "ready")  # type: ignore[union-attr]
     assert isinstance(write_request, WriteRequest)
     assert write_request.changes[0].op == "add"
     assert write_request.changes[0].expect_absent  # type: ignore[union-attr]

@@ -168,9 +168,9 @@ def test_line_grant_settles_a_real_observation_line_run(
     record = json.loads(granted.stdout)
     assert record["mandate"]["scope"] == "observations"
     assert record["scope"]["claim_types"][0]["claim_type"] == PREDICATE
-    outcome = record["result"]["outcome"]
+    outcome = record["result"]
     # The instance's policy lets this operator land a Mandate directly.
-    assert outcome["status"] == "landed", outcome
+    assert outcome["status"] == "accepted", outcome
 
     proof = transport.get(
         instance_id, request=GetRequest(ref=f"Mandate:{LINE_NAME}-settle", detail="proof")

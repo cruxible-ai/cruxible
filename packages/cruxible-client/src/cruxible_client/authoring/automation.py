@@ -460,6 +460,434 @@ def _extract_new_slot_caps(
     return found
 
 
+def _compute_succession_closure(
+    cx: Cruxible,
+    *,
+    name: str,
+    procedure: PipelineDraft | ProcedureSequence | ProcedureInput | ProcedureSpec,
+    coordinate: AcceptedCoordinate,
+    carry_lines: bool = True,
+    renew_mandate: bool = False,
+) -> _SuccessionClosure:
+    """Compute the Line/Mandate/Trigger closure affected by succeeding ``name``."""
+
+    reader = cx.at(coordinate)
+    now = datetime.fromisoformat(cx._evaluation_time())
+    old_proc_digest: str | None = None
+    old_slot_caps: dict[str, str] = {}
+    child_cache: dict[str, Any] = {}
+    readiness: Any = None
+    try:
+        readiness = cx._client.procedure_readiness(cx._instance_id, name, at=coordinate)
+    except Exception as exc:
+        status_code = getattr(exc, "status_code", None)
+        code = str(getattr(exc, "code", "") or "")
+        if status_code == 404 or "not_found" in code or "absent" in code:
+            readiness = None
+        else:
+            raise PipelineError(
+                f"could not inspect existing Procedure {name!r} at {coordinate.git_oid[:12]}: {exc}"
+            ) from exc
+    if readiness is not None:
+        old_proc_digest = readiness.artifact_digest
+        old_slot_caps = _resolve_definition_slot_caps(
+            cx,
+            coordinate,
+            readiness.artifact.definition,
+            cache=child_cache,
+        )
+
+    new_slot_caps = _extract_new_slot_caps(cx, coordinate, procedure, cache=child_cache)
+
+    # Indexed query (default live predicate matches partial index lines_by_procedure).
+    line_rows = _query_rows(
+        reader,
+        "Line",
+        where={"procedure": f"Procedure:{name}"},
+        select=("name", "authority", "enabled"),
+    )
+    affected_lines: list[AffectedLineSummary] = []
+    line_specs: dict[str, LineSpec] = {}
+    affected_mandates: list[AffectedMandateSummary] = []
+    mandate_specs: dict[str, ProcedureMandate] = {}
+    affected_triggers: list[AffectedTriggerSummary] = []
+
+    for row in sorted(line_rows, key=lambda r: str(r.get("name", ""))):
+        line_name = str(row["name"]).removeprefix("Line:")
+        line_proof = _fetch_proof(reader, f"Line:{line_name}")
+        env = line_proof.get("envelope") if isinstance(line_proof, Mapping) else None
+        if not isinstance(env, Mapping):
+            continue
+        spec = LineSpec.model_validate(env)
+        line_digest = str(
+            (line_proof or {}).get("artifact_digest") or line_spec_digest(spec).tagged
+        )
+        line_specs[line_name] = spec
+        enabled = bool(row.get("enabled", False))
+
+        # Indexed query: (target_kind, target) + default live predicate matches
+        # triggers_by_target(target_kind, target, identity) WHERE lifecycle='live'.
+        trig_rows = _query_rows(
+            reader,
+            "Trigger",
+            where={"target_kind": "line", "target": f"Line:{line_name}"},
+            select=("name", "schedule"),
+        )
+        trig_names: list[str] = []
+        for t_row in sorted(trig_rows, key=lambda r: str(r.get("name", ""))):
+            t_name = str(t_row["name"]).removeprefix("Trigger:")
+            trig_names.append(t_name)
+            affected_triggers.append(
+                AffectedTriggerSummary(
+                    name=t_name,
+                    line=line_name,
+                    schedule=str(t_row.get("schedule", "")),
+                    enablement_reset=bool(enabled and carry_lines),
+                )
+            )
+
+        affected_lines.append(
+            AffectedLineSummary(
+                name=line_name,
+                old_digest=line_digest,
+                action="carried" if carry_lines else "not_carried",
+                authority=spec.max_authority,
+                enabled=enabled,
+                triggers=tuple(trig_names),
+            )
+        )
+
+        # Indexed query: ONLY Mandates pinning this Line.
+        mandate_rows = _query_rows(
+            reader,
+            "ProcedureMandate",
+            where={"line": f"Line:{line_name}"},
+            select=("name", "grant", "state"),
+        )
+        for m_row in sorted(mandate_rows, key=lambda r: str(r.get("name", ""))):
+            m_name = str(m_row["name"]).removeprefix("ProcedureMandate:")
+            m_proof = _fetch_proof(reader, f"ProcedureMandate:{m_name}")
+            m_env = m_proof.get("envelope") if isinstance(m_proof, Mapping) else None
+            if not isinstance(m_env, Mapping):
+                continue
+            mandate = ProcedureMandate.model_validate(m_env)
+            if mandate.lifecycle.state != "live":
+                continue
+            m_digest = str(
+                (m_proof or {}).get("artifact_digest") or procedure_mandate_digest(mandate).tagged
+            )
+            mandate_specs[m_name] = mandate
+            m_state = _mandate_state_at(mandate, now)
+            if not carry_lines:
+                disposition: Literal[
+                    "demoted_to_propose",
+                    "retained_propose",
+                    "renewed_settle",
+                    "not_carried",
+                ] = "not_carried"
+                new_grants = mandate.grants
+                reason = "line_not_carried"
+            elif mandate.grants == "settle" and renew_mandate:
+                disposition = "renewed_settle"
+                new_grants = "settle"
+                reason = "renewed_in_succession"
+            elif mandate.grants == "settle":
+                disposition = "demoted_to_propose"
+                new_grants = "propose"
+                reason = "procedure_changed"
+            else:
+                disposition = "retained_propose"
+                new_grants = "propose"
+                reason = "retained_propose"
+            affected_mandates.append(
+                AffectedMandateSummary(
+                    name=m_name,
+                    line=line_name,
+                    old_digest=m_digest,
+                    old_grants=mandate.grants,
+                    new_grants=new_grants,
+                    disposition=disposition,
+                    reason=reason,
+                    valid_from=mandate.valid_from,
+                    expires_at=mandate.expires_at,
+                    state=m_state,
+                )
+            )
+
+    return _SuccessionClosure(
+        coordinate=coordinate,
+        old_procedure_digest=old_proc_digest,
+        old_slot_caps=old_slot_caps,
+        new_slot_caps=new_slot_caps,
+        affected_lines=tuple(affected_lines),
+        line_specs=line_specs,
+        affected_mandates=tuple(affected_mandates),
+        mandate_specs=mandate_specs,
+        affected_triggers=tuple(affected_triggers),
+    )
+
+
+def _renewed_settle_mandate_input(
+    cx: Cruxible,
+    *,
+    procedure: PipelineDraft | ProcedureSequence | ProcedureInput | ProcedureSpec,
+    mandate_name: str,
+    line_name: str,
+    mandate: ProcedureMandate,
+    mandate_expires: str | timedelta | datetime | None,
+    scope_override: Sequence[MandateScopeAuthoring] | None = None,
+    valid_from_override: datetime | None = None,
+) -> ProcedureMandateInput:
+    """Build a scope-preserving settle Mandate successor pinned to the carried Line."""
+    expires_str, expires_dt = _format_expires(mandate_expires)
+    if (expires_str is None or not expires_str.strip()) and expires_dt is None:
+        raise PipelineError(
+            f"Renewing settle Mandate {mandate_name!r} requires an explicit expires= "
+            "(or expires_at= / mandate_expires=) validity window; no default duration or "
+            "previous-span copy is applied. Pass expires= / expires_at= (or "
+            "mandate_expires=), or set renew_mandate=False to demote it to propose."
+        )
+    if scope_override is not None:
+        scope_items = tuple(scope_override)
+    else:
+        scope_items = _mandate_scope_to_authoring(mandate.scope)
+        if isinstance(procedure, PipelineDraft):
+            _validate_preserved_scope_covers_pipeline(
+                procedure, scope_items, mandate_name=mandate_name
+            )
+    subject_creation = list(mandate.subject_creation)
+    if valid_from_override is not None:
+        valid_from: datetime | None = valid_from_override
+    else:
+        now = cx._clock()  # noqa: SLF001
+        valid_from = (
+            mandate.valid_from + timedelta(microseconds=1) if now <= mandate.valid_from else None
+        )
+    return ProcedureMandateInput(
+        kind="procedure_mandate",
+        name=mandate_name,
+        line_name=line_name,
+        grants="settle",
+        namespace=mandate.namespace or ("claims",),
+        valid_from=valid_from,
+        expires=expires_str,
+        expires_at=expires_dt,
+        scope=scope_items,
+        subject_scope=mandate.subject_scope,
+        subjects=mandate.subjects,
+        condition=_mandate_condition_to_authoring(mandate.condition),
+        subject_creation=tuple(sorted(set(subject_creation))),
+        suspended=mandate.suspended,
+    )
+
+
+def _find_demoted_settle_predecessor(
+    reader: Cruxible,
+    *,
+    mandate_name: str,
+    coordinate: AcceptedCoordinate,
+    current: ProcedureMandate,
+    grants_override: Literal["propose", "settle"] | None,
+) -> tuple[ProcedureMandate, str] | None:
+    """Walk bounded revision history verifying an actual Line-move settle->propose demotion."""
+
+    try:
+        hist_res = reader._client.get(
+            reader._instance_id,
+            request=GetRequest(
+                ref=f"ProcedureMandate:{mandate_name}",
+                detail="history",
+                at=coordinate,
+                surface="sdk",
+                limit=9,
+            ),
+        )
+    except Exception:
+        return None
+    history = hist_res.history
+    if not isinstance(history, GetHistory) or len(history.revisions) < 2:
+        return None
+    later = current
+    for rev in history.revisions[1:9]:
+        try:
+            rev_res = reader._get(
+                f"ProcedureMandate:{mandate_name}",
+                "proof",
+                None,
+                None,
+                at_text=rev.git_oid,
+            )
+            rev_proof = rev_res.proof if isinstance(rev_res.proof, Mapping) else None
+        except Exception:
+            return None
+        env = rev_proof.get("envelope") if isinstance(rev_proof, Mapping) else None
+        if not isinstance(env, Mapping):
+            return None
+        try:
+            prev = ProcedureMandate.model_validate(env)
+        except Exception:
+            return None
+        if prev.line.target != current.line.target:
+            return None
+        if prev.line.artifact_digest == later.line.artifact_digest:
+            if grants_override != "settle" or prev.grants != "propose":
+                return None
+        if prev.grants == "settle" and prev.scope:
+            prev_digest = str(
+                (rev_proof or {}).get("artifact_digest") or procedure_mandate_digest(prev).tagged
+            )
+            return prev, prev_digest
+        if prev.grants != "propose":
+            return None
+        later = prev
+    return None
+
+
+def _plan_mandate_renewal(
+    cx: Cruxible,
+    *,
+    line_name: str,
+    mandate_name: str,
+    coordinate: AcceptedCoordinate,
+    preserve_scope: bool = True,
+    expires: str | timedelta | datetime | None = None,
+    expires_at: str | datetime | None = None,
+    valid_from: str | datetime | None = None,
+    grants: Literal["propose", "settle"] | None = None,
+    scope: Sequence[MandateScopeAuthoring | Mapping[str, Any]] | None = None,
+    subject_creation: Sequence[str] | None = None,
+    subjects: Literal["expected"] | None = None,
+    suspended: bool | None = None,
+) -> ProcedureMandateInput:
+    """Plan a scope-preserving Mandate renewal as a ``ProcedureMandateInput``."""
+
+    if expires is not None and expires_at is not None:
+        raise PipelineError("Mandate renewal takes either expires= or expires_at=, not both.")
+    parsed_expires_at = (
+        None if expires_at is None else _parse_iso_datetime(expires_at, label="expires_at=")
+    )
+    parsed_valid_from = (
+        None if valid_from is None else _parse_iso_datetime(valid_from, label="valid_from=")
+    )
+    raw_expires: str | timedelta | datetime | None = (
+        expires if expires is not None else parsed_expires_at
+    )
+    if raw_expires is None or (isinstance(raw_expires, str) and not raw_expires.strip()):
+        raise PipelineError(
+            "Mandate renewal requires an explicit expires= (duration such as 'P30D' or "
+            "timedelta) or expires_at= (ISO-8601 timestamp or UTC datetime); no default "
+            "validity window or previous-span copy is applied."
+        )
+    expires_str, expires_dt = _format_expires(raw_expires)
+    if (expires_str is None or not expires_str.strip()) and expires_dt is None:
+        raise PipelineError(
+            "Mandate renewal requires an explicit expires= (duration such as 'P30D' or "
+            "timedelta) or expires_at= (UTC datetime); no default validity window or "
+            "previous-span copy is applied."
+        )
+    clean_line = line_name.removeprefix("Line:")
+    clean_mandate = mandate_name.removeprefix("ProcedureMandate:").removeprefix("Mandate:")
+    if scope is not None and (not scope or grants != "settle"):
+        raise PipelineError(
+            "An explicit renewal scope requires grants='settle' and at least one ClaimType."
+        )
+    scope_override = (
+        tuple(MandateScopeAuthoring.model_validate(item) for item in scope)
+        if scope is not None
+        else None
+    )
+    subject_creation_override = (
+        None if subject_creation is None else tuple(sorted(set(subject_creation)))
+    )
+
+    reader = cx.at(coordinate)
+    line_proof = _fetch_proof(reader, f"Line:{clean_line}")
+    line_env = line_proof.get("envelope") if isinstance(line_proof, Mapping) else None
+    if not isinstance(line_env, Mapping):
+        raise PipelineError(
+            f"Line {clean_line!r} is not accepted at coordinate {coordinate.git_oid[:12]}"
+        )
+    LineSpec.model_validate(line_env)
+
+    m_proof = _fetch_proof(reader, f"ProcedureMandate:{clean_mandate}")
+    m_env = m_proof.get("envelope") if isinstance(m_proof, Mapping) else None
+    if not isinstance(m_env, Mapping):
+        raise PipelineError(
+            f"ProcedureMandate {clean_mandate!r} is not accepted at coordinate "
+            f"{coordinate.git_oid[:12]}"
+        )
+    current = ProcedureMandate.model_validate(m_env)
+    if current.line.target.name != clean_line:
+        raise PipelineError(
+            f"ProcedureMandate {clean_mandate!r} belongs to Line "
+            f"{current.line.target.name!r}, not {clean_line!r}"
+        )
+
+    scope_source = current
+    if preserve_scope and grants != "propose" and current.grants == "propose":
+        found = _find_demoted_settle_predecessor(
+            reader,
+            mandate_name=clean_mandate,
+            coordinate=coordinate,
+            current=current,
+            grants_override=grants,
+        )
+        if found is not None:
+            scope_source, _prev_digest = found
+
+    target_grants: Literal["propose", "settle"] = (
+        grants
+        if grants is not None
+        else (scope_source.grants if preserve_scope else current.grants)
+    )
+
+    if target_grants == "settle":
+        scope_items = scope_override or _mandate_scope_to_authoring(scope_source.scope)
+        if not scope_items:
+            raise PipelineError(
+                f"Mandate {clean_mandate!r} has no settle scope to preserve; "
+                "pass scope= with explicit ClaimType changes for the new settle grant"
+            )
+        resolved_sc = (
+            subject_creation_override
+            if subject_creation_override is not None
+            else scope_source.subject_creation
+        )
+        resolved_subjects = subjects if subjects is not None else scope_source.subjects
+        return ProcedureMandateInput(
+            kind="procedure_mandate",
+            name=clean_mandate,
+            line_name=clean_line,
+            grants="settle",
+            namespace=tuple(
+                ns
+                for ns in scope_source.namespace
+                if ns == SETTLE_NAMESPACE_ROOT or ns.startswith(SETTLE_NAMESPACE_ROOT + "/")
+            )
+            or (SETTLE_NAMESPACE_ROOT,),
+            valid_from=parsed_valid_from,
+            expires=expires_str,
+            expires_at=expires_dt,
+            scope=scope_items,
+            subject_scope=scope_source.subject_scope,
+            subjects=resolved_subjects,
+            condition=_mandate_condition_to_authoring(scope_source.condition),
+            subject_creation=resolved_sc,
+            suspended=suspended if suspended is not None else current.suspended,
+        )
+    return ProcedureMandateInput(
+        kind="procedure_mandate",
+        name=clean_mandate,
+        line_name=clean_line,
+        grants="propose",
+        namespace=current.namespace or ("claims",),
+        valid_from=parsed_valid_from,
+        expires=expires_str,
+        expires_at=expires_dt,
+        suspended=suspended if suspended is not None else current.suspended,
+    )
+
+
 class AutomationSuccessionDraft:
     """Atomic Procedure + Line + Mandate succession builder with full closure preview."""
 
