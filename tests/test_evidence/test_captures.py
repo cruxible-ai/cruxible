@@ -4,12 +4,12 @@ from pathlib import Path
 
 import pytest
 
+from cruxible_client.contracts._legacy.captures import CaptureRunCoordinateV1
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.captures import (
     COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT,
     DIRECT_SELF_ASSERTED_CAPTURE_CONTRACT,
     CaptureProductionUnproven,
-    CaptureRunCoordinateV1,
     InputReceiptSetManifest,
     build_cas_capture,
     build_coordinator_self_source_capture,

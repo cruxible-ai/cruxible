@@ -71,13 +71,13 @@ from cruxible_client.contracts.captures import (
     INPUT_MANIFEST_V2,
     CaptureBuildResult,
     CaptureDerivation,
-    CaptureEnvelopeV1,
     CaptureFormatError,
     CaptureRetentionErasurePolicy,
     InputReceiptSetManifest,
     ProviderResultToExternalCapture,
     build_provider_external_capture_v2,
     capture_contract_digest,
+    capture_receipt_digest,
     derive_input_template_digest,
     validate_provider_external_capture_result,
 )
@@ -3977,13 +3977,7 @@ class ProcedureExecutor:
             if admission.selection_receipt_digest is not None:
                 tokens.add(receipt_token(admission.selection_receipt_digest))
             envelope = landed.material.envelope
-            tokens.add(
-                receipt_token(
-                    envelope.run_receipt_digest
-                    if isinstance(envelope, CaptureEnvelopeV1)
-                    else envelope.producer_receipt_digest
-                )
-            )
+            tokens.add(receipt_token(capture_receipt_digest(envelope)))
             state.capture_bytes += len(canonical_bytes(landed.material.value))
             state.capture_contracts[landed.input.capture_digest] = (
                 landed.input.capture_contract_digest

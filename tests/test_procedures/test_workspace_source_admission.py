@@ -14,8 +14,10 @@ from cruxible_client.contracts.authoring.inputs import CaptureContractInput, Sou
 from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.capture_reads import CaptureReadRequest
 from cruxible_client.contracts.captures import (
+    CaptureEnvelope,
     CaptureFormatError,
     CaptureProductionUnproven,
+    SourceAdmissionCaptureEvidence,
     capture_digest,
     parse_capture_envelope,
     verify_capture,
@@ -139,6 +141,9 @@ def test_workspace_source_admission_produces_verifiable_capture_and_preserves_di
 
     raw_env = bodies.read(result.capture_digest, access=FULL_ACCESS)
     envelope = parse_capture_envelope(raw_env)
+    assert isinstance(envelope, CaptureEnvelope)
+    assert envelope.tag == "playbill-capture-envelope-v2"
+    assert isinstance(envelope.production_evidence, SourceAdmissionCaptureEvidence)
     assert capture_digest(envelope).tagged == result.capture_digest
     assert envelope.commitment.digest == bodies.digest_bytes(payload).tagged
     assert envelope.commitment.byte_length == len(payload)
@@ -187,9 +192,9 @@ def test_workspace_source_admission_produces_verifiable_capture_and_preserves_di
     assert empty_read.material is not None and empty_read.material.body_access is not None
     assert base64.b64decode(empty_read.material.body_access.body_base64) == b""
 
-    # 2. Daemon-fetched http_response contract admits a V1 Capture consumable by the
-    #    governed source bridge while preserving CaptureProductionUnproven on uncited
-    #    public Capture verification/reads.
+    # 2. Daemon-fetched http_response contract admits a v2 source-admission Capture
+    #    consumable by the governed source bridge while preserving CaptureProductionUnproven
+    #    on uncited public Capture verification/reads.
     doc.write_bytes(payload)
     http_res = service_admit_source_capture(
         instance,
@@ -211,11 +216,12 @@ def test_workspace_source_admission_produces_verifiable_capture_and_preserves_di
         can_read_restricted=True,
         source_id="ws-doc",
     )
+    assert isinstance(bridge_env, CaptureEnvelope)
     assert bridge_env.commitment.digest == envelope.commitment.digest
     with pytest.raises(CaptureReadInvalid) as unproven_exc:
         verify_accepted_capture(instance, coord, http_res.capture_digest, access=FULL_ACCESS)
     assert isinstance(unproven_exc.value.__cause__, CaptureProductionUnproven)
-    assert unproven_exc.value.__cause__.reason == "v1_envelope"
+    assert unproven_exc.value.__cause__.reason == "no_production_record"
 
     # Verify Capture card resolves the admitted workspace Capture.
     card = service_playbill_get(

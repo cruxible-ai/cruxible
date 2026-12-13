@@ -7,7 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cruxible_client.contracts.capture_erasure import CaptureErasureRecord, validate_capture_ref
-from cruxible_client.contracts.captures import CaptureEnvelope, CaptureEnvelopeV1
+from cruxible_client.contracts.captures import CaptureEnvelopeAny
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.source_references import SourceDereferenceResult
 
@@ -88,7 +88,7 @@ class CaptureRead(BaseModel):
         default=None, exclude_if=lambda value: value is None
     )
     notice: BodyRestricted | None = Field(default=None, exclude_if=lambda value: value is None)
-    envelope: CaptureEnvelopeV1 | CaptureEnvelope | None = None
+    envelope: CaptureEnvelopeAny | None = None
     contract_address: str | None = None
     epistemic_grade: Literal["observed", "derived", "predicted"] | None = None
     citation_role: Literal["evidence", "copy"] | None = None

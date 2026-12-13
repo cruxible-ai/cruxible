@@ -9,13 +9,15 @@ from typing import Annotated, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from cruxible_client.contracts._legacy.captures import (
+    CaptureEnvelopeV1,
+    CaptureRunCoordinateV1,
+)
 from cruxible_client.contracts.canonical import Sha256Value, typed_digest
 from cruxible_client.contracts.captures import (
     CaptureEnvelope,
     CaptureEnvelopeAny,
-    CaptureEnvelopeV1,
     CaptureRunCoordinate,
-    CaptureRunCoordinateV1,
     capture_digest,
 )
 from cruxible_client.contracts.errors import FormatError

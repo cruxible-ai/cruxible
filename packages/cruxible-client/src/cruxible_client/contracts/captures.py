@@ -46,6 +46,15 @@ from cruxible_client.contracts._capture_decodings import (
 from cruxible_client.contracts._capture_decodings import (
     CaptureDecodingLimits as CaptureDecodingLimits,
 )
+from cruxible_client.contracts._legacy.captures import (
+    _RUN_ID_RE as _RUN_ID_RE,
+)
+from cruxible_client.contracts._legacy.captures import (
+    CaptureEnvelopeV1 as _CaptureEnvelopeV1,
+)
+from cruxible_client.contracts._legacy.captures import (
+    CaptureRunCoordinateV1 as _CaptureRunCoordinateV1,
+)
 from cruxible_client.contracts.artifacts import (
     ArtifactIdentity,
     ArtifactLifecycle,
@@ -106,6 +115,7 @@ from cruxible_client.contracts.source_references import (
     EvidenceCommitment,
     ExternalSourceReference,
     LedgerSourceReference,
+    SourceEffectiveTime,
     SourceReference,
     validate_source_commitment,
 )
@@ -127,7 +137,6 @@ if TYPE_CHECKING:
     from cruxible_client.contracts.projection import AcceptedCoordinate
 
 _CONTRACT_ID_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,255}$")
-_RUN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,255}$")
 _RUN_ID_V2_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$")
 
 DIRECT_SELF_ASSERTED_CONTRACT_ID = "playbill.direct-self-asserted-v1"
@@ -1743,28 +1752,6 @@ def evaluate_capture_contract_law(
     )
 
 
-class CaptureRunCoordinateV1(_StrictCaptureModel):
-    tag: Literal["playbill-capture-run-coordinate-v1"] = "playbill-capture-run-coordinate-v1"
-    run_kind: Literal["procedure", "watcher", "provider"]
-    run_id: str
-    bound_generation: str
-    executable_identity: ArtifactIdentity
-    executable_digest: str
-
-    @field_validator("run_id")
-    @classmethod
-    def _run_id(cls, value: str) -> str:
-        if not _RUN_ID_RE.fullmatch(value):
-            raise ValueError("Capture run_id is not canonical")
-        return value
-
-    @field_validator("bound_generation", "executable_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
-
-
 class CaptureRunCoordinate(_StrictCaptureModel):
     """Capture-v2 run coordinate with the Provider lane's widened run-id grammar."""
 
@@ -1787,73 +1774,6 @@ class CaptureRunCoordinate(_StrictCaptureModel):
     def _digest(cls, value: str) -> str:
         Sha256Value.from_tagged(value)
         return value
-
-
-class SourceEffectiveTime(_StrictCaptureModel):
-    tag: Literal["playbill-source-effective-time-v1"] = "playbill-source-effective-time-v1"
-    effective_from: datetime
-    effective_until: datetime | None = None
-
-    @model_validator(mode="after")
-    def _interval(self) -> "SourceEffectiveTime":
-        if self.effective_from.tzinfo is None or self.effective_from.utcoffset() is None:
-            raise ValueError("source effective time must be timezone-aware")
-        if self.effective_until is not None:
-            if self.effective_until.tzinfo is None or self.effective_until.utcoffset() is None:
-                raise ValueError("source effective time must be timezone-aware")
-            if self.effective_until <= self.effective_from:
-                raise ValueError("source effective interval must be increasing")
-        return self
-
-
-class CaptureEnvelopeV1(_StrictCaptureModel):
-    tag: Literal["playbill-capture-envelope-v1"] = "playbill-capture-envelope-v1"
-    capture_contract_digest: str
-    source: SourceReference
-    commitment: EvidenceCommitment
-    run_coordinate: CaptureRunCoordinateV1
-    run_receipt_digest: str
-    producer: ArtifactIdentity
-    producer_binding_digest: str
-    observed_at: datetime
-    source_effective_time: SourceEffectiveTime | None = None
-    reducer_digest: str | None = None
-    input_receipt_set_manifest_digest: str | None = None
-
-    @field_validator(
-        "capture_contract_digest",
-        "run_receipt_digest",
-        "producer_binding_digest",
-        "reducer_digest",
-        "input_receipt_set_manifest_digest",
-    )
-    @classmethod
-    def _digest(cls, value: str | None) -> str | None:
-        if value is not None:
-            Sha256Value.from_tagged(value)
-        return value
-
-    @field_validator("observed_at")
-    @classmethod
-    def _observed_at(cls, value: datetime) -> datetime:
-        if value.tzinfo is None or value.utcoffset() is None:
-            raise ValueError("Capture observed_at must be timezone-aware")
-        return value
-
-    @model_validator(mode="after")
-    def _envelope_shape(self) -> "CaptureEnvelopeV1":
-        validate_source_commitment(self.source, self.commitment)
-        if isinstance(self.source, ExternalSourceReference):
-            if self.source.producer_binding_digest != self.producer_binding_digest:
-                raise ValueError("external source and envelope producer bindings differ")
-        derived = (
-            self.reducer_digest is not None or self.input_receipt_set_manifest_digest is not None
-        )
-        if derived != (
-            self.reducer_digest is not None and self.input_receipt_set_manifest_digest is not None
-        ):
-            raise ValueError("derived Captures require reducer and input receipt-set together")
-        return self
 
 
 class ProviderInvocationCaptureEvidence(_StrictCaptureModel):
@@ -1937,6 +1857,21 @@ class ProcedureEgressCaptureEvidence(_StrictCaptureModel):
         return value
 
 
+class SourceAdmissionCaptureEvidence(_StrictCaptureModel):
+    """Governed source-admission evidence carrying no Provider or Procedure receipt."""
+
+    tag: Literal["cruxible-capture-source-admission-evidence-v1"] = (
+        "cruxible-capture-source-admission-evidence-v1"
+    )
+    source_admission_receipt_digest: str
+
+    @field_validator("source_admission_receipt_digest")
+    @classmethod
+    def _digest(cls, value: str) -> str:
+        Sha256Value.from_tagged(value)
+        return value
+
+
 @runtime_checkable
 class ProcedureProducerReceiptProtocol(Protocol):
     """Client-side structural view of one daemon-owned Procedure producer receipt."""
@@ -2000,7 +1935,7 @@ class VerifiedCaptureMemo:
     """
 
     capture_digest: str
-    envelope: CaptureEnvelopeV1 | CaptureEnvelope
+    envelope: _CaptureEnvelopeV1 | CaptureEnvelope
     contract_digest: str
     #: The accepted producer artifact digest consulted; None when the
     #: executable is the contract itself.
@@ -2183,7 +2118,9 @@ class ProviderResultToExternalCapture(_StrictCaptureModel):
 
 
 CaptureProductionEvidence = Annotated[
-    ProviderInvocationCaptureEvidence | ProcedureEgressCaptureEvidence,
+    ProviderInvocationCaptureEvidence
+    | ProcedureEgressCaptureEvidence
+    | SourceAdmissionCaptureEvidence,
     Field(discriminator="tag"),
 ]
 
@@ -2258,6 +2195,15 @@ class CaptureEnvelope(_StrictCaptureModel):
                 )
             if self.producer_receipt_digest != evidence.invocation_receipt_digest:
                 raise ValueError("provider Capture invocation_receipt_digest does not correspond")
+        elif isinstance(evidence, SourceAdmissionCaptureEvidence):
+            if (
+                self.producer.kind != "Principal"
+                or self.run_coordinate.run_kind != "provider"
+                or self.run_coordinate.executable_identity.kind != "CaptureContract"
+                or self.run_coordinate.executable_digest != self.capture_contract_digest
+                or self.producer_receipt_digest != evidence.source_admission_receipt_digest
+            ):
+                raise ValueError("source-admission Capture production evidence does not correspond")
         elif (
             self.producer.kind != "Procedure"
             or self.run_coordinate.run_kind != "procedure"
@@ -2270,15 +2216,23 @@ class CaptureEnvelope(_StrictCaptureModel):
 
 
 CaptureEnvelopeAny = Annotated[
-    CaptureEnvelopeV1 | CaptureEnvelope,
+    _CaptureEnvelopeV1 | CaptureEnvelope,
     Field(discriminator="tag"),
 ]
-_CAPTURE_ENVELOPE_ADAPTER: TypeAdapter[CaptureEnvelopeV1 | CaptureEnvelope] = TypeAdapter(
+_CAPTURE_ENVELOPE_ADAPTER: TypeAdapter[_CaptureEnvelopeV1 | CaptureEnvelope] = TypeAdapter(
     CaptureEnvelopeAny
 )
 
 
-def render_capture_envelope(envelope: CaptureEnvelopeV1 | CaptureEnvelope) -> bytes:
+def capture_receipt_digest(envelope: CaptureEnvelopeAny) -> str:
+    """Return the producer or run receipt digest carried by any Capture envelope."""
+
+    if isinstance(envelope, CaptureEnvelope):
+        return envelope.producer_receipt_digest
+    return envelope.run_receipt_digest
+
+
+def render_capture_envelope(envelope: _CaptureEnvelopeV1 | CaptureEnvelope) -> bytes:
     """Return the exact CAS object bytes; Capture envelopes carry no newline."""
 
     return model_canonical_bytes(envelope)
@@ -2286,12 +2240,12 @@ def render_capture_envelope(envelope: CaptureEnvelopeV1 | CaptureEnvelope) -> by
 
 #: Envelopes parsed once per exact bytes and shared sealed: one Capture cited by a
 #: whole fan-out of Claims is read back once per citing Claim.
-_CAPTURE_ENVELOPE_PARSES: ParseMemo[CaptureEnvelopeV1 | CaptureEnvelope] = ParseMemo(
+_CAPTURE_ENVELOPE_PARSES: ParseMemo[_CaptureEnvelopeV1 | CaptureEnvelope] = ParseMemo(
     capacity=4096, max_bytes=32 * 1024 * 1024
 )
 
 
-def parse_capture_envelope(content: bytes) -> CaptureEnvelopeV1 | CaptureEnvelope:
+def parse_capture_envelope(content: bytes) -> _CaptureEnvelopeV1 | CaptureEnvelope:
     """Parse one Capture envelope once per exact bytes; see ``content_memo``."""
 
     return _CAPTURE_ENVELOPE_PARSES.parse(
@@ -2299,7 +2253,7 @@ def parse_capture_envelope(content: bytes) -> CaptureEnvelopeV1 | CaptureEnvelop
     )
 
 
-def _parse_capture_envelope(content: bytes) -> CaptureEnvelopeV1 | CaptureEnvelope:
+def _parse_capture_envelope(content: bytes) -> _CaptureEnvelopeV1 | CaptureEnvelope:
     try:
         envelope = _CAPTURE_ENVELOPE_ADAPTER.validate_json(content)
     except ValidationError as exc:
@@ -2320,7 +2274,7 @@ def _parse_capture_envelope(content: bytes) -> CaptureEnvelopeV1 | CaptureEnvelo
 
 
 @sealed_memo
-def capture_digest(envelope: CaptureEnvelopeV1 | CaptureEnvelope) -> CasDigest:
+def capture_digest(envelope: _CaptureEnvelopeV1 | CaptureEnvelope) -> CasDigest:
     return CasDigest(hashlib.sha256(render_capture_envelope(envelope)).hexdigest())
 
 
@@ -2593,7 +2547,7 @@ class LedgerMaterialResolverProtocol(Protocol):
 class DirectCaptureBuildResult(_StrictCaptureModel):
     contract: CaptureContractAny
     contract_digest: str
-    envelope: CaptureEnvelopeV1
+    envelope: _CaptureEnvelopeV1
     capture_digest: str
     source_body_digest: str
     source_body_materialized: bool
@@ -2857,7 +2811,7 @@ def capture_is_recorded_derive(envelope: CaptureEnvelopeAny, contract: CaptureCo
 
 class CaptureBuildResult(_StrictCaptureModel):
     contract_digest: str
-    envelope: CaptureEnvelopeV1 | CaptureEnvelope
+    envelope: _CaptureEnvelopeV1 | CaptureEnvelope
     capture_digest: str
     commitment_digest: str
     source_body_materialized: bool
@@ -2892,7 +2846,7 @@ def _store_capture_envelope(
     *,
     store: CaptureObjectStoreProtocol,
     contract: CaptureContractAny,
-    envelope: CaptureEnvelopeV1,
+    envelope: _CaptureEnvelopeV1,
     source_body_digest: str,
     source_body_materialized: bool,
 ) -> DirectCaptureBuildResult:
@@ -2963,7 +2917,7 @@ def build_foreign_source_capture(
             "selection": selection.model_dump(mode="json"),
         },
     ).tagged
-    envelope = CaptureEnvelopeV1(
+    envelope = _CaptureEnvelopeV1(
         capture_contract_digest=contract_digest_value,
         source=ExternalSourceReference(
             source_identity=selection.logical_source_identity,
@@ -2987,7 +2941,7 @@ def build_foreign_source_capture(
             byte_length=len(selected),
             materialization="cas",
         ),
-        run_coordinate=CaptureRunCoordinateV1(
+        run_coordinate=_CaptureRunCoordinateV1(
             run_kind="provider",
             run_id=f"foreign-source:{claim_id.casefold()}",
             bound_generation=accepted_coordinate.generation_root,
@@ -3062,7 +3016,7 @@ def build_working_selection_capture(
             "source_id": source_id,
         },
     ).tagged
-    envelope = CaptureEnvelopeV1(
+    envelope = _CaptureEnvelopeV1(
         capture_contract_digest=contract_digest_value,
         source=ExternalSourceReference(
             source_identity=source_id,
@@ -3079,7 +3033,7 @@ def build_working_selection_capture(
             byte_length=len(selected_content),
             materialization="cas",
         ),
-        run_coordinate=CaptureRunCoordinateV1(
+        run_coordinate=_CaptureRunCoordinateV1(
             run_kind="provider",
             run_id=f"foreign-source:{claim_id.casefold()}",
             bound_generation=accepted_coordinate.generation_root,
@@ -3221,7 +3175,7 @@ def build_snapshot_selection_capture(
             "source_id": source_id,
         },
     ).tagged
-    envelope = CaptureEnvelopeV1(
+    envelope = _CaptureEnvelopeV1(
         capture_contract_digest=contract_digest_value,
         source=ExternalSourceReference(
             source_identity=source_id,
@@ -3238,7 +3192,7 @@ def build_snapshot_selection_capture(
             byte_length=committed_length,
             materialization="cas",
         ),
-        run_coordinate=CaptureRunCoordinateV1(
+        run_coordinate=_CaptureRunCoordinateV1(
             run_kind="provider",
             run_id=f"snapshot-source:{claim_id.casefold()}",
             bound_generation=accepted_coordinate.generation_root,
@@ -3263,7 +3217,7 @@ def _store_general_capture(
     *,
     store: CaptureObjectStoreProtocol,
     contract: CaptureContractAny,
-    envelope: CaptureEnvelopeV1 | CaptureEnvelope,
+    envelope: _CaptureEnvelopeV1 | CaptureEnvelope,
     source_body_materialized: bool,
 ) -> CaptureBuildResult:
     metadata = store.store(render_capture_envelope(envelope))
@@ -3329,7 +3283,7 @@ class ObservedContent:
     digest: str
 
 
-def observed_content(envelope: CaptureEnvelopeV1 | CaptureEnvelope) -> ObservedContent:
+def observed_content(envelope: _CaptureEnvelopeV1 | CaptureEnvelope) -> ObservedContent:
     """The content identity of what a Capture observed."""
 
     return ObservedContent(digest=envelope.commitment.digest)
@@ -3733,7 +3687,7 @@ def build_cas_capture(
     store: CaptureObjectStoreProtocol,
     contract: CaptureContractAny,
     source_body: bytes,
-    run_coordinate: CaptureRunCoordinateV1,
+    run_coordinate: _CaptureRunCoordinateV1,
     run_receipt_digest: str,
     producer: ArtifactIdentity,
     producer_binding_digest: str,
@@ -3749,7 +3703,7 @@ def build_cas_capture(
     if len(source_body) > contract.selection_budget.max_bytes:
         raise CaptureFormatError("CAS observation exceeds its CaptureContract byte budget")
     body = store.store(source_body)
-    envelope = CaptureEnvelopeV1(
+    envelope = _CaptureEnvelopeV1(
         capture_contract_digest=capture_contract_digest(contract).tagged,
         source=CasSourceReference(content_digest=body.digest),
         commitment=EvidenceCommitment(
@@ -3810,7 +3764,7 @@ def build_coordinator_self_source_capture(
             "generation_root": accepted_coordinate.generation_root,
         },
     ).tagged
-    run_coordinate = CaptureRunCoordinateV1(
+    run_coordinate = _CaptureRunCoordinateV1(
         run_kind="provider",
         run_id=f"{_COORDINATOR_RUN_PREFIX}{claim_id.casefold()}",
         bound_generation=accepted_coordinate.generation_root,
@@ -3863,7 +3817,7 @@ def build_coordinator_self_source_capture(
     stored = store.store(body)
     if stored.digest != body_digest:
         raise CasError("coordinator self-source body CAS digest did not reproduce")
-    envelope = CaptureEnvelopeV1(
+    envelope = _CaptureEnvelopeV1(
         capture_contract_digest=contract_digest_value,
         source=ExternalSourceReference(
             source_identity=location.source_id,
@@ -3902,7 +3856,7 @@ def build_ledger_capture(
     contract: CaptureContractAny,
     source: LedgerSourceReference,
     source_body: bytes,
-    run_coordinate: CaptureRunCoordinateV1,
+    run_coordinate: _CaptureRunCoordinateV1,
     run_receipt_digest: str,
     producer: ArtifactIdentity,
     producer_binding_digest: str,
@@ -3918,7 +3872,7 @@ def build_ledger_capture(
     if len(source_body) > contract.selection_budget.max_bytes:
         raise CaptureFormatError("ledger observation exceeds its CaptureContract byte budget")
     body_digest = CasDigest(hashlib.sha256(source_body).hexdigest()).tagged
-    envelope = CaptureEnvelopeV1(
+    envelope = _CaptureEnvelopeV1(
         capture_contract_digest=capture_contract_digest(contract).tagged,
         source=source,
         commitment=EvidenceCommitment(
@@ -3949,7 +3903,7 @@ def build_derived_cas_capture(
     output_body: bytes,
     manifest: InputReceiptSetManifest,
     reducer_digest: str,
-    run_coordinate: CaptureRunCoordinateV1,
+    run_coordinate: _CaptureRunCoordinateV1,
     run_receipt_digest: str,
     producer: ArtifactIdentity,
     producer_binding_digest: str,
@@ -3969,7 +3923,7 @@ def build_derived_cas_capture(
     if stored_manifest.digest != expected_manifest:
         raise CasError("input receipt-set manifest CAS digest did not reproduce")
     output = store.store(output_body)
-    envelope = CaptureEnvelopeV1(
+    envelope = _CaptureEnvelopeV1(
         capture_contract_digest=capture_contract_digest(contract).tagged,
         source=CasSourceReference(content_digest=output.digest),
         commitment=EvidenceCommitment(
@@ -4137,7 +4091,7 @@ def verify_capture(
     producer_receipt_resolver: ProducerReceiptResolverProtocol | None = None,
     require_production_proof: bool = True,
     erased_bodies: frozenset[str] = frozenset(),
-) -> CaptureEnvelopeV1 | CaptureEnvelope:
+) -> _CaptureEnvelopeV1 | CaptureEnvelope:
     """Replay one envelope and every proof available for its source kind.
 
     ``require_production_proof`` is the check for a Capture cited as new
@@ -4303,7 +4257,7 @@ def _verified_manifest_index(
 
 
 def required_capture_bodies(
-    envelope: CaptureEnvelopeV1 | CaptureEnvelope, capture_digest: str
+    envelope: _CaptureEnvelopeV1 | CaptureEnvelope, capture_digest: str
 ) -> tuple[str, ...]:
     """Every retained Capture-side body verification requires, in one list.
 
@@ -4345,7 +4299,9 @@ def _journal_proof_still_answers(
     """
 
     envelope = memo.envelope
-    if not isinstance(envelope, CaptureEnvelope):
+    if not isinstance(envelope, CaptureEnvelope) or isinstance(
+        envelope.production_evidence, SourceAdmissionCaptureEvidence
+    ):
         return True
     run_id = envelope.run_coordinate.run_id
     try:
@@ -4410,7 +4366,7 @@ def _verify_capture_once(
     require_production_proof: bool,
     erased_bodies: frozenset[str] = frozenset(),
     extra_required_bodies: list[str] | None = None,
-) -> CaptureEnvelopeV1 | CaptureEnvelope:
+) -> _CaptureEnvelopeV1 | CaptureEnvelope:
     content = store.read(
         digest,
         access=BodyAccessContext(principal_id="playbill-compiler", can_read_body=True),
@@ -4425,7 +4381,7 @@ def _verify_capture_once(
     if not erased <= set(capture_retained_body_digests(envelope)):
         raise CaptureFormatError("erased bodies are not retained bodies of this Capture")
     executable = envelope.run_coordinate.executable_identity
-    if isinstance(envelope, CaptureEnvelopeV1):
+    if isinstance(envelope, _CaptureEnvelopeV1):
         if executable == contract.identity:
             if envelope.run_coordinate.executable_digest != expected_contract:
                 raise CaptureFormatError("Capture run coordinate differs from its contract")
@@ -4444,13 +4400,27 @@ def _verify_capture_once(
                 "a version-1 Capture under a contract that is not self-asserted carries no "
                 "producer receipt, so it cannot be cited as new evidence",
             )
+    elif isinstance(envelope.production_evidence, SourceAdmissionCaptureEvidence):
+        if (
+            executable != contract.identity
+            or envelope.run_coordinate.executable_digest != expected_contract
+        ):
+            raise CaptureFormatError("Capture run coordinate differs from its contract")
+        if require_production_proof and not capture_contract_is_self_asserted(contract):
+            raise CaptureProductionUnproven(
+                "no_production_record",
+                "a source-admission Capture under a contract that is not self-asserted carries "
+                "no provider or procedure producer receipt, so it cannot be cited as new evidence",
+            )
     elif executable != envelope.producer or not producer_version_admitted(
         producer_artifact_digests,
         executable.qualified,
         envelope.run_coordinate.executable_digest,
     ):
         raise CaptureFormatError("Capture v2 producer does not resolve at its exact digest")
-    if isinstance(envelope, CaptureEnvelope):
+    if isinstance(envelope, CaptureEnvelope) and not isinstance(
+        envelope.production_evidence, SourceAdmissionCaptureEvidence
+    ):
         if producer_receipt_resolver is None:
             raise CaptureFormatError(
                 "Capture producer receipt resolver is unavailable for "
@@ -4874,12 +4844,10 @@ __all__ = [
     "CaptureBuildResult",
     "CaptureComponentRegistry",
     "CaptureEnvelopeAny",
-    "CaptureEnvelopeV1",
     "CaptureEnvelope",
     "CaptureFormatError",
     "CaptureObjectStoreProtocol",
     "CaptureRetentionErasurePolicy",
-    "CaptureRunCoordinateV1",
     "CaptureRunCoordinate",
     "CaptureSelectionBudget",
     "COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT",
@@ -4923,6 +4891,7 @@ __all__ = [
     "ProviderResultToExternalCapture",
     "ProviderInvocationCaptureEvidence",
     "LedgerMaterialResolverProtocol",
+    "SourceAdmissionCaptureEvidence",
     "SourceEffectiveTime",
     "build_coordinator_self_source_capture",
     "build_cas_capture",
@@ -4947,6 +4916,7 @@ __all__ = [
     "capture_retained_body_digests",
     "capture_component_pin",
     "capture_digest",
+    "capture_receipt_digest",
     "foreign_source_capture_contract",
     "foreign_source_contract_id",
     "snapshot_source_capture_contract",

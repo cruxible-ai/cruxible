@@ -3,6 +3,10 @@
 import hashlib
 from datetime import datetime
 
+from cruxible_client.contracts._legacy.captures import (
+    CaptureEnvelopeV1,
+    CaptureRunCoordinateV1,
+)
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.canonical import CasDigest, Sha256Value, typed_digest
 from cruxible_client.contracts.captures import (
@@ -10,10 +14,8 @@ from cruxible_client.contracts.captures import (
     DIRECT_EXTERNAL_SELECTOR_TYPE,
     DIRECT_SELF_ASSERTED_CAPTURE_CONTRACT,
     DIRECT_SOURCE_IDENTITY,
-    CaptureEnvelopeV1,
     CaptureFormatError,
     CaptureObjectStoreProtocol,
-    CaptureRunCoordinateV1,
     DirectByteSpanSelection,
     DirectCaptureBuildResult,
     DirectClaimSource,

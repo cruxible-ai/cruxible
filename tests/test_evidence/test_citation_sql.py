@@ -10,13 +10,15 @@ from pathlib import Path
 
 import pytest
 
+from cruxible_client.contracts._legacy.captures import (
+    CaptureEnvelopeV1,
+    CaptureRunCoordinateV1,
+)
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactLifecycle
 from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.captures import (
     FOREIGN_SOURCE_COORDINATE_TYPE,
     FOREIGN_SOURCE_SELECTOR_TYPE,
-    CaptureEnvelopeV1,
-    CaptureRunCoordinateV1,
     capture_contract_digest,
     capture_contract_path,
     render_capture_contract,

@@ -11,9 +11,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
+from cruxible_client.contracts._legacy.captures import CaptureEnvelopeV1
 from cruxible_client.contracts.canonical import Sha256Value, canonical_bytes, normalize_canonical
 from cruxible_client.contracts.captures import (
-    CaptureEnvelopeV1,
     CaptureObjectStoreProtocol,
     SourceEffectiveTime,
     capture_contract_digest,

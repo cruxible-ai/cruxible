@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Annotated, Literal, Protocol, cast, runtime_ch
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from cruxible_client.contracts._legacy.captures import CaptureRunCoordinateV1
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactPin
 from cruxible_client.contracts.canonical import (
     CandidateDigest,
@@ -47,7 +48,6 @@ from cruxible_client.contracts.captures import (
 from cruxible_client.contracts.captures import (
     CaptureObjectStoreProtocol,
     CaptureRunCoordinate,
-    CaptureRunCoordinateV1,
     build_cas_capture,
     build_procedure_capture_v2,
     capture_contract_digest,

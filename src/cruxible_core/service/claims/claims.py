@@ -17,8 +17,7 @@ from cruxible_client.contracts.accepted_attestations import (
 from cruxible_client.contracts.capture_reads import BodyRestricted
 from cruxible_client.contracts.captures import (
     AcceptedCaptureContract,
-    CaptureEnvelope,
-    CaptureEnvelopeV1,
+    CaptureEnvelopeAny,
 )
 from cruxible_client.contracts.claim_types import (
     ClaimType,
@@ -422,7 +421,7 @@ def materialize_playbill_claim_view(
     claim: ClaimArtifact | None = None,
     claim_types: MutableMapping[str, ClaimType] | None = None,
     contracts: Mapping[str, AcceptedCaptureContract] | None = None,
-    envelopes: MutableMapping[str, CaptureEnvelopeV1 | CaptureEnvelope | None] | None = None,
+    envelopes: MutableMapping[str, CaptureEnvelopeAny | None] | None = None,
     superseded_contracts: MutableMapping[str, AcceptedCaptureContract | None] | None = None,
 ) -> ClaimViewRecord:
     """Shared single/batch admission semantics; binding and selection happen upstream."""
@@ -610,7 +609,7 @@ def _claim_admission_accounts(
     coordinate: AcceptedProjectionCoordinate | None = None,
     claim_types: MutableMapping[str, ClaimType] | None = None,
     contracts: Mapping[str, AcceptedCaptureContract] | None = None,
-    envelopes: MutableMapping[str, CaptureEnvelopeV1 | CaptureEnvelope | None] | None = None,
+    envelopes: MutableMapping[str, CaptureEnvelopeAny | None] | None = None,
     superseded_contracts: MutableMapping[str, AcceptedCaptureContract | None] | None = None,
 ) -> tuple[CaptureAdmissionAccountV1, ...]:
     from cruxible_core.evidence.attestation_verification import _capture_contracts

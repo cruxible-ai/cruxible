@@ -17,6 +17,10 @@ from pathlib import Path
 
 import pytest
 
+from cruxible_client.contracts._legacy.captures import (
+    CaptureEnvelopeV1,
+    CaptureRunCoordinateV1,
+)
 from cruxible_client.contracts.authoring.models import (
     ChangeSetAuthoringPayload,
     ClaimAuthoringPayload,
@@ -26,11 +30,9 @@ from cruxible_client.contracts.authoring.models import (
 )
 from cruxible_client.contracts.captures import (
     CaptureEnvelope,
-    CaptureEnvelopeV1,
     CaptureFormatError,
     CaptureProductionRecord,
     CaptureProductionUnproven,
-    CaptureRunCoordinateV1,
     build_cas_capture,
     capture_contract_digest,
     capture_digest,

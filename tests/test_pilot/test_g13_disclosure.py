@@ -390,6 +390,7 @@ def test_a_mixed_depth_derive_chain_propagates_restriction_through_every_depende
 
     from datetime import UTC, datetime
 
+    from cruxible_client.contracts._legacy.captures import CaptureRunCoordinateV1
     from cruxible_client.contracts.artifacts import ArtifactIdentity
     from cruxible_client.contracts.canonical import ArtifactDigest, Sha256Value, typed_digest
     from cruxible_client.contracts.capture_contract_inputs import (
@@ -397,7 +398,6 @@ def test_a_mixed_depth_derive_chain_propagates_restriction_through_every_depende
         lower_capture_contract_input,
     )
     from cruxible_client.contracts.captures import (
-        CaptureRunCoordinateV1,
         InputReceiptSetManifest,
         build_derived_cas_capture,
         capture_contract_digest,

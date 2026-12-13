@@ -7,6 +7,10 @@ from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from cruxible_client.contracts._legacy.captures import (
+    CaptureEnvelopeV1,
+    CaptureRunCoordinateV1,
+)
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.canonical import (
     Sha256Value,
@@ -20,9 +24,7 @@ from cruxible_client.contracts.captures import (
     CaptureContractV1,
     CaptureEnvelope,
     CaptureEnvelopeAny,
-    CaptureEnvelopeV1,
     CaptureObjectStoreProtocol,
-    CaptureRunCoordinateV1,
     CaptureSelectionBudget,
     ProviderInvocationCaptureEvidence,
     SourceEffectiveTime,
