@@ -673,14 +673,14 @@ def test_source_is_served_on_the_direct_lane_and_terminals_only_on_a_line() -> N
 def test_the_sdk_authors_a_source_node(tmp_path: Path) -> None:
     """The SDK authors the same Source graph the run lane executes."""
 
-    from cruxible_client.authoring.sdk import Cruxible, ProcedureDraft
+    from cruxible_client.contracts.authoring.inputs import ProcedureInput
+    from cruxible_client.contracts.write import WriteRequest
 
     _instance, _owner, procedure, _root, _policy_artifact = _world(tmp_path)
-    draft = Cruxible.procedure(
-        object(),
-        definition=_sdk_procedure_input(procedure),
-    )
-    assert isinstance(draft, ProcedureDraft)
+    definition = _sdk_procedure_input(procedure)
+    assert isinstance(definition, ProcedureInput)
+    request = WriteRequest(because="Author source procedure.", definitions=(definition,))
+    assert request.definitions == (definition,)
 
 
 # --- the served direct lane --------------------------------------------------

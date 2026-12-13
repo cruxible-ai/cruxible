@@ -2015,24 +2015,29 @@ def _line_disabled_by_upgrade(root: Path, monkeypatch: pytest.MonkeyPatch) -> No
         first = _package(root / "before", checkout, name="kit-call", increment=1)
         _install(world, first)
         _author(world)
-        intent = (
-            world.pb.changes(rationale="Exercise the upgrade repair for an enabled Line.")
-            .line(
-                name="user.upgrade",
-                procedure=PROCEDURE,
-                parameters={"n": 2},
-                max_authority="observe",
+        from cruxible_client.contracts.authoring.inputs import LineInput, TriggerInput
+
+        with world.pb.tx(
+            because="Exercise the upgrade repair for an enabled Line.",
+            accept="never",
+        ) as tx:
+            tx.add_definitions(
+                LineInput(
+                    kind="line",
+                    name="user.upgrade",
+                    procedure_name=PROCEDURE,
+                    parameters={"n": 2},
+                    max_authority="observe",
+                ),
+                TriggerInput(
+                    kind="trigger",
+                    name="user.upgrade-clock",
+                    line_name="user.upgrade",
+                    schedule=CadenceSchedule(interval_seconds=3600),
+                ),
             )
-            .trigger(
-                name="user.upgrade-clock",
-                line="user.upgrade",
-                schedule=CadenceSchedule(interval_seconds=3600),
-            )
-            .prepare()
-        )
-        assert not intent.refused, intent.diagnostics
-        submitted = intent.submit(accept="never")
-        world.approve(submitted._candidate_status.proposal_id)
+        assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+        world.approve(tx.receipt.proposal_id)
         client = _client(world.http)
         original = client.enable_line(world.instance_id, "user.upgrade")
         assert original.state == "enabled"

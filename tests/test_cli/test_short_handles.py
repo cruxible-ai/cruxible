@@ -248,15 +248,17 @@ def test_withdraw_and_reject_name_the_proposal_by_its_handle(daemon: Path) -> No
 def _accepted_kind(daemon: Path) -> None:  # noqa: F811
     """A self-approving instance with the example Subject kind accepted."""
 
+    from cruxible_client.authoring.examples import authoring_example
+
     made = _run("init", "--principal-id", "owner")
     assert made.exit_code == 0, made.output
-    example = _ok("authoring", "example", "subject-kind", principal="owner")
+    example = authoring_example("subject-kind").model_dump(mode="json")
     path = daemon / "kind.json"
-    path.write_text(example.stdout[example.stdout.index("{") :])
-    brief = _ok("authoring", "submit", str(path), "--brief", principal="owner").stdout
-    # The intent and the generation by their handles, as the proposal is.
-    assert re.search(r"^intent: AIT-[0-9a-f]{12}$", brief, re.MULTILINE), brief
-    assert re.search(r"^coordinate: [0-9a-f]{12}$", brief, re.MULTILINE), brief
+    path.write_text(
+        json.dumps({"because": "Declare example SubjectKind.", "definitions": example["members"]})
+    )
+    written = _json(_ok("write", str(path), "--json", principal="owner"))
+    assert written["status"] == "accepted", written
 
 
 def test_write_get_and_the_claim_commands_round_trip_a_claim_handle(daemon: Path) -> None:  # noqa: F811

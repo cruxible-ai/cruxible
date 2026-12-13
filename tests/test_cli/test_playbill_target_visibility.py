@@ -49,8 +49,6 @@ EXPECTED_MUTATING_COMMAND_TARGETS = {
     ("ledger", "set-mirror"): "active",
     ("ledger", "publish"): "active",
     ("document", "propose"): "active",
-    ("claim-type", "propose"): "active",
-    ("capture-contract", "propose"): "active",
     ("claim-type", "migrate"): "active",
     ("claim-type", "retire"): "active",
     ("block", "depublish"): "active",
@@ -63,10 +61,6 @@ EXPECTED_MUTATING_COMMAND_TARGETS = {
     ("claim", "attest"): "active",
     ("prediction", "propose"): "active",
     ("prediction", "settle"): "active",
-    ("authoring", "bind"): "active",
-    ("authoring", "compile"): "active",
-    ("authoring", "preflight"): "active",
-    ("authoring", "submit"): "active",
     ("procedure", "run"): "active",
     ("procedure", "measure"): "active",
     ("procedure", "dispose"): "active",
@@ -513,34 +507,6 @@ def test_host_show_is_a_silent_read_and_cli_adds_transport(
     payload = json.loads(result.stdout)
     assert payload["instance_id"] == "inst_show"
     assert payload["transport"] == f"unix socket {socket}"
-
-
-def test_claim_type_template_does_not_announce_a_write_target(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "cruxible_core.cli.commands._common._get_client",
-        lambda: (_ for _ in ()).throw(AssertionError("template must stay local")),
-    )
-
-    result = CliRunner().invoke(
-        cli,
-        [
-            "--server-url",
-            "https://example.test",
-            "--instance-id",
-            "inst_template",
-            "claim-type",
-            "propose",
-            "--template",
-        ],
-    )
-
-    from cruxible_core.cli.commands.playbill import _CLAIM_TYPE_INVERSE_HINT
-
-    assert result.exit_code == 0, result.output
-    # Only the template's optional-field hint, never a write target line.
-    assert result.stderr == _CLAIM_TYPE_INVERSE_HINT + "\n"
 
 
 def test_workspace_attach_writes_config_only_after_exact_daemon_registration(

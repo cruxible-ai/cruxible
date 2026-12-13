@@ -405,12 +405,10 @@ def test_sdk_source_retains_and_reads_acquisition(
     transport = CruxibleClient(base_url="http://cruxible")
     transport._client = http
     pb = Cruxible._from_client(transport, instance_id=instance_id, workspace=tmp_path)
-    intent = pb.procedure(
-        definition=source._sdk_procedure_input(procedure, _FETCH_BOUNDARIES)
-    ).prepare()
-    assert not intent.refused, intent.diagnostics
-    intent.submit(accept="never")
-    _approve_and_activate(http, instance_id, reviewer, intent.proposal.proposal_id)
+    with pb.tx(because="Declare fetch procedure.", accept="never") as tx:
+        tx.add_definitions(source._sdk_procedure_input(procedure, _FETCH_BOUNDARIES))
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    _approve_and_activate(http, instance_id, reviewer, tx.receipt.proposal_id)
     run = pb.accepted_procedure(procedure.identity.name).run()
     assert run.status == "succeeded", transport.get_procedure_run(instance_id, run.run_id)
     assert run.result["severity"]
@@ -515,10 +513,10 @@ def test_sdk_call_uses_universal_protocol_without_producing_a_capture(
             ),
         }
     )
-    intent = pb.procedure(definition=authored).prepare()
-    assert not intent.refused, intent.diagnostics
-    intent.submit(accept="never")
-    _approve_and_activate(http, instance_id, reviewer, intent.proposal.proposal_id)
+    with pb.tx(because="Declare call procedure.", accept="never") as tx:
+        tx.add_definitions(authored)
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    _approve_and_activate(http, instance_id, reviewer, tx.receipt.proposal_id)
     run = pb.accepted_procedure("replace-me").run()
     state = transport.get_procedure_run(instance_id, run.run_id)
     assert run.status == "succeeded", str(state.terminal)

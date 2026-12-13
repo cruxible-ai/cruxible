@@ -37,7 +37,7 @@ from tests.core_support._claim_type_support import claim_type_input_from_artifac
 from tests.core_support._knowledge_loop_support import SUBJECT_KIND
 from tests.core_support._subject_kind_support import create_by_slug_input
 from tests.test_claims.test_claims import _claim_type
-from tests.test_cli.test_playbill_knowledge_loop_smoke import CLAIM_SOURCE_ID, _claim_authoring
+from tests.test_cli.test_playbill_knowledge_loop_smoke import CLAIM_SOURCE_ID
 
 _IDENTITY_ENV = (
     "CRUXIBLE_PRINCIPAL_ID",
@@ -121,16 +121,29 @@ def test_an_mcp_server_in_an_initialized_folder_acts_as_its_owner(
     assert whoami.identity.can_author is True, whoami.identity.authoring_refusal
 
     # Submit: an attributed proposal, held for approval.
-    proposed = handlers.handle_playbill_propose_claim_type(
+    from cruxible_client.contracts.claim_type_inputs import (
+        ClaimTypeInputRecord,
+        lower_claim_type_input,
+    )
+
+    lowered_ct = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            claim_type_input_from_artifact(_claim_type(), source_ids=(CLAIM_SOURCE_ID,))
+        ),
+        tree={},
+    )
+    proposed = handlers.handle_playbill_write(
         instance_id,
-        claim_type_input_from_artifact(_claim_type(), source_ids=(CLAIM_SOURCE_ID,)),
-        "folder-owner-claim-type",
+        because="Folder owner proposes work item status ClaimType.",
+        definitions=[{"kind": "claim_type", "claim_type": lowered_ct.model_dump(mode="json")}],
         accept="never",
     )
-    proposal = proposed.proposal.proposal
-    assert proposed.proposal.status == "admitted"
-    assert proposal["admission"]["actor_id"] == "owner"
-    proposal_id = proposal["admission"]["proposal_id"]
+    assert proposed.status == "awaiting_approval", proposed
+    assert proposed.proposal is not None
+    proposal_id = proposed.proposal.proposal_id
+    listed = handlers.handle_playbill_list_proposals(instance_id, status="open")
+    (entry,) = [item for item in listed.entries if item.proposal_id == proposal_id]
+    assert entry.actor_id == "owner"
 
     # Approve: signed with the folder owner's key, no signer or key directory named.
     approved = handlers.handle_playbill_approve(
@@ -145,32 +158,44 @@ def test_an_mcp_server_in_an_initialized_folder_acts_as_its_owner(
     _forget_cli_context(world)
     assert _json("whoami")["actor_id"] == "owner"
     _cli("source", "add", "--id", CLAIM_SOURCE_ID, "claim-status.md")
+    subject_members = create_by_slug_input(SUBJECT_KIND, "wi-7", declare=True).model_dump(  # type: ignore[attr-defined]
+        mode="json"
+    )["members"]
     subject = _json(
-        "authoring",
-        "submit",
+        "write",
         _write(
             world["scratch"] / "subject.json",
-            create_by_slug_input(SUBJECT_KIND, "wi-7", declare=True).model_dump(mode="json"),  # type: ignore[attr-defined]
+            {"because": "Declare subject kind and wi-7.", "definitions": subject_members},
         ),
         "--no-accept",
     )
-    _json("proposal", "activate", str(subject["status"]["proposal_id"]))
-    bound = _json(
-        "authoring",
-        "bind",
-        "--file",
-        str(folder / "claim-status.md"),
-        "--anchor",
-        "status: ready",
-        "--payload-file",
+    _json("proposal", "activate", str(subject["proposal"]["proposal_id"]))
+    written = _json(
+        "write",
         _write(
             world["scratch"] / "claim.json",
-            _claim_authoring("wi-7", "ready").model_dump(mode="json"),
+            {
+                "because": "Record status from claim-status.md.",
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": f"{SUBJECT_KIND}/wi-7",
+                        "field": _claim_type().predicate,
+                        "value": "ready",
+                        "role": "normative",
+                        "evidence": {
+                            "kind": "file",
+                            "file": "claim-status.md#status: ready",
+                        },
+                    }
+                ],
+            },
         ),
     )
-    submitted = _json("authoring", "submit", "--intent-id", str(bound["certificate"]["intent_id"]))
-    assert submitted["outcome"]["status"] == "landed", submitted["outcome"]
-    claim_id = submitted["intent"]["semantic_identity"]
+    assert written["status"] == "accepted", written
+    claim_id = next(
+        change["claim"] for change in written["changes"] if change.get("claim") is not None
+    )
     attested = handlers.handle_playbill_claim_attest(
         instance_id, claim_id, "support", because="examined from the folder"
     )
