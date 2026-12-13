@@ -14,8 +14,8 @@ checks from a fresh temporary working directory outside the repository checkout:
 3. Runs ``cruxible skills install --dir <tmp>`` from the installed wheel.
 4. Imports the 0.7.0 Python automation SDK surface from the installed wheel,
    verifies ``cruxible orient`` prints the venv ``Docs:`` and ``SDK doc:``
-   paths, and exercises ``cx.change_set().contract(...).capability(...)`` plus
-   atomic ``w.write(draft, w.note(..., about=[draft]))`` through ``cruxible
+   paths, and exercises ``cx.tx(...)`` with Contract/Capability definitions plus
+   atomic ``tx.put(...)`` and ``tx.note(..., about=...)`` through ``cruxible
    python`` against a scratch local daemon started from the installed wheel.
 """
 
@@ -45,12 +45,13 @@ _IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "console_dist", ".mypy_
 
 _SDK_SMOKE_SCRIPT = r"""
 from pathlib import Path
+from typing import Annotated, Literal
 import json
 import sys
 
 import cruxible_client
 import cruxible_core
-from cruxible_client import Cruxible, Subject, cite
+from cruxible_client import Cruxible, Field, Subject, cite
 from cruxible_client.advanced import (
     CapabilityInput,
     CaptureContractInputRecord,
@@ -88,46 +89,46 @@ for symbol in (
 ):
     assert symbol is not None
 
+
+class WheelDemoItem(Subject):
+    '''Wheel smoke item.'''
+
+    kind = "demo.item"
+    slug: Annotated[
+        str, Field(key=True, min_len=1, max_len=64, description="Stable item identifier.")
+    ]
+    status: Annotated[Literal["open", "closed"], Field(description="Current item status.")]
+
+
 with Cruxible.connect() as cx:
-    cs = cx.change_set(rationale="Seed wheel acceptance vocabulary and pure capability.")
-    cs.field(
-        "demo.item",
-        "slug",
-        "string{min_len: 1, max_len: 64}",
-        description="Stable item identifier.",
-        key=True,
-    )
-    cs.field(
-        "demo.item",
-        "status",
-        "enum[open, closed]",
-        description="Current item status.",
-    )
-    defs = (
-        cs.subject_kind(name="demo.item", description="Wheel smoke item.")
-        .contract(
-            "demo.summary-in",
-            version=1,
-            fields={"limit": "int{min: 1}"},
-            description="Input contract for pure derive.",
+    with cx.tx(because="Seed wheel acceptance vocabulary and pure capability.") as def_tx:
+        def_tx.schema(WheelDemoItem)
+        def_tx.add_definitions(
+            ContractInput(
+                kind="contract",
+                name="demo.summary-in",
+                version=1,
+                fields={"limit": "int{min: 1}"},
+                description="Input contract for pure derive.",
+            ),
+            ContractInput(
+                kind="contract",
+                name="demo.summary-out",
+                version=1,
+                fields={"count": "int{min: 0}"},
+                description="Output contract for pure derive.",
+            ),
+            CapabilityInput(
+                kind="capability",
+                name="demo.summarize",
+                version=1,
+                description="Summarize item records purely.",
+                effect="pure",
+                in_="demo.summary-in@1",
+                out="demo.summary-out@1",
+            ),
         )
-        .contract(
-            "demo.summary-out",
-            version=1,
-            fields={"count": "int{min: 0}"},
-            description="Output contract for pure derive.",
-        )
-        .capability(
-            "demo.summarize",
-            version=1,
-            description="Summarize item records purely.",
-            effect="pure",
-            in_="demo.summary-in@1",
-            out="demo.summary-out@1",
-        )
-        .submit()
-    )
-    assert defs.outcome is not None and defs.outcome.status == "landed", defs
+    assert def_tx.receipt is not None and def_tx.receipt.status == "accepted", def_tx.receipt
     cx.refresh()
 
     with cx.tx(because="Create item-1 and link its intake note.") as tx:

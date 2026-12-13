@@ -1034,10 +1034,10 @@ class Cruxible:
     exported floor under ``.cruxible/floor/current/`` is plain files to grep. Write atomically
     with ``with cx.tx(because=...) as tx:`` over plain typed ``Subject`` subclasses (generated
     into ``.cruxible/schema.py`` by ``cruxible stub``), staging schema definitions
-    (``tx.schema``), puts/updates/retirements/notes, and deterministic pipelines
-    (``tx.stage(pipe, ...)``), or single-change helpers (``cx.set``, ``cx.add``, ``cx.rebind``,
-    ``cx.retire``, ``cx.attest``). Next: ``cx.next(expiring_within=...)`` for what needs
-    attention.
+    (``tx.schema``), puts/updates/retirements/notes, and deterministic pipelines built with
+    ``cx.pipeline(...)`` (``tx.stage(pipe, ...)``), or single-change helpers (``cx.set``,
+    ``cx.add``, ``cx.rebind``, ``cx.retire``, ``cx.attest``). Next:
+    ``cx.next(expiring_within=...)`` for what needs attention.
     """
 
     def __init__(

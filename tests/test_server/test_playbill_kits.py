@@ -13,7 +13,6 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from cruxible_client import Cruxible
-from cruxible_client.authoring.sdk import ChangeSetDraft
 from cruxible_client.contracts.artifacts import (
     ArtifactIdentity,
     ArtifactLifecycle,
@@ -21,7 +20,14 @@ from cruxible_client.contracts.artifacts import (
     ArtifactRef,
 )
 from cruxible_client.contracts.attestations import ApprovalStatement
-from cruxible_client.contracts.authoring.inputs import QueryDefinitionInput
+from cruxible_client.contracts.authoring.inputs import (
+    CaptureContractInput,
+    ClaimTypeInput,
+    ClaimTypeSuccessionInput,
+    QueryDefinitionInput,
+    SubjectInput,
+    SubjectKindInput,
+)
 from cruxible_client.contracts.authoring.models import ClaimTypeSuccessionDependent
 from cruxible_client.contracts.captures import (
     CaptureContract,
@@ -153,18 +159,23 @@ class _World:
         successions: tuple[ClaimType, ...] = (),
         dependents: tuple[ClaimTypeSuccessionDependent, ...] = (),
     ) -> None:
-        draft = self.pb.changes(rationale="Shape the account vocabulary.")
-        for definition in definitions:
-            draft.claim_type(definition)
-        for successor in successions:
-            draft.succeed_claim_type(successor, dependents=dependents)
-        intent = draft.prepare()
-        assert not intent.refused, intent.diagnostics
-        submitted = intent.submit(accept="never")
-        assert submitted._candidate_status is not None
-        proposal_id = submitted._candidate_status.proposal_id
-        assert proposal_id is not None
-        self.approve(proposal_id)
+        with self.pb.tx(because="Shape the account vocabulary.", accept="never") as tx:
+            tx.add_definitions(
+                *(
+                    ClaimTypeInput(kind="claim_type", claim_type=definition)
+                    for definition in definitions
+                ),
+                *(
+                    ClaimTypeSuccessionInput(
+                        kind="claim_type_succession",
+                        successor=successor,
+                        dependents=dependents,
+                    )
+                    for successor in successions
+                ),
+            )
+        assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+        self.approve(tx.receipt.proposal_id)
         self.pb.refresh()
 
     def succeed(
@@ -409,17 +420,22 @@ def test_a_later_release_installs_fresh_on_its_own(worlds: tuple[_World, _World]
     assert consumer.tree()[_path(SEATS)] == later.contents()[_path(SEATS)]
 
 
-def _create_by_slug(world: _World, draft: ChangeSetDraft, kind: str, slug: str) -> typing.Any:
-    """Declare ``kind`` keyed by its slug and create ``kind/<slug>`` in ``draft``.
+def _record_account_value(
+    world: _World,
+    slug: str,
+    predicate: str,
+    value: object,
+    *,
+    because: str = "Record Acme's account value.",
+) -> None:
+    """Declare ``acme.account`` keyed by its slug and record one Claim on it."""
 
-    Returns the creation's pending reference, which core resolves to the path it
-    assigns (``kind/<slug>``).
-    """
-
-    declare_by_slug(draft, kind)
-    created = draft.subject(world.pb.new_subject(kind, key=slug))
-    assert created is not None and created.creation is not None
-    return created
+    with world.pb.tx(because=because, accept="never") as tx:
+        declare_by_slug(tx, "acme.account")
+        tx.put_raw("acme.account", slug, {predicate: value}, role="observation")
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    world.approve(tx.receipt.proposal_id)
+    world.pb.refresh()
 
 
 def _claim_paths(world: _World, predicate: str) -> list[str]:
@@ -461,30 +477,13 @@ def test_changing_a_claim_type_carries_its_live_claims_as_a_succession_would(
     publisher, consumer = worlds
     publisher.author(_claim_type(predicate, schema))
     consumer.add(publisher.build("1.0.0"))
-    draft = consumer.pb.changes(rationale="Record Acme's account value.")
-    created = _create_by_slug(consumer, draft, "acme.account", "acme")
-    draft.claim(
-        subject=created,
-        predicate=predicate,
-        value=value,
-        role="observation",
-        rationale="The source records this account value.",
-        supported_by=None,
-        copied_from=None,
-        self_source=f"{predicate}: {value}\n",
-        qualifier=None,
-        effective_period=None,
-        revises=None,
-        dispositions={},
-        subject_definition=None,
-        claim_type_definition=None,
+    _record_account_value(
+        consumer,
+        "acme",
+        predicate,
+        value,
+        because="Record Acme's account value.",
     )
-    intent = draft.prepare()
-    assert not intent.refused, intent.diagnostics
-    submitted = intent.submit(accept="never")
-    assert submitted._candidate_status is not None
-    assert submitted._candidate_status.proposal_id is not None
-    consumer.approve(submitted._candidate_status.proposal_id)
     claim_paths = _claim_paths(consumer, predicate)
     assert len(claim_paths) == 1
     before = parse_claim(consumer.tree()[claim_paths[0]], path=claim_paths[0])
@@ -537,30 +536,13 @@ def test_a_kit_upgrade_carries_a_replace_claim_types_claims_with_their_backing(
     )
     publisher.author(ClaimType.model_validate(replacing.model_dump(mode="python")))
     consumer.add(publisher.build("1.0.0"))
-    draft = consumer.pb.changes(rationale="Record Acme's seats.")
-    created = _create_by_slug(consumer, draft, "acme.account", "acme")
-    draft.claim(
-        subject=created,
-        predicate=SEATS,
-        value=50,
-        role="observation",
-        rationale="The contract says 50 seats.",
-        supported_by=None,
-        copied_from=None,
-        self_source="seats: 50\n",
-        qualifier=None,
-        effective_period=None,
-        revises=None,
-        dispositions={},
-        subject_definition=None,
-        claim_type_definition=None,
+    _record_account_value(
+        consumer,
+        "acme",
+        SEATS,
+        50,
+        because="The contract says 50 seats.",
     )
-    intent = draft.prepare()
-    assert not intent.refused, intent.diagnostics
-    submitted = intent.submit(accept="never")
-    assert submitted._candidate_status is not None
-    assert submitted._candidate_status.proposal_id is not None
-    consumer.approve(submitted._candidate_status.proposal_id)
     (claim_path,) = _claim_paths(consumer, SEATS)
     before = parse_claim(consumer.tree()[claim_path], path=claim_path)
 
@@ -1086,38 +1068,40 @@ def _author_pair_kinds(world: _World) -> None:
 
     from cruxible_client.contracts.query.authored import QuerySpecInput
 
-    draft = world.pb.changes(rationale="Shape the inventory vocabulary.")
-    for predicate, value in (
-        ("acme.inv.iid", {"type": "string"}),
-        ("acme.comp.purl", {"type": "string"}),
-        ("acme.occ.inventory", ("acme.inv",)),
-        ("acme.occ.component", ("acme.comp",)),
-        ("acme.occ.scope", {"type": "string"}),
-    ):
-        draft.claim_type(_claim_type(predicate, value))  # type: ignore[arg-type]
-    draft.subject_kind(name="acme.inv", keys=("acme.inv.iid",))
-    draft.subject_kind(name="acme.comp", keys=("acme.comp.purl",))
-    draft.subject_kind(name="acme.occ", keys=("acme.occ.inventory", "acme.occ.component"))
-    draft.query_definition(
-        QueryDefinitionInput(
-            kind="query_definition",
-            query_definition=QuerySpecInput.model_validate(
-                {
-                    "query": "acme.sbom",
-                    "params": {"inventory": "subject"},
-                    "from": {"i": "acme.inv = $inventory"},
-                    "hops": [{"o": "acme.occ{inventory: i} with scope"}],
-                    "fields": [{"occurrence": "o.subject_id"}, "o.scope"],
-                }
+    with world.pb.tx(because="Shape the inventory vocabulary.", accept="never") as tx:
+        for predicate, value in (
+            ("acme.inv.iid", {"type": "string"}),
+            ("acme.comp.purl", {"type": "string"}),
+            ("acme.occ.inventory", ("acme.inv",)),
+            ("acme.occ.component", ("acme.comp",)),
+            ("acme.occ.scope", {"type": "string"}),
+        ):
+            tx.add_definitions(
+                ClaimTypeInput(kind="claim_type", claim_type=_claim_type(predicate, value))  # type: ignore[arg-type]
+            )
+        tx.add_definitions(
+            SubjectKindInput(kind="subject_kind", name="acme.inv", keys=("acme.inv.iid",)),
+            SubjectKindInput(kind="subject_kind", name="acme.comp", keys=("acme.comp.purl",)),
+            SubjectKindInput(
+                kind="subject_kind",
+                name="acme.occ",
+                keys=("acme.occ.inventory", "acme.occ.component"),
+            ),
+            QueryDefinitionInput(
+                kind="query_definition",
+                query_definition=QuerySpecInput.model_validate(
+                    {
+                        "query": "acme.sbom",
+                        "params": {"inventory": "subject"},
+                        "from": {"i": "acme.inv = $inventory"},
+                        "hops": [{"o": "acme.occ{inventory: i} with scope"}],
+                        "fields": [{"occurrence": "o.subject_id"}, "o.scope"],
+                    }
+                ),
             ),
         )
-    )
-    intent = draft.prepare()
-    assert not intent.refused, intent.diagnostics
-    submitted = intent.submit(accept="never")
-    assert submitted._candidate_status is not None
-    assert submitted._candidate_status.proposal_id is not None
-    world.approve(submitted._candidate_status.proposal_id)
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    world.approve(tx.receipt.proposal_id)
     world.pb.refresh()
 
 
@@ -1166,31 +1150,13 @@ def test_removing_a_kit_retires_its_queries_with_the_kinds_they_walk(
 def _record_seats(world: _World, slug: str) -> None:
     """Accept one Claim of the kit's SEATS about a consumer-declared account."""
 
-    draft = world.pb.changes(rationale="Record the account's seats.")
-    created = _create_by_slug(world, draft, "acme.account", slug)
-    draft.claim(
-        subject=created,
-        predicate=SEATS,
-        value=50,
-        role="observation",
-        rationale="The source records 50 seats.",
-        supported_by=None,
-        copied_from=None,
-        self_source=f"{SEATS}: 50\n",
-        qualifier=None,
-        effective_period=None,
-        revises=None,
-        dispositions={},
-        subject_definition=None,
-        claim_type_definition=None,
+    _record_account_value(
+        world,
+        slug,
+        SEATS,
+        50,
+        because="Record the account's seats.",
     )
-    intent = draft.prepare()
-    assert not intent.refused, intent.diagnostics
-    submitted = intent.submit(accept="never")
-    assert submitted._candidate_status is not None
-    assert submitted._candidate_status.proposal_id is not None
-    world.approve(submitted._candidate_status.proposal_id)
-    world.pb.refresh()
 
 
 def _kit_proposals(world: _World, kit_id: str) -> list[str]:
@@ -1438,15 +1404,10 @@ def _pinning_type(predicate: str, contract: CaptureContract) -> ClaimType:
 
 
 def _author_contract(world: _World, contract: CaptureContract) -> None:
-    draft = world.pb.changes(rationale="Define the orders capture.")
-    draft.capture_contract(contract)
-    intent = draft.prepare()
-    assert not intent.refused, intent.diagnostics
-    submitted = intent.submit(accept="never")
-    assert submitted._candidate_status is not None
-    proposal_id = submitted._candidate_status.proposal_id
-    assert proposal_id is not None
-    world.approve(proposal_id)
+    with world.pb.tx(because="Define the orders capture.", accept="never") as tx:
+        tx.add_definitions(CaptureContractInput(kind="capture_contract", capture_contract=contract))
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    world.approve(tx.receipt.proposal_id)
     world.pb.refresh()
 
 
@@ -1653,14 +1614,10 @@ def _query(name: str, predicates: tuple[str, ...]) -> QueryDefinitionInput:
 
 
 def _author_query(world: _World, definition: QueryDefinitionInput) -> None:
-    draft = world.pb.changes(rationale="Read accounts.")
-    draft.query_definition(definition)
-    intent = draft.prepare()
-    assert not intent.refused, intent.diagnostics
-    submitted = intent.submit(accept="never")
-    assert submitted._candidate_status is not None
-    assert submitted._candidate_status.proposal_id is not None
-    world.approve(submitted._candidate_status.proposal_id)
+    with world.pb.tx(because="Read accounts.", accept="never") as tx:
+        tx.add_definitions(definition)
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    world.approve(tx.receipt.proposal_id)
     world.pb.refresh()
 
 
@@ -1800,15 +1757,18 @@ def test_a_kit_carries_its_subject_kinds_and_their_keys(
     from tests.core_support._subject_kind_support import bare_slug_claim_type
 
     publisher, consumer = worlds
-    draft = publisher.pb.changes(rationale="Name accounts by their slug.")
-    draft.claim_type(bare_slug_claim_type("acme.account"))
-    draft.subject_kind(name="acme.account", keys=("acme.account.slug",), uniqueness="unique")
-    intent = draft.prepare()
-    assert not intent.refused, intent.diagnostics
-    submitted = intent.submit(accept="never")
-    assert submitted._candidate_status is not None
-    assert submitted._candidate_status.proposal_id is not None
-    publisher.approve(submitted._candidate_status.proposal_id)
+    with publisher.pb.tx(because="Name accounts by their slug.", accept="never") as tx:
+        tx.add_definitions(
+            ClaimTypeInput(kind="claim_type", claim_type=bare_slug_claim_type("acme.account")),
+            SubjectKindInput(
+                kind="subject_kind",
+                name="acme.account",
+                keys=("acme.account.slug",),
+                uniqueness="unique",
+            ),
+        )
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    publisher.approve(tx.receipt.proposal_id)
     publisher.pb.refresh()
     bundle = publisher.build("1.0.0")
     assert subject_kind_path("acme.account") in {item.path for item in bundle.manifest.artifacts}
@@ -1817,23 +1777,26 @@ def test_a_kit_carries_its_subject_kinds_and_their_keys(
     path = subject_kind_path("acme.account")
     declared = parse_subject_kind(consumer.tree()[path], path=path)
     assert declared.keys == ("acme.account.slug",) and declared.unique
-    creating = consumer.pb.changes(rationale="Acme is an account.")
-    creating.subject(consumer.pb.new_subject("acme.account", key="Acme Corp"))
-    created = creating.prepare()
-    assert not created.refused, created.diagnostics
-    landed = created.submit(accept="never")
-    assert landed._candidate_status is not None and landed._candidate_status.proposal_id
-    consumer.approve(landed._candidate_status.proposal_id)
+    with consumer.pb.tx(because="Acme is an account.", accept="never") as creating:
+        creating.add_definitions(
+            SubjectInput(kind="subject", subject_kind="acme.account", key="Acme Corp")
+        )
+    assert creating.receipt is not None and creating.receipt.proposal_id is not None
+    consumer.approve(creating.receipt.proposal_id)
     assert "subjects/acme.account/acme-corp.json" in consumer.tree()
 
     # The publisher makes the kind a hint; the upgrade carries the successor.
-    succeed = publisher.pb.changes(rationale="Two accounts may share a slug.")
-    succeed.subject_kind(name="acme.account", keys=("acme.account.slug",), uniqueness="hint")
-    succeeded = succeed.prepare()
-    assert not succeeded.refused, succeeded.diagnostics
-    sent = succeeded.submit(accept="never")
-    assert sent._candidate_status is not None and sent._candidate_status.proposal_id
-    publisher.approve(sent._candidate_status.proposal_id)
+    with publisher.pb.tx(because="Two accounts may share a slug.", accept="never") as succeed:
+        succeed.add_definitions(
+            SubjectKindInput(
+                kind="subject_kind",
+                name="acme.account",
+                keys=("acme.account.slug",),
+                uniqueness="hint",
+            )
+        )
+    assert succeed.receipt is not None and succeed.receipt.proposal_id is not None
+    publisher.approve(succeed.receipt.proposal_id)
     publisher.pb.refresh()
     upgraded = consumer.add(publisher.build("1.1.0"))
     assert upgraded.status in {"accepted", "proposed"}, upgraded
@@ -1852,16 +1815,19 @@ def test_orient_and_get_name_the_kit_that_owns_each_claim_type_and_subject_kind(
     from tests.core_support._subject_kind_support import bare_slug_claim_type
 
     publisher, consumer = worlds
-    draft = publisher.pb.changes(rationale="Name accounts by their slug.")
-    draft.claim_type(bare_slug_claim_type("acme.account"))
-    draft.claim_type(_claim_type(SEATS, {"type": "integer"}))
-    draft.subject_kind(name="acme.account", keys=("acme.account.slug",), uniqueness="unique")
-    intent = draft.prepare()
-    assert not intent.refused, intent.diagnostics
-    submitted = intent.submit(accept="never")
-    assert submitted._candidate_status is not None
-    assert submitted._candidate_status.proposal_id is not None
-    publisher.approve(submitted._candidate_status.proposal_id)
+    with publisher.pb.tx(because="Name accounts by their slug.", accept="never") as tx:
+        tx.add_definitions(
+            ClaimTypeInput(kind="claim_type", claim_type=bare_slug_claim_type("acme.account")),
+            ClaimTypeInput(kind="claim_type", claim_type=_claim_type(SEATS, {"type": "integer"})),
+            SubjectKindInput(
+                kind="subject_kind",
+                name="acme.account",
+                keys=("acme.account.slug",),
+                uniqueness="unique",
+            ),
+        )
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    publisher.approve(tx.receipt.proposal_id)
     publisher.pb.refresh()
     consumer.add(publisher.build("1.0.0"))
     consumer.author(_claim_type(UNOWNED, {"type": "boolean"}))
@@ -2903,14 +2869,15 @@ def _retire(world: _World, predicate: str) -> tuple[str, ...]:
             )
         }
     )
-    draft = world.pb.changes(rationale="We no longer track plans.")
-    draft.succeed_claim_type(retired)
-    submitted = draft.prepare().submit(accept="never")
-    assert submitted._candidate_status is not None
-    assert submitted._candidate_status.proposal_id is not None
-    world.approve(submitted._candidate_status.proposal_id)
+    with world.pb.tx(because="We no longer track plans.", accept="never") as tx:
+        tx.add_definitions(
+            ClaimTypeSuccessionInput(kind="claim_type_succession", successor=retired)
+        )
+    assert tx.receipt is not None and tx.receipt.outcome is not None
+    assert tx.receipt.proposal_id is not None, tx.receipt
+    world.approve(tx.receipt.proposal_id)
     world.pb.refresh()
-    return submitted.kit_warnings
+    return tx.receipt.outcome.kit_warnings
 
 
 def test_s7_an_upgrade_keeps_a_definition_the_consumer_retired(

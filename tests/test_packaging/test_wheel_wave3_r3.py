@@ -81,16 +81,16 @@ _SCRIPT_1_SEED = r"""
 import json
 import sys
 from pathlib import Path
+from typing import Annotated, Literal
 
 import cruxible_client
 import cruxible_core
-from cruxible_client import Cruxible
-from cruxible_client.advanced import CaptureContractInputRecord
+from cruxible_client import Cruxible, Field, Subject
+from cruxible_client.advanced import CaptureContractInput, CaptureContractInputRecord, ContractInput
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.authoring.inputs import (
     QueryDefinitionInput,
     SourceInput,
-    lower_authoring_input,
 )
 from cruxible_client.contracts.query.definitions import QueryDefinitionSpec
 from cruxible_client.contracts.query.grammar import (
@@ -107,82 +107,87 @@ core_file = Path(cruxible_core.__file__).resolve()
 assert client_file.is_relative_to(venv_prefix), client_file
 assert core_file.is_relative_to(venv_prefix), core_file
 
+
+class WheelW3Advisory(Subject):
+    '''Advisory target.'''
+
+    kind = "sec.advisory"
+    slug: Annotated[str, Field(key=True, min_len=1, max_len=64)]
+    status: Annotated[
+        Literal["affected", "not_affected"],
+        Field(role="observation", contracts=("sec.raw_feed",)),
+    ]
+
+
+class WheelW3Tick(Subject):
+    '''Batch tick target.'''
+
+    kind = "sec.tick"
+    tick_id: Annotated[str, Field(key=True, min_len=1, max_len=64)]
+    count: Annotated[int, Field(min=0, max=10000, role="observation", contracts=("sec.raw_feed",))]
+
+
+class WheelW3Baseline(Subject):
+    '''Governed component baseline.'''
+
+    kind = "sec.baseline"
+    component: Annotated[str, Field(key=True, min_len=1, max_len=64)]
+    min_major: Annotated[int, Field(min=1, max=100, role="normative")]
+
+
 with Cruxible.connect() as cx:
-    cs = cx.change_set(rationale="Seed Wave 3 vocabulary, baseline Query, and remote Source.")
-    cs.capture_contract(
-        CaptureContractInputRecord(
-            name="sec.raw_feed",
-            shape="http_response",
-            grade="observed",
-            max_bytes=16384,
-        )
-    )
-    cs.field("sec.advisory", "slug", "string{min_len: 1, max_len: 64}", key=True)
-    cs.field(
-        "sec.advisory",
-        "status",
-        "enum[affected, not_affected]",
-        default_role="observation",
-        evidence=("sec.raw_feed",),
-    )
-    cs.subject_kind(name="sec.advisory", description="Advisory target.")
-
-    cs.field("sec.tick", "tick_id", "string{min_len: 1, max_len: 64}", key=True)
-    cs.field(
-        "sec.tick",
-        "count",
-        "int{min: 0, max: 10000}",
-        default_role="observation",
-        evidence=("sec.raw_feed",),
-    )
-    cs.subject_kind(name="sec.tick", description="Batch tick target.")
-
-    cs.field("sec.baseline", "component", "string{min_len: 1, max_len: 64}", key=True)
-    cs.field(
-        "sec.baseline",
-        "min_major",
-        "int{min: 1, max: 100}",
-        default_role="normative",
-    )
-    cs.subject_kind(name="sec.baseline", description="Governed component baseline.")
-    cs.contract(
-        "sec.baseline_row",
-        version=1,
-        fields={
-            "component": "string{min_len: 1, max_len: 64}",
-            "min_major": "int{min: 1, max_len: 100}" if False else "int{min: 1, max: 100}",
-        },
-        description="Projected baseline row.",
-    )
-    cs.query_definition(
-        QueryDefinitionInput(
-            kind="query_definition",
-            query_definition=QueryDefinitionSpec(
-                identity=ArtifactIdentity(kind="QueryDefinition", name="sec.active_baselines"),
-                entry=QueryEntry(binding="b", subject_kinds=("sec.baseline",)),
-                result_binding="b",
-                projection=QueryProjection(
-                    fields=(
-                        QueryProjectionField(
-                            name="component",
-                            value=QueryClaimValueRef(
-                                binding="b", predicate="sec.baseline.component"
-                            ),
-                        ),
-                        QueryProjectionField(
-                            name="min_major",
-                            value=QueryClaimValueRef(
-                                binding="b", predicate="sec.baseline.min_major"
-                            ),
-                        ),
-                    )
+    with cx.tx(
+        because="Seed Wave 3 vocabulary, baseline Query, and remote Source.",
+        accept="never",
+    ) as tx:
+        tx.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="sec.raw_feed",
+                    shape="http_response",
+                    grade="observed",
+                    max_bytes=16384,
                 ),
-                row_contract="sec.baseline_row@1",
             ),
         )
-    )
-    cs._member(
-        lower_authoring_input(
+        tx.schema(WheelW3Advisory, WheelW3Tick, WheelW3Baseline)
+        tx.add_definitions(
+            ContractInput(
+                kind="contract",
+                name="sec.baseline_row",
+                version=1,
+                fields={
+                    "component": "string{min_len: 1, max_len: 64}",
+                    "min_major": "int{min: 1, max: 100}",
+                },
+                description="Projected baseline row.",
+            ),
+            QueryDefinitionInput(
+                kind="query_definition",
+                query_definition=QueryDefinitionSpec(
+                    identity=ArtifactIdentity(kind="QueryDefinition", name="sec.active_baselines"),
+                    entry=QueryEntry(binding="b", subject_kinds=("sec.baseline",)),
+                    result_binding="b",
+                    projection=QueryProjection(
+                        fields=(
+                            QueryProjectionField(
+                                name="component",
+                                value=QueryClaimValueRef(
+                                    binding="b", predicate="sec.baseline.component"
+                                ),
+                            ),
+                            QueryProjectionField(
+                                name="min_major",
+                                value=QueryClaimValueRef(
+                                    binding="b", predicate="sec.baseline.min_major"
+                                ),
+                            ),
+                        )
+                    ),
+                    row_contract="sec.baseline_row@1",
+                ),
+            ),
             SourceInput(
                 kind="source",
                 source_id="remote-adv-feed",
@@ -191,18 +196,15 @@ with Cruxible.connect() as cx:
                     provider="example_feed",
                 ),
                 media_type="application/json",
-            )
-        ),
-        {"kind": "source", "source_id": "remote-adv-feed"},
-    )
-    intent = cs.submit(accept="never")
-    assert intent.proposal_id is not None, intent.diagnostics
+            ),
+        )
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
     print(
         json.dumps(
             {
                 "client_file": str(client_file),
                 "core_file": str(core_file),
-                "seed_proposal_id": intent.proposal_id,
+                "seed_proposal_id": tx.receipt.proposal_id,
             }
         )
     )
@@ -250,17 +252,31 @@ with Cruxible.connect() as cx:
         description="Multi-target advisory + tick pipeline over remote Source and baselines.",
         rationale="Author Wave 3 multi-target rev-77 pipeline.",
     )
-    preview = pipe.preview()
-    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
-    intent = pipe.submit(accept="never")
-    assert intent.proposal_id is not None, intent.diagnostics
-    print(json.dumps({"pipeline_proposal_id": intent.proposal_id}))
+    with cx.tx(because="Preview Wave 3 multi-target pipeline.", dry_run=True) as prev_tx:
+        prev_tx.stage(pipe)
+    assert prev_tx.receipt is not None and prev_tx.receipt.status in (
+        "would_accept",
+        "would_await_approval",
+    ), prev_tx.receipt
+    with cx.tx(because="Author Wave 3 multi-target rev-77 pipeline.", accept="never") as tx:
+        tx.stage(pipe)
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    print(json.dumps({"pipeline_proposal_id": tx.receipt.proposal_id}))
 """
 
 _SCRIPT_4_BIND_LINES = r"""
 import json
+import sys
 from cruxible_client import Cruxible
+from cruxible_client.advanced import (
+    LineFindings,
+    LineInput,
+    ProcedureMandateInput,
+    TriggerInput,
+)
 from cruxible_client.contracts.authoring.models import CaptureLandingByNameSchedule
+
+pub_build = sys.argv[1]
 
 with Cruxible.connect() as cx:
     pipe = cx.pipeline(
@@ -285,40 +301,75 @@ with Cruxible.connect() as cx:
         },
     )
     # 1. Manual/direct remote-source Line for Gate A.
-    manual_intent = pipe.bind_line(
-        "sec.multi_line",
-        max_authority="settle",
-        mandate="settle",
-        allow_create=True,
-        expires="P30D",
-        rationale="Bind direct remote-source multi-target Line.",
-    ).submit(accept="never")
-    assert manual_intent.proposal_id is not None, manual_intent.diagnostics
+    with cx.tx(
+        because="Bind direct remote-source multi-target Line.",
+        accept="never",
+    ) as manual_tx:
+        manual_tx.stage(
+            pipe,
+            line_name="sec.multi_line",
+            provider=pub_build,
+            mandate="settle",
+            allow_create=True,
+            expires="P30D",
+        )
+    assert manual_tx.receipt is not None and manual_tx.receipt.proposal_id is not None
 
     # 2. Trigger-driven Line (same pipeline & provider) for F6.3 Crash Gates 1 & 2.
-    trig_intent = pipe.bind_line(
-        "sec.trig_line",
-        max_authority="settle",
-        mandate="settle",
-        allow_create=True,
-        trigger_input="fetch_feed.capture",
-        trigger=(
-            "sec.feed_landing",
-            CaptureLandingByNameSchedule(
-                capture_contract="sec.raw_feed",
-                logical_sources=("remote-adv-feed",),
+    from cruxible_client.contracts.authoring.models import MandateScopeAuthoring
+
+    with cx.tx(
+        because="Bind capture-landing Trigger Line for F6.3 crash gates.",
+        accept="never",
+    ) as trig_tx:
+        trig_tx.add_definitions(
+            LineInput(
+                kind="line",
+                name="sec.trig_line",
+                procedure_name="sec.multi_triage",
+                bindings={"reduce": pub_build},
+                findings=LineFindings(inbox=("item_held",)),
+                max_authority="settle",
+                trigger_input="fetch_feed.capture",
             ),
-        ),
-        expires="P30D",
-        rationale="Bind capture-landing Trigger Line for F6.3 crash gates.",
-    ).submit(accept="never")
-    assert trig_intent.proposal_id is not None, trig_intent.diagnostics
+            ProcedureMandateInput(
+                kind="procedure_mandate",
+                name="sec.trig_line.mandate",
+                line_name="sec.trig_line",
+                grants="settle",
+                namespace=("claims",),
+                scope=tuple(
+                    MandateScopeAuthoring.model_validate(
+                        {
+                            "claim_type": pred,
+                            "changes": {
+                                "create": {"basis": ["extracted", "derived"]},
+                                "revise": {"basis": ["extracted", "derived"]},
+                            },
+                        }
+                    )
+                    for pred in ("sec.advisory.status", "sec.tick.count")
+                ),
+                subject_creation=("sec.advisory", "sec.tick"),
+                expires="P30D",
+            ),
+            TriggerInput(
+                kind="trigger",
+                name="sec.feed_landing",
+                line_name="sec.trig_line",
+                schedule=CaptureLandingByNameSchedule(
+                    capture_contract="sec.raw_feed",
+                    logical_sources=("remote-adv-feed",),
+                ),
+            ),
+        )
+    assert trig_tx.receipt is not None and trig_tx.receipt.proposal_id is not None
 
     print(
         json.dumps(
             {
-                "manual_line_proposal_id": manual_intent.proposal_id,
-                "trig_line_proposal_id": trig_intent.proposal_id,
+                "manual_line_proposal_id": manual_tx.receipt.proposal_id,
+                "trig_line_proposal_id": trig_tx.receipt.proposal_id,
             }
         )
     )
@@ -882,7 +933,11 @@ def test_installed_wheel_wave3_multitarget_baseline_reuse_and_crash_gates(
         s4 = workspace / "s4_bind.py"
         s4.write_text(_SCRIPT_4_BIND_LINES, encoding="utf-8")
         out4 = _parse_last_json(
-            _run([cli_bin, "python", str(s4)], cwd=workspace, env=base_env).stdout
+            _run(
+                [cli_bin, "python", str(s4), str(pub["install"]["build"])],
+                cwd=workspace,
+                env=base_env,
+            ).stdout
         )
         approve_as_reviewer(reviewer_env, str(out4["manual_line_proposal_id"]))
         approve_as_reviewer(reviewer_env, str(out4["trig_line_proposal_id"]))

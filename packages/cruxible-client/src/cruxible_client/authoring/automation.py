@@ -342,6 +342,18 @@ def _extract_new_slot_caps(
     return found
 
 
+def _replacement_procedure_name(
+    procedure: Pipeline | ProcedureSequence | ProcedureInput | ProcedureSpec,
+) -> str | None:
+    if isinstance(procedure, ProcedureInput):
+        return procedure.spec.procedure
+    if isinstance(procedure, ProcedureSpec):
+        return procedure.procedure
+    if isinstance(procedure, ProcedureSequence):
+        return procedure.procedure
+    return getattr(procedure, "name", None)
+
+
 def _compute_succession_closure(
     cx: Cruxible,
     *,
@@ -353,6 +365,12 @@ def _compute_succession_closure(
 ) -> _SuccessionClosure:
     """Compute the Line/Mandate/Trigger closure affected by succeeding ``name``."""
 
+    replacement_name = _replacement_procedure_name(procedure)
+    if replacement_name is not None and replacement_name != name:
+        raise PipelineError(
+            f"target Procedure {name!r} does not match replacement Procedure {replacement_name!r}"
+        )
+
     reader = cx.at(coordinate)
     now = datetime.fromisoformat(cx._evaluation_time())
     old_proc_digest: str | None = None
@@ -362,8 +380,8 @@ def _compute_succession_closure(
     try:
         readiness = cx._client.procedure_readiness(cx._instance_id, name, at=coordinate)
     except Exception as exc:
-        status_code = getattr(exc, "status_code", None)
-        code = str(getattr(exc, "code", "") or "")
+        status_code = getattr(exc, "http_status", None) or getattr(exc, "status_code", None)
+        code = str(getattr(exc, "error_code", "") or getattr(exc, "code", "") or "")
         if status_code == 404 or "not_found" in code or "absent" in code:
             readiness = None
         else:
