@@ -122,7 +122,11 @@ from cruxible_client.contracts.captures import (
     verify_capture,
 )
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
-from cruxible_client.contracts.claim_type_structure import ClaimRole
+from cruxible_client.contracts.claim_type_structure import (
+    ClaimRole,
+    active_claim_role,
+    active_claim_roles,
+)
 from cruxible_client.contracts.claim_types import (
     ClaimType,
     claim_type_digest,
@@ -6506,9 +6510,12 @@ def _naming_note_creations(
 def _key_claim_role(claim_type: ClaimType) -> ClaimRole | None:
     """The role a key Claim takes: the ClaimType's default role, or its only authorable one."""
 
-    if claim_type.default_role is not None:
-        return claim_type.default_role
-    permitted = tuple(role for role in claim_type.permitted_roles if role != "derivation")
+    default = active_claim_role(claim_type.default_role)
+    if default is not None:
+        return default
+    permitted = tuple(
+        role for role in active_claim_roles(claim_type.permitted_roles) if role != "derivation"
+    )
     return permitted[0] if len(permitted) == 1 else None
 
 

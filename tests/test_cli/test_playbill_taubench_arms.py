@@ -201,7 +201,7 @@ def test_arms_three_and_four_are_identical_but_for_one_boolean(
     assert third.middleware.config == fourth.middleware.config
     assert third.middleware.config.tag == "playbill-coverage-workspace-config-v2"
     assert third.middleware.config.floor_output is not None
-    assert third.middleware.config.floor_output.format == "playbill-floor-export-v2"
+    assert third.middleware.config.floor_output.format == "playbill-floor-export-v7"
 
     def tree(root: Path) -> dict[str, bytes]:
         return {

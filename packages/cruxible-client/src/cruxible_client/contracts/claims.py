@@ -76,7 +76,7 @@ from cruxible_client.contracts.captures import (
 )
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
 from cruxible_client.contracts.claim_evidence import AbsenceWitness, ClaimEvidenceReceipt
-from cruxible_client.contracts.claim_type_structure import ClaimRole
+from cruxible_client.contracts.claim_type_structure import HistoricalClaimRole
 from cruxible_client.contracts.claim_types import (
     AcceptedClaimType,
     ClaimInverse,
@@ -263,7 +263,7 @@ class ClaimStatement(_StrictClaimModel):
             )
         return value
 
-    role: ClaimRole
+    role: HistoricalClaimRole
     effective_from: datetime | None = None
     effective_until: datetime | None = None
     shell_context_digest: str | None = None
@@ -317,7 +317,7 @@ class ClaimStatementCard(_StrictClaimModel):
             )
         return value
 
-    role: ClaimRole
+    role: HistoricalClaimRole
     qualifier: str | None = None
     lifecycle: Literal["live", "retired"]
     predecessor_digest: str | None = None
@@ -1763,6 +1763,115 @@ def _request_verdict_capture(**fields: Any) -> CaptureVerdictEvidence:
     except TypeError:
         return CaptureVerdictEvidence(**fields)
     return request_derive(key, lambda: CaptureVerdictEvidence(**fields), retain=seal)
+
+
+def build_capture_verdict_evidence(
+    claim: ClaimArtifact,
+    *,
+    claim_type: ClaimType,
+    capture_digest: str,
+    capture_contract: AcceptedCaptureContract,
+    envelope: CaptureEnvelopeAny,
+    evidence_requirement: EvidenceRequirement,
+    providers: Mapping[str, ProviderV1],
+    verified_attestations: tuple[VerifiedClaimAttestationV1, ...] = (),
+    historical_capture_contract: Callable[[str], AcceptedCaptureContract | None] | None = None,
+    current_replay_available: bool | None = None,
+) -> tuple[
+    CaptureVerdictEvidence | None,
+    frozenset[Literal["origin_only", "direct", "derivational"]],
+    bool,
+]:
+    """Evaluate admission for one cited Capture and construct ``CaptureVerdictEvidence``.
+
+    Shared by ``evaluate_claim_law`` and staged-rebind repin evaluation so both
+    paths produce identical verdict inputs from the same admission rules.
+    Returns ``(verdict_evidence, admissions, captured_evidence)``; when the
+    Capture is ineligible and ``evidence_requirement != "none"``, returns
+    ``(None, frozenset(), False)``.
+    """
+    eligible = capture_citation_eligible(
+        claim,
+        claim_type=claim_type,
+        capture_contract=capture_contract,
+        capture_digest=capture_digest,
+        envelope=envelope,
+        historical_capture_contract=historical_capture_contract,
+    )
+    # Under `none` the Claim's own origin supports it, so a Capture the rules
+    # do not admit still enters the verdict as origin-only evidence.
+    if not eligible and evidence_requirement != "none":
+        return None, frozenset(), False
+    capture_admissions: set[Literal["origin_only", "direct", "derivational"]] = set()
+    captured_evidence = False
+    decisions = (
+        evaluate_capture_evidence_admissions(
+            claim,
+            claim_type=claim_type,
+            capture_digest=capture_digest,
+            capture_contract=capture_contract,
+            envelope=envelope,
+            verified_attestations=verified_attestations,
+            historical_capture_contract=historical_capture_contract,
+        )
+        if eligible
+        else ()
+    )
+    for decision in decisions:
+        admission = decision.trace.result
+        if admission.verdict == "eligible" and admission.admission is not None:
+            capture_admissions.add(admission.admission)
+            if capture_contract.contract.identity.name not in (
+                _COMPILER_SELF_ASSERTION_CONTRACT_IDS
+            ):
+                captured_evidence = True
+    if "derivational" in capture_admissions:
+        capture_admission: Literal["origin_only", "direct", "derivational"] = "derivational"
+    elif "direct" in capture_admissions:
+        capture_admission = "direct"
+    else:
+        capture_admission = "origin_only"
+    producer_provider = providers.get(envelope.producer.qualified)
+    control_domain = (
+        producer_provider.control_domain
+        if producer_provider is not None
+        else f"{envelope.producer.kind.casefold()}.{envelope.producer.name}"
+    )
+    upstream = () if producer_provider is None else producer_provider.upstream_provenance
+    replay_ok = (
+        envelope.commitment.materialization in {"ledger", "cas", "external"}
+        if current_replay_available is None
+        else current_replay_available
+    )
+    # Shared Captures produce the same immutable verdict input for sibling
+    # Claims. Admission was recomputed above; include every resulting field
+    # in the request key rather than caching a Claim's admission or verdict.
+    verdict_item = _request_verdict_capture(
+        capture_digest=capture_digest,
+        admission=capture_admission,
+        basis_kind=(
+            "arithmetic_derived"
+            if capture_admission == "derivational"
+            else ("replay_verified" if capture_admission == "direct" else "origin_only")
+        ),
+        producer=envelope.producer,
+        control_domain=control_domain,
+        upstream_provenance=upstream,
+        epistemic_grade=capture_contract.contract.epistemic_grade,
+        provenance_grade=(
+            "self-asserted"
+            if capture_contract_is_self_asserted(capture_contract.contract)
+            else "daemon-fetched"
+        ),
+        observed_at=envelope.observed_at,
+        source_effective_until=(
+            None
+            if envelope.source_effective_time is None
+            else envelope.source_effective_time.effective_until
+        ),
+        current_replay_available=replay_ok,
+    )
+    return verdict_item, frozenset(capture_admissions), captured_evidence
 
 
 def _is_claim_type_rederivation(
@@ -3497,32 +3606,19 @@ def evaluate_claim_law(
                     "A Procedure-produced Capture requires its exact accepted Procedure pin.",
                     path=path,
                 )
-        eligible = capture_citation_eligible(
+        verdict_item, capture_admissions, item_captured = build_capture_verdict_evidence(
             claim,
             claim_type=contract,
-            capture_contract=resolved_contract,
             capture_digest=capture_digest_value,
+            capture_contract=resolved_contract,
             envelope=envelope,
+            evidence_requirement=evidence_requirement,
+            providers=resolved_providers,
+            verified_attestations=tuple(verified_attestations),
             historical_capture_contract=historical_capture_contract,
         )
-        # Under `none` the Claim's own origin supports it, so a Capture the rules
-        # do not admit still enters the verdict as origin-only evidence.
-        if not eligible and evidence_requirement != "none":
+        if verdict_item is None:
             continue
-        capture_admissions: set[Literal["origin_only", "direct", "derivational"]] = set()
-        decisions = (
-            evaluate_capture_evidence_admissions(
-                claim,
-                claim_type=contract,
-                capture_digest=capture_digest_value,
-                capture_contract=resolved_contract,
-                envelope=envelope,
-                verified_attestations=tuple(verified_attestations),
-                historical_capture_contract=historical_capture_contract,
-            )
-            if eligible
-            else ()
-        )
         if (
             isinstance(statement.object, NoneClaimObject)
             and contract.inverse is not None
@@ -3538,59 +3634,10 @@ def evaluate_claim_law(
                 historical_capture_contract=historical_capture_contract,
                 verified_attestations=tuple(verified_attestations),
             )
-        for decision in decisions:
-            admission = decision.trace.result
-            if admission.verdict == "eligible" and admission.admission is not None:
-                evidence_basis.add(admission.admission)
-                capture_admissions.add(admission.admission)
-                if resolved_contract.contract.identity.name not in (
-                    _COMPILER_SELF_ASSERTION_CONTRACT_IDS
-                ):
-                    captured_evidence = True
-        if "derivational" in capture_admissions:
-            capture_admission: Literal["origin_only", "direct", "derivational"] = "derivational"
-        elif "direct" in capture_admissions:
-            capture_admission = "direct"
-        else:
-            capture_admission = "origin_only"
-        control_domain = (
-            producer_provider.control_domain
-            if producer_provider is not None
-            else f"{envelope.producer.kind.casefold()}.{envelope.producer.name}"
-        )
-        upstream = () if producer_provider is None else producer_provider.upstream_provenance
-        # Shared Captures produce the same immutable verdict input for sibling
-        # Claims. Admission was recomputed above; include every resulting field
-        # in the request key rather than caching a Claim's admission or verdict.
-        verdict_capture_evidence.append(
-            _request_verdict_capture(
-                capture_digest=capture_digest_value,
-                admission=capture_admission,
-                basis_kind=(
-                    "arithmetic_derived"
-                    if capture_admission == "derivational"
-                    else ("replay_verified" if capture_admission == "direct" else "origin_only")
-                ),
-                producer=envelope.producer,
-                control_domain=control_domain,
-                upstream_provenance=upstream,
-                epistemic_grade=resolved_contract.contract.epistemic_grade,
-                provenance_grade=(
-                    "self-asserted"
-                    if capture_contract_is_self_asserted(resolved_contract.contract)
-                    else "daemon-fetched"
-                ),
-                observed_at=envelope.observed_at,
-                source_effective_until=(
-                    None
-                    if envelope.source_effective_time is None
-                    else envelope.source_effective_time.effective_until
-                ),
-                current_replay_available=(
-                    envelope.commitment.materialization in {"ledger", "cas", "external"}
-                ),
-            )
-        )
+        evidence_basis.update(capture_admissions)
+        if item_captured:
+            captured_evidence = True
+        verdict_capture_evidence.append(verdict_item)
     # An absence witness owes every Capture it read the proof a new citation
     # owes: retained bytes, its exact CaptureContract, daemon production proof
     # and the declared logical source. That holds for a retirement's witness

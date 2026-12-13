@@ -6936,10 +6936,17 @@
             "additionalProperties": false,
             "properties": {
               "consequence": {
-                "const": "next_claim_attestation_threshold",
-                "default": "next_claim_attestation_threshold",
-                "title": "Consequence",
-                "type": "string"
+                "anyOf": [
+                  {
+                    "const": "next_claim_attestation_threshold",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Consequence"
               },
               "minimum_independent_control_components": {
                 "minimum": 0,
@@ -6947,10 +6954,17 @@
                 "type": "integer"
               },
               "require_current": {
-                "const": true,
-                "default": true,
-                "title": "Require Current",
-                "type": "boolean"
+                "anyOf": [
+                  {
+                    "const": true,
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Require Current"
               },
               "rule_id": {
                 "title": "Rule Id",
@@ -7314,7 +7328,6 @@
                 "enum": [
                   "normative",
                   "observation",
-                  "environment_binding",
                   "derivation"
                 ],
                 "title": "Role",
@@ -7498,7 +7511,6 @@
               "revisable_by_procedures": {
                 "default": [
                   "normative",
-                  "environment_binding",
                   "observation",
                   "derivation"
                 ],
@@ -7517,7 +7529,6 @@
               "roles": {
                 "default": [
                   "normative",
-                  "environment_binding",
                   "observation",
                   "derivation"
                 ],
@@ -7810,7 +7821,6 @@
                       "enum": [
                         "normative",
                         "observation",
-                        "environment_binding",
                         "derivation"
                       ],
                       "type": "string"
@@ -7830,7 +7840,6 @@
                     "enum": [
                       "normative",
                       "observation",
-                      "environment_binding",
                       "derivation"
                     ],
                     "type": "string"
@@ -8097,13 +8106,11 @@
                 "default": {
                   "revisable_by_procedures": [
                     "normative",
-                    "environment_binding",
                     "observation",
                     "derivation"
                   ],
                   "roles": [
                     "normative",
-                    "environment_binding",
                     "observation",
                     "derivation"
                   ]
@@ -51789,7 +51796,6 @@
                     "enum": [
                       "normative",
                       "observation",
-                      "environment_binding",
                       "derivation"
                     ],
                     "type": "string"
@@ -85174,8 +85180,7 @@
                   {
                     "enum": [
                       "normative",
-                      "observation",
-                      "environment_binding"
+                      "observation"
                     ],
                     "type": "string"
                   },
@@ -91448,7 +91453,6 @@
             "enum": [
               "normative",
               "observation",
-              "environment_binding",
               "derivation"
             ],
             "title": "Role",
@@ -91644,7 +91648,6 @@
             "enum": [
               "normative",
               "observation",
-              "environment_binding",
               "derivation"
             ],
             "title": "Role",
@@ -93250,10 +93253,17 @@
             "additionalProperties": false,
             "properties": {
               "consequence": {
-                "const": "next_claim_attestation_threshold",
-                "default": "next_claim_attestation_threshold",
-                "title": "Consequence",
-                "type": "string"
+                "anyOf": [
+                  {
+                    "const": "next_claim_attestation_threshold",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Consequence"
               },
               "minimum_independent_control_components": {
                 "minimum": 0,
@@ -93261,10 +93271,17 @@
                 "type": "integer"
               },
               "require_current": {
-                "const": true,
-                "default": true,
-                "title": "Require Current",
-                "type": "boolean"
+                "anyOf": [
+                  {
+                    "const": true,
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Require Current"
               },
               "rule_id": {
                 "title": "Rule Id",
@@ -93617,7 +93634,6 @@
               "revisable_by_procedures": {
                 "default": [
                   "normative",
-                  "environment_binding",
                   "observation",
                   "derivation"
                 ],
@@ -93636,7 +93652,6 @@
               "roles": {
                 "default": [
                   "normative",
-                  "environment_binding",
                   "observation",
                   "derivation"
                 ],
@@ -94247,13 +94262,11 @@
                 "default": {
                   "revisable_by_procedures": [
                     "normative",
-                    "environment_binding",
                     "observation",
                     "derivation"
                   ],
                   "roles": [
                     "normative",
-                    "environment_binding",
                     "observation",
                     "derivation"
                   ]
@@ -102122,10 +102135,17 @@
             "additionalProperties": false,
             "properties": {
               "consequence": {
-                "const": "next_claim_attestation_threshold",
-                "default": "next_claim_attestation_threshold",
-                "title": "Consequence",
-                "type": "string"
+                "anyOf": [
+                  {
+                    "const": "next_claim_attestation_threshold",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Consequence"
               },
               "minimum_independent_control_components": {
                 "minimum": 0,
@@ -102133,10 +102153,17 @@
                 "type": "integer"
               },
               "require_current": {
-                "const": true,
-                "default": true,
-                "title": "Require Current",
-                "type": "boolean"
+                "anyOf": [
+                  {
+                    "const": true,
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Require Current"
               },
               "rule_id": {
                 "title": "Rule Id",
@@ -102489,7 +102516,6 @@
               "revisable_by_procedures": {
                 "default": [
                   "normative",
-                  "environment_binding",
                   "observation",
                   "derivation"
                 ],
@@ -102508,7 +102534,6 @@
               "roles": {
                 "default": [
                   "normative",
-                  "environment_binding",
                   "observation",
                   "derivation"
                 ],
@@ -103119,13 +103144,11 @@
                 "default": {
                   "revisable_by_procedures": [
                     "normative",
-                    "environment_binding",
                     "observation",
                     "derivation"
                   ],
                   "roles": [
                     "normative",
-                    "environment_binding",
                     "observation",
                     "derivation"
                   ]
@@ -105703,7 +105726,6 @@
                 "enum": [
                   "normative",
                   "observation",
-                  "environment_binding",
                   "derivation"
                 ],
                 "title": "Role",

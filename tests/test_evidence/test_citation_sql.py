@@ -56,9 +56,7 @@ from cruxible_core.indexes.evidence.citation_sql import (
 from cruxible_core.indexes.projection import AcceptedCoordinate
 from cruxible_core.storage.cas import ContentAddressedBodyStore
 from tests.core_support._citation_index_oracle import (
-    CaptureCitationInputV1,
     CaptureCitationInputV2,
-    build_evidence_citation_index,
     build_evidence_citation_index_v2,
 )
 from tests.core_support._citation_relations_oracle import build_citation_relation_facts
@@ -361,31 +359,21 @@ def test_coverage_exports_match_frozen_versions_and_recheck_availability(world):
         )
         for claim in claims
     )
-    for version in (1, 2):
-        sql, _envelopes = coverage_rows(world.reader, bodies=world.store, at=AT, version=version)
-        inputs = dict(at=AT, claims=accepted)
-        if version == 1:
-            cold = build_evidence_citation_index(
-                **inputs,
-                captures=tuple(
-                    CaptureCitationInputV1(capture_digest=d, envelope=world.envelopes[d])
-                    for d in sorted((a, b))
-                ),
+    sql, _envelopes = coverage_rows(world.reader, bodies=world.store, at=AT)
+    cold = build_evidence_citation_index_v2(
+        at=AT,
+        claims=accepted,
+        captures=tuple(
+            CaptureCitationInputV2(
+                capture_digest=d,
+                envelope=world.envelopes[d],
+                observation_trust="daemon_fetched",
             )
-        else:
-            cold = build_evidence_citation_index_v2(
-                **inputs,
-                captures=tuple(
-                    CaptureCitationInputV2(
-                        capture_digest=d,
-                        envelope=world.envelopes[d],
-                        observation_trust="daemon_fetched",
-                    )
-                    for d in sorted((a, b))
-                ),
-            )
-        assert sql == cold
-        assert evidence_citation_index_digest(sql) == evidence_citation_index_digest(cold)
+            for d in sorted((a, b))
+        ),
+    )
+    assert sql == cold
+    assert evidence_citation_index_digest(sql) == evidence_citation_index_digest(cold)
     world.store._path(a).unlink()
     assert world.store.availability(a) == "missing"
     unavailable, envelopes = coverage_rows(world.reader, bodies=world.store, at=AT)

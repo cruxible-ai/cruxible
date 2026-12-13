@@ -515,7 +515,6 @@ def test_exported_coverage_apis_always_derive_digests_and_verify_manifest() -> N
 
     for fn in (
         resolver_module.resolve_coverage_v3,
-        manifest_module.coverage_manifest_body,
         manifest_module.coverage_manifest_body_v2,
     ):
         params = inspect.signature(fn).parameters

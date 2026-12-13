@@ -42,6 +42,7 @@ from cruxible_client.contracts.captures import (
 )
 from cruxible_client.contracts.claim_handles import distinguishing_claim_handles
 from cruxible_client.contracts.claim_reads import ClaimValueRecord, ClaimValuesRequest
+from cruxible_client.contracts.claim_type_structure import active_claim_role, active_claim_roles
 from cruxible_client.contracts.claim_types import (
     ClaimType,
     claim_type_contention,
@@ -2278,7 +2279,7 @@ def _claim_type_card(
     rules = tuple(
         GetEvidenceRule(
             rule_id=rule.rule_id,
-            roles=rule.claim_roles,
+            roles=active_claim_roles(rule.claim_roles),
             contracts=tuple(item.target.qualified for item in rule.capture_contracts),
             families=rule.capture_contract_families,
             admission=rule.admission,
@@ -2312,8 +2313,8 @@ def _claim_type_card(
         members=members,
         description=claim_type.description,
         member_descriptions=claim_type.member_descriptions,
-        roles=claim_type.permitted_roles,
-        default_role=claim_type.default_role,
+        roles=active_claim_roles(claim_type.permitted_roles),
+        default_role=active_claim_role(claim_type.default_role),
         evidence_requirement=effective_evidence_requirement(claim_type),
         revision_evidence=effective_revision_evidence(claim_type),
         evidence=evidence,

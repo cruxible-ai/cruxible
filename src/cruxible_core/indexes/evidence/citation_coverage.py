@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, overload
+from typing import TYPE_CHECKING
 
 from cruxible_client.contracts.captures import (
     CaptureEnvelopeAny,
@@ -26,9 +26,7 @@ from cruxible_client.contracts.errors import CasError, ProjectionFormatError
 from cruxible_client.contracts.semantic import SemanticAddress
 from cruxible_core.coverage.contracts import CoverageClaimCitationV2, LogicalSourceIdentity
 from cruxible_core.coverage.indexes import (
-    EvidenceCitationIndexV1,
     EvidenceCitationIndexV2,
-    EvidenceCitationV1,
     EvidenceCitationV2,
     accepted_logical_source,
 )
@@ -54,56 +52,28 @@ class CitationAccess:
     withhold: bool
 
 
-@overload
 def coverage_rows(
     reader: CitationReader,
     *,
     bodies: BodyProjectionProtocol,
     at: AcceptedCoordinate,
-    version: Literal[1],
     access: CitationAccess | None = None,
     only_logical_sources: Sequence[LogicalSourceIdentity] | None = None,
     only_content_digests: Sequence[str] | None = None,
-) -> tuple[EvidenceCitationIndexV1, dict[str, CaptureEnvelopeAny]]: ...
+) -> tuple[EvidenceCitationIndexV2, dict[str, CaptureEnvelopeAny]]:
+    """Build the association-native V2 evidence index using indexed joins and CAS envelopes.
 
-
-@overload
-def coverage_rows(
-    reader: CitationReader,
-    *,
-    bodies: BodyProjectionProtocol,
-    at: AcceptedCoordinate,
-    version: Literal[2] = 2,
-    access: CitationAccess | None = None,
-    only_logical_sources: Sequence[LogicalSourceIdentity] | None = None,
-    only_content_digests: Sequence[str] | None = None,
-) -> tuple[EvidenceCitationIndexV2, dict[str, CaptureEnvelopeAny]]: ...
-
-
-def coverage_rows(
-    reader: CitationReader,
-    *,
-    bodies: BodyProjectionProtocol,
-    at: AcceptedCoordinate,
-    version: Literal[1, 2] = 2,
-    access: CitationAccess | None = None,
-    only_logical_sources: Sequence[LogicalSourceIdentity] | None = None,
-    only_content_digests: Sequence[str] | None = None,
-) -> tuple[EvidenceCitationIndexV1 | EvidenceCitationIndexV2, dict[str, CaptureEnvelopeAny]]:
-    """Reproduce retained V1/V2 bytes using indexed joins and exact CAS envelopes.
-
-    V1 groups Captures by their commitment. V2 groups them by observed content
-    (``captures.observed_content_digest``), which is the digest of the exact
-    payload a Capture committed. With ``access`` (every served read), a row's
-    access class is its Captures' kinds' (restricted if any is), and a Capture
-    withheld from the reader contributes from the index without being read.
-    Without it (index-level tests) every row is ``instance`` and trust reads
-    the current contract. When ``only_logical_sources`` is given, the query
-    uses ``captures_by_logical_source`` (and, when ``only_content_digests`` is
-    also given, ``captures_by_commitment``) to load only citations relevant to
-    those observed sources in O(affected).
+    Groups Captures by observed content (``captures.observed_content_digest``),
+    which is the digest of the exact payload a Capture committed. With ``access``
+    (every served read), a row's access class is its Captures' kinds' (restricted
+    if any is), and a Capture withheld from the reader contributes from the index
+    without being read. Without it (index-level tests) every row is ``instance``
+    and trust reads the current contract. When ``only_logical_sources`` is given,
+    the query uses ``captures_by_logical_source`` (and, when
+    ``only_content_digests`` is also given, ``captures_by_commitment``) to load
+    only citations relevant to those observed sources in O(affected).
     """
-    group_column = "evidence_commitment_digest" if version == 1 else "observed_content_digest"
+    group_column = "observed_content_digest"
     grouped_captures: dict[tuple[str, str, int, str], list[dict[str, object]]] = {}
 
     def _group_key(row: dict[str, object]) -> tuple[str, str, int, str]:
@@ -211,7 +181,7 @@ def coverage_rows(
     body_access = BodyAccessContext(principal_id="playbill-coverage", can_read_body=True)
     envelopes: dict[str, CaptureEnvelopeAny] = {}
     trust_by_contract: dict[str, ObservationTrustGrade] = {}
-    citations: list[EvidenceCitationV1] = []
+    citations: list[EvidenceCitationV2] = []
 
     def trust_of(contract_digest: str) -> ObservationTrustGrade:
         known_trust = trust_by_contract.get(contract_digest)
@@ -273,9 +243,7 @@ def coverage_rows(
                     continue
                 if first is None:
                     first = envelope
-            trust: ObservationTrustGrade = "proposer_observed"
-            if version == 2:
-                trust = trust_of(str(capture["contract_digest"]))
+            trust = trust_of(str(capture["contract_digest"]))
             listed_with_trust.append((digest, trust))
             all_listed_digests.add(digest)
         if first is None and first_row is None:
@@ -309,8 +277,6 @@ def coverage_rows(
             for use in uses_by_capture.get(digest, ()):
                 path = str(use["path"])
                 addresses.add(path)
-                if version == 1:
-                    continue
                 reference = ClaimCitation.model_validate(
                     {
                         "citation_id": use["use_key"],
@@ -345,28 +311,23 @@ def coverage_rows(
                 SemanticAddress.claim_statement(path) for path in sorted(addresses)
             ),
         )
-        if version == 2:
-            citations.append(
-                EvidenceCitationV2.model_validate(
-                    {
-                        **values,
-                        "citation_associations": tuple(
-                            associations[key] for key in sorted(associations)
-                        ),
-                    }
-                )
+        citations.append(
+            EvidenceCitationV2.model_validate(
+                {
+                    **values,
+                    "citation_associations": tuple(
+                        associations[key] for key in sorted(associations)
+                    ),
+                }
             )
-        else:
-            citations.append(EvidenceCitationV1.model_validate(values))
-    ordered = tuple(sorted(citations, key=lambda item: item.sort_key))
-    if version == 2:
-        return (
-            EvidenceCitationIndexV2.model_validate(
-                {"at": at, "citations": ordered, "truncated": truncated}
-            ),
-            envelopes,
         )
-    return EvidenceCitationIndexV1(at=at, citations=ordered, truncated=truncated), envelopes
+    ordered = tuple(sorted(citations, key=lambda item: item.sort_key))
+    return (
+        EvidenceCitationIndexV2.model_validate(
+            {"at": at, "citations": ordered, "truncated": truncated}
+        ),
+        envelopes,
+    )
 
 
 def _indexed_description(row: dict[str, object]) -> dict[str, object]:

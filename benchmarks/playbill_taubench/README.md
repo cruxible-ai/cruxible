@@ -53,7 +53,7 @@ from recipe import bootstrap, seed, export_arm_surface, build_arm, run_turn, run
    proposal before the harness activates it. One write settles at a time because
    two proposals opened against one head cannot both activate.
 3. **`export_arm_surface`** — `cruxible floor export`, producing the pointer-model
-   floor-v2 artifacts and §11.6.3 coverage boundary in one greppable tree. The
+   floor-v7 artifacts and §11.6.3 coverage boundary in one greppable tree. The
    unshipped native markdown projection is deliberately not part of either arm.
 4. **`build_arm`** — materializes each arm's workspace from the bundle's
    committed corpus, and for arms 3 and 4 also copies the exported surface,
@@ -143,7 +143,7 @@ produced rather than restated from configuration:
 |---|---|
 | `coverage.index_digest` / `overlay_digest` / `manifest_digest` / `epoch` | a coverage result the hooked arm received |
 | `accepted.generation_root` / `semantic_root` / `compiler_digest` / `floor_digest` | the floor manifest's own coordinate |
-| `accepted.format` | the floor manifest (`playbill-floor-export-v2`) |
+| `accepted.format` | the floor manifest (`playbill-floor-export-v7`) |
 | `hook_adapter.rule_set` / `rule_set_digest` | the declared bindings |
 | `hook_adapter.envelope_version` | `null` — the owned-harness middleware has no vendor hook envelope, recorded as absent rather than omitted |
 | `seed.plan_digest` | the bundle's bytes and grouping, excluding the invocation's proposal name |

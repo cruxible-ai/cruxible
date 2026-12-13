@@ -1809,7 +1809,7 @@ _ARTIFACT_FIELD_COLUMNS: dict[str, dict[str, str]] = {
 }
 #: Definition filters whose values are true or false.
 _ARTIFACT_BOOLEAN_FIELDS = frozenset({"captured_required"})
-_ROLES = ("derivation", "environment_binding", "normative", "observation")
+_ROLES = ("derivation", "normative", "observation")
 _ARTIFACT_COLUMNS: dict[str, tuple[QueryColumn, ...]] = {
     "ClaimType": (
         QueryColumn(name="predicate", type="string"),
@@ -1850,7 +1850,7 @@ def _claim_type_detail(claim_type: ClaimType, owners: Mapping[str, str]) -> dict
     freshness = claim_type.evidence_freshness
     cells: dict[str, Any] = {
         "role": implied_role(claim_type),
-        "roles": list(claim_type.permitted_roles),
+        "roles": [role for role in claim_type.permitted_roles if role != "environment_binding"],
         "stale_after": (
             None if freshness is None else render_duration(freshness.stale_after.microseconds)
         ),

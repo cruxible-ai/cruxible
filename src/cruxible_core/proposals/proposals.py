@@ -83,6 +83,7 @@ from cruxible_client.contracts.claim_types import (
     claim_type_path,
     evaluate_claim_type_law,
     parse_claim_type,
+    retired_claim_role_violations,
 )
 from cruxible_client.contracts.claims import (
     AcceptedClaim,
@@ -2099,6 +2100,24 @@ def _procedure_member(context: _MemberContext) -> _MemberVerdict:
         try:
             # A newer check than any recorded acceptance law: it judges new
             # proposals only, never a member replayed under its recorded law.
+            if (
+                context.historical_law_coordinate is None
+                and not context.rechecking
+                and not context.replaying_accepted
+            ):
+                from cruxible_client.contracts.procedures.claims import ClaimsNode
+
+                for node in procedure.definition.nodes:
+                    if isinstance(node, ClaimsNode):
+                        for template in node.all_claims():
+                            if template.role == "environment_binding" or (
+                                template.replaces is not None
+                                and "environment_binding" in template.replaces
+                            ):
+                                raise ValueError(
+                                    "role 'environment_binding' is retired for newly authored "
+                                    "Procedure Claim templates"
+                                )
             if context.historical_law_coordinate is None and not context.rechecking:
                 validate_row_references(procedure.definition, lookup)
             validate_claims_templates(procedure.definition, lookup)
@@ -3066,6 +3085,30 @@ def _query_definition_member(context: _MemberContext) -> _MemberVerdict:
         )
         if pair_hop is not None:
             return _MemberVerdict(diagnostics=(pair_hop,))
+        if (
+            context.historical_law_coordinate is None
+            and not context.rechecking
+            and not context.replaying_accepted
+        ):
+            from cruxible_client.contracts.query.grammar import query_filter_uses_retired_claim_role
+
+            filters = (
+                query.where,
+                *(step.where for step in query.traversal),
+                *(include.where for include in query.includes),
+            )
+            if any(query_filter_uses_retired_claim_role(item) for item in filters):
+                return _MemberVerdict(
+                    diagnostics=(
+                        _diagnostic(
+                            "cruxible.query_definition.retired_claim_role",
+                            "QueryDefinition compares against retired Claim role "
+                            "'environment_binding'; use active roles (normative, observation, "
+                            "derivation) in newly authored queries.",
+                            path=context.path,
+                        ),
+                    )
+                )
     if law.artifact_digest is None or law.required_tier is None:
         raise ProposalIntegrityError("accepted QueryDefinition law result is incomplete")
     if predecessor is not None and predecessor.artifact_digest != law.artifact_digest:
@@ -4196,6 +4239,29 @@ def _claim_type_member(context: _MemberContext) -> _MemberVerdict:
         return _MemberVerdict(diagnostics=tuple(law.diagnostics))
     if law.artifact_digest is None or law.required_tier is None:
         raise ProposalIntegrityError("accepted ClaimType law result is incomplete")
+    if (
+        context.historical_law_coordinate is None
+        and not context.rechecking
+        and not context.replaying_accepted
+    ):
+        retired_fields = retired_claim_role_violations(
+            claim_type,
+            None if predecessor is None else predecessor.claim_type,
+        )
+        if retired_fields:
+            return _MemberVerdict(
+                diagnostics=(
+                    _diagnostic(
+                        "cruxible.claim_type.retired_claim_role",
+                        "ClaimType "
+                        + ", ".join(retired_fields)
+                        + " cannot newly author or widen retired Claim role "
+                        "'environment_binding'; use active roles (normative, observation, "
+                        "derivation).",
+                        path=context.path,
+                    ),
+                )
+            )
     ordered = _ordered_enum_diagnostic(context, (claim_type.value,), family="claim_type")
     if ordered is not None:
         return _MemberVerdict(diagnostics=(ordered,))

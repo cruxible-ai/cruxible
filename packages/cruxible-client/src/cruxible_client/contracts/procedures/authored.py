@@ -441,10 +441,8 @@ class ClaimTemplateSpec(_Model):
     effective_from: Template = None
     effective_until: Template = None
     when: Predicate | None = None
-    role: Literal["normative", "observation", "environment_binding", "derivation"] | None = None
-    replaces: (
-        tuple[Literal["normative", "observation", "environment_binding", "derivation"], ...] | None
-    ) = None
+    role: Literal["normative", "observation", "derivation"] | None = None
+    replaces: tuple[Literal["normative", "observation", "derivation"], ...] | None = None
     inputs: tuple[Ref, ...] = ()
     rationale: str = "Claim from declared Procedure template."
     when_absent: Literal["keep", "surface", "mirror", "inverse"] = Field(

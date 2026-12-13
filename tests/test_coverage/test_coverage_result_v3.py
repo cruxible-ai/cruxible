@@ -14,8 +14,6 @@ from cruxible_core.coverage.contracts import (
     CitationWindowObservation,
     CoverageCardBudget,
     CoverageRequestV1,
-    CoverageResultAny,
-    CoverageResultV3,
     CoverageSpanRequestV1,
     LogicalSourceIdentity,
 )
@@ -97,10 +95,6 @@ def test_local_proof_stays_complete_and_exact_inside_a_partial_batch() -> None:
     assert result.spans[1].health == "partial"
     assert result.spans[1].absence_is_factual is False
     assert result.spans[1].coverage.reason_codes == ("unscanned_selection",)
-
-
-def test_the_served_coverage_result_type_is_v3_only() -> None:
-    assert CoverageResultAny is CoverageResultV3
 
 
 def test_citation_window_observation_refuses_incoherent_addressability() -> None:

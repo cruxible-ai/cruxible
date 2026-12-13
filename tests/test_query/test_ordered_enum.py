@@ -66,7 +66,8 @@ def test_an_unordered_enum_keeps_its_canonical_bytes_and_every_digest() -> None:
     # Pinned from the release before ordered enums existed (45fa94dd7), which
     # carried the historical pre-0.7.2 precedence list.
     historical_precedence = ClaimPrecedence(
-        revisable_by_procedures=("environment_binding", "observation", "derivation")
+        roles=("normative", "environment_binding", "observation", "derivation"),
+        revisable_by_procedures=("environment_binding", "observation", "derivation"),
     )
     unordered = claim_type(
         "test.ticket.priority",

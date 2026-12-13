@@ -25,9 +25,7 @@ from cruxible_client.contracts.source_references import (
 )
 from cruxible_core.coverage.contracts import CoverageClaimCitationV2, LogicalSourceIdentity
 from cruxible_core.coverage.indexes import (
-    EvidenceCitationIndexV1,
     EvidenceCitationIndexV2,
-    EvidenceCitationV1,
     EvidenceCitationV2,
     _StrictCoverageIndexModel,
     accepted_logical_source,
@@ -35,7 +33,7 @@ from cruxible_core.coverage.indexes import (
 from cruxible_core.indexes.projection import AcceptedCoordinate
 
 
-class CaptureCitationInputV1(_StrictCoverageIndexModel):
+class CaptureCitationInputV2(_StrictCoverageIndexModel):
     """One accepted Capture as the evidence index reads it.
 
     ``source_handle`` is optional because a `SourceHandle` is a read-seam
@@ -47,13 +45,14 @@ class CaptureCitationInputV1(_StrictCoverageIndexModel):
     source -- in the card.
     """
 
-    tag: Literal["playbill-coverage-capture-citation-input-v1"] = (
-        "playbill-coverage-capture-citation-input-v1"
+    tag: Literal["playbill-coverage-capture-citation-input-v2"] = (
+        "playbill-coverage-capture-citation-input-v2"
     )
     capture_digest: str
     envelope: CaptureEnvelopeAny
     access_class: SourceAccessClass = "instance"
     source_handle: SourceHandle | None = None
+    observation_trust: ObservationTrustGrade
 
     @field_validator("capture_digest")
     @classmethod
@@ -62,7 +61,7 @@ class CaptureCitationInputV1(_StrictCoverageIndexModel):
         return value
 
     @model_validator(mode="after")
-    def _handle_agrees(self) -> "CaptureCitationInputV1":
+    def _handle_agrees(self) -> "CaptureCitationInputV2":
         if self.source_handle is None:
             return self
         if self.source_handle.commitment != self.envelope.commitment:
@@ -72,13 +71,6 @@ class CaptureCitationInputV1(_StrictCoverageIndexModel):
         ):
             raise ValueError("projected source handle cites a different source")
         return self
-
-
-class CaptureCitationInputV2(CaptureCitationInputV1):
-    tag: Literal["playbill-coverage-capture-citation-input-v2"] = (
-        "playbill-coverage-capture-citation-input-v2"  # type: ignore[assignment]
-    )
-    observation_trust: ObservationTrustGrade
 
 
 @dataclass
@@ -95,74 +87,6 @@ class _CitationRow:
     dereference_handle_digest: str | None = None
 
 
-def build_evidence_citation_index(
-    *,
-    at: AcceptedCoordinate,
-    captures: Iterable[CaptureCitationInputV1],
-    claims: Iterable[AcceptedClaim] = (),
-    truncated: bool = False,
-) -> EvidenceCitationIndexV1:
-    """Turn accepted Capture and Claim facts into the reverse evidence index.
-
-    The Claim side is the reverse of `ClaimBacking.capture_digests`: a Claim that
-    pins a Capture is a citation of that Capture's commitment, and the count of
-    such Claims is the bounded dependent count a drift card reports. A Capture
-    nobody has pinned yet is still indexed -- it is accepted evidence with no
-    accepted meaning attached, which is exactly what a candidate card should say.
-    """
-
-    citing_claims: dict[str, set[str]] = {}
-    claim_addresses: dict[str, SemanticAddress] = {}
-    for accepted in claims:
-        if accepted.claim.lifecycle.state != "live":
-            continue
-        address = SemanticAddress.claim_statement(accepted.path)
-        claim_addresses[accepted.path] = address
-        for capture in accepted.claim.backing.capture_digests:
-            citing_claims.setdefault(capture, set()).add(accepted.path)
-
-    rows: dict[tuple[bytes, bytes], _CitationRow] = {}
-    for entry in captures:
-        envelope = entry.envelope
-        source = accepted_logical_source(envelope.source)
-        key = (
-            envelope.commitment.digest.encode("ascii"),
-            source.sort_key if source is not None else b"",
-        )
-        row = rows.get(key)
-        if row is None:
-            row = _CitationRow(
-                commitment_digest=envelope.commitment.digest,
-                digest_kind=envelope.commitment.digest_kind,
-                byte_length=envelope.commitment.byte_length,
-                accepted_source=source,
-                access_class=entry.access_class,
-            )
-            rows[key] = row
-        row.capture_digests.add(entry.capture_digest)
-        row.claim_paths.update(citing_claims.get(entry.capture_digest, ()))
-        if entry.source_handle is not None and row.dereference_handle_digest is None:
-            row.dereference_handle_digest = source_handle_digest(entry.source_handle)
-        # A commitment cited under several access classes takes the most
-        # restrictive one: coverage may never widen disclosure by aggregation.
-        row.access_class = _strictest_access(row.access_class, entry.access_class)
-
-    citations = tuple(
-        EvidenceCitationV1(
-            commitment_digest=row.commitment_digest,
-            digest_kind=row.digest_kind,
-            byte_length=row.byte_length,
-            accepted_source=row.accepted_source,
-            access_class=row.access_class,
-            capture_digests=byte_sorted(tuple(row.capture_digests)),
-            claim_addresses=tuple(claim_addresses[path] for path in sorted(row.claim_paths)),
-            dereference_handle_digest=row.dereference_handle_digest,
-        )
-        for _, row in sorted(rows.items())
-    )
-    return EvidenceCitationIndexV1(at=at, citations=citations, truncated=truncated)
-
-
 def build_evidence_citation_index_v2(
     *,
     at: AcceptedCoordinate,
@@ -170,7 +94,7 @@ def build_evidence_citation_index_v2(
     claims: Iterable[AcceptedClaim] = (),
     truncated: bool = False,
 ) -> EvidenceCitationIndexV2:
-    """Build the association-native reverse index without changing v1 interpretation."""
+    """Build the association-native reverse index."""
 
     claim_references: dict[
         str,

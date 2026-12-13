@@ -44,7 +44,6 @@ from cruxible_core.coverage.indexes import (
 )
 from tests.core_support._citation_index_oracle import (
     CaptureCitationInputV2,
-    build_evidence_citation_index,
     build_evidence_citation_index_v2,
 )
 from tests.core_support._coverage_support import (
@@ -56,7 +55,7 @@ from tests.core_support._coverage_support import (
     SCRATCH,
     capture,
     coordinate,
-    index,
+    index_v2,
     overlay,
     sha256,
     source_reference,
@@ -69,7 +68,7 @@ from tests.test_claims.test_claims import _claim
 
 
 def test_the_evidence_index_reverses_capture_citation_into_commitment_lookup() -> None:
-    citations = index(capture(HANDBOOK, CITED, with_handle=True))
+    citations = index_v2(capture(HANDBOOK, CITED, with_handle=True))
 
     assert len(citations.citations) == 1
     row = citations.citations[0]
@@ -87,7 +86,7 @@ def test_the_evidence_index_reverses_capture_citation_into_commitment_lookup() -
 
 
 def test_a_content_addressed_capture_names_no_logical_source() -> None:
-    citations = index(capture(None, CITED, name="cas-note"))
+    citations = index_v2(capture(None, CITED, name="cas-note"))
 
     assert citations.citations[0].accepted_source is None
     assert accepted_logical_source(source_reference(HANDBOOK)) == HANDBOOK
@@ -99,7 +98,7 @@ def test_a_content_addressed_capture_names_no_logical_source() -> None:
 
 
 def test_several_captures_of_one_commitment_collapse_to_the_strictest_access() -> None:
-    citations = index(
+    citations = index_v2(
         capture(HANDBOOK, CITED, name="open", access_class="public"),
         capture(HANDBOOK, CITED, name="sealed", access_class="restricted"),
     )
@@ -239,7 +238,7 @@ def test_occurrence_validation_reuses_each_frozen_identity_digest(selections: in
 
 
 def test_an_occurrence_identity_survives_relocation_within_its_source() -> None:
-    citations = index(capture(HANDBOOK, CITED))
+    citations = index_v2(capture(HANDBOOK, CITED))
     before = overlay(working(HANDBOOK, PREAMBLE + CITED + EPILOGUE), citations=citations)
     after = overlay(
         working(HANDBOOK, PREAMBLE + EPILOGUE + b"\n\n" + CITED),
@@ -265,7 +264,7 @@ def test_an_occurrence_identity_survives_relocation_within_its_source() -> None:
 
 
 def test_duplicate_occurrences_receive_distinct_stable_ordinals() -> None:
-    citations = index(capture(HANDBOOK, CITED))
+    citations = index_v2(capture(HANDBOOK, CITED))
     snapshot = overlay(
         working(HANDBOOK, PREAMBLE + CITED + EPILOGUE + CITED),
         citations=citations,
@@ -280,7 +279,7 @@ def test_duplicate_occurrences_receive_distinct_stable_ordinals() -> None:
 
 
 def test_a_working_snapshot_names_each_logical_source_at_most_once() -> None:
-    citations = index(capture(HANDBOOK, CITED))
+    citations = index_v2(capture(HANDBOOK, CITED))
 
     with pytest.raises(CoverageError, match="at most once"):
         build_working_occurrence_overlay(
@@ -290,7 +289,7 @@ def test_a_working_snapshot_names_each_logical_source_at_most_once() -> None:
 
 
 def test_a_scan_budget_bounds_recall_and_states_the_truncation() -> None:
-    citations = index(capture(HANDBOOK, CITED))
+    citations = index_v2(capture(HANDBOOK, CITED))
     content = PREAMBLE + CITED + EPILOGUE
     starved = build_working_occurrence_overlay(
         (working(HANDBOOK, content),),
@@ -312,7 +311,7 @@ def test_a_scan_budget_bounds_recall_and_states_the_truncation() -> None:
 
 def test_deleting_and_rebuilding_both_indexes_reproduces_their_digests() -> None:
     def build() -> tuple[str, str]:
-        citations = build_evidence_citation_index(
+        citations = build_evidence_citation_index_v2(
             at=coordinate(),
             captures=(
                 capture(HANDBOOK, CITED, with_handle=True),
@@ -339,7 +338,7 @@ def test_index_input_order_does_not_change_the_index() -> None:
     handbook = capture(HANDBOOK, CITED, with_handle=True)
     scratch = capture(SCRATCH, PREAMBLE, name="scratch")
 
-    forward = build_evidence_citation_index(at=coordinate(), captures=(handbook, scratch))
-    reverse = build_evidence_citation_index(at=coordinate(), captures=(scratch, handbook))
+    forward = build_evidence_citation_index_v2(at=coordinate(), captures=(handbook, scratch))
+    reverse = build_evidence_citation_index_v2(at=coordinate(), captures=(scratch, handbook))
 
     assert evidence_citation_index_digest(forward) == evidence_citation_index_digest(reverse)

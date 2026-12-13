@@ -191,7 +191,7 @@ def _coerce_provider_ref(provider: object) -> str | None:
     )
 
 
-ClaimRoleName: TypeAlias = Literal["normative", "observation", "environment_binding", "derivation"]
+ClaimRoleName: TypeAlias = Literal["normative", "observation", "derivation"]
 PipelineMandateMode: TypeAlias = Literal["settle", "propose", "none"]
 
 
@@ -4349,7 +4349,7 @@ def _head_coord(cx: Cruxible) -> AcceptedCoordinate:
 
 def _role_str(raw: object) -> ClaimRoleName:
     val = raw.value if isinstance(raw, Enum) else str(raw)
-    if val not in ("normative", "observation", "environment_binding", "derivation"):
+    if val not in ("normative", "observation", "derivation"):
         raise PipelineError(f"unsupported claim role {raw!r}")
     return cast(ClaimRoleName, val)
 

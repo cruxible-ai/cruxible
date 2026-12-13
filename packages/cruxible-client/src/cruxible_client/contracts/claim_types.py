@@ -35,7 +35,10 @@ from cruxible_client.contracts.canonical_forms import (
     is_canonical_literal,
     validate_canonical_form,
 )
-from cruxible_client.contracts.claim_type_structure import ClaimRole, ClaimTypeStructure
+from cruxible_client.contracts.claim_type_structure import (
+    ClaimTypeStructure,
+    HistoricalClaimRole,
+)
 from cruxible_client.contracts.content_memo import ParseMemo, sealed_memo
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
 from cruxible_client.contracts.errors import FormatError, path_addressable_refusal
@@ -95,13 +98,38 @@ class ClaimAttestationConsequenceRule(_StrictClaimTypeModel):
     rule_id: str
     stance: Literal["unsure", "contradict"]
     minimum_independent_control_components: int = Field(ge=0)
-    consequence: Literal["next_claim_attestation_threshold"] = "next_claim_attestation_threshold"
-    require_current: Literal[True] = True
+    # Historical single-variant fields retained as optional omitted-when-absent
+    # so existing persisted ClaimTypes verify with identical canonical bytes and
+    # digests while newly authored rules serialize flat without them.
+    consequence: Literal["next_claim_attestation_threshold"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    require_current: Literal[True] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_explicit_null_legacy_fields(cls, value: object) -> object:
+        if isinstance(value, Mapping):
+            for field_name in ("consequence", "require_current"):
+                if field_name in value and value[field_name] is None:
+                    raise ValueError(f"{field_name} must be omitted, not null")
+        return value
 
     @field_validator("rule_id")
     @classmethod
     def _rule_id(cls, value: str) -> str:
         return governance_identifier(value, label="attestation consequence rule_id")
+
+    @model_validator(mode="after")
+    def _legacy_fields_paired(self) -> "ClaimAttestationConsequenceRule":
+        if (self.consequence is None) != (self.require_current is None):
+            raise ValueError(
+                "legacy consequence and require_current fields must both be omitted or "
+                "both be present"
+            )
+        return self
 
 
 class ClaimAttestationConsequencePolicy(_StrictClaimTypeModel):
@@ -247,33 +275,41 @@ def _member_key(member: object) -> bytes:
     return canonical_bytes(member)
 
 
+_ACTIVE_CLAIM_ROLES: Final[frozenset[str]] = frozenset({"normative", "observation", "derivation"})
+_HISTORICAL_CLAIM_ROLES: Final[frozenset[str]] = frozenset(
+    {"normative", "environment_binding", "observation", "derivation"}
+)
+
+
 class ClaimPrecedence(_StrictClaimTypeModel):
     """Highest role first; one policy governs every Procedure replacement."""
 
-    roles: tuple[ClaimRole, ...] = ("normative", "environment_binding", "observation", "derivation")
-    revisable_by_procedures: tuple[ClaimRole, ...] = (
+    roles: tuple[HistoricalClaimRole, ...] = ("normative", "observation", "derivation")
+    revisable_by_procedures: tuple[HistoricalClaimRole, ...] = (
         "normative",
-        "environment_binding",
         "observation",
         "derivation",
     )
 
     @model_validator(mode="after")
     def _roles(self) -> "ClaimPrecedence":
-        if len(set(self.roles)) != len(self.roles) or set(self.roles) != {
-            "normative",
-            "environment_binding",
-            "observation",
-            "derivation",
-        }:
+        role_set = set(self.roles)
+        if len(role_set) != len(self.roles) or role_set not in (
+            _ACTIVE_CLAIM_ROLES,
+            _HISTORICAL_CLAIM_ROLES,
+        ):
             raise ValueError("precedence.roles orders every role exactly once")
         if len(set(self.revisable_by_procedures)) != len(self.revisable_by_procedures):
             raise ValueError("revisable_by_procedures contains distinct roles")
+        if not set(self.revisable_by_procedures).issubset(role_set):
+            raise ValueError("revisable_by_procedures must name roles declared in precedence.roles")
         return self
 
     def replacements(
-        self, role: ClaimRole, override: tuple[ClaimRole, ...] | None = None
-    ) -> tuple[ClaimRole, ...]:
+        self,
+        role: HistoricalClaimRole,
+        override: tuple[HistoricalClaimRole, ...] | None = None,
+    ) -> tuple[HistoricalClaimRole, ...]:
         allowed = tuple(
             r for r in self.roles[self.roles.index(role) :] if r in self.revisable_by_procedures
         )
@@ -324,9 +360,7 @@ class ClaimType(_StrictClaimTypeModel):
         return None if value is None else coerce_field_type(value)
 
     cardinality: Literal["one", "many"]
-    permitted_roles: tuple[
-        Literal["normative", "observation", "environment_binding", "derivation"], ...
-    ]
+    permitted_roles: tuple[HistoricalClaimRole, ...]
     referent_sensitivity: Literal["identity", "shell"] = "identity"
     evidence_admission_policy: ClaimEvidenceAdmissionPolicy
     admission_policy: ClaimAdmissionPolicy
@@ -350,7 +384,9 @@ class ClaimType(_StrictClaimTypeModel):
     #: What each literal enum member means, sorted by the member's canonical bytes.
     member_descriptions: tuple[ClaimTypeMemberDescription, ...] = ()
     #: The role a write takes when it names none. Never ``derivation``.
-    default_role: ClaimRole | None = Field(default=None, exclude_if=lambda value: value is None)
+    default_role: HistoricalClaimRole | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     evidence_requirement: EvidenceRequirement = "self"
     revision_evidence: RevisionEvidence = "accumulate"
     #: The ordered transforms (``contracts.canonical_forms``) every literal value
@@ -951,7 +987,51 @@ def evaluate_claim_type_law(
     )
 
 
+def retired_claim_role_violations(
+    claim_type: ClaimType,
+    predecessor: ClaimType | None = None,
+) -> tuple[str, ...]:
+    """Return ClaimType fields that newly introduce or widen retired role ``environment_binding``.
+
+    A new ClaimType (``predecessor is None``) may not name ``environment_binding`` in any
+    role-bearing field. A successor ClaimType may preserve historical ``environment_binding``
+    entries inherited verbatim from ``predecessor``, but may not introduce or widen it.
+    """
+
+    violations: list[str] = []
+    prior_permitted = () if predecessor is None else predecessor.permitted_roles
+    if (
+        "environment_binding" in claim_type.permitted_roles
+        and "environment_binding" not in prior_permitted
+    ):
+        violations.append("permitted_roles")
+    prior_default = None if predecessor is None else predecessor.default_role
+    if claim_type.default_role == "environment_binding" and prior_default != "environment_binding":
+        violations.append("default_role")
+    prior_roles = () if predecessor is None else predecessor.precedence.roles
+    if (
+        "environment_binding" in claim_type.precedence.roles
+        and "environment_binding" not in prior_roles
+    ):
+        violations.append("precedence.roles")
+    prior_revisable = () if predecessor is None else predecessor.precedence.revisable_by_procedures
+    if (
+        "environment_binding" in claim_type.precedence.revisable_by_procedures
+        and "environment_binding" not in prior_revisable
+    ):
+        violations.append("precedence.revisable_by_procedures")
+    prior_rules = () if predecessor is None else predecessor.evidence_admission_policy.rules
+    if any(
+        "environment_binding" in rule.claim_roles
+        and not any(rule == prior for prior in prior_rules)
+        for rule in claim_type.evidence_admission_policy.rules
+    ):
+        violations.append("evidence_admission_policy")
+    return tuple(violations)
+
+
 __all__ = [
+    "retired_claim_role_violations",
     "retired_successor",
     "AcceptedClaimType",
     "CLAIM_TYPE_FORMAT",

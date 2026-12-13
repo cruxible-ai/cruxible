@@ -1259,42 +1259,37 @@ def _record_verdict_time_boundaries(
             boundaries.add(attestation.statement.valid_until)
 
 
-@positioned_read
-def service_evaluate_playbill_claim_verdict(
+@dataclass(frozen=True)
+class ClaimVerdictEvaluation:
+    """Evaluated Claim verdict along with the resolved inputs shared by callers."""
+
+    accepted: AcceptedClaim
+    claim_type: ClaimType
+    rule: ClaimAdjudicationRule
+    captures: tuple[CaptureVerdictEvidence, ...]
+    referent_current: bool
+    providers: Mapping[str, ProviderV1]
+    verdict: ClaimVerdictResult
+
+
+def evaluate_claim_verdict_context(
     instance: PlaybillInstance,
     *,
+    coordinate: AcceptedProjectionCoordinate,
     claim_identity: str,
     evaluation_time: datetime,
-    at: AcceptedCoordinate | None = None,
+    read_context: ClaimVerdictReadContext,
+    batched: bool,
     external_readers: Mapping[str, ExternalSourceReaderProtocol] | None = None,
     time_boundaries: MutableSet[datetime] | None = None,
-    read_context: ClaimVerdictReadContext | None = None,
-) -> PlaybillClaimVerdictQuery:
-    """Recompute currency/verdict from accepted evidence at one explicit time.
+    verify_freshness: bool = True,
+) -> ClaimVerdictEvaluation:
+    """Resolve accepted Claim evidence and evaluate its live verdict once.
 
-    ``time_boundaries``, when supplied, collects the instants this verdict's
-    answer could change at, so a caller memoizing a whole derivation can say
-    over what interval its answer holds instead of keying on the wall clock.
+    Shared by ``service_evaluate_playbill_claim_verdict`` and ``repin`` so both
+    paths load law evidence, adjudication rules, replay availability, referent
+    freshness, accepted attestations, and re-observations identically.
     """
-
-    if evaluation_time.tzinfo is None or evaluation_time.utcoffset() is None:
-        raise ProposalIntegrityError("Claim verdict evaluation_time must be timezone-aware")
-    if (
-        read_context is not None
-        and read_context.instance is instance
-        and at == AcceptedCoordinate.from_internal(read_context.coordinate)
-    ):
-        # The context was built from this exact resolved coordinate.
-        coordinate = read_context.coordinate
-    else:
-        coordinate = accepted_coordinate_at(instance, at)
-    if read_context is not None and (
-        read_context.instance is not instance or read_context.coordinate != coordinate
-    ):
-        raise ProposalIntegrityError("Claim read context differs from requested accepted state")
-    # Only a caller's shared batch context amortizes whole-coordinate reads.
-    batched = read_context is not None
-    read_context = read_context or ClaimVerdictReadContext(instance, coordinate)
     tree = read_context.tree
     accepted = _accepted_claim_artifact(read_context.claim(claim_identity))
     history = read_context.history()
@@ -1334,7 +1329,7 @@ def service_evaluate_playbill_claim_verdict(
             None if _UNKNOWN_BODIES in bodies else bodies,
             bodies_known=True,
         )
-    if evidence.verdict_result is not None:
+    if verify_freshness and evidence.verdict_result is not None:
         verify_claim_verdict_freshness(
             evidence.verdict_result,
             rule=rule,
@@ -1371,7 +1366,6 @@ def service_evaluate_playbill_claim_verdict(
     reobservations = reading.evidence
     if time_boundaries is not None:
         time_boundaries |= set(reading.boundaries)
-    if time_boundaries is not None:
         _record_verdict_time_boundaries(
             time_boundaries,
             rule=rule,
@@ -1380,13 +1374,14 @@ def service_evaluate_playbill_claim_verdict(
             attestations=attestations,
             reobservations=reobservations,
         )
+    providers = read_context.providers()
     verdict = evaluate_claim_verdict(
         claim_statement_digest=accepted.statement_digest,
         rule=rule,
         evaluation_time=evaluation_time,
         captures=captures,
         attestations=attestations,
-        providers=read_context.providers(),
+        providers=providers,
         claim_effective_from=accepted.claim.statement.effective_from,
         claim_effective_until=accepted.claim.statement.effective_until,
         referent_current=referent_current,
@@ -1395,17 +1390,72 @@ def service_evaluate_playbill_claim_verdict(
         resolved_authority_basis=(),
         reobservations=reobservations,
     )
-    return PlaybillClaimVerdictQuery(
-        coordinate=AcceptedCoordinate.from_internal(coordinate),
-        claim_identity=accepted.claim.identity.qualified,
-        evaluation_time=evaluation_time,
+    return ClaimVerdictEvaluation(
+        accepted=accepted,
+        claim_type=claim_type,
+        rule=rule,
+        captures=captures,
+        referent_current=referent_current,
+        providers=providers,
         verdict=verdict,
     )
 
 
+@positioned_read
+def service_evaluate_playbill_claim_verdict(
+    instance: PlaybillInstance,
+    *,
+    claim_identity: str,
+    evaluation_time: datetime,
+    at: AcceptedCoordinate | None = None,
+    external_readers: Mapping[str, ExternalSourceReaderProtocol] | None = None,
+    time_boundaries: MutableSet[datetime] | None = None,
+    read_context: ClaimVerdictReadContext | None = None,
+) -> PlaybillClaimVerdictQuery:
+    """Recompute currency/verdict from accepted evidence at one explicit time.
+
+    ``time_boundaries``, when supplied, collects the instants this verdict's
+    answer could change at, so a caller memoizing a whole derivation can say
+    over what interval its answer holds instead of keying on the wall clock.
+    """
+
+    if evaluation_time.tzinfo is None or evaluation_time.utcoffset() is None:
+        raise ProposalIntegrityError("Claim verdict evaluation_time must be timezone-aware")
+    if (
+        read_context is not None
+        and read_context.instance is instance
+        and at == AcceptedCoordinate.from_internal(read_context.coordinate)
+    ):
+        # The context was built from this exact resolved coordinate.
+        coordinate = read_context.coordinate
+    else:
+        coordinate = accepted_coordinate_at(instance, at)
+    if read_context is not None and (
+        read_context.instance is not instance or read_context.coordinate != coordinate
+    ):
+        raise ProposalIntegrityError("Claim read context differs from requested accepted state")
+    # Only a caller's shared batch context amortizes whole-coordinate reads.
+    batched = read_context is not None
+    read_context = read_context or ClaimVerdictReadContext(instance, coordinate)
+    evaluated = evaluate_claim_verdict_context(
+        instance,
+        coordinate=coordinate,
+        claim_identity=claim_identity,
+        evaluation_time=evaluation_time,
+        read_context=read_context,
+        batched=batched,
+        external_readers=external_readers,
+        time_boundaries=time_boundaries,
+    )
+    return PlaybillClaimVerdictQuery(
+        coordinate=AcceptedCoordinate.from_internal(coordinate),
+        claim_identity=evaluated.accepted.claim.identity.qualified,
+        evaluation_time=evaluation_time,
+        verdict=evaluated.verdict,
+    )
+
+
 __all__ = [
-    "PlaybillClaimVerdictQuery",
-    "PlaybillClaimVerdictQuery",
     "PlaybillClaimVerdictQuery",
     "accepted_claim_providers",
     "accepted_claim_attestations",

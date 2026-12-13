@@ -69,7 +69,8 @@ def test_claim_type_parse_render_digest_and_path_match_the_golden() -> None:
     historical_golden = literal_claim_type().model_copy(
         update={
             "precedence": ClaimPrecedence(
-                revisable_by_procedures=("environment_binding", "observation", "derivation")
+                roles=("normative", "environment_binding", "observation", "derivation"),
+                revisable_by_procedures=("environment_binding", "observation", "derivation"),
             )
         }
     )
@@ -209,7 +210,8 @@ def test_the_one_format_pins_its_exact_wire_and_digest() -> None:
     original = literal_claim_type().model_copy(
         update={
             "precedence": ClaimPrecedence(
-                revisable_by_procedures=("environment_binding", "observation", "derivation")
+                roles=("normative", "environment_binding", "observation", "derivation"),
+                revisable_by_procedures=("environment_binding", "observation", "derivation"),
             )
         }
     )
@@ -234,14 +236,40 @@ def test_the_one_format_pins_its_exact_wire_and_digest() -> None:
     assert claim_type_digest(successor).tagged == (
         "sha256:770c549c4db2670164fa4ebc8e732a7a62ea685f1df91239c0d2f0b945c54c1a"
     )
-    # 0.7.2 default precedence (dd-roles-and-mandates-over-normative-gate) pins its own wire/digest.
-    current_default = literal_claim_type()
-    assert hashlib.sha256(render_claim_type(current_default)).hexdigest() == (
+    # 0.7.2 historical precedence (dd-roles-and-mandates-over-normative-gate) stays bit-identical.
+    historical_072 = literal_claim_type().model_copy(
+        update={
+            "precedence": ClaimPrecedence(
+                roles=("normative", "environment_binding", "observation", "derivation"),
+                revisable_by_procedures=(
+                    "normative",
+                    "environment_binding",
+                    "observation",
+                    "derivation",
+                ),
+            )
+        }
+    )
+    assert hashlib.sha256(render_claim_type(historical_072)).hexdigest() == (
         "1f2ec429742a96277edbb62f0550876c1680d5f8591f3e91103261935edbc88a"
     )
-    assert claim_type_digest(current_default).tagged == (
+    assert claim_type_digest(historical_072).tagged == (
         "sha256:fb95665d944a9a0bc082dfb6399462e5db5710245db2da57aa3e4510a4ce6826"
     )
+    # 0.8.0 active default precedence omits retired environment_binding.
+    current_default = literal_claim_type()
+    assert current_default.precedence.roles == ("normative", "observation", "derivation")
+    assert current_default.precedence.revisable_by_procedures == (
+        "normative",
+        "observation",
+        "derivation",
+    )
+    assert b"environment_binding" not in render_claim_type(current_default)
+    with pytest.raises(ValidationError, match="revisable_by_procedures"):
+        ClaimPrecedence(
+            roles=("normative", "observation", "derivation"),
+            revisable_by_procedures=("environment_binding", "observation"),
+        )
     # Absent optional members are omitted, never written as null placeholders.
     for rendered in (render_claim_type(original), render_claim_type(successor)):
         assert b'"subject_scope"' not in rendered
@@ -276,8 +304,76 @@ def test_a_claim_type_commits_a_canonical_attestation_consequence_policy() -> No
     rendered = render_claim_type(successor)
     assert parse_claim_type(rendered, path=claim_type_path(successor.predicate)) == successor
     assert b'"attestation_consequence_policy"' in rendered
+    assert b'"consequence"' not in rendered
+    assert b'"require_current": true' in rendered  # resolution_policy still carries require_current
+    assert successor.attestation_consequence_policy is not None
+    assert successor.attestation_consequence_policy.rules[0].model_dump(mode="json") == {
+        "tag": "playbill-claim-attestation-consequence-rule-v1",
+        "rule_id": "two-independent-unsure",
+        "stance": "unsure",
+        "minimum_independent_control_components": 2,
+    }
     assert successor.structure == original.structure
     assert claim_type_digest(successor).tagged != claim_type_digest(original).tagged
+
+
+def test_persisted_legacy_attestation_consequence_rule_keeps_exact_bytes_and_digest() -> None:
+    original = literal_claim_type()
+    legacy_payload = {
+        **original.model_dump(mode="json"),
+        "attestation_consequence_policy": {
+            "tag": "playbill-claim-attestation-consequence-policy-v1",
+            "rules": [
+                {
+                    "tag": "playbill-claim-attestation-consequence-rule-v1",
+                    "rule_id": "two-independent-unsure",
+                    "stance": "unsure",
+                    "minimum_independent_control_components": 2,
+                    "consequence": "next_claim_attestation_threshold",
+                    "require_current": True,
+                }
+            ],
+        },
+        "lifecycle": ArtifactLifecycle(
+            predecessor_digest=claim_type_digest(original).tagged
+        ).model_dump(mode="json"),
+    }
+    legacy = ClaimType.model_validate(legacy_payload)
+    rendered = render_claim_type(legacy)
+    assert parse_claim_type(rendered, path=claim_type_path(legacy.predicate)) == legacy
+    assert (
+        claim_type_digest(legacy).tagged
+        == "sha256:c9f4614605de717b6e93632a93462ae4265de33f14f3f583ddd5c2d69a0505d3"
+    )
+    assert b'"consequence": "next_claim_attestation_threshold"' in rendered
+
+    with pytest.raises(ValidationError, match="omitted, not null"):
+        ClaimAttestationConsequenceRule.model_validate(
+            {
+                "rule_id": "bad-null",
+                "stance": "unsure",
+                "minimum_independent_control_components": 1,
+                "consequence": None,
+            }
+        )
+    with pytest.raises(ValidationError, match="both be omitted or both be present"):
+        ClaimAttestationConsequenceRule.model_validate(
+            {
+                "rule_id": "half-legacy",
+                "stance": "unsure",
+                "minimum_independent_control_components": 1,
+                "consequence": "next_claim_attestation_threshold",
+            }
+        )
+    with pytest.raises(ValidationError, match="both be omitted or both be present"):
+        ClaimAttestationConsequenceRule.model_validate(
+            {
+                "rule_id": "half-legacy-2",
+                "stance": "unsure",
+                "minimum_independent_control_components": 1,
+                "require_current": True,
+            }
+        )
 
 
 def test_attestation_consequence_rules_are_nonempty_sorted_unique_and_nonnegative() -> None:

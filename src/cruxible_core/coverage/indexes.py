@@ -93,9 +93,7 @@ from cruxible_core.coverage.contracts import (
 )
 from cruxible_core.indexes.projection import AcceptedCoordinate
 
-EVIDENCE_INDEX_DIGEST_DOMAIN = "playbill-coverage-evidence-index-v1"
 EVIDENCE_INDEX_V2_DIGEST_DOMAIN = "playbill-coverage-evidence-index-v2"
-OCCURRENCE_OVERLAY_DIGEST_DOMAIN = "playbill-coverage-occurrence-overlay-v1"
 OCCURRENCE_OVERLAY_V2_DIGEST_DOMAIN = "playbill-coverage-occurrence-overlay-v2"
 
 DEFAULT_MAX_SCANNED_BYTES = 32 * 1024 * 1024
@@ -137,11 +135,15 @@ def accepted_logical_source(source: SourceReference) -> LogicalSourceIdentity | 
 # -- reverse evidence index ------------------------------------------------
 
 
-class EvidenceCitationV1(_StrictCoverageIndexModel):
-    """Every accepted citation of one evidence commitment, in one row."""
+class EvidenceCitationV2(_StrictCoverageIndexModel):
+    """Every accepted citation of one observed content, in one row.
 
-    tag: Literal["playbill-coverage-evidence-citation-v1"] = (
-        "playbill-coverage-evidence-citation-v1"
+    Captures that observed the same content -- the same payload bytes -- are one
+    row however their envelopes differ; ``commitment_digest`` names that content.
+    """
+
+    tag: Literal["playbill-coverage-evidence-citation-v2"] = (
+        "playbill-coverage-evidence-citation-v2"
     )
     commitment_digest: str
     digest_kind: Literal["exact_bytes", "canonical_value", "query_result", "provider_statement"]
@@ -151,6 +153,7 @@ class EvidenceCitationV1(_StrictCoverageIndexModel):
     capture_digests: tuple[str, ...] = ()
     claim_addresses: tuple[SemanticAddress, ...] = ()
     dereference_handle_digest: str | None = None
+    citation_associations: tuple[CoverageClaimCitationV2, ...] = ()
 
     @field_validator("commitment_digest", "dereference_handle_digest")
     @classmethod
@@ -165,30 +168,6 @@ class EvidenceCitationV1(_StrictCoverageIndexModel):
         if value != byte_sorted(value):
             raise ValueError("evidence citation capture digests must be sorted and unique")
         return value
-
-    @property
-    def dependent_claim_count(self) -> int:
-        return len(self.claim_addresses)
-
-    @property
-    def sort_key(self) -> tuple[bytes, bytes]:
-        return (
-            self.commitment_digest.encode("ascii"),
-            self.accepted_source.sort_key if self.accepted_source is not None else b"",
-        )
-
-
-class EvidenceCitationV2(EvidenceCitationV1):
-    """Every accepted citation of one observed content, in one row.
-
-    Captures that observed the same content -- the same payload bytes -- are one
-    row however their envelopes differ; ``commitment_digest`` names that content.
-    """
-
-    tag: Literal["playbill-coverage-evidence-citation-v2"] = (
-        "playbill-coverage-evidence-citation-v2"  # type: ignore[assignment]
-    )
-    citation_associations: tuple[CoverageClaimCitationV2, ...] = ()
 
     @field_validator("citation_associations")
     @classmethod
@@ -213,24 +192,35 @@ class EvidenceCitationV2(EvidenceCitationV1):
             raise ValueError("evidence citation associations must name its Claim set")
         return self
 
+    @property
+    def dependent_claim_count(self) -> int:
+        return len(self.claim_addresses)
 
-class EvidenceCitationIndexV1(_StrictCoverageIndexModel):
+    @property
+    def sort_key(self) -> tuple[bytes, bytes]:
+        return (
+            self.commitment_digest.encode("ascii"),
+            self.accepted_source.sort_key if self.accepted_source is not None else b"",
+        )
+
+
+class EvidenceCitationIndexV2(_StrictCoverageIndexModel):
     """`evidence commitment digest -> citing Captures/Claims` at one coordinate."""
 
-    tag: Literal["playbill-coverage-evidence-index-v1"] = "playbill-coverage-evidence-index-v1"
+    tag: Literal["playbill-coverage-evidence-index-v2"] = "playbill-coverage-evidence-index-v2"
     at: AcceptedCoordinate
-    citations: tuple[EvidenceCitationV1, ...] = ()
+    citations: tuple[EvidenceCitationV2, ...] = ()
     truncated: bool = False
     _by_commitment_cache: (
-        tuple[tuple[EvidenceCitationV1, ...], dict[str, tuple[EvidenceCitationV1, ...]]] | None
+        tuple[tuple[EvidenceCitationV2, ...], dict[str, tuple[EvidenceCitationV2, ...]]] | None
     ) = PrivateAttr(default=None)
     _by_logical_source_cache: (
-        tuple[tuple[EvidenceCitationV1, ...], dict[bytes, tuple[EvidenceCitationV1, ...]]] | None
+        tuple[tuple[EvidenceCitationV2, ...], dict[bytes, tuple[EvidenceCitationV2, ...]]] | None
     ) = PrivateAttr(default=None)
 
     @field_validator("citations")
     @classmethod
-    def _citations(cls, value: tuple[EvidenceCitationV1, ...]) -> tuple[EvidenceCitationV1, ...]:
+    def _citations(cls, value: tuple[EvidenceCitationV2, ...]) -> tuple[EvidenceCitationV2, ...]:
         keys = tuple(item.sort_key for item in value)
         if keys != tuple(sorted(set(keys))):
             raise ValueError(
@@ -238,26 +228,26 @@ class EvidenceCitationIndexV1(_StrictCoverageIndexModel):
             )
         return value
 
-    def by_commitment(self, commitment_digest: str) -> tuple[EvidenceCitationV1, ...]:
+    def by_commitment(self, commitment_digest: str) -> tuple[EvidenceCitationV2, ...]:
         citations = self.citations
         cached = self._by_commitment_cache
         if cached is not None and cached[0] is citations:
             cache = cached[1]
         else:
-            grouped: dict[str, list[EvidenceCitationV1]] = {}
+            grouped: dict[str, list[EvidenceCitationV2]] = {}
             for item in citations:
                 grouped.setdefault(item.commitment_digest, []).append(item)
             cache = {digest: tuple(items) for digest, items in grouped.items()}
             self._by_commitment_cache = (citations, cache)
         return cache.get(commitment_digest, ())
 
-    def by_logical_source(self, source: LogicalSourceIdentity) -> tuple[EvidenceCitationV1, ...]:
+    def by_logical_source(self, source: LogicalSourceIdentity) -> tuple[EvidenceCitationV2, ...]:
         citations = self.citations
         cached = self._by_logical_source_cache
         if cached is not None and cached[0] is citations:
             cache = cached[1]
         else:
-            grouped: dict[bytes, list[EvidenceCitationV1]] = {}
+            grouped: dict[bytes, list[EvidenceCitationV2]] = {}
             for item in citations:
                 if item.accepted_source is not None:
                     grouped.setdefault(item.accepted_source.sort_key, []).append(item)
@@ -315,24 +305,12 @@ class EvidenceCitationIndexV1(_StrictCoverageIndexModel):
         return tuple(sorted(wanted))
 
 
-class EvidenceCitationIndexV2(EvidenceCitationIndexV1):
-    tag: Literal["playbill-coverage-evidence-index-v2"] = "playbill-coverage-evidence-index-v2"  # type: ignore[assignment]
-    citations: tuple[EvidenceCitationV2, ...] = ()
-
-
-def evidence_citation_index_digest(
-    index: EvidenceCitationIndexV1 | EvidenceCitationIndexV2,
-) -> str:
+def evidence_citation_index_digest(index: EvidenceCitationIndexV2) -> str:
     """Digest the index so a manifest can name exactly which generation it bound."""
 
     payload = index.model_dump(mode="json")
     payload.pop("tag")
-    domain = (
-        EVIDENCE_INDEX_V2_DIGEST_DOMAIN
-        if isinstance(index, EvidenceCitationIndexV2)
-        else EVIDENCE_INDEX_DIGEST_DOMAIN
-    )
-    return typed_digest(Sha256Value, domain, payload).tagged
+    return typed_digest(Sha256Value, EVIDENCE_INDEX_V2_DIGEST_DOMAIN, payload).tagged
 
 
 # -- working-source occurrence overlay -------------------------------------
@@ -412,70 +390,6 @@ class WorkingOccurrence(_StrictCoverageIndexModel):
             self.observed_commitment_digest.encode("ascii"),
             self.ordinal,
         )
-
-
-class WorkingOccurrenceOverlayV1(_StrictCoverageIndexModel):
-    """`working source identity + observed occurrence -> observed commitment`."""
-
-    tag: Literal["playbill-coverage-occurrence-overlay-v1"] = (
-        "playbill-coverage-occurrence-overlay-v1"
-    )
-    sources: tuple[WorkingSourceCommitmentV1, ...] = ()
-    occurrences: tuple[WorkingOccurrence, ...] = ()
-    scanned_selections: tuple[str, ...] = ()
-    truncated: bool = False
-    truncation_reason_codes: tuple[str, ...] = ()
-
-    @field_validator("sources")
-    @classmethod
-    def _sources(
-        cls, value: tuple[WorkingSourceCommitmentV1, ...]
-    ) -> tuple[WorkingSourceCommitmentV1, ...]:
-        keys = tuple(item.source.sort_key for item in value)
-        if keys != tuple(sorted(set(keys))):
-            raise ValueError("overlay sources must be sorted and unique by logical source")
-        return value
-
-    @field_validator("occurrences")
-    @classmethod
-    def _occurrences(cls, value: tuple[WorkingOccurrence, ...]) -> tuple[WorkingOccurrence, ...]:
-        keys = tuple(item.sort_key for item in value)
-        if keys != tuple(sorted(set(keys))):
-            raise ValueError("overlay occurrences must be sorted and unique by occurrence identity")
-        return value
-
-    @field_validator("scanned_selections", "truncation_reason_codes")
-    @classmethod
-    def _sorted(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        if value != byte_sorted(value):
-            raise ValueError("overlay string sets must be sorted and unique")
-        return value
-
-    @model_validator(mode="after")
-    def _truncation_is_explained(self) -> "WorkingOccurrenceOverlayV1":
-        if self.truncated != bool(self.truncation_reason_codes):
-            raise ValueError("overlay truncation must be stated with its reason codes")
-        return self
-
-    def commitment_for(self, source: LogicalSourceIdentity) -> WorkingSourceCommitmentV1 | None:
-        key = source.sort_key
-        for item in self.sources:
-            if item.source.sort_key == key:
-                return item
-        return None
-
-    def occurrences_for(self, source: LogicalSourceIdentity) -> tuple[WorkingOccurrence, ...]:
-        key = source.sort_key
-        return tuple(item for item in self.occurrences if item.source.sort_key == key)
-
-    def scanned(self, commitment_digest: str) -> bool:
-        """Whether absence of this commitment was actually looked for."""
-
-        return commitment_digest in self.scanned_selections
-
-    @property
-    def scope(self) -> tuple[LogicalSourceIdentity, ...]:
-        return logical_sources_sorted(tuple(item.source for item in self.sources))
 
 
 class WorkingOccurrenceOverlayV2(_StrictCoverageIndexModel):
@@ -1066,33 +980,21 @@ def build_working_occurrence_overlay(
     )
 
 
-def working_occurrence_overlay_digest(
-    overlay: WorkingOccurrenceOverlayV1 | WorkingOccurrenceOverlayV2,
-) -> str:
+def working_occurrence_overlay_digest(overlay: WorkingOccurrenceOverlayV2) -> str:
     """Digest the overlay so a manifest binds the exact snapshot it observed."""
 
     payload = overlay.model_dump(mode="json")
     payload.pop("tag")
-    domain = (
-        OCCURRENCE_OVERLAY_V2_DIGEST_DOMAIN
-        if isinstance(overlay, WorkingOccurrenceOverlayV2)
-        else OCCURRENCE_OVERLAY_DIGEST_DOMAIN
-    )
-    return typed_digest(Sha256Value, domain, payload).tagged
+    return typed_digest(Sha256Value, OCCURRENCE_OVERLAY_V2_DIGEST_DOMAIN, payload).tagged
 
 
 __all__ = [
     "DEFAULT_MAX_SCANNED_BYTES",
-    "EVIDENCE_INDEX_DIGEST_DOMAIN",
     "EVIDENCE_INDEX_V2_DIGEST_DOMAIN",
-    "OCCURRENCE_OVERLAY_DIGEST_DOMAIN",
     "OCCURRENCE_OVERLAY_V2_DIGEST_DOMAIN",
     "CoverageScanBudget",
-    "EvidenceCitationIndexV1",
     "EvidenceCitationIndexV2",
-    "EvidenceCitationV1",
     "EvidenceCitationV2",
-    "WorkingOccurrenceOverlayV1",
     "WorkingOccurrenceOverlayV2",
     "WorkingOccurrence",
     "WorkingSourceCommitmentV1",

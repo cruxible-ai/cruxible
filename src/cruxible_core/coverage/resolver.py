@@ -194,7 +194,7 @@ def _resolve_span_v3(
     withheld = False
     visible_local: list[EvidenceCitationV2] = []
     for citation in index.by_logical_source(span.source):
-        if not isinstance(citation, EvidenceCitationV2) or citation.digest_kind != "exact_bytes":
+        if citation.digest_kind != "exact_bytes":
             continue
         if access.permits(citation.access_class):
             visible_local.append(citation)
@@ -205,10 +205,7 @@ def _resolve_span_v3(
         if not _selected(occurrence, span):
             continue
         for citation in index.by_commitment(occurrence.observed_commitment_digest):
-            if (
-                not isinstance(citation, EvidenceCitationV2)
-                or citation.digest_kind != "exact_bytes"
-            ):
+            if citation.digest_kind != "exact_bytes":
                 continue
             if not access.permits(citation.access_class):
                 withheld = True
@@ -481,9 +478,7 @@ def _resolve_coverage_v3_with_digests(
     visible_wanted = frozenset(
         (citation.commitment_digest, citation.byte_length or 0)
         for citation in index.citations
-        if isinstance(citation, EvidenceCitationV2)
-        and citation.digest_kind == "exact_bytes"
-        and access.permits(citation.access_class)
+        if citation.digest_kind == "exact_bytes" and access.permits(citation.access_class)
     )
     windows_by_source: dict[bytes, list[CitationWindowObservation]] = {}
     for item in window_observations:

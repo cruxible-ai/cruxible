@@ -22,7 +22,10 @@ from pydantic import (
     GetJsonSchemaHandler,
     StrictBool,
     StrictStr,
+    TypeAdapter,
     ValidationError,
+    ValidationInfo,
+    WithJsonSchema,
     field_validator,
     model_serializer,
     model_validator,
@@ -42,7 +45,11 @@ from cruxible_client.contracts.captures import (
     capture_contract_digest,
     parse_capture_contract,
 )
-from cruxible_client.contracts.claim_type_structure import ClaimRole
+from cruxible_client.contracts.claim_type_structure import (
+    ClaimRole,
+    HistoricalClaimRole,
+    active_claim_roles,
+)
 from cruxible_client.contracts.claim_types import (
     ClaimAttestationConsequencePolicy,
     ClaimFreshnessDuration,
@@ -154,6 +161,22 @@ ClaimDurationInput = Annotated[
     ClaimFreshnessDuration,
     BeforeValidator(_duration_input, json_schema_input_type=str | ClaimFreshnessDuration),
 ]
+
+
+#: Active ClaimRole schema with HistoricalClaimRole parsing so merge-patch
+#: lowering can preserve inherited historical roles while rejecting newly
+#: authored retired roles in ``_stated_semantics``.
+_ActiveClaimRoleInput = Annotated[
+    HistoricalClaimRole,
+    WithJsonSchema(TypeAdapter(ClaimRole).json_schema()),
+]
+
+
+def _refuse_retired_claim_role(field: str) -> None:
+    raise ValueError(
+        f"{field} cannot newly author retired Claim role 'environment_binding'; "
+        "use active roles (normative, observation, derivation)"
+    )
 
 
 class ClaimEvidenceFreshnessInput(_StrictClaimTypeInputModel):
@@ -325,9 +348,7 @@ class ClaimTypeInputRecord(_StrictClaimTypeInputModel):
     predicate: str
     allowed_subject_kinds: tuple[str, ...] | None = None
     cardinality: Literal["one", "many"] | None = None
-    permitted_roles: (
-        tuple[Literal["normative", "observation", "environment_binding", "derivation"], ...] | None
-    ) = None
+    permitted_roles: tuple[_ActiveClaimRoleInput, ...] | None = None
     referent_sensitivity: Literal["identity", "shell"] = "identity"
     evidence_admission_policy: dict[str, object] | None = None
     admission_policy: dict[str, object] | None = None
@@ -344,7 +365,7 @@ class ClaimTypeInputRecord(_StrictClaimTypeInputModel):
     member_descriptions: tuple[ClaimTypeMemberDescriptionInput, ...] | None = None
     #: The role a write takes when it names none.
     #: Omitted: kept from the predecessor. ``null``: cleared.
-    default_role: ClaimRole | None = None
+    default_role: _ActiveClaimRoleInput | None = None
     #: Omitted: kept from the predecessor; a new ClaimType takes ``self``.
     #: Never ``null``.
     evidence_requirement: EvidenceRequirement | None = None
@@ -368,7 +389,7 @@ class ClaimTypeInputRecord(_StrictClaimTypeInputModel):
     anticipated_source_ids: tuple[str, ...] = ()
 
     @model_validator(mode="after")
-    def _stated_semantics(self) -> "ClaimTypeInputRecord":
+    def _stated_semantics(self, info: ValidationInfo) -> "ClaimTypeInputRecord":
         for field in _NEVER_NULL_FIELDS:
             if field in self.model_fields_set and getattr(self, field) is None:
                 raise ValueError(f"{field} cannot be null: name a value or leave it out")
@@ -377,6 +398,37 @@ class ClaimTypeInputRecord(_StrictClaimTypeInputModel):
                 "state evidence (the shaped contracts) or evidence_admission_policy (the "
                 "full rules), not both"
             )
+        inherited = frozenset(
+            info.context.get("inherited_fields", ()) if isinstance(info.context, Mapping) else ()
+        )
+        if (
+            "permitted_roles" not in inherited
+            and self.permitted_roles is not None
+            and "environment_binding" in self.permitted_roles
+        ):
+            _refuse_retired_claim_role("permitted_roles")
+        if "default_role" not in inherited and self.default_role == "environment_binding":
+            _refuse_retired_claim_role("default_role")
+        if "precedence" not in inherited and "precedence" in self.model_fields_set:
+            if (
+                "environment_binding" in self.precedence.roles
+                or "environment_binding" in self.precedence.revisable_by_procedures
+            ):
+                _refuse_retired_claim_role("precedence")
+        if (
+            "evidence_admission_policy" not in inherited
+            and self.evidence_admission_policy is not None
+        ):
+            raw_rules = self.evidence_admission_policy.get("rules")
+            if isinstance(raw_rules, list | tuple):
+                for rule in raw_rules:
+                    if isinstance(rule, Mapping):
+                        claim_roles = rule.get("claim_roles")
+                        if (
+                            isinstance(claim_roles, list | tuple)
+                            and "environment_binding" in claim_roles
+                        ):
+                            _refuse_retired_claim_role("evidence_admission_policy")
         return self
 
     @model_serializer(mode="wrap")
@@ -652,21 +704,35 @@ def claim_type_input_defaults(
     stated = value.model_fields_set
     if predecessor is not None:
         prior = predecessor.model_dump(mode="json")
+        inherited_fields: set[str] = set()
         for field in _STRUCTURAL_INPUT_FIELDS:
             if field not in stated and field in prior:
                 data[field] = prior[field]
+                inherited_fields.add(field)
+            elif field in prior and data.get(field) == prior[field]:
+                inherited_fields.add(field)
         if value.evidence is not None:
             data["evidence_admission_policy"] = default_evidence_policy(
-                tuple(cast(list[str], data["permitted_roles"])),
+                active_claim_roles(
+                    cast(tuple[HistoricalClaimRole, ...], tuple(data["permitted_roles"]))
+                ),
                 str(value.evidence_requirement or prior["evidence_requirement"]),
                 value.evidence,
             )
             data.pop("evidence", None)
+            inherited_fields.discard("evidence_admission_policy")
         elif "evidence_admission_policy" not in stated:
             data["evidence_admission_policy"] = _inherited_policy(
                 cast(dict[str, object], data["evidence_admission_policy"])
             )
-        return ClaimTypeInputRecord.model_validate(data)
+            inherited_fields.add("evidence_admission_policy")
+        elif "evidence_admission_policy" in prior and data.get(
+            "evidence_admission_policy"
+        ) == _inherited_policy(cast(dict[str, object], prior["evidence_admission_policy"])):
+            inherited_fields.add("evidence_admission_policy")
+        return ClaimTypeInputRecord.model_validate(
+            data, context={"inherited_fields": frozenset(inherited_fields)}
+        )
     missing = [field for field in _REQUIRED_NEW_FIELDS if field not in stated]
     if missing:
         raise ClaimTypeInputIncomplete(
