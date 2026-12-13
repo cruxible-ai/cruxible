@@ -417,3 +417,199 @@ def test_workspace_source_admission_typed_refusals_for_missing_denied_symlink_an
             can_read_restricted=True,
         )
     assert no_reader_exc.value.error_code == "cruxible.source.workspace_unavailable"
+
+
+def test_direct_capture_admission_routes_source_evidence_through_governed_source_checks(
+    tmp_path: Path,
+) -> None:
+    """Direct Capture inputs carrying SourceAdmissionCaptureEvidence must go through the
+    governed-source branch: unrecorded foreign_span inputs refuse, while recorded
+    http_response source admissions succeed."""
+
+    from cruxible_client.contracts.captures import capture_components
+    from cruxible_client.contracts.projection import AcceptedCoordinate
+    from cruxible_core.service.procedures.source_inputs import (
+        TriggerCaptureRefused,
+        _admit_one_direct_capture,
+        _build_source_capture_envelope,
+        _resolve_live_source,
+    )
+
+    instance, root, ws_reader = _workspace_source_world(tmp_path)
+    doc = root / "data" / "doc.json"
+    payload = b'{"items": [{"slug": "ADV-2", "status": "affected"}]}\n'
+    doc.write_bytes(payload)
+
+    eval_time = NOW + timedelta(minutes=3)
+    coord = instance.accepted_coordinate()
+    public_coord = AcceptedCoordinate.from_internal(coord)
+    foreign_contract, foreign_digest = _resolve_capture_contract(
+        instance, FOREIGN_CONTRACT, coordinate=coord
+    )
+    source, src_digest = _resolve_live_source(instance, "ws-doc", coordinate=coord)
+    body_digest = instance.body_store().store(payload).digest
+    components = capture_components(foreign_contract)
+    coord_type = components.coordinate_schema_pins[0].target.name
+    sel_type = components.selector_schema_pins[0].target.name
+    replayability = (
+        "exact"
+        if getattr(foreign_contract, "replay", "attested_only") == "exact"
+        else "attested_only"
+    )
+
+    # 1. Unrecorded v2 foreign_span SourceAdmissionCaptureEvidence in CAS must refuse
+    #    because no admitted Source journal record exists.
+    _unrecorded_env, unrecorded_digest = _build_source_capture_envelope(
+        instance,
+        source=source,
+        src_digest=src_digest,
+        contract=foreign_contract,
+        contract_digest=foreign_digest,
+        logical_source="commerce.production.orders",
+        body_digest=body_digest,
+        byte_length=len(payload),
+        observed_at=eval_time,
+        coordinate=public_coord,
+        actor_id=actor().actor_id,
+        coord_type=coord_type,
+        sel_type=sel_type,
+        replayability=replayability,
+    )
+    with pytest.raises(TriggerCaptureRefused) as unrecorded_exc:
+        _admit_one_direct_capture(
+            instance,
+            input_name="orders",
+            field_name="capture",
+            digest=unrecorded_digest,
+            kind=FOREIGN_CONTRACT,
+            coordinate=coord,
+            public_coordinate=public_coord,
+            contracts={},
+            evaluation_time=eval_time,
+            max_bytes=4096,
+            actor_context=actor(),
+            can_read_restricted=True,
+        )
+    assert unrecorded_exc.value.refusal_code == "trigger_capture_forbidden"
+    assert "no admitted Source record" in str(unrecorded_exc.value)
+
+    # 2. Recorded uncited http_response SourceAdmissionCaptureEvidence succeeds on direct
+    #    capture admission while still failing uncited public verify_accepted_capture.
+    http_res = service_admit_source_capture(
+        instance,
+        "ws-doc",
+        SourceCaptureAdmissionRequest(
+            capture_contract=HTTP_CONTRACT,
+            logical_source="commerce.production.orders",
+        ),
+        actor_context=actor(),
+        evaluation_time=eval_time + timedelta(seconds=1),
+        workspace_file_reader=ws_reader,
+        can_read_restricted=True,
+    )
+    contracts_out: dict[str, Any] = {}
+    bound = _admit_one_direct_capture(
+        instance,
+        input_name="orders",
+        field_name="capture",
+        digest=http_res.capture_digest,
+        kind=HTTP_CONTRACT,
+        coordinate=coord,
+        public_coordinate=public_coord,
+        contracts=contracts_out,
+        evaluation_time=eval_time + timedelta(seconds=2),
+        max_bytes=4096,
+        actor_context=actor(),
+        can_read_restricted=True,
+    )
+    assert bound.input.capture_digest == http_res.capture_digest
+    assert isinstance(bound.material.envelope, CaptureEnvelope)
+    assert isinstance(bound.material.envelope.production_evidence, SourceAdmissionCaptureEvidence)
+    assert http_res.capture_contract_digest in contracts_out
+
+
+def test_source_admission_capture_forged_receipt_digest_refused(tmp_path: Path) -> None:
+    """Replacing producer_receipt_digest and source_admission_receipt_digest with a forged
+    matching digest must fail parse and verification even under a self-asserted contract,
+    while valid non-self-asserted source captures keep CaptureProductionUnproven."""
+
+    import json
+
+    from cruxible_client.contracts.canonical import canonical_bytes
+
+    instance, root, ws_reader = _workspace_source_world(tmp_path)
+    doc = root / "data" / "doc.json"
+    doc.write_bytes(b'{"items": []}\n')
+
+    eval_time = NOW + timedelta(minutes=4)
+    foreign_res = service_admit_source_capture(
+        instance,
+        "ws-doc",
+        SourceCaptureAdmissionRequest(
+            capture_contract=FOREIGN_CONTRACT,
+            logical_source="commerce.production.orders",
+        ),
+        actor_context=actor(),
+        evaluation_time=eval_time,
+        workspace_file_reader=ws_reader,
+        can_read_restricted=True,
+    )
+    http_res = service_admit_source_capture(
+        instance,
+        "ws-doc",
+        SourceCaptureAdmissionRequest(
+            capture_contract=HTTP_CONTRACT,
+            logical_source="commerce.production.orders",
+        ),
+        actor_context=actor(),
+        evaluation_time=eval_time + timedelta(seconds=1),
+        workspace_file_reader=ws_reader,
+        can_read_restricted=True,
+    )
+    bodies = instance.body_store()
+    coord = instance.accepted_coordinate()
+    foreign_contract, _ = _resolve_capture_contract(instance, FOREIGN_CONTRACT, coordinate=coord)
+    http_contract, _ = _resolve_capture_contract(instance, HTTP_CONTRACT, coordinate=coord)
+
+    # Forge both digests with an arbitrary matching sha256 and recanonicalize.
+    raw_obj = json.loads(bodies.read(foreign_res.capture_digest, access=FULL_ACCESS))
+    forged_receipt = "sha256:" + "9" * 64
+    raw_obj["producer_receipt_digest"] = forged_receipt
+    raw_obj["production_evidence"]["source_admission_receipt_digest"] = forged_receipt
+    forged_bytes = canonical_bytes(raw_obj)
+    forged_digest = bodies.store(forged_bytes).digest
+
+    with pytest.raises(CaptureFormatError):
+        parse_capture_envelope(forged_bytes)
+    with pytest.raises(CaptureFormatError):
+        verify_capture(
+            forged_digest,
+            store=bodies,
+            contract=foreign_contract,
+            require_production_proof=True,
+        )
+    with pytest.raises(CaptureFormatError):
+        verify_capture(
+            forged_digest,
+            store=bodies,
+            contract=foreign_contract,
+            require_production_proof=False,
+        )
+
+    # Valid non-self-asserted source capture preserves CaptureProductionUnproven under
+    # require_production_proof=True and passes historical replay (require_production_proof=False).
+    with pytest.raises(CaptureProductionUnproven) as unproven:
+        verify_capture(
+            http_res.capture_digest,
+            store=bodies,
+            contract=http_contract,
+            require_production_proof=True,
+        )
+    assert unproven.value.reason == "no_production_record"
+    verified_replay = verify_capture(
+        http_res.capture_digest,
+        store=bodies,
+        contract=http_contract,
+        require_production_proof=False,
+    )
+    assert isinstance(verified_replay, CaptureEnvelope)

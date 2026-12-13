@@ -119,6 +119,7 @@ from cruxible_client.contracts.source_references import (
     SourceReference,
     validate_source_commitment,
 )
+from cruxible_client.contracts.temporal import format_datetime
 from cruxible_client.contracts.workspace_file import (
     SourceReadManifest,
     SourceReadManifestEntry,
@@ -1872,6 +1873,91 @@ class SourceAdmissionCaptureEvidence(_StrictCaptureModel):
         return value
 
 
+def source_admission_capture_receipt_digest(
+    *,
+    actor_id: str,
+    body_digest: str,
+    byte_length: int,
+    capture_contract_digest: str,
+    coordinate: Mapping[str, object],
+    logical_source: str,
+    observed_at: datetime,
+    source_digest: str,
+    source_id: str,
+) -> str:
+    """Compute the deterministic receipt digest for one governed-source Capture."""
+
+    return typed_digest(
+        Sha256Value,
+        "cruxible-governed-source-capture-receipt-v1",
+        {
+            "actor_id": actor_id,
+            "body_digest": body_digest,
+            "byte_length": byte_length,
+            "capture_contract_digest": capture_contract_digest,
+            "coordinate": dict(coordinate),
+            "logical_source": logical_source,
+            "observed_at": format_datetime(observed_at),
+            "source_digest": source_digest,
+            "source_id": source_id,
+        },
+    ).tagged
+
+
+def expected_source_admission_capture_receipt_digest(envelope: "CaptureEnvelope") -> str:
+    """Recompute the governed-source admission receipt digest from a v2 CaptureEnvelope."""
+
+    if (
+        envelope.producer.kind != "Principal"
+        or envelope.run_coordinate.run_kind != "provider"
+        or envelope.run_coordinate.executable_identity.kind != "CaptureContract"
+        or envelope.run_coordinate.executable_digest != envelope.capture_contract_digest
+    ):
+        raise ValueError("source-admission Capture production evidence does not correspond")
+    if not isinstance(envelope.source, ExternalSourceReference):
+        raise ValueError("source-admission Capture requires an external source reference")
+    coordinate = envelope.source.coordinate
+    selector = envelope.source.selector
+    if not isinstance(coordinate, Mapping) or not isinstance(selector, Mapping):
+        raise ValueError("source-admission Capture coordinate and selector must be mappings")
+    source_id = coordinate.get("source_id")
+    source_digest = coordinate.get("source_digest")
+    coord_body_digest = coordinate.get("body_digest")
+    coord_byte_length = coordinate.get("byte_length")
+    if not isinstance(source_id, str) or not source_id:
+        raise ValueError("source-admission Capture coordinate must name source_id")
+    if not isinstance(source_digest, str) or not source_digest:
+        raise ValueError("source-admission Capture coordinate must name source_digest")
+    Sha256Value.from_tagged(source_digest)
+    if envelope.run_coordinate.run_id != f"source:{source_id}":
+        raise ValueError("source-admission Capture run_id does not match source_id")
+    if (
+        selector.get("source_id") != source_id
+        or selector.get("logical_source") != envelope.source.source_identity
+    ):
+        raise ValueError("source-admission Capture selector does not match its source")
+    if (
+        envelope.commitment.digest_kind != "exact_bytes"
+        or envelope.commitment.byte_length is None
+        or isinstance(coord_byte_length, bool)
+        or not isinstance(coord_byte_length, int)
+        or coord_body_digest != envelope.commitment.digest
+        or coord_byte_length != envelope.commitment.byte_length
+    ):
+        raise ValueError("source-admission Capture coordinate does not match its commitment")
+    return source_admission_capture_receipt_digest(
+        actor_id=envelope.producer.name,
+        body_digest=envelope.commitment.digest,
+        byte_length=envelope.commitment.byte_length,
+        capture_contract_digest=envelope.capture_contract_digest,
+        coordinate=coordinate,
+        logical_source=envelope.source.source_identity,
+        observed_at=envelope.observed_at,
+        source_digest=source_digest,
+        source_id=source_id,
+    )
+
+
 @runtime_checkable
 class ProcedureProducerReceiptProtocol(Protocol):
     """Client-side structural view of one daemon-owned Procedure producer receipt."""
@@ -2196,12 +2282,10 @@ class CaptureEnvelope(_StrictCaptureModel):
             if self.producer_receipt_digest != evidence.invocation_receipt_digest:
                 raise ValueError("provider Capture invocation_receipt_digest does not correspond")
         elif isinstance(evidence, SourceAdmissionCaptureEvidence):
+            expected_receipt = expected_source_admission_capture_receipt_digest(self)
             if (
-                self.producer.kind != "Principal"
-                or self.run_coordinate.run_kind != "provider"
-                or self.run_coordinate.executable_identity.kind != "CaptureContract"
-                or self.run_coordinate.executable_digest != self.capture_contract_digest
-                or self.producer_receipt_digest != evidence.source_admission_receipt_digest
+                self.producer_receipt_digest != evidence.source_admission_receipt_digest
+                or self.producer_receipt_digest != expected_receipt
             ):
                 raise ValueError("source-admission Capture production evidence does not correspond")
         elif (
@@ -4406,6 +4490,15 @@ def _verify_capture_once(
             or envelope.run_coordinate.executable_digest != expected_contract
         ):
             raise CaptureFormatError("Capture run coordinate differs from its contract")
+        try:
+            expected_receipt = expected_source_admission_capture_receipt_digest(envelope)
+        except ValueError as exc:
+            raise CaptureFormatError(str(exc)) from exc
+        if (
+            envelope.producer_receipt_digest != expected_receipt
+            or envelope.production_evidence.source_admission_receipt_digest != expected_receipt
+        ):
+            raise CaptureFormatError("source-admission Capture receipt digest does not reproduce")
         if require_production_proof and not capture_contract_is_self_asserted(contract):
             raise CaptureProductionUnproven(
                 "no_production_record",
@@ -4892,6 +4985,8 @@ __all__ = [
     "ProviderInvocationCaptureEvidence",
     "LedgerMaterialResolverProtocol",
     "SourceAdmissionCaptureEvidence",
+    "expected_source_admission_capture_receipt_digest",
+    "source_admission_capture_receipt_digest",
     "SourceEffectiveTime",
     "build_coordinator_self_source_capture",
     "build_cas_capture",
