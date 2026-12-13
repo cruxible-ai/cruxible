@@ -1,4 +1,4 @@
-"""Leaf capture-decoding models shared by ``captures`` and ``capture_layouts``."""
+"""Leaf capture-decoding models shared by ``captures`` and ``procedures.extract``."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ MAX_DECODED_BYTES = 1 << 34
 MAX_DECODED_DEPTH = 256
 MAX_DECODED_RECORDS = 10_000_000
 
-#: The decodings a derived CaptureKind may declare (D-R37 e1): extract reads them.
-DERIVED_CAPTURE_DECODINGS: frozenset[str] = frozenset({"json", "csv"})
+#: The decodings a derived CaptureKind or layout may declare: flat typed JSON only.
+DERIVED_CAPTURE_DECODINGS: frozenset[str] = frozenset({"json"})
 
 
 class _StrictDecodingModel(BaseModel):

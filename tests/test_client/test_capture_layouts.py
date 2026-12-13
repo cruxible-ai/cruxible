@@ -8,7 +8,8 @@ import pytest
 from pydantic import ValidationError
 
 from cruxible_client.contracts.capability_fit import FitResult, Fits, Unfit
-from cruxible_client.contracts.capture_layouts import (
+from cruxible_client.contracts.captures import CaptureCsvDecoding, CaptureDecoding
+from cruxible_client.contracts.procedures.extract import (
     ABSENT,
     CaptureLayout,
     DeclaredCaptureKind,
@@ -20,7 +21,6 @@ from cruxible_client.contracts.capture_layouts import (
     layout_succession_message,
     layout_successor_break,
 )
-from cruxible_client.contracts.captures import CaptureCsvDecoding, CaptureDecoding
 from cruxible_client.contracts.provider_operations import closure_lookup
 from cruxible_client.contracts.shapes import (
     Contract,
@@ -160,23 +160,22 @@ def test_a_layout_refuses_bad_shapes(data: dict[str, Any]) -> None:
         CaptureLayout.model_validate(data)
 
 
-def test_a_declared_kind_needs_a_json_or_csv_decoding_for_a_layout() -> None:
+def test_a_declared_kind_needs_a_json_decoding_for_a_layout() -> None:
     raw = DeclaredCaptureKind.model_validate({"name": "acme.raw"})
     assert raw.model_dump(mode="json") == {"name": "acme.raw"}
 
-    with pytest.raises(ValidationError, match="needs the kind's decoding"):
+    with pytest.raises(ValidationError, match="needs the kind's json decoding"):
         DeclaredCaptureKind.model_validate({"name": "acme.hits", "layout": _layout()})
     text = JSON.model_copy(update={"format": "text"})
-    with pytest.raises(ValidationError, match="json or csv"):
+    with pytest.raises(ValidationError, match="json only"):
         _kind(decoding=text)
-    with pytest.raises(ValidationError, match="no header fields"):
+    with pytest.raises(ValidationError, match="json only"):
         _kind(decoding=CSV)
     csv_layout = CaptureLayout.model_validate({"records": {"rows": _hits(at="/*", count_at=None)}})
-    assert _kind(csv_layout, decoding=CSV).layout == csv_layout
-    with pytest.raises(ValidationError, match="at /\\*"):
-        _kind(
-            CaptureLayout.model_validate({"records": {"rows": _hits(count_at=None)}}), decoding=CSV
-        )
+    with pytest.raises(ValidationError, match="json only"):
+        _kind(csv_layout, decoding=CSV)
+    # Historical CaptureCsvDecoding still parses on CaptureDecoding for frozen envelopes.
+    assert set(CaptureCsvDecoding.model_fields) == {"comment_prefix", "header"}
 
 
 def test_the_declared_kind_digest_covers_name_decoding_and_layout() -> None:
@@ -540,28 +539,10 @@ def test_coverage_names_the_first_gap(producer: DeclaredCaptureKind, gap: Layout
     assert _covers(producer, _kind()) == gap
 
 
-def test_coverage_compares_decoding_formats() -> None:
-    csv_layout = CaptureLayout.model_validate({"records": {"hits": _hits(at="/*", count_at=None)}})
-    json_reader = _kind(csv_layout)
-
-    assert _covers(_kind(csv_layout, decoding=CSV), json_reader) == LayoutGap(
-        entry="decoding.format", producer="csv", reader="json"
-    )
-
-
-# -- coverage compares encoding and the CSV dialect (ruling O1) ------------------------------
-
-CSV_LAYOUT = CaptureLayout.model_validate({"records": {"hits": _hits(at="/*", count_at=None)}})
-
-
 def _decoding(base: CaptureDecoding, **changes: Any) -> CaptureDecoding:
     data = base.model_dump(mode="json")
     data.update(changes)
     return CaptureDecoding.model_validate(data)
-
-
-def _csv(**dialect: Any) -> CaptureDecoding:
-    return _decoding(CSV, csv=dialect)
 
 
 def test_coverage_needs_the_same_encoding() -> None:
@@ -573,51 +554,11 @@ def test_coverage_needs_the_same_encoding() -> None:
     assert _covers(_kind(), _kind(decoding=gzip_json)) == LayoutGap(
         entry="decoding.encoding", producer="identity", reader="gzip"
     )
-    gzip_csv = _decoding(CSV, encoding="gzip")
-    assert _covers(_kind(CSV_LAYOUT, decoding=gzip_csv), _kind(CSV_LAYOUT, decoding=CSV)) == (
-        LayoutGap(entry="decoding.encoding", producer="gzip", reader="identity")
-    )
 
 
-@pytest.mark.parametrize(
-    ("produced", "read", "gap"),
-    [
-        (
-            {},
-            {"comment_prefix": "#"},
-            LayoutGap(entry="decoding.dialect.comment_prefix", producer=ABSENT, reader="#"),
-        ),
-        (
-            {"comment_prefix": ";"},
-            {"comment_prefix": "#"},
-            LayoutGap(entry="decoding.dialect.comment_prefix", producer=";", reader="#"),
-        ),
-        (
-            {"header": False},
-            {},
-            LayoutGap(entry="decoding.dialect.header", producer="false", reader="true"),
-        ),
-    ],
-)
-def test_coverage_needs_the_same_csv_dialect(
-    produced: dict[str, Any], read: dict[str, Any], gap: LayoutGap
-) -> None:
-    producer = _kind(CSV_LAYOUT, decoding=_csv(**produced))
-    reader = _kind(CSV_LAYOUT, decoding=_csv(**read))
-
-    assert _covers(producer, reader) == gap
-
-
-def test_every_csv_dialect_field_is_compared() -> None:
-    """The dialect has no delimiter or quote field today; each field it has is compared."""
-
-    assert set(CaptureCsvDecoding.model_fields) == {"comment_prefix", "header"}
-
-
-def test_equal_format_encoding_and_dialect_cover() -> None:
-    dialect = {"comment_prefix": "#", "header": True}
-    producer = _kind(CSV_LAYOUT, decoding=_decoding(CSV, encoding="gzip", csv=dialect))
-    reader = _kind(CSV_LAYOUT, decoding=_decoding(CSV, encoding="gzip", csv=dialect))
+def test_equal_format_and_encoding_cover() -> None:
+    producer = _kind(decoding=_decoding(JSON, encoding="gzip"))
+    reader = _kind(decoding=_decoding(JSON, encoding="gzip"))
 
     assert _covers(producer, reader) is None
     # Limits are not part of coverage: the reader's own decoding governs its read.

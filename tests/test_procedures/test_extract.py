@@ -264,55 +264,54 @@ def _csv(limit: int, *, encoding: str = "identity") -> CaptureDecoding:
     )
 
 
-def test_csv_rows_are_complete_when_the_header_is_present_and_every_row_reads() -> None:
-    content = b"# inventory\nsku,qty,name\nA1,3,bolt\nB2,x,nut\n"
-    outcome = run_extract(
-        _csv_node(),
-        capture_digest="sha256:" + "1" * 64,
-        content=content,
-        decoding=_csv(1 << 16),
-        row=CSV_ROW,
-    )
-    assert outcome.complete
-    first, second = outcome.records
-    assert first.record == "/rows/0" and first.fields["qty"].value == 3  # type: ignore[union-attr]
-    assert isinstance(second.fields["qty"], FieldInvalid)
-
-
-def test_a_csv_without_its_declared_header_is_incomplete() -> None:
-    outcome = run_extract(
-        _csv_node(),
-        capture_digest="sha256:" + "2" * 64,
-        content=b"",
-        decoding=_csv(1 << 16),
-        row=CSV_ROW,
-    )
-    assert not outcome.complete
-
-
-def test_a_gzip_csv_over_its_decoded_limit_refuses() -> None:
-    body = b"sku,qty,name\n" + b"".join(b"S%d,1,x\n" % index for index in range(5000))
-    content = gzip.compress(body)
-    assert len(content) < 32768 < len(body)
-
+def test_csv_extract_is_refused_while_historical_csv_decoding_still_parses() -> None:
+    decoding = _csv(1 << 16)
+    assert decoding.format == "csv"
+    assert decoding.csv is not None
     with pytest.raises(ExtractRefused) as caught:
         run_extract(
             _csv_node(),
+            capture_digest="sha256:" + "1" * 64,
+            content=b"# inventory\nsku,qty,name\nA1,3,bolt\n",
+            decoding=decoding,
+            row=CSV_ROW,
+        )
+    assert caught.value.code == "extract_format_unsupported"
+
+
+def test_a_gzip_json_over_its_decoded_limit_refuses() -> None:
+    body = _catalog(*(_entry(f"CVE-2026-{index:04d}") for index in range(1, 500)))
+    content = gzip.compress(body)
+    assert len(content) < 32768 < len(body)
+
+    tight = CaptureDecoding(
+        format="json",
+        encoding="gzip",
+        limits=CaptureDecodingLimits(decoded_bytes=32768, depth=8, records=10_000),
+    )
+    with pytest.raises(ExtractRefused) as caught:
+        run_extract(
+            _node(),
             capture_digest="sha256:" + "3" * 64,
             content=content,
-            decoding=_csv(32768, encoding="gzip"),
-            row=CSV_ROW,
+            decoding=tight,
+            row=KEV_ROW,
         )
     assert caught.value.code == "decoded_limit_exceeded"
 
+    roomy_dec = CaptureDecoding(
+        format="json",
+        encoding="gzip",
+        limits=CaptureDecodingLimits(decoded_bytes=1 << 20, depth=8, records=10_000),
+    )
     roomy = run_extract(
-        _csv_node(),
+        _node(),
         capture_digest="sha256:" + "3" * 64,
         content=content,
-        decoding=_csv(1 << 20, encoding="gzip"),
-        row=CSV_ROW,
+        decoding=roomy_dec,
+        row=KEV_ROW,
     )
-    assert len(roomy.records) == 5000
+    assert len(roomy.records) == 499
 
 
 def test_a_contract_without_decoding_is_refused() -> None:

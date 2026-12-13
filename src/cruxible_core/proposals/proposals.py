@@ -56,7 +56,6 @@ from cruxible_client.contracts.canonical import (
     typed_digest,
 )
 from cruxible_client.contracts.capture_erasure import RecordedCaptureErasure
-from cruxible_client.contracts.capture_layouts import LAYOUT_REF_UNRESOLVED
 from cruxible_client.contracts.captures import (
     AcceptedCaptureContract,
     CaptureContractV1,
@@ -180,6 +179,7 @@ from cruxible_client.contracts.procedures.artifacts import (
     procedure_artifact_digest,
     procedure_runnability,
 )
+from cruxible_client.contracts.procedures.extract import LAYOUT_REF_UNRESOLVED
 from cruxible_client.contracts.procedures.line_specs import (
     AcceptedLineSpec,
     LineSpec,
@@ -3627,7 +3627,7 @@ def _layout_key_problems(context: _MemberContext, layout: Any) -> tuple[str, ...
     reads: O(rules), never a scan.
     """
 
-    from cruxible_client.contracts.capture_layouts import layout_rule_types
+    from cruxible_client.contracts.procedures.extract import layout_rule_types
     from cruxible_client.contracts.shapes import key_type_problem, key_types
 
     problems: list[str] = []

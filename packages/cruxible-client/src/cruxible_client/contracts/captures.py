@@ -64,13 +64,6 @@ from cruxible_client.contracts.canonical import (
     typed_digest,
 )
 from cruxible_client.contracts.capture_erasure import CaptureErasureRecord, RecordedCaptureErasure
-from cruxible_client.contracts.capture_layouts import (
-    LAYOUT_SUCCESSION_BREAK,
-    CaptureLayout,
-    evaluate_layout_law,
-    layout_succession_message,
-    layout_successor_break,
-)
 from cruxible_client.contracts.cas_contracts import (
     BodyAccessContext,
     CasObjectMetadata,
@@ -84,6 +77,13 @@ from cruxible_client.contracts.errors import (
     path_addressable_value_error,
 )
 from cruxible_client.contracts.governance import PermissionTier, governance_identifier
+from cruxible_client.contracts.procedures.extract import (
+    LAYOUT_SUCCESSION_BREAK,
+    CaptureLayout,
+    evaluate_layout_law,
+    layout_succession_message,
+    layout_successor_break,
+)
 from cruxible_client.contracts.provider_execution import (
     ProviderEgressObservation,
     ProviderExternalOccurrencePlan,
@@ -385,7 +385,7 @@ def _derived_kind_law(grade: str, shape: str, decoding: CaptureDecoding | None) 
     if shape not in DERIVED_CAPTURE_SHAPES:
         raise ValueError("derived grade requires procedure_output, http_response or foreign_span")
     if decoding is None or decoding.format not in DERIVED_CAPTURE_DECODINGS:
-        raise ValueError("derived grade requires json or csv decoding")
+        raise ValueError("derived grade requires json decoding")
 
 
 class CaptureContract(_StrictCaptureModel):

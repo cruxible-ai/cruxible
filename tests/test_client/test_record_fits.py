@@ -23,7 +23,7 @@ from cruxible_client.contracts.capability_fit import (
     record_fits,
     render_unfit,
 )
-from cruxible_client.contracts.capture_layouts import (
+from cruxible_client.contracts.procedures.extract import (
     DeclaredCaptureKind,
     LayoutGap,
     RowFit,

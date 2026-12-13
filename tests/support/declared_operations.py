@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from cruxible_client.contracts.capture_layouts import DeclaredCaptureKind
+from cruxible_client.contracts.procedures.extract import DeclaredCaptureKind
 from cruxible_client.contracts.provider_registration import DeclaredOperation, ProviderDeclares
 from cruxible_client.contracts.providers import ProviderRuntimeManifest
 from cruxible_client.contracts.shapes import (
@@ -79,7 +79,7 @@ def carried_declares(
 
 
 def _capture_kinds(field_type: Any) -> tuple[str, ...]:
-    from cruxible_client.contracts.capture_layouts import capture_kinds_of
+    from cruxible_client.contracts.procedures.extract import capture_kinds_of
 
     return tuple(kind for kind in capture_kinds_of(field_type) if kind != ANY_CAPTURE_KIND)
 

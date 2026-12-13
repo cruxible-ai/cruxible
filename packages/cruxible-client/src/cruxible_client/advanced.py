@@ -66,7 +66,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "cruxible_client.contracts.authoring.models",
         "CaptureLandingByNameSchedule",
     ),
-    "CaptureLayout": ("cruxible_client.contracts.capture_layouts", "CaptureLayout"),
+    "CaptureLayout": ("cruxible_client.contracts.procedures.extract", "CaptureLayout"),
     "CaptureRef": ("cruxible_client.authoring.sdk_types", "CaptureRef"),
     "CaptureView": ("cruxible_client.authoring.sdk_types", "CaptureView"),
     "Cardinality": ("cruxible_client.authoring.sdk_types", "Cardinality"),
@@ -113,7 +113,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "GenerationAcceptedSchedule",
     ),
     "GraphRef": ("cruxible_client.contracts.refs", "Ref"),
-    "LayoutRecordSet": ("cruxible_client.contracts.capture_layouts", "LayoutRecordSet"),
+    "LayoutRecordSet": ("cruxible_client.contracts.procedures.extract", "LayoutRecordSet"),
     "LineAcquisitionRule": (
         "cruxible_client.contracts.procedures.acquisition_rules",
         "LineAcquisitionRule",

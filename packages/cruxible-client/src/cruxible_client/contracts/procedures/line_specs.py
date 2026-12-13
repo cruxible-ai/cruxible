@@ -52,7 +52,6 @@ from cruxible_client.contracts.capability_fit import (
     binding_unfit_repair,
     record_fits,
 )
-from cruxible_client.contracts.capture_layouts import DeclaredCaptureKind
 from cruxible_client.contracts.captures import (
     CaptureContract,
     CaptureContractAny,
@@ -72,6 +71,7 @@ from cruxible_client.contracts.procedures.acquisition_rules import (
     validate_acquisition_keys,
 )
 from cruxible_client.contracts.procedures.artifacts import AcceptedProcedure
+from cruxible_client.contracts.procedures.extract import DeclaredCaptureKind
 from cruxible_client.contracts.procedures.models import (
     AUTHORITY_RUNG,
     RUNG_AUTHORITY,
@@ -652,7 +652,7 @@ def slot_fit(
     the result the reverse. ``identical`` only when both records are.
     """
 
-    from cruxible_client.contracts.capture_layouts import layout_covers
+    from cruxible_client.contracts.procedures.extract import layout_covers
 
     capability = need.capability
     if operation.effect != capability.effect:

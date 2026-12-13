@@ -250,7 +250,7 @@ def test_capture_input_forbids_unknown_shape_and_undecodable_derived():
 
     with pytest.raises(ValidationError):
         CaptureContractInputRecord(name="test.bad", shape="anything")
-    with pytest.raises(ValidationError, match="derived grade requires json or csv"):
+    with pytest.raises(ValidationError, match="derived grade requires json"):
         lower_capture_contract_input(
             CaptureContractInputRecord(name="test.bad", shape="http_response", grade="derived")
         )
@@ -265,22 +265,21 @@ def _decoding(format_: str) -> CaptureDecoding:
 
 
 @pytest.mark.parametrize("shape", ["procedure_output", "http_response", "foreign_span"])
-@pytest.mark.parametrize("format_", ["json", "csv"])
 @pytest.mark.parametrize("named", [False, True])
-def test_derived_kind_admits_json_or_csv_on_a_derivable_shape(shape, format_, named):
+def test_derived_kind_admits_json_on_a_derivable_shape(shape, named):
     contract = lower_capture_contract_input(
         CaptureContractInputRecord(
-            name="test.derived", shape=shape, grade="derived", decoding=_decoding(format_)
+            name="test.derived", shape=shape, grade="derived", decoding=_decoding("json")
         ),
         named=named,
     )
     assert contract.epistemic_grade == "derived"
-    assert contract.decoding is not None and contract.decoding.format == format_
+    assert contract.decoding is not None and contract.decoding.format == "json"
 
 
-@pytest.mark.parametrize("format_", ["text", "bytes", None])
+@pytest.mark.parametrize("format_", ["csv", "text", "bytes", None])
 @pytest.mark.parametrize("named", [False, True])
-def test_derived_kind_refuses_text_bytes_or_no_decoding(format_, named):
+def test_derived_kind_refuses_non_json_or_no_decoding(format_, named):
     from pydantic import ValidationError
 
     record = CaptureContractInputRecord(
@@ -289,7 +288,7 @@ def test_derived_kind_refuses_text_bytes_or_no_decoding(format_, named):
         grade="derived",
         **({} if format_ is None else {"decoding": _decoding(format_)}),
     )
-    with pytest.raises(ValidationError, match="derived grade requires json or csv decoding"):
+    with pytest.raises(ValidationError, match="derived grade requires json decoding"):
         lower_capture_contract_input(record, named=named)
 
 

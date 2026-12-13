@@ -6340,7 +6340,7 @@
                   }
                 ],
                 "default": null,
-                "description": "The documents' declared shape, which an extract names: {header?: {<name>: <field rule>}, records: {<set>: {at, key?: {<part>: <field rule>}, row: 'name@N', fields: {<row field>: <field rule>}, count_at?}}}. A field rule is {at, type?, parse?, project?, canonicalize?, presence?}. Needs a json or csv decoding; a successor may only add header fields, record sets and optional row fields."
+                "description": "The documents' declared shape, which an extract names: {header?: {<name>: <field rule>}, records: {<set>: {at, key?: {<part>: <field rule>}, row: 'name@N', fields: {<row field>: <field rule>}, count_at?}}}. A field rule is {at, type?, parse?, project?, canonicalize?, presence?}. Needs a json decoding; a successor may only add header fields, record sets and optional row fields."
               },
               "lifecycle": {
                 "anyOf": [
@@ -6614,7 +6614,7 @@
           },
           "CaptureLayout": {
             "additionalProperties": false,
-            "description": "A CaptureKind's declared document shape: header fields and named record sets.",
+            "description": "A CaptureKind's declared JSON document shape: header fields and named record sets.",
             "properties": {
               "header": {
                 "additionalProperties": {
@@ -9560,7 +9560,7 @@
           },
           "ExtractField": {
             "additionalProperties": false,
-            "description": "Where one field is read, and how its lexeme becomes a typed value.\n\n``at`` is a JSON Pointer relative to the record (or to the document, for a\nheader field), or a CSV column name. ``parse`` converts a text lexeme\n(``date``, ``datetime``, ``int``, ``decimal``, ``bool``); ``type`` states\nthe field's type where no row Contract does (keys and header fields);\n``canonicalize: claim_type`` matches an enum member case-insensitively.\n``presence`` overrides the row Contract's optionality. ``project`` reshapes\nthe parsed value: ``utc_date`` (``parse: datetime``) keeps its UTC calendar\nday; ``utc_start_of_day`` (``parse: date``) is that day at 00:00 UTC.",
+            "description": "Where one JSON field is read, and how its lexeme becomes a typed value.\n\n``at`` is a JSON Pointer relative to the record (or to the document, for a\nheader field). ``parse`` converts a text lexeme (``date``, ``datetime``,\n``int``, ``decimal``, ``bool``); ``type`` states the field's type where no\nrow Contract does (keys and header fields); ``canonicalize: claim_type``\nmatches an enum member case-insensitively. ``presence`` overrides the row\nContract's optionality. ``project`` reshapes the parsed value: ``utc_date``\n(``parse: datetime``) keeps its UTC calendar day; ``utc_start_of_day``\n(``parse: date``) is that day at 00:00 UTC.",
             "properties": {
               "at": {
                 "maxLength": 512,
@@ -10523,7 +10523,7 @@
           },
           "LayoutRecordSet": {
             "additionalProperties": false,
-            "description": "One named record set: where its records are, their key, row Contract and field rules.\n\n``count_at`` names a document field that states how many records the set\nholds; a read is complete only when it equals the records read.",
+            "description": "One named JSON record set: path, optional key, row Contract, field rules, count_at.",
             "properties": {
               "at": {
                 "maxLength": 512,
@@ -14849,8 +14849,19 @@
           },
           "ReadStep": {
             "additionalProperties": false,
-            "description": "A read of accepted state: a named ``query`` with ``params``, or one ClaimType.\n\nA Claim read names ``claim_type`` and its ``subject`` (and optionally its\n``subject_kind``); ``all: N`` reads at most N Claims instead of one.",
+            "description": "A read of accepted state (``query`` or ``claim_type``) or a governed Source (``source_id``).\n\nA Query read names ``query`` and optional ``params``.\nA Claim read names ``claim_type`` and its ``subject`` (and optionally its\n``subject_kind``); ``all: N`` reads at most N Claims instead of one.\nA Source read names ``source_id`` and ``capture_contract`` (and optionally\n``source_class``, ``logical_source``, and ``acquisition``).",
             "properties": {
+              "acquisition": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/LineAcquisitionRule"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
               "all": {
                 "anyOf": [
                   {
@@ -14863,6 +14874,18 @@
                 ],
                 "default": null,
                 "title": "All"
+              },
+              "capture_contract": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Capture Contract"
               },
               "claim_type": {
                 "anyOf": [
@@ -14888,6 +14911,18 @@
                 ],
                 "default": null,
                 "title": "Id"
+              },
+              "logical_source": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Logical Source"
               },
               "next": {
                 "anyOf": [
@@ -14925,6 +14960,35 @@
                 "pattern": "^[a-z][a-z0-9_]{0,127}$",
                 "title": "Read",
                 "type": "string"
+              },
+              "source_class": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "workspace",
+                      "snapshot",
+                      "remote"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Class"
+              },
+              "source_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Id"
               },
               "subject": {
                 "$ref": "#/$defs/Template",
@@ -23845,7 +23909,7 @@
               }
             ],
             "default": null,
-            "description": "The documents' declared shape, which an extract names: {header?: {<name>: <field rule>}, records: {<set>: {at, key?: {<part>: <field rule>}, row: 'name@N', fields: {<row field>: <field rule>}, count_at?}}}. A field rule is {at, type?, parse?, project?, canonicalize?, presence?}. Needs a json or csv decoding; a successor may only add header fields, record sets and optional row fields."
+            "description": "The documents' declared shape, which an extract names: {header?: {<name>: <field rule>}, records: {<set>: {at, key?: {<part>: <field rule>}, row: 'name@N', fields: {<row field>: <field rule>}, count_at?}}}. A field rule is {at, type?, parse?, project?, canonicalize?, presence?}. Needs a json decoding; a successor may only add header fields, record sets and optional row fields."
           }
         },
         "lifecycle": {
@@ -24105,7 +24169,7 @@
           },
           "CaptureLayout": {
             "additionalProperties": false,
-            "description": "A CaptureKind's declared document shape: header fields and named record sets.",
+            "description": "A CaptureKind's declared JSON document shape: header fields and named record sets.",
             "properties": {
               "header": {
                 "additionalProperties": {
@@ -24167,7 +24231,7 @@
           },
           "ExtractField": {
             "additionalProperties": false,
-            "description": "Where one field is read, and how its lexeme becomes a typed value.\n\n``at`` is a JSON Pointer relative to the record (or to the document, for a\nheader field), or a CSV column name. ``parse`` converts a text lexeme\n(``date``, ``datetime``, ``int``, ``decimal``, ``bool``); ``type`` states\nthe field's type where no row Contract does (keys and header fields);\n``canonicalize: claim_type`` matches an enum member case-insensitively.\n``presence`` overrides the row Contract's optionality. ``project`` reshapes\nthe parsed value: ``utc_date`` (``parse: datetime``) keeps its UTC calendar\nday; ``utc_start_of_day`` (``parse: date``) is that day at 00:00 UTC.",
+            "description": "Where one JSON field is read, and how its lexeme becomes a typed value.\n\n``at`` is a JSON Pointer relative to the record (or to the document, for a\nheader field). ``parse`` converts a text lexeme (``date``, ``datetime``,\n``int``, ``decimal``, ``bool``); ``type`` states the field's type where no\nrow Contract does (keys and header fields); ``canonicalize: claim_type``\nmatches an enum member case-insensitively. ``presence`` overrides the row\nContract's optionality. ``project`` reshapes the parsed value: ``utc_date``\n(``parse: datetime``) keeps its UTC calendar day; ``utc_start_of_day``\n(``parse: date``) is that day at 00:00 UTC.",
             "properties": {
               "at": {
                 "maxLength": 512,
@@ -24260,7 +24324,7 @@
           },
           "LayoutRecordSet": {
             "additionalProperties": false,
-            "description": "One named record set: where its records are, their key, row Contract and field rules.\n\n``count_at`` names a document field that states how many records the set\nholds; a read is complete only when it equals the records read.",
+            "description": "One named JSON record set: path, optional key, row Contract, field rules, count_at.",
             "properties": {
               "at": {
                 "maxLength": 512,
@@ -24383,7 +24447,7 @@
               }
             ],
             "default": null,
-            "description": "The documents' declared shape, which an extract names: {header?: {<name>: <field rule>}, records: {<set>: {at, key?: {<part>: <field rule>}, row: 'name@N', fields: {<row field>: <field rule>}, count_at?}}}. A field rule is {at, type?, parse?, project?, canonicalize?, presence?}. Needs a json or csv decoding; a successor may only add header fields, record sets and optional row fields."
+            "description": "The documents' declared shape, which an extract names: {header?: {<name>: <field rule>}, records: {<set>: {at, key?: {<part>: <field rule>}, row: 'name@N', fields: {<row field>: <field rule>}, count_at?}}}. A field rule is {at, type?, parse?, project?, canonicalize?, presence?}. Needs a json decoding; a successor may only add header fields, record sets and optional row fields."
           },
           "lifecycle": {
             "anyOf": [
@@ -62032,6 +62096,86 @@
             "title": "LayoutExtractNode",
             "type": "object"
           },
+          "LineAcquisitionRule": {
+            "additionalProperties": false,
+            "description": "One capture output's rule as a Line declares it.",
+            "properties": {
+              "max_age": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CanonicalDuration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "on_oversized": {
+                "default": "refuse",
+                "enum": [
+                  "refuse",
+                  "omit"
+                ],
+                "title": "On Oversized",
+                "type": "string"
+              },
+              "on_stale": {
+                "default": "refuse",
+                "enum": [
+                  "refuse",
+                  "omit"
+                ],
+                "title": "On Stale",
+                "type": "string"
+              },
+              "on_unavailable": {
+                "default": "refuse",
+                "enum": [
+                  "refuse",
+                  "omit"
+                ],
+                "title": "On Unavailable",
+                "type": "string"
+              },
+              "origins": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Origins"
+              },
+              "permitted_replayability": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "enum": [
+                        "exact",
+                        "attested_only"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Permitted Replayability"
+              }
+            },
+            "title": "LineAcquisitionRule",
+            "type": "object"
+          },
           "ListType": {
             "additionalProperties": false,
             "properties": {
@@ -63023,11 +63167,33 @@
           },
           "ReadNode": {
             "additionalProperties": false,
-            "description": "A read of accepted state: one named Query, or one ClaimType's Claims about a Subject.\n\nExactly one of ``query`` and ``claim_type`` is set. A read runs to the end:\nit evaluates under the run's Procedure read ceiling, never the Query's\ninteractive budgets, and refuses ``read_ceiling_exceeded`` rather than\nreturning a clipped result.",
+            "description": "A read of accepted state (Query or ClaimType) or a governed SourceRegistration.\n\nExactly one of ``query``, ``claim_type``, and ``source_id`` is set.\nAn accepted-state read runs to the end under the run's Procedure read ceiling\nand refuses ``read_ceiling_exceeded`` rather than returning a clipped result.\nA Source read binds a governed ``SourceRegistration`` at admission into the\nlanded-capture plane under its pinned ``capture_contract`` (exposing field\n``capture``), replacing legacy fake workspace-file sentinel bindings.",
             "properties": {
+              "acquisition": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/LineAcquisitionRule"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
               "as": {
                 "title": "As",
                 "type": "string"
+              },
+              "capture_contract": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ArtifactNameRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
               },
               "cardinality": {
                 "default": "one",
@@ -63069,6 +63235,18 @@
                 "default": null,
                 "title": "Limit"
               },
+              "logical_source": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Logical Source"
+              },
               "next": {
                 "anyOf": [
                   {
@@ -63098,6 +63276,35 @@
                   }
                 ],
                 "default": null
+              },
+              "source_class": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "workspace",
+                      "snapshot",
+                      "remote"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Class"
+              },
+              "source_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Id"
               },
               "subject_id": {
                 "default": null,
@@ -95707,6 +95914,86 @@
             "title": "LayoutExtractNode",
             "type": "object"
           },
+          "LineAcquisitionRule": {
+            "additionalProperties": false,
+            "description": "One capture output's rule as a Line declares it.",
+            "properties": {
+              "max_age": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CanonicalDuration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "on_oversized": {
+                "default": "refuse",
+                "enum": [
+                  "refuse",
+                  "omit"
+                ],
+                "title": "On Oversized",
+                "type": "string"
+              },
+              "on_stale": {
+                "default": "refuse",
+                "enum": [
+                  "refuse",
+                  "omit"
+                ],
+                "title": "On Stale",
+                "type": "string"
+              },
+              "on_unavailable": {
+                "default": "refuse",
+                "enum": [
+                  "refuse",
+                  "omit"
+                ],
+                "title": "On Unavailable",
+                "type": "string"
+              },
+              "origins": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Origins"
+              },
+              "permitted_replayability": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "enum": [
+                        "exact",
+                        "attested_only"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Permitted Replayability"
+              }
+            },
+            "title": "LineAcquisitionRule",
+            "type": "object"
+          },
           "ListType": {
             "additionalProperties": false,
             "properties": {
@@ -97511,11 +97798,33 @@
           },
           "ReadNode": {
             "additionalProperties": false,
-            "description": "A read of accepted state: one named Query, or one ClaimType's Claims about a Subject.\n\nExactly one of ``query`` and ``claim_type`` is set. A read runs to the end:\nit evaluates under the run's Procedure read ceiling, never the Query's\ninteractive budgets, and refuses ``read_ceiling_exceeded`` rather than\nreturning a clipped result.",
+            "description": "A read of accepted state (Query or ClaimType) or a governed SourceRegistration.\n\nExactly one of ``query``, ``claim_type``, and ``source_id`` is set.\nAn accepted-state read runs to the end under the run's Procedure read ceiling\nand refuses ``read_ceiling_exceeded`` rather than returning a clipped result.\nA Source read binds a governed ``SourceRegistration`` at admission into the\nlanded-capture plane under its pinned ``capture_contract`` (exposing field\n``capture``), replacing legacy fake workspace-file sentinel bindings.",
             "properties": {
+              "acquisition": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/LineAcquisitionRule"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
               "as": {
                 "title": "As",
                 "type": "string"
+              },
+              "capture_contract": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ArtifactNameRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
               },
               "cardinality": {
                 "default": "one",
@@ -97557,6 +97866,18 @@
                 "default": null,
                 "title": "Limit"
               },
+              "logical_source": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Logical Source"
+              },
               "next": {
                 "anyOf": [
                   {
@@ -97586,6 +97907,35 @@
                   }
                 ],
                 "default": null
+              },
+              "source_class": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "workspace",
+                      "snapshot",
+                      "remote"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Class"
+              },
+              "source_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Id"
               },
               "subject_id": {
                 "default": null,
@@ -104579,6 +104929,86 @@
             "title": "LayoutExtractNode",
             "type": "object"
           },
+          "LineAcquisitionRule": {
+            "additionalProperties": false,
+            "description": "One capture output's rule as a Line declares it.",
+            "properties": {
+              "max_age": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CanonicalDuration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "on_oversized": {
+                "default": "refuse",
+                "enum": [
+                  "refuse",
+                  "omit"
+                ],
+                "title": "On Oversized",
+                "type": "string"
+              },
+              "on_stale": {
+                "default": "refuse",
+                "enum": [
+                  "refuse",
+                  "omit"
+                ],
+                "title": "On Stale",
+                "type": "string"
+              },
+              "on_unavailable": {
+                "default": "refuse",
+                "enum": [
+                  "refuse",
+                  "omit"
+                ],
+                "title": "On Unavailable",
+                "type": "string"
+              },
+              "origins": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Origins"
+              },
+              "permitted_replayability": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "enum": [
+                        "exact",
+                        "attested_only"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Permitted Replayability"
+              }
+            },
+            "title": "LineAcquisitionRule",
+            "type": "object"
+          },
           "ListType": {
             "additionalProperties": false,
             "properties": {
@@ -106656,11 +107086,33 @@
           },
           "ReadNode": {
             "additionalProperties": false,
-            "description": "A read of accepted state: one named Query, or one ClaimType's Claims about a Subject.\n\nExactly one of ``query`` and ``claim_type`` is set. A read runs to the end:\nit evaluates under the run's Procedure read ceiling, never the Query's\ninteractive budgets, and refuses ``read_ceiling_exceeded`` rather than\nreturning a clipped result.",
+            "description": "A read of accepted state (Query or ClaimType) or a governed SourceRegistration.\n\nExactly one of ``query``, ``claim_type``, and ``source_id`` is set.\nAn accepted-state read runs to the end under the run's Procedure read ceiling\nand refuses ``read_ceiling_exceeded`` rather than returning a clipped result.\nA Source read binds a governed ``SourceRegistration`` at admission into the\nlanded-capture plane under its pinned ``capture_contract`` (exposing field\n``capture``), replacing legacy fake workspace-file sentinel bindings.",
             "properties": {
+              "acquisition": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/LineAcquisitionRule"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
               "as": {
                 "title": "As",
                 "type": "string"
+              },
+              "capture_contract": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ArtifactNameRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
               },
               "cardinality": {
                 "default": "one",
@@ -106702,6 +107154,18 @@
                 "default": null,
                 "title": "Limit"
               },
+              "logical_source": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Logical Source"
+              },
               "next": {
                 "anyOf": [
                   {
@@ -106731,6 +107195,35 @@
                   }
                 ],
                 "default": null
+              },
+              "source_class": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "workspace",
+                      "snapshot",
+                      "remote"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Class"
+              },
+              "source_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Id"
               },
               "subject_id": {
                 "default": null,

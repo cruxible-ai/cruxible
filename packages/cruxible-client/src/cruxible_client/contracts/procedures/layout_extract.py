@@ -1,6 +1,6 @@
 """The ``extract`` node that reads through its CaptureKind's layout.
 
-The kind declares the document's shape (``capture_layouts``); the node names
+The kind declares the document's JSON shape (``procedures.extract``); the node names
 what it reads and its own read policy: ``records`` (one record set of the
 layout), ``header`` (some of the layout's header fields), ``duplicates`` and
 ``only_keys``. A node reads every field of its record set: there are no field
@@ -21,17 +21,19 @@ from typing import Final, Literal
 from pydantic import Field, field_validator
 
 from cruxible_client.contracts.canonical import normalize_canonical
-from cruxible_client.contracts.capture_layouts import (
-    CaptureLayout,
-    validate_layout_field_name,
-    validate_record_set_name,
-)
 from cruxible_client.contracts.procedures.authored_base import (
     StepId,
     StepOptions,
     Template,
 )
-from cruxible_client.contracts.procedures.extract import CompleteWhen, ExtractField, ExtractNode
+from cruxible_client.contracts.procedures.extract import (
+    CaptureLayout,
+    CompleteWhen,
+    ExtractField,
+    ExtractNode,
+    validate_layout_field_name,
+    validate_record_set_name,
+)
 from cruxible_client.contracts.procedures.model_base import (
     _ALIAS_RE,
     _canonical_identifier,

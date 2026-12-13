@@ -19,14 +19,6 @@ from cruxible_client.contracts.capture_contract_inputs import (
     CaptureContractInputRecord,
     lower_capture_contract_input,
 )
-from cruxible_client.contracts.capture_layouts import (
-    LAYOUT_DECODING_UNSUPPORTED,
-    LAYOUT_FIELD_MISSING,
-    LAYOUT_REF_UNRESOLVED,
-    LAYOUT_ROW_UNRESOLVED,
-    LAYOUT_SUCCESSION_BREAK,
-    CaptureLayout,
-)
 from cruxible_client.contracts.captures import (
     COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT,
     DIRECT_SELF_ASSERTED_CAPTURE_CONTRACT,
@@ -37,6 +29,14 @@ from cruxible_client.contracts.captures import (
     foreign_source_capture_contract,
     parse_capture_contract,
     render_capture_contract,
+)
+from cruxible_client.contracts.procedures.extract import (
+    LAYOUT_DECODING_UNSUPPORTED,
+    LAYOUT_FIELD_MISSING,
+    LAYOUT_REF_UNRESOLVED,
+    LAYOUT_ROW_UNRESOLVED,
+    LAYOUT_SUCCESSION_BREAK,
+    CaptureLayout,
 )
 from cruxible_client.contracts.shapes import (
     Contract,

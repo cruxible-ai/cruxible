@@ -298,7 +298,7 @@ def _layout_contracts(base: BaseKit, kind: Mapping[str, Any]) -> list[dict[str, 
     """Every Contract a carried layout reaches (row Contracts and field-rule types),
     with their closures: the registration law requires them in ``declares``."""
 
-    from cruxible_client.contracts.capture_layouts import DeclaredCaptureKind, layout_rule_types
+    from cruxible_client.contracts.procedures.extract import DeclaredCaptureKind, layout_rule_types
     from cruxible_client.contracts.shapes import type_refs
 
     layout = DeclaredCaptureKind.model_validate(kind).layout
@@ -317,7 +317,7 @@ def _built_against(base: BaseKit, capability: str, *kinds: str) -> list[dict[str
     """
 
     from cruxible_client.contracts.capabilities import capability_digest, parse_capability
-    from cruxible_client.contracts.capture_layouts import (
+    from cruxible_client.contracts.procedures.extract import (
         DeclaredCaptureKind,
         declared_capture_kind_digest,
     )
