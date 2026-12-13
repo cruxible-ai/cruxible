@@ -1074,7 +1074,6 @@ class _RepinPlanner:
                 for item in att.backing.citations:
                     if item.citation_id not in prev_ids:
                         added_citation_ids.add(item.citation_id)
-        reason: str | None = None
         try:
             commitments, unavailable = claim_citation_commitments(
                 self.instance,
@@ -3408,6 +3407,7 @@ def _plan_and_gate_repins(
     request_id: str | None = None,
     staged_rebinds: Mapping[str, ClaimArtifact] | None = None,
     staged_source_tree: Mapping[str, bytes] | None = None,
+    staged_changed_paths: Iterable[str] | None = None,
 ) -> tuple[_RepinPlanner, _RepinPlan, tuple[str, ...], WriteRefusal | None]:
     """Build one topological repin plan and evaluate all shared workspace/blocking/head gates."""
     base_request = entries[0][1]
@@ -3421,6 +3421,7 @@ def _plan_and_gate_repins(
         request_id=request_id,
         staged_rebinds=staged_rebinds,
         staged_source_tree=staged_source_tree,
+        staged_changed_paths=staged_changed_paths,
     )
     plan = planner.build_entries(entries)
     blocked_items = tuple(plan.blocked.values())

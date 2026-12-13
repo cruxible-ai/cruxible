@@ -33,7 +33,6 @@ Security and MVCC compatibility invariants
 
 from __future__ import annotations
 
-import json
 import re
 import secrets
 import sqlite3
@@ -42,6 +41,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from cruxible_client.contracts.errors import ReadRefusalError
+from cruxible_client.contracts.primitives import canonical_json
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.sql_read import (
     SQL_MAX_RESPONSE_BYTES,
@@ -103,6 +103,7 @@ _ALLOWED_DIRECT_COLUMNS: Mapping[str, frozenset[str]] = {
         "object_kind",
         "cardinality",
         "referent_sensitivity",
+        "revision_evidence",
         "inverse_key",
         "inverse_key_predicate",
     },
@@ -909,23 +910,19 @@ def execute_bounded_sql(
                     repair_line="Use a single SELECT (or WITH ... SELECT) statement.",
                 )
             columns = _disambiguate_columns([desc[0] for desc in cursor.description])
-            cols_bytes = len(
-                json.dumps(list(columns), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            )
+            cols_bytes = len(canonical_json(list(columns)).encode("utf-8"))
             if envelope_overhead_bytes > 0:
                 # envelope_overhead_bytes already includes empty "columns":[] (2 bytes)
                 total_bytes = envelope_overhead_bytes + (cols_bytes - 2)
             else:
                 total_bytes = len(
-                    json.dumps(
+                    canonical_json(
                         {
                             "columns": list(columns),
                             "rows": [],
                             "row_count": limit,
                             "truncated": True,
-                        },
-                        separators=(",", ":"),
-                        ensure_ascii=False,
+                        }
                     ).encode("utf-8")
                 )
             if total_bytes > max_response_bytes:
@@ -951,9 +948,7 @@ def execute_bounded_sql(
                             ),
                         )
                     row_dict[col] = val
-                row_bytes = len(
-                    json.dumps(row_dict, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-                )
+                row_bytes = len(canonical_json(row_dict).encode("utf-8"))
                 sep_bytes = 1 if result_rows else 0
                 if total_bytes + sep_bytes + row_bytes > max_response_bytes:
                     raise ReadRefusalError(

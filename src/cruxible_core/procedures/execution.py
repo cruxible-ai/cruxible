@@ -264,7 +264,6 @@ from cruxible_core.procedures.egress import (
     TerminalEgressError,
     TerminalEgressItemV1,
     TerminalEgressPreparerProtocol,
-    TerminalEgressReceiptV2,
     TerminalEgressRequestV1,
     TerminalEgressRequestV2,
     TerminalEgressSinkProtocol,

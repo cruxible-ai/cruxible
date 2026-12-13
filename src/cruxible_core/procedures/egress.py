@@ -32,7 +32,6 @@ from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from cruxible_client.contracts._legacy.captures import CaptureRunCoordinateV1
 from cruxible_client.contracts._legacy.receipts import (
     TerminalEgressReceiptAny,
 )

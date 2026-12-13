@@ -1774,7 +1774,7 @@ def build_capture_verdict_evidence(
     capture_contract: AcceptedCaptureContract,
     envelope: CaptureEnvelopeAny,
     evidence_requirement: EvidenceRequirement,
-    providers: Mapping[str, ProviderV1],
+    providers: Mapping[str, ProviderAny],
     verified_attestations: tuple[VerifiedClaimAttestationV1, ...] = (),
     historical_capture_contract: Callable[[str], AcceptedCaptureContract | None] | None = None,
     current_replay_available: bool | None = None,

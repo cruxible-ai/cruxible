@@ -1004,6 +1004,35 @@ adds `receipt.replay`: `definition_path`, `result` (`ClaimQueryResult`) and
 | `budgets` | `None` | Named query only: `QueryBudgets`, up to the definition's maximum; its own default otherwise. |
 | `receipt` | `"compact"` | `"full"` adds a named query's replay receipt as `receipt.replay`. |
 
+<a id="api-cruxible-sql"></a>
+
+### `Cruxible.sql`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
+
+```text
+sql(
+    query: str,
+    params: Sequence[api.SqlParam] = (),
+    *,
+    limit: int = api.SQL_DEFAULT_LIMIT,
+    at: AcceptedCoordinate | GetCoordinate | str | None = None,
+    timeout_ms: int = api.SQL_DEFAULT_TIMEOUT_MS,
+) -> api.SqlReadResponse
+```
+
+Runs one bounded, CTE-safe read-only SQL `SELECT` (or `WITH ... SELECT`) over the logical accepted-state projection views (`claims`, `subjects`, `claim_types`, `subject_kinds`, `pins`, `sources`, `capture_contracts`, `citations`, and per-kind views).
+
+**Conditions and effects:** Read-only and bounded by row `limit`, `timeout_ms`, and the server's response-size cap. Restricted citation locators are redacted unless the caller holds `cruxible_body_read_restricted`. A live connection reads the current head; a pinned one reads its coordinate.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `query` | Required | Single read-only SQL `SELECT` (or `WITH ... SELECT`) statement. |
+| `params` | `()` | Positional SQLite bind parameters (`str`, `int`, `float`, `bool`, or `None`). |
+| `limit` | `api.SQL_DEFAULT_LIMIT` | Maximum returned rows before setting `truncated=True`. |
+| `at` | `None` | Optional historical coordinate or git OID to read at. |
+| `timeout_ms` | `api.SQL_DEFAULT_TIMEOUT_MS` | Execution timeout in milliseconds before interrupting the query. |
+
 <a id="api-cruxible-since"></a>
 
 ### `Cruxible.since`

@@ -287,7 +287,7 @@ def _mcp_example_definition(
                 "description": "Read a workspace file and record item status.",
                 "params": {"path": "string{min_len: 1, max_len: 1024}"},
                 "hard_caps": {"wall_clock": "PT10M", "provider_calls": 1, "items": 1000},
-                "slots": {"read": {"capability": {"name": "workspace.file", "version": 1}}},
+                "slots": {"read": {"capability": {"name": "project.reader", "version": 1}}},
                 "steps": [
                     {
                         "call": "listing",

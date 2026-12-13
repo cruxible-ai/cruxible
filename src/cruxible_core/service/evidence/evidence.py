@@ -1285,7 +1285,7 @@ class ClaimVerdictEvaluation:
     rule: ClaimAdjudicationRule
     captures: tuple[CaptureVerdictEvidence, ...]
     referent_current: bool
-    providers: Mapping[str, ProviderV1]
+    providers: Mapping[str, ProviderAny]
     verdict: ClaimVerdictResult
 
 

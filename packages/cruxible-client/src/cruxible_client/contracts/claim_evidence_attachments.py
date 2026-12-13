@@ -79,7 +79,7 @@ from cruxible_client.contracts.content_memo import ParseMemo, seal, sealed_memo
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
 from cruxible_client.contracts.errors import FormatError
 from cruxible_client.contracts.governance import ActivationPolicy, PermissionTier
-from cruxible_client.contracts.providers import ProviderV1, provider_digest
+from cruxible_client.contracts.providers import ProviderAny, provider_digest
 from cruxible_client.contracts.semantic import SemanticAddress
 from cruxible_client.contracts.source_references import EvidenceCommitment
 from cruxible_client.contracts.subjects import AcceptedSubject
@@ -368,7 +368,7 @@ def evaluate_claim_evidence_law(
     claim_types: Mapping[str, AcceptedClaimType],
     capture_contracts: Mapping[str, AcceptedCaptureContract],
     capture_store: CaptureObjectStoreProtocol,
-    providers: Mapping[str, ProviderV1] | None = None,
+    providers: Mapping[str, ProviderAny] | None = None,
     ledger_resolver: LedgerMaterialResolverProtocol | None = None,
     producer_artifact_digests: Mapping[str, str] | ProducerVersions | None = None,
     producer_receipt_resolver: ProducerReceiptResolverProtocol | None = None,
