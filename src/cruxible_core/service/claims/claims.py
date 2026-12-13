@@ -428,7 +428,10 @@ def materialize_playbill_claim_view(
     """Shared single/batch admission semantics; binding and selection happen upstream."""
     if law is None:
         raise ProposalIntegrityError("accepted Claim has no reproducible Claim law evidence")
+    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
     parsed = _claim_from_view(public) if claim is None else claim
+    effective_claim = claim_with_active_attachments(instance, coordinate, parsed)
     return ClaimViewRecord(
         coordinate=public.coordinate,
         envelope=public.envelope,
@@ -436,11 +439,11 @@ def materialize_playbill_claim_view(
         admission_evaluation_time=evaluation_time,
         admission_accounts=_claim_admission_accounts(
             instance,
-            claim=parsed,
+            claim=effective_claim,
             tree=(
                 admission_tree
                 if admission_tree is not None
-                else _claim_admission_tree(instance, claim=parsed, coordinate=coordinate)
+                else _claim_admission_tree(instance, claim=effective_claim, coordinate=coordinate)
             ),
             law=law,
             bodies=bodies,
@@ -1039,26 +1042,29 @@ def service_explain_playbill_claim(
         evaluation_time=evaluated_at,
         at=AcceptedCoordinate.from_internal(coordinate),
     )
+    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
+    effective_claim = claim_with_active_attachments(instance, coordinate, claim)
     handles: list[SourceHandle] = []
     capture_context: dict[str, tuple[tuple[str, ...], str, str]] = {}
     citations_by_capture: dict[str, list[str]] = {}
-    for citation in claim_citation_references(claim):
+    for citation in claim_citation_references(effective_claim):
         citations_by_capture.setdefault(citation.capture_digest, []).append(citation.citation_id)
     from cruxible_core.evidence.attestation_verification import _capture_contracts
 
     contracts = _capture_contracts(
-        _claim_admission_tree(instance, claim=claim, coordinate=coordinate)
+        _claim_admission_tree(instance, claim=effective_claim, coordinate=coordinate)
     )
     resolver = capture_access_resolver(instance, coordinate)
     withheld, withheld_notice = resolver.withheld(
-        claim.backing.capture_digests,
+        effective_claim.backing.capture_digests,
         access or NO_RESTRICTED_ACCESS,
     )
     citations_of = {
         digest: tuple(
             sorted(citations_by_capture.get(digest, ()), key=lambda item: item.encode("ascii"))
         )
-        for digest in claim.backing.capture_digests
+        for digest in effective_claim.backing.capture_digests
     }
     if withheld:
         # C14: a withheld Capture's kind and logical source come from the
@@ -1084,7 +1090,7 @@ def service_explain_playbill_claim(
                 item.kind_identity,
                 str(source_identity) if kind == "external" else producer,
             )
-    for digest in claim.backing.capture_digests:
+    for digest in effective_claim.backing.capture_digests:
         if digest in withheld:
             continue
         try:
@@ -1097,7 +1103,7 @@ def service_explain_playbill_claim(
             continue
         spans = tuple(
             span
-            for mapping in claim.backing.source_mappings
+            for mapping in effective_claim.backing.source_mappings
             for span in mapping.spans
             if span.content_digest == envelope.commitment.digest
         )

@@ -3250,8 +3250,15 @@ def _claim_evidence(
                     sorted(withheld),
                 )
             }
+    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
     with instance.bind_accepted_projection(coordinate) as projection:
-        claim = cast(ClaimArtifact, projection.typed.source(resolved.identity))
+        claim = claim_with_active_attachments(
+            instance,
+            coordinate,
+            cast(ClaimArtifact, projection.typed.source(resolved.identity)),
+            connection=projection.typed.connection,
+        )
     # The cited passage, read and cut as proposal review shows it: the spans the
     # Claim maps onto each Capture's committed bytes.
     from cruxible_core.service.proposals.review_view import CitedText
@@ -3557,13 +3564,17 @@ def _history_entries(
     instance: PlaybillInstance,
     resolved: ResolvedRef,
     history: Any,
+    *,
+    coordinate: AcceptedProjectionCoordinate | None = None,
 ) -> list[_RevisionEntry]:
     """Every accepted revision up to the read coordinate, oldest first, located only.
 
-    A Claim's revisions are its member rows; a Subject shell's, a Document's
-    and a definition's come from their own history reads, which are few.
+    A Claim's revisions are its member rows plus any separate ClaimEvidenceAttachment
+    generations; a Subject shell's, a Document's and a definition's come from their
+    own history reads, which are few.
     """
 
+    from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
     from cruxible_core.service.authoring.documents import service_playbill_document_history
     from cruxible_core.service.claims.subjects import service_playbill_subject_history
 
@@ -3572,15 +3583,96 @@ def _history_entries(
     if resolved.kind == "claim":
         path = claim_path(_name(resolved.identity))
         versions = _ClaimVersions(instance, history, path, history.member_history(path))
+        claim_seqs: set[int] = set()
+        raw_entries: list[tuple[int, int, _RevisionEntry]] = []
         for index, location in enumerate(versions.locations):
             assert location.artifact_digest is not None
+            claim_seqs.add(location.sequence)
+            raw_entries.append(
+                (
+                    location.sequence,
+                    0,
+                    _RevisionEntry(
+                        revision=0,
+                        sequence=location.sequence,
+                        digest=location.artifact_digest,
+                        path=path,
+                        read=functools.partial(versions.shown, index),
+                    ),
+                )
+            )
+        if coordinate is not None:
+            with instance.bind_accepted_projection(coordinate) as projection:
+                att_paths = [
+                    str(row[0])
+                    for row in projection.typed.connection.execute(
+                        "SELECT path FROM claim_evidence WHERE claim_identity=? ORDER BY path",
+                        (resolved.identity,),
+                    )
+                ]
+            by_seq: dict[int, list[tuple[str, AcceptedMemberLocation]]] = {}
+            for att_path in att_paths:
+                for att_loc in history.member_history(att_path):
+                    if att_loc.sequence <= cutoff and att_loc.sequence not in claim_seqs:
+                        by_seq.setdefault(att_loc.sequence, []).append((att_path, att_loc))
+            for seq in sorted(by_seq):
+                items = by_seq[seq]
+                att_path0, att_loc0 = items[0]
+                assert att_loc0.artifact_digest is not None
+
+                def _read_attachment_shown(
+                    seq_value: int = seq,
+                    seq_items: tuple[tuple[str, AcceptedMemberLocation], ...] = tuple(items),
+                ) -> _Shown:
+                    gen = history.generation(seq_value)
+                    claim_raw = instance.blob_at(gen.git_oid, path)
+                    base_claim = (
+                        parse_claim(claim_raw, path=path) if claim_raw is not None else None
+                    )
+                    retired_any = False
+                    for item_path, _item_loc in seq_items:
+                        raw = instance.blob_at(gen.git_oid, item_path)
+                        if raw is None:
+                            continue
+                        att = parse_claim_evidence(raw, path=item_path)
+                        if att.lifecycle.state == "retired":
+                            retired_any = True
+                            break
+                    change: RevisionChange = "rebound" if retired_any else "reobserved"
+                    return _Shown(
+                        value=None if base_claim is None else _artifact_value(base_claim),
+                        lifecycle="live" if base_claim is None else base_claim.lifecycle.state,
+                        change=change,
+                        effective_from=(
+                            None if base_claim is None else base_claim.statement.effective_from
+                        ),
+                        effective_until=(
+                            None if base_claim is None else base_claim.statement.effective_until
+                        ),
+                    )
+
+                raw_entries.append(
+                    (
+                        seq,
+                        1,
+                        _RevisionEntry(
+                            revision=0,
+                            sequence=seq,
+                            digest=att_loc0.artifact_digest,
+                            path=att_path0,
+                            read=_read_attachment_shown,
+                        ),
+                    )
+                )
+        raw_entries.sort(key=lambda item: (item[0], item[1]))
+        for rev_num, (_seq, _kind_order, item) in enumerate(raw_entries, start=1):
             entries.append(
                 _RevisionEntry(
-                    revision=index + 1,
-                    sequence=location.sequence,
-                    digest=location.artifact_digest,
-                    path=path,
-                    read=functools.partial(versions.shown, index),
+                    revision=rev_num,
+                    sequence=item.sequence,
+                    digest=item.digest,
+                    path=item.path,
+                    read=item.read,
                 )
             )
     elif resolved.kind == "subject":
@@ -3676,7 +3768,9 @@ def _history(
                 continuation=continuation,
                 reasons=reasons,
             )
-        newest_first = list(reversed(_history_entries(instance, resolved, history)))
+        newest_first = list(
+            reversed(_history_entries(instance, resolved, history, coordinate=coordinate))
+        )
         revisions = tuple(
             _revision(
                 instance,

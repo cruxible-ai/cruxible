@@ -179,7 +179,12 @@ def _generation(instance: PlaybillInstance) -> int:
 
 
 def _claim_citations(instance: PlaybillInstance, claim: str) -> tuple[ClaimCitation, ...]:
-    return tuple(_claim(instance, claim).backing.citations)
+    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
+    coord = instance.accepted_coordinate()
+    return tuple(
+        claim_with_active_attachments(instance, coord, _claim(instance, claim)).backing.citations
+    )
 
 
 def _setup_two_files(workspace: Path, *, reports_text: str, notes_text: str) -> None:
@@ -564,12 +569,15 @@ def _propose_candidate_claim(
 ) -> list[str]:
     """Hand-author a same-statement candidate keeping only ``keep_citations``."""
 
+    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
     head = instance.accepted_coordinate()
     full = _full_claim_id(instance, claim_id)
     path = claim_path(full)
     raw = instance.blob_at(head.git_oid, path)
     assert raw is not None
     prev = parse_claim(raw, path=path)
+    merged = claim_with_active_attachments(instance, head, prev)
     store = instance.body_store()
     kept_captures = tuple(sorted({item.capture_digest for item in keep_citations}))
     kept_envelopes = [
@@ -580,23 +588,23 @@ def _propose_candidate_claim(
     candidate = prev.model_copy(
         update={
             "backing": ClaimBacking(
-                procedure_evidence=prev.backing.procedure_evidence,
-                referent_context=prev.backing.referent_context,
+                procedure_evidence=merged.backing.procedure_evidence,
+                referent_context=merged.backing.referent_context,
                 capture_digests=kept_captures,
                 citations=tuple(
                     sorted(keep_citations, key=lambda item: item.citation_id.encode("ascii"))
                 ),
-                input_claim_digests=prev.backing.input_claim_digests,
-                reducer_digest=prev.backing.reducer_digest,
+                input_claim_digests=merged.backing.input_claim_digests,
+                reducer_digest=merged.backing.reducer_digest,
                 source_mappings=tuple(
                     mapping
-                    for mapping in prev.backing.source_mappings
+                    for mapping in merged.backing.source_mappings
                     if any(span.content_digest in kept_commitments for span in mapping.spans)
                 ),
             ),
             "pins": tuple(
                 pin
-                for pin in prev.pins
+                for pin in merged.pins
                 if pin.role != "capture-contract" or pin.artifact_digest in kept_contracts
             ),
             "lifecycle": ArtifactLifecycle(predecessor_digest=claim_artifact_digest(prev).tagged),
@@ -783,7 +791,11 @@ def test_claim_law_rev74_gate_still_refuses_held_only_rebind(
         instance,
         _set(WI1, "measured", 5, evidence=_file_ev(workspace, "reports.md#reading two")),
     )
-    prev = _claim(instance, claim_id)
+    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
+    prev = claim_with_active_attachments(
+        instance, instance.accepted_coordinate(), _claim(instance, claim_id)
+    )
     cit_b = next(item for item in prev.backing.citations if item.citation_id != cit_a.citation_id)
 
     store = instance.body_store()
@@ -1275,7 +1287,11 @@ def test_rebind_replaces_uses_authoritative_historical_lookup_without_scanning_c
         instance,
         _set(WI1, "measured", 5, evidence=_file_ev(workspace, "reports.md#reading two")),
     )
-    prev = _claim(instance, claim_id)
+    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
+    prev = claim_with_active_attachments(
+        instance, instance.accepted_coordinate(), _claim(instance, claim_id)
+    )
     cit_b = next(item for item in prev.backing.citations if item.citation_id != cit_a.citation_id)
 
     coord = PublicCoordinate.from_internal(instance.accepted_coordinate())

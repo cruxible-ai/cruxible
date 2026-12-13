@@ -3003,7 +3003,17 @@ def claim_citation_commitments(
                 path=path,
                 at=coordinate,
             )
+        from cruxible_core.service.evidence.attachments import (
+            active_attachment_verdict_captures,
+        )
+
         effective_captures = {item.capture_digest for item in evidence.verdict_captures}
+        effective_captures.update(
+            item.capture_digest
+            for item in active_attachment_verdict_captures(
+                instance, coordinate, claim.identity.qualified
+            )
+        )
         predecessor_digest = claim.lifecycle.predecessor_digest
         if predecessor_digest is not None:
             predecessor = _historical_claim_artifact(
@@ -3019,9 +3029,12 @@ def claim_citation_commitments(
                 predecessor.statement, claim.statement.claim_type_digest
             ):
                 effective_captures.difference_update(predecessor.backing.capture_digests)
+    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
+    effective_claim = claim_with_active_attachments(instance, coordinate, claim)
     commitments: list[_CitationCommitment] = []
     unavailable: list[_UnavailableCitation] = []
-    for citation in claim_citation_references(claim):
+    for citation in claim_citation_references(effective_claim):
         # A located section is a copy, so it does not have to contribute to
         # the verdict. Its location still commits to drift: located own words
         # (self_source) or an older pair's located copy (independent). A copy
@@ -5831,10 +5844,13 @@ def _evidence_erased_items(
             if content is None:
                 continue
             claim = parse_claim(content, path=claim_path(claim_id))
+            from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
+            effective_claim = claim_with_active_attachments(instance, coordinate, claim)
             citation = next(
                 (
                     item.citation_id
-                    for item in claim_citation_references(claim)
+                    for item in claim_citation_references(effective_claim)
                     if item.capture_digest in captures
                 ),
                 None,

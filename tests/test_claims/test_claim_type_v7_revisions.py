@@ -142,7 +142,17 @@ class _V7World(_World):
             actor=actor, payload=payload, canonical_timestamp=self.timestamp()
         ).intent
         lowered = lower_authoring(self.instance, intent=intent, actor_id="owner")
-        path = next(p for p, _content in lowered.changed_members if p.startswith("claims/"))
+        path = next(
+            (p for p, _content in lowered.changed_members if p.startswith("claims/")),
+            None,
+        )
+        if (
+            path is None
+            and claim_ref is not None
+            and any(p.startswith("claim-evidence/") for p, _content in lowered.changed_members)
+        ):
+            path = claim_path(claim_ref)
+        assert path is not None
         return dict(lowered.proposed_tree), path
 
     def say(self, text: bytes, *, value: str = "ready", claim_ref: str | None = None) -> str:
@@ -151,7 +161,12 @@ class _V7World(_World):
         return parse_claim(tree[path], path=path).identity.name
 
     def claim(self, claim_id: str) -> ClaimArtifact:
-        return parse_claim(self.tree()[claim_path(claim_id)], path=claim_path(claim_id))
+        from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
+        raw_claim = parse_claim(self.tree()[claim_path(claim_id)], path=claim_path(claim_id))
+        return claim_with_active_attachments(
+            self.instance, self.instance.accepted_coordinate(), raw_claim
+        )
 
     def claim_type(self) -> ClaimType:
         from cruxible_client.contracts.claim_types import parse_claim_type

@@ -379,6 +379,8 @@ def evaluate_claim_evidence_law(
     erasure_records: Callable[[tuple[str, ...]], Mapping[str, RecordedCaptureErasure]]
     | None = None,
     erasure_contract: Any = None,
+    surviving_citations: Callable[[], tuple[tuple[ClaimCitation, ...], tuple[ClaimCitation, ...]]]
+    | None = None,
 ) -> ClaimEvidenceLawResult:
     """Judge one ClaimEvidenceAttachment under ``cruxible.claim-evidence.v1``."""
 
@@ -458,6 +460,41 @@ def evaluate_claim_evidence_law(
                 "Retiring a ClaimEvidenceAttachment may change only its lifecycle state.",
                 path=path,
             )
+        if (
+            surviving_citations is not None
+            and target_claim.claim.lifecycle.state == "live"
+            and target_claim.artifact_digest == attachment.claim_artifact_digest
+        ):
+            from cruxible_client.contracts.claims import (
+                _describe_rebind_mismatch,
+                _rebind_replaces,
+            )
+
+            current_citations, previous_citations = surviving_citations()
+            if not _rebind_replaces(
+                attachment.backing.citations,
+                current_citations,
+                previous_citations,
+                store=capture_store,
+                capture_contracts=capture_contracts,
+                historical_capture_contract=historical_capture_contract,
+                claim_id=attachment.claim.name,
+                allow_held=True,
+            ):
+                return _diagnostic(
+                    "cruxible.claim.rebind_unmatched",
+                    _describe_rebind_mismatch(
+                        attachment.backing.citations,
+                        current_citations,
+                        previous_citations,
+                        store=capture_store,
+                        capture_contracts=capture_contracts,
+                        historical_capture_contract=historical_capture_contract,
+                        claim_id=attachment.claim.name,
+                        allow_held=True,
+                    ),
+                    path=path,
+                )
         evidence = ClaimEvidenceLawEvidence(
             claim_evidence_identity=attachment.identity.qualified,
             claim_evidence_digest=digest.tagged,

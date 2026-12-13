@@ -89,6 +89,7 @@ from cruxible_client.contracts.claim_types import (
 from cruxible_client.contracts.claims import (
     AcceptedClaim,
     ClaimArtifact,
+    ClaimCitation,
     ClaimFormatError,
     ClaimLawEvidence,
     LiteralClaimObject,
@@ -380,6 +381,17 @@ class HistoricalArtifactProvider(Protocol):
     def __call__(
         self, coordinate: AcceptedCoordinate, artifact_digest: str, *, family: str
     ) -> tuple[str, bytes] | None: ...
+
+
+class ClaimEvidencePathsProvider(Protocol):
+    """Paths of live ClaimEvidenceAttachments bound to one Claim version at ``coordinate``."""
+
+    def __call__(
+        self,
+        coordinate: AcceptedCoordinate,
+        claim_identity: str,
+        claim_artifact_digest: str,
+    ) -> tuple[str, ...]: ...
 
 
 @dataclass(frozen=True)
@@ -1856,6 +1868,7 @@ class _MemberContext:
     claim_law_provider: ClaimLawEvidenceProvider | None
     attestation_principal_provider: AttestationPrincipalProvider | None
     historical_artifact_provider: HistoricalArtifactProvider | None
+    claim_evidence_paths_provider: ClaimEvidencePathsProvider | None
     candidate_states: Mapping[str, ArtifactDependencyStateV1]
     candidate_dependencies: DependencyIndexV1
     candidate_identities: Mapping[str, tuple[ArtifactIdentity, str]]
@@ -3938,6 +3951,38 @@ def _claim_member(context: _MemberContext) -> _MemberVerdict:
     from cruxible_core.compiler.compiler import admits_revision_76
     from cruxible_core.indexes.subject_identity import tree_key_rules
 
+    prior_att_citations: set[str] | None = None
+
+    def _prior_held_citation(citation_id: str) -> bool:
+        nonlocal prior_att_citations
+        if prior_att_citations is None:
+            from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
+
+            prior_att_citations = set()
+            if predecessor is not None:
+                att_paths = (
+                    context.claim_evidence_paths_provider(
+                        context.accepted_coordinate(),
+                        claim.identity.qualified,
+                        predecessor.artifact_digest,
+                    )
+                    if context.claim_evidence_paths_provider is not None
+                    else tuple(p for p in context.current_tree if p.startswith("claim-evidence/"))
+                )
+                for att_path in att_paths:
+                    att_raw = context.current_tree.get(att_path)
+                    if att_raw is None:
+                        continue
+                    att = parse_claim_evidence(att_raw, path=att_path)
+                    if (
+                        att.lifecycle.state == "live"
+                        and att.claim == claim.identity
+                        and att.claim_artifact_digest == predecessor.artifact_digest
+                    ):
+                        for cit in att.backing.citations:
+                            prior_att_citations.add(cit.citation_id)
+        return citation_id in prior_att_citations
+
     law = evaluate_claim_law(
         claim,
         path=context.path,
@@ -4003,6 +4048,9 @@ def _claim_member(context: _MemberContext) -> _MemberVerdict:
         # citation the Claim already holds).
         claim_rebind=not retiring,
         claim_rebind_held=not retiring and admits_revision_76(context.current.compiler),
+        prior_held_citation=_prior_held_citation
+        if predecessor is not None and not retiring
+        else None,
         # A live Claim: a `none` type's origin-only evidence needs no current
         # replay (adjudication rule v3).
         origin_replay_exempt=not retiring,
@@ -4121,6 +4169,54 @@ def _claim_evidence_member(context: _MemberContext) -> _MemberVerdict:
                 statement_digest=claim_statement_digest(parsed_claim.statement).tagged,
                 artifact_digest=claim_artifact_digest(parsed_claim).tagged,
             )
+
+    def _surviving_citations() -> tuple[tuple[ClaimCitation, ...], tuple[ClaimCitation, ...]]:
+        assert target_claim is not None
+        current_by_id: dict[str, ClaimCitation] = {
+            cit.citation_id: cit for cit in target_claim.claim.backing.citations
+        }
+        prior_by_id: dict[str, ClaimCitation] = {
+            cit.citation_id: cit for cit in target_claim.claim.backing.citations
+        }
+        base_att_paths = (
+            context.claim_evidence_paths_provider(
+                context.accepted_coordinate(),
+                attachment.claim.qualified,
+                attachment.claim_artifact_digest,
+            )
+            if context.claim_evidence_paths_provider is not None
+            else tuple(p for p in context.current_tree if p.startswith("claim-evidence/"))
+        )
+        all_att_paths = {
+            *base_att_paths,
+            *(p for p in context.scope if p.startswith("claim-evidence/")),
+        }
+        for att_path in sorted(all_att_paths):
+            cand_raw = context.candidate_tree.get(att_path)
+            if cand_raw is not None:
+                cand_att = parse_claim_evidence(cand_raw, path=att_path)
+                if (
+                    cand_att.lifecycle.state == "live"
+                    and cand_att.claim == attachment.claim
+                    and cand_att.claim_artifact_digest == attachment.claim_artifact_digest
+                ):
+                    for cit in cand_att.backing.citations:
+                        current_by_id.setdefault(cit.citation_id, cit)
+            prev_raw = context.current_tree.get(att_path)
+            if prev_raw is not None:
+                prev_att = parse_claim_evidence(prev_raw, path=att_path)
+                if (
+                    prev_att.lifecycle.state == "live"
+                    and prev_att.claim == attachment.claim
+                    and prev_att.claim_artifact_digest == attachment.claim_artifact_digest
+                ):
+                    for cit in prev_att.backing.citations:
+                        prior_by_id.setdefault(cit.citation_id, cit)
+        return (
+            tuple(current_by_id[k] for k in sorted(current_by_id)),
+            tuple(prior_by_id[k] for k in sorted(prior_by_id)),
+        )
+
     law = evaluate_claim_evidence_law(
         attachment,
         path=context.path,
@@ -4147,6 +4243,11 @@ def _claim_evidence_member(context: _MemberContext) -> _MemberVerdict:
         require_new_citation_proof=not context.replaying_accepted,
         erasure_records=_erasure_records(context),
         erasure_contract=_erasure_authority(context),
+        surviving_citations=(
+            _surviving_citations
+            if predecessor is not None and attachment.lifecycle.state == "retired"
+            else None
+        ),
     )
     if law.verdict == "refused":
         return _MemberVerdict(diagnostics=tuple(law.diagnostics))
@@ -5331,6 +5432,7 @@ def _evaluate_scoped_members(
     accepted_referents_provider: AcceptedReferentsProvider | None,
     delegated_mandate_digest: str | None = None,
     historical_artifact_provider: HistoricalArtifactProvider | None = None,
+    claim_evidence_paths_provider: ClaimEvidencePathsProvider | None = None,
     subject_assignment_authority: SubjectAssignmentAuthority | None = None,
     settle_condition: DelegatedAuthorityVerdict | None = None,
     base_tree: Mapping[str, bytes] | None = None,
@@ -5679,6 +5781,7 @@ def _evaluate_scoped_members(
             claim_law_provider=claim_law_provider,
             attestation_principal_provider=attestation_principal_provider,
             historical_artifact_provider=historical_artifact_provider,
+            claim_evidence_paths_provider=claim_evidence_paths_provider,
             candidate_states=candidate_states,
             candidate_dependencies=candidate_dependencies,
             candidate_identities=candidate_identities,
@@ -6154,6 +6257,7 @@ def evaluate_proposal_tree(
     accepted_referents_provider: AcceptedReferentsProvider | None = None,
     delegated_mandate_digest: str | None = None,
     historical_artifact_provider: HistoricalArtifactProvider | None = None,
+    claim_evidence_paths_provider: ClaimEvidencePathsProvider | None = None,
     subject_assignment_authority: SubjectAssignmentAuthority | None = None,
     base_changes: frozenset[str] | None = None,
     settle_condition: DelegatedAuthorityVerdict | None = None,
@@ -6330,6 +6434,7 @@ def evaluate_proposal_tree(
             attestation_principal_provider=attestation_principal_provider,
             accepted_referents_provider=accepted_referents_provider,
             historical_artifact_provider=historical_artifact_provider,
+            claim_evidence_paths_provider=claim_evidence_paths_provider,
             principal_registry_provider=principal_registry_provider,
             delegated_mandate_digest=delegated_mandate_digest,
             subject_assignment_authority=subject_assignment_authority,
@@ -6431,6 +6536,7 @@ class ProposalService:
         attestation_principal_provider: AttestationPrincipalProvider | None = None,
         accepted_referents_provider: AcceptedReferentsProvider | None = None,
         historical_artifact_provider: HistoricalArtifactProvider | None = None,
+        claim_evidence_paths_provider: ClaimEvidencePathsProvider | None = None,
         subject_assignment_authority: SubjectAssignmentAuthority | None = None,
         prepared_evaluations: PreparedEvaluationAdapter | None = None,
         principal_registry_provider: Callable[
@@ -6463,6 +6569,7 @@ class ProposalService:
         self.attestation_principal_provider = attestation_principal_provider
         self.accepted_referents_provider = accepted_referents_provider
         self.historical_artifact_provider = historical_artifact_provider
+        self.claim_evidence_paths_provider = claim_evidence_paths_provider
         self.subject_assignment_authority = subject_assignment_authority
         self.tree_state_provider = tree_state_provider
         self._accepted_tree_provider = accepted_tree_provider or self.transport.read_tree
@@ -6617,6 +6724,7 @@ class ProposalService:
                 attestation_principal_provider=self.attestation_principal_provider,
                 accepted_referents_provider=self.accepted_referents_provider,
                 historical_artifact_provider=self.historical_artifact_provider,
+                claim_evidence_paths_provider=self.claim_evidence_paths_provider,
                 subject_assignment_authority=self.subject_assignment_authority,
                 delegated_mandate_digest=delegated_mandate_digest,
                 settle_condition=None if settlement is None else settlement.settle_condition,

@@ -78,6 +78,7 @@ from cruxible_core.proposals.proposal_message import generation_commit_message
 from cruxible_core.proposals.proposals import (
     AcceptedReferentsProvider,
     AttestationPrincipalProvider,
+    ClaimEvidencePathsProvider,
     ClaimLawEvidenceProvider,
     ClaimQueryFactsProvider,
     ExhaustPromotionVerifierProtocol,
@@ -499,6 +500,7 @@ def prepare_generation(
     principal_registry_provider: Callable[[AcceptedProjectionCoordinate], PrincipalRegistrySnapshot]
     | None = None,
     historical_artifact_provider: HistoricalArtifactProvider | None = None,
+    claim_evidence_paths_provider: ClaimEvidencePathsProvider | None = None,
     subject_assignment_authority: SubjectAssignmentAuthority | None = None,
     admitted: AdmittedEvaluation | None = None,
     accepting_admission: AcceptingAdmission | None = None,
@@ -566,6 +568,7 @@ def prepare_generation(
             principal_registry_provider=principal_registry_provider,
             delegated_mandate_digest=mandate_digest,
             historical_artifact_provider=historical_artifact_provider,
+            claim_evidence_paths_provider=claim_evidence_paths_provider,
             subject_assignment_authority=subject_assignment_authority,
             historical_law_coordinates={
                 member.path: (

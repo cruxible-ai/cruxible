@@ -2048,6 +2048,7 @@ def _lower_claim(
     captures: ProducerReceiptResolverProtocol,
     subject_creation_key: bool = False,
     key_paths: Mapping[tuple[str, str], str] | None = None,
+    staged_claim_attachments: dict[str, list[tuple[str, Any]]] | None = None,
 ) -> LoweredAuthoring:
     """Lower one authored Claim against the tree it is being written onto.
 
@@ -2803,8 +2804,46 @@ def _lower_claim(
         != _statement_with_claim_type_digest(predecessor.statement, statement.claim_type_digest)
     ):
         inherited = None
+    from cruxible_client.contracts.claim_evidence_attachments import (
+        ClaimEvidenceAttachment,
+        claim_evidence_digest,
+        claim_evidence_id,
+        claim_evidence_path,
+        render_claim_evidence,
+    )
+    from cruxible_core.service.evidence.attachments import (
+        active_claim_evidence_attachments,
+        claim_has_capture_digest_sql,
+        claim_has_citation_association_sql,
+        claim_has_citation_id_sql,
+        claim_has_held_location_sql,
+        merge_claim_with_attachments,
+    )
+
     original_predecessor_citations = () if inherited is None else inherited.backing.citations
     predecessor_citations = original_predecessor_citations
+    active_rebind_attachments: tuple[tuple[str, ClaimEvidenceAttachment], ...] = ()
+    att_by_citation_id: dict[str, tuple[str, ClaimEvidenceAttachment]] = {}
+    effective_predecessor = predecessor
+    effective_predecessor_citations = original_predecessor_citations
+    if (
+        getattr(payload, "replaces_citations", ())
+        and predecessor is not None
+        and inherited is not None
+    ):
+        active_rebind_attachments = active_claim_evidence_attachments(
+            instance, base, identity.qualified
+        )
+        if active_rebind_attachments:
+            att_by_citation_id = {
+                cit_item.citation_id: (att_p, att_obj)
+                for att_p, att_obj in active_rebind_attachments
+                for cit_item in att_obj.backing.citations
+            }
+            effective_predecessor = merge_claim_with_attachments(
+                predecessor, tuple(att_obj for _p, att_obj in active_rebind_attachments)
+            )
+            effective_predecessor_citations = effective_predecessor.backing.citations
     # A re-bind (Claim law v2 revision 10): the same statement, with the named
     # citations replaced by this payload's. What only they backed -- their
     # Captures, those Captures' content mappings and contract versions -- leaves
@@ -2813,8 +2852,8 @@ def _lower_claim(
         instance.body_store(),
         payload=payload,
         statement=statement,
-        predecessor=predecessor if inherited is not None else None,
-        citations=predecessor_citations,
+        predecessor=effective_predecessor if inherited is not None else None,
+        citations=effective_predecessor_citations,
     )
     if rebound is not None:
         predecessor_citations = rebound.kept
@@ -2890,7 +2929,7 @@ def _lower_claim(
                 if dropped and not _rebind_replaces(
                     dropped,
                     (cit,),
-                    original_predecessor_citations,
+                    effective_predecessor_citations,
                     store=instance.body_store(),
                     capture_contracts={},
                     historical_capture_contract=_resolve_rebind_contract,
@@ -2903,7 +2942,7 @@ def _lower_claim(
                         _describe_rebind_mismatch(
                             dropped,
                             (cit,),
-                            original_predecessor_citations,
+                            effective_predecessor_citations,
                             store=instance.body_store(),
                             capture_contracts={},
                             historical_capture_contract=_resolve_rebind_contract,
@@ -2927,7 +2966,7 @@ def _lower_claim(
         if not _rebind_replaces(
             rebound.dropped,
             combined_citations,
-            original_predecessor_citations,
+            effective_predecessor_citations,
             store=instance.body_store(),
             capture_contracts={},
             historical_capture_contract=_resolve_rebind_contract,
@@ -2949,6 +2988,604 @@ def _lower_claim(
     primary, citation = all_entries[0]
     capture_digest_value = primary.capture_digest
     capture_envelope = primary.envelope
+
+    def _validate_existing_capture_admissions(
+        target_claim: ClaimArtifact, entries: Sequence[tuple[_LoweredClaimSource, ClaimCitation]]
+    ) -> None:
+        for entry, entry_citation in entries:
+            if (
+                isinstance(entry.source, ExistingCaptureCitationSource)
+                and entry.citation_role == "evidence"
+                and not subject_creation_key
+                and entry_citation.citation_id not in reused
+            ):
+                assert entry.accepted_contract is not None
+                admissions = evaluate_capture_evidence_admissions(
+                    target_claim,
+                    claim_type=claim_type,
+                    capture_digest=entry.capture_digest,
+                    capture_contract=entry.accepted_contract,
+                    envelope=entry.envelope,
+                    verified_attestations=(),
+                    historical_capture_contract=lambda digest: (
+                        _staged_capture_contract_by_digest(
+                            candidate_base_tree, dependency_paths, digest
+                        )
+                        or instance.accepted_capture_contract_version(public_base, digest)
+                    ),
+                )
+                if not any(decision.trace.result.verdict == "eligible" for decision in admissions):
+                    _refuse(
+                        "cruxible.authoring.existing_capture_not_admitted",
+                        f"{entry.offending_prefix}.capture_digest",
+                        "The existing Capture satisfies no evidence admission rule for this Claim.",
+                        repair_kind="replace_capture_or_role",
+                        repair_description=(
+                            "Use a Capture admitted by the ClaimType or cite it as a "
+                            "non-evidentiary copy."
+                        ),
+                        replacement={
+                            "closest_rule_ids": sorted(
+                                {
+                                    decision.trace.closest_rule_id
+                                    for decision in admissions
+                                    if decision.trace.closest_rule_id is not None
+                                },
+                                key=lambda item: item.encode("utf-8"),
+                            ),
+                            "underlying_refusal_codes": sorted(
+                                {
+                                    decision.trace.result.refusal_code
+                                    for decision in admissions
+                                    if decision.trace.result.refusal_code is not None
+                                },
+                                key=lambda item: item.encode("utf-8"),
+                            ),
+                        },
+                    )
+
+    def _provenance_pins_for_entries(
+        entries: Sequence[tuple[_LoweredClaimSource, ClaimCitation]],
+        *,
+        previous_pins: tuple[ArtifactPin, ...] = (),
+    ) -> tuple[ArtifactPin, ...]:
+        att_pins_list: list[ArtifactPin] = []
+        for entry, _cit in entries:
+            att_pins_list.append(
+                _claim_pin(
+                    role="capture-contract",
+                    target=entry.contract.identity,
+                    artifact_digest=capture_contract_digest(entry.contract).tagged,
+                    previous=previous_pins,
+                )
+            )
+            for producer_identity in {
+                entry.envelope.producer,
+                entry.envelope.run_coordinate.executable_identity,
+            }:
+                producer_digest_value = entry.accepted_producer_digests.get(
+                    producer_identity.qualified
+                )
+                if producer_digest_value is not None and producer_identity.kind in {
+                    "Provider",
+                    "Procedure",
+                }:
+                    att_pins_list.append(
+                        _claim_pin(
+                            role=producer_identity.kind.casefold(),
+                            target=producer_identity,
+                            artifact_digest=producer_digest_value,
+                        )
+                    )
+        return _merge_pins((), tuple(att_pins_list))
+
+    def _source_mappings_for_entries(
+        entries: Sequence[tuple[_LoweredClaimSource, ClaimCitation]],
+    ) -> tuple[SourceMapping, ...]:
+        return _merge_mappings(
+            (),
+            tuple(
+                SourceMapping(
+                    subject=claim_statement_address(path),
+                    spans=(
+                        ContentSpan(
+                            content_digest=entry.envelope.commitment.digest,
+                            start_byte=0,
+                            end_byte=entry.envelope.commitment.byte_length or 0,
+                        ),
+                    ),
+                )
+                for entry, _cit in entries
+            ),
+        )
+
+    def _dispositions_resolved() -> list[dict[str, object]]:
+        return [
+            {
+                **item.model_dump(mode="json"),
+                "statement_digest": claim_statement_digest(
+                    next(
+                        existing_claim.statement
+                        for existing_claim in existing
+                        if existing_claim.identity.name == item.claim_id
+                    )
+                ).tagged,
+            }
+            for item in payload.existing_claim_dispositions
+        ]
+
+    # Fast O(1) path for same-statement writes (idempotent re-observation or
+    # incremental ClaimEvidenceAttachment) without copying all prior citations,
+    # source mappings, or pins on every write.
+    based_on_pins = _based_on_pins(
+        payload,
+        base=base,
+        tree=candidate_base_tree,
+        claim_id=identity.name,
+        predecessor=predecessor,
+    )
+    based_on_unchanged = predecessor is not None and _merge_pins((), based_on_pins) == _merge_pins(
+        (), _based_on_of(predecessor)
+    )
+    same_statement_no_rebind = (
+        predecessor is not None
+        and rebound is None
+        and statement == predecessor.statement
+        and based_on_unchanged
+        and all(item.disposition == "not_tested" for item in payload.existing_claim_dispositions)
+        and not dependency_paths
+    )
+    edits_map = getattr(base_tree, "_edits", None)
+    claim_modified_in_tx = (
+        not isinstance(edits_map, Mapping)
+        or path in edits_map
+        or (staged_claim_attachments is not None and identity.qualified in staged_claim_attachments)
+    )
+    if same_statement_no_rebind:
+        assert predecessor is not None
+        predecessor_digest_value = claim_artifact_digest(predecessor).tagged
+        reobserved_fast = False
+        idempotent_fast = False
+        reobserved_fast_digests: list[str] = []
+        held_entry_indices: set[int] = set()
+        if not claim_modified_in_tx:
+            with instance.bind_accepted_projection(base) as base_proj:
+                base_conn = base_proj.typed.connection
+                all_idempotent_fast = True
+                reobserved_fast_set: set[str] = set()
+                for idx, (entry, cit) in enumerate(all_entries):
+                    entry_recited = claim_has_citation_id_sql(
+                        base_conn, identity.qualified, cit.citation_id
+                    )
+                    entry_capture_held = entry_recited or claim_has_capture_digest_sql(
+                        base_conn, identity.qualified, entry.capture_digest
+                    )
+                    entry_reobserved = (
+                        not entry_recited
+                        and not entry_capture_held
+                        and claim_has_citation_association_sql(
+                            base_conn,
+                            identity.qualified,
+                            contract_digest=entry.envelope.capture_contract_digest,
+                            observed_content_digest=observed_content(entry.envelope).digest,
+                            role=cit.role,
+                            origin=cit.origin,
+                        )
+                    )
+                    if entry_recited or entry_reobserved:
+                        held_entry_indices.add(idx)
+                    entry_idempotent = (
+                        isinstance(entry.source, ExistingCaptureCitationSource) and entry_recited
+                    ) or entry_reobserved
+                    if not entry_idempotent:
+                        all_idempotent_fast = False
+                    elif entry_reobserved:
+                        reobserved_fast_set.add(entry.capture_digest)
+                idempotent_fast = all_idempotent_fast
+                if idempotent_fast and payload.located_at is not None:
+                    idempotent_fast = claim_has_held_location_sql(
+                        base_conn,
+                        identity.qualified,
+                        content_digest=observed_content(capture_envelope).digest,
+                        source_id=payload.located_at.source_id,
+                    )
+                if idempotent_fast and reobserved_fast_set:
+                    reobserved_fast = True
+                    reobserved_fast_digests = sorted(
+                        reobserved_fast_set, key=lambda item: item.encode("ascii")
+                    )
+        else:
+            staged_atts = (
+                ()
+                if staged_claim_attachments is None
+                else tuple(att for _p, att in staged_claim_attachments.get(identity.qualified, ()))
+            )
+            check_citations = merge_claim_citations(
+                original_predecessor_citations,
+                *(att.backing.citations for att in staged_atts),
+            )
+            held_assocs = _cited_associations(instance, check_citations)
+            predecessor_capture_digests = frozenset(
+                item.capture_digest for item in check_citations
+            ) | frozenset(predecessor.backing.capture_digests)
+            all_idempotent_fast = True
+            reobserved_fast_set = set()
+            for idx, (entry, cit) in enumerate(all_entries):
+                entry_recited = cit in check_citations
+                entry_reobserved = (
+                    not entry_recited
+                    and entry.capture_digest not in predecessor_capture_digests
+                    and (
+                        entry.envelope.capture_contract_digest,
+                        observed_content(entry.envelope).digest,
+                        cit.role,
+                        cit.origin,
+                    )
+                    in held_assocs
+                )
+                if entry_recited or entry_reobserved:
+                    held_entry_indices.add(idx)
+                entry_idempotent = (
+                    isinstance(entry.source, ExistingCaptureCitationSource) and entry_recited
+                ) or entry_reobserved
+                if not entry_idempotent:
+                    all_idempotent_fast = False
+                elif entry_reobserved:
+                    reobserved_fast_set.add(entry.capture_digest)
+            idempotent_fast = all_idempotent_fast
+            if idempotent_fast and payload.located_at is not None:
+                idempotent_fast = payload.located_at.source_id in _held_locations(
+                    instance,
+                    check_citations,
+                    content=observed_content(capture_envelope).digest,
+                )
+            if idempotent_fast and reobserved_fast_set:
+                reobserved_fast = True
+                reobserved_fast_digests = sorted(
+                    reobserved_fast_set, key=lambda item: item.encode("ascii")
+                )
+        if not idempotent_fast:
+            reobserved_fast = False
+            reobserved_fast_digests = []
+        if idempotent_fast:
+            _validate_existing_capture_admissions(predecessor, all_entries)
+            return LoweredAuthoring(
+                proposed_tree=fork_tree(candidate_base_tree),
+                resolved_authoring={
+                    "artifact_digest": predecessor_digest_value,
+                    "capture_digest": capture_digest_value,
+                    "citation_id": citation.citation_id,
+                    "outcome": (
+                        "cruxible.authoring.content_already_cited"
+                        if reobserved_fast
+                        else "cruxible.authoring.existing_capture_already_associated"
+                    ),
+                    **(
+                        {"reobserved_capture_digests": reobserved_fast_digests}
+                        if reobserved_fast
+                        else {}
+                    ),
+                    "changed_members": _encoded_members(()),
+                    "existing_claim_dispositions": _dispositions_resolved(),
+                    "identity": identity.model_dump(mode="json"),
+                    "predecessor_digest": predecessor_digest_value,
+                    "statement": statement.model_dump(mode="json"),
+                },
+                changed_members=(),
+                idempotent=True,
+            )
+        # Emit an incremental ClaimEvidenceAttachment instead of rewriting
+        # claims/<id>.json when compiler rev >= 77 and no statement/referent
+        # or inline-only fields changed.
+        if (
+            admits_revision_77(base.compiler)
+            and derivation is None
+            and payload.procedure_evidence is None
+            and predecessor.lifecycle.state == "live"
+            and predecessor.backing.referent_context.subject_content_digest
+            == context.subject_content_digest
+            and predecessor.backing.referent_context.object_content_digest
+            == context.object_content_digest
+        ):
+            if len(all_entries) > 1:
+                seen_att_assocs: set[tuple[str, str, str, str]] = set()
+                att_entries: list[tuple[_LoweredClaimSource, ClaimCitation]] = []
+                for idx, (entry, cit) in enumerate(all_entries):
+                    if idx in held_entry_indices:
+                        continue
+                    assoc = (
+                        entry.envelope.capture_contract_digest,
+                        observed_content(entry.envelope).digest,
+                        cit.role,
+                        cit.origin,
+                    )
+                    if assoc not in seen_att_assocs:
+                        seen_att_assocs.add(assoc)
+                        att_entries.append((entry, cit))
+            else:
+                att_entries = list(all_entries)
+            inline_ids = {item.citation_id for item in predecessor.backing.citations}
+            att_entries = [
+                (entry, cit) for entry, cit in att_entries if cit.citation_id not in inline_ids
+            ]
+            if att_entries:
+                att_citations = merge_claim_citations((), tuple(cit for _entry, cit in att_entries))
+                att_capture_digests = tuple(
+                    sorted(
+                        {entry.capture_digest for entry, _cit in att_entries},
+                        key=lambda item: item.encode("ascii"),
+                    )
+                )
+                att_source_mappings = _source_mappings_for_entries(att_entries)
+                att_pins = _provenance_pins_for_entries(att_entries, previous_pins=predecessor.pins)
+                statement_digest_value = claim_statement_digest(predecessor.statement).tagged
+                att_id = claim_evidence_id(
+                    identity,
+                    claim_artifact_digest=predecessor_digest_value,
+                    claim_statement_digest=statement_digest_value,
+                    citations=att_citations,
+                )
+                att_path = claim_evidence_path(att_id)
+                if candidate_base_tree.get(att_path) is None:
+                    attachment = ClaimEvidenceAttachment(
+                        identity=ArtifactIdentity(kind="ClaimEvidence", name=att_id),
+                        claim=identity,
+                        claim_artifact_digest=predecessor_digest_value,
+                        claim_statement_digest=statement_digest_value,
+                        backing=ClaimBacking(
+                            referent_context=context,
+                            capture_digests=att_capture_digests,
+                            citations=att_citations,
+                            source_mappings=att_source_mappings,
+                        ),
+                        pins=att_pins,
+                    )
+                    virtual_claim = predecessor.model_copy(
+                        update={"backing": attachment.backing, "pins": attachment.pins}
+                    )
+                    _validate_existing_capture_admissions(virtual_claim, all_entries)
+                    att_bytes = render_claim_evidence(attachment)
+                    candidate_tree = fork_tree(candidate_base_tree)
+                    member_paths = {att_path}
+                    for entry, _cit in all_entries:
+                        if entry.install_contract:
+                            contract_member_path = capture_contract_path(
+                                entry.contract.identity.name
+                            )
+                            candidate_tree[contract_member_path] = render_capture_contract(
+                                entry.contract
+                            )
+                            member_paths.add(contract_member_path)
+                        if entry.located_install and entry.located_contract is not None:
+                            candidate_tree[entry.located_path] = render_capture_contract(
+                                entry.located_contract
+                            )
+                            member_paths.add(entry.located_path)
+                    candidate_tree[att_path] = att_bytes
+                    changed = tuple(
+                        (member_path, candidate_tree[member_path])
+                        for member_path in sorted(
+                            member_paths, key=lambda item: item.encode("utf-8")
+                        )
+                        if base_tree.get(member_path) != candidate_tree[member_path]
+                    )
+                    if staged_claim_attachments is not None:
+                        staged_claim_attachments.setdefault(identity.qualified, []).append(
+                            (att_path, attachment)
+                        )
+                    return LoweredAuthoring(
+                        proposed_tree=candidate_tree,
+                        resolved_authoring={
+                            "artifact_digest": predecessor_digest_value,
+                            "capture_digest": capture_digest_value,
+                            "citation_id": citation.citation_id,
+                            "claim_evidence_path": att_path,
+                            "claim_evidence_digest": claim_evidence_digest(attachment).tagged,
+                            "changed_members": _encoded_members(changed),
+                            "existing_claim_dispositions": _dispositions_resolved(),
+                            "identity": identity.model_dump(mode="json"),
+                            "predecessor_digest": predecessor_digest_value,
+                            "statement": statement.model_dump(mode="json"),
+                        },
+                        changed_members=changed,
+                        idempotent=False,
+                    )
+
+    # Rebind fast path R1: every replaced citation lives on active claim-evidence/
+    # attachments (none inline on claims/<id>.json). Retire only the touched
+    # attachments and attach any fresh replacement without rewriting claims/<id>.json.
+    rebind_retire_attachments: dict[str, ClaimEvidenceAttachment] = {}
+    if rebound is not None and active_rebind_attachments and predecessor is not None:
+        inline_ids = {item.citation_id for item in predecessor.backing.citations}
+        replaced_ids = frozenset(payload.replaces_citations)
+        replaced_inline = bool(replaced_ids & inline_ids)
+        if not replaced_inline and admits_revision_77(base.compiler):
+            touched_atts = {
+                att_p: att_obj
+                for cid in replaced_ids
+                if cid in att_by_citation_id
+                for att_p, att_obj in (att_by_citation_id[cid],)
+            }
+            surviving_from_touched = tuple(
+                c
+                for att_obj in touched_atts.values()
+                for c in att_obj.backing.citations
+                if c.citation_id not in replaced_ids
+            )
+            fresh_rebind_entries = [
+                (entry, cit) for entry, cit in all_entries if cit.citation_id not in reused
+            ]
+            new_att: ClaimEvidenceAttachment | None = None
+            new_att_path: str | None = None
+            r1_ok = True
+            if surviving_from_touched or fresh_rebind_entries:
+                new_cits = merge_claim_citations(
+                    surviving_from_touched,
+                    tuple(cit for _entry, cit in fresh_rebind_entries),
+                )
+                surviving_caps = {c.capture_digest for c in surviving_from_touched}
+                surviving_envs = {
+                    cap: _read_existing_capture(instance.body_store(), cap)
+                    for cap in sorted(surviving_caps)
+                }
+                surviving_commitments = {env.commitment.digest for env in surviving_envs.values()}
+                surviving_contracts = {
+                    env.capture_contract_digest for env in surviving_envs.values()
+                }
+                surviving_mappings = _merge_mappings(
+                    *(
+                        tuple(
+                            m
+                            for m in att_obj.backing.source_mappings
+                            if any(s.content_digest in surviving_commitments for s in m.spans)
+                        )
+                        for att_obj in touched_atts.values()
+                    )
+                )
+                surviving_pins = _merge_pins(
+                    *(
+                        tuple(
+                            p
+                            for p in att_obj.pins
+                            if p.role != "capture-contract"
+                            or p.artifact_digest in surviving_contracts
+                        )
+                        for att_obj in touched_atts.values()
+                    )
+                )
+                predecessor_digest_value = claim_artifact_digest(predecessor).tagged
+                statement_digest_value = claim_statement_digest(predecessor.statement).tagged
+                new_att_id = claim_evidence_id(
+                    identity,
+                    claim_artifact_digest=predecessor_digest_value,
+                    claim_statement_digest=statement_digest_value,
+                    citations=new_cits,
+                )
+                new_att_path = claim_evidence_path(new_att_id)
+                if candidate_base_tree.get(new_att_path) is not None:
+                    r1_ok = False
+                else:
+                    new_att = ClaimEvidenceAttachment(
+                        identity=ArtifactIdentity(kind="ClaimEvidence", name=new_att_id),
+                        claim=identity,
+                        claim_artifact_digest=predecessor_digest_value,
+                        claim_statement_digest=statement_digest_value,
+                        backing=ClaimBacking(
+                            referent_context=context,
+                            capture_digests=tuple(
+                                sorted(
+                                    {c.capture_digest for c in new_cits},
+                                    key=lambda item: item.encode("ascii"),
+                                )
+                            ),
+                            citations=new_cits,
+                            source_mappings=_merge_mappings(
+                                surviving_mappings,
+                                _source_mappings_for_entries(fresh_rebind_entries),
+                            ),
+                        ),
+                        pins=_merge_pins(
+                            surviving_pins,
+                            _provenance_pins_for_entries(
+                                fresh_rebind_entries, previous_pins=predecessor.pins
+                            ),
+                        ),
+                    )
+                    virtual_claim = predecessor.model_copy(
+                        update={"backing": new_att.backing, "pins": new_att.pins}
+                    )
+                    _validate_existing_capture_admissions(virtual_claim, fresh_rebind_entries)
+            if r1_ok:
+                candidate_tree = fork_tree(candidate_base_tree)
+                r1_member_paths: set[str] = set()
+                for att_p, att_obj in touched_atts.items():
+                    retired_att = att_obj.model_copy(
+                        update={
+                            "lifecycle": ArtifactLifecycle(
+                                state="retired",
+                                predecessor_digest=claim_evidence_digest(att_obj).tagged,
+                            )
+                        }
+                    )
+                    candidate_tree[att_p] = render_claim_evidence(retired_att)
+                    r1_member_paths.add(att_p)
+                if new_att is not None and new_att_path is not None:
+                    candidate_tree[new_att_path] = render_claim_evidence(new_att)
+                    r1_member_paths.add(new_att_path)
+                for entry, _cit in all_entries:
+                    if entry.install_contract:
+                        contract_member_path = capture_contract_path(entry.contract.identity.name)
+                        candidate_tree[contract_member_path] = render_capture_contract(
+                            entry.contract
+                        )
+                        r1_member_paths.add(contract_member_path)
+                    if entry.located_install and entry.located_contract is not None:
+                        candidate_tree[entry.located_path] = render_capture_contract(
+                            entry.located_contract
+                        )
+                        r1_member_paths.add(entry.located_path)
+                changed = tuple(
+                    (member_path, candidate_tree[member_path])
+                    for member_path in sorted(
+                        r1_member_paths, key=lambda item: item.encode("utf-8")
+                    )
+                    if base_tree.get(member_path) != candidate_tree[member_path]
+                )
+                predecessor_digest_value = claim_artifact_digest(predecessor).tagged
+                return LoweredAuthoring(
+                    proposed_tree=candidate_tree,
+                    resolved_authoring={
+                        "artifact_digest": predecessor_digest_value,
+                        "capture_digest": capture_digest_value,
+                        "citation_id": citation.citation_id,
+                        **(
+                            {
+                                "claim_evidence_path": new_att_path,
+                                "claim_evidence_digest": claim_evidence_digest(new_att).tagged,
+                            }
+                            if new_att is not None and new_att_path is not None
+                            else {}
+                        ),
+                        "changed_members": _encoded_members(changed),
+                        "existing_claim_dispositions": _dispositions_resolved(),
+                        "identity": identity.model_dump(mode="json"),
+                        "predecessor_digest": predecessor_digest_value,
+                        "statement": statement.model_dump(mode="json"),
+                    },
+                    changed_members=changed,
+                    idempotent=False,
+                )
+        # Rebind Sub-case R2: at least one replaced citation is inline on
+        # claims/<id>.json. Fold any attachment holding a replaced or reused
+        # citation (plus all other active attachments under `replace`) inline
+        # onto the revised Claim and retire those attachments in this ChangeSet.
+        fold_atts: dict[str, ClaimEvidenceAttachment] = {}
+        for cid in (*replaced_ids, *reused):
+            if cid in att_by_citation_id:
+                att_p, att_obj = att_by_citation_id[cid]
+                fold_atts[att_p] = att_obj
+        if effective_revision_evidence(claim_type) == "replace":
+            for att_p, att_obj in active_rebind_attachments:
+                fold_atts[att_p] = att_obj
+        rebind_retire_attachments = fold_atts
+        folded_predecessor = (
+            merge_claim_with_attachments(predecessor, tuple(fold_atts.values()))
+            if fold_atts
+            else predecessor
+        )
+        inherited = folded_predecessor
+        folded_kept = tuple(
+            c for c in folded_predecessor.backing.citations if c.citation_id not in replaced_ids
+        )
+        rebound = _rebound_backing(
+            instance.body_store(),
+            payload=payload,
+            statement=statement,
+            predecessor=folded_predecessor,
+            citations=folded_predecessor.backing.citations,
+        )
+        predecessor_citations = folded_kept if rebound is None else rebound.kept
+
     # Deduplicate identical associations within one multi-citation write, and on a
     # same-statement restatement omit entries already held on the predecessor when
     # at least one new citation is being added.
@@ -3061,15 +3698,7 @@ def _lower_claim(
                 artifact_digest=object_referent[1],
             )
         )
-    pins.extend(
-        _based_on_pins(
-            payload,
-            base=base,
-            tree=candidate_base_tree,
-            claim_id=identity.name,
-            predecessor=predecessor,
-        )
-    )
+    pins.extend(based_on_pins)
     if derivation is not None:
         try:
             if statement.role != "derivation":
@@ -3235,6 +3864,17 @@ def _lower_claim(
             candidate_tree[entry.located_path] = render_capture_contract(entry.located_contract)
             member_paths.add(entry.located_path)
     candidate_tree[path] = claim_bytes
+    for att_p, att_obj in rebind_retire_attachments.items():
+        retired_att = att_obj.model_copy(
+            update={
+                "lifecycle": ArtifactLifecycle(
+                    state="retired",
+                    predecessor_digest=claim_evidence_digest(att_obj).tagged,
+                )
+            }
+        )
+        candidate_tree[att_p] = render_claim_evidence(retired_att)
+        member_paths.add(att_p)
     member_paths.update(dependency_paths)
     changed = tuple(
         (member_path, candidate_tree[member_path])
@@ -7254,6 +7894,7 @@ def _lower_change_set(
     retirement_closures = ChangeRetirementClosures(
         instance, coordinate=AcceptedCoordinate.from_internal(base)
     )
+    staged_claim_attachments: dict[str, list[tuple[str, Any]]] = {}
     try:
         for stage in MEMBER_STAGING_ORDER:
             stage_indices = [
@@ -7357,6 +7998,7 @@ def _lower_change_set(
                             creations=creations,
                             key_paths=key_paths,
                             retirement_closures=retirement_closures,
+                            staged_claim_attachments=staged_claim_attachments,
                         )
                     except AuthoringLoweringError as error:
                         raise _rescope_member_error(
@@ -7463,6 +8105,7 @@ def _stage_change_set_member(
     creations: Mapping[str, _Creation] | None = None,
     key_paths: Mapping[tuple[str, str], str] | None = None,
     retirement_closures: ChangeRetirementClosures,
+    staged_claim_attachments: dict[str, list[tuple[str, Any]]] | None = None,
 ) -> StagedMember:
     """Write one member into the staged tree and report what it resolved to."""
 
@@ -7502,6 +8145,7 @@ def _stage_change_set_member(
             derivation_procedure=derivation_procedure,
             captures=captures,
             key_paths=key_paths or {},
+            staged_claim_attachments=staged_claim_attachments,
         )
         member_resolved = dict(lowered.resolved_authoring)
         member_resolved["claim_id"] = claim_id

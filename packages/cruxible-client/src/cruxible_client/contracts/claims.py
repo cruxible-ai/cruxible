@@ -2064,6 +2064,7 @@ def _rebind_replaces(
     historical_capture_contract: Callable[[str], AcceptedCaptureContract | None] | None,
     claim_id: str,
     allow_held: bool = False,
+    prior_held_citation: Callable[[str], bool] | None = None,
 ) -> bool:
     """Whether each dropped citation has a matching replacement of its role, origin and contract.
 
@@ -2093,7 +2094,12 @@ def _rebind_replaces(
     """
 
     inherited = {item.citation_id for item in previous}
-    added = [item for item in current if item.citation_id not in inherited]
+    added = [
+        item
+        for item in current
+        if item.citation_id not in inherited
+        and (prior_held_citation is None or not prior_held_citation(item.citation_id))
+    ]
     used_held = allow_held and not added
     replacements = list(current) if used_held else added
 
@@ -2243,11 +2249,17 @@ def _describe_rebind_mismatch(
     historical_capture_contract: Callable[[str], AcceptedCaptureContract | None] | None,
     claim_id: str,
     allow_held: bool = False,
+    prior_held_citation: Callable[[str], bool] | None = None,
 ) -> str:
     """Return a concise ``cruxible.claim.rebind_unmatched`` message naming Claim and identities."""
 
     inherited = {item.citation_id for item in previous}
-    added = [item for item in current if item.citation_id not in inherited]
+    added = [
+        item
+        for item in current
+        if item.citation_id not in inherited
+        and (prior_held_citation is None or not prior_held_citation(item.citation_id))
+    ]
     used_held = allow_held and not added
     replacements = list(current) if used_held else added
 
@@ -2517,6 +2529,7 @@ def evaluate_claim_law(
     subject_creation_key: bool = False,
     claim_rebind: bool = False,
     claim_rebind_held: bool = False,
+    prior_held_citation: Callable[[str], bool] | None = None,
     erasure_records: Callable[[tuple[str, ...]], Mapping[str, RecordedCaptureErasure]]
     | None = None,
     erasure_contract: Callable[[RecordedCaptureErasure], AcceptedCaptureContract | None]
@@ -2665,6 +2678,7 @@ def evaluate_claim_law(
                 historical_capture_contract=historical_capture_contract,
                 claim_id=claim.identity.name,
                 allow_held=claim_rebind_held,
+                prior_held_citation=prior_held_citation,
             ):
                 return _diagnostic(
                     "cruxible.claim.rebind_unmatched",
@@ -2677,6 +2691,7 @@ def evaluate_claim_law(
                         historical_capture_contract=historical_capture_contract,
                         claim_id=claim.identity.name,
                         allow_held=claim_rebind_held,
+                        prior_held_citation=prior_held_citation,
                     ),
                     path=path,
                 )

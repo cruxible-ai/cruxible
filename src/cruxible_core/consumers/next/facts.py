@@ -980,17 +980,21 @@ def _claim_facts(
         if isinstance(statement.object, SubjectClaimObject)
         else None
     )
+    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
     digest = claim_artifact_digest(claim).tagged
     coordinate = context.coordinate
+    effective_claim = claim_with_active_attachments(instance, coordinate, claim)
     reads = {
         f"path:{path}",
         f"law:{path}",
+        f"attachments:{identity}",
         f"path:{type_path}",
         f"path:{subject_path}",
         f"reobserved:{claim.identity.name}",
         # Every Capture the Claim cites, consulted or not: a landing of one
         # reaches the Claim even when its availability was never read.
-        *(f"backing:{capture}" for capture in claim.backing.capture_digests),
+        *(f"backing:{capture}" for capture in effective_claim.backing.capture_digests),
     }
     if object_path is not None:
         reads.add(f"path:{object_path}")
@@ -1813,6 +1817,19 @@ def _touched(
             if claim is not None:
                 claims.add(claim)
                 keys.add(f"law:{path}")
+            elif path.startswith("claim-evidence/") and path.endswith(".json"):
+                from cruxible_client.contracts.claim_evidence_attachments import (
+                    parse_claim_evidence,
+                )
+
+                att_raw = instance.blob_at(heads.generation_oid, path)
+                if att_raw is None and cursors.generation_oid:
+                    att_raw = instance.blob_at(cursors.generation_oid, path)
+                if att_raw is not None:
+                    att = parse_claim_evidence(att_raw, path=path)
+                    claims.add(att.claim.qualified)
+                    keys.add(f"attachments:{att.claim.qualified}")
+                    keys.add(f"law:{claim_path(att.claim.name)}")
             elif path.startswith("providers/") and path.endswith(".json"):
                 keys.add(f"provider:Provider:{path.removeprefix('providers/')[:-5]}")
             elif path.startswith("sources/") and path.endswith(".json"):
