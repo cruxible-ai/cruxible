@@ -444,11 +444,11 @@ NOT_RUN: dict[tuple[str, int], str] = {
         "declarative pipe.bind_line(...) example: requires the accepted pipeline, generated "
         "`schema` stub, and published provider build from the preceding steps"
     ),
-    ("lines-and-automation.md", 371): (
+    ("lines-and-automation.md", 374): (
         "the Procedure's shape: its slot, CaptureContract and row Contract are not accepted "
         "in the page world"
     ),
-    ("lines-and-automation.md", 1065): (
+    ("lines-and-automation.md", 1067): (
         "a single-file provider: it imports `cruxible-provider-runtime`, which the "
         "test environment does not pin, and runs only inside the provider harness"
     ),

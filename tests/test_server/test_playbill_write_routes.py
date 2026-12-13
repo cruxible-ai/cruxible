@@ -565,3 +565,54 @@ def test_an_identical_definition_preflights_and_submits_as_unchanged(
     assert body.get("base") is None
     assert head["git_oid"].startswith(body["coordinate"]["git_oid"])
     assert client.get(f"{base}/whoami").json()["coordinate"] == head
+
+    # W2A R2 #2: mixed no-op write (identical definition + restated live value) agrees
+    # across dry_run=True and dry_run=False.
+    seed_claim = client.post(
+        f"{base}/write",
+        json={
+            "because": "Set initial note value.",
+            "changes": [
+                {
+                    "op": "set",
+                    "subject": WI1,
+                    "field": "idempotent_note",
+                    "value": "steady",
+                    "role": "normative",
+                }
+            ],
+        },
+    )
+    assert seed_claim.status_code == 200 and seed_claim.json()["status"] == "accepted", (
+        seed_claim.json()
+    )
+    head_after_claim = client.get(f"{base}/whoami").json()["coordinate"]
+
+    mixed_payload = {
+        "because": "Set initial note value.",
+        "definitions": [defn],
+        "changes": [
+            {
+                "op": "set",
+                "subject": WI1,
+                "field": "idempotent_note",
+                "value": "steady",
+                "role": "normative",
+            }
+        ],
+    }
+    mixed_preview = client.post(f"{base}/write", json={**mixed_payload, "dry_run": True})
+    assert mixed_preview.status_code == 200, mixed_preview.text
+    mixed_preview_body = mixed_preview.json()
+    assert mixed_preview_body["status"] == "unchanged", mixed_preview_body
+    assert mixed_preview_body.get("proposal") is None
+    assert mixed_preview_body["changes"][0]["already_live"] is True
+
+    mixed_submit = client.post(f"{base}/write", json=mixed_payload)
+    assert mixed_submit.status_code == 200, mixed_submit.text
+    mixed_submit_body = mixed_submit.json()
+    assert mixed_submit_body["status"] == "unchanged", mixed_submit_body
+    assert mixed_submit_body.get("proposal") is None
+    assert mixed_submit_body.get("base") is None
+    assert mixed_submit_body["changes"][0]["already_live"] is True
+    assert client.get(f"{base}/whoami").json()["coordinate"] == head_after_claim

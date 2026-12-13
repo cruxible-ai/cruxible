@@ -116,6 +116,221 @@ _EXAMPLE_TO_DEFINITION_KIND: Mapping[str, str] = {
 }
 
 
+def _mcp_example_definition(
+    example: str,
+    values: Mapping[str, object],
+) -> dict[str, object]:
+    """Return a complete WriteDefinitionInput-valid example payload for MCP repairs."""
+
+    claim_id = values.get("claim_id")
+    effective_claim_id = claim_id if isinstance(claim_id, str) and claim_id else "CLM-" + "0" * 32
+    mandate_name = values.get("mandate_name")
+    effective_mandate = (
+        mandate_name if isinstance(mandate_name, str) and mandate_name else "catalog.sync.propose"
+    )
+    line_name = values.get("line")
+    effective_line = line_name if isinstance(line_name, str) and line_name else "catalog.sync"
+    if example == "line":
+        return {
+            "kind": "line",
+            "name": effective_line,
+            "procedure_name": effective_line,
+        }
+    if example == "trigger":
+        return {
+            "kind": "trigger",
+            "name": f"{effective_line}.daily",
+            "schedule": {"kind": "cron", "expression": "0 6 * * *"},
+            "line_name": effective_line,
+        }
+    if example == "procedure-mandate":
+        return {
+            "kind": "procedure_mandate",
+            "name": effective_mandate,
+            "line_name": effective_line,
+            "grants": "propose",
+            "namespace": ["claims"],
+            "expires": "90d",
+        }
+    if example == "subject-kind":
+        return {
+            "kind": "subject_kind",
+            "name": "catalog.part",
+            "keys": ["catalog.part.name"],
+            "description": "A catalog part.",
+        }
+    if example == "claim-revision":
+        return {
+            "kind": "claim",
+            "subject": "project.work_item/wi-42",
+            "predicate": "project.work_item.status",
+            "object": {"kind": "literal", "value": "done"},
+            "role": "normative",
+            "rationale": "Revise claim value.",
+            "source": {"kind": "self_source", "body": "Updated assessment."},
+            "revises": effective_claim_id,
+        }
+    if example == "claim-subject-relation":
+        return {
+            "kind": "claim",
+            "subject": "project.work_item/wi-42",
+            "predicate": "project.work_item.depends_on",
+            "object": {"kind": "subject", "subject": "project.work_item/wi-1"},
+            "role": "normative",
+            "rationale": "Record dependency.",
+            "source": {"kind": "self_source", "body": "Dependency rationale."},
+        }
+    if example in {"claim-type", "claim-type-succession"}:
+        from typing import get_args
+
+        from cruxible_client.contracts.claim_type_structure import ClaimRole
+
+        active_roles = list(get_args(ClaimRole))
+        claim_type_body: dict[str, object] = {
+            "artifact_format": "cruxible-claim-type-v11",
+            "identity": {"kind": "ClaimType", "name": "catalog.part.status"},
+            "predicate": "catalog.part.status",
+            "allowed_subject_kinds": ["catalog.part"],
+            "value": {"kind": "string", "min_len": 1, "max_len": 256},
+            "precedence": {
+                "roles": active_roles,
+                "revisable_by_procedures": active_roles,
+            },
+            "requires_complete_input": [],
+            "cardinality": "one",
+            "permitted_roles": ["normative"],
+            "referent_sensitivity": "identity",
+            "evidence_admission_policy": {
+                "tag": "cruxible-claim-evidence-admission-policy-v4",
+                "rules": [],
+            },
+            "admission_policy": {
+                "tag": "playbill-claim-admission-policy-v1",
+                "corroboration_requirements": [],
+                "freeze_requirements": [],
+            },
+            "resolution_policy": {
+                "tag": "playbill-claim-resolution-policy-v1",
+                "cardinality": "one",
+                "eligible_verdicts": ["supported"],
+                "required_basis_kinds": [],
+                "require_current": True,
+                "selector": "only_contender",
+                "conflict_result": "unresolved",
+            },
+            "pins": [],
+            "lifecycle": (
+                {"state": "live"}
+                if example == "claim-type"
+                else {"state": "live", "predecessor_digest": "sha256:" + "0" * 64}
+            ),
+            "description": "Current status of a part.",
+            "member_descriptions": [],
+            "default_role": "normative",
+            "evidence_requirement": "self",
+            "revision_evidence": "replace",
+            "canonical_form": ["nfc", "trim"],
+        }
+        if example == "claim-type":
+            return {"kind": "claim_type", "claim_type": claim_type_body}
+        return {
+            "kind": "claim_type_succession",
+            "successor": claim_type_body,
+            "carry_all": True,
+        }
+    if example == "approval-policy":
+        return {
+            "kind": "approval_policy",
+            "approval_policy": {
+                "tag": "playbill-approval-policy-v1",
+                "mode": "independent_approval_required",
+            },
+        }
+    if example == "procedure-runtime-policy":
+        return {
+            "kind": "procedure_runtime_policy",
+            "procedure_runtime_policy": {
+                "tag": "playbill-procedure-runtime-policy-v1",
+                "provider_output_bytes_cap": 2097152,
+            },
+        }
+    if example in {
+        "query-definition",
+        "query-claims-by-type",
+        "query-ontology",
+        "query-procedures",
+    }:
+        return {
+            "kind": "query_definition",
+            "query_definition": {
+                "query": "project.work_items_in_status",
+                "description": "Work items in one status.",
+                "params": {"status": "string"},
+                "from": {"item": "project.work_item"},
+                "where": "item.status == $status",
+                "fields": ["item", "item.status"],
+            },
+        }
+    if example == "capture-contract":
+        return {
+            "kind": "capture_contract",
+            "capture_contract": {
+                "name": "catalog.feed",
+                "shape": "http_response",
+            },
+        }
+    if example == "procedure":
+        return {
+            "kind": "procedure",
+            "spec": {
+                "procedure": "catalog.sync",
+                "description": "Read a workspace file and record item status.",
+                "params": {"path": "string{min_len: 1, max_len: 1024}"},
+                "hard_caps": {"wall_clock": "PT10M", "provider_calls": 1, "items": 1000},
+                "slots": {"read": {"capability": {"name": "workspace.file", "version": 1}}},
+                "steps": [
+                    {
+                        "call": "listing",
+                        "slot": "read",
+                        "input": {
+                            "logical_source": "project.tracker",
+                            "relative_path": {"$ref": "param", "path": ["path"]},
+                        },
+                        "captures": {"capture": "project.work-items"},
+                    },
+                    {
+                        "extract": "items",
+                        "capture": {"$ref": "step", "step": "listing", "path": ["capture"]},
+                        "records": "items",
+                    },
+                    {
+                        "claims": [
+                            {
+                                "type": "project.work_item.status",
+                                "value": {"$ref": "item", "path": ["fields", "status"]},
+                                "rationale": "Stated in the work-item file.",
+                            }
+                        ],
+                        "for_each": {"$ref": "step", "step": "items", "path": ["records"]},
+                        "subject": {
+                            "kind": "project.work_item",
+                            "key": {"slug": {"$ref": "item", "path": ["key", "slug"]}},
+                        },
+                    },
+                ],
+            },
+        }
+    if example == "runbook":
+        return {
+            "kind": "runbook",
+            "name": "catalog.start",
+            "description": "Run catalog lines in order.",
+            "steps": [{"line": effective_line}],
+        }
+    kind = _EXAMPLE_TO_DEFINITION_KIND.get(example, example.replace("-", "_"))
+    return {"kind": kind}
+
+
 def _mcp_write_example_call(
     example: str,
     values: Mapping[str, object],
@@ -128,19 +343,8 @@ def _mcp_write_example_call(
             changes=placeholder("CHANGES"),
             **_because(effective_operands),
         )
-    kind = _EXAMPLE_TO_DEFINITION_KIND.get(example, example.replace("-", "_"))
-    stub: dict[str, object] = {"kind": kind}
-    claim_id = values.get("claim_id")
-    if example == "claim-revision" and isinstance(claim_id, str) and claim_id:
-        stub["revises"] = claim_id
-    if example == "procedure-mandate":
-        mandate_name = values.get("mandate_name")
-        line = values.get("line")
-        if isinstance(mandate_name, str) and mandate_name:
-            stub["name"] = mandate_name
-        if isinstance(line, str) and line:
-            stub["line_name"] = line
-    return _mcp_call("cruxible_write", definitions=[stub], **_because(effective_operands))
+    definition = _mcp_example_definition(example, values)
+    return _mcp_call("cruxible_write", definitions=[definition], **_because(effective_operands))
 
 
 def _sdk_write_example_call(example: str, values: Mapping[str, object]) -> str:

@@ -331,8 +331,18 @@ def test_next_rows_built_by_the_previous_derivation_are_rebuilt() -> None:
 def test_example_only_write_repairs_emit_commands_on_all_three_surfaces() -> None:
     """W2A R1 #5: example-only cruxible.write repairs compose usable next commands everywhere."""
 
-    from cruxible_client.contracts.repair_spelling import next_repair_command
+    import json
 
+    from pydantic import TypeAdapter
+
+    from cruxible_client.contracts.repair_spelling import (
+        _EXAMPLE_TO_DEFINITION_KIND,
+        _mcp_example_definition,
+        next_repair_command,
+    )
+    from cruxible_client.contracts.write import WriteDefinitionInput
+
+    adapter: TypeAdapter[object] = TypeAdapter(WriteDefinitionInput)
     for example, extra in (
         ("line", {}),
         ("trigger", {}),
@@ -348,6 +358,17 @@ def test_example_only_write_repairs_emit_commands_on_all_three_surfaces() -> Non
         assert mcp_cmd is not None and mcp_cmd.startswith("cruxible_write("), (example, mcp_cmd)
         assert "<TEXT>" in mcp_cmd, (example, mcp_cmd)
         assert sdk_cmd is not None and "authoring_example(" in sdk_cmd, (example, sdk_cmd)
+        # W2A R2 #1: validate the actual MCP definitions payload against WriteDefinitionInput.
+        prefix = "cruxible_write(definitions="
+        assert mcp_cmd.startswith(prefix), (example, mcp_cmd)
+        defs_json = mcp_cmd.removeprefix(prefix).rsplit(", because=", 1)[0]
+        parsed_defs = json.loads(defs_json)
+        assert isinstance(parsed_defs, list) and len(parsed_defs) == 1
+        adapter.validate_python(parsed_defs[0])
+
+    # Every registered example kind produces a schema-valid WriteDefinitionInput.
+    for example_name in _EXAMPLE_TO_DEFINITION_KIND:
+        adapter.validate_python(_mcp_example_definition(example_name, {}))
 
 
 def test_sdk_create_repair_uses_valid_put_raw_create_key() -> None:

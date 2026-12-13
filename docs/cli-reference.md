@@ -1790,7 +1790,7 @@ accepted ClaimType marked retired, and each field's live Claims retire with it
 under `--reason` (default `superseded`); retired Claims and Documents in the
 closure are carried. It lands when policy and the caller's tier allow. The
 change-set member is a `claim_type_succession` with `retire_dependents: REASON`;
-the SDK spelling is `tx.retire_claim_type(predicate)` inside `cx.tx(...)`.
+the SDK spelling is `tx.add_definitions(ClaimTypeSuccessionInput(..., retire_dependents=...))` inside `cx.tx(...)`.
 
 Cruxible ships builtin ClaimTypes, and a new instance starts with every one of them.
 `semantic.alias` states another name a Subject is known by (any kind; many

@@ -7765,11 +7765,7 @@ def _service_write(
         )
     kit_warnings = _definition_kit_warnings(instance, plan, status.candidate_digest)
     if status.state == "accepted":
-        if (
-            status.proposal_id is None
-            and not request.docs
-            and all(item.op in ("set", "add") for item in plan.changes)
-        ):
+        if status.proposal_id is None and _no_proposal_is_unchanged(plan, request):
             unchanged_coord = (
                 head
                 if status.accepted_generation is None
@@ -8498,6 +8494,12 @@ def _accepted(
     )
 
 
+def _no_proposal_is_unchanged(plan: _Plan, request: WriteRequest) -> bool:
+    """Whether a zero-change write reports ``unchanged`` across preview and submit."""
+
+    return not request.docs and all(item.op in ("set", "add") for item in plan.changes)
+
+
 def _unchanged_at(
     instance: PlaybillInstance,
     coordinate: AcceptedProjectionCoordinate,
@@ -8609,10 +8611,10 @@ def _dry_run(
         )
     from cruxible_core.authoring.preflight import preflight_changes_nothing
 
-    if not plan.changes and not request.docs and preflight_changes_nothing(computed.result):
+    if _no_proposal_is_unchanged(plan, request) and preflight_changes_nothing(computed.result):
         return WriteOutcome(
             status="unchanged",
-            changes=changes,
+            changes=_unchanged_at(instance, head, plan, changes),
             coordinate=compact,
             accepted_coordinate=_full(head) if request.full_coordinate else None,
             lint=lint,

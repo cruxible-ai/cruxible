@@ -296,13 +296,12 @@ that names each record's Subject, a row Contract that types the record, and
 the rule for each field. Every Procedure that reads the kind reads it through
 that one declaration.
 
-The row Contract comes first, as a change set (`row.json`):
+The row Contract comes first, as a write payload (`row.json`):
 
 ~~~json
 {
-  "kind": "change_set",
-  "rationale": "The row Contract for Acme's discontinued-parts file.",
-  "members": [
+  "because": "The row Contract for Acme's discontinued-parts file.",
+  "definitions": [
     {
       "kind": "contract",
       "name": "catalog.discontinued-line",
@@ -317,29 +316,33 @@ The row Contract comes first, as a change set (`row.json`):
 Then the kind, with its decoding and layout (`supplier-file.yaml`):
 
 ~~~yaml
-name: catalog.acme-discontinued
-shape: http_response
-decoding:
-  format: csv
-  csv: {header: true}
-  limits: {decoded_bytes: 1048576, depth: 4, records: 10000}
-layout:
-  records:
-    parts:
-      at: /*
-      key:
-        part: {at: part, type: "key_part<catalog.part:name>"}
-      row: catalog.discontinued-line@1
-      fields:
-        reason: {at: reason}
+because: Add Acme discontinued-parts capture contract.
+definitions:
+  - kind: capture_contract
+    capture_contract:
+      name: catalog.acme-discontinued
+      shape: http_response
+      decoding:
+        format: csv
+        csv: {header: true}
+        limits: {decoded_bytes: 1048576, depth: 4, records: 10000}
+      layout:
+        records:
+          parts:
+            at: /*
+            key:
+              part: {at: part, type: "key_part<catalog.part:name>"}
+            row: catalog.discontinued-line@1
+            fields:
+              reason: {at: reason}
 ~~~
 
 ~~~text
-$ cruxible write row.json --brief
-outcome: accepted
+$ cruxible write row.json
+status: accepted
 ...
-$ cruxible write supplier-file.json --brief
-outcome: accepted
+$ cruxible write supplier-file.yaml
+status: accepted
 ...
 ~~~
 
@@ -470,13 +473,12 @@ nothing. Each file counts as one provider call against the run's budget.
 ### Write the Line, its Trigger and its mandate
 
 A Line, its Triggers and its mandate are definitions like any other, so they
-go in through authoring as one change set, saved here as `automation.json`:
+go in through `cruxible write` as one payload, saved here as `automation.json`:
 
 ~~~json
 {
-  "kind": "change_set",
-  "rationale": "Check Acme's discontinued-parts list every morning; propose what it lists for review.",
-  "members": [
+  "because": "Check Acme's discontinued-parts list every morning; propose what it lists for review.",
+  "definitions": [
     {
       "kind": "line",
       "name": "catalog.acme-discontinued",
@@ -504,8 +506,8 @@ go in through authoring as one change set, saved here as `automation.json`:
 ~~~
 
 ~~~text
-$ cruxible write automation.json --brief
-outcome: accepted
+$ cruxible write automation.json
+status: accepted
 ...
 ~~~
 
@@ -547,7 +549,7 @@ it authorizes. Its validity is `expires_at` (an instant) or `expires` (a span:
 the change was prepared, and the span counts from it. The accepted Mandate
 holds both as instants, so a template with `expires` is portable and its
 window starts when it is submitted. Cron schedules are always UTC: 06:00 UTC, here. `cruxible
-authoring example line`, `trigger` and `procedure-mandate` print templates.
+write --schema` prints the `line`, `trigger`, and `procedure_mandate` definition schemas.
 
 ### Run it once
 
