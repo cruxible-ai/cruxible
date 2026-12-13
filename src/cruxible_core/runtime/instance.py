@@ -1998,17 +1998,16 @@ class PlaybillInstance:
         self,
         coordinate: AcceptedCoordinate,
         claim_identity: str,
-        claim_artifact_digest: str,
     ) -> tuple[str, ...]:
-        """Paths of live ClaimEvidenceAttachments bound to one Claim version at ``coordinate``."""
+        """Paths of live ClaimEvidenceAttachments for one Claim at ``coordinate``."""
 
         internal = self.coordinate_for_oid(coordinate.git_oid)
         with self.bind_accepted_projection(internal) as projection:
             rows = projection.typed.connection.execute(
                 "SELECT path FROM claim_evidence "
-                "WHERE claim_identity = ? AND claim_artifact_digest = ? AND lifecycle = 'live' "
+                "WHERE claim_identity = ? AND lifecycle = 'live' "
                 "ORDER BY path",
-                (claim_identity, claim_artifact_digest),
+                (claim_identity,),
             ).fetchall()
         return tuple(str(row[0]) for row in rows)
 

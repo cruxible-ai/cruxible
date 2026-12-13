@@ -152,6 +152,7 @@ from cruxible_client.contracts.claims import (
     build_claim_citation,
     claim_artifact_digest,
     claim_path,
+    claim_polarity,
     claim_referent_context_digest,
     claim_statement_address,
     claim_statement_digest,
@@ -2793,22 +2794,26 @@ def _lower_claim(
         if predecessor is not None
         else ArtifactIdentity(kind="Claim", name=claim_id)
     )
-    # Under `replace` a revision that changes what it states carries exactly
-    # the evidence it cites now; one that states the same thing again, and every
-    # revision under `accumulate`, keeps everything its predecessors cited.
-    inherited = predecessor
-    if (
+    # Under `replace` (or a polarity flip) a revision that changes what it states
+    # carries exactly the evidence it cites now and retires any live attachments;
+    # one that states the same thing again, and every revision under `accumulate`
+    # of the same polarity, keeps everything its predecessors cited.
+    replacing_evidence = bool(
         predecessor is not None
-        and effective_revision_evidence(claim_type) == "replace"
+        and (
+            effective_revision_evidence(claim_type) == "replace"
+            or claim_polarity(statement) != claim_polarity(predecessor.statement)
+        )
         and statement
         != _statement_with_claim_type_digest(predecessor.statement, statement.claim_type_digest)
-    ):
-        inherited = None
+    )
+    inherited = None if replacing_evidence else predecessor
     from cruxible_client.contracts.claim_evidence_attachments import (
         ClaimEvidenceAttachment,
         claim_evidence_digest,
         claim_evidence_id,
         claim_evidence_path,
+        parse_claim_evidence,
         render_claim_evidence,
     )
     from cruxible_core.service.evidence.attachments import (
@@ -3422,6 +3427,18 @@ def _lower_claim(
     # attachments (none inline on claims/<id>.json). Retire only the touched
     # attachments and attach any fresh replacement without rewriting claims/<id>.json.
     rebind_retire_attachments: dict[str, ClaimEvidenceAttachment] = {}
+    unstage_attachment_paths: set[str] = set()
+    if replacing_evidence and predecessor is not None:
+        for att_p, att_obj in active_claim_evidence_attachments(instance, base, identity.qualified):
+            cand_att_raw = candidate_base_tree.get(att_p)
+            if cand_att_raw is not None:
+                cand_att = parse_claim_evidence(cand_att_raw, path=att_p)
+                if cand_att.lifecycle.state == "live":
+                    rebind_retire_attachments[att_p] = att_obj
+        if staged_claim_attachments is not None:
+            for att_p, _att_obj in staged_claim_attachments.pop(identity.qualified, ()):
+                if att_p not in rebind_retire_attachments:
+                    unstage_attachment_paths.add(att_p)
     if rebound is not None and active_rebind_attachments and predecessor is not None:
         inline_ids = {item.citation_id for item in predecessor.backing.citations}
         replaced_ids = frozenset(payload.replaces_citations)
@@ -3558,6 +3575,15 @@ def _lower_claim(
                     )
                     if base_tree.get(member_path) != candidate_tree[member_path]
                 )
+                if staged_claim_attachments is not None:
+                    kept_staged = [
+                        (p, obj)
+                        for p, obj in staged_claim_attachments.get(identity.qualified, ())
+                        if p not in touched_atts
+                    ]
+                    if new_att is not None and new_att_path is not None:
+                        kept_staged.append((new_att_path, new_att))
+                    staged_claim_attachments[identity.qualified] = kept_staged
                 predecessor_digest_value = claim_artifact_digest(predecessor).tagged
                 return LoweredAuthoring(
                     proposed_tree=candidate_tree,
@@ -3584,17 +3610,15 @@ def _lower_claim(
                 )
         # Rebind Sub-case R2: at least one replaced citation is inline on
         # claims/<id>.json. Fold any attachment holding a replaced or reused
-        # citation (plus all other active attachments under `replace`) inline
-        # onto the revised Claim and retire those attachments in this ChangeSet.
+        # citation inline onto the revised Claim and retire those attachments
+        # in this ChangeSet. Untouched live attachments stay active across the
+        # same-statement Claim digest change.
         fold_atts: dict[str, ClaimEvidenceAttachment] = {}
         for cid in (*replaced_ids, *reused):
             if cid in att_by_citation_id:
                 att_p, att_obj = att_by_citation_id[cid]
                 fold_atts[att_p] = att_obj
-        if effective_revision_evidence(claim_type) == "replace":
-            for att_p, att_obj in active_rebind_attachments:
-                fold_atts[att_p] = att_obj
-        rebind_retire_attachments = fold_atts
+        rebind_retire_attachments.update(fold_atts)
         folded_predecessor = (
             merge_claim_with_attachments(predecessor, tuple(fold_atts.values()))
             if fold_atts
@@ -3891,6 +3915,8 @@ def _lower_claim(
             candidate_tree[entry.located_path] = render_capture_contract(entry.located_contract)
             member_paths.add(entry.located_path)
     candidate_tree[path] = claim_bytes
+    for att_p in unstage_attachment_paths:
+        candidate_tree.pop(att_p, None)
     for att_p, att_obj in rebind_retire_attachments.items():
         retired_att = att_obj.model_copy(
             update={
@@ -3909,7 +3935,8 @@ def _lower_claim(
             member_paths,
             key=lambda item: item.encode("utf-8"),
         )
-        if base_tree.get(member_path) != candidate_tree[member_path]
+        if member_path in candidate_tree
+        and base_tree.get(member_path) != candidate_tree[member_path]
     )
     # Re-observation (identity-design-1009): the same canonical statement whose
     # citation association -- the exact verified Capture contract and observed
@@ -8078,7 +8105,7 @@ def _lower_change_set(
     changed = tuple(
         (path, staged_tree[path])
         for path in sorted(member_paths, key=lambda item: item.encode("utf-8"))
-        if base_tree.get(path) != staged_tree[path]
+        if path in staged_tree and base_tree.get(path) != staged_tree[path]
     )
     # A dependency draft or a Claim's own card may be installed by two members at
     # once (they are equal bytes or lowering would have refused); only a path one

@@ -337,13 +337,7 @@ def _active_claim_evidence_citations(
         "SELECT ce.claim_identity, u.citation_id, u.capture_digest, u.origin, u.role "
         "FROM claim_evidence ce "
         "JOIN claim_evidence_uses u ON u.evidence_identity = ce.identity "
-        "JOIN claims c ON c.identity = ce.claim_identity "
-        "JOIN claim_types t ON t.identity = c.claim_type_identity "
         "WHERE ce.lifecycle = 'live' AND ce.claim_identity IN ({}) "
-        "AND (t.revision_evidence = 'accumulate' "
-        "OR ce.claim_artifact_digest = CASE "
-        "WHEN c.lifecycle = 'retired' AND c.predecessor_digest IS NOT NULL "
-        "THEN c.predecessor_digest ELSE c.artifact_digest END) "
         "ORDER BY ce.claim_identity, u.citation_id",
         sorted(set(claim_identities)),
     )
@@ -355,28 +349,16 @@ def _active_claim_evidence_citations(
     return grouped
 
 
-def _attachment_is_active(
-    connection: sqlite3.Connection, claim_identity: str, claim_artifact_digest: str
-) -> bool:
-    """Whether a live attachment anchored at ``claim_artifact_digest`` is active on the Claim."""
+def _attachment_is_active(connection: sqlite3.Connection, claim_identity: str) -> bool:
+    """Whether a live attachment on ``claim_identity`` has a published Claim row."""
 
-    row = connection.execute(
-        "SELECT t.revision_evidence, c.lifecycle, c.artifact_digest, c.predecessor_digest "
-        "FROM claims c JOIN claim_types t ON t.identity = c.claim_type_identity "
-        "WHERE c.identity = ?",
-        (claim_identity,),
-    ).fetchone()
-    if row is None:
-        return False
-    revision_evidence, lifecycle, artifact_digest, predecessor_digest = row
-    if str(revision_evidence) == "accumulate":
-        return True
-    anchor = (
-        str(predecessor_digest)
-        if str(lifecycle) == "retired" and predecessor_digest is not None
-        else str(artifact_digest)
+    return (
+        connection.execute(
+            "SELECT 1 FROM claims WHERE identity = ? LIMIT 1",
+            (claim_identity,),
+        ).fetchone()
+        is not None
     )
-    return claim_artifact_digest == anchor
 
 
 def _cached_capture_summary(
@@ -562,9 +544,7 @@ def populate_citations(
             if claim_id in owned_set:
                 continue
             if attachment.lifecycle.state == "live":
-                if not _attachment_is_active(
-                    connection, claim_id, attachment.claim_artifact_digest
-                ):
+                if not _attachment_is_active(connection, claim_id):
                     continue
                 for citation in attachment.backing.citations:
                     digest = citation.capture_digest

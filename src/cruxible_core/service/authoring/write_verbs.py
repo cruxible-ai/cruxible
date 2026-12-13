@@ -6571,10 +6571,8 @@ def _pending_verdicts(
         if item.op != "retire"
         and (
             item.member is None
-            or (
-                item.unchanged_outcome is not None
-                and (item.revises is None or item.revises not in resolved)
-            )
+            or (item.revises is not None and _bare(item.revises) not in resolved)
+            or (item.unchanged_outcome is not None and item.revises is None)
         )
     ]
     found = _accepted_verdicts(instance, head, _Plan(changes=present)) if present else {}

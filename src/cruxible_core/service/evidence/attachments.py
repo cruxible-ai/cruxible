@@ -40,10 +40,9 @@ def active_claim_evidence_rows(
     """Return active live ``(path, artifact_digest)`` pairs grouped by Claim identity.
 
     Matches the pure HEAD-tree active rule used by ``citation_sql``:
-    - ``ce.lifecycle = 'live'``
-    - ``t.revision_evidence = 'accumulate'`` OR ``ce.claim_artifact_digest`` equals the
-      Claim's effective anchor (``predecessor_digest`` if retired with predecessor, else
-      ``artifact_digest``).
+    every ``claim_evidence`` row with ``lifecycle = 'live'`` is active (carries
+    preserve attachments across Claim digest changes, and replacing revisions
+    retire prior attachments explicitly in the same ChangeSet).
     """
 
     if not claim_identities:
@@ -52,13 +51,7 @@ def active_claim_evidence_rows(
         connection,
         "SELECT ce.claim_identity, ce.path, ce.artifact_digest "
         "FROM claim_evidence ce "
-        "JOIN claims c ON c.identity = ce.claim_identity "
-        "JOIN claim_types t ON t.identity = c.claim_type_identity "
         "WHERE ce.lifecycle = 'live' AND ce.claim_identity IN ({}) "
-        "AND (t.revision_evidence = 'accumulate' "
-        "OR ce.claim_artifact_digest = CASE "
-        "WHEN c.lifecycle = 'retired' AND c.predecessor_digest IS NOT NULL "
-        "THEN c.predecessor_digest ELSE c.artifact_digest END) "
         "ORDER BY ce.claim_identity, ce.path",
         sorted(set(claim_identities)),
     )

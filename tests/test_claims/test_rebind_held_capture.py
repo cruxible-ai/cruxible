@@ -569,7 +569,14 @@ def _propose_candidate_claim(
 ) -> list[str]:
     """Hand-author a same-statement candidate keeping only ``keep_citations``."""
 
-    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+    from cruxible_client.contracts.claim_evidence_attachments import (
+        claim_evidence_digest,
+        render_claim_evidence,
+    )
+    from cruxible_core.service.evidence.attachments import (
+        active_claim_evidence_attachments,
+        claim_with_active_attachments,
+    )
 
     head = instance.accepted_coordinate()
     full = _full_claim_id(instance, claim_id)
@@ -577,6 +584,7 @@ def _propose_candidate_claim(
     raw = instance.blob_at(head.git_oid, path)
     assert raw is not None
     prev = parse_claim(raw, path=path)
+    active_atts = active_claim_evidence_attachments(instance, head, prev.identity.qualified)
     merged = claim_with_active_attachments(instance, head, prev)
     store = instance.body_store()
     kept_captures = tuple(sorted({item.capture_digest for item in keep_citations}))
@@ -612,6 +620,16 @@ def _propose_candidate_claim(
     )
     tree = dict(instance.tree_at(head.git_oid))
     tree[path] = render_claim(candidate)
+    for att_path, att_obj in active_atts:
+        retired_att = att_obj.model_copy(
+            update={
+                "lifecycle": ArtifactLifecycle(
+                    state="retired",
+                    predecessor_digest=claim_evidence_digest(att_obj).tagged,
+                )
+            }
+        )
+        tree[att_path] = render_claim_evidence(retired_att)
     result = instance.proposal_service().submit(
         actor=OWNER,
         request=ProposalAdmissionRequest(

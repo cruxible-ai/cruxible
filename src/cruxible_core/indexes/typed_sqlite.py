@@ -433,14 +433,6 @@ def replace_rows(
             [path for path in changed if path.startswith("claim-types/")],
         )
     }
-    type_rev_ev_before = {
-        str(identity): str(rev_ev)
-        for identity, rev_ev in select_in(
-            connection,
-            "SELECT identity,revision_evidence FROM claim_types WHERE path IN ({})",
-            [path for path in changed if path.startswith("claim-types/")],
-        )
-    }
     replaced = sorted(
         (str(path), str(identity), str(kind))
         for path, identity, kind in select_in(
@@ -681,36 +673,6 @@ def replace_rows(
         {} if bodies is not None else None
     )
     capture_observed_at: dict[str, int] | None = {} if bodies is not None else None
-    reconcile_claim_evidence: set[str] = set()
-    if changed and type_rev_ev_before:
-        type_rev_ev_after = {
-            str(identity): str(rev_ev)
-            for identity, rev_ev in select_in(
-                connection,
-                "SELECT identity,revision_evidence FROM claim_types WHERE identity IN ({})",
-                [row.identity for row in parsed.envelopes if row.kind == "claim-type"],
-            )
-        }
-        toggled_types = [
-            identity
-            for identity in {*type_rev_ev_before, *type_rev_ev_after}
-            if type_rev_ev_before.get(identity) != type_rev_ev_after.get(identity)
-        ]
-        if toggled_types:
-            reconcile_claim_evidence = {
-                str(row[0])
-                for row in select_in(
-                    connection,
-                    "SELECT DISTINCT ce.claim_identity FROM claim_evidence ce "
-                    "JOIN claims c ON c.identity = ce.claim_identity "
-                    "WHERE ce.lifecycle = 'live' AND c.claim_type_identity IN ({})",
-                    toggled_types,
-                )
-            }
-            extra_reconcile = reconcile_claim_evidence - evidence_claims
-            if extra_reconcile:
-                evidence_before.update(evidence_states(connection, extra_reconcile))
-                evidence_claims |= extra_reconcile
     if bodies is not None:
         published = {
             "Claim": {
@@ -738,7 +700,6 @@ def replace_rows(
             input_guard=input_guard,
             capture_sections=capture_sections,
             capture_observed_at=capture_observed_at,
-            reconcile_claim_evidence=reconcile_claim_evidence,
         )
     # After the citation index: a Claim's section citations are read from it.
     refresh_backlinks(
@@ -751,7 +712,7 @@ def replace_rows(
         capture_sections=capture_sections,
         capture_observed_at=capture_observed_at,
         attached_live_claims=attached_live_claims,
-        refresh_claims=retired_attachment_claims | reconcile_claim_evidence,
+        refresh_claims=retired_attachment_claims,
     )
     if not changed:
         rebuild_evidence_counts(connection)

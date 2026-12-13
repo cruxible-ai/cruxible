@@ -384,13 +384,12 @@ class HistoricalArtifactProvider(Protocol):
 
 
 class ClaimEvidencePathsProvider(Protocol):
-    """Paths of live ClaimEvidenceAttachments bound to one Claim version at ``coordinate``."""
+    """Paths of live ClaimEvidenceAttachments for one Claim at ``coordinate``."""
 
     def __call__(
         self,
         coordinate: AcceptedCoordinate,
         claim_identity: str,
-        claim_artifact_digest: str,
     ) -> tuple[str, ...]: ...
 
 
@@ -3951,6 +3950,24 @@ def _claim_member(context: _MemberContext) -> _MemberVerdict:
     from cruxible_core.compiler.compiler import admits_revision_76
     from cruxible_core.indexes.subject_identity import tree_key_rules
 
+    def _claim_attachment_paths() -> tuple[str, ...]:
+        base_att_paths = (
+            context.claim_evidence_paths_provider(
+                context.accepted_coordinate(),
+                claim.identity.qualified,
+            )
+            if context.claim_evidence_paths_provider is not None
+            else tuple(p for p in context.current_tree if p.startswith("claim-evidence/"))
+        )
+        return tuple(
+            sorted(
+                {
+                    *base_att_paths,
+                    *(p for p in context.scope if p.startswith("claim-evidence/")),
+                }
+            )
+        )
+
     prior_att_citations: set[str] | None = None
 
     def _prior_held_citation(citation_id: str) -> bool:
@@ -3960,28 +3977,64 @@ def _claim_member(context: _MemberContext) -> _MemberVerdict:
 
             prior_att_citations = set()
             if predecessor is not None:
-                att_paths = (
-                    context.claim_evidence_paths_provider(
-                        context.accepted_coordinate(),
-                        claim.identity.qualified,
-                        predecessor.artifact_digest,
-                    )
-                    if context.claim_evidence_paths_provider is not None
-                    else tuple(p for p in context.current_tree if p.startswith("claim-evidence/"))
-                )
-                for att_path in att_paths:
+                for att_path in _claim_attachment_paths():
                     att_raw = context.current_tree.get(att_path)
                     if att_raw is None:
                         continue
                     att = parse_claim_evidence(att_raw, path=att_path)
-                    if (
-                        att.lifecycle.state == "live"
-                        and att.claim == claim.identity
-                        and att.claim_artifact_digest == predecessor.artifact_digest
-                    ):
+                    if att.lifecycle.state == "live" and att.claim == claim.identity:
                         for cit in att.backing.citations:
                             prior_att_citations.add(cit.citation_id)
         return citation_id in prior_att_citations
+
+    def _unretired_live_attachments() -> tuple[str, ...]:
+        from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
+
+        remaining: list[str] = []
+        for att_path in _claim_attachment_paths():
+            prev_raw = context.current_tree.get(att_path)
+            if prev_raw is None:
+                continue
+            prev_att = parse_claim_evidence(prev_raw, path=att_path)
+            if prev_att.lifecycle.state != "live" or prev_att.claim != claim.identity:
+                continue
+            cand_raw = context.candidate_tree.get(att_path)
+            if cand_raw is None:
+                continue
+            cand_att = parse_claim_evidence(cand_raw, path=att_path)
+            if cand_att.lifecycle.state == "live":
+                remaining.append(att_path)
+        return tuple(remaining)
+
+    def _effective_rebind_citations() -> tuple[
+        tuple[ClaimCitation, ...], tuple[ClaimCitation, ...]
+    ]:
+        from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
+
+        assert predecessor is not None
+        current_by_id: dict[str, ClaimCitation] = {
+            cit.citation_id: cit for cit in claim.backing.citations
+        }
+        prior_by_id: dict[str, ClaimCitation] = {
+            cit.citation_id: cit for cit in predecessor.claim.backing.citations
+        }
+        for att_path in _claim_attachment_paths():
+            cand_raw = context.candidate_tree.get(att_path)
+            if cand_raw is not None:
+                cand_att = parse_claim_evidence(cand_raw, path=att_path)
+                if cand_att.lifecycle.state == "live" and cand_att.claim == claim.identity:
+                    for cit in cand_att.backing.citations:
+                        current_by_id.setdefault(cit.citation_id, cit)
+            prev_raw = context.current_tree.get(att_path)
+            if prev_raw is not None:
+                prev_att = parse_claim_evidence(prev_raw, path=att_path)
+                if prev_att.lifecycle.state == "live" and prev_att.claim == claim.identity:
+                    for cit in prev_att.backing.citations:
+                        prior_by_id.setdefault(cit.citation_id, cit)
+        return (
+            tuple(current_by_id[k] for k in sorted(current_by_id)),
+            tuple(prior_by_id[k] for k in sorted(prior_by_id)),
+        )
 
     law = evaluate_claim_law(
         claim,
@@ -4049,6 +4102,12 @@ def _claim_member(context: _MemberContext) -> _MemberVerdict:
         claim_rebind=not retiring,
         claim_rebind_held=not retiring and admits_revision_76(context.current.compiler),
         prior_held_citation=_prior_held_citation
+        if predecessor is not None and not retiring
+        else None,
+        unretired_live_attachments=_unretired_live_attachments
+        if predecessor is not None and not retiring
+        else None,
+        effective_rebind_citations=_effective_rebind_citations
         if predecessor is not None and not retiring
         else None,
         # A live Claim: a `none` type's origin-only evidence needs no current
@@ -4169,20 +4228,58 @@ def _claim_evidence_member(context: _MemberContext) -> _MemberVerdict:
                 statement_digest=claim_statement_digest(parsed_claim.statement).tagged,
                 artifact_digest=claim_artifact_digest(parsed_claim).tagged,
             )
+    parent_target_raw = context.current_tree.get(target_path)
+    parent_claim: ClaimArtifact | None = None
+    if parent_target_raw is not None:
+        try:
+            parent_claim = parse_claim(parent_target_raw, path=target_path)
+        except ClaimFormatError:
+            parent_claim = None
+
+    claim_replacing = False
+    if (
+        predecessor is not None
+        and attachment.lifecycle.state == "retired"
+        and target_claim is not None
+        and parent_claim is not None
+        and target_claim.claim.lifecycle.state == "live"
+    ):
+        from cruxible_client.contracts.claim_types import effective_revision_evidence
+        from cruxible_client.contracts.claims import (
+            _statement_with_claim_type_digest,
+            claim_polarity,
+        )
+
+        target_type_entry = context.resolved.claim_types.get(
+            target_claim.claim.statement.claim_type.qualified
+        )
+        if target_type_entry is not None:
+            rev_ev = effective_revision_evidence(target_type_entry.claim_type)
+            carry = target_claim.claim.backing == parent_claim.backing
+            polarity_changed = claim_polarity(target_claim.claim.statement) != claim_polarity(
+                parent_claim.statement
+            )
+            flipping = polarity_changed and not carry
+            statement_changed = target_claim.claim.statement != _statement_with_claim_type_digest(
+                parent_claim.statement, target_claim.claim.statement.claim_type_digest
+            )
+            claim_replacing = bool(
+                (rev_ev == "replace" or flipping) and not carry and statement_changed
+            )
 
     def _surviving_citations() -> tuple[tuple[ClaimCitation, ...], tuple[ClaimCitation, ...]]:
         assert target_claim is not None
         current_by_id: dict[str, ClaimCitation] = {
             cit.citation_id: cit for cit in target_claim.claim.backing.citations
         }
+        prior_source = parent_claim if parent_claim is not None else target_claim.claim
         prior_by_id: dict[str, ClaimCitation] = {
-            cit.citation_id: cit for cit in target_claim.claim.backing.citations
+            cit.citation_id: cit for cit in prior_source.backing.citations
         }
         base_att_paths = (
             context.claim_evidence_paths_provider(
                 context.accepted_coordinate(),
                 attachment.claim.qualified,
-                attachment.claim_artifact_digest,
             )
             if context.claim_evidence_paths_provider is not None
             else tuple(p for p in context.current_tree if p.startswith("claim-evidence/"))
@@ -4195,21 +4292,13 @@ def _claim_evidence_member(context: _MemberContext) -> _MemberVerdict:
             cand_raw = context.candidate_tree.get(att_path)
             if cand_raw is not None:
                 cand_att = parse_claim_evidence(cand_raw, path=att_path)
-                if (
-                    cand_att.lifecycle.state == "live"
-                    and cand_att.claim == attachment.claim
-                    and cand_att.claim_artifact_digest == attachment.claim_artifact_digest
-                ):
+                if cand_att.lifecycle.state == "live" and cand_att.claim == attachment.claim:
                     for cit in cand_att.backing.citations:
                         current_by_id.setdefault(cit.citation_id, cit)
             prev_raw = context.current_tree.get(att_path)
             if prev_raw is not None:
                 prev_att = parse_claim_evidence(prev_raw, path=att_path)
-                if (
-                    prev_att.lifecycle.state == "live"
-                    and prev_att.claim == attachment.claim
-                    and prev_att.claim_artifact_digest == attachment.claim_artifact_digest
-                ):
+                if prev_att.lifecycle.state == "live" and prev_att.claim == attachment.claim:
                     for cit in prev_att.backing.citations:
                         prior_by_id.setdefault(cit.citation_id, cit)
         return (
@@ -4248,6 +4337,7 @@ def _claim_evidence_member(context: _MemberContext) -> _MemberVerdict:
             if predecessor is not None and attachment.lifecycle.state == "retired"
             else None
         ),
+        claim_replacing=claim_replacing,
     )
     if law.verdict == "refused":
         return _MemberVerdict(diagnostics=tuple(law.diagnostics))

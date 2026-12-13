@@ -2530,6 +2530,11 @@ def evaluate_claim_law(
     claim_rebind: bool = False,
     claim_rebind_held: bool = False,
     prior_held_citation: Callable[[str], bool] | None = None,
+    unretired_live_attachments: Callable[[], tuple[str, ...]] | None = None,
+    effective_rebind_citations: Callable[
+        [], tuple[tuple[ClaimCitation, ...], tuple[ClaimCitation, ...]]
+    ]
+    | None = None,
     erasure_records: Callable[[tuple[str, ...]], Mapping[str, RecordedCaptureErasure]]
     | None = None,
     erasure_contract: Callable[[RecordedCaptureErasure], AcceptedCaptureContract | None]
@@ -2649,6 +2654,15 @@ def evaluate_claim_law(
             predecessor.claim.statement, claim.statement.claim_type_digest
         )
     )
+    if replacing and unretired_live_attachments is not None:
+        unretired = unretired_live_attachments()
+        if unretired:
+            return _diagnostic(
+                "cruxible.claim.unretired_evidence_attachments",
+                "A replacing Claim revision must retire all prior live "
+                f"ClaimEvidenceAttachments: {', '.join(unretired)}.",
+                path=path,
+            )
     # A re-bind: the same statement, some inherited citations replaced (rev 10).
     rebound_captures: frozenset[str] = frozenset()
     rebinding = False
@@ -2669,10 +2683,17 @@ def evaluate_claim_law(
             if item.citation_id not in current_ids
         ]
         if dropped:
-            if not _rebind_replaces(
-                dropped,
-                claim.backing.citations,
-                predecessor.claim.backing.citations,
+            eff_current, eff_previous = (
+                effective_rebind_citations()
+                if effective_rebind_citations is not None
+                else (claim.backing.citations, predecessor.claim.backing.citations)
+            )
+            eff_current_ids = {item.citation_id for item in eff_current}
+            truly_dropped = [item for item in dropped if item.citation_id not in eff_current_ids]
+            if truly_dropped and not _rebind_replaces(
+                truly_dropped,
+                eff_current,
+                eff_previous,
                 store=capture_store,
                 capture_contracts=capture_contracts,
                 historical_capture_contract=historical_capture_contract,
@@ -2683,9 +2704,9 @@ def evaluate_claim_law(
                 return _diagnostic(
                     "cruxible.claim.rebind_unmatched",
                     _describe_rebind_mismatch(
-                        dropped,
-                        claim.backing.citations,
-                        predecessor.claim.backing.citations,
+                        truly_dropped,
+                        eff_current,
+                        eff_previous,
                         store=capture_store,
                         capture_contracts=capture_contracts,
                         historical_capture_contract=historical_capture_contract,

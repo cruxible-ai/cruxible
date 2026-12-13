@@ -381,6 +381,7 @@ def evaluate_claim_evidence_law(
     erasure_contract: Any = None,
     surviving_citations: Callable[[], tuple[tuple[ClaimCitation, ...], tuple[ClaimCitation, ...]]]
     | None = None,
+    claim_replacing: bool = False,
 ) -> ClaimEvidenceLawResult:
     """Judge one ClaimEvidenceAttachment under ``cruxible.claim-evidence.v1``."""
 
@@ -460,19 +461,25 @@ def evaluate_claim_evidence_law(
                 "Retiring a ClaimEvidenceAttachment may change only its lifecycle state.",
                 path=path,
             )
-        if (
-            surviving_citations is not None
-            and target_claim.claim.lifecycle.state == "live"
-            and target_claim.artifact_digest == attachment.claim_artifact_digest
-        ):
+        if target_claim.claim.lifecycle.state != "live":
+            return _diagnostic(
+                "cruxible.claim_evidence.claim_not_live",
+                "Cannot retire a ClaimEvidenceAttachment on a retired Claim.",
+                path=path,
+            )
+        if not claim_replacing and surviving_citations is not None:
             from cruxible_client.contracts.claims import (
                 _describe_rebind_mismatch,
                 _rebind_replaces,
             )
 
             current_citations, previous_citations = surviving_citations()
-            if not _rebind_replaces(
-                attachment.backing.citations,
+            current_ids = {cit.citation_id for cit in current_citations}
+            dropped = tuple(
+                cit for cit in attachment.backing.citations if cit.citation_id not in current_ids
+            )
+            if dropped and not _rebind_replaces(
+                dropped,
                 current_citations,
                 previous_citations,
                 store=capture_store,
@@ -484,7 +491,7 @@ def evaluate_claim_evidence_law(
                 return _diagnostic(
                     "cruxible.claim.rebind_unmatched",
                     _describe_rebind_mismatch(
-                        attachment.backing.citations,
+                        dropped,
                         current_citations,
                         previous_citations,
                         store=capture_store,
