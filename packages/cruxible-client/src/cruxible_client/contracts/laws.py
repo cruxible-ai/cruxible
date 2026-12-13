@@ -21,7 +21,6 @@ CLAIM_LAW_IDENTIFIER = "playbill.claim.v4"
 CAPTURE_CONTRACT_LAW_IDENTIFIER = "playbill.capture-contract.v1"
 PROVIDER_LAW_IDENTIFIER = "playbill.provider.v1"
 PROVIDER_LAW_V2_IDENTIFIER = "playbill.provider.v2"
-PROCEDURE_MANDATE_LAW_IDENTIFIER = "playbill.procedure-mandate.v1"
 EXHAUST_PROMOTION_LAW_IDENTIFIER = "playbill.exhaust-promotion.v1"
 PRINCIPAL_LIFECYCLE_LAW_IDENTIFIER = "playbill.principal-lifecycle.v1"
 SUBJECT_LAW_IDENTIFIER = "playbill.subject.v1"
@@ -191,11 +190,6 @@ PROVIDER_LAW_V2 = _artifact_law_coordinate(
     "playbill-provider-v2",
     semantic_revision=1,
 )
-PROCEDURE_MANDATE_LAW = _artifact_law_coordinate(
-    PROCEDURE_MANDATE_LAW_IDENTIFIER,
-    "playbill-procedure-mandate-v1",
-    semantic_revision=1,
-)
 EXHAUST_PROMOTION_LAW = _artifact_law_coordinate(
     EXHAUST_PROMOTION_LAW_IDENTIFIER,
     "playbill-exhaust-promotion-v1",
@@ -343,21 +337,6 @@ PROVIDER_V2_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
     artifact_kind="provider",
     artifact_tag="playbill-provider-v2",
 )
-PROCEDURE_MANDATE_V2_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
-    coordinate=_artifact_law_coordinate(
-        "playbill.procedure-mandate.v2", "playbill-procedure-mandate-v2", semantic_revision=1
-    ),
-    artifact_kind="procedure-mandate",
-    artifact_tag="playbill-procedure-mandate-v2",
-)
-#: A Mandate pins one exact Line (ruling C3).
-PROCEDURE_MANDATE_V3_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
-    coordinate=_artifact_law_coordinate(
-        "cruxible.procedure-mandate.v3", "cruxible-procedure-mandate-v3", semantic_revision=1
-    ),
-    artifact_kind="procedure-mandate",
-    artifact_tag="cruxible-procedure-mandate-v3",
-)
 #: A Mandate grants authority within the Procedure's hard caps; the Line owns
 #: the operating budget, so no Mandate carries a resource ceiling (B4-0).
 PROCEDURE_MANDATE_V4_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
@@ -366,11 +345,6 @@ PROCEDURE_MANDATE_V4_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
     ),
     artifact_kind="procedure-mandate",
     artifact_tag="cruxible-procedure-mandate-v4",
-)
-PROCEDURE_MANDATE_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
-    coordinate=PROCEDURE_MANDATE_LAW,
-    artifact_kind="procedure-mandate",
-    artifact_tag="playbill-procedure-mandate-v1",
 )
 EXHAUST_PROMOTION_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
     coordinate=EXHAUST_PROMOTION_LAW,
@@ -418,15 +392,6 @@ SOURCE_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
 )
 
 
-# A Line with no embedded trigger. Retiring it, or changing the event it
-# accepts, cannot strand live Triggers aimed at it: they move in the same set.
-LINE_V6_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
-    coordinate=_artifact_law_coordinate(
-        "playbill.line.v6", "playbill-line-v6", semantic_revision=1
-    ),
-    artifact_kind="line",
-    artifact_tag="playbill-line-v6",
-)
 # A SubjectKind declares how Subjects of one kind are identified: by key parts
 # (each a key ClaimType -- live, literal, one-valued, about that kind only --
 # and a pinned identity normalizer from the fixed core set) or by minted ids.
@@ -583,15 +548,11 @@ ACCEPTANCE_LAWS = AcceptanceLawRegistry(
         DOCUMENT_ACCEPTANCE_LAW,
         EXHAUST_PROMOTION_ACCEPTANCE_LAW,
         PRINCIPAL_LIFECYCLE_ACCEPTANCE_LAW,
-        LINE_V6_ACCEPTANCE_LAW,
         SUBJECT_KIND_ACCEPTANCE_LAW,
         CONTRACT_ACCEPTANCE_LAW,
         CAPABILITY_ACCEPTANCE_LAW,
         PROVIDER_ACCEPTANCE_LAW,
         PROVIDER_V2_ACCEPTANCE_LAW,
-        PROCEDURE_MANDATE_ACCEPTANCE_LAW,
-        PROCEDURE_MANDATE_V2_ACCEPTANCE_LAW,
-        PROCEDURE_MANDATE_V3_ACCEPTANCE_LAW,
         PROCEDURE_MANDATE_V4_ACCEPTANCE_LAW,
         SUBJECT_ACCEPTANCE_LAW,
         COMPILER_UPGRADE_ACCEPTANCE_LAW,

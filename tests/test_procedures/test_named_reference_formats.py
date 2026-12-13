@@ -231,7 +231,6 @@ def test_named_signing_and_package_providers_retain_capture_declarations():
 @pytest.mark.parametrize(
     "path,old,new",
     [
-        ("lines/check.json", "playbill-line-v6", "cruxible-line-v8"),
         (
             "capture-contracts/check.json",
             "cruxible-capture-contract-v2",
@@ -369,7 +368,10 @@ def test_new_provider_identity_admits_v3_refuses_v2_and_replays_v1(tmp_path):
 
 @pytest.mark.parametrize(
     "path,old,new",
-    [("procedures/check.json", "playbill-procedure-v2", "cruxible-procedure-v4")],
+    [
+        ("procedures/check.json", "playbill-procedure-v2", "cruxible-procedure-v4"),
+        ("lines/check.json", "playbill-line-v6", "cruxible-line-v8"),
+    ],
 )
 def test_a_collapsed_kind_has_one_format_and_no_other_law(path, old, new):
     from types import SimpleNamespace

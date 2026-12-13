@@ -16,7 +16,7 @@ import pytest
 import cruxible_client.contracts.captures as capture_contracts
 import cruxible_core.compiler.compiler as compiler_module
 from cruxible_client.contracts.canonical import AcceptanceLawDigest, canonical_digest, typed_digest
-from cruxible_client.contracts.errors import ReseedRequired
+from cruxible_client.contracts.errors import ProposalIntegrityError, ReseedRequired
 from cruxible_client.contracts.laws import (
     ACCEPTANCE_LAWS,
     APPROVAL_POLICY_ACCEPTANCE_LAW,
@@ -31,15 +31,11 @@ from cruxible_client.contracts.laws import (
     DOCUMENT_ACCEPTANCE_LAW,
     EXHAUST_PROMOTION_ACCEPTANCE_LAW,
     LIGHT_CAPTURE_CONTRACT_LAW,
-    LINE_V6_ACCEPTANCE_LAW,
     LINE_V9_ACCEPTANCE_LAW,
     NAMED_PROVIDER_IDENTITY_LAW,
     NAMED_REFERENCE_LAWS,
     NOTE_ACCEPTANCE_LAW,
     PRINCIPAL_LIFECYCLE_ACCEPTANCE_LAW,
-    PROCEDURE_MANDATE_ACCEPTANCE_LAW,
-    PROCEDURE_MANDATE_V2_ACCEPTANCE_LAW,
-    PROCEDURE_MANDATE_V3_ACCEPTANCE_LAW,
     PROCEDURE_MANDATE_V4_ACCEPTANCE_LAW,
     PROCEDURE_RUNTIME_POLICY_ACCEPTANCE_LAW,
     PROVIDER_ACCEPTANCE_LAW,
@@ -75,13 +71,6 @@ LAW_COORDINATES: tuple[
         "cruxible-provider-v4",
         1,
         "sha256:526170687d3add19411e11fc7d9cc7e74c7a6305e1ad564a8ba8b5c5c30de05f",
-    ),
-    (
-        LINE_V6_ACCEPTANCE_LAW,
-        "playbill.line.v6",
-        "playbill-line-v6",
-        1,
-        "sha256:4e145cfe2c8250d7851d9383137686cc6591d2b5219cd12b18e271db555b3b97",
     ),
     (
         SUBJECT_KIND_ACCEPTANCE_LAW,
@@ -210,20 +199,6 @@ LAW_COORDINATES: tuple[
         "sha256:70cabd3f8e60587e32339678a041f906a0059f443451c6afb3478556f5ae0640",
     ),
     (
-        PROCEDURE_MANDATE_V2_ACCEPTANCE_LAW,
-        "playbill.procedure-mandate.v2",
-        "playbill-procedure-mandate-v2",
-        1,
-        "sha256:5caa3dded0dc3c3c2c02eac605f95f8eb18ddd2a34b5701d18f9c20e10fc6124",
-    ),
-    (
-        PROCEDURE_MANDATE_ACCEPTANCE_LAW,
-        "playbill.procedure-mandate.v1",
-        "playbill-procedure-mandate-v1",
-        1,
-        "sha256:dc874c06567d0405554a80cbc12f2f586765b9c6fcbe03a60634b72a06312ae9",
-    ),
-    (
         EXHAUST_PROMOTION_ACCEPTANCE_LAW,
         "playbill.exhaust-promotion.v1",
         "playbill-exhaust-promotion-v1",
@@ -293,13 +268,6 @@ LAW_COORDINATES += (
         "cruxible-provider-v6",
         1,
         "sha256:949d9d7219df87ef73187c23a5db31bb346c808b1f60e77680fcde6b3f38ddac",
-    ),
-    (
-        PROCEDURE_MANDATE_V3_ACCEPTANCE_LAW,
-        "cruxible.procedure-mandate.v3",
-        "cruxible-procedure-mandate-v3",
-        1,
-        "sha256:dc26f33bab27da535fe802668a957e8218c5ce5c39347cee07992965255b0522",
     ),
     (
         PROCEDURE_MANDATE_V4_ACCEPTANCE_LAW,
@@ -376,6 +344,14 @@ def test_playbill_acceptance_law_coordinates_are_exact() -> None:
     assert len(seen_coordinates) == len(seen_tags) == len(LAW_COORDINATES)
     assert set(ACCEPTANCE_LAWS._by_coordinate) == seen_coordinates
     assert set(ACCEPTANCE_LAWS._current_by_tag) == seen_tags
+    for pruned_tag in (
+        "playbill-line-v6",
+        "playbill-procedure-mandate-v1",
+        "playbill-procedure-mandate-v2",
+        "cruxible-procedure-mandate-v3",
+    ):
+        with pytest.raises(ProposalIntegrityError, match="no acceptance law"):
+            ACCEPTANCE_LAWS.resolve_member(artifact_tag=pruned_tag)
     # Superseded coordinates retained for exact replay of their receipts only.
     assert set(ACCEPTANCE_LAWS._historical) == {
         (
