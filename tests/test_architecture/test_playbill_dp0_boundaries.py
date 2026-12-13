@@ -414,6 +414,7 @@ def test_public_registration_catalogs_are_playbill_only() -> None:
         "read_claim_batch",
         "get_claim_backings",
         "query",
+        "sql",
         "procedure_readiness",
         "run_procedure",
         "get_procedure_run",

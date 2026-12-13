@@ -6596,6 +6596,43 @@ class Cruxible:
             ),
         )
 
+    def sql(
+        self,
+        query: str,
+        params: Sequence[api.SqlParam] = (),
+        *,
+        limit: int = api.SQL_DEFAULT_LIMIT,
+        at: AcceptedCoordinate | GetCoordinate | str | None = None,
+        timeout_ms: int = api.SQL_DEFAULT_TIMEOUT_MS,
+    ) -> api.SqlReadResponse:
+        """Run one bounded, CTE-safe read-only SQL ``SELECT`` over logical projection views.
+
+        Exposed views: ``claims``, ``subjects``, ``claim_types``, ``subject_kinds``,
+        ``pins``, ``sources``, ``capture_contracts``, ``citations`` (restricted
+        locators redacted unless caller holds ``cruxible_body_read_restricted``),
+        and per-kind views ``v_<kind>`` (and non-colliding ``<kind_with_underscores>``).
+        """
+        at_ref = at.git_oid if isinstance(at, GetCoordinate) else at
+        expected = None if isinstance(at_ref, str) else self._read_at(at_ref)
+        prepared_at: AcceptedCoordinate | str | None = (
+            at_ref
+            if isinstance(at_ref, str)
+            else None
+            if expected is None
+            else AcceptedCoordinate.model_validate(expected.model_dump(mode="json"))
+        )
+        request = api.SqlReadRequest(
+            sql=query,
+            params=tuple(params),
+            limit=limit,
+            at=prepared_at,
+            timeout_ms=timeout_ms,
+        )
+        result = self._client.sql(self._instance_id, request=request)
+        coordinate = AcceptedCoordinate.model_validate(result.coordinate.model_dump(mode="json"))
+        self._observe_read(coordinate, expected=expected)
+        return result
+
     def query(
         self,
         kind: str | None = None,

@@ -1190,6 +1190,7 @@ class DirectLedgerReadScope:
     target_subject_kinds: frozenset[str] = field(default_factory=frozenset)
     include_citations: bool = True
     include_backlinks: bool = True
+    query_only: bool = True
     label: str = "general_direct_ledger_read"
 
 
@@ -1221,6 +1222,23 @@ _ALL_SEMANTIC_PREFIXES: tuple[str, ...] = (
     "mandates",
     "promotions",
 )
+
+
+def scope_for_sql() -> DirectLedgerReadScope:
+    """Compute the bounded direct-ledger scope for read-only ``cx.sql`` queries.
+
+    ``query_only=False`` allows ``execute_bounded_sql`` to create per-query
+    nonce ``TEMP VIEW``s immediately before installing its read-only SQLite
+    authorizer on the throwaway in-memory connection.
+    """
+
+    return DirectLedgerReadScope(
+        tree_prefixes=_ALL_SEMANTIC_PREFIXES,
+        include_citations=True,
+        include_backlinks=False,
+        query_only=False,
+        label="sql_direct_ledger",
+    )
 
 
 def scope_for_query(request: Any) -> DirectLedgerReadScope:
@@ -1641,7 +1659,8 @@ def _build_scoped_in_memory_handle(
             (len(sources), sum(len(raw) for raw in sources.values())),
         )
         conn.commit()
-        conn.execute("PRAGMA query_only = ON")
+        if scope.query_only:
+            conn.execute("PRAGMA query_only = ON")
     except BaseException:
         conn.close()
         raise
@@ -1812,6 +1831,7 @@ __all__ = [
     "scope_for_claim_reads",
     "scope_for_get",
     "scope_for_query",
+    "scope_for_sql",
     "try_narrow_direct_ledger_get",
     "verify_direct_ledger_coordinate",
 ]

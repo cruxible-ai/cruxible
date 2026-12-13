@@ -922,6 +922,36 @@ if TYPE_CHECKING:
     from cruxible_client.contracts.runtime_credentials import (
         RuntimeCredentialPermissionMode as RuntimeCredentialPermissionMode,
     )
+    from cruxible_client.contracts.sql_read import (
+        SQL_DEFAULT_LIMIT as SQL_DEFAULT_LIMIT,
+    )
+    from cruxible_client.contracts.sql_read import (
+        SQL_DEFAULT_TIMEOUT_MS as SQL_DEFAULT_TIMEOUT_MS,
+    )
+    from cruxible_client.contracts.sql_read import (
+        SQL_MAX_LIMIT as SQL_MAX_LIMIT,
+    )
+    from cruxible_client.contracts.sql_read import (
+        SQL_MAX_PARAMS as SQL_MAX_PARAMS,
+    )
+    from cruxible_client.contracts.sql_read import (
+        SQL_MAX_QUERY_CHARS as SQL_MAX_QUERY_CHARS,
+    )
+    from cruxible_client.contracts.sql_read import (
+        SQL_MAX_RESPONSE_BYTES as SQL_MAX_RESPONSE_BYTES,
+    )
+    from cruxible_client.contracts.sql_read import (
+        SQL_MAX_TIMEOUT_MS as SQL_MAX_TIMEOUT_MS,
+    )
+    from cruxible_client.contracts.sql_read import (
+        SqlParam as SqlParam,
+    )
+    from cruxible_client.contracts.sql_read import (
+        SqlReadRequest as SqlReadRequest,
+    )
+    from cruxible_client.contracts.sql_read import (
+        SqlReadResponse as SqlReadResponse,
+    )
     from cruxible_client.contracts.triggers import (
         CadenceSchedule as CadenceSchedule,
     )
@@ -1463,7 +1493,17 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "SinceRequest": ("cruxible_client.contracts._root", "SinceRequest"),
     "SinceResult": ("cruxible_client.contracts._root", "SinceResult"),
     "SinceRow": ("cruxible_client.contracts._root", "SinceRow"),
+    "SQL_DEFAULT_LIMIT": ("cruxible_client.contracts.sql_read", "SQL_DEFAULT_LIMIT"),
+    "SQL_DEFAULT_TIMEOUT_MS": ("cruxible_client.contracts.sql_read", "SQL_DEFAULT_TIMEOUT_MS"),
+    "SQL_MAX_LIMIT": ("cruxible_client.contracts.sql_read", "SQL_MAX_LIMIT"),
+    "SQL_MAX_PARAMS": ("cruxible_client.contracts.sql_read", "SQL_MAX_PARAMS"),
+    "SQL_MAX_QUERY_CHARS": ("cruxible_client.contracts.sql_read", "SQL_MAX_QUERY_CHARS"),
+    "SQL_MAX_RESPONSE_BYTES": ("cruxible_client.contracts.sql_read", "SQL_MAX_RESPONSE_BYTES"),
+    "SQL_MAX_TIMEOUT_MS": ("cruxible_client.contracts.sql_read", "SQL_MAX_TIMEOUT_MS"),
     "SourceReadReceipt": ("cruxible_client.contracts.workspace_file", "SourceReadReceipt"),
+    "SqlParam": ("cruxible_client.contracts.sql_read", "SqlParam"),
+    "SqlReadRequest": ("cruxible_client.contracts.sql_read", "SqlReadRequest"),
+    "SqlReadResponse": ("cruxible_client.contracts.sql_read", "SqlReadResponse"),
     "StateCoordinate": ("cruxible_client.contracts.change_control", "StateCoordinate"),
     "StoppedAutomationV1": (
         "cruxible_client.contracts.provider_installation",
@@ -1826,7 +1866,17 @@ __all__ = [
     "SinceRequest",
     "SinceResult",
     "SinceRow",
+    "SQL_DEFAULT_LIMIT",
+    "SQL_DEFAULT_TIMEOUT_MS",
+    "SQL_MAX_LIMIT",
+    "SQL_MAX_PARAMS",
+    "SQL_MAX_QUERY_CHARS",
+    "SQL_MAX_RESPONSE_BYTES",
+    "SQL_MAX_TIMEOUT_MS",
     "SourceReadReceipt",
+    "SqlParam",
+    "SqlReadRequest",
+    "SqlReadResponse",
     "StateCoordinate",
     "StoppedAutomationV1",
     "TerminalSettlementEvidence",

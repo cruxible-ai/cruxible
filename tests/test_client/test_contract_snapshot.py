@@ -343,6 +343,8 @@ def test_contract_catalog_contains_only_host_credentials_and_playbill() -> None:
         "ServerRestartResult",
         "ServerStopResult",
         "SourceReadReceipt",
+        "SqlReadRequest",
+        "SqlReadResponse",
         "TerminalSettlementEvidence",
         "WorkspaceFileSourceRequest",
         "WorkspaceFileSourceRequestV2",

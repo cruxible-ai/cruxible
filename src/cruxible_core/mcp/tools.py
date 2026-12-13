@@ -1847,6 +1847,43 @@ def register_tools(
         )
 
     @_tool
+    def cruxible_sql(
+        instance_id: InstanceId = None,
+        *,
+        sql: Annotated[
+            str,
+            Field(
+                min_length=1,
+                max_length=contracts.SQL_MAX_QUERY_CHARS,
+                description="Single read-only SELECT (or WITH ... SELECT) over logical views.",
+            ),
+        ],
+        params: Annotated[
+            list[str | int | float | bool | None] | None,
+            Field(
+                max_length=contracts.SQL_MAX_PARAMS,
+                description="Positional scalar parameters bound to '?' placeholders.",
+            ),
+        ] = None,
+        limit: Annotated[
+            int, Field(ge=1, le=contracts.SQL_MAX_LIMIT)
+        ] = contracts.SQL_DEFAULT_LIMIT,
+        at: ReadAt = None,
+        timeout_ms: Annotated[
+            int, Field(ge=50, le=contracts.SQL_MAX_TIMEOUT_MS)
+        ] = contracts.SQL_DEFAULT_TIMEOUT_MS,
+    ) -> contracts.SqlReadResponse:
+        """Run one bounded, CTE-safe read-only SQL query over accepted logical views."""
+        return handlers.handle_playbill_sql(
+            require_instance_id(instance_id),
+            sql=sql,
+            params=params,
+            limit=limit,
+            at=_read_at(at),
+            timeout_ms=timeout_ms,
+        )
+
+    @_tool
     def cruxible_procedure_run(
         instance_id: InstanceId = None,
         *,

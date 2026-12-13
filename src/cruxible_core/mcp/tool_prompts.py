@@ -269,6 +269,13 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "(traversals, disjunctions, projections) without accepting a QueryDefinition. "
         "Same rows, flags and paging as cruxible_query."
     ),
+    "cruxible_sql": (
+        "Run one bounded, CTE-safe read-only SQL SELECT (or WITH ... SELECT) over accepted "
+        "logical views: claims, subjects, claim_types, subject_kinds, pins, sources, "
+        "capture_contracts, citations (restricted locators redacted unless caller holds "
+        "governed_write+), and per-kind views v_<kind>. Pass positional scalar params, "
+        "limit (default 200, max 2000), optional at coordinate/generation, and timeout_ms."
+    ),
     "cruxible_procedure_run": (
         "Use when you need to execute an accepted Procedure with durable outcomes."
     ),

@@ -2,8 +2,8 @@
   "format": "playbill-served-surface-v1",
   "succession": {
     "ratified_by": "maintainer",
-    "register_entry": "2026-12-12:core-071-signature-agility-webauthn-and-daemon-key",
-    "surface_digest": "sha256:c411e1df3c2d7abc5ec2fff29642d085a834773931977bc4d213e0d385016da7"
+    "register_entry": "2026-12-12:core-080-w3b-reads-merkle-v2-and-cx-sql",
+    "surface_digest": "sha256:5d143f40767109ef9043b2ef92fa3f4d6f6186b57bf15f1295951e1fdb79c28c"
   },
   "surface": {
     "cli_leaves": [
@@ -1055,6 +1055,7 @@
       "playbill_set",
       "playbill_settle_prediction",
       "playbill_since",
+      "playbill_sql",
       "playbill_store_body",
       "playbill_submit_approval",
       "playbill_whoami",
@@ -1460,7 +1461,7 @@
         "request_model": "cruxible_client.contracts.get_reads.GetRequest",
         "request_schema_digest": "sha256:b8c89c0da406bf98bf221b29ef64a16ea8192786d34e9cb2206ec12ce07113b0",
         "response_model": "cruxible_client.contracts.get_reads.GetResult",
-        "response_schema_digest": "sha256:149e3a2dcae5c01421c09009c929a81525aad486c7ce1f5dec8f3775f7d16ee5"
+        "response_schema_digest": "sha256:893926190474c748200883e57db1b221ba142a3eb5ffd918ca96842bd7fc2cf9"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.get_batch",
@@ -1472,7 +1473,7 @@
         "request_model": "cruxible_client.contracts.get_reads.GetBatchRequest",
         "request_schema_digest": "sha256:c268816290cbc8abc1a5f525e59a883707984afeb2ab9f3507b2b2864a6e9bba",
         "response_model": "cruxible_client.contracts.get_reads.GetBatchResult",
-        "response_schema_digest": "sha256:ee91f0e5ab745a1372464a6be7075c211f3d9c0ed89fd01116e07a218199732d"
+        "response_schema_digest": "sha256:2b0fb037795720ad646461facf528f162f3486593c13dab2b887f20f9eb3065a"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.head",
@@ -2171,6 +2172,18 @@
         "response_schema_digest": "sha256:28795931f8093f88ec8e01b381ff997bb5e3786e684c40c6637568b9791fde30"
       },
       {
+        "delegate": "cruxible_core.server.routes.playbill.sql_playbill",
+        "facade_operations": [
+          "playbill_sql"
+        ],
+        "method": "POST",
+        "path": "/api/v1/{instance_id}/sql",
+        "request_model": "cruxible_client.contracts.sql_read.SqlReadRequest",
+        "request_schema_digest": "sha256:57834d4417635337d5c6d85ef8e93e527997ff04896119924ba439dd1ce14499",
+        "response_model": "cruxible_client.contracts.sql_read.SqlReadResponse",
+        "response_schema_digest": "sha256:c73ad2877a3ae966a100603e6df77b5211795cb9fa93675e874b747a77aa96c7"
+      },
+      {
         "delegate": "cruxible_core.server.routes.playbill.capture_upload_open",
         "facade_operations": [
           "playbill_capture_upload_open"
@@ -2600,7 +2613,7 @@
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_get",
         "input_schema_digest": "sha256:e10569a4d399e35f8f8db9d090888ecb9715558651a68ae88e5c6f1be5d8ed92",
         "name": "cruxible_get",
-        "output_schema_digest": "sha256:383a0b5ad860c71f902f55f65844b59f5a77d94d9416d7d9f6e87f7fd1f6fbd5",
+        "output_schema_digest": "sha256:94adf55d474c2db529656e77afa01926835bf7a4e3a782ffe6cee90508289686",
         "permission": "READ_ONLY"
       },
       {
@@ -3102,6 +3115,16 @@
         "input_schema_digest": "sha256:e74c9e92ad93e65c255386708d4081c4cd55bf3b08bf1c54356e9affa34066be",
         "name": "cruxible_since",
         "output_schema_digest": "sha256:2e8e66a877cde08289ea29223bd37a9463e5c6ac27eb294b8b27a9ef2b669aa2",
+        "permission": "READ_ONLY"
+      },
+      {
+        "client_operations": [
+          "sql"
+        ],
+        "delegate": "cruxible_core.mcp.handlers.handle_playbill_sql",
+        "input_schema_digest": "sha256:2dc5ebe2097d016aab813a2390f89a747e0b22d536da5ff9a80221ef94969b77",
+        "name": "cruxible_sql",
+        "output_schema_digest": "sha256:bd6401d7ffe45b2c061311d02f3a6ae832b33eaf4f72f0146626158104493fd8",
         "permission": "READ_ONLY"
       },
       {
