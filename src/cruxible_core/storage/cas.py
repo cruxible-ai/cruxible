@@ -1029,10 +1029,13 @@ class DryRunBodyStore:
         held = self._held.get(digest)
         if held is not None:
             return (0, 0, len(held), 0, 0)
+        real = self._base.file_identity(digest)
+        if real is not None:
+            return real
         virtual = self._virtual_sizes.get(digest)
         if virtual is not None:
             return (0, 0, virtual, 0, 0)
-        return self._base.file_identity(digest)
+        return None
 
     def verify(self, digest: str) -> bool:
         from cruxible_core.storage.read_positions import PositionedBodies

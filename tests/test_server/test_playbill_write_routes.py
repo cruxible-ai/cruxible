@@ -356,3 +356,212 @@ def test_a_client_ceiling_is_authority_not_wording(
     assert read_only.status_code == 403, read_only.text
     assert malformed.status_code == 401
     assert client.get(f"{base}/whoami").json()["credential_permission_mode"] == "admin"
+
+
+def test_claim_definitions_preserve_read_at_optimistic_concurrency(
+    playbill_http: tuple[TestClient, str, Path],
+) -> None:
+    """W2A R1 #1: ClaimInput and ClaimRetirementInput definitions pin references to `at`."""
+
+    client, instance_id, _key = playbill_http
+    _seed(client, instance_id)
+    base = f"/api/v1/{instance_id}"
+
+    # Writer 1 creates the Claim at coordinate A.
+    first = client.post(
+        f"{base}/write",
+        json=_set_body(WI1, "status", "ready", because="Initial state."),
+    )
+    assert first.status_code == 200 and first.json()["status"] == "accepted", first.text
+    short_claim = first.json()["changes"][0]["claim"]
+    claim_proof = client.post(f"{base}/get", json={"ref": short_claim, "detail": "proof"}).json()
+    claim_id = str(claim_proof["proof"]["envelope"]["identity"]).removeprefix("Claim:")
+    coord_a = first.json()["coordinate"]["git_oid"]
+
+    # Writer 2 revises the same Claim, moving head to coordinate B.
+    second = client.post(
+        f"{base}/write",
+        json=_set_body(WI1, "status", "done", because="Concurrent writer update."),
+    )
+    assert second.status_code == 200 and second.json()["status"] == "accepted", second.text
+    coord_b = second.json()["coordinate"]["git_oid"]
+    assert coord_b != coord_a
+
+    # ClaimInput revising `claim_id` pinned to stale coordinate A refuses on both preview & submit.
+    revise_defn = {
+        "kind": "claim",
+        "subject": WI1,
+        "predicate": f"{KIND}.status",
+        "object": {"kind": "literal", "value": "ready"},
+        "role": "observation",
+        "rationale": "Revise based on coordinate A.",
+        "source": {"kind": "self_source", "body": "Revise based on coordinate A."},
+        "revises": claim_id,
+    }
+    for dry_run, expected_status in ((True, "would_refuse"), (False, "refused")):
+        res = client.post(
+            f"{base}/write",
+            json={
+                "because": "Stale ClaimInput revision.",
+                "at": coord_a,
+                "dry_run": dry_run,
+                "definitions": [revise_defn],
+            },
+        )
+        assert res.status_code == 200, res.text
+        payload = res.json()
+        assert payload["status"] == expected_status, payload
+        assert payload["refusal"]["code"] == "cruxible.authoring.reference_stale", payload
+        assert any(
+            d["code"] == "cruxible.authoring.reference_stale"
+            for d in payload["frontier"]["diagnostics"]
+        )
+
+    # ClaimRetirementInput retiring `claim_id` pinned to stale coordinate A also refuses.
+    retire_defn = {
+        "kind": "claim_retirement",
+        "retires": claim_id,
+        "reason": "superseded",
+    }
+    for dry_run, expected_status in ((True, "would_refuse"), (False, "refused")):
+        res = client.post(
+            f"{base}/write",
+            json={
+                "because": "Stale ClaimRetirementInput.",
+                "at": coord_a,
+                "dry_run": dry_run,
+                "definitions": [retire_defn],
+            },
+        )
+        assert res.status_code == 200, res.text
+        payload = res.json()
+        assert payload["status"] == expected_status, payload
+        assert payload["refusal"]["code"] == "cruxible.authoring.reference_stale", payload
+        assert any(
+            d["code"] == "cruxible.authoring.reference_stale"
+            for d in payload["frontier"]["diagnostics"]
+        )
+
+    # Retrying with the fresh coordinate B succeeds.
+    fresh = client.post(
+        f"{base}/write",
+        json={
+            "because": "Fresh ClaimRetirementInput at B.",
+            "at": coord_b,
+            "definitions": [retire_defn],
+        },
+    )
+    assert fresh.status_code == 200 and fresh.json()["status"] == "accepted", fresh.text
+
+
+def test_snapshot_source_definition_dry_run_checks_actual_cas_byte_length(
+    playbill_http: tuple[TestClient, str, Path],
+) -> None:
+    """W2A R1 #2: snapshot SourceInput dry-run preserves real CAS length verification."""
+
+    client, instance_id, _key = playbill_http
+    _seed(client, instance_id)
+    base = f"/api/v1/{instance_id}"
+    instance = get_playbill_manager().get(instance_id)
+    stored = instance.body_store().store(b"abc")
+    assert stored.byte_length == 3
+
+    bad_defn = {
+        "kind": "source",
+        "source_id": "snap-bad-len",
+        "spec": {
+            "source_class": "snapshot",
+            "body_digest": stored.digest,
+            "byte_length": 99,
+        },
+    }
+    preview = client.post(
+        f"{base}/write",
+        json={
+            "because": "Preview bad snapshot length.",
+            "dry_run": True,
+            "definitions": [bad_defn],
+        },
+    )
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["status"] == "would_refuse", preview.json()
+
+    submit = client.post(
+        f"{base}/write",
+        json={"because": "Submit bad snapshot length.", "definitions": [bad_defn]},
+    )
+    assert submit.status_code == 200, submit.text
+    assert submit.json()["status"] == "refused", submit.json()
+
+    good_defn = {
+        "kind": "source",
+        "source_id": "snap-good-len",
+        "spec": {
+            "source_class": "snapshot",
+            "body_digest": stored.digest,
+            "byte_length": 3,
+        },
+    }
+    good_preview = client.post(
+        f"{base}/write",
+        json={
+            "because": "Preview matching snapshot length.",
+            "dry_run": True,
+            "definitions": [good_defn],
+        },
+    )
+    assert good_preview.status_code == 200 and good_preview.json()["status"] == "would_accept"
+    good_submit = client.post(
+        f"{base}/write",
+        json={"because": "Submit matching snapshot length.", "definitions": [good_defn]},
+    )
+    assert good_submit.status_code == 200 and good_submit.json()["status"] == "accepted"
+
+
+def test_an_identical_definition_preflights_and_submits_as_unchanged(
+    playbill_http: tuple[TestClient, str, Path],
+) -> None:
+    """W2A R1 #4 (S2): re-proposing an accepted definition answers unchanged; nothing proposed."""
+
+    from tests.support.claim_types import claim_type as build_claim_type
+
+    client, instance_id, _key = playbill_http
+    _seed(client, instance_id)
+    base = f"/api/v1/{instance_id}"
+    defn = {
+        "kind": "claim_type",
+        "claim_type": build_claim_type(f"{KIND}.idempotent_note").model_dump(mode="json"),
+    }
+
+    landed = client.post(
+        f"{base}/write",
+        json={"because": "Open the idempotent parity slot.", "definitions": [defn]},
+    )
+    assert landed.status_code == 200, landed.text
+    assert landed.json()["status"] == "accepted", landed.json()
+    head = client.get(f"{base}/whoami").json()["coordinate"]
+
+    preview = client.post(
+        f"{base}/write",
+        json={
+            "because": "Re-propose identical ClaimType (preview).",
+            "dry_run": True,
+            "definitions": [defn],
+        },
+    )
+    assert preview.status_code == 200, preview.text
+    preview_body = preview.json()
+    assert preview_body["status"] == "unchanged", preview_body
+    assert preview_body.get("proposal") is None
+
+    submitted = client.post(
+        f"{base}/write",
+        json={"because": "Re-propose identical ClaimType (submit).", "definitions": [defn]},
+    )
+    assert submitted.status_code == 200, submitted.text
+    body = submitted.json()
+    assert body["status"] == "unchanged", body
+    assert body.get("proposal") is None
+    assert body.get("base") is None
+    assert head["git_oid"].startswith(body["coordinate"]["git_oid"])
+    assert client.get(f"{base}/whoami").json()["coordinate"] == head

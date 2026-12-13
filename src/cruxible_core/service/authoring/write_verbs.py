@@ -38,6 +38,7 @@ import re
 import shlex
 from collections import ChainMap
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
@@ -6035,6 +6036,9 @@ def _lower(
     drafts: list[tuple[int | None, AuthoringChangeSetMember]] = [
         (None, def_member) for def_member in plan.definition_members
     ]
+    definition_identities = {
+        authoring_member_identity(def_member) for def_member in plan.definition_members
+    }
     drafts.extend((None, source_member) for source_member in plan.source_members)
     drafts.extend(
         (plan.creation_changes.get(creation.member_identity), creation)
@@ -6173,8 +6177,16 @@ def _lower(
                         planned_at=planned_at,
                     )
                 )
+    definition_positions = frozenset(
+        position for position, identity in enumerate(ordered) if identity in definition_identities
+    )
     base_expectations = _pinned_claims(
-        members, minted=set(claim_ids), planned_at=planned_at, slots=pins
+        members,
+        minted=set(claim_ids),
+        planned_at=planned_at,
+        slots=pins,
+        read_at=read_at,
+        definition_positions=definition_positions,
     )
     if extra_expectations:
         deduped: dict[
@@ -6224,6 +6236,8 @@ def _pinned_claims(
     minted: set[str],
     planned_at: AcceptedProjectionCoordinate,
     slots: Mapping[int, _SlotPin],
+    read_at: AcceptedProjectionCoordinate | None = None,
+    definition_positions: AbstractSet[int] = frozenset(),
 ) -> tuple[AuthoringReferenceExpectation | AuthoringSlotExpectation, ...]:
     """Pin what the plan read: each slot's live membership, and each Claim's version.
 
@@ -6232,31 +6246,39 @@ def _pinned_claims(
     membership at the head the candidate is evaluated at, and settlement
     refuses any other head, so a Claim that joined or left a slot refuses the
     write before it becomes a proposal anyone could activate. The Claim pins
-    add that each named Claim is still the version the plan read.
+    add that each named Claim is still the version the plan read (or, for
+    caller-authored Claim definitions in ``definition_positions``, the version
+    at the caller's ``read_at`` coordinate when supplied).
     """
 
     coordinate = AcceptedCoordinate.from_internal(planned_at)
-    pins: list[tuple[str, str]] = []
+    definition_coordinate = AcceptedCoordinate.from_internal(read_at or planned_at)
+    pins: list[tuple[str, str, AcceptedCoordinate]] = []
     for position, member in enumerate(members):
         prefix = f"members[{position}]"
+        pin_coord = definition_coordinate if position in definition_positions else coordinate
         if isinstance(member, ClaimRetirementMember):
-            pins.append((f"{prefix}.retires", member.retires))
+            pins.append((f"{prefix}.retires", member.retires, pin_coord))
         elif isinstance(member, ClaimAuthoringPayload):
             if member.revises is not None:
-                pins.append((f"{prefix}.revises", member.revises))
+                pins.append((f"{prefix}.revises", member.revises, pin_coord))
             for ordinal, item in enumerate(member.existing_claim_dispositions):
                 if item.claim_id not in minted:
                     pins.append(
-                        (f"{prefix}.existing_claim_dispositions[{ordinal}].claim_id", item.claim_id)
+                        (
+                            f"{prefix}.existing_claim_dispositions[{ordinal}].claim_id",
+                            item.claim_id,
+                            pin_coord,
+                        )
                     )
     expectations: list[AuthoringReferenceExpectation | AuthoringSlotExpectation] = [
         AuthoringReferenceExpectation(
             payload_path=path,
             artifact_kind="Claim",
             address=claim_id,
-            minted_coordinate=coordinate,
+            minted_coordinate=pin_coord,
         )
-        for path, claim_id in pins
+        for path, claim_id, pin_coord in pins
     ]
     expectations.extend(
         AuthoringSlotExpectation(
@@ -7743,6 +7765,29 @@ def _service_write(
         )
     kit_warnings = _definition_kit_warnings(instance, plan, status.candidate_digest)
     if status.state == "accepted":
+        if (
+            status.proposal_id is None
+            and not request.docs
+            and all(item.op in ("set", "add") for item in plan.changes)
+        ):
+            unchanged_coord = (
+                head
+                if status.accepted_generation is None
+                else instance.resolve_accepted_coordinate(
+                    git_oid=status.accepted_generation.git_oid,
+                    semantic_root=status.accepted_generation.semantic_root,
+                    generation_root=status.accepted_generation.generation_root,
+                    compiler_digest=status.accepted_generation.compiler_digest,
+                )
+            )
+            return WriteOutcome(
+                status="unchanged",
+                changes=_unchanged_at(instance, unchanged_coord, plan, changes),
+                coordinate=compact_coordinate(instance, unchanged_coord),
+                accepted_coordinate=_full(unchanged_coord) if request.full_coordinate else None,
+                lint=_definition_lint(instance, plan, lowered, unchanged_coord),
+                kit_warnings=kit_warnings,
+            )
         return _accepted(
             instance,
             plan=plan,
@@ -8497,6 +8542,7 @@ def _dry_run_snapshot_sizes(request: WriteRequest) -> dict[str, int]:
             isinstance(defn, SourceInput)
             and not defn.retire
             and isinstance(defn.spec, SnapshotSourceSpec)
+            and defn.spec.body_digest in inline_snapshot_digests
         ):
             sizes.setdefault(defn.spec.body_digest, defn.spec.byte_length)
     for change_item in request.changes:

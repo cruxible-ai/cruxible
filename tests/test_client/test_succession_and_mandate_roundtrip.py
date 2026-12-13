@@ -1114,3 +1114,112 @@ def test_pipeline_publication_retry_after_interruption_review_required(
     item_after = cx.get(SucItemV2, "i1")
     assert item_after.status == "triaged"
     assert item_after.severity == "high"
+
+
+def test_discover_succession_raises_pipeline_error_on_dependency_proof_read_failure(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """W2A R1 #3: proof read failure on a discovered Line or Mandate raises PipelineError."""
+
+    from cruxible_client.authoring.automation import (
+        _compute_succession_closure,
+        _head_coordinate,
+    )
+    from cruxible_client.contracts.authoring.inputs import ProcedureInput
+    from cruxible_client.contracts.procedures.authored import ClaimsStep, ReadStep
+    from tests.support.procedures import procedure_spec, ref
+
+    client, instance_id, _key = playbill_http
+    workspace = tmp_path / "ws"
+    cx = _make_sdk(client, instance_id, workspace)
+
+    with cx.tx(because="Seed schema for succession read failure test") as tx:
+        tx.schema(SucItemV1)
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+
+    pipe = cx.pipeline(
+        "suc.daily_q",
+        inputs=[cx.state_input("one_item", model=SucItemV1, subject="i1")],
+        outputs=SucItemV1.emit(cx, role="normative"),
+    )
+    with cx.tx(because="Stage query for slot-free procedure") as tx:
+        tx.stage(pipe)
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+
+    proc_spec = procedure_spec(
+        procedure="suc.daily",
+        input={},
+        output={},
+        steps=[
+            ReadStep(
+                read="rows",
+                query="suc.daily_q.state.one_item",
+                params={"subject_id": "i1"},
+            ),
+            ClaimsStep(
+                claims=[{"type": "suc.item.status", "value": "triaged", "role": "normative"}],
+                for_each=ref("$steps.rows.rows"),
+                subject={"kind": "suc.item", "key": {"id": "i1"}, "create": "never"},
+            ),
+        ],
+    )
+    with cx.tx(because="Author slot-free procedure, line, and mandate") as tx:
+        tx.add_definitions(
+            ProcedureInput(kind="procedure", spec=proc_spec),
+            LineInput(
+                kind="line",
+                name="suc.daily",
+                procedure_name="suc.daily",
+                max_authority="propose",
+            ),
+            ProcedureMandateInput(
+                kind="procedure_mandate",
+                name="m.daily",
+                line_name="suc.daily",
+                grants="propose",
+                namespace=("claims",),
+                expires="P30D",
+            ),
+        )
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+
+    orig_get = Cruxible._get  # noqa: SLF001
+
+    def fail_line_proof(
+        self: Cruxible, ref: str, detail: Any = None, range_: Any = None, at: Any = None
+    ) -> Any:
+        if ref == "Line:suc.daily" and detail == "proof":
+            raise TimeoutError("simulated timeout reading Line:suc.daily")
+        return orig_get(self, ref, detail, range_, at)
+
+    coord = _head_coordinate(cx)
+    monkeypatch.setattr(Cruxible, "_get", fail_line_proof)
+    with pytest.raises(PipelineError, match="Line:suc.daily"):
+        _compute_succession_closure(
+            cx,
+            name="suc.daily",
+            coordinate=coord,
+            procedure=proc_spec,
+            carry_lines=True,
+            renew_mandate=False,
+        )
+
+    def fail_mandate_proof(
+        self: Cruxible, ref: str, detail: Any = None, range_: Any = None, at: Any = None
+    ) -> Any:
+        if ref == "ProcedureMandate:m.daily" and detail == "proof":
+            raise TimeoutError("simulated timeout reading ProcedureMandate:m.daily")
+        return orig_get(self, ref, detail, range_, at)
+
+    monkeypatch.setattr(Cruxible, "_get", fail_mandate_proof)
+    with pytest.raises(PipelineError, match="ProcedureMandate:m.daily"):
+        _compute_succession_closure(
+            cx,
+            name="suc.daily",
+            coordinate=coord,
+            procedure=proc_spec,
+            carry_lines=True,
+            renew_mandate=False,
+        )

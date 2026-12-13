@@ -49,12 +49,29 @@ def _head_coordinate(cx: Cruxible) -> AcceptedCoordinate:
     return AcceptedCoordinate.model_validate(head.coordinate.model_dump(mode="json"))
 
 
-def _fetch_proof(reader: Cruxible, ref: str) -> Mapping[str, Any] | None:
+def _is_not_found_error(exc: Exception) -> bool:
+    status_code = getattr(exc, "http_status", None) or getattr(exc, "status_code", None)
+    code = str(getattr(exc, "error_code", "") or getattr(exc, "code", "") or "")
+    return status_code == 404 or "not_found" in code or "absent" in code
+
+
+def _fetch_proof(
+    reader: Cruxible,
+    ref: str,
+    *,
+    allow_missing: bool = False,
+) -> Mapping[str, Any] | None:
     try:
         res = reader._get(ref, "proof", None, None)
-    except Exception:
-        return None
-    return res.proof if isinstance(res.proof, Mapping) else None
+    except Exception as exc:
+        if allow_missing and _is_not_found_error(exc):
+            return None
+        raise PipelineError(f"could not inspect {ref!r}: {exc}") from exc
+    if not isinstance(res.proof, Mapping):
+        if allow_missing:
+            return None
+        raise PipelineError(f"could not inspect {ref!r}: proof payload missing")
+    return res.proof
 
 
 def _query_rows(
@@ -414,10 +431,13 @@ def _compute_succession_closure(
 
     for row in sorted(line_rows, key=lambda r: str(r.get("name", ""))):
         line_name = str(row["name"]).removeprefix("Line:")
-        line_proof = _fetch_proof(reader, f"Line:{line_name}")
+        line_proof = _fetch_proof(reader, f"Line:{line_name}", allow_missing=False)
         env = line_proof.get("envelope") if isinstance(line_proof, Mapping) else None
         if not isinstance(env, Mapping):
-            continue
+            raise PipelineError(
+                f"could not inspect discovered Line {line_name!r} at "
+                f"{coordinate.git_oid[:12]}: proof envelope missing"
+            )
         spec = LineSpec.model_validate(env)
         line_digest = str(
             (line_proof or {}).get("artifact_digest") or line_spec_digest(spec).tagged
@@ -466,10 +486,13 @@ def _compute_succession_closure(
         )
         for m_row in sorted(mandate_rows, key=lambda r: str(r.get("name", ""))):
             m_name = str(m_row["name"]).removeprefix("ProcedureMandate:")
-            m_proof = _fetch_proof(reader, f"ProcedureMandate:{m_name}")
+            m_proof = _fetch_proof(reader, f"ProcedureMandate:{m_name}", allow_missing=False)
             m_env = m_proof.get("envelope") if isinstance(m_proof, Mapping) else None
             if not isinstance(m_env, Mapping):
-                continue
+                raise PipelineError(
+                    f"could not inspect discovered ProcedureMandate {m_name!r} at "
+                    f"{coordinate.git_oid[:12]}: proof envelope missing"
+                )
             mandate = ProcedureMandate.model_validate(m_env)
             if mandate.lifecycle.state != "live":
                 continue
@@ -701,7 +724,7 @@ def _plan_mandate_renewal(
     )
 
     reader = cx.at(coordinate)
-    line_proof = _fetch_proof(reader, f"Line:{clean_line}")
+    line_proof = _fetch_proof(reader, f"Line:{clean_line}", allow_missing=True)
     line_env = line_proof.get("envelope") if isinstance(line_proof, Mapping) else None
     if not isinstance(line_env, Mapping):
         raise PipelineError(
@@ -709,7 +732,7 @@ def _plan_mandate_renewal(
         )
     LineSpec.model_validate(line_env)
 
-    m_proof = _fetch_proof(reader, f"ProcedureMandate:{clean_mandate}")
+    m_proof = _fetch_proof(reader, f"ProcedureMandate:{clean_mandate}", allow_missing=True)
     m_env = m_proof.get("envelope") if isinstance(m_proof, Mapping) else None
     if not isinstance(m_env, Mapping):
         raise PipelineError(
