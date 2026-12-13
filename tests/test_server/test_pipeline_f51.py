@@ -4,13 +4,16 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Annotated, ClassVar, Literal
 
 import pytest
 from fastapi.testclient import TestClient
 
-from cruxible_client import Cruxible
+from cruxible_client import Cruxible, Field, Subject
 from cruxible_client.advanced import (
+    CaptureContractInput,
     CaptureContractInputRecord,
+    ContractInput,
     PipelineError,
     PipelineStalePreviewError,
 )
@@ -18,6 +21,19 @@ from cruxible_client.contracts.proposal_summary import ReviewProcedureDefinition
 from cruxible_client.transport.http import CruxibleClient
 from cruxible_core.cli.provider_publish import _PipelineBinding, _stage_pipeline_source
 from cruxible_core.errors import ConfigError
+
+
+class _Advisory(Subject):
+    kind: ClassVar[str] = "sec.advisory"
+    slug: Annotated[str, Field(key=True, max_len=32)]
+    status: Annotated[
+        Literal["affected", "not_affected"],
+        Field(role="observation", contracts=("sec.raw_source",)),
+    ]
+    summary: Annotated[
+        str | None,
+        Field(max_len=256, role="observation", contracts=("sec.raw_source",)),
+    ] = None
 
 
 def _connect(client: TestClient, instance_id: str, workspace: Path) -> Cruxible:
@@ -32,35 +48,19 @@ def _connect(client: TestClient, instance_id: str, workspace: Path) -> Cruxible:
 
 
 def _seed_advisory_world(cx: Cruxible) -> None:
-    cs = cx.change_set(rationale="seed advisory vocabulary for pipeline tests")
-    cs.capture_contract(
-        CaptureContractInputRecord(
-            name="sec.raw_source",
-            shape="http_response",
-            grade="observed",
+    with cx.tx(because="seed advisory vocabulary for pipeline tests") as seed:
+        seed.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="sec.raw_source",
+                    shape="http_response",
+                    grade="observed",
+                ),
+            )
         )
-    )
-    cs.field("sec.advisory", "slug", "string{max_len: 32}", key=True)
-    cs.field(
-        "sec.advisory",
-        "status",
-        "enum[affected, not_affected]",
-        default_role="observation",
-        evidence=("sec.raw_source",),
-    )
-    cs.field(
-        "sec.advisory",
-        "summary",
-        "string{max_len: 256}",
-        default_role="observation",
-        evidence=("sec.raw_source",),
-    )
-    cs.subject_kind(name="sec.advisory", description="Advisory tracked by pipeline.")
-    outcome = cs.submit()
-    assert outcome.outcome is not None and getattr(outcome.outcome, "status", None) == "landed", (
-        outcome.outcome,
-        outcome.diagnostics,
-    )
+        seed.schema(_Advisory)
+    assert seed.receipt is not None and seed.receipt.status == "accepted", seed.receipt
 
 
 def test_emit_validation_pipeline_review_summary_and_stale_preview(
@@ -109,23 +109,23 @@ def test_emit_validation_pipeline_review_summary_and_stale_preview(
     assert plan.refusal_codes == ("missing_cve", "unknown_package")
     assert plan.claim_type_evidence_updates == ()
 
-    preview = pipe.preview()
-    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
-    assert preview.coordinate is not None
+    with cx.tx(because="Preview declarative triage pipeline.", dry_run=True) as preview_tx:
+        preview_tx.stage(pipe)
+    assert preview_tx.receipt is not None and preview_tx.receipt.status == "would_accept"
 
-    # Advancing accepted head after preview() triggers stale-preview refusal on prepare/submit.
-    bump = (
-        cx.change_set(rationale="unrelated contract bump")
-        .contract("sec.unrelated_bump", version=1, fields={"x": "string"})
-        .submit()
-    )
-    assert bump.outcome is not None and getattr(bump.outcome, "status", None) == "landed"
+    # Advancing accepted head after planning triggers stale-coordinate refusal on tx.stage.
+    with cx.tx(because="unrelated contract bump") as bump_tx:
+        bump_tx.add_definitions(
+            ContractInput(
+                kind="contract", name="sec.unrelated_bump", version=1, fields={"x": "string"}
+            )
+        )
+    assert bump_tx.receipt is not None and bump_tx.receipt.status == "accepted"
     with pytest.raises(PipelineStalePreviewError, match="accepted head moved"):
-        pipe.prepare()
-    with pytest.raises(PipelineStalePreviewError, match="accepted head moved"):
-        pipe.submit()
+        with cx.tx(because="Stage stale pipeline") as stale_tx:
+            stale_tx.stage(pipe)
 
-    # Fresh world + fresh preview + submit(accept="never") -> inspect proposal review summary.
+    # Fresh pipeline staged via cx.tx(accept="never") -> inspect proposal review summary.
     pipe2 = cx.pipeline(
         "sec.triage",
         inputs=cx.file_input(
@@ -138,11 +138,12 @@ def test_emit_validation_pipeline_review_summary_and_stale_preview(
         description="Reduce advisory feed into advisory status claims.",
         rationale="Create declarative triage pipeline.",
     )
-    assert pipe2.preview().ready
-    intent = pipe2.submit(accept="never")
-    assert intent.proposal_id is not None
+    with cx.tx(because="Create declarative triage pipeline.", accept="never") as prop_tx:
+        prop_tx.stage(pipe2)
+    assert prop_tx.receipt is not None and prop_tx.receipt.proposal_id is not None
+    proposal = cx.proposal(prop_tx.receipt.proposal_id)
 
-    reviewed = intent.review()
+    reviewed = proposal.review()
     summary = reviewed.summary
     proc_defs = [d for d in summary.definitions if d.kind == "Procedure" and d.name == "sec.triage"]
     assert len(proc_defs) == 1
@@ -173,8 +174,8 @@ def test_emit_validation_pipeline_review_summary_and_stale_preview(
     assert "[derived]" in rendered
 
     # Approve and activate the pipeline proposal.
-    intent.approve(signer=cx.signer("reviewer", key=reviewer_key), reviewed=reviewed, hold=True)
-    activation = intent.activate()
+    proposal.approve(signer=cx.signer("reviewer", key=reviewer_key), reviewed=reviewed, hold=True)
+    activation = proposal.activate()
     assert activation.status == "accepted"
 
 
@@ -199,11 +200,9 @@ def test_pipeline_idempotent_reuse_and_incompatible_capture_contract_succession(
         ),
         outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
     )
-    res1 = pipe1.submit()
-    assert res1.outcome is not None and getattr(res1.outcome, "status", None) == "landed", (
-        res1.outcome,
-        res1.diagnostics,
-    )
+    with cx.tx(because="Register sec.triage v1") as tx1:
+        tx1.stage(pipe1)
+    assert tx1.receipt is not None and tx1.receipt.status == "accepted", tx1.receipt
 
     # Identical schema re-plan reuses every synthesized Contract, CaptureContract, and Capability.
     pipe2 = cx.pipeline(
@@ -239,12 +238,9 @@ def test_pipeline_idempotent_reuse_and_incompatible_capture_contract_succession(
     assert plan3.output_contract == "sec.triage.out@2"
     assert plan3.capability_ref == "sec.triage.reduce@2"
     assert plan3.claim_type_evidence_updates == ()
-    assert pipe3.preview().ready
-    res3 = pipe3.submit()
-    assert res3.outcome is not None and getattr(res3.outcome, "status", None) == "landed", (
-        res3.outcome,
-        res3.diagnostics,
-    )
+    with cx.tx(because="Register sec.triage v2") as tx3:
+        tx3.stage(pipe3)
+    assert tx3.receipt is not None and tx3.receipt.status == "accepted", tx3.receipt
 
     # Explicit capture_contract colliding with an incompatible existing CaptureContract refuses.
     bad_pipe = cx.pipeline(
@@ -333,15 +329,17 @@ def test_state_input_accepts_compact_query_spec_envelope(
     cx = _connect(client, instance_id, workspace)
     _seed_advisory_world(cx)
 
-    seeded = (
-        cx.change_set(rationale="Seed compact saved queries with and without pinned row_contract.")
-        .contract(
-            "sec.compact_row",
-            version=1,
-            fields={"status": "enum[affected, not_affected]"},
-            description="Row contract for compact saved query.",
-        )
-        .query_definition(
+    with cx.tx(
+        because="Seed compact saved queries with and without pinned row_contract."
+    ) as seed_q:
+        seed_q.add_definitions(
+            ContractInput(
+                kind="contract",
+                name="sec.compact_row",
+                version=1,
+                fields={"status": "enum[affected, not_affected]"},
+                description="Row contract for compact saved query.",
+            ),
             QueryDefinitionInput(
                 kind="query_definition",
                 query_definition=QuerySpecInput.model_validate(
@@ -352,9 +350,7 @@ def test_state_input_accepts_compact_query_spec_envelope(
                         "fields": [{"status": "a.status"}],
                     }
                 ),
-            )
-        )
-        .query_definition(
+            ),
             QueryDefinitionInput(
                 kind="query_definition",
                 query_definition=QuerySpecInput.model_validate(
@@ -364,13 +360,9 @@ def test_state_input_accepts_compact_query_spec_envelope(
                         "fields": [{"status": "a.status"}],
                     }
                 ),
-            )
+            ),
         )
-        .submit()
-    )
-    assert seeded.outcome is not None and getattr(seeded.outcome, "status", None) == "landed", (
-        seeded.diagnostics
-    )
+    assert seed_q.receipt is not None and seed_q.receipt.status == "accepted", seed_q.receipt
 
     # Confirm the daemon actually serves both envelopes in compact QuerySpecInput form.
     typed_proof = cx._get("QueryDefinition:sec.compact_typed", "proof", None, None).proof  # noqa: SLF001
@@ -404,8 +396,9 @@ def test_state_input_accepts_compact_query_spec_envelope(
     )
     plan = pipe.plan()
     assert plan.input_contract == "sec.compact_ok.in@1"
-    preview = pipe.preview()
-    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
+    with cx.tx(because="Preview compact query pipeline", dry_run=True) as prev_q:
+        prev_q.stage(pipe)
+    assert prev_q.receipt is not None and prev_q.receipt.status == "would_accept"
     synth = pipe._synthesize()
     in_contract = next(
         spec for name, _ver, spec, _desc in synth.contracts_to_author if name == "sec.compact_ok.in"
@@ -509,7 +502,7 @@ def test_state_input_rejects_non_canonical_subject_at_construction_and_preview(
             "sec.bad_subject_preview",
             inputs=bypassed,
             outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
-        ).preview()
+        ).plan()
 
 
 def test_glob_and_optional_inputs_compile_and_run_locally(
@@ -542,8 +535,9 @@ def test_glob_and_optional_inputs_compile_and_run_locally(
     assert pipe.test(feeds=[], config=None)[0] == {"advisory": []}
     with pytest.raises(PipelineError, match="at most 2"):
         pipe.test(feeds=[1, 2, 3])
-    preview = pipe.preview()
-    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
+    with cx.tx(because="Preview glob/optional pipeline", dry_run=True) as prev_glob:
+        prev_glob.stage(pipe)
+    assert prev_glob.receipt is not None and prev_glob.receipt.status == "would_accept"
 
     def hold_only() -> dict[str, list[dict[str, str]]]:
         return {"advisory": [], "holds": [{"target": "two", "reason": "No status"}]}

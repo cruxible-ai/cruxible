@@ -12,7 +12,6 @@ from pydantic import ValidationError
 
 from cruxible_client import Cruxible, Subject
 from cruxible_client.advanced import (
-    AuthoringRefusalError,
     CaptureContractInput,
     CaptureContractInputRecord,
     PipelineError,
@@ -309,41 +308,6 @@ def test_tx_stage_allow_create_controls_mandate_subject_creation(
         )
 
 
-def test_mandate_renewal_draft_submit_is_fail_closed_by_default(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """MandateRenewalDraft.submit() raises AuthoringRefusalError unless raise_on_refusal=False."""
-    from tests.test_server.test_automation_succession_f53 import (
-        _bootstrap_independent_instance,
-        _seed_automation_world,
-    )
-
-    gen, _client, _instance_id, reviewer_key, cx = _bootstrap_independent_instance(
-        tmp_path, monkeypatch
-    )
-    try:
-        _seed_automation_world(cx, reviewer_key)
-
-        # Passing an expires_at in the past triggers a preflight validity refusal.
-        bad_draft = cx.line("sec.ingest.line").renew_mandate(
-            "sec.ingest.mandate",
-            expires_at=datetime(2020, 1, 1, 0, 0, tzinfo=UTC),
-        )
-        with pytest.raises(AuthoringRefusalError) as exc_info:
-            bad_draft.submit()
-        assert exc_info.value.intent.refused
-        assert exc_info.value.diagnostics
-        assert exc_info.value.error_code is not None
-
-        opt_out = bad_draft.submit(raise_on_refusal=False)
-        assert opt_out.refused
-        assert opt_out.diagnostics == exc_info.value.diagnostics
-    finally:
-        for _ in gen:
-            pass
-
-
 def test_mandate_expiring_lead_clamped_to_quarter_ttl_and_repair_text(tmp_path: Path) -> None:
     """mandate_expiring lead window clamps to min(7d, ttl / 4) across next, orient, and get."""
     from cruxible_client.contracts.captures import CanonicalDuration
@@ -452,21 +416,23 @@ def test_mandate_expiring_lead_clamped_to_quarter_ttl_and_repair_text(tmp_path: 
     expiring_rows = [item for item in late_next.items if item.reason == "mandate_expiring"]
     assert len(expiring_rows) == 1
     row = expiring_rows[0]
-    assert row.repair.operation == "cruxible.authoring.example"
+    assert row.repair.operation == "cruxible.write"
     assert row.repair.required_change == "renew_or_retire_mandate"
     assert row.repair.arguments == {
         "example": "procedure-mandate",
         "mandate_name": "triage",
         "line": "triage-line",
     }
-    assert row.repair.command == "cruxible authoring example procedure-mandate"
+    assert row.repair.command is None
     sdk_line = next_repair_command(
         row.repair.operation,
         arguments=row.repair.arguments,
         surface="sdk",
+        operands=row.repair.operands_to_add,
     )
-    assert (
-        sdk_line == 'cx.line("triage-line").renew_mandate("triage", expires="<EXPIRES>").submit()'
+    assert sdk_line == (
+        'cx.tx(because="<TEXT>").renew_mandate("triage", '
+        'line_name="triage-line", expires="<EXPIRES>").commit()'
     )
 
     late_orient = service_playbill_orient(instance, evaluation_time=late, surface="sdk")

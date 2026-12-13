@@ -1,8 +1,9 @@
-"""POST /set, /retire and /write: outcomes over HTTP, refusals included."""
+"""POST /write: outcomes over HTTP, refusals included; retired /set and /retire return 404."""
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from fastapi.testclient import TestClient
 
@@ -24,7 +25,28 @@ def _seed(client: TestClient, instance_id: str) -> str:
     return actor
 
 
-def test_set_retire_and_write_answer_outcomes(
+def _set_body(
+    subject: str,
+    field: str,
+    value: Any,
+    *,
+    because: str,
+    dry_run: bool = False,
+    evidence: dict[str, Any] | None = None,
+    expect: Any = None,
+) -> dict[str, Any]:
+    change: dict[str, Any] = {"op": "set", "subject": subject, "field": field, "value": value}
+    if evidence is not None:
+        change["evidence"] = evidence
+    if expect is not None:
+        change["expect"] = expect
+    body: dict[str, Any] = {"because": because, "changes": [change]}
+    if dry_run:
+        body["dry_run"] = True
+    return body
+
+
+def test_write_answers_set_add_and_retire_outcomes(
     playbill_http: tuple[TestClient, str, Path],
 ) -> None:
     client, instance_id, _key = playbill_http
@@ -32,8 +54,8 @@ def test_set_retire_and_write_answer_outcomes(
     base = f"/api/v1/{instance_id}"
 
     first = client.post(
-        f"{base}/set",
-        json={"subject": WI1, "field": "status", "value": "ready", "because": "Checked."},
+        f"{base}/write",
+        json=_set_body(WI1, "status", "ready", because="Checked."),
     )
     assert first.status_code == 200, first.text
     outcome = first.json()
@@ -53,29 +75,28 @@ def test_set_retire_and_write_answer_outcomes(
     )
     assert links.status_code == 200 and links.json()["status"] == "accepted", links.text
 
-    retired = client.post(f"{base}/retire", json={"target": claim, "because": "Withdrawn."})
+    retired = client.post(
+        f"{base}/write",
+        json={"because": "Withdrawn.", "changes": [{"op": "retire", "target": claim}]},
+    )
     assert retired.status_code == 200 and retired.json()["status"] == "accepted", retired.text
     assert retired.json()["changes"][0]["claim"] == claim
 
 
-def test_expect_travels_on_every_write_route(
+def test_expect_travels_on_write_route(
     playbill_http: tuple[TestClient, str, Path],
 ) -> None:
     client, instance_id, _key = playbill_http
     _seed(client, instance_id)
     base = f"/api/v1/{instance_id}"
-    post = lambda route, body: client.post(f"{base}/{route}", json=body).json()  # noqa: E731
+    post = lambda body: client.post(f"{base}/write", json=body).json()  # noqa: E731
 
-    first = post("set", {"subject": WI1, "field": "status", "value": "ready", "because": "x"})
+    first = post(_set_body(WI1, "status", "ready", because="x"))
     assert first["status"] == "accepted", first
-    stale = post(
-        "set",
-        {"subject": WI1, "field": "status", "value": "done", "because": "x", "expect": "blocked"},
-    )
+    stale = post(_set_body(WI1, "status", "done", because="x", expect="blocked"))
     assert stale["refusal"]["code"] == "cruxible.write.slot_changed", stale
     assert stale["refusal"]["field_path"] == "changes[0].expect"
     added = post(
-        "write",
         {
             "because": "x",
             "changes": [
@@ -94,16 +115,20 @@ def test_expect_travels_on_every_write_route(
                     "expect": "ready",
                 },
             ],
-        },
+        }
     )
     assert added["status"] == "accepted", added
     retired = post(
-        "retire",
         {
-            "target": {"subject": WI1, "field": "governs"},
             "because": "x",
-            "expect": [f"{KIND}/wi-2"],
-        },
+            "changes": [
+                {
+                    "op": "retire",
+                    "target": {"subject": WI1, "field": "governs"},
+                    "expect": [f"{KIND}/wi-2"],
+                }
+            ],
+        }
     )
     assert retired["status"] == "accepted", retired
 
@@ -142,28 +167,22 @@ def test_capture_handles_and_contract_evidence_over_http(
     base = f"/api/v1/{instance_id}"
     evidence = report_evidence(tmp_path, "Count: 3")
     first = client.post(
-        f"{base}/set",
-        json={
-            "subject": WI1,
-            "field": "measured",
-            "value": 3,
-            "because": "x",
-            "evidence": evidence,
-        },
+        f"{base}/write",
+        json=_set_body(WI1, "measured", 3, because="x", evidence=evidence),
     ).json()
     assert first["status"] == "accepted", first
     instance = get_playbill_manager().get(instance_id)
     (digest,) = cited_captures(instance, first["changes"][0]["claim"])
     handle = "CAP-" + digest.removeprefix("sha256:")[:12]
     cited = client.post(
-        f"{base}/set",
-        json={
-            "subject": f"{KIND}/wi-2",
-            "field": "measured",
-            "value": 3,
-            "because": "x",
-            "evidence": {"kind": "capture", "capture": handle},
-        },
+        f"{base}/write",
+        json=_set_body(
+            f"{KIND}/wi-2",
+            "measured",
+            3,
+            because="x",
+            evidence={"kind": "capture", "capture": handle},
+        ),
     ).json()
     assert cited["changes"][0]["capture"] == handle, cited
     by_contract = client.post(
@@ -183,14 +202,14 @@ def test_capture_handles_and_contract_evidence_over_http(
     ).json()
     assert by_contract["changes"][0]["capture"] == handle, by_contract
     short = client.post(
-        f"{base}/set",
-        json={
-            "subject": WI1,
-            "field": "measured",
-            "value": 3,
-            "because": "x",
-            "evidence": {"kind": "capture", "capture": "CAP-abc"},
-        },
+        f"{base}/write",
+        json=_set_body(
+            WI1,
+            "measured",
+            3,
+            because="x",
+            evidence={"kind": "capture", "capture": "CAP-abc"},
+        ),
     )
     assert short.status_code == 422
 
@@ -203,8 +222,8 @@ def test_a_refused_write_is_an_outcome_and_a_malformed_one_is_a_422(
     base = f"/api/v1/{instance_id}"
 
     refused = client.post(
-        f"{base}/set",
-        json={"subject": WI1, "field": "status", "value": "dne", "because": "x", "dry_run": True},
+        f"{base}/write",
+        json=_set_body(WI1, "status", "dne", because="x", dry_run=True),
     )
     assert refused.status_code == 200, refused.text
     body = refused.json()
@@ -216,15 +235,23 @@ def test_a_refused_write_is_an_outcome_and_a_malformed_one_is_a_422(
     assert malformed.status_code == 422
 
 
-def test_the_dedicated_claim_retire_route_is_gone(
+def test_retired_set_retire_and_claim_retire_routes_are_gone(
     playbill_http: tuple[TestClient, str, Path],
 ) -> None:
     client, instance_id, _key = playbill_http
-    response = client.post(
-        f"/api/v1/{instance_id}/claims/CLM-{'0' * 32}/retire",
-        json={"mode": "preflight"},
-    )
-    assert response.status_code in {404, 405}
+    base = f"/api/v1/{instance_id}"
+    for path in (
+        f"{base}/claims/CLM-{'0' * 32}/retire",
+        f"{base}/set",
+        f"{base}/retire",
+        f"{base}/authoring/compile",
+        f"{base}/authoring/submit",
+        f"{base}/authoring/intents",
+        f"{base}/claim-types/proposals",
+        f"{base}/capture-contracts/proposals",
+    ):
+        response = client.post(path, json={})
+        assert response.status_code in {404, 405}, (path, response.status_code)
 
 
 def test_the_openapi_outcome_declares_each_warning_variant(
@@ -247,12 +274,7 @@ def test_the_openapi_outcome_declares_each_warning_variant(
 def test_a_cold_write_preview_opens_its_instance_behind_the_guards(
     playbill_http: tuple[TestClient, str, Path], tmp_path: Path
 ) -> None:
-    """F-005: the actor is resolved and the instance opened behind the preview's guards.
-
-    A dry-run set on an instance the daemon has not opened yet writes nothing;
-    one whose open would first repair a derived file refuses by name. That
-    holds for a principal claim too, whose check opens the instance.
-    """
+    """F-005: the actor is resolved and the instance opened behind the preview's guards."""
 
     from cruxible_core.server.auth import PRINCIPAL_ID_HEADER
     from tests.support.store_snapshot import assert_writes_nothing
@@ -260,19 +282,14 @@ def test_a_cold_write_preview_opens_its_instance_behind_the_guards(
     client, instance_id, _key = playbill_http
     actor = _seed(client, instance_id)
     base = f"/api/v1/{instance_id}"
-    body = {"subject": WI1, "field": "status", "value": "ready", "because": "x", "dry_run": True}
+    body = _set_body(WI1, "status", "ready", because="x", dry_run=True)
     manager = get_playbill_manager()
 
     def settle() -> None:
-        # Drain the background work of every instance about to be dropped (its
-        # queued workspace advertisement, and a quiet daemon's deferred head
-        # summary), so nothing but the preview can write inside its window.
         manager.consumer_runner.close()
         for _held_id, held in manager.open_instances():
             held.settled_workspace_advertisement()
         manager.flush_replay_checkpoints()
-        # One ordinary cold open first: it writes the replay checkpoint a quiet
-        # daemon would already hold, so the preview's own open repairs nothing.
         manager.clear()
         client.get(f"{base}/head")
         manager.get(instance_id).settled_workspace_advertisement()
@@ -282,7 +299,7 @@ def test_a_cold_write_preview_opens_its_instance_behind_the_guards(
         settle()
         manager.clear()
         cold = assert_writes_nothing(
-            [tmp_path], lambda: client.post(f"{base}/set", json=body, headers=headers)
+            [tmp_path], lambda: client.post(f"{base}/write", json=body, headers=headers)
         )
         assert cold.status_code == 200 and cold.json()["status"] == "would_accept", cold.text
 
@@ -291,7 +308,7 @@ def test_a_cold_write_preview_opens_its_instance_behind_the_guards(
         serving.unlink()
         manager.clear()
         refused = assert_writes_nothing(
-            [tmp_path], lambda: client.post(f"{base}/set", json=body, headers=headers)
+            [tmp_path], lambda: client.post(f"{base}/write", json=body, headers=headers)
         )
         assert refused.status_code == 409, refused.text
         assert refused.json()["error_code"] == "cruxible.preview.recovery_pending"
@@ -303,9 +320,7 @@ def test_a_cold_write_preview_opens_its_instance_behind_the_guards(
 def test_a_client_ceiling_is_authority_not_wording(
     playbill_http: tuple[TestClient, str, Path],
 ) -> None:
-    """Round 2 of gapa-06: an MCP server under CRUXIBLE_MODE sends its cap. A write
-    it serves then cannot activate (the daemon's own request tier decided that), and
-    a request above the cap is refused, on an auth-off daemon whose ceiling is admin."""
+    """Round 2 of gapa-06: an MCP server under CRUXIBLE_MODE sends its cap."""
 
     from cruxible_client.contracts.principals import EFFECTIVE_PERMISSION_MODE_HEADER
 
@@ -315,14 +330,14 @@ def test_a_client_ceiling_is_authority_not_wording(
     governed = {EFFECTIVE_PERMISSION_MODE_HEADER: "governed_write"}
 
     capped = client.post(
-        f"{base}/set",
-        json={"subject": WI1, "field": "status", "value": "ready", "because": "Checked."},
+        f"{base}/write",
+        json=_set_body(WI1, "status", "ready", because="Checked."),
         headers=governed,
     )
     who = client.get(f"{base}/whoami", headers=governed).json()
     read_only = client.post(
-        f"{base}/set",
-        json={"subject": WI1, "field": "status", "value": "done", "because": "Checked."},
+        f"{base}/write",
+        json=_set_body(WI1, "status", "done", because="Checked."),
         headers={EFFECTIVE_PERMISSION_MODE_HEADER: "read_only"},
     )
     malformed = client.get(f"{base}/whoami", headers={EFFECTIVE_PERMISSION_MODE_HEADER: "root"})
@@ -340,5 +355,4 @@ def test_a_client_ceiling_is_authority_not_wording(
     assert who["credential_permission_mode"] == "governed_write"
     assert read_only.status_code == 403, read_only.text
     assert malformed.status_code == 401
-    # Without the header the same daemon runs the same caller at its ceiling.
     assert client.get(f"{base}/whoami").json()["credential_permission_mode"] == "admin"

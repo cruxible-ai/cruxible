@@ -1,4 +1,4 @@
-"""The SDK write verbs over a daemon: cx.set, cx.retire, cx.changes(because=...), World writes."""
+"""The SDK write verbs over a daemon: cx.set, cx.add, cx.retire, cx.tx, World writes."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from cruxible_client.authoring.sdk import ChangeSetDraft, Cruxible, WriteBatch
+from cruxible_client.authoring.sdk import Cruxible
 from cruxible_client.contracts.errors import WriteRefusalError
 from cruxible_client.contracts.write import SlotRef, WriteOutcome
 from cruxible_client.transport.http import CruxibleClient
@@ -85,26 +85,20 @@ def test_a_refusal_raises_a_typed_error_carrying_the_outcome(pb: Cruxible) -> No
     assert isinstance(error.outcome, WriteOutcome) and error.outcome.status == "refused"
 
 
-def test_a_batch_writes_two_adds_and_a_retire_as_one_change_set(pb: Cruxible) -> None:
+def test_a_tx_writes_two_adds_and_a_retire_as_one_change_set(pb: Cruxible) -> None:
     status = pb.set(WI1, "status", "ready", because="x").changes[0].claim
-    batch = pb.changes(because="Linked and cleaned.")
-    assert isinstance(batch, WriteBatch)
-    outcome = (
-        batch.add(WI1, "governs", f"{KIND}/wi-2")
-        .add(WI1, "governs", f"{KIND}/wi-3")
-        .retire(SlotRef(subject=WI1, field="status"))
-        .write()
-    )
-    assert outcome.status == "accepted", outcome
-    assert [item.op for item in outcome.changes] == ["add", "add", "retire"]
-    assert outcome.changes[2].claim == status
-    assert "WriteBatch(because='Linked and cleaned.'" in repr(batch)
-    # The full authoring changeset is still what changes(rationale=...) opens.
-    assert isinstance(pb.changes(rationale="Author by hand."), ChangeSetDraft)
-    assert isinstance(pb.changes(), ChangeSetDraft)
+    assert not hasattr(pb, "changes")
+    assert not hasattr(pb, "change_set")
+    with pb.tx(because="Linked and cleaned.") as tx:
+        tx.update_raw(KIND, "wi-1", governs=[f"{KIND}/wi-2", f"{KIND}/wi-3"])
+        tx.retire(f"{WI1}#status")
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+    assert tx.receipt.outcome is not None
+    assert [item.op for item in tx.receipt.outcome.changes] == ["add", "add", "retire"]
+    assert tx.receipt.outcome.changes[2].claim == status
 
 
-def test_expect_compares_by_value_on_set_retire_and_a_batch(
+def test_expect_compares_by_value_on_set_and_retire(
     pb: Cruxible, playbill_http: tuple[TestClient, str, Path], tmp_path: Path
 ) -> None:
     pb.set(WI1, "status", "ready", because="Checked.", expect=[])
@@ -119,40 +113,17 @@ def test_expect_compares_by_value_on_set_retire_and_a_batch(
     replaced = pb.set(WI1, "status", "done", because="Seen.", expect="blocked", at=None)
     assert replaced.status == "accepted" and replaced.changes[0].before == "blocked"
 
-    linked = (
-        pb.changes(because="Linked.")
-        .add(WI1, "governs", f"{KIND}/wi-2", expect_absent=True)
-        .write()
-    )
+    linked = pb.add(WI1, "governs", f"{KIND}/wi-2", because="Linked.", expect_absent=True)
     assert linked.status == "accepted", linked
     with pytest.raises(WriteRefusalError) as present:
-        pb.changes(because="Again.").add(WI1, "governs", f"{KIND}/wi-2", expect_absent=True).write()
+        pb.add(WI1, "governs", f"{KIND}/wi-2", because="Again.", expect_absent=True)
     assert present.value.error_code == "cruxible.write.value_already_present"
     ended = pb.retire(SlotRef(subject=WI1, field="status"), because="Withdrawn.", expect="done")
     assert ended.status == "accepted", ended
-    batch = pb.changes(because="Unlinked.").retire(
-        SlotRef(subject=WI1, field="governs"), expect=[f"{KIND}/wi-2"]
+    unlinked = pb.retire(
+        SlotRef(subject=WI1, field="governs"), because="Unlinked.", expect=[f"{KIND}/wi-2"]
     )
-    assert batch.changes[0].expect == (f"{KIND}/wi-2",)  # type: ignore[union-attr]
-    assert batch.write().status == "accepted"
-
-
-def test_a_batch_names_its_subject_once(pb: Cruxible) -> None:
-    pb.set(WI1, "title", "Old", because="x")
-    batch = pb.changes(because="Triaged.", subject=WI1)
-    batch.set("status", "ready").add("governs", f"{KIND}/wi-2")
-    batch.set("status", "done", subject=f"{KIND}/wi-3").retire(SlotRef(field="title"))
-    assert "subject='project.work_item/wi-1'" in repr(batch)
-    outcome = batch.write()
-    assert outcome.status == "accepted", outcome
-    assert [item.subject for item in outcome.changes] == [WI1, WI1, f"{KIND}/wi-3", WI1]
-    with pytest.raises(TypeError, match="names its subject once"):
-        batch.set(WI1, "status", "ready", subject=WI1)  # type: ignore[call-overload]
-    with pytest.raises(WriteRefusalError) as caught:
-        pb.changes(because="No subject.").set("status", "ready").write()
-    assert caught.value.error_code == "cruxible.write.subject_required"
-    with pytest.raises(ValueError, match="write batch"):
-        pb.changes(rationale="x", subject=WI1)  # type: ignore[call-overload]
+    assert unlinked.status == "accepted"
 
 
 def test_capture_handles_and_contract_evidence_from_the_sdk(
@@ -183,10 +154,14 @@ def test_capture_handles_and_contract_evidence_from_the_sdk(
         evidence=CaptureEvidence(capture=handle),
     )
     assert cited.changes[0].capture == handle
-    batch = pb.changes(because="Counted.", subject=WI1).add(
-        "labels", "counted", evidence=ContractEvidence(contract=REPORTS.identity.name)
+    added = pb.add(
+        WI1,
+        "labels",
+        "counted",
+        because="Counted.",
+        evidence=ContractEvidence(contract=REPORTS.identity.name),
     )
-    assert batch.write().changes[0].capture == handle
+    assert added.changes[0].capture == handle
     with pytest.raises(WriteRefusalError) as caught:
         pb.set(
             f"{KIND}/wi-3",
@@ -220,14 +195,11 @@ def test_sequential_writes_and_stale_slot_refusal(
     pb: Cruxible, playbill_http: tuple[TestClient, str, Path], tmp_path: Path
 ) -> None:
     assert pb.set(WI1, "status", "ready", because="Checked.").status == "accepted"
-    again = (
-        pb.changes(because="Shipped.", subject=WI1)
-        .set("status", "done")
-        .set("title", "Tidy the CLI")
-        .write()
-    )
-    assert again.status == "accepted", again
-    assert [change.field for change in again.changes] == ["status", "title"]
+    with pb.tx(because="Shipped.") as tx:
+        tx.update_raw(KIND, "wi-1", status="done", title="Tidy the CLI")
+    assert tx.receipt is not None and tx.receipt.status == "accepted", tx.receipt
+    assert tx.receipt.outcome is not None
+    assert [change.field for change in tx.receipt.outcome.changes] == ["status", "title"]
     assert pb.add(WI1, "governs", f"{KIND}/wi-2", because="Linked.").status == "accepted"
     with pytest.raises(WriteRefusalError) as present:
         pb.add(WI1, "governs", f"{KIND}/wi-2", because="Again.", expect_absent=True)
@@ -270,13 +242,10 @@ def test_incoming_reads_the_edges_pointing_at_a_subject_over_http_and_the_sdk(
     from cruxible_client.contracts.get_reads import GetIncoming
 
     target = f"{KIND}/wi-2"
-    outcome = (
-        pb.changes(because="Both govern wi-2.")
-        .add(WI1, "governs", target)
-        .add(f"{KIND}/wi-3", "governs", target)
-        .write()
-    )
-    assert outcome.status == "accepted", outcome
+    with pb.tx(because="Both govern wi-2.") as tx:
+        tx.update_raw(KIND, "wi-1", governs=[target])
+        tx.update_raw(KIND, "wi-3", governs=[target])
+    assert tx.receipt is not None and tx.receipt.status == "accepted", tx.receipt
     client, instance_id, _key = playbill_http
     url = f"/api/v1/{instance_id}/get"
     first = client.post(url, json={"ref": target, "detail": "incoming", "limit": 1})
@@ -355,7 +324,7 @@ def _field_claim(outcome: WriteOutcome, field: str) -> str | None:
     return None if claim is None else claim.removeprefix("Claim:")
 
 
-def test_same_batch_based_on_pins_sibling_claim_revision_preview_and_self_refusal(
+def test_same_tx_based_on_pins_sibling_claim_revision_preview_and_self_refusal(
     pb: Cruxible, playbill_http: tuple[TestClient, str, Path]
 ) -> None:
     _client, instance_id, _key = playbill_http
@@ -363,34 +332,30 @@ def test_same_batch_based_on_pins_sibling_claim_revision_preview_and_self_refusa
     status = _field_claim(first, "status")
     assert status is not None
 
-    outcome = (
-        pb.changes(because="Judged from the new status.")
-        .set(WI1, "status", "done")
-        .set(f"{KIND}/wi-2", "title", "Follows", based_on=[f"{WI1}#{KIND}.status"])
-        .write()
-    )
-    assert outcome.status == "accepted", outcome
-    assert _field_claim(outcome, "status") == status
-    assert _based_on_pins(instance_id, _field_claim(outcome, "title")) == {
+    with pb.tx(because="Judged from the new status.") as tx:
+        tx.update_raw(KIND, "wi-1", status="done")
+        tx.update_raw(KIND, "wi-2", title="Follows", based_on=[f"{WI1}#{KIND}.status"])
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+    assert tx.receipt.outcome is not None
+    assert _field_claim(tx.receipt.outcome, "status") == status
+    assert _based_on_pins(instance_id, _field_claim(tx.receipt.outcome, "title")) == {
         status: _digest(instance_id, status)
     }
 
-    preview = (
-        pb.changes(because="Preview based_on.")
-        .set(f"{KIND}/wi-2", "status", "ready")
-        .set(f"{KIND}/wi-3", "title", "Ready", based_on=[f"{KIND}/wi-2#status"])
-        .write(dry_run=True)
-    )
+    with pb.tx(because="Preview based_on.", dry_run=True) as prev_tx:
+        prev_tx.update_raw(KIND, "wi-2", status="ready")
+        prev_tx.update_raw(KIND, "wi-3", title="Ready", based_on=[f"{KIND}/wi-2#status"])
+    assert prev_tx.receipt is not None and prev_tx.receipt.outcome is not None
+    preview = prev_tx.receipt.outcome
     assert preview.status == "would_accept", preview
     (planned,) = [item for item in preview.changes if item.field == "title"]
     assert planned.based_on == (_field_claim(preview, "status"),)
 
-    proposed = (
-        pb.changes(because="Propose based_on.")
-        .set(f"{KIND}/wi-2", "status", "ready")
-        .set(f"{KIND}/wi-3", "title", "Ready", based_on=[f"{KIND}/wi-2#status"])
-        .write(accept="never")
-    )
+    with pb.tx(because="Propose based_on.", accept="never") as prop_tx:
+        prop_tx.update_raw(KIND, "wi-2", status="ready")
+        prop_tx.update_raw(KIND, "wi-3", title="Ready", based_on=[f"{KIND}/wi-2#status"])
+    assert prop_tx.receipt is not None and prop_tx.receipt.outcome is not None
+    proposed = prop_tx.receipt.outcome
     assert proposed.status == "awaiting_approval" and proposed.proposal is not None, proposed
     receipt = pb.proposal(proposed.proposal.proposal_id).activate()
     assert receipt.status == "accepted"

@@ -63,7 +63,7 @@ def test_tx_stage_rejects_non_pipeline_draft(
     cx = _make_sdk(client, instance_id, tmp_path / "ws")
 
     assert not hasattr(cx, "gate")
-    with pytest.raises(TypeError, match=r"PipelineDraft"):
+    with pytest.raises(TypeError, match=r"Pipeline"):
         with cx.tx(because="Reject invalid stage object") as tx:
             assert not hasattr(tx, "gate")
             tx.stage(object())
@@ -244,24 +244,27 @@ def test_single_tx_pipeline_succession_renews_settle_mandate_without_demotion(
             ),
         )
 
-        succ = cx.automation("sec.ingest").succeed(
-            procedure=seq_v2,
-            carry_lines=True,
-            renew_mandate=True,
-            mandate_expires="P30D",
-            rationale="T-S4 single-proposal pipeline succession with renewed settle mandate.",
-        )
-        preview = succ.preview()
-        assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
-        assert len(preview.affected_mandates) == 1
-        assert preview.affected_mandates[0].disposition == "renewed_settle"
-        assert preview.affected_mandates[0].old_grants == "settle"
-        assert preview.affected_mandates[0].new_grants == "settle"
-
         gen_before = _gen_seq(instance_id)
-        intent = succ.submit(accept="never")
-        assert intent.proposal_id is not None
-        _approve_and_activate(cx, reviewer_key, intent.proposal_id)
+        with cx.tx(
+            because="T-S4 single-proposal pipeline succession with renewed settle mandate.",
+            accept="never",
+        ) as succ_tx:
+            succ_tx.add_definitions(
+                seq_v2.build(),
+                LineInput(
+                    kind="line",
+                    name="sec.ingest.line",
+                    procedure_name="sec.ingest",
+                    max_authority="settle",
+                ),
+            )
+            succ_tx.renew_mandate(
+                "sec.ingest.mandate",
+                line_name="sec.ingest.line",
+                expires="P30D",
+            )
+        assert succ_tx.receipt is not None and succ_tx.receipt.proposal_id is not None
+        _approve_and_activate(cx, reviewer_key, succ_tx.receipt.proposal_id)
         assert _gen_seq(instance_id) == gen_before + 1
 
         line_after_proof = cx._get("Line:sec.ingest.line", "proof", None, None).proof  # noqa: SLF001
@@ -572,7 +575,7 @@ def test_tx_stage_enforces_stale_preview_instance_binding_and_first_reg_options(
     draft_a = cx.pipeline(
         "sec.race", inputs=[feed], outputs=Advisory.emit(cx), description="Draft A"
     )
-    draft_a.preview()
+    draft_a.plan()
 
     # P2#6: first registration with mandate=/expires= but no provider=/bindings= refuses.
     with pytest.raises(PipelineError, match="requires provider= or bindings="):
