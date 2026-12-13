@@ -1311,7 +1311,7 @@ def parse_projection_tree(
                 continue
             if kind == "provider":
                 from cruxible_client.contracts.providers import (
-                    ProviderV2,
+                    is_runtime_provider,
                     parse_provider,
                     provider_digest,
                     provider_runtime_artifact_digest,
@@ -1392,7 +1392,7 @@ def parse_projection_tree(
                         ),
                     )
                 )
-                if isinstance(provider, ProviderV2):
+                if is_runtime_provider(provider):
                     semantic_facts.extend(
                         (
                             ProjectionFact(

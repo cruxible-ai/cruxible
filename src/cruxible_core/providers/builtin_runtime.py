@@ -51,7 +51,7 @@ from cruxible_client.contracts.provider_execution import (
 )
 from cruxible_client.contracts.provider_operations import operation_signature_digest
 from cruxible_client.contracts.provider_registration import DeclaredOperation
-from cruxible_client.contracts.providers import AcceptedProvider, ProviderV2
+from cruxible_client.contracts.providers import AcceptedProvider, is_runtime_provider
 from cruxible_core.governance.seed_artifacts.workspace_file import (
     WORKSPACE_FILE_BUILTIN_IMPLEMENTATION_DIGEST,
     BuiltinProviderIdentity,
@@ -183,14 +183,14 @@ def builtin_provider_binding(
             ),
             None,
         )
-        if isinstance(provider, ProviderV2)
+        if is_runtime_provider(provider)
         else None
     )
     if (
         record is None
         or record.entrypoint != builtin.entrypoint
         or operation.entrypoint != builtin.entrypoint
-        or not isinstance(provider, ProviderV2)
+        or not is_runtime_provider(provider)
         or operation not in provider.operations
         or {item.materialization_digest for item in record.materialization_references}
         != {builtin.materialization_digest}

@@ -25,7 +25,8 @@ from cruxible_client.contracts.kits import (
 from cruxible_client.contracts.procedures.artifacts import parse_procedure
 from cruxible_client.contracts.procedures.authored import CallStep, ProjectStep
 from cruxible_client.contracts.providers import (
-    Provider,
+    PackageRuntimeProvider,
+    is_package_runtime_provider,
     parse_provider,
     provider_digest,
     provider_implementation_digest,
@@ -122,7 +123,7 @@ def test_the_same_wheel_and_lock_reproduce_identical_definitions_on_fresh_instan
     # PEP 508 marker set. The implementation digest is the portable part.
     provider_path = next(p for p in seen[0] if p.startswith("providers/cruxible-provider-noop/"))
     provider = parse_provider(seen[0][provider_path], path=provider_path)
-    assert isinstance(provider, Provider)
+    assert is_package_runtime_provider(provider)
     local_env = provider.runtime_artifact.local_env
     assert local_env is not None
     environment = (
@@ -593,7 +594,9 @@ def test_a_kit_bundles_its_provider_installs_it_first_and_its_blueprint_takes_an
             pass
 
 
-def _run_exact_build(world: Any, procedure: str, build: Provider, *, name: str, n: int) -> Any:
+def _run_exact_build(
+    world: Any, procedure: str, build: PackageRuntimeProvider, *, name: str, n: int
+) -> Any:
     """Accept an exact Line over the released open Procedure and invoke the real child."""
     from cruxible_client.contracts.procedures.line_specs import parse_line_spec
     from tests.test_server.test_provider_installation import _run_line

@@ -62,7 +62,7 @@ from cruxible_client.contracts.provider_operations import (
     binding_pin,
 )
 from cruxible_client.contracts.provider_registration import DeclaredOperation
-from cruxible_client.contracts.providers import ProviderV2
+from cruxible_client.contracts.providers import RuntimeProvider, is_runtime_provider
 from cruxible_client.contracts.repairs import HandEditInstruction, HandEditRepair
 from cruxible_core.errors import RequestRefusedError
 
@@ -78,7 +78,7 @@ def operation_index_rows(provider: Any) -> tuple[tuple[str, str, str, str], ...]
     """The index rows one accepted build contributes: one per (operation, capability
     name it serves), none unless the build is live."""
 
-    if not isinstance(provider, ProviderV2) or provider.lifecycle.state != "live":
+    if not is_runtime_provider(provider) or provider.lifecycle.state != "live":
         return ()
     return tuple(
         (provider.identity.qualified, operation.name, capability, operation.effect)
@@ -151,17 +151,17 @@ def serving_operations(
 # -- reading builds and the capability side -----------------------------------------------
 
 #: ``(build identity, build digest) -> build``: a live build's accepted artifact.
-BuildReader = Callable[[str, str], ProviderV2 | None]
+BuildReader = Callable[[str, str], RuntimeProvider | None]
 
 #: Each build by digest: a build is immutable, so it is parsed once per process.
-_BUILDS: ValueMemo[ProviderV2 | None] = ValueMemo(capacity=512)
+_BUILDS: ValueMemo[RuntimeProvider | None] = ValueMemo(capacity=512)
 
 
-def _memoized_build(digest: str, read: Callable[[], Any]) -> ProviderV2 | None:
-    def load() -> ProviderV2 | None:
+def _memoized_build(digest: str, read: Callable[[], Any]) -> RuntimeProvider | None:
+    def load() -> RuntimeProvider | None:
         BINDING_WORK["builds"] += 1
         found = read()
-        return found if isinstance(found, ProviderV2) else None
+        return found if is_runtime_provider(found) else None
 
     return _BUILDS.derive(digest, load)
 
@@ -177,7 +177,7 @@ def tree_build_reader(tree: Mapping[str, bytes]) -> BuildReader:
 
     from cruxible_client.contracts.providers import parse_provider, provider_path
 
-    def read(identity: str, digest: str) -> ProviderV2 | None:
+    def read(identity: str, digest: str) -> RuntimeProvider | None:
         def parse() -> Any:
             path = provider_path(identity.removeprefix("Provider:"))
             content = tree.get(path)
@@ -375,7 +375,7 @@ def memoized_slot_fitter(capability_side: CapabilitySide) -> SlotFitter:
     def fit(
         slot: str,
         need: SlotNeed,
-        provider: ProviderV2,
+        provider: RuntimeProvider,
         build_digest: str,
         operation: DeclaredOperation,
     ) -> BindingFit:
@@ -436,7 +436,7 @@ def _refuse(code: str, message: str, required_change: str) -> RequestRefusedErro
 
 
 #: ``(spelling, binding, build, operation)``: one operation offered for a slot.
-_Candidate = tuple[str, LineBinding, ProviderV2 | None, DeclaredOperation | None]
+_Candidate = tuple[str, LineBinding, RuntimeProvider | None, DeclaredOperation | None]
 
 
 def _build_spelling(binding: LineBinding) -> str:

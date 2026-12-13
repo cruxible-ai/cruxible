@@ -17,6 +17,7 @@ from zipfile import ZipFile
 import pytest
 from pydantic import ValidationError
 
+from cruxible_client.contracts._legacy.providers import Provider, ProviderBuild
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.canonical import canonical_bytes, canonical_digest
 from cruxible_client.contracts.kits import (
@@ -47,8 +48,6 @@ from cruxible_client.contracts.provider_installation import (
 from cruxible_client.contracts.provider_operations import operation_signature_digest
 from cruxible_client.contracts.providers import (
     AcceptedProvider,
-    Provider,
-    ProviderBuild,
     ProviderDistributionRef,
     ProviderLocalDistributionPin,
     ProviderLocalEnvBackendPin,

@@ -25,6 +25,7 @@ import pytest
 
 import cruxible_core.providers.provider_local_runtime as local_runtime_module
 import cruxible_core.providers.provider_process_leases as process_lease_module
+from cruxible_client.contracts._legacy.providers import ProviderV2
 from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.captures import CanonicalDuration
 from cruxible_client.contracts.procedure_runtime_policy import ProcedureRuntimePolicy
@@ -39,7 +40,6 @@ from cruxible_client.contracts.provider_execution import (
 from cruxible_client.contracts.provider_operations import operation_signature_digest
 from cruxible_client.contracts.providers import (
     AcceptedProvider,
-    ProviderV2,
     provider_digest,
     provider_expected_implementation_records,
     provider_path,

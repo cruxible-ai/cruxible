@@ -53,7 +53,8 @@ from cruxible_client.contracts.provider_installation import (
 from cruxible_client.contracts.provider_operations import LineBinding
 from cruxible_client.contracts.provider_registration import DeclaredOperation
 from cruxible_client.contracts.providers import (
-    ProviderV2,
+    RuntimeProvider,
+    is_runtime_provider,
     parse_provider,
     provider_digest,
     provider_path,
@@ -102,7 +103,7 @@ class ProviderBuildMove:
     target: ArtifactPin
     source_operations: tuple[DeclaredOperation, ...]
     target_operations: tuple[DeclaredOperation, ...]
-    target_build: ProviderV2
+    target_build: RuntimeProvider
 
     def moved(
         self,
@@ -110,7 +111,7 @@ class ProviderBuildMove:
         need: SlotNeed,
         binding: LineBinding,
         *,
-        build: ProviderV2,
+        build: RuntimeProvider,
         fitter: SlotFitter,
     ) -> LineBinding:
         """The binding on the target build: an operation serving the slot's capability that
@@ -213,10 +214,10 @@ class SettledMoves:
 def build_move(tree: Mapping[str, bytes], source: str, target: str) -> ProviderBuildMove:
     """The move from build ``source`` to build ``target`` (identity names)."""
 
-    def accepted(name: str) -> tuple[ProviderV2, ArtifactPin]:
+    def accepted(name: str) -> tuple[RuntimeProvider, ArtifactPin]:
         path = provider_path(name)
         provider = parse_provider(tree[path], path=path)
-        if not isinstance(provider, ProviderV2):
+        if not is_runtime_provider(provider):
             raise ProviderBuildMoveRefused(f"{name} runs no package build", reason="not_movable")
         pin = ArtifactPin(
             role="provider",

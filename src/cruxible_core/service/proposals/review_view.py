@@ -52,7 +52,7 @@ from cruxible_client.contracts.providers import (
     NamedProviderBuild,
     NamedProviderIdentity,
     ProviderAny,
-    ProviderV2,
+    is_runtime_provider,
 )
 from cruxible_client.contracts.public_names import public_name
 from cruxible_client.contracts.read_values import summary_value, whole_value_read
@@ -631,7 +631,7 @@ def _provider_detail(provider: ProviderAny) -> ReviewProviderDefinition:
     package = version = None
     materialization: Literal["registry", "local"] | None = None
     operations: list[ReviewProviderOperation] = []
-    if isinstance(provider, ProviderV2):
+    if is_runtime_provider(provider):
         runtime = provider.runtime_artifact
         package, version = runtime.distribution.name, runtime.distribution.version
         materialization = runtime.distribution.materialization_source

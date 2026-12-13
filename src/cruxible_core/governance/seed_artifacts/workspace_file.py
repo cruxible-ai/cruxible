@@ -32,6 +32,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from cruxible_client.contracts._legacy.providers import Provider
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactLifecycle
 from cruxible_client.contracts.canonical import Sha256Value, typed_digest
 from cruxible_client.contracts.provider_registration import (
@@ -39,7 +40,6 @@ from cruxible_client.contracts.provider_registration import (
     ProviderDeclares,
 )
 from cruxible_client.contracts.providers import (
-    Provider,
     ProviderDistributionRef,
     ProviderImplementationManifest,
     ProviderLocalDistributionPin,

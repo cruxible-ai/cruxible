@@ -20,8 +20,7 @@ from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.capture_reads import BodyRestricted
 from cruxible_client.contracts.captures import (
     AcceptedCaptureContract,
-    CaptureEnvelope,
-    CaptureEnvelopeV1,
+    CaptureEnvelopeAny,
 )
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
 from cruxible_client.contracts.claim_reads import (
@@ -392,7 +391,7 @@ def service_read_claim_batch(
             _accepted_generation_time(instance, coordinate) if public_views else None
         )
         bodies = instance.body_store() if public_views else None
-        parsed_envelopes: dict[str, CaptureEnvelopeV1 | CaptureEnvelope | None] = {}
+        parsed_envelopes: dict[str, CaptureEnvelopeAny | None] = {}
         superseded_contracts: dict[str, AcceptedCaptureContract | None] = {}
         # Reuse sealed Claim parses keyed by immutable (path, artifact_digest),
         # reading Git blobs only for Claims not yet in the instance memo.

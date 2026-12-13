@@ -19,7 +19,7 @@ from cruxible_client.contracts.claim_types import (
 )
 from cruxible_client.contracts.content_memo import ValueMemo, seal, sealed_derive, sealed_memo
 from cruxible_client.contracts.policies import ClaimEvidenceAdmissionPolicy
-from cruxible_client.contracts.providers import ProviderV1
+from cruxible_client.contracts.providers import ProviderAny
 
 EvidenceBasisKind = Literal[
     "origin_only",
@@ -337,7 +337,7 @@ def _control_closure(
     *,
     control_domain: str,
     upstream: tuple[ArtifactIdentity, ...],
-    providers: Mapping[str, ProviderV1],
+    providers: Mapping[str, ProviderAny],
 ) -> set[str]:
     closure = {f"control:{control_domain}"}
     pending = list(upstream)
@@ -362,7 +362,7 @@ def evidence_control_components(
     captures: tuple[CaptureVerdictEvidence, ...],
     attestations: tuple[ClaimAttestationEvidence, ...],
     *,
-    providers: Mapping[str, ProviderV1],
+    providers: Mapping[str, ProviderAny],
 ) -> tuple[EvidenceControlComponent, ...]:
     """Collapse shared ultimate control/upstream provenance into independence groups."""
 
@@ -615,7 +615,7 @@ def evaluate_claim_verdict(
     evaluation_time: datetime,
     captures: tuple[CaptureVerdictEvidence, ...],
     attestations: tuple[ClaimAttestationEvidence, ...],
-    providers: Mapping[str, ProviderV1],
+    providers: Mapping[str, ProviderAny],
     claim_effective_from: datetime | None = None,
     claim_effective_until: datetime | None = None,
     referent_current: bool = True,

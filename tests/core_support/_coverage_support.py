@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 from datetime import UTC, datetime
 
+from cruxible_client.contracts._legacy.captures import CaptureEnvelopeV1, CaptureRunCoordinateV1
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.canonical import (
     GenerationRoot,
@@ -17,7 +18,6 @@ from cruxible_client.contracts.canonical import (
     Sha256Value,
     typed_digest,
 )
-from cruxible_client.contracts.captures import CaptureEnvelopeV1, CaptureRunCoordinateV1
 from cruxible_client.contracts.semantic import ContentSpan, SemanticAddress
 from cruxible_client.contracts.source_references import (
     CasSourceReference,

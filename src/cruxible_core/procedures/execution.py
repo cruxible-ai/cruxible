@@ -71,13 +71,13 @@ from cruxible_client.contracts.captures import (
     INPUT_MANIFEST_V2,
     CaptureBuildResult,
     CaptureDerivation,
-    CaptureEnvelopeV1,
     CaptureFormatError,
     CaptureRetentionErasurePolicy,
     InputReceiptSetManifest,
     ProviderResultToExternalCapture,
     build_provider_external_capture_v2,
     capture_contract_digest,
+    capture_receipt_digest,
     derive_input_template_digest,
     validate_provider_external_capture_result,
 )
@@ -282,6 +282,7 @@ from cruxible_core.procedures.completeness import (
 from cruxible_core.procedures.egress import (
     RUNG_REQUIRED_OPERATIONS,
     SERVED_AUTHORITY_TERMS,
+    ActiveTerminalEgressReceipt,
     EffectiveRungTermV1,
     EffectiveRungV1,
     FindingsSinkProtocol,
@@ -293,7 +294,6 @@ from cruxible_core.procedures.egress import (
     TerminalEgressError,
     TerminalEgressItemV1,
     TerminalEgressPreparerProtocol,
-    TerminalEgressReceiptV1,
     TerminalEgressReceiptV2,
     TerminalEgressRequestV1,
     TerminalEgressRequestV2,
@@ -3977,13 +3977,7 @@ class ProcedureExecutor:
             if admission.selection_receipt_digest is not None:
                 tokens.add(receipt_token(admission.selection_receipt_digest))
             envelope = landed.material.envelope
-            tokens.add(
-                receipt_token(
-                    envelope.run_receipt_digest
-                    if isinstance(envelope, CaptureEnvelopeV1)
-                    else envelope.producer_receipt_digest
-                )
-            )
+            tokens.add(receipt_token(capture_receipt_digest(envelope)))
             state.capture_bytes += len(canonical_bytes(landed.material.value))
             state.capture_contracts[landed.input.capture_digest] = (
                 landed.input.capture_contract_digest
@@ -7717,7 +7711,7 @@ class ProcedureExecutor:
         *,
         admission: ProcedureRunAdmission,
         manifests: Mapping[str, TerminalItemDependencyManifestV2],
-    ) -> TerminalEgressReceiptV1:
+    ) -> ActiveTerminalEgressReceipt:
         """Hand the request to the sink; a preparer sink also receives the admission.
 
         An inbox post goes to the sink's inbox door with each item's manifest,

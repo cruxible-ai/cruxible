@@ -33,8 +33,8 @@ from cruxible_client.contracts.projection_extensions import (
 )
 
 if TYPE_CHECKING:
+    from cruxible_client.contracts._legacy.claim_attestations import VerifiedClaimAttestationV1
     from cruxible_client.contracts.candidates import CandidateMemberLawEvidence
-    from cruxible_client.contracts.claim_attestations import VerifiedClaimAttestationV1
     from cruxible_core.proposals.settlement import ChangeSetRecord
 
 AttestationCoverage = Literal[

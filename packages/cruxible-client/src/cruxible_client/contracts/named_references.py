@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from cruxible_client.contracts.providers import (
+    BuiltProvider,
     NamedProviderBuild,
     NamedProviderIdentity,
-    ProviderBuild,
-    ProviderV1,
+    ProviderAny,
 )
 
 
-def name_provider(provider: ProviderBuild) -> NamedProviderBuild:
+def name_provider(provider: BuiltProvider) -> NamedProviderBuild:
     if isinstance(provider, NamedProviderBuild):
         return provider
     return NamedProviderBuild.model_validate(
@@ -25,7 +25,7 @@ def name_provider(provider: ProviderBuild) -> NamedProviderBuild:
     )
 
 
-def _capture_names(provider: ProviderV1) -> list[dict[str, object]]:
+def _capture_names(provider: ProviderAny) -> list[dict[str, object]]:
     return [
         {"target": pin.target.model_dump(mode="json")}
         for pin in provider.pins
@@ -34,7 +34,7 @@ def _capture_names(provider: ProviderV1) -> list[dict[str, object]]:
     ]
 
 
-def name_signing_provider(provider: ProviderV1) -> NamedProviderIdentity:
+def name_signing_provider(provider: ProviderAny) -> NamedProviderIdentity:
     """Migrate signing metadata on edit; package runtimes use name_provider."""
     if isinstance(provider, NamedProviderIdentity):
         return provider

@@ -33,17 +33,19 @@ from cruxible_client.contracts.captures import (
     CaptureContractAny,
     CaptureEnvelope,
     CaptureEnvelopeAny,
-    CaptureEnvelopeV1,
-    CaptureRunCoordinateV1,
+    CaptureRunCoordinate,
+    SourceAdmissionCaptureEvidence,
     capture_body_access,
     capture_components,
     capture_contract_digest,
     capture_contract_path,
     capture_digest,
     capture_retention_policy,
+    expected_source_admission_capture_receipt_digest,
     parse_capture_contract,
     parse_capture_envelope,
     render_capture_envelope,
+    source_admission_capture_receipt_digest,
 )
 from cruxible_client.contracts.errors import CasError, CruxibleError
 from cruxible_client.contracts.procedures.acquisition_rules import (
@@ -259,7 +261,7 @@ def _build_source_capture_envelope(
     sel_type: str,
     replayability: Literal["exact", "attested_only"],
     extra_coordinate: Mapping[str, Any] | None = None,
-) -> tuple[CaptureEnvelopeV1, str]:
+) -> tuple[CaptureEnvelope, str]:
     binding = _binding_digest(actor_id=actor_id, coordinate=coordinate, source_id=source.source_id)
     coord_payload: dict[str, Any] = {
         "source_id": source.source_id,
@@ -273,22 +275,18 @@ def _build_source_capture_envelope(
         "source_id": source.source_id,
         "logical_source": logical_source,
     }
-    receipt_digest = typed_digest(
-        Sha256Value,
-        "cruxible-governed-source-capture-receipt-v1",
-        {
-            "actor_id": actor_id,
-            "body_digest": body_digest,
-            "byte_length": byte_length,
-            "capture_contract_digest": contract_digest,
-            "coordinate": coord_payload,
-            "logical_source": logical_source,
-            "observed_at": format_datetime(observed_at),
-            "source_digest": src_digest,
-            "source_id": source.source_id,
-        },
-    ).tagged
-    envelope = CaptureEnvelopeV1(
+    receipt_digest = source_admission_capture_receipt_digest(
+        actor_id=actor_id,
+        body_digest=body_digest,
+        byte_length=byte_length,
+        capture_contract_digest=contract_digest,
+        coordinate=coord_payload,
+        logical_source=logical_source,
+        observed_at=observed_at,
+        source_digest=src_digest,
+        source_id=source.source_id,
+    )
+    envelope = CaptureEnvelope(
         capture_contract_digest=contract_digest,
         source=ExternalSourceReference(
             source_identity=logical_source,
@@ -305,17 +303,20 @@ def _build_source_capture_envelope(
             byte_length=byte_length,
             materialization="cas",
         ),
-        run_coordinate=CaptureRunCoordinateV1(
+        run_coordinate=CaptureRunCoordinate(
             run_kind="provider",
             run_id=f"source:{source.source_id}",
             bound_generation=coordinate.generation_root,
             executable_identity=contract.identity,
             executable_digest=contract_digest,
         ),
-        run_receipt_digest=receipt_digest,
+        producer_receipt_digest=receipt_digest,
         producer=ArtifactIdentity(kind="Principal", name=actor_id),
         producer_binding_digest=binding,
         observed_at=observed_at,
+        production_evidence=SourceAdmissionCaptureEvidence(
+            source_admission_receipt_digest=receipt_digest
+        ),
     )
     rendered = render_capture_envelope(envelope)
     stored = instance.body_store().store(rendered)
@@ -847,7 +848,7 @@ def _read_verified_source_capture(
     actor_context: GovernedActorContext,
     can_read_restricted: bool,
     source_id: str | None = None,
-) -> CaptureEnvelopeV1:
+) -> CaptureEnvelopeAny:
     """Read and verify CAS envelope + body integrity for an admitted governed-source Capture."""
 
     bodies = instance.body_store()
@@ -864,11 +865,24 @@ def _read_verified_source_capture(
             "trigger_capture_unavailable",
             f"Admitted observation {cap_digest} is unavailable or corrupt: {exc}",
         ) from exc
-    if not isinstance(parsed, CaptureEnvelopeV1):
-        raise TriggerCaptureRefused(
-            "trigger_capture_invalid",
-            f"Admitted source observation {cap_digest} has unexpected envelope format.",
-        )
+    if isinstance(parsed, CaptureEnvelope):
+        if not isinstance(parsed.production_evidence, SourceAdmissionCaptureEvidence):
+            raise TriggerCaptureRefused(
+                "trigger_capture_invalid",
+                f"Admitted source observation {cap_digest} has unexpected envelope format.",
+            )
+        try:
+            expected_receipt = expected_source_admission_capture_receipt_digest(parsed)
+        except ValueError as exc:
+            raise TriggerCaptureRefused(
+                "trigger_capture_invalid",
+                f"Admitted source observation {cap_digest} has invalid receipt metadata: {exc}",
+            ) from exc
+        if parsed.producer_receipt_digest != expected_receipt:
+            raise TriggerCaptureRefused(
+                "trigger_capture_invalid",
+                f"Admitted source observation {cap_digest} receipt digest does not reproduce.",
+            )
     if capture_digest(parsed).tagged != cap_digest:
         raise TriggerCaptureRefused(
             "trigger_capture_invalid",
@@ -1551,7 +1565,9 @@ def _admit_one_direct_capture(
         ) from exc
 
     envelope: CaptureEnvelopeAny
-    if isinstance(peeked, CaptureEnvelope):
+    if isinstance(peeked, CaptureEnvelope) and not isinstance(
+        peeked.production_evidence, SourceAdmissionCaptureEvidence
+    ):
         read = service_read_playbill_capture(
             instance,
             request=CaptureReadRequest(

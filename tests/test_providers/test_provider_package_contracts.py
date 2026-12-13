@@ -5,13 +5,15 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from cruxible_client.contracts._legacy.providers import (
+    Provider,
+    ProviderRuntimeArtifactPayloadV1,
+    ProviderV2,
+)
 from cruxible_client.contracts.providers import (
     AcceptedProvider,
-    Provider,
     ProviderRuntimeArtifactPayload,
-    ProviderRuntimeArtifactPayloadV1,
     ProviderRuntimeManifest,
-    ProviderV2,
     provider_digest,
     provider_expected_implementation_records,
     provider_manifest_digest,

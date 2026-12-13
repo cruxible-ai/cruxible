@@ -9,11 +9,11 @@ from typing import get_args
 import pytest
 
 from cruxible_client import contracts
+from cruxible_client.contracts._legacy.captures import CaptureEnvelopeV1
 from cruxible_client.contracts.canonical import Sha256Value, typed_digest
 from cruxible_client.contracts.captures import (
     FOREIGN_SOURCE_COORDINATE_TYPE,
     FOREIGN_SOURCE_SELECTOR_TYPE,
-    CaptureEnvelopeV1,
     parse_capture_envelope,
 )
 from cruxible_client.contracts.claims import (

@@ -2444,7 +2444,7 @@ def _provider_card(
     *,
     surface: ReadSurface,
 ) -> GetProviderCard:
-    from cruxible_client.contracts.providers import ProviderV2
+    from cruxible_client.contracts.providers import is_runtime_provider
     from cruxible_core.service.discovery.discovery import operation_row
 
     with instance.bind_accepted_projection(coordinate) as projection:
@@ -2459,7 +2459,7 @@ def _provider_card(
         version=None if distribution is None else distribution.version,
         state=provider.lifecycle.state,
         operations=tuple(operation_row(provider, item) for item in provider.operations)
-        if isinstance(provider, ProviderV2)
+        if is_runtime_provider(provider)
         else (),
         next=(_render_get(surface, resolved.display, "proof"),),
     )

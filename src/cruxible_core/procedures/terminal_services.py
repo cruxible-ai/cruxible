@@ -24,7 +24,6 @@ from cruxible_core.procedures.egress import (
     TerminalEgressChildReceiptV3,
     TerminalEgressChildReceiptV4,
     TerminalEgressError,
-    TerminalEgressReceiptV2,
     TerminalEgressReceiptV4,
     TerminalEgressRequestV2,
     require_procedure_mandate,
@@ -150,7 +149,7 @@ class ProposalTerminalAdapter:
         changed_paths: tuple[str, ...] | None = None,
         delegation: ProcedureDelegation | None = None,
         unchanged: Mapping[str, UnchangedChildReceipt] | None = None,
-    ) -> TerminalEgressReceiptV2:
+    ) -> TerminalEgressReceiptV4:
         result = self.submit(
             request=request,
             admission=admission,

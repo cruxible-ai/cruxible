@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import re
+from datetime import datetime
 from typing import Annotated, Literal
 from urllib.parse import parse_qsl, urlsplit
 
@@ -530,6 +531,23 @@ class OpenSourceRequest(_StrictSourceModel):
     resource_budget_bytes: int = Field(ge=0)
 
 
+class SourceEffectiveTime(_StrictSourceModel):
+    tag: Literal["playbill-source-effective-time-v1"] = "playbill-source-effective-time-v1"
+    effective_from: datetime
+    effective_until: datetime | None = None
+
+    @model_validator(mode="after")
+    def _interval(self) -> SourceEffectiveTime:
+        if self.effective_from.tzinfo is None or self.effective_from.utcoffset() is None:
+            raise ValueError("source effective time must be timezone-aware")
+        if self.effective_until is not None:
+            if self.effective_until.tzinfo is None or self.effective_until.utcoffset() is None:
+                raise ValueError("source effective time must be timezone-aware")
+            if self.effective_until <= self.effective_from:
+                raise ValueError("source effective interval must be increasing")
+        return self
+
+
 __all__ = [
     "AttestationCoverage",
     "BodyAccessResult",
@@ -543,6 +561,7 @@ __all__ = [
     "ProvisionalSemanticReadCoordinate",
     "SemanticReadCoordinate",
     "SourceDereferenceResult",
+    "SourceEffectiveTime",
     "SourceHandle",
     "SourceReference",
     "SourceSchemaRegistry",

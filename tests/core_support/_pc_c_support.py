@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 
+from cruxible_client.contracts._legacy.captures import CaptureRunCoordinateV1
+from cruxible_client.contracts._legacy.providers import ProviderV1
 from cruxible_client.contracts.artifacts import (
     ArtifactIdentity,
     ArtifactPin,
@@ -15,13 +17,12 @@ from cruxible_client.contracts.captures import (
 )
 from cruxible_client.contracts.captures import (
     CaptureRetentionErasurePolicy,
-    CaptureRunCoordinateV1,
     CaptureSelectionBudget,
     authorize_erasure,
     capture_component_pin,
     capture_contract_digest,
 )
-from cruxible_client.contracts.providers import ProviderSigningKey, ProviderV1, provider_digest
+from cruxible_client.contracts.providers import ProviderSigningKey, provider_digest
 from cruxible_core.storage.cas import ContentAddressedBodyStore
 
 NOW = datetime(2026, 8, 16, 12, 0, tzinfo=UTC)

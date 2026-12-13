@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from cruxible_client.contracts._legacy.captures import CaptureRunCoordinateV1
 from cruxible_client.contracts.captures import (
-    CaptureRunCoordinateV1,
     build_cas_capture,
     capture_contract_digest,
 )

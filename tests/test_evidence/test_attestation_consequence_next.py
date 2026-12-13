@@ -8,15 +8,15 @@ from typing import Literal
 
 import pytest
 
+from cruxible_client.contracts._legacy.claim_attestations import (
+    ClaimAttestationStatementV1,
+    VerifiedClaimAttestationV1,
+)
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.captures import (
     COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT,
     capture_contract_path,
     render_capture_contract,
-)
-from cruxible_client.contracts.claim_attestations import (
-    ClaimAttestationStatementV1,
-    VerifiedClaimAttestationV1,
 )
 from cruxible_client.contracts.claim_types import (
     ClaimAttestationConsequencePolicy,

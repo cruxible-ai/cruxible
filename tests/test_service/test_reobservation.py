@@ -220,11 +220,11 @@ def test_an_unchanged_receipt_child_never_settles_into_a_target() -> None:
 
     from pydantic import ValidationError
 
+    from cruxible_client.contracts._legacy.receipts import TerminalEgressReceiptV3
     from cruxible_core.procedures.egress import (
         PreparedTerminalEgressV1,
         TerminalEgressChildReceiptV2,
         TerminalEgressChildReceiptV3,
-        TerminalEgressReceiptV3,
         TerminalEgressUnchangedReceiptV1,
     )
 
