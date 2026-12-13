@@ -6117,8 +6117,9 @@ def evaluate_proposal_tree(
         )
     )
     if parent.merkle.domains != merkle_domains:
-        # A compiler adoption (rev 77 -> rev 78) switches Merkle interior
-        # hashing once at that boundary; ordinary generations carry the trie.
+        # Generation 0 is pinned to Merkle v1 across compiler revisions, and a
+        # rev 77 -> rev 78 compiler adoption likewise switches interior hashing
+        # once at that boundary; ordinary generations carry the trie forward.
         with getattr(parent, "scope", nullcontext)():
             rebuilt_merkle = build_merkle_manifest(parent.members, domains=merkle_domains)
         if hasattr(parent, "selection"):

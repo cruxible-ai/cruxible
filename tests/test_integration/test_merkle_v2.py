@@ -61,7 +61,9 @@ from cruxible_core.compiler.compiler import (
     CURRENT_COMPILER,
     admits_revision_78,
     merkle_domains_for_compiler,
+    merkle_domains_for_generation,
 )
+from cruxible_core.ledger.bootstrap import genesis_semantic_root, verify_genesis
 from cruxible_core.ledger.checkpoints import checkpoint_body, checkpoint_path, write_checkpoint
 from cruxible_core.proposals.settlement import ChangeSetRecord
 from cruxible_core.runtime.instance import PlaybillInstance
@@ -491,3 +493,156 @@ def test_governed_upgrade_from_rev77_v1_to_rev78_v2_replays_from_genesis_and_che
     write_checkpoint(ckpt_dir, body, written_at="2026-12-12T00:00:00.000000Z")
     reopened_ckpt = PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
     assert reopened_ckpt.accepted_coordinate() == instance.accepted_coordinate()
+
+
+def test_rev78_pins_genesis_to_merkle_v1_and_transitions_to_v2_at_gen1(
+    tmp_path: Path,
+) -> None:
+    """Option A: gen 0 (genesis) stays pinned to Merkle v1 across compiler revisions;
+    gen 1+ under compiler revision 78 transitions cleanly to playbill-merkle-node-v2."""
+    from cruxible_core.ledger.bootstrap import bootstrap_root
+    from cruxible_core.ledger.semantic_root import compute_semantic_root
+    from tests.core_support._support import initialize_local
+
+    # Domain selection explicitly pins sequence=0 to v1 across both rev 77 and rev 78.
+    assert (
+        merkle_domains_for_generation(COMPILER_REVISION_77, sequence=0) == MANIFEST_MERKLE_DOMAINS
+    )
+    assert merkle_domains_for_generation(CURRENT_COMPILER, sequence=0) == MANIFEST_MERKLE_DOMAINS
+    assert (
+        merkle_domains_for_generation(COMPILER_REVISION_77, sequence=1) == MANIFEST_MERKLE_DOMAINS
+    )
+    assert merkle_domains_for_generation(CURRENT_COMPILER, sequence=1) == MANIFEST_MERKLE_V2_DOMAINS
+    with pytest.raises(ValueError, match="non-negative"):
+        merkle_domains_for_generation(CURRENT_COMPILER, sequence=-1)
+
+    # 1. Fresh instance initialized directly on Rev 78 (CURRENT_COMPILER).
+    #    Creation records gen 0 (genesis, pinned to Merkle v1) and gen 1 (base kit, Merkle v2).
+    instance, _owner = initialize_local(tmp_path)
+    assert instance.accepted_coordinate().compiler == CURRENT_COMPILER
+    history_init = instance.accepted_history()
+    assert len(history_init) >= 2
+    gen0 = history_init[0]
+    assert gen0.sequence == 0
+    gen1 = history_init[1]
+    assert gen1.sequence == 1
+    gen1_rec = gen1.record
+    assert isinstance(gen1_rec, ChangeSetRecord)
+    projected_gen1 = semantic_projection(instance.tree_at(gen1.oid))
+    assert (
+        gen1_rec.candidate.candidate_manifest_root == merkle_manifest_v2_root(projected_gen1).tagged
+    )
+    assert gen1_rec.candidate.candidate_manifest_root != merkle_manifest_root(projected_gen1).tagged
+
+    genesis_tree = instance.tree_at(gen0.oid)
+    projected_gen0 = semantic_projection(genesis_tree)
+    v1_gen0_root = merkle_manifest_root(projected_gen0, domains=MANIFEST_MERKLE_DOMAINS).tagged
+    v2_gen0_root = merkle_manifest_v2_root(projected_gen0).tagged
+    assert v1_gen0_root != v2_gen0_root
+
+    # Genesis semantic_root uses Merkle v1 explicitly and verifies identically.
+    parent = bootstrap_root(
+        instance_id=instance.descriptor.instance_id,
+        daemon_public_key=instance.trust_root.daemon_public_key,
+    )
+    changeset_digest, expected_semantic = genesis_semantic_root(genesis_tree, parent=parent)
+    expected_v1_semantic = compute_semantic_root(
+        manifest_root=v1_gen0_root,
+        changeset_digest=changeset_digest.tagged,
+        approval_digests=(),
+        parent=parent,
+    )
+    expected_v2_semantic = compute_semantic_root(
+        manifest_root=v2_gen0_root,
+        changeset_digest=changeset_digest.tagged,
+        approval_digests=(),
+        parent=parent,
+    )
+    assert expected_semantic == expected_v1_semantic
+    assert expected_semantic != expected_v2_semantic
+    assert gen0.semantic_root == expected_v1_semantic
+
+    verified_gen0 = verify_genesis(instance._ledger, gen0.oid, trust_root=instance.trust_root)
+    assert verified_gen0.semantic_root == expected_v1_semantic
+    assert verified_gen0.generation_root == gen0.generation_root
+
+    # Cold genesis-rooted recovery of the fresh Rev 78 instance verifies gen 0 (v1) -> gen 1 (v2).
+    init_ckpt_dir = instance._checkpoint_directory(instance.root)
+    checkpoint_path(init_ckpt_dir).unlink(missing_ok=True)
+    reopened_init = PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
+    assert reopened_init.accepted_coordinate() == instance.accepted_coordinate()
+    assert reopened_init.accepted_history()[0].semantic_root == expected_v1_semantic
+    assert reopened_init.accepted_history()[0].generation_root == gen0.generation_root
+
+    # Checkpoint summary at gen 1 commits to the v2 manifest root.
+    gen1_ckpt = checkpoint_body(
+        instance_id=instance.descriptor.instance_id,
+        object_format=instance.descriptor.git_object_format,
+        compiler=CURRENT_COMPILER,
+        genesis=instance.descriptor.genesis,
+        sequence=1,
+        git_oid=gen1.oid,
+        semantic_root=gen1.semantic_root.tagged,
+        generation_root=gen1.generation_root.tagged,
+        parent_generation_root=gen0.generation_root.tagged,
+        tree=instance.tree_at(gen1.oid),
+    )
+    assert gen1_ckpt.merkle_root == gen1_rec.candidate.candidate_manifest_root
+
+    # 2. Seed vocabulary + two accepted generations directly on Rev 78: gen 1+ use Merkle v2,
+    #    while gen 0's v1 semantic_root and generation_root remain unchanged.
+    transition_dir = tmp_path / "transition"
+    transition_dir.mkdir()
+    seeded, _seeded_owner = seed_write_surface(transition_dir)
+    assert seeded.accepted_coordinate().compiler == CURRENT_COMPILER
+    _write(seeded, _set(f"{KIND}/wi-gen1", "title", "first-under-rev78"))
+    _write(seeded, _set(f"{KIND}/wi-gen2", "title", "second-under-rev78"))
+    hist = seeded.accepted_history()
+    assert len(hist) >= 3
+    seeded_gen0 = hist[0]
+    seeded_gen0_tree = semantic_projection(seeded.tree_at(seeded_gen0.oid))
+    seeded_parent = bootstrap_root(
+        instance_id=seeded.descriptor.instance_id,
+        daemon_public_key=seeded.trust_root.daemon_public_key,
+    )
+    assert (
+        seeded_gen0.semantic_root
+        == genesis_semantic_root(seeded_gen0_tree, parent=seeded_parent)[1]
+    )
+
+    for gen in hist[1:]:
+        rec = gen.record
+        assert isinstance(rec, ChangeSetRecord)
+        proj = semantic_projection(seeded.tree_at(gen.oid))
+        assert rec.candidate.candidate_manifest_root == merkle_manifest_v2_root(proj).tagged
+        assert rec.candidate.candidate_manifest_root != merkle_manifest_root(proj).tagged
+
+    # 3. Cold genesis-rooted recovery replays gen 0 (v1) -> gen 1+ (v2) with identical coordinates.
+    ckpt_dir = seeded._checkpoint_directory(seeded.root)
+    checkpoint_path(ckpt_dir).unlink(missing_ok=True)
+    cold = PlaybillInstance.open(seeded.root, trust_root=seeded.trust_root)
+    assert cold.accepted_coordinate() == seeded.accepted_coordinate()
+    assert cold.accepted_history()[0].semantic_root == seeded_gen0.semantic_root
+    assert cold.accepted_history()[0].generation_root == seeded_gen0.generation_root
+
+    # 4. Verified replay checkpoint at head reproduces v2 root and reopens cleanly.
+    head = cold.accepted_history()[-1]
+    prev = cold.accepted_history()[-2]
+    head_rec = head.record
+    assert isinstance(head_rec, ChangeSetRecord)
+    head_ckpt = checkpoint_body(
+        instance_id=cold.descriptor.instance_id,
+        object_format=cold.descriptor.git_object_format,
+        compiler=cold.accepted_coordinate().compiler,
+        genesis=cold.descriptor.genesis,
+        sequence=head.sequence,
+        git_oid=head.oid,
+        semantic_root=head.semantic_root.tagged,
+        generation_root=head.generation_root.tagged,
+        parent_generation_root=prev.generation_root.tagged,
+        tree=cold.tree_at(head.oid),
+    )
+    assert head_ckpt.merkle_root == head_rec.candidate.candidate_manifest_root
+    write_checkpoint(ckpt_dir, head_ckpt, written_at="2026-12-12T00:00:00.000000Z")
+    warm = PlaybillInstance.open(seeded.root, trust_root=seeded.trust_root)
+    assert warm.accepted_coordinate() == seeded.accepted_coordinate()

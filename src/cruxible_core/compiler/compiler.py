@@ -165,9 +165,34 @@ def admits_revision_78(compiler: CompilerCoordinate) -> bool:
 def merkle_domains_for_compiler(
     compiler: CompilerCoordinate,
 ) -> MerkleDomainFamily[SemanticMerkleRoot]:
-    """Return the manifest Merkle domain family bound to ``compiler``."""
+    """Return the manifest Merkle domain family bound to ``compiler`` for generations 1+.
+
+    For generation-aware callers (including genesis / generation 0), use
+    :func:`merkle_domains_for_generation`.
+    """
 
     return MANIFEST_MERKLE_V2_DOMAINS if admits_revision_78(compiler) else MANIFEST_MERKLE_DOMAINS
+
+
+def merkle_domains_for_generation(
+    compiler: CompilerCoordinate,
+    *,
+    sequence: int,
+) -> MerkleDomainFamily[SemanticMerkleRoot]:
+    """Return the manifest Merkle domain family for one generation.
+
+    Generation 0 (genesis) is explicitly pinned to ``playbill-merkle-node-v1``
+    (``MANIFEST_MERKLE_DOMAINS``) across all compiler revisions so bootstrap
+    semantic roots never drift across compiler upgrades. Generations 1+ use
+    :func:`merkle_domains_for_compiler` (``playbill-merkle-node-v2`` under
+    compiler revision 78+).
+    """
+
+    if sequence < 0:
+        raise ValueError(f"generation sequence must be non-negative: {sequence}")
+    if sequence == 0:
+        return MANIFEST_MERKLE_DOMAINS
+    return merkle_domains_for_compiler(compiler)
 
 
 __all__ = [
@@ -194,5 +219,6 @@ __all__ = [
     "compiler_revision_label",
     "current_compiler_coordinate",
     "merkle_domains_for_compiler",
+    "merkle_domains_for_generation",
     "require_installed_compiler",
 ]

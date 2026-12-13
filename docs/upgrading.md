@@ -211,12 +211,14 @@ The 0.8.x line writes compiler revision 78 (`merkle-node-v2`) at genesis and
 retains earlier shipped revisions (`73`–`77`) as active upgrade sources:
 
 - Revision 78 (`merkle-node-v2`, genesis default): switches semantic manifest
-  Merkle interior hashing to `playbill-merkle-node-v2` (canonical 16-way
-  interior chunking via `playbill-merkle-chunk-v2` and `playbill-merkle-root-v2`)
-  for `O(log N)` single-Claim inclusion proofs and incremental updates across
-  both sharded `claims/{ab}/` and unsharded `subjects/{kind}/` directories,
-  while keeping the frozen `playbill-merkle-node-v1` verifier untouched for
-  revisions 73–77.
+  Merkle interior hashing for accepted generations `1+` to
+  `playbill-merkle-node-v2` (canonical 16-way interior chunking via
+  `playbill-merkle-chunk-v2` and `playbill-merkle-root-v2`) for `O(log N)`
+  single-Claim inclusion proofs and incremental updates across both sharded
+  `claims/{ab}/` and unsharded `subjects/{kind}/` directories, while keeping
+  generation `0` (genesis) pinned to `playbill-merkle-node-v1` across all
+  compiler revisions and preserving the frozen `playbill-merkle-node-v1`
+  verifier untouched for revisions 73–77.
 
 ## Compilers in 0.7.0
 

@@ -111,7 +111,7 @@ from cruxible_client.contracts.types import (
     GitObjectFormat,
 )
 from cruxible_core.claims.closure import build_dependency_index
-from cruxible_core.compiler.compiler import merkle_domains_for_compiler
+from cruxible_core.compiler.compiler import merkle_domains_for_generation
 from cruxible_core.compiler.upgrades import compiler_after_record
 from cruxible_core.indexes.claims.claim_subject_index import build_claim_subject_index
 from cruxible_core.ledger.bootstrap import VerifiedGenesis, generation_root
@@ -410,7 +410,7 @@ def checkpoint_body(
                         record_raw, path=record_path
                     ).compiler_digest
                 )
-        merkle_domains = merkle_domains_for_compiler(record_compiler)
+        merkle_domains = merkle_domains_for_generation(record_compiler, sequence=sequence)
         merkle_root_tagged = (
             build_merkle_manifest(resolved)
             if merkle_domains == MANIFEST_MERKLE_DOMAINS
@@ -827,8 +827,9 @@ def verify_checkpoint(
                 raise ReplayCheckpointError(
                     "checkpoint member manifest differs from its coordinate tree"
                 )
-            record_domains = merkle_domains_for_compiler(
-                CompilerCoordinate(rule_digest=records[-1].compiler_digest)
+            record_domains = merkle_domains_for_generation(
+                CompilerCoordinate(rule_digest=records[-1].compiler_digest),
+                sequence=body.sequence,
             )
             merkle = verify_merkle_tree(
                 members, claimed_root=body.merkle_root, domains=record_domains
@@ -854,8 +855,9 @@ def verify_checkpoint(
     # The trie is rebuilt from the re-derived members and its root is required to
     # reproduce, so the warm cache the suffix updates in place is proven at the
     # cold start rather than trusted from the file.
-    record_domains = merkle_domains_for_compiler(
-        CompilerCoordinate(rule_digest=records[-1].compiler_digest)
+    record_domains = merkle_domains_for_generation(
+        CompilerCoordinate(rule_digest=records[-1].compiler_digest),
+        sequence=body.sequence,
     )
     try:
         merkle = verify_merkle_tree(
