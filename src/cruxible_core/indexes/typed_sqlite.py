@@ -279,6 +279,7 @@ def authenticate_source_rows(projection: Any, *, repository: Any) -> None:
             "provider_retained_locks",
             "provider_operations",
             "runbook_lines",
+            "claim_evidence_uses",
             *(owner.table for owner in OWNER_CODECS),
         ):
             info = expected.execute(f"PRAGMA table_info({table})").fetchall()
@@ -438,8 +439,44 @@ def replace_rows(
             connection, "SELECT path,identity,kind FROM artifact_lookup WHERE path IN ({})", changed
         )
     )
+    from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
+
+    attached_live_claims: list[tuple[str, tuple[tuple[str, str, str], ...]]] = []
+    retired_attachment_claims: set[str] = set()
+    attached_claim_identities: set[str] = set()
+    for row in parsed.envelopes:
+        if row.kind != "claim-evidence":
+            continue
+        attachment = parse_claim_evidence(sources[row.path], path=row.path)
+        claim_qual = attachment.claim.qualified
+        attached_claim_identities.add(claim_qual)
+        if attachment.lifecycle.state == "live":
+            attached_live_claims.append(
+                (
+                    claim_qual,
+                    tuple(
+                        (c.citation_id, c.capture_digest, c.role)
+                        for c in attachment.backing.citations
+                    ),
+                )
+            )
+        else:
+            retired_attachment_claims.add(claim_qual)
+    replaced_evidence_identities = [
+        identity for _path, identity, kind in replaced if kind == "claim-evidence"
+    ]
+    if replaced_evidence_identities:
+        for row in select_in(
+            connection,
+            "SELECT DISTINCT claim_identity FROM claim_evidence WHERE identity IN ({})",
+            replaced_evidence_identities,
+        ):
+            attached_claim_identities.add(str(row[0]))
+            retired_attachment_claims.add(str(row[0]))
     # W8: the replaced Claims' evidence state before the change (keyed reads).
-    evidence_claims = {identity for identity, _subject, _predicate in unit_claims}
+    evidence_claims = {
+        identity for identity, _subject, _predicate in unit_claims
+    } | attached_claim_identities
     evidence_before = evidence_states(connection, evidence_claims)
     from cruxible_core.indexes.provider_heads import remove_provider_domains
 
@@ -494,6 +531,11 @@ def replace_rows(
         connection,
         "DELETE FROM runbook_lines WHERE source_identity IN ({})",
         [identity for _path, identity, kind in replaced if kind == "runbook"],
+    )
+    execute_in(
+        connection,
+        "DELETE FROM claim_evidence_uses WHERE evidence_identity IN ({})",
+        replaced_evidence_identities,
     )
     identities = [identity for _path, identity, _kind in replaced]
     touched_pin_targets: set[str] = {
@@ -669,6 +711,8 @@ def replace_rows(
         input_guard=input_guard,
         capture_sections=capture_sections,
         capture_observed_at=capture_observed_at,
+        attached_live_claims=attached_live_claims,
+        refresh_claims=retired_attachment_claims,
     )
     if not changed:
         rebuild_evidence_counts(connection)

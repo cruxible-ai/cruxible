@@ -134,6 +134,7 @@ from cruxible_core.authoring.lowering import (
     claim_staging_order,
 )
 from cruxible_core.compiler.compiler import admits_revision_74
+from cruxible_core.derived.derived_state import edited_paths
 from cruxible_core.evidence.claim_reobservations import reobservations_at
 from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProjectionCoordinate
 from cruxible_core.indexes.subject_identity import (
@@ -435,6 +436,7 @@ class _RepinPlanner:
         request_id: str | None = None,
         staged_rebinds: Mapping[str, ClaimArtifact] | None = None,
         staged_source_tree: Mapping[str, bytes] | None = None,
+        staged_changed_paths: Iterable[str] | None = None,
     ) -> None:
         self.instance = instance
         self.head = head
@@ -462,6 +464,10 @@ class _RepinPlanner:
             dict(staged_rebinds) if staged_rebinds else {}
         )
         self._staged_source_tree: Mapping[str, bytes] | None = staged_source_tree
+        self._staged_changed_paths: tuple[str, ...] | None = (
+            None if staged_changed_paths is None else tuple(staged_changed_paths)
+        )
+        self._staged_attachments_by_claim: dict[str, tuple[str, ...]] | None = None
         self._door_contradictions: dict[str, bool] = {}
         self._citation_drift_cache: dict[tuple[str, str], str | None] = {}
         self._workspace_observation_parsed: bool = False
@@ -493,9 +499,74 @@ class _RepinPlanner:
             return self._staged_source_tree[path]
         return self.head_tree.get(path)
 
+    def _staged_attachment_paths_by_claim(self) -> dict[str, tuple[str, ...]]:
+        """Group only changed staged ``claim-evidence/`` paths by owning Claim identity."""
+
+        if self._staged_attachments_by_claim is not None:
+            return self._staged_attachments_by_claim
+        grouped: dict[str, list[str]] = {}
+        if self._staged_source_tree is not None:
+            candidate_paths: Iterable[str] | None = self._staged_changed_paths
+            if candidate_paths is None:
+                candidate_paths = edited_paths(self.head_tree, self._staged_source_tree)
+            if candidate_paths is None:
+                candidate_paths = self._staged_source_tree
+            att_candidates = [
+                path for path in candidate_paths if path.startswith("claim-evidence/")
+            ]
+            if att_candidates:
+                from cruxible_client.contracts.claim_evidence_attachments import (
+                    parse_claim_evidence,
+                )
+
+                for path in att_candidates:
+                    raw = self._staged_source_tree.get(path)
+                    if raw is None:
+                        continue
+                    att = parse_claim_evidence(raw, path=path)
+                    grouped.setdefault(att.claim.qualified, []).append(path)
+        self._staged_attachments_by_claim = {
+            claim_id: tuple(sorted(paths)) for claim_id, paths in grouped.items()
+        }
+        return self._staged_attachments_by_claim
+
+    def _live_attachments_for_claim(self, claim: ClaimArtifact) -> tuple[Any, ...]:
+        """Return live ClaimEvidenceAttachments for ``claim`` in O(accepted + changed)."""
+
+        from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
+        from cruxible_core.service.evidence.attachments import active_claim_evidence_rows
+
+        overlay_tree: Mapping[str, bytes] = (
+            self.head_tree
+            if self._staged_source_tree is None
+            else ChainMap(cast(Any, self._staged_source_tree), cast(Any, self.head_tree))
+        )
+        with self.instance.bind_accepted_projection(self.head) as proj:
+            att_rows = active_claim_evidence_rows(
+                proj.typed.connection, (claim.identity.qualified,)
+            ).get(claim.identity.qualified, ())
+        att_paths = {att_path for att_path, _digest in att_rows}
+        att_paths.update(self._staged_attachment_paths_by_claim().get(claim.identity.qualified, ()))
+        live_atts: list[Any] = []
+        for att_path in sorted(att_paths):
+            raw_att = overlay_tree.get(att_path)
+            if raw_att is None:
+                continue
+            att = parse_claim_evidence(raw_att, path=att_path)
+            if att.lifecycle.state == "live" and att.claim == claim.identity:
+                live_atts.append(att)
+        return tuple(live_atts)
+
     def collect_workspace_sources(self, claim: ClaimArtifact, *, is_staged: bool = False) -> None:
         """Record any live workspace source IDs cited by ``claim`` for scoped client observation."""
 
+        live_atts: tuple[Any, ...] | None = None
+        effective_override: set[str] | None = None
+        if is_staged:
+            live_atts = self._live_attachments_for_claim(claim)
+            effective_override = set(claim.backing.capture_digests)
+            for att in live_atts:
+                effective_override.update(att.backing.capture_digests)
         try:
             commitments, _unavailable = claim_citation_commitments(
                 self.instance,
@@ -503,9 +574,9 @@ class _RepinPlanner:
                 coordinate=self.head,
                 store=self.read_context.body_store(),
                 claim_types={},
-                effective_captures_override=(
-                    set(claim.backing.capture_digests) if is_staged else None
-                ),
+                effective_captures_override=effective_override,
+                include_accepted_inline=not is_staged,
+                staged_live_attachments=live_atts,
             )
         except CruxibleError:
             return
@@ -779,6 +850,19 @@ class _RepinPlanner:
 
         prev_by_digest = {item.capture_digest: item for item in predecessor_captures}
         kept_set = set(successor.backing.capture_digests)
+        from cruxible_core.service.evidence.attachments import merge_claim_with_attachments
+
+        overlay_tree: Mapping[str, bytes] = (
+            self.head_tree
+            if self._staged_source_tree is None
+            else ChainMap(cast(Any, self._staged_source_tree), cast(Any, self.head_tree))
+        )
+        live_atts = self._live_attachments_for_claim(successor)
+        for att in live_atts:
+            kept_set.update(att.backing.capture_digests)
+        effective_successor = (
+            merge_claim_with_attachments(successor, live_atts) if live_atts else successor
+        )
         evidence_items = [item for item in predecessor_captures if item.capture_digest in kept_set]
         new_digests = sorted(
             (digest for digest in kept_set if digest not in prev_by_digest),
@@ -788,14 +872,9 @@ class _RepinPlanner:
             return tuple(
                 sorted(evidence_items, key=lambda item: item.capture_digest.encode("ascii"))
             )
-        overlay_tree: Mapping[str, bytes] = (
-            self.head_tree
-            if self._staged_source_tree is None
-            else ChainMap(cast(Any, self._staged_source_tree), cast(Any, self.head_tree))
-        )
         staged_cc_paths = frozenset(
             capture_contract_path(pin.target.name)
-            for pin in successor.pins
+            for pin in effective_successor.pins
             if pin.role == "capture-contract"
         )
         contract_cache: dict[str, Any] = {}
@@ -826,7 +905,7 @@ class _RepinPlanner:
             if resolved_contract is None:
                 return None
             verdict_item, _admissions, _captured = build_capture_verdict_evidence(
-                successor,
+                effective_successor,
                 claim_type=claim_type,
                 capture_digest=cap_digest,
                 capture_contract=resolved_contract,
@@ -979,14 +1058,23 @@ class _RepinPlanner:
         cid = claim.identity.name
         added_citation_ids: set[str] | None = None
         effective_override: set[str] | None = None
+        staged_live_atts: tuple[Any, ...] | None = None
         if rebind_predecessor is not None:
+            staged_live_atts = self._live_attachments_for_claim(claim)
             effective_override = set(claim.backing.capture_digests)
+            for att in staged_live_atts:
+                effective_override.update(att.backing.capture_digests)
             prev_ids = {item.citation_id for item in rebind_predecessor.backing.citations}
             added_citation_ids = {
                 item.citation_id
                 for item in claim.backing.citations
                 if item.citation_id not in prev_ids
             }
+            for att in staged_live_atts:
+                for item in att.backing.citations:
+                    if item.citation_id not in prev_ids:
+                        added_citation_ids.add(item.citation_id)
+        reason: str | None = None
         try:
             commitments, unavailable = claim_citation_commitments(
                 self.instance,
@@ -995,6 +1083,8 @@ class _RepinPlanner:
                 store=self.read_context.body_store(),
                 claim_types={},
                 effective_captures_override=effective_override,
+                include_accepted_inline=rebind_predecessor is None,
+                staged_live_attachments=staged_live_atts,
             )
         except CruxibleError:
             return "unavailable_citation"
@@ -2678,6 +2768,7 @@ def validate_inherited_backing_lowering(
     successor: ClaimArtifact,
     expected_upstream_pins: tuple[InheritedBackingPin, ...],
     evaluation_time: datetime | None = None,
+    staged_changed_paths: Iterable[str] | None = None,
 ) -> tuple[str, str, str, str, str] | None:
     """Enforce full repin classification and eligibility checks during generic lowering.
 
@@ -2726,9 +2817,13 @@ def validate_inherited_backing_lowering(
             allow_same_request_token=bound_same_req,
             request_id=bound_request_id,
             staged_source_tree=candidate_base_tree,
+            staged_changed_paths=staged_changed_paths,
         )
     if planner._staged_source_tree is None:
         planner._staged_source_tree = candidate_base_tree
+        if staged_changed_paths is not None:
+            planner._staged_changed_paths = tuple(staged_changed_paths)
+            planner._staged_attachments_by_claim = None
 
     for expected_pin in expected_upstream_pins:
         u_id = expected_pin.claim_id
@@ -2806,6 +2901,9 @@ def validate_inherited_backing_lowering(
                 planner._staged_rebinds[u_id] = staged_claim_parsed
                 if planner._staged_source_tree is None:
                     planner._staged_source_tree = candidate_base_tree
+                    if staged_changed_paths is not None:
+                        planner._staged_changed_paths = tuple(staged_changed_paths)
+                        planner._staged_attachments_by_claim = None
 
         edge = planner._classify_edge(
             upstream_id=u_id,
@@ -3011,6 +3109,12 @@ def validate_repin_settlement_eligibility(
 
     proposal_id = str(proposal.admission.proposal_id)
     now = evaluation_time if evaluation_time is not None else utc_now()
+    proposal_candidate = getattr(proposal, "candidate", None)
+    proposal_changed_paths: tuple[str, ...] | None = (
+        tuple(member.path for member in proposal_candidate.members)
+        if proposal_candidate is not None
+        else None
+    )
     planner = _RepinPlanner(
         instance,
         head=base,
@@ -3025,6 +3129,7 @@ def validate_repin_settlement_eligibility(
         allow_same_request_token=allow_same_request_token,
         request_id=request_id,
         staged_source_tree=candidate_tree,
+        staged_changed_paths=proposal_changed_paths,
     )
     if workspace_observation is not None:
         _obs, obs_invalid = planner._parse_workspace_observation()
@@ -3100,6 +3205,7 @@ def validate_repin_settlement_eligibility(
                 successor=successor,
                 expected_upstream_pins=source.expected_upstream_pins,
                 evaluation_time=now,
+                staged_changed_paths=proposal_changed_paths,
             )
             if refusal is not None:
                 code, _element, message, _repair_kind, _repair_description = refusal
@@ -3489,6 +3595,7 @@ def plan_repins_for_write(
     request_id: str | None = None,
     staged_rebinds: Mapping[str, ClaimArtifact] | None = None,
     staged_source_tree: Mapping[str, bytes] | None = None,
+    staged_changed_paths: Iterable[str] | None = None,
 ) -> tuple[_RepinPlanner, _RepinPlan, tuple[str, ...], WriteRefusal | None]:
     """Run one unified topologically ordered ``_RepinPlanner`` across all ``RepinChange`` items.
 
@@ -3505,6 +3612,7 @@ def plan_repins_for_write(
         request_id=request_id,
         staged_rebinds=staged_rebinds,
         staged_source_tree=staged_source_tree,
+        staged_changed_paths=staged_changed_paths,
     )
     if refusal is not None and not required_sources:
         raise WriteRefusalError(

@@ -108,7 +108,7 @@ def test_every_accepted_generation_settles_in_the_one_receipt(
     records = _records(_reopen(instance))
     # Creation's base kit settles first, in the same receipt.
     assert [type(record) for record in records] == [ChangeSetRecord] * (_GENERATIONS + 1)
-    assert {record.tag for record in records} == {"playbill-changeset-v3"}
+    assert {record.tag for record in records} == {"playbill-changeset-v4"}
     assert {record.candidate.tag for record in records} == {"playbill-candidate-v2"}
 
 

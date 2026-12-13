@@ -24,6 +24,7 @@ from cruxible_client.contracts.claim_types import (
     effective_canonical_form,
     parse_claim_type,
 )
+from cruxible_client.contracts.claim_verdicts import CaptureVerdictEvidence
 from cruxible_client.contracts.claims import (
     AcceptedClaim,
     ClaimArtifact,
@@ -199,6 +200,7 @@ def _fact_row(
     bodies: dict[str, Any] | None = None,
     key_normalizers: dict[str, KeyNormalizer | None] | None = None,
     reobservation_keys: Callable[..., tuple[ReobservationKey, ...] | None] | None = None,
+    extra_verdict_captures: tuple[CaptureVerdictEvidence, ...] = (),
 ) -> ClaimFactRowV1:
     """Assemble one Claim's verdict inputs exactly as the verdict service does.
 
@@ -228,6 +230,12 @@ def _fact_row(
         history=history,
         law_digest=evidence.law_digest,
     )
+    from cruxible_core.service.evidence.attachments import merge_verdict_captures
+
+    all_verdict_captures = merge_verdict_captures(
+        evidence.verdict_captures,
+        extra_verdict_captures,
+    )
     captures = tuple(
         item.model_copy(
             update={
@@ -240,7 +248,7 @@ def _fact_row(
                 )
             }
         )
-        for item in evidence.verdict_captures
+        for item in all_verdict_captures
     )
     subject_content_digest, object_content_digest = _referent_digests(tree, claim)
     referent_current = (
@@ -730,45 +738,78 @@ class _AcceptedQueryFactsRead:
         shared = reader is not None and reader.content_observed()
         bound = ExitStack()
         reobservation_keys = None
-        if shared and reader is not None and isinstance(self._instance, PlaybillInstance):
-            projection = bound.enter_context(
-                self._instance.bind_accepted_projection(self._coordinate)
+        attached_captures_by_claim: dict[str, tuple[CaptureVerdictEvidence, ...]] = {}
+        uncached_claims: list[tuple[str, ClaimArtifact]] = []
+        for path in self._claim_paths:
+            if path in self._rows:
+                continue
+            claim = self._claims.get(path)
+            if claim is None:
+                claim = parse_claim(tree[path], path=path)
+                self._claims[path] = claim
+            if self._predicates is not None and claim.statement.predicate not in self._predicates:
+                continue
+            if not include_retired and claim.lifecycle.state != "live":
+                continue
+            uncached_claims.append((path, claim))
+        bound_projection = (
+            bound.enter_context(self._instance.bind_accepted_projection(self._coordinate))
+            if isinstance(self._instance, PlaybillInstance) and (shared or uncached_claims)
+            else None
+        )
+        if (
+            bound_projection is not None
+            and isinstance(self._instance, PlaybillInstance)
+            and uncached_claims
+        ):
+            from cruxible_core.service.evidence.attachments import (
+                batch_active_attachment_verdict_captures,
             )
+
+            if self._context is not None:
+                for _path, claim in uncached_claims:
+                    self._context.note_claim_attachments(claim.identity.qualified)
+            attached_captures_by_claim = batch_active_attachment_verdict_captures(
+                self._instance,
+                self._coordinate,
+                tuple(claim.identity.qualified for _path, claim in uncached_claims),
+                connection=bound_projection.typed.connection,
+                note_paths=None if self._context is None else self._context.note_paths,
+            )
+        if (
+            shared
+            and reader is not None
+            and bound_projection is not None
+            and isinstance(self._instance, PlaybillInstance)
+        ):
+            from cruxible_core.service.evidence.attachments import merge_verdict_captures
+
             observed = reader
             capture_keys_cache: dict[str, tuple[str, str] | None] = (
                 self._shared_cache.capture_keys if self._shared_cache is not None else {}
             )
-            # Prefetch every capture digest for uncached rows in one batched SQL query.
+            # Prefetch every capture digest (inline + active attachments) in one batched query.
             uncached_captures: list[str] = []
-            for path in self._claim_paths:
-                if path in self._rows:
-                    continue
-                claim = self._claims.get(path)
-                if claim is None:
-                    claim = parse_claim(tree[path], path=path)
-                    self._claims[path] = claim
-                if (
-                    self._predicates is not None
-                    and claim.statement.predicate not in self._predicates
-                ):
-                    continue
-                if not include_retired and claim.lifecycle.state != "live":
-                    continue
+            for path, claim in uncached_claims:
                 ev = history.law_evidence.get(path)
                 if ev is not None:
-                    for item in ev.verdict_captures:
+                    merged_ev_captures = merge_verdict_captures(
+                        ev.verdict_captures,
+                        attached_captures_by_claim.get(claim.identity.qualified, ()),
+                    )
+                    for item in merged_ev_captures:
                         if item.capture_digest not in capture_keys_cache:
                             uncached_captures.append(item.capture_digest)
             if uncached_captures:
                 prefetch_content_keys_on(
-                    projection.typed.connection, uncached_captures, capture_keys_cache
+                    bound_projection.typed.connection, uncached_captures, capture_keys_cache
                 )
 
             def reobservation_keys(
                 claim: ClaimArtifact, captures: tuple[Any, ...]
             ) -> tuple[ReobservationKey, ...] | None:
                 keys = claim_keys_on(
-                    projection.typed.connection,
+                    bound_projection.typed.connection,
                     observed,
                     claim,
                     [item.capture_digest for item in captures],
@@ -817,6 +858,9 @@ class _AcceptedQueryFactsRead:
                         reobservation_keys=reobservation_keys,
                         bodies=self._consulted_bodies,
                         key_normalizers=self._key_normalizers,
+                        extra_verdict_captures=attached_captures_by_claim.get(
+                            claim.identity.qualified, ()
+                        ),
                     )
                     self._rows[path] = row
                 rows.append(row)

@@ -19,6 +19,10 @@ from cruxible_client.contracts.captures import (
     parse_capture_envelope,
 )
 from cruxible_client.contracts.cas_contracts import BodyAccessContext, BodyProjectionProtocol
+from cruxible_client.contracts.claim_evidence_attachments import (
+    ClaimEvidenceAttachment,
+    parse_claim_evidence,
+)
 from cruxible_client.contracts.claims import claim_citation_references, parse_claim
 from cruxible_client.contracts.errors import ProjectionFormatError
 from cruxible_client.contracts.notes import capture_section
@@ -33,6 +37,11 @@ from cruxible_core.evidence.citation_relations import (
     _digest_identity,
     _same_version_span_key,
     external_source_relation_subject,
+)
+from cruxible_core.indexes.evidence.evidence_counts import (
+    apply_independent_evidence_deltas,
+    remove_independent_evidence_counts,
+    replace_independent_evidence_counts,
 )
 from cruxible_core.indexes.projection import ProjectionBuildInputGuard
 from cruxible_core.indexes.sql_batch import (
@@ -113,6 +122,10 @@ CREATE TABLE citation_uses (
         (owner_kind='attestation' AND origin IS NULL AND role IS NULL AND use_key=capture_digest))
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX citations_by_capture ON citation_uses(capture_digest,owner_kind,owner_key,use_key);
+CREATE TABLE claim_inline_citations (
+ claim_identity TEXT NOT NULL, citation_id TEXT NOT NULL,
+ PRIMARY KEY(claim_identity,citation_id)
+) STRICT, WITHOUT ROWID;
 CREATE TABLE citation_group_members (
  group_kind TEXT NOT NULL CHECK(group_kind IN ('capture','exact_external','same_version_span')),
  group_key TEXT NOT NULL, claim_identity TEXT NOT NULL, citation_id TEXT NOT NULL,
@@ -307,7 +320,13 @@ def remove_owner_citations(
                 keys,
                 prefix=(kind,),
             )
+        remove_independent_evidence_counts(connection, selected["Claim"])
         _prune_claim_cited_captures(connection, claim_captures)
+        execute_in(
+            connection,
+            "DELETE FROM claim_inline_citations WHERE claim_identity IN ({})",
+            selected["Claim"],
+        )
         execute_in(
             connection,
             "DELETE FROM citation_group_members WHERE claim_identity IN ({})",
@@ -321,6 +340,80 @@ def remove_owner_citations(
         raise
 
 
+def _active_claim_evidence_citations(
+    connection: sqlite3.Connection, claim_identities: list[str]
+) -> dict[str, list[tuple[str, str, str, str]]]:
+    """Return active live ClaimEvidenceAttachment citations grouped by Claim identity."""
+
+    if not claim_identities:
+        return {}
+    try:
+        rows = select_in(
+            connection,
+            "SELECT ce.claim_identity, u.citation_id, u.capture_digest, u.origin, u.role "
+            "FROM claim_evidence ce "
+            "JOIN claim_evidence_uses u ON u.evidence_identity = ce.identity "
+            "WHERE ce.lifecycle = 'live' AND ce.claim_identity IN ({}) "
+            "ORDER BY ce.claim_identity, u.citation_id",
+            sorted(set(claim_identities)),
+        )
+    except sqlite3.OperationalError as exc:
+        if "no such table: claim_evidence" in str(exc):
+            return {}
+        raise
+    grouped: dict[str, list[tuple[str, str, str, str]]] = {}
+    for claim_identity, citation_id, cap_digest, origin, role in rows:
+        grouped.setdefault(str(claim_identity), []).append(
+            (str(citation_id), str(cap_digest), str(origin), str(role))
+        )
+    return grouped
+
+
+def _attachment_is_active(connection: sqlite3.Connection, claim_identity: str) -> bool:
+    """Whether a live attachment on ``claim_identity`` has a published Claim row."""
+
+    return (
+        connection.execute(
+            "SELECT 1 FROM claims WHERE identity = ? LIMIT 1",
+            (claim_identity,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _cached_capture_summary(
+    connection: sqlite3.Connection,
+    claim_identity: str,
+    citation_id: str,
+    digest: str,
+) -> _CaptureSummary | None:
+    """Reuse existing SQL capture + group rows without rereading CAS when already indexed."""
+
+    row = connection.execute(
+        "SELECT logical_source_id, evidence_commitment_digest, commitment_digest_kind "
+        "FROM captures WHERE capture_digest = ?",
+        (digest,),
+    ).fetchone()
+    if row is None:
+        return None
+    groups = [
+        (str(kind), str(key))
+        for kind, key in connection.execute(
+            "SELECT group_kind, group_key FROM citation_group_members "
+            "WHERE claim_identity = ? AND citation_id = ?",
+            (claim_identity, citation_id),
+        )
+    ]
+    if not groups:
+        return None
+    return (
+        None if row[0] is None else str(row[0]),
+        str(row[1]),
+        str(row[2]),
+        groups,
+    )
+
+
 def populate_citations(
     connection: sqlite3.Connection,
     sources: Mapping[str, bytes],
@@ -330,6 +423,7 @@ def populate_citations(
     input_guard: ProjectionBuildInputGuard | None = None,
     capture_sections: dict[str, tuple[str, tuple[str, ...], str] | None] | None = None,
     capture_observed_at: dict[str, int] | None = None,
+    reconcile_claim_evidence: Iterable[str] = (),
 ) -> None:
     """Replace changed Claim owners after typed owner publication, with exact source IDs."""
     # SAVEPOINT composes with a larger transaction and rolls back a partial owner
@@ -342,6 +436,7 @@ def populate_citations(
     # in this call can remove it before a later owner cites it again.
     capture_summaries: dict[str, _CaptureSummary] = {}
     claims: list[tuple[str, Any]] = []
+    attachments: list[ClaimEvidenceAttachment] = []
 
     def insert_capture(digest: str) -> _CaptureSummary:
         summary = capture_summaries.get(digest)
@@ -382,6 +477,9 @@ def populate_citations(
                         (key, digest, digest),
                     )
                 continue
+            if path.startswith("claim-evidence/"):
+                attachments.append(parse_claim_evidence(content, path=path))
+                continue
             if not path.startswith("claims/"):
                 continue
             claim = parse_claim(content, path=path)
@@ -392,11 +490,17 @@ def populate_citations(
         # Preserve inherited citations and groups. Their identities commit their
         # exact values; only relationships removed or added by this batch change.
         owned = [identity for identity, _claim in claims]
+        owned_set = set(owned)
+        active_attached = _active_claim_evidence_citations(connection, owned)
         uses: list[tuple[object, ...]] = []
+        inline_rows: list[tuple[object, ...]] = []
         members: list[tuple[object, ...]] = []
         added_claim_captures: dict[str, tuple[str | None, str, str]] = {}
         for identity, claim in claims:
+            seen_citation_ids: set[str] = set()
             for reference in claim_citation_references(claim):
+                seen_citation_ids.add(reference.citation_id)
+                inline_rows.append((identity, reference.citation_id))
                 digest = reference.capture_digest
                 logical_source_id, commitment_digest, digest_kind, groups = insert_capture(digest)
                 if digest not in added_claim_captures:
@@ -416,6 +520,25 @@ def populate_citations(
                     )
                 )
                 members.extend((kind, key, identity, reference.citation_id) for kind, key in groups)
+            for citation_id, digest, origin, role in active_attached.get(identity, ()):
+                if citation_id in seen_citation_ids:
+                    continue
+                seen_citation_ids.add(citation_id)
+                cached = _cached_capture_summary(connection, identity, citation_id, digest)
+                if cached is None:
+                    logical_source_id, commitment_digest, digest_kind, groups = insert_capture(
+                        digest
+                    )
+                else:
+                    logical_source_id, commitment_digest, digest_kind, groups = cached
+                if digest not in added_claim_captures:
+                    added_claim_captures[digest] = (
+                        logical_source_id,
+                        commitment_digest,
+                        digest_kind,
+                    )
+                uses.append(("Claim", identity, citation_id, digest, origin, role))
+                members.extend((kind, key, identity, citation_id) for kind, key in groups)
         removed = replace_owned_rows(
             connection,
             "citation_uses",
@@ -427,12 +550,158 @@ def populate_citations(
         )
         replace_owned_rows(
             connection,
+            "claim_inline_citations",
+            inline_rows,
+            owner_column="claim_identity",
+            owners=owned,
+            key_columns=("claim_identity", "citation_id"),
+        )
+        owned_independent_counts: dict[str, int] = {}
+        for _owner_kind, owner_key, _use_key, _digest, row_origin, row_role in uses:
+            if row_origin == "independent" and row_role == "evidence":
+                key_str = str(owner_key)
+                owned_independent_counts[key_str] = owned_independent_counts.get(key_str, 0) + 1
+        replace_independent_evidence_counts(connection, owned, owned_independent_counts)
+        replace_owned_rows(
+            connection,
             "citation_group_members",
             members,
             owner_column="claim_identity",
             owners=owned,
             key_columns=("group_kind", "group_key", "claim_identity", "citation_id"),
         )
+        removed_digests: list[str] = [str(row[3]) for row in removed]
+
+        # Incremental ClaimEvidenceAttachment updates whose target Claim was not
+        # modified in this batch: O(attached citations), never touching prior citations.
+        independent_deltas: dict[str, int] = {}
+        retired_candidates: list[tuple[str, str, str]] = []
+        for attachment in attachments:
+            claim_id = attachment.claim.qualified
+            if claim_id in owned_set:
+                continue
+            if attachment.lifecycle.state == "live":
+                if not _attachment_is_active(connection, claim_id):
+                    continue
+                for citation in attachment.backing.citations:
+                    existing = connection.execute(
+                        "SELECT 1 FROM citation_uses "
+                        "WHERE owner_kind='Claim' AND owner_key=? AND use_key=?",
+                        (claim_id, citation.citation_id),
+                    ).fetchone()
+                    if existing is not None:
+                        continue
+                    digest = citation.capture_digest
+                    logical_source_id, commitment_digest, digest_kind, groups = insert_capture(
+                        digest
+                    )
+                    if digest not in added_claim_captures:
+                        added_claim_captures[digest] = (
+                            logical_source_id,
+                            commitment_digest,
+                            digest_kind,
+                        )
+                    connection.execute(
+                        "INSERT OR IGNORE INTO citation_uses VALUES ('Claim',?,?,?,?,?)",
+                        (claim_id, citation.citation_id, digest, citation.origin, citation.role),
+                    )
+                    if citation.origin == "independent" and citation.role == "evidence":
+                        independent_deltas[claim_id] = independent_deltas.get(claim_id, 0) + 1
+                    connection.executemany(
+                        "INSERT OR IGNORE INTO citation_group_members VALUES (?,?,?,?)",
+                        [(kind, key, claim_id, citation.citation_id) for kind, key in groups],
+                    )
+            else:
+                for citation in attachment.backing.citations:
+                    retired_candidates.append(
+                        (claim_id, citation.citation_id, citation.capture_digest)
+                    )
+
+        # Reconcile Claims whose ClaimType toggled revision_evidence without
+        # rewriting the Claims themselves.
+        reconcile_ids = sorted(set(reconcile_claim_evidence) - owned_set)
+        if reconcile_ids:
+            reconcile_active = _active_claim_evidence_citations(connection, reconcile_ids)
+            active_pairs: set[tuple[str, str]] = set()
+            for claim_id, items in reconcile_active.items():
+                for citation_id, digest, origin, role in items:
+                    active_pairs.add((claim_id, citation_id))
+                    existing = connection.execute(
+                        "SELECT 1 FROM citation_uses "
+                        "WHERE owner_kind='Claim' AND owner_key=? AND use_key=?",
+                        (claim_id, citation_id),
+                    ).fetchone()
+                    if existing is not None:
+                        continue
+                    logical_source_id, commitment_digest, digest_kind, groups = insert_capture(
+                        digest
+                    )
+                    if digest not in added_claim_captures:
+                        added_claim_captures[digest] = (
+                            logical_source_id,
+                            commitment_digest,
+                            digest_kind,
+                        )
+                    connection.execute(
+                        "INSERT OR IGNORE INTO citation_uses VALUES ('Claim',?,?,?,?,?)",
+                        (claim_id, citation_id, digest, origin, role),
+                    )
+                    if origin == "independent" and role == "evidence":
+                        independent_deltas[claim_id] = independent_deltas.get(claim_id, 0) + 1
+                    connection.executemany(
+                        "INSERT OR IGNORE INTO citation_group_members VALUES (?,?,?,?)",
+                        [(kind, key, claim_id, citation_id) for kind, key in groups],
+                    )
+            all_live_uses = select_in(
+                connection,
+                "SELECT claim_identity, citation_id, capture_digest FROM claim_evidence_uses "
+                "WHERE claim_identity IN ({})",
+                reconcile_ids,
+            )
+            for claim_id, citation_id, digest in all_live_uses:
+                if (str(claim_id), str(citation_id)) not in active_pairs:
+                    retired_candidates.append((str(claim_id), str(citation_id), str(digest)))
+
+        if retired_candidates:
+            for claim_id, citation_id, digest in retired_candidates:
+                still_inline = connection.execute(
+                    "SELECT 1 FROM claim_inline_citations "
+                    "WHERE claim_identity = ? AND citation_id = ? LIMIT 1",
+                    (claim_id, citation_id),
+                ).fetchone()
+                if still_inline is not None:
+                    continue
+                still_live = connection.execute(
+                    "SELECT 1 FROM claim_evidence_uses u "
+                    "JOIN claim_evidence ce ON ce.identity = u.evidence_identity "
+                    "WHERE u.claim_identity = ? AND u.citation_id = ? AND ce.lifecycle = 'live' "
+                    "LIMIT 1",
+                    (claim_id, citation_id),
+                ).fetchone()
+                if still_live is not None:
+                    continue
+                previous = connection.execute(
+                    "SELECT origin, role FROM citation_uses "
+                    "WHERE owner_kind='Claim' AND owner_key=? AND use_key=?",
+                    (claim_id, citation_id),
+                ).fetchone()
+                if previous is None:
+                    continue
+                connection.execute(
+                    "DELETE FROM citation_uses "
+                    "WHERE owner_kind='Claim' AND owner_key=? AND use_key=?",
+                    (claim_id, citation_id),
+                )
+                if previous[0] == "independent" and previous[1] == "evidence":
+                    independent_deltas[claim_id] = independent_deltas.get(claim_id, 0) - 1
+                connection.execute(
+                    "DELETE FROM citation_group_members WHERE claim_identity=? AND citation_id=?",
+                    (claim_id, citation_id),
+                )
+                removed_digests.append(digest)
+
+        apply_independent_evidence_deltas(connection, independent_deltas)
+
         if added_claim_captures:
             connection.executemany(
                 "INSERT OR IGNORE INTO claim_cited_captures VALUES (?,?,?,?)",
@@ -443,7 +712,6 @@ def populate_citations(
                     )
                 ],
             )
-        removed_digests = [str(row[3]) for row in removed]
         _prune_claim_cited_captures(connection, removed_digests)
         _cleanup_captures(connection, removed_digests)
         connection.execute("RELEASE populate_citations")

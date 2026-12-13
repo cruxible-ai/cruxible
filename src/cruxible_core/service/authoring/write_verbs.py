@@ -3065,57 +3065,65 @@ class _Planner:
         if claim.lifecycle.state != "live":
             return sources
         store = self.instance.body_store()
-        held: dict[tuple[str, str, str, str, str], str] = {}
-        for citation in claim.backing.citations:
-            if citation.role != "evidence" or citation.origin != "independent":
-                continue
-            try:
-                envelope = capture_envelope(
-                    store, citation.capture_digest, access=_VALUE_READ_ACCESS
-                )
-            except (CruxibleError, ValueError):
-                continue
-            ref = envelope.source
-            if (
-                isinstance(ref, ExternalSourceReference)
-                and ref.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE
-                and ref.selector_type == SNAPSHOT_SOURCE_SELECTOR_TYPE
-                and isinstance(ref.selector, Mapping)
-                and ref.selector.get("claim_id") == revises
-            ):
-                key = (
-                    ref.source_identity,
-                    canonical_json(ref.coordinate),
-                    canonical_json(ref.selector),
-                    envelope.commitment.digest,
-                    envelope.capture_contract_digest,
-                )
-                held.setdefault(key, citation.capture_digest)
-
+        claim_qualified = claim.identity.qualified
         snapshots = iter(evidence_items)
         result = list(sources)
-        for position, source in enumerate(sources):
-            if not isinstance(source, SnapshotSelectionObservation):
-                continue
-            if next(snapshots).observation is not None:
-                continue
-            builtin = snapshot_source_capture_contract(source.source_id)
-            contract_path = capture_contract_path(builtin.identity.name)
-            raw = self.instance.blob_at(self.head.git_oid, contract_path)
-            if raw is None:
-                continue
-            head = parse_capture_contract(raw, path=contract_path)
-            if head.lifecycle.state != "live" or head.artifact_format != builtin.artifact_format:
-                continue
-            key = (
-                source.source_id,
-                canonical_json(
+        with self.instance.bind_accepted_projection(self.head) as proj:
+            conn = proj.typed.connection
+            for position, source in enumerate(sources):
+                if not isinstance(source, SnapshotSelectionObservation):
+                    continue
+                if next(snapshots).observation is not None:
+                    continue
+                builtin = snapshot_source_capture_contract(source.source_id)
+                contract_path = capture_contract_path(builtin.identity.name)
+                contract_raw = self.instance.blob_at(self.head.git_oid, contract_path)
+                if contract_raw is None:
+                    continue
+                head = parse_capture_contract(contract_raw, path=contract_path)
+                if (
+                    head.lifecycle.state != "live"
+                    or head.artifact_format != builtin.artifact_format
+                ):
+                    continue
+                contract_digest_val = capture_contract_digest(head).tagged
+                candidate_digests = [
+                    str(row[0])
+                    for row in conn.execute(
+                        "SELECT u.capture_digest "
+                        "FROM captures c INDEXED BY captures_by_commitment "
+                        "JOIN citation_uses u INDEXED BY citations_by_capture "
+                        "  ON u.capture_digest = c.capture_digest "
+                        " AND u.owner_kind = 'Claim' "
+                        " AND u.owner_key = ? "
+                        "JOIN source_references s ON s.source_ref_key = c.source_ref_key "
+                        "WHERE c.evidence_commitment_digest = ? "
+                        "  AND c.contract_digest = ? "
+                        "  AND u.role = 'evidence' "
+                        "  AND u.origin = 'independent' "
+                        "  AND s.kind = 'external' "
+                        "  AND s.coordinate_type = ? "
+                        "  AND s.selector_type = ? "
+                        "  AND s.source_identity = ?",
+                        (
+                            claim_qualified,
+                            source.selected_bytes_digest,
+                            contract_digest_val,
+                            SNAPSHOT_SOURCE_COORDINATE_TYPE,
+                            SNAPSHOT_SOURCE_SELECTOR_TYPE,
+                            source.source_id,
+                        ),
+                    )
+                ]
+                if not candidate_digests:
+                    continue
+                expected_coord = canonical_json(
                     {
                         "source_byte_length": source.source_byte_length,
                         "source_content_digest": source.source_content_digest,
                     }
-                ),
-                canonical_json(
+                )
+                expected_selector = canonical_json(
                     {
                         "claim_id": revises,
                         "snapshot_selection": retained_snapshot_selector(
@@ -3123,13 +3131,27 @@ class _Planner:
                             selected_bytes_digest=source.selected_bytes_digest,
                         ),
                     }
-                ),
-                source.selected_bytes_digest,
-                capture_contract_digest(head).tagged,
-            )
-            digest = held.get(key)
-            if digest is not None and store.verify(source.selected_bytes_digest):
-                result[position] = ExistingCaptureCitationSource(capture_digest=digest)
+                )
+                matched_digest: str | None = None
+                for cand_digest in candidate_digests:
+                    try:
+                        envelope = capture_envelope(store, cand_digest, access=_VALUE_READ_ACCESS)
+                    except (CruxibleError, ValueError):
+                        continue
+                    ref = envelope.source
+                    if (
+                        isinstance(ref, ExternalSourceReference)
+                        and ref.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE
+                        and ref.selector_type == SNAPSHOT_SOURCE_SELECTOR_TYPE
+                        and isinstance(ref.selector, Mapping)
+                        and ref.selector.get("claim_id") == revises
+                        and canonical_json(ref.coordinate) == expected_coord
+                        and canonical_json(ref.selector) == expected_selector
+                    ):
+                        matched_digest = cand_digest
+                        break
+                if matched_digest is not None and store.verify(source.selected_bytes_digest):
+                    result[position] = ExistingCaptureCitationSource(capture_digest=matched_digest)
         return tuple(result)
 
     def _carried_non_self_captures(
@@ -3143,6 +3165,9 @@ class _Planner:
         claim = parse_claim(raw, path=path)
         if claim.lifecycle.state != "live":
             return ()
+        from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
+        claim = claim_with_active_attachments(self.instance, self.head, claim)
         store = self.instance.body_store()
         seen: set[tuple[str, str]] = set()
         kept: list[tuple[str, Literal["evidence", "copy"]]] = []
@@ -4609,7 +4634,9 @@ class _Planner:
                 repair=retire_repair,
                 field_path=f"{prefix}.target",
             )
-        citations = claim.backing.citations
+        from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
+        citations = claim_with_active_attachments(self.instance, self.head, claim).backing.citations
         file_source = (
             resolved_snapshot.source_id
             if resolved_snapshot is not None
@@ -6444,6 +6471,55 @@ def _candidate_verdicts(candidate: object) -> dict[str, str]:
     return found
 
 
+def _candidate_attachment_support(candidate: object) -> dict[str, tuple[str, bool]]:
+    """Map ``claim_id -> (claim_artifact_digest, attachment_supports)`` for live attachments."""
+
+    found: dict[str, tuple[str, bool]] = {}
+    for evaluation in getattr(candidate, "law_evidence", ()):
+        if not evaluation.path.startswith("claim-evidence/"):
+            continue
+        evidence = evaluation.result.get("claim_evidence_attachment")
+        if not isinstance(evidence, Mapping) or evidence.get("lifecycle") != "live":
+            continue
+        claim_identity = evidence.get("claim_identity")
+        claim_digest = evidence.get("claim_artifact_digest")
+        if not isinstance(claim_identity, str) or not isinstance(claim_digest, str):
+            continue
+        claim_id = _bare(claim_identity)
+        supports = bool(evidence.get("attachment_supports", False))
+        prev = found.get(claim_id)
+        if prev is None or (supports and not prev[1]):
+            found[claim_id] = (claim_digest, supports)
+    return found
+
+
+def _candidate_attached_claim_ids(candidate: object) -> frozenset[str]:
+    """Claim IDs that received a live ClaimEvidenceAttachment in ``candidate``."""
+
+    return frozenset(_candidate_attachment_support(candidate))
+
+
+def _attachments_by_claim_from_bytes(
+    paths: Sequence[str] | set[str] | frozenset[str],
+    read_bytes: Callable[[str], bytes | None],
+) -> dict[str, list[Any]]:
+    """Parse live ClaimEvidenceAttachment members from ``paths``, grouped by bare Claim ID."""
+
+    from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
+
+    grouped: dict[str, list[Any]] = {}
+    for member_path in paths:
+        if not member_path.startswith("claim-evidence/"):
+            continue
+        raw = read_bytes(member_path)
+        if raw is None:
+            continue
+        att = parse_claim_evidence(raw, path=member_path)
+        if att.lifecycle.state == "live":
+            grouped.setdefault(att.claim.name, []).append(att)
+    return grouped
+
+
 def _accepted_verdicts(
     instance: PlaybillInstance, coordinate: AcceptedProjectionCoordinate, plan: _Plan
 ) -> dict[str, str]:
@@ -6488,7 +6564,13 @@ def _committed_verdicts(
         instance.accepted_candidate_digest(coordinate.git_oid) != candidate.candidate_digest
     ):
         return _accepted_verdicts(instance, coordinate, plan)
-    return _pending_verdicts(instance, coordinate, plan, _candidate_verdicts(candidate))
+    return _pending_verdicts(
+        instance,
+        coordinate,
+        plan,
+        _candidate_verdicts(candidate),
+        attached_support=_candidate_attachment_support(candidate),
+    )
 
 
 def _pending_verdicts(
@@ -6496,6 +6578,8 @@ def _pending_verdicts(
     head: AcceptedProjectionCoordinate,
     plan: _Plan,
     candidate: Mapping[str, str],
+    *,
+    attached_support: Mapping[str, tuple[str, bool]] | None = None,
 ) -> dict[str, str]:
     """Verdicts for a write not yet accepted: the candidate's, and the head's for no-ops.
 
@@ -6503,13 +6587,37 @@ def _pending_verdicts(
     its Claim; its verdict is the one it holds at the head.
     """
 
+    resolved: dict[str, str] = dict(candidate)
+    if attached_support:
+        to_check = [
+            (claim_id, claim_digest)
+            for claim_id, (claim_digest, supports) in attached_support.items()
+            if supports and claim_id not in resolved
+        ]
+        if to_check:
+            from cruxible_core.service.evidence.attachments import (
+                claim_has_non_supporting_attestation_sql,
+            )
+
+            with instance.bind_accepted_projection(head) as proj:
+                conn = proj.typed.connection
+                for claim_id, claim_digest in to_check:
+                    if not claim_has_non_supporting_attestation_sql(
+                        conn, f"Claim:{claim_id}", claim_digest
+                    ):
+                        resolved[claim_id] = "supported"
     present = [
         item
         for item in plan.changes
-        if (item.member is None or item.unchanged_outcome is not None) and item.op != "retire"
+        if item.op != "retire"
+        and (
+            item.member is None
+            or (item.revises is not None and _bare(item.revises) not in resolved)
+            or (item.unchanged_outcome is not None and item.revises is None)
+        )
     ]
     found = _accepted_verdicts(instance, head, _Plan(changes=present)) if present else {}
-    return {**found, **candidate}
+    return {**found, **resolved}
 
 
 def _used_contract(
@@ -6587,20 +6695,36 @@ def _citation_contract_identity(
     instance: PlaybillInstance,
     head: AcceptedProjectionCoordinate,
     contract_digest: str,
+    *,
+    connection: Any | None = None,
+    cache: dict[tuple[str, str], str] | None = None,
 ) -> str:
     """Resolve one CaptureContract digest to its qualified identity at ``head`` (O(1))."""
 
-    with instance.bind_accepted_projection(head) as projection:
-        row = projection.typed.connection.execute(
+    cache_key = (head.git_oid, contract_digest)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+    if connection is not None:
+        row = connection.execute(
             "SELECT identity FROM capture_contracts WHERE artifact_digest=?",
             (contract_digest,),
         ).fetchone()
+    else:
+        with instance.bind_accepted_projection(head) as projection:
+            row = projection.typed.connection.execute(
+                "SELECT identity FROM capture_contracts WHERE artifact_digest=?",
+                (contract_digest,),
+            ).fetchone()
     if row is not None:
-        return str(row[0])
-    historical = instance.accepted_capture_contract_version(
-        AcceptedCoordinate.from_internal(head), contract_digest
-    )
-    return contract_digest if historical is None else historical.contract.identity.qualified
+        resolved = str(row[0])
+    else:
+        historical = instance.accepted_capture_contract_version(
+            AcceptedCoordinate.from_internal(head), contract_digest
+        )
+        resolved = contract_digest if historical is None else historical.contract.identity.qualified
+    if cache is not None:
+        cache[cache_key] = resolved
+    return resolved
 
 
 def _iter_evidence_items(evidence: object) -> tuple[object, ...]:
@@ -6683,6 +6807,8 @@ def _citation_rebind_key(
     citation: ClaimCitation,
     *,
     planned: _Planned | None = None,
+    connection: Any | None = None,
+    contract_cache: dict[tuple[str, str], str] | None = None,
 ) -> tuple[str, str, str, str | None] | None:
     """The (role, origin, contract, located_source) key that decides rebind compatibility."""
 
@@ -6693,7 +6819,13 @@ def _citation_rebind_key(
     except (CruxibleError, OSError, ValueError):
         envelope = None
     if envelope is not None:
-        contract = _citation_contract_identity(instance, head, envelope.capture_contract_digest)
+        contract = _citation_contract_identity(
+            instance,
+            head,
+            envelope.capture_contract_digest,
+            connection=connection,
+            cache=contract_cache,
+        )
         located: str | None = None
         if (
             (citation.role, citation.origin) == ("copy", "self_source")
@@ -6822,106 +6954,255 @@ def _retained_citation_warnings(
     changes: Sequence[ChangeOutcome],
     after_claim_bytes: Callable[[str], bytes | None],
     surface: ReadSurface,
+    written_attachments: Mapping[str, Sequence[Any]] | None = None,
 ) -> tuple[list[CitationsRetainedWarning], int]:
     """Alert on same-value writes that added evidence while retaining earlier citations.
 
-    O(revised same-value Claims x their own citations); no whole-population scan.
-    Caps emitted entries at ``MAX_RETAINED_CITATION_WARNINGS`` and returns the
-    number of additional retained-citation warnings omitted.
+    Reads predecessor citations from SQLite indexes (0 CAS reads and 0 Git blob
+    reads on the clean snapshot/file path) and caps emitted entries at
+    ``MAX_RETAINED_CITATION_WARNINGS``.
     """
 
+    eligible = [
+        (position, outcome, plan.changes[position])
+        for position, outcome in enumerate(changes)
+        if (
+            plan.changes[position].op in ("set", "add")
+            and plan.changes[position].revises is not None
+            and plan.changes[position].unchanged_outcome is not None
+            and not outcome.already_live
+        )
+    ]
+    if not eligible:
+        return [], 0
     warnings: list[CitationsRetainedWarning] = []
     omitted = 0
-    for position, outcome in enumerate(changes):
-        planned = plan.changes[position]
-        if (
-            planned.op not in ("set", "add")
-            or planned.revises is None
-            or planned.unchanged_outcome is None
-            or outcome.already_live
-        ):
-            continue
-        path = claim_path(planned.revises)
-        prev_raw = instance.blob_at(base_head.git_oid, path)
-        after_raw = after_claim_bytes(path)
-        if prev_raw is None or after_raw is None:
-            continue
-        prev_claim = parse_claim(prev_raw, path=path)
-        after_claim = parse_claim(after_raw, path=path)
-        prev_ids = {item.citation_id for item in prev_claim.backing.citations}
-        after_ids = {item.citation_id for item in after_claim.backing.citations}
-        retained = tuple(
-            item for item in prev_claim.backing.citations if item.citation_id in after_ids
-        )
-        added = tuple(
-            item for item in after_claim.backing.citations if item.citation_id not in prev_ids
-        )
-        if not retained or not added:
-            continue
-        if len(warnings) >= MAX_RETAINED_CITATION_WARNINGS:
-            omitted += 1
-            continue
-        retained_short_ids = tuple(item.citation_id.partition(":")[2][:12] for item in retained)
-        added_key = _citation_rebind_key(instance, head, added[0], planned=planned)
-        matching = (
-            [
-                item
-                for item in retained
-                if _citation_rebind_key(instance, base_head, item) == added_key
-            ]
-            if added_key is not None
-            else []
-        )
-        if len(matching) == 1:
-            target_cit = matching[0].citation_id.partition(":")[2][:12]
-            use_new_evidence = True
-        elif len(matching) > 1:
-            target_cit = _ID
-            use_new_evidence = True
-        else:
-            target_cit = retained_short_ids[0] if len(retained) == 1 else _ID
-            use_new_evidence = False
-        kinds = {_retained_citation_kind(instance, item) for item in retained}
-        retained_kind: Literal["file", "section", "capture"] = (
-            next(iter(kinds)) if len(kinds) == 1 else "capture"
-        )
-        claim_id = outcome.claim or planned.revises
-        repair = _render_retained_rebind(
-            surface,
-            claim_id,
-            citation=target_cit,
-            evidence=(
-                None
-                if planned.change is None or isinstance(planned.change.evidence, tuple)
-                else planned.change.evidence
-            ),
-            added_capture=added[0].capture_digest,
-            matching=use_new_evidence,
-            retained_kind=retained_kind,
-        )
-        drifted = _observed_whole_snapshot_drifted(
-            instance, head=head, plan=plan, retained=retained
-        )
-        shown = ", ".join(
-            f"{cid} (drifted)" if cid in drifted else cid for cid in retained_short_ids
-        )
-        count = len(retained_short_ids)
-        noun = "citation" if count == 1 else "citations"
-        replace_what = "it" if count == 1 else "a retained citation"
-        message = (
-            f"{claim_id} kept {count} earlier {noun} ({shown}); same-value {planned.op} "
-            f"accumulates evidence. To replace {replace_what} instead of accumulating, run: "
-            f"{repair}"
-        )
-        warnings.append(
-            CitationsRetainedWarning(
-                change=planned.index,
-                claim=claim_id,
-                retained_citations=retained_short_ids,
-                message=message,
-                repair=repair,
+    contract_cache: dict[tuple[str, str], str] = {}
+    planned_snapshots: dict[str, str] = {
+        member.source_id: member.spec.body_digest
+        for member in plan.source_members
+        if isinstance(member.spec, SnapshotSourceSpec)
+    }
+    store = instance.body_store()
+    self_source_contract = f"CaptureContract:{COORDINATOR_SELF_SOURCE_CONTRACT_ID}"
+    with (
+        instance.bind_accepted_projection(base_head) as base_proj,
+        (
+            nullcontext(base_proj)
+            if head.git_oid == base_head.git_oid
+            else instance.bind_accepted_projection(head)
+        ) as head_proj,
+    ):
+        base_conn = base_proj.typed.connection
+        head_conn = head_proj.typed.connection
+        for _position, outcome, planned in eligible:
+            assert planned.revises is not None
+            claim_qualified = f"Claim:{planned.revises}"
+            base_rows = base_conn.execute(
+                "SELECT u.use_key, u.capture_digest, u.role, u.origin, "
+                "       c.contract_digest, s.kind, s.source_identity, "
+                "       s.coordinate_type, s.external_source_content_digest, "
+                "       src.snapshot_digest, "
+                "       EXISTS("
+                "           SELECT 1 FROM backlinks b "
+                "           WHERE b.source_identity = u.owner_key "
+                "             AND b.relation = 'cites' "
+                "             AND b.link_key = u.capture_digest"
+                "       ) AS has_section "
+                "FROM citation_uses u "
+                "JOIN captures c ON c.capture_digest = u.capture_digest "
+                "JOIN source_references s ON s.source_ref_key = c.source_ref_key "
+                "LEFT JOIN sources src "
+                "  ON s.kind = 'external' "
+                " AND s.coordinate_type = ? "
+                " AND src.identity = 'Source:' || s.source_identity "
+                " AND src.lifecycle = 'live' "
+                "WHERE u.owner_kind = 'Claim' AND u.owner_key = ? "
+                "ORDER BY u.use_key",
+                (SNAPSHOT_SOURCE_COORDINATE_TYPE, claim_qualified),
+            ).fetchall()
+            if not base_rows:
+                continue
+            prev_ids = {str(row[0]) for row in base_rows}
+            new_atts = (
+                written_attachments.get(planned.revises, ())
+                if written_attachments is not None
+                else ()
             )
-        )
+            if new_atts:
+                added = tuple(
+                    cit
+                    for att in new_atts
+                    for cit in att.backing.citations
+                    if cit.citation_id not in prev_ids
+                )
+                retained_rows = base_rows
+            else:
+                path = claim_path(planned.revises)
+                after_raw = after_claim_bytes(path)
+                if after_raw is None:
+                    continue
+                after_claim = parse_claim(after_raw, path=path)
+                after_ids = {item.citation_id for item in after_claim.backing.citations}
+                retained_rows = [row for row in base_rows if str(row[0]) in after_ids]
+                added = tuple(
+                    item
+                    for item in after_claim.backing.citations
+                    if item.citation_id not in prev_ids
+                )
+            if not retained_rows or not added:
+                continue
+            if len(warnings) >= MAX_RETAINED_CITATION_WARNINGS:
+                omitted += 1
+                continue
+            retained_short_ids = tuple(str(row[0]).partition(":")[2][:12] for row in retained_rows)
+            added_key = _citation_rebind_key(
+                instance,
+                head,
+                added[0],
+                planned=planned,
+                connection=head_conn,
+                contract_cache=contract_cache,
+            )
+            matching_ids: list[str] = []
+            kinds: set[Literal["file", "section", "capture"]] = set()
+            drifted: set[str] = set()
+            for row in retained_rows:
+                use_key = str(row[0])
+                cap_digest = str(row[1])
+                role_text = str(row[2])
+                origin_text = str(row[3])
+                contract_digest_val = str(row[4])
+                ref_kind = str(row[5])
+                source_identity = None if row[6] is None else str(row[6])
+                coord_type = None if row[7] is None else str(row[7])
+                cited_snap_digest = None if row[8] is None else str(row[8])
+                live_snap_digest = None if row[9] is None else str(row[9])
+                has_section = bool(row[10])
+                short_id = use_key.partition(":")[2][:12]
+
+                if added_key is not None and len(matching_ids) < 2:
+                    if (role_text, origin_text) == (added_key[0], added_key[1]):
+                        contract_id = _citation_contract_identity(
+                            instance,
+                            base_head,
+                            contract_digest_val,
+                            connection=base_conn,
+                            cache=contract_cache,
+                        )
+                        if contract_id == added_key[2]:
+                            located_val: str | None = None
+                            if (
+                                (role_text, origin_text) == ("copy", "self_source")
+                                and contract_id == self_source_contract
+                                and ref_kind == "external"
+                            ):
+                                try:
+                                    env = capture_envelope(
+                                        store, cap_digest, access=_VALUE_READ_ACCESS
+                                    )
+                                except (CruxibleError, OSError, ValueError):
+                                    env = None
+                                if (
+                                    env is not None
+                                    and coordinator_location_valid(env)
+                                    and isinstance(env.source, ExternalSourceReference)
+                                ):
+                                    located_val = env.source.source_identity
+                            if located_val == added_key[3]:
+                                matching_ids.append(short_id)
+
+                if len(kinds) < 2:
+                    if role_text == "copy":
+                        kinds.add("section")
+                    elif ref_kind == "external" and coord_type == FOREIGN_SOURCE_COORDINATE_TYPE:
+                        kinds.add("section" if has_section else "file")
+                    else:
+                        kinds.add("capture")
+
+                if (
+                    ref_kind == "external"
+                    and coord_type == SNAPSHOT_SOURCE_COORDINATE_TYPE
+                    and source_identity is not None
+                    and cited_snap_digest is not None
+                ):
+                    effective_live = planned_snapshots.get(source_identity)
+                    if effective_live is None:
+                        if head.git_oid != base_head.git_oid:
+                            head_src = head_conn.execute(
+                                "SELECT snapshot_digest FROM sources "
+                                "WHERE identity = ? AND lifecycle = 'live'",
+                                (f"Source:{source_identity}",),
+                            ).fetchone()
+                            effective_live = (
+                                None
+                                if head_src is None or head_src[0] is None
+                                else str(head_src[0])
+                            )
+                        else:
+                            effective_live = live_snap_digest
+                    if effective_live is not None and effective_live != cited_snap_digest:
+                        try:
+                            env = capture_envelope(store, cap_digest, access=_VALUE_READ_ACCESS)
+                        except (CruxibleError, OSError, ValueError):
+                            env = None
+                        if (
+                            env is not None
+                            and isinstance(env.source, ExternalSourceReference)
+                            and isinstance(env.source.selector, Mapping)
+                        ):
+                            window = env.source.selector.get(
+                                "snapshot_selection", env.source.selector
+                            )
+                            if isinstance(window, Mapping) and window.get("mode") == "whole":
+                                drifted.add(short_id)
+
+            if len(matching_ids) == 1:
+                target_cit = matching_ids[0]
+                use_new_evidence = True
+            elif len(matching_ids) > 1:
+                target_cit = _ID
+                use_new_evidence = True
+            else:
+                target_cit = retained_short_ids[0] if len(retained_rows) == 1 else _ID
+                use_new_evidence = False
+            retained_kind: Literal["file", "section", "capture"] = (
+                next(iter(kinds)) if len(kinds) == 1 else "capture"
+            )
+            claim_id = outcome.claim or planned.revises
+            repair = _render_retained_rebind(
+                surface,
+                claim_id,
+                citation=target_cit,
+                evidence=(
+                    None
+                    if planned.change is None or isinstance(planned.change.evidence, tuple)
+                    else planned.change.evidence
+                ),
+                added_capture=added[0].capture_digest,
+                matching=use_new_evidence,
+                retained_kind=retained_kind,
+            )
+            shown = ", ".join(
+                f"{cid} (drifted)" if cid in drifted else cid for cid in retained_short_ids
+            )
+            count = len(retained_short_ids)
+            noun = "citation" if count == 1 else "citations"
+            replace_what = "it" if count == 1 else "a retained citation"
+            message = (
+                f"{claim_id} kept {count} earlier {noun} ({shown}); same-value {planned.op} "
+                f"accumulates evidence. To replace {replace_what} instead of accumulating, run: "
+                f"{repair}"
+            )
+            warnings.append(
+                CitationsRetainedWarning(
+                    change=planned.index,
+                    claim=claim_id,
+                    retained_citations=retained_short_ids,
+                    message=message,
+                    repair=repair,
+                )
+            )
     return warnings, omitted
 
 
@@ -6936,6 +7217,7 @@ def _with_verdicts(
     because: str,
     base_head: AcceptedProjectionCoordinate | None = None,
     after_claim_bytes: Callable[[str], bytes | None] | None = None,
+    written_attachments: Mapping[str, Sequence[Any]] | None = None,
 ) -> tuple[tuple[ChangeOutcome, ...], tuple[WriteWarning, ...], int | None]:
     """Attach each written Claim's verdict, and warn plainly when it is not supported."""
 
@@ -7023,6 +7305,7 @@ def _with_verdicts(
             changes=updated,
             after_claim_bytes=after_claim_bytes,
             surface=surface,
+            written_attachments=written_attachments,
         )
         warnings.extend(retained_warnings)
     return tuple(updated), tuple(warnings), (retained_omitted or None)
@@ -7795,6 +8078,15 @@ def _service_write(
                 lint=_definition_lint(instance, plan, lowered, unchanged_coord),
                 kit_warnings=kit_warnings,
             )
+        resolved_candidate = (
+            admitted[-1]
+            if admitted
+            else (
+                None
+                if status.candidate_digest is None
+                else instance.proposal_evidence().read_candidate(status.candidate_digest)
+            )
+        )
         return _accepted(
             instance,
             plan=plan,
@@ -7804,7 +8096,7 @@ def _service_write(
             changes=changes,
             subjects_added=subjects_added,
             proposal=None,
-            candidate=admitted[-1] if admitted else None,
+            candidate=resolved_candidate,
             lint=_definition_lint(instance, plan, lowered, head),
             kit_warnings=kit_warnings,
         )
@@ -7826,12 +8118,14 @@ def _service_write(
         # so newly created same-batch dependents, post-retirement digests, and head races
         # never pollute the result or trigger a historical projection rebuild.
         captured_blast: list[Any] = [None, False]
+        captured_cand: list[CandidateRecord | None] = [None]
 
         def _capture_pre_blast_radius(
             base: AcceptedProjectionCoordinate,
             cand: CandidateRecord,
             cand_tree: Mapping[str, bytes],
         ) -> None:
+            captured_cand[0] = cand
             if plan.automation_definition_paths:
                 moved = automation_definition_moved(
                     instance,
@@ -8012,6 +8306,19 @@ def _service_write(
                 if captured_blast[1]
                 else _write_blast_radius(instance, evaluated_at, plan, changes)
             )
+            resolved_candidate = (
+                admitted[-1]
+                if admitted
+                else (
+                    captured_cand[0]
+                    if captured_cand[0] is not None
+                    else (
+                        None
+                        if status.candidate_digest is None
+                        else instance.proposal_evidence().read_candidate(status.candidate_digest)
+                    )
+                )
+            )
             return _accepted(
                 instance,
                 plan=plan,
@@ -8023,7 +8330,7 @@ def _service_write(
                 changes=changes,
                 subjects_added=subjects_added,
                 proposal=WriteProposalRef(proposal_id=receipt.proposal_id, state="accepted"),
-                candidate=admitted[-1] if admitted else None,
+                candidate=resolved_candidate,
                 blast_radius=pre_blast_radius,
                 lint=_definition_lint(instance, plan, lowered, evaluated_at),
                 kit_warnings=kit_warnings,
@@ -8057,16 +8364,24 @@ def _service_write(
     )
     if candidate is not None:
         written = {member.path for member in getattr(candidate, "members", ())}
+        attached_claim_ids = _candidate_attached_claim_ids(candidate)
         changes = _change_outcomes(
             plan,
             lowered,
             intent,
             unchanged=lambda item: (
-                item.revises is not None and claim_path(item.revises) not in written
+                item.revises is not None
+                and claim_path(item.revises) not in written
+                and item.revises not in attached_claim_ids
             ),
         )
     pending_written, pending_blobs = _proposal_candidate_lookup(
         instance, proposal_id, plan, candidate=candidate
+    )
+    pending_attachments = (
+        _attachments_by_claim_from_bytes(pending_written, pending_blobs)
+        if pending_written is not None and pending_blobs is not None
+        else None
     )
     changes, warnings, retained_omitted = _with_verdicts(
         instance,
@@ -8078,11 +8393,15 @@ def _service_write(
             evaluated_at,
             plan,
             {} if candidate is None else _candidate_verdicts(candidate),
+            attached_support=(
+                None if candidate is None else _candidate_attachment_support(candidate)
+            ),
         ),
         surface=request.surface,
         because=request.because,
         base_head=evaluated_at,
         after_claim_bytes=pending_blobs,
+        written_attachments=pending_attachments,
     )
     blast_radius = _write_blast_radius(
         instance,
@@ -8378,11 +8697,16 @@ def _proposal_candidate_lookup(
     if tree_oid is None:
         return written, None
     restatement_paths = tuple(
-        claim_path(item.revises)
-        for item in plan.changes
-        if item.revises is not None
-        and item.unchanged_outcome is not None
-        and (written is None or claim_path(item.revises) in written)
+        {
+            *(
+                claim_path(item.revises)
+                for item in plan.changes
+                if item.revises is not None
+                and item.unchanged_outcome is not None
+                and (written is None or claim_path(item.revises) in written)
+            ),
+            *(p for p in (written or ()) if p.startswith("claim-evidence/")),
+        }
     )
     if not restatement_paths:
         return written, None
@@ -8473,7 +8797,22 @@ def _accepted(
             compiler_digest=accepted.compiler_digest,
         )
     )
-    changes = _unchanged_at(instance, coordinate, plan, changes)
+    attached_claims = (
+        _candidate_attached_claim_ids(candidate) if candidate is not None else frozenset()
+    )
+    changes = _unchanged_at(instance, coordinate, plan, changes, attached_claims=attached_claims)
+
+    def _after_reader(member_path: str) -> bytes | None:
+        return instance.blob_at(coordinate.git_oid, member_path)
+
+    accepted_attachments = (
+        _attachments_by_claim_from_bytes(
+            tuple(m.path for m in getattr(candidate, "members", ())),
+            _after_reader,
+        )
+        if candidate is not None
+        else None
+    )
     changes, warnings, retained_omitted = _with_verdicts(
         instance,
         head=coordinate,
@@ -8483,7 +8822,8 @@ def _accepted(
         surface=request.surface,
         because=request.because,
         base_head=head,
-        after_claim_bytes=lambda member_path: instance.blob_at(coordinate.git_oid, member_path),
+        after_claim_bytes=_after_reader,
+        written_attachments=accepted_attachments,
     )
     first = next((item.subject for item in changes if item.subject is not None), None)
     return WriteOutcome(
@@ -8516,12 +8856,16 @@ def _unchanged_at(
     coordinate: AcceptedProjectionCoordinate,
     plan: _Plan,
     changes: tuple[ChangeOutcome, ...],
+    *,
+    attached_claims: frozenset[str] = frozenset(),
 ) -> tuple[ChangeOutcome, ...]:
     """Report a restating add whose Claim the accepted write left as it was as already live."""
 
     marked = list(changes)
     for position, item in enumerate(plan.changes):
         if item.unchanged_outcome is None or item.revises is None:
+            continue
+        if item.revises in attached_claims:
             continue
         content = instance.blob_at(coordinate.git_oid, claim_path(item.revises))
         if content is None:
@@ -8597,16 +8941,19 @@ def _dry_run(
     if computed.lowered is not None:
         _bind_pending(instance, plan, lowered, head=head, operation=intent.intent_id, preview=True)
     subjects_added = _subjects_added(plan)
-    changed = (
-        set()
-        if computed.lowered is None
-        else {path for path, _content in computed.lowered.changed_members}
-    )
+    changed_map = {} if computed.lowered is None else dict(computed.lowered.changed_members)
+    changed = set(changed_map)
+    dry_run_attachments = _attachments_by_claim_from_bytes(changed, changed_map.get)
+    dry_run_attached_claims = frozenset(dry_run_attachments)
     changes = _change_outcomes(
         plan,
         lowered,
         intent,
-        unchanged=lambda item: item.revises is not None and claim_path(item.revises) not in changed,
+        unchanged=lambda item: (
+            item.revises is not None
+            and claim_path(item.revises) not in changed
+            and item.revises not in dry_run_attached_claims
+        ),
     )
     compact = compact_coordinate(instance, head)
     lint = _definition_lint(instance, plan, lowered, head)
@@ -8630,7 +8977,6 @@ def _dry_run(
             accepted_coordinate=_full(head) if request.full_coordinate else None,
             lint=lint,
         )
-    changed_map = {} if computed.lowered is None else dict(computed.lowered.changed_members)
     changes, warnings, retained_omitted = _with_verdicts(
         instance,
         head=head,
@@ -8643,11 +8989,17 @@ def _dry_run(
             {}
             if computed.evaluation is None or computed.evaluation.candidate is None
             else _candidate_verdicts(computed.evaluation.candidate),
+            attached_support=(
+                None
+                if computed.evaluation is None or computed.evaluation.candidate is None
+                else _candidate_attachment_support(computed.evaluation.candidate)
+            ),
         ),
         surface=request.surface,
         because=request.because,
         base_head=head,
         after_claim_bytes=changed_map.get,
+        written_attachments=dry_run_attachments,
     )
     requires_approval = _requires_approval(computed)
     reason = _approval_reason(

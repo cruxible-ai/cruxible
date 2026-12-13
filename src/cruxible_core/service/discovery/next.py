@@ -2928,6 +2928,8 @@ def claim_citation_commitments(
     effective_captures_override: set[str] | None = None,
     read_context: Any = None,
     history_reader: Any = None,
+    include_accepted_inline: bool | None = None,
+    staged_live_attachments: Sequence[Any] | None = None,
 ) -> tuple[tuple[_CitationCommitment, ...], tuple[_UnavailableCitation, ...]]:
     """One live Claim's citation commitments: what each effective citation committed to.
 
@@ -2959,7 +2961,21 @@ def claim_citation_commitments(
                 path=path,
                 at=coordinate,
             )
+        from cruxible_core.service.evidence.attachments import (
+            active_attachment_verdict_captures,
+        )
+
         effective_captures = {item.capture_digest for item in evidence.verdict_captures}
+        effective_captures.update(
+            item.capture_digest
+            for item in active_attachment_verdict_captures(
+                instance,
+                coordinate,
+                claim.identity.qualified,
+                history=history_reader,
+                note_paths=None if read_context is None else read_context.note_paths,
+            )
+        )
         predecessor_digest = claim.lifecycle.predecessor_digest
         if predecessor_digest is not None:
             predecessor = _historical_claim_artifact(
@@ -2975,26 +2991,74 @@ def claim_citation_commitments(
                 predecessor.statement, claim.statement.claim_type_digest
             ):
                 effective_captures.difference_update(predecessor.backing.capture_digests)
+    citation_rows: list[tuple[str, str, str | None]]
+    use_accepted_inline = (
+        effective_captures_override is None
+        if include_accepted_inline is None
+        else include_accepted_inline
+    )
+    if use_accepted_inline and isinstance(instance, PlaybillInstance):
+        with instance.bind_accepted_projection(coordinate) as projection:
+            citation_rows = [
+                (str(use_key), str(cap_digest), None if role is None else str(role))
+                for use_key, cap_digest, role in projection.typed.connection.execute(
+                    "SELECT use_key, capture_digest, role FROM citation_uses "
+                    "WHERE owner_kind='Claim' AND owner_key=? ORDER BY use_key",
+                    (claim.identity.qualified,),
+                )
+            ]
+        seen_ids = {row[0] for row in citation_rows}
+        for ref in claim_citation_references(claim):
+            if ref.citation_id not in seen_ids:
+                citation_rows.append(
+                    (ref.citation_id, ref.capture_digest, getattr(ref, "role", None))
+                )
+    else:
+        citation_rows = [
+            (ref.citation_id, ref.capture_digest, getattr(ref, "role", None))
+            for ref in claim_citation_references(claim)
+        ]
+        seen_ids = {row[0] for row in citation_rows}
+        if staged_live_attachments is not None:
+            for att in staged_live_attachments:
+                for cit in att.backing.citations:
+                    if cit.citation_id not in seen_ids:
+                        seen_ids.add(cit.citation_id)
+                        citation_rows.append((cit.citation_id, cit.capture_digest, cit.role))
+        elif isinstance(instance, PlaybillInstance):
+            with instance.bind_accepted_projection(coordinate) as projection:
+                for use_key, cap_digest, role in projection.typed.connection.execute(
+                    "SELECT u.citation_id, u.capture_digest, u.role "
+                    "FROM claim_evidence_uses u "
+                    "JOIN claim_evidence ce ON ce.identity = u.evidence_identity "
+                    "WHERE ce.lifecycle = 'live' AND ce.claim_identity = ? "
+                    "ORDER BY u.citation_id",
+                    (claim.identity.qualified,),
+                ):
+                    use_id = str(use_key)
+                    if use_id not in seen_ids:
+                        seen_ids.add(use_id)
+                        citation_rows.append(
+                            (use_id, str(cap_digest), None if role is None else str(role))
+                        )
     commitments: list[_CitationCommitment] = []
     unavailable: list[_UnavailableCitation] = []
-    for citation in claim_citation_references(claim):
+    for citation_id, cap_digest, citation_role in citation_rows:
         # A located section is a copy, so it does not have to contribute to
         # the verdict. Its location still commits to drift: located own words
         # (self_source) or an older pair's located copy (independent). A copy
         # with no section label (unlocated own words) drops out below.
-        location_copy = getattr(citation, "role", None) == "copy"
-        if citation.capture_digest not in effective_captures and not location_copy:
+        location_copy = citation_role == "copy"
+        if cap_digest not in effective_captures and not location_copy:
             continue
         # Present as of the read's landing position, or missing to it.
         try:
-            envelope = parse_capture_envelope(
-                read_body(store, citation.capture_digest, access=_CITATION_READER)
-            )
+            envelope = parse_capture_envelope(read_body(store, cap_digest, access=_CITATION_READER))
         except CruxibleError:
             unavailable.append(
                 _UnavailableCitation(
-                    citation_id=citation.citation_id,
-                    capture_digest=citation.capture_digest,
+                    citation_id=citation_id,
+                    capture_digest=cap_digest,
                     claim_identity=claim.identity.qualified,
                 )
             )
@@ -3011,7 +3075,7 @@ def claim_citation_commitments(
         )
         label = window.get("section") if isinstance(window, Mapping) else None
         whole = bool(window.get("whole")) if isinstance(window, Mapping) else False
-        if citation.capture_digest not in effective_captures and not isinstance(label, Mapping):
+        if cap_digest not in effective_captures and not isinstance(label, Mapping):
             continue
         heading_path = label.get("path") if isinstance(label, Mapping) else None
         source_id: str | None = None
@@ -3047,7 +3111,7 @@ def claim_citation_commitments(
         selection_span = _source_selection_span(envelope)
         commitments.append(
             _CitationCommitment(
-                citation_id=citation.citation_id,
+                citation_id=citation_id,
                 commitment_digest=envelope.commitment.digest,
                 byte_length=envelope.commitment.byte_length or 0,
                 claim_identity=claim.identity.qualified,
@@ -5771,15 +5835,17 @@ def _evidence_erased_items(
     with instance.bind_accepted_projection(coordinate) as projection:
         connection = projection.typed.connection
         for row in found:
-            cited = {
-                str(item[0])
+            cited_rows = [
+                (str(item[0]), str(item[1]))
                 for item in connection.execute(
-                    "SELECT u.capture_digest FROM citation_uses u "
+                    "SELECT u.use_key, u.capture_digest FROM citation_uses u "
                     "JOIN claims c ON c.identity=u.owner_key "
-                    "WHERE u.owner_kind='Claim' AND u.owner_key=? AND c.lifecycle='live'",
+                    "WHERE u.owner_kind='Claim' AND u.owner_key=? AND c.lifecycle='live' "
+                    "ORDER BY u.use_key",
                     (row.claim_identity,),
                 )
-            }
+            ]
+            cited = {cap for _use_key, cap in cited_rows}
             captures = tuple(digest for digest in row.capture_digests if digest in cited)
             if not captures or not all(capture_erased(instance, digest) for digest in captures):
                 continue
@@ -5789,11 +5855,7 @@ def _evidence_erased_items(
                 continue
             claim = parse_claim(content, path=claim_path(claim_id))
             citation = next(
-                (
-                    item.citation_id
-                    for item in claim_citation_references(claim)
-                    if item.capture_digest in captures
-                ),
+                (use_key for use_key, cap in cited_rows if cap in captures),
                 None,
             )
             items.append(

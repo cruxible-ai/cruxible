@@ -109,7 +109,19 @@ class LocatedWorld(_V7World):
             self.payload(observation, claim_ref=claim_ref),  # type: ignore[arg-type]
             **update,
         )
-        path = next(p for p, _content in changed if p.startswith("claims/"))
+        path = next(
+            (p for p, _content in changed if p.startswith("claims/")),
+            None,
+        )
+        if (
+            path is None
+            and isinstance(claim_ref, str)
+            and any(p.startswith("claim-evidence/") for p, _content in changed)
+        ):
+            from cruxible_client.contracts.claims import claim_path
+
+            path = claim_path(claim_ref)
+        assert path is not None
         return tree, path
 
     def legacy(self, observation: WorkingSelectionObservation) -> LegacyPair:

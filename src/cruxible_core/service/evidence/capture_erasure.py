@@ -267,14 +267,18 @@ def _snapshot_historically_accepted(
     envelope: CaptureEnvelopeAny,
     source_id: str,
     coord_digest: str,
+    connection: Any = None,
 ) -> bool:
     """Verify accepted ledger provenance for a snapshot Capture whose citation moved or retired.
 
-    O(revisions of the cited Claim and Source): uses the indexed accepted history
-    for the single Claim named in the Capture selector to prove an accepted Claim
-    cited ``digest`` while ``sources/<source_id>.json`` held ``coord_digest``.
+    O(revisions of the cited Claim, its ClaimEvidenceAttachments, and Source):
+    uses the indexed accepted history for the single Claim named in the Capture
+    selector (and any ClaimEvidenceAttachment accepted for that Claim) to prove
+    an accepted Claim or attachment cited ``digest`` while
+    ``sources/<source_id>.json`` held ``coord_digest``.
     """
 
+    from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
     from cruxible_client.contracts.claims import claim_path, parse_claim
     from cruxible_client.contracts.sources import SnapshotSourceSpec, parse_source, source_path
 
@@ -289,6 +293,17 @@ def _snapshot_historically_accepted(
         s_path = source_path(source_id)
     except ValueError:
         return False
+
+    def _source_held_snapshot(gen_oid: str) -> bool:
+        source_raw = instance.blob_at(gen_oid, s_path)
+        if source_raw is None:
+            return False
+        try:
+            src = parse_source(source_raw, path=s_path)
+        except (CruxibleError, ValueError):
+            return False
+        return isinstance(src.spec, SnapshotSourceSpec) and src.spec.body_digest == coord_digest
+
     with instance.accepted_history_reader() as history:
         claim_locations = history.member_history(c_path)
         for location in reversed(claim_locations):
@@ -302,15 +317,44 @@ def _snapshot_historically_accepted(
                 continue
             if digest not in claim.backing.capture_digests:
                 continue
-            source_raw = instance.blob_at(gen_oid, s_path)
-            if source_raw is None:
-                continue
-            try:
-                src = parse_source(source_raw, path=s_path)
-            except (CruxibleError, ValueError):
-                continue
-            if isinstance(src.spec, SnapshotSourceSpec) and src.spec.body_digest == coord_digest:
+            if _source_held_snapshot(gen_oid):
                 return True
+        claim_qualified = claim_id if claim_id.startswith("Claim:") else f"Claim:{claim_id}"
+        if connection is not None:
+            att_paths = tuple(
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT path FROM claim_evidence WHERE claim_identity = ? ORDER BY path",
+                    (claim_qualified,),
+                ).fetchall()
+            )
+        else:
+            with instance.bind_accepted_projection(instance.accepted_coordinate()) as proj:
+                att_paths = tuple(
+                    str(row[0])
+                    for row in proj.typed.connection.execute(
+                        "SELECT path FROM claim_evidence WHERE claim_identity = ? ORDER BY path",
+                        (claim_qualified,),
+                    ).fetchall()
+                )
+        if att_paths:
+            locations_by_path = history.member_locations(att_paths)
+            for att_path in att_paths:
+                for location in reversed(locations_by_path.get(att_path, ())):
+                    gen_oid = history.generation(location.sequence).git_oid
+                    att_raw = instance.blob_at(gen_oid, att_path)
+                    if att_raw is None:
+                        continue
+                    try:
+                        att = parse_claim_evidence(att_raw, path=att_path)
+                    except (CruxibleError, ValueError):
+                        continue
+                    if att.claim.qualified != claim_qualified:
+                        continue
+                    if digest not in att.backing.capture_digests:
+                        continue
+                    if _source_held_snapshot(gen_oid):
+                        return True
     return False
 
 
@@ -423,6 +467,7 @@ def _checked(
                     envelope=envelope,
                     source_id=envelope.source.source_identity,
                     coord_digest=coord_digest,
+                    connection=connection,
                 )
             if not proven_accepted:
                 raise _refuse(

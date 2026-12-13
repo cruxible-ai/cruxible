@@ -36,7 +36,7 @@ def test_public_claim_review_and_repair_example(playbill_http, tmp_path: Path) -
 
     def approve(reviewed):
         details = reviewed.details
-        assert details.candidate["tag"] == "playbill-validated-candidate-v3"
+        assert details.candidate["tag"] == "playbill-validated-candidate-v4"
         assert details.members and not details.redactions
         assert details.provenance["actor_id"] == "operator"
         reviews.append(details.candidate_digest)

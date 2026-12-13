@@ -92,6 +92,7 @@ _LOCAL_KINDS = frozenset(
         "document",
         "capture-contract",
         "claim",
+        "claim-evidence",
         "subject",
         "claim-type",
         "procedure",

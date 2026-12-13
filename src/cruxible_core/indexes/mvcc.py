@@ -171,12 +171,22 @@ _DICT_INTERNED_COLUMNS: Mapping[str, frozenset[str]] = {
     "procedure_mandates": frozenset({"format_tag", "line_identity", "line_digest"}),
     "lines": frozenset({"format_tag", "procedure_identity", "procedure_digest"}),
     "sources": frozenset({"format_tag", "snapshot_digest", "media_type"}),
+    "claim_evidence": frozenset(
+        {
+            "format_tag",
+            "claim_identity",
+            "claim_artifact_digest",
+            "claim_statement_digest",
+        }
+    ),
+    "claim_evidence_uses": frozenset({"claim_identity", "capture_digest"}),
 }
 
 # Unique non-indexed sha256:<64hex> columns stored directly as 32-byte BLOBs.
 _BLOB_SHA256_COLUMNS: Mapping[str, frozenset[str]] = {
     "members": frozenset({"file_digest"}),
     "claims": frozenset({"statement_digest", "predecessor_digest", "literal_digest"}),
+    "claim_evidence": frozenset({"predecessor_digest"}),
     "attestations": frozenset({"statement_digest"}),
     "resolution_contracts": frozenset({"predecessor_digest"}),
     "procedures": frozenset({"predecessor_digest", "definition_digest"}),
@@ -655,6 +665,7 @@ _SYNTHETIC_STAT1: tuple[tuple[str, str, str], ...] = (
     ("_mvcc_source_references", "_mvcc_source_references_by_external_content", "1000 2 1"),
     ("_mvcc_citation_uses", "_mvcc_citation_uses", "10000 9900 2 1 1"),
     ("_mvcc_citation_uses", "_mvcc_citations_by_capture", "10000 3 3 1 1"),
+    ("_mvcc_claim_inline_citations", "_mvcc_claim_inline_citations", "10000 2 1"),
     ("_mvcc_citation_group_members", "_mvcc_citation_group_members", "20000 10000 3 1 1 1"),
     ("_mvcc_citation_group_members", "_mvcc_citation_groups_by_use", "20000 2 2 1 1"),
     ("_mvcc_backlinks", "_mvcc_backlinks_live", "2000 10 5 1 1"),
@@ -690,6 +701,20 @@ _SYNTHETIC_STAT1: tuple[tuple[str, str, str], ...] = (
     ("_mvcc_sources", "_mvcc_sources_by_document", "200 1 1"),
     ("_mvcc_notes", "_mvcc_notes_by_source_id", "200 5 1"),
     ("_mvcc_runbook_lines", "_mvcc_runbook_lines_by_line", "200 2 1"),
+    ("_mvcc_claim_evidence", "_mvcc_claim_evidence_live", "2000 1"),
+    ("_mvcc_claim_evidence", "_mvcc_claim_evidence_by_claim", "2000 4 4 2 1"),
+    ("_mvcc_claim_evidence_uses", "_mvcc_claim_evidence_uses", "2000 1 1"),
+    ("_mvcc_claim_evidence_uses", "_mvcc_claim_evidence_uses_by_claim", "2000 4 1 1"),
+    (
+        "_mvcc_claim_independent_evidence_counts",
+        "_mvcc_claim_independent_evidence_counts",
+        "10000 1",
+    ),
+    (
+        "_mvcc_claim_type_evidence_counts",
+        "_mvcc_claim_type_evidence_counts",
+        "200 1",
+    ),
     ("_mvcc_pair_ends", "_mvcc_pair_ends_live", "4000 2 1"),
     ("_mvcc_pair_slot_live", "_mvcc_pair_slot_live_live", "4000 2 1"),
     ("_mvcc_pair_units", "_mvcc_pair_units_live", "8000 4 2 1 1"),
@@ -3102,6 +3127,7 @@ class _MVCCDeltaConnection:
                 ("principals", "path", "members", "path"),
                 ("provider_operations", "source_identity", "providers", "identity"),
                 ("claim_type_names", "source_identity", "claim_types", "identity"),
+                ("claim_evidence_uses", "evidence_identity", "claim_evidence", "identity"),
                 ("promotion_subjects", "promotion_identity", "exhaust_promotions", "identity"),
                 ("captures", "source_ref_key", "source_references", "source_ref_key"),
                 ("citation_uses", "capture_digest", "captures", "capture_digest"),

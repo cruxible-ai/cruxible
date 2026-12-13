@@ -67,12 +67,14 @@ def env(playbill_http: tuple[TestClient, str, Path], tmp_path: Path) -> tuple[Cr
 
 
 def _claim_artifact(cx: Cruxible, instance_id: str, claim_id: str) -> Any:
+    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
     full_id = cx.get(claim_id).value.claim  # type: ignore[union-attr]
     instance = get_playbill_manager().get(instance_id)
     head = instance.accepted_coordinate()
     raw = instance.blob_at(head.git_oid, claim_path(full_id))
     assert raw is not None
-    return parse_claim(raw, path=claim_path(full_id))
+    return claim_with_active_attachments(instance, head, parse_claim(raw, path=claim_path(full_id)))
 
 
 def test_multi_citation_write_lands_all_independent_citations_end_to_end(

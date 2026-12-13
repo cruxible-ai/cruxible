@@ -103,6 +103,7 @@ def test_typed_reverse_and_full_address_indexes_are_present():
         "resolution_contracts",
         "attestations",
         "claims",
+        "claim_evidence",
         "procedures",
         "lines",
         "triggers",
@@ -332,6 +333,7 @@ def test_claim_type_name_overlay_and_delta_match_cold_reconstruction(tmp_path):
 #: move its version and this expected digest; no historical reader matrix.
 STORAGE_SCHEMA_DIGESTS = {
     50: "d4bbc5df7c8efe4c1a1be7bd7523737cbafc7706a88adcaa139c5e2a72171681",
+    51: "7e9a50034809bd5498a5a3bce2e5d4b1016ddbbb23829ad1492f5197f2806830",
 }
 
 

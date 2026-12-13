@@ -91,7 +91,7 @@ def proposal_change_keys(
         for ref in getattr(member, "dependency_proof_refs", ()):
             paths.add(ref.target_path)
     for evaluation in getattr(candidate, "law_evidence", ()):
-        for ref in evaluation.dependency_proof_refs:
+        for ref in getattr(evaluation, "dependency_proof_refs", ()):
             paths.add(ref.target_path)
     slots: set[Slot] = set()
     claim_paths = [member.path for member in candidate.members if member.path.startswith("claims/")]

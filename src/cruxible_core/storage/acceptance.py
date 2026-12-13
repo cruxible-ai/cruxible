@@ -14,6 +14,7 @@ from cruxible_client.contracts.captures import (
     parse_capture_envelope,
     required_capture_bodies,
 )
+from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
 from cruxible_client.contracts.claims import parse_claim
 from cruxible_client.contracts.documents import parse_document
 from cruxible_client.contracts.notes import parse_note
@@ -60,6 +61,8 @@ def cited_bodies(
             continue
         if path.startswith("claims/"):
             captures.extend(parse_claim(tree[path], path=path).backing.capture_digests)
+        elif path.startswith("claim-evidence/"):
+            captures.extend(parse_claim_evidence(tree[path], path=path).backing.capture_digests)
         elif path.startswith("documents/"):
             found.add(parse_document(tree[path], path=path).body_digest)
         elif path.startswith("notes/"):

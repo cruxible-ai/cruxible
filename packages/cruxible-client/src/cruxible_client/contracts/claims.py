@@ -84,6 +84,7 @@ from cruxible_client.contracts.claim_types import (
     ClaimInverseObjectKeyPart,
     ClaimType,
     EvidenceRequirement,
+    RevisionEvidence,
     claim_type_accepts_subject,
     effective_evidence_requirement,
     effective_revision_evidence,
@@ -1912,6 +1913,26 @@ def _statement_with_claim_type_digest(statement: ClaimStatement, digest: str) ->
     )
 
 
+def claim_replaces_attachments(
+    *,
+    statement: ClaimStatement,
+    predecessor_statement: ClaimStatement,
+    revision_evidence: RevisionEvidence,
+) -> bool:
+    """Whether revising ``predecessor_statement`` to ``statement`` retires prior live attachments.
+
+    Depends only on statement change, revision evidence policy, and polarity flip,
+    never on whether the Claim's own inline backing happened to stay equal.
+    """
+    if statement == _statement_with_claim_type_digest(
+        predecessor_statement, statement.claim_type_digest
+    ):
+        return False
+    return revision_evidence == "replace" or claim_polarity(statement) != claim_polarity(
+        predecessor_statement
+    )
+
+
 def _is_attributed_retirement(
     claim: ClaimArtifact,
     *,
@@ -2173,6 +2194,7 @@ def _rebind_replaces(
     historical_capture_contract: Callable[[str], AcceptedCaptureContract | None] | None,
     claim_id: str,
     allow_held: bool = False,
+    prior_held_citation: Callable[[str], bool] | None = None,
 ) -> bool:
     """Whether each dropped citation has a matching replacement of its role, origin and contract.
 
@@ -2202,7 +2224,12 @@ def _rebind_replaces(
     """
 
     inherited = {item.citation_id for item in previous}
-    added = [item for item in current if item.citation_id not in inherited]
+    added = [
+        item
+        for item in current
+        if item.citation_id not in inherited
+        and (prior_held_citation is None or not prior_held_citation(item.citation_id))
+    ]
     used_held = allow_held and not added
     replacements = list(current) if used_held else added
 
@@ -2352,11 +2379,17 @@ def _describe_rebind_mismatch(
     historical_capture_contract: Callable[[str], AcceptedCaptureContract | None] | None,
     claim_id: str,
     allow_held: bool = False,
+    prior_held_citation: Callable[[str], bool] | None = None,
 ) -> str:
     """Return a concise ``cruxible.claim.rebind_unmatched`` message naming Claim and identities."""
 
     inherited = {item.citation_id for item in previous}
-    added = [item for item in current if item.citation_id not in inherited]
+    added = [
+        item
+        for item in current
+        if item.citation_id not in inherited
+        and (prior_held_citation is None or not prior_held_citation(item.citation_id))
+    ]
     used_held = allow_held and not added
     replacements = list(current) if used_held else added
 
@@ -2408,7 +2441,7 @@ def _governed_erasures(
     envelope: CaptureEnvelopeAny,
     *,
     records: Callable[[tuple[str, ...]], Mapping[str, RecordedCaptureErasure]],
-    contracts_by_digest: Mapping[str, list[AcceptedCaptureContract]],
+    contracts_for_digest: Callable[[str], Sequence[AcceptedCaptureContract]],
     erasure_contract: Callable[[RecordedCaptureErasure], AcceptedCaptureContract | None] | None,
 ) -> frozenset[str]:
     """This Capture's retained bodies an authorized erasure record names.
@@ -2432,7 +2465,7 @@ def _governed_erasures(
             continue
         if item.sequence not in authorized:
             record = item.record
-            candidates = list(contracts_by_digest.get(record.capture_contract_digest, ()))
+            candidates = list(contracts_for_digest(record.capture_contract_digest))
             if erasure_contract is not None and (authority := erasure_contract(item)) is not None:
                 candidates.append(authority)
             authorized[item.sequence] = any(
@@ -2626,6 +2659,12 @@ def evaluate_claim_law(
     subject_creation_key: bool = False,
     claim_rebind: bool = False,
     claim_rebind_held: bool = False,
+    prior_held_citation: Callable[[str], bool] | None = None,
+    unretired_live_attachments: Callable[[], tuple[str, ...]] | None = None,
+    effective_rebind_citations: Callable[
+        [], tuple[tuple[ClaimCitation, ...], tuple[ClaimCitation, ...]]
+    ]
+    | None = None,
     erasure_records: Callable[[tuple[str, ...]], Mapping[str, RecordedCaptureErasure]]
     | None = None,
     erasure_contract: Callable[[RecordedCaptureErasure], AcceptedCaptureContract | None]
@@ -2745,6 +2784,20 @@ def evaluate_claim_law(
             predecessor.claim.statement, claim.statement.claim_type_digest
         )
     )
+    replacing_attachments = predecessor is not None and claim_replaces_attachments(
+        statement=claim.statement,
+        predecessor_statement=predecessor.claim.statement,
+        revision_evidence=revision_evidence,
+    )
+    if replacing_attachments and unretired_live_attachments is not None:
+        unretired = unretired_live_attachments()
+        if unretired:
+            return _diagnostic(
+                "cruxible.claim.unretired_evidence_attachments",
+                "A replacing Claim revision must retire all prior live "
+                f"ClaimEvidenceAttachments: {', '.join(unretired)}.",
+                path=path,
+            )
     # A re-bind: the same statement, some inherited citations replaced (rev 10).
     rebound_captures: frozenset[str] = frozenset()
     rebinding = False
@@ -2765,27 +2818,36 @@ def evaluate_claim_law(
             if item.citation_id not in current_ids
         ]
         if dropped:
-            if not _rebind_replaces(
-                dropped,
-                claim.backing.citations,
-                predecessor.claim.backing.citations,
+            eff_current, eff_previous = (
+                effective_rebind_citations()
+                if effective_rebind_citations is not None
+                else (claim.backing.citations, predecessor.claim.backing.citations)
+            )
+            eff_current_ids = {item.citation_id for item in eff_current}
+            truly_dropped = [item for item in dropped if item.citation_id not in eff_current_ids]
+            if truly_dropped and not _rebind_replaces(
+                truly_dropped,
+                eff_current,
+                eff_previous,
                 store=capture_store,
                 capture_contracts=capture_contracts,
                 historical_capture_contract=historical_capture_contract,
                 claim_id=claim.identity.name,
                 allow_held=claim_rebind_held,
+                prior_held_citation=prior_held_citation,
             ):
                 return _diagnostic(
                     "cruxible.claim.rebind_unmatched",
                     _describe_rebind_mismatch(
-                        dropped,
-                        claim.backing.citations,
-                        predecessor.claim.backing.citations,
+                        truly_dropped,
+                        eff_current,
+                        eff_previous,
                         store=capture_store,
                         capture_contracts=capture_contracts,
                         historical_capture_contract=historical_capture_contract,
                         claim_id=claim.identity.name,
                         allow_held=claim_rebind_held,
+                        prior_held_citation=prior_held_citation,
                     ),
                     path=path,
                 )
@@ -3308,29 +3370,62 @@ def evaluate_claim_law(
     capture_contract_pin_digests = {
         pin.artifact_digest for pin in claim.pins if pin.role == "capture-contract"
     }
-    if historical_capture_contract is not None:
-        # Provenance pins are not closure edges, so the law proves each one names
-        # an accepted version of its contract -- live now or merely historical.
-        live_contracts = {item.artifact_digest: item for item in capture_contracts.values()}
-        for pin in claim.pins:
-            if pin.role != "capture-contract":
-                continue
-            resolved_version = live_contracts.get(pin.artifact_digest) or (
-                historical_capture_contract(pin.artifact_digest)
+    contracts_by_digest: dict[str, list[AcceptedCaptureContract]] = {}
+    contracts_by_digest_seen: set[tuple[str, str]] = set()
+    scanned_all_contracts = False
+
+    def _record_contract(candidate: AcceptedCaptureContract) -> None:
+        contract_digest_key = capture_contract_digest(candidate.contract).tagged
+        pair = (contract_digest_key, candidate.path)
+        if pair not in contracts_by_digest_seen:
+            contracts_by_digest_seen.add(pair)
+            contracts_by_digest.setdefault(contract_digest_key, []).append(candidate)
+
+    for pin in claim.pins:
+        if pin.role != "capture-contract":
+            continue
+        live_candidate = capture_contracts.get(pin.target.qualified)
+        resolved_version: AcceptedCaptureContract | None = (
+            live_candidate
+            if live_candidate is not None and live_candidate.artifact_digest == pin.artifact_digest
+            else None
+        )
+        if resolved_version is None and historical_capture_contract is not None:
+            resolved_version = historical_capture_contract(pin.artifact_digest)
+        if resolved_version is not None and resolved_version.contract.identity == pin.target:
+            _record_contract(resolved_version)
+        elif historical_capture_contract is not None:
+            # Provenance pins are not closure edges, so the law proves each one names
+            # an accepted version of its contract -- live now or merely historical.
+            return _diagnostic(
+                "cruxible.claim.capture_contract_pin_unresolved",
+                "A capture-contract pin names no accepted version of its CaptureContract.",
+                path=path,
             )
-            # The exact identity/version pair must be real, live or historical.
-            if resolved_version is None or resolved_version.contract.identity != pin.target:
-                return _diagnostic(
-                    "cruxible.claim.capture_contract_pin_unresolved",
-                    "A capture-contract pin names no accepted version of its CaptureContract.",
-                    path=path,
-                )
+
+    def _contracts_for_digest(digest_value: str) -> list[AcceptedCaptureContract]:
+        nonlocal scanned_all_contracts
+        found = contracts_by_digest.get(digest_value)
+        if found:
+            return found
+        if historical_capture_contract is not None:
+            historical = historical_capture_contract(digest_value)
+            if historical is not None:
+                _record_contract(historical)
+                return contracts_by_digest.get(digest_value, [])
+            if getattr(historical_capture_contract, "authoritative", False):
+                return []
+        if not scanned_all_contracts:
+            scanned_all_contracts = True
+            for candidate in capture_contracts.values():
+                _record_contract(candidate)
+        return contracts_by_digest.get(digest_value, [])
+
     inherited_captures = inherited_capture_digests(claim, path=path, predecessor=predecessor)
 
     # Computed once per law: the producer digests every verification consults,
-    # and the contracts grouped by the contract digest a Capture names.
+    # and the contracts resolved on demand by the contract digest a Capture names.
     known_producer_digests: Mapping[str, str] | None = None
-    contracts_by_digest: dict[str, list[AcceptedCaptureContract]] | None = None
     cited_contract_versions: set[str] = set()
     captured_evidence = False
     inverse_evidence = False
@@ -3352,12 +3447,6 @@ def evaluate_claim_law(
                     {} if producer_artifact_digests is None else producer_artifact_digests,
                 )
             )
-        if contracts_by_digest is None:
-            contracts_by_digest = {}
-            for candidate in capture_contracts.values():
-                contracts_by_digest.setdefault(
-                    capture_contract_digest(candidate.contract).tagged, []
-                ).append(candidate)
         # The envelope names its exact contract digest, which verification
         # requires to match; only contracts with that digest can verify it.
         verified = (
@@ -3388,14 +3477,7 @@ def evaluate_claim_law(
                     path=path,
                 )
         production_gap: CaptureProductionUnproven | None = None
-        if (
-            named
-            and named not in contracts_by_digest
-            and historical_capture_contract is not None
-            and (historical := historical_capture_contract(named)) is not None
-        ):
-            contracts_by_digest[named] = [historical]
-        for contract_candidate in contracts_by_digest.get(named, []) if named else ():
+        for contract_candidate in _contracts_for_digest(named) if named else ():
             try:
                 candidate_envelope = verify_capture(
                     capture_digest_value,
@@ -3436,11 +3518,11 @@ def evaluate_claim_law(
             destroyed = _governed_erasures(
                 examined,
                 records=erasure_records,
-                contracts_by_digest=contracts_by_digest,
+                contracts_for_digest=_contracts_for_digest,
                 erasure_contract=erasure_contract,
             )
             if destroyed:
-                for contract_candidate in contracts_by_digest.get(named, []):
+                for contract_candidate in _contracts_for_digest(named):
                     try:
                         envelope = verify_capture(
                             capture_digest_value,
@@ -3835,6 +3917,7 @@ __all__ = [
     "LiteralClaimObject",
     "NoneClaimObject",
     "claim_polarity",
+    "claim_replaces_attachments",
     "claim_unit_key",
     "SubjectClaimObject",
     "claim_artifact_digest",

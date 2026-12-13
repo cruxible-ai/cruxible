@@ -1995,6 +1995,23 @@ class PlaybillInstance:
             path=path, contract=contract, artifact_digest=contract_digest
         )
 
+    def accepted_claim_evidence_paths(
+        self,
+        coordinate: AcceptedCoordinate,
+        claim_identity: str,
+    ) -> tuple[str, ...]:
+        """Paths of live ClaimEvidenceAttachments for one Claim at ``coordinate``."""
+
+        internal = self.coordinate_for_oid(coordinate.git_oid)
+        with self.bind_accepted_projection(internal) as projection:
+            rows = projection.typed.connection.execute(
+                "SELECT path FROM claim_evidence "
+                "WHERE claim_identity = ? AND lifecycle = 'live' "
+                "ORDER BY path",
+                (claim_identity,),
+            ).fetchall()
+        return tuple(str(row[0]) for row in rows)
+
     def accepted_capture_contract_versions(
         self, coordinate: AcceptedCoordinate
     ) -> "CaptureContractVersions":
@@ -2068,6 +2085,7 @@ class PlaybillInstance:
             attestation_principal_provider=self.accepted_principal,
             accepted_referents_provider=self.accepted_referent_coordinates,
             historical_artifact_provider=self.accepted_artifact_version,
+            claim_evidence_paths_provider=self.accepted_claim_evidence_paths,
             subject_assignment_authority=self.subject_assignment_authority(),
             prepared_evaluations=self.prepared_evaluations,
             principal_registry_provider=self.accepted_principal_registry,
@@ -3924,6 +3942,7 @@ class PlaybillInstance:
             attestation_principal_provider=self.accepted_principal,
             accepted_referents_provider=self.accepted_referent_coordinates,
             historical_artifact_provider=self.accepted_artifact_version,
+            claim_evidence_paths_provider=self.accepted_claim_evidence_paths,
             principal_registry_provider=self.accepted_principal_registry,
             subject_assignment_authority=self.subject_assignment_authority(),
             admitted=admitted,

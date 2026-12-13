@@ -48,7 +48,7 @@ def record_bytes(tmp_path_factory: pytest.TempPathFactory) -> bytes:
         approvals=(),
         actor_binding=ChangeActorBinding(actor_id="owner"),
     )
-    assert record.tag == "playbill-changeset-v3"
+    assert record.tag == "playbill-changeset-v4"
     return render_change_set(record)
 
 

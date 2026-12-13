@@ -156,6 +156,7 @@ class VerdictReads:
 
     paths: set[str] = dataclass_field(default_factory=set)
     attestation_versions: set[tuple[str, str]] = dataclass_field(default_factory=set)
+    claim_attachments: set[str] = dataclass_field(default_factory=set)
     law_paths: set[str] = dataclass_field(default_factory=set)
     providers: set[str] = dataclass_field(default_factory=set)
     captures: set[str] = dataclass_field(default_factory=set)
@@ -197,6 +198,7 @@ class VerdictReads:
     def update(self, other: VerdictReads) -> None:
         self.paths |= other.paths
         self.attestation_versions |= other.attestation_versions
+        self.claim_attachments |= other.claim_attachments
         self.law_paths |= other.law_paths
         self.providers |= other.providers
         self.captures |= other.captures
@@ -239,6 +241,7 @@ class VerdictReads:
         return (
             *(("path", path) for path in sorted(self.paths)),
             *(("attestations", *version) for version in sorted(self.attestation_versions)),
+            *(("attachments", claim_id) for claim_id in sorted(self.claim_attachments)),
             *(("law", path) for path in sorted(self.law_paths)),
             *(("provider", identity) for identity in sorted(self.providers)),
             *(("capture", digest) for digest in sorted(self.captures)),
@@ -454,6 +457,10 @@ class ClaimVerdictReadContext:
         if self._recording is not None:
             self._recording.law_paths.add(path)
 
+    def note_claim_attachments(self, claim_id: str) -> None:
+        if self._recording is not None:
+            self._recording.claim_attachments.add(claim_id)
+
     def note_reobservations(
         self,
         claim_id: str,
@@ -535,6 +542,16 @@ class ClaimVerdictReadContext:
                     attested[(str(identity), str(digest))].append(str(envelope))
             for version, envelopes in attested.items():
                 values[("attestations", *version)] = tuple(sorted(envelopes))
+            if reads.claim_attachments:
+                from cruxible_core.service.evidence.attachments import active_claim_evidence_rows
+
+                attached_rows = active_claim_evidence_rows(
+                    connection, sorted(reads.claim_attachments)
+                )
+                for claim_id in sorted(reads.claim_attachments):
+                    values[("attachments", claim_id)] = tuple(
+                        digest for _path, digest in attached_rows.get(claim_id, ())
+                    )
         if reads.law_paths:
             with self.instance.accepted_history_reader(
                 at=AcceptedCoordinate.from_internal(self.coordinate)
@@ -1306,6 +1323,28 @@ def evaluate_claim_verdict_context(
         law_digest=evidence.law_digest,
     )
     readers = external_readers or {}
+    read_context.note_claim_attachments(accepted.claim.identity.qualified)
+    if verify_freshness and evidence.verdict_result is not None:
+        verify_claim_verdict_freshness(
+            evidence.verdict_result,
+            rule=rule,
+            captures=evidence.verdict_captures,
+        )
+    from cruxible_core.service.evidence.attachments import (
+        active_attachment_verdict_captures,
+        merge_verdict_captures,
+    )
+
+    attached_verdict_captures = active_attachment_verdict_captures(
+        instance,
+        coordinate,
+        accepted.claim.identity.qualified,
+        note_paths=read_context.note_paths,
+    )
+    all_verdict_captures = merge_verdict_captures(
+        evidence.verdict_captures,
+        attached_verdict_captures,
+    )
     used: dict[str, dict[str, CasFileIdentity | None]] = {}
     captures = tuple(
         item.model_copy(
@@ -1319,7 +1358,7 @@ def evaluate_claim_verdict_context(
                 )
             }
         )
-        for item in evidence.verdict_captures
+        for item in all_verdict_captures
     )
     for item in captures:
         bodies = used.get(item.capture_digest, {})
@@ -1328,12 +1367,6 @@ def evaluate_claim_verdict_context(
             item.current_replay_available,
             None if _UNKNOWN_BODIES in bodies else bodies,
             bodies_known=True,
-        )
-    if verify_freshness and evidence.verdict_result is not None:
-        verify_claim_verdict_freshness(
-            evidence.verdict_result,
-            rule=rule,
-            captures=evidence.verdict_captures,
         )
     read_context.note_paths(
         accepted.claim.statement.subject.artifact_path,

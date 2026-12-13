@@ -142,7 +142,17 @@ class _V7World(_World):
             actor=actor, payload=payload, canonical_timestamp=self.timestamp()
         ).intent
         lowered = lower_authoring(self.instance, intent=intent, actor_id="owner")
-        path = next(p for p, _content in lowered.changed_members if p.startswith("claims/"))
+        path = next(
+            (p for p, _content in lowered.changed_members if p.startswith("claims/")),
+            None,
+        )
+        if (
+            path is None
+            and claim_ref is not None
+            and any(p.startswith("claim-evidence/") for p, _content in lowered.changed_members)
+        ):
+            path = claim_path(claim_ref)
+        assert path is not None
         return dict(lowered.proposed_tree), path
 
     def say(self, text: bytes, *, value: str = "ready", claim_ref: str | None = None) -> str:
@@ -151,7 +161,12 @@ class _V7World(_World):
         return parse_claim(tree[path], path=path).identity.name
 
     def claim(self, claim_id: str) -> ClaimArtifact:
-        return parse_claim(self.tree()[claim_path(claim_id)], path=claim_path(claim_id))
+        from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
+        raw_claim = parse_claim(self.tree()[claim_path(claim_id)], path=claim_path(claim_id))
+        return claim_with_active_attachments(
+            self.instance, self.instance.accepted_coordinate(), raw_claim
+        )
 
     def claim_type(self) -> ClaimType:
         from cruxible_client.contracts.claim_types import parse_claim_type
@@ -450,3 +465,76 @@ def test_a_description_only_or_accumulate_to_replace_succession_reproduces_the_r
         _reproduced_claim_adjudication_rule(
             claim_type=origin, evidence_digest=_rule_digest(v6), history=_history(v6, upgraded)
         )
+
+
+def test_evaluate_claim_law_resolves_pinned_capture_contracts_without_full_scan(
+    world: _V7World,
+) -> None:
+    """Claim evaluation must look up pinned CaptureContracts by key, never scanning .values()."""
+
+    from collections.abc import Iterator, Mapping
+
+    from cruxible_client.contracts.captures import AcceptedCaptureContract, parse_capture_contract
+    from cruxible_client.contracts.claim_types import AcceptedClaimType
+    from cruxible_client.contracts.claims import evaluate_claim_law
+    from cruxible_client.contracts.laws import CLAIM_LAW
+    from cruxible_client.contracts.principals import principal_registry_from_tree
+    from cruxible_client.contracts.subjects import AcceptedSubject, parse_subject, subject_digest
+
+    world.seed(v7_type())
+    claim_id = world.say(b"status: ready")
+    tree = world.tree()
+    cpath = claim_path(claim_id)
+    claim = parse_claim(tree[cpath], path=cpath)
+    subj_path = claim.statement.subject.artifact_path
+    subj = parse_subject(tree[subj_path], path=subj_path)
+    ct = world.claim_type()
+    cc = parse_capture_contract(tree[CONTRACT_PATH], path=CONTRACT_PATH)
+    accepted_cc = AcceptedCaptureContract(
+        path=CONTRACT_PATH, contract=cc, artifact_digest=_digest(cc)
+    )
+
+    class _KeyOnlyContracts(Mapping[str, AcceptedCaptureContract]):
+        def __init__(self, items: dict[str, AcceptedCaptureContract]) -> None:
+            self._items = items
+
+        def __getitem__(self, key: str) -> AcceptedCaptureContract:
+            return self._items[key]
+
+        def __iter__(self) -> Iterator[str]:
+            raise AssertionError("evaluate_claim_law must not enumerate all CaptureContracts")
+
+        def __len__(self) -> int:
+            return len(self._items)
+
+        def values(self) -> object:  # type: ignore[override]
+            raise AssertionError("evaluate_claim_law must not call capture_contracts.values()")
+
+    def _no_hist(_digest_value: str) -> AcceptedCaptureContract | None:
+        return None
+
+    _no_hist.authoritative = True  # type: ignore[attr-defined]
+    head = world.instance.accepted_coordinate()
+    result = evaluate_claim_law(
+        claim,
+        path=cpath,
+        principals=principal_registry_from_tree(tree, semantic_root=head.semantic_root),
+        predecessor=None,
+        subjects={
+            subj_path: AcceptedSubject(
+                path=subj_path, shell=subj, artifact_digest=subject_digest(subj).tagged
+            )
+        },
+        claim_types={
+            ct.identity.qualified: AcceptedClaimType(
+                path=TYPE_PATH, claim_type=ct, artifact_digest=claim_type_digest(ct).tagged
+            )
+        },
+        capture_contracts=_KeyOnlyContracts({cc.identity.qualified: accepted_cc}),
+        capture_store=world.instance.body_store(),
+        law_digest=CLAIM_LAW.digest,
+        historical_capture_contract=_no_hist,
+        claim_type_v7_semantics=True,
+        require_new_citation_proof=False,
+    )
+    assert result.verdict == "accepted", result.diagnostics
