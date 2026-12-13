@@ -81,6 +81,7 @@ from cruxible_core.authoring.assignment_records import SubjectAssignmentRecords
 from cruxible_core.compiler.assembler import ProjectionAssembler
 from cruxible_core.compiler.compiler import (
     current_compiler_coordinate,
+    merkle_domains_for_compiler,
     require_installed_compiler,
 )
 from cruxible_core.compiler.projection_artifacts import (
@@ -2083,7 +2084,9 @@ class PlaybillInstance:
             receive_limits=self._receive_limits,
             require_writable=self.require_writable,
             ledger_publisher=self.request_ledger_mirror,
-            tree_state_provider=derive_indexed_state,
+            tree_state_provider=lambda tree: derive_indexed_state(
+                tree, domains=merkle_domains_for_compiler(self.accepted_coordinate().compiler)
+            ),
         )
 
     def bind_receive_limits(self, limits: ProposalReceiveLimits) -> None:
@@ -3848,7 +3851,9 @@ class PlaybillInstance:
                     self, coordinate, predicates=predicates, subject_kinds=subject_kinds
                 )
             ),
-            tree_state_provider=derive_indexed_state,
+            tree_state_provider=lambda tree: derive_indexed_state(
+                tree, domains=merkle_domains_for_compiler(base.compiler)
+            ),
             accepted_tree_provider=self.immutable_tree_at,
             claim_law_provider=self.accepted_claim_law_evidence,
             attestation_principal_provider=self.accepted_principal,

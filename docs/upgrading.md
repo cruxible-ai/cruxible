@@ -205,10 +205,23 @@ compiler, so reads and proofs at them are unchanged. The instance descriptor
 keeps its genesis compiler; inspection reports the active compiler from
 accepted history.
 
+## Compilers in 0.8.0
+
+The 0.8.x line writes compiler revision 78 (`merkle-node-v2`) at genesis and
+retains earlier shipped revisions (`73`–`77`) as active upgrade sources:
+
+- Revision 78 (`merkle-node-v2`, genesis default): switches semantic manifest
+  Merkle interior hashing to `playbill-merkle-node-v2` (canonical 16-way
+  interior chunking via `playbill-merkle-chunk-v2` and `playbill-merkle-root-v2`)
+  for `O(log N)` single-Claim inclusion proofs and incremental updates across
+  both sharded `claims/{ab}/` and unsharded `subjects/{kind}/` directories,
+  while keeping the frozen `playbill-merkle-node-v1` verifier untouched for
+  revisions 73–77.
+
 ## Compilers in 0.7.0
 
-The 0.7.x line writes compiler revision 77 (`grouped-claims-terminal`) at
-genesis and installs three new revisions added for 0.7.0:
+The 0.7.x line wrote compiler revision 77 (`grouped-claims-terminal`) at
+genesis and installed three revisions added for 0.7.0:
 
 - Revision 75 (`provider-credentials`): admits Provider builds that declare
   operation secret slots (`cruxible-provider-v7`, only on `external_read` and
@@ -224,12 +237,12 @@ genesis and installs three new revisions added for 0.7.0:
   registrations (`sources/<source_id>.json`, `cruxible-source-v1`), static
   universal-CAS snapshot evidence (`snapshot=True`, `--evidence-snapshot`), and
   re-binding onto an already-held citation.
-- Revision 77 (`grouped-claims-terminal`, genesis default): admits atomic
+- Revision 77 (`grouped-claims-terminal`): admits atomic
   grouped-target Claims terminals (`graph_format=9`) preserving graph rule R5.
 
 It also serves revisions 73 (`retiring-query-traversal`, 0.5.x) and 74
 (`based-on-observation-carry`, 0.6.x), along with direct one-way upgrade edges
-from every served prior revision (`73`, `74`, `75`, and `76`) to revision 77
+from every served prior revision (`73`, `74`, `75`, `76`, and `77`) to revision 78
 (plus historical intermediate edges so earlier upgrades replay cleanly).
 Existing 0.5.x, 0.6.x, and pre-revision-77 instances keep working for all
 pre-existing read and write operations under their recorded compiler revision

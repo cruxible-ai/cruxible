@@ -1,8 +1,8 @@
 """The Cruxible compiler coordinates this release installs, and its registries.
 
 A new instance records the current coordinate at genesis and every accepted
-generation carries one. This release installs the current revision (77,
-``grouped-claims-terminal``) together with earlier shipped revisions (73–76) as
+generation carries one. This release installs the current revision (78,
+``merkle-node-v2``) together with earlier shipped revisions (73–77) as
 governed upgrade sources along the forward edges in ``compiler/upgrades.py``.
 An instance whose head sits on an earlier installed revision is served under
 that revision's laws until an upgrade proposal moves it forward. Accepted state
@@ -15,8 +15,13 @@ from __future__ import annotations
 
 from types import MappingProxyType
 
-from cruxible_client.contracts.canonical import canonical_digest
+from cruxible_client.contracts.canonical import SemanticMerkleRoot, canonical_digest
 from cruxible_client.contracts.errors import ReseedRequired
+from cruxible_client.contracts.merkle import (
+    MANIFEST_MERKLE_DOMAINS,
+    MANIFEST_MERKLE_V2_DOMAINS,
+    MerkleDomainFamily,
+)
 from cruxible_client.contracts.projection_extensions import (
     ProjectionExtensionRegistry,
     current_extension_registry,
@@ -66,11 +71,18 @@ COMPILER_REVISION_75_NAME = "provider-credentials"
 COMPILER_REVISION_76 = _coordinate(76, "source-registry")
 COMPILER_REVISION_76_NAME = "source-registry"
 
-#: The coordinate this release writes at genesis. Revision 77 admits atomic
-#: grouped-target Claims terminals (``graph_format=9``) preserving graph rule R5.
-CURRENT_COMPILER = _coordinate(77, "grouped-claims-terminal")
+#: Revision 77, admitting atomic grouped-target Claims terminals
+#: (``graph_format=9``) preserving graph rule R5.
+COMPILER_REVISION_77 = _coordinate(77, "grouped-claims-terminal")
+COMPILER_REVISION_77_NAME = "grouped-claims-terminal"
+
+#: The coordinate this release writes at genesis. Revision 78 switches semantic
+#: manifest Merkle interior hashing to ``playbill-merkle-node-v2`` (16-way
+#: interior chunking, O(log N) inclusion proofs and updates) while keeping the
+#: frozen ``playbill-merkle-node-v1`` verifier for revisions 73–77.
+CURRENT_COMPILER = _coordinate(78, "merkle-node-v2")
 #: Display label only; the digest is the authority.
-CURRENT_COMPILER_REVISION = "grouped-claims-terminal"
+CURRENT_COMPILER_REVISION = "merkle-node-v2"
 
 #: Every coordinate this release serves, with its display label.
 INSTALLED_COMPILERS = MappingProxyType(
@@ -79,6 +91,7 @@ INSTALLED_COMPILERS = MappingProxyType(
         COMPILER_REVISION_74: COMPILER_REVISION_74_NAME,
         COMPILER_REVISION_75: COMPILER_REVISION_75_NAME,
         COMPILER_REVISION_76: COMPILER_REVISION_76_NAME,
+        COMPILER_REVISION_77: COMPILER_REVISION_77_NAME,
         CURRENT_COMPILER: CURRENT_COMPILER_REVISION,
     }
 )
@@ -137,6 +150,26 @@ def admits_revision_77(compiler: CompilerCoordinate) -> bool:
     }
 
 
+def admits_revision_78(compiler: CompilerCoordinate) -> bool:
+    """Whether laws new in revision 78 (``playbill-merkle-node-v2``) judge under ``compiler``."""
+
+    return compiler not in {
+        COMPILER_REVISION_73,
+        COMPILER_REVISION_74,
+        COMPILER_REVISION_75,
+        COMPILER_REVISION_76,
+        COMPILER_REVISION_77,
+    }
+
+
+def merkle_domains_for_compiler(
+    compiler: CompilerCoordinate,
+) -> MerkleDomainFamily[SemanticMerkleRoot]:
+    """Return the manifest Merkle domain family bound to ``compiler``."""
+
+    return MANIFEST_MERKLE_V2_DOMAINS if admits_revision_78(compiler) else MANIFEST_MERKLE_DOMAINS
+
+
 __all__ = [
     "ARTIFACT_KINDS",
     "COMPILER_REVISION_73",
@@ -147,6 +180,8 @@ __all__ = [
     "COMPILER_REVISION_75_NAME",
     "COMPILER_REVISION_76",
     "COMPILER_REVISION_76_NAME",
+    "COMPILER_REVISION_77",
+    "COMPILER_REVISION_77_NAME",
     "CURRENT_COMPILER",
     "CURRENT_COMPILER_REVISION",
     "INSTALLED_COMPILERS",
@@ -155,7 +190,9 @@ __all__ = [
     "admits_revision_75",
     "admits_revision_76",
     "admits_revision_77",
+    "admits_revision_78",
     "compiler_revision_label",
     "current_compiler_coordinate",
+    "merkle_domains_for_compiler",
     "require_installed_compiler",
 ]

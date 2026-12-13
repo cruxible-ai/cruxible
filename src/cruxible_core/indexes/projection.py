@@ -76,8 +76,11 @@ def verify_provisional_tree(
     question once rather than each in its own words.
     """
 
+    from cruxible_core.compiler.compiler import merkle_domains_for_compiler
+
     projected = semantic_projection(tree)
-    actual = merkle_manifest_root(projected).tagged
+    domains = merkle_domains_for_compiler(coordinate.canonical.compiler)
+    actual = merkle_manifest_root(projected, domains=domains).tagged
     if actual != coordinate.candidate.candidate_manifest_root:
         raise ProjectionCoordinateError(
             "provisional tree differs from the candidate manifest coordinate"
