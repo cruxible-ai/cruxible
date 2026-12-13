@@ -115,6 +115,7 @@ def _record_v3() -> ChangeSetRecord:
 def _candidate_record_v3() -> CandidateRecord:
     record = _record_v3()
     return CandidateRecord(
+        tag="playbill-validated-candidate-v3",
         candidate=record.candidate,
         candidate_digest=record.candidate_digest,
         required_tier=record.required_tier,
@@ -404,10 +405,13 @@ def test_a_new_proposal_produces_the_whole_succession_and_nothing_older(
     )
     candidate = evaluation.candidate
     assert isinstance(candidate, CandidateRecord)
-    assert candidate.tag == "playbill-validated-candidate-v3"
+    assert candidate.tag == "playbill-validated-candidate-v4"
     assert isinstance(candidate.candidate, SemanticCandidate)
     SemanticMerkleRoot.from_tagged(candidate.candidate.candidate_manifest_root)
-    assert candidate.closure_proof.tag == "playbill-closure-proof-v3"
+    assert candidate.closure_proof.tag == "playbill-closure-proof-v4"
+    assert candidate.closure_proof.strategy == "dependency-closure-v4"
+    assert candidate.law_evidence[0].tag == "playbill-member-law-evaluation-v3"
+    assert "dependency_proof_refs" not in candidate.law_evidence[0].model_dump(mode="json")
     DependencyEdgeRoot.from_tagged(candidate.closure_proof.dependency_edge_root)
 
     record = build_change_set_record(
@@ -417,6 +421,7 @@ def test_a_new_proposal_produces_the_whole_succession_and_nothing_older(
         actor_binding=ChangeActorBinding(actor_id="owner"),
     )
     assert isinstance(record, ChangeSetRecord)
+    assert record.tag == "playbill-changeset-v4"
     content = render_change_set(record)
     assert parse_change_set_record(content, path="changesets/cs-1.json") == record
 
@@ -468,3 +473,192 @@ def test_manifest_roots_stay_disjoint_from_every_other_digest_spelling() -> None
         DependencyEdgeRoot.from_tagged(FLAT_ROOT)
     with pytest.raises(ValueError):
         DependencyEdgeRoot.from_tagged(MERKLE_ROOT)
+
+
+def test_v4_deduplicates_proof_edges_across_members_and_refuses_duplicates(
+    tmp_path: Path,
+) -> None:
+    from cruxible_client.contracts.artifacts import ArtifactPin
+    from cruxible_client.contracts.candidates import dependency_proof_order
+    from cruxible_client.contracts.claim_types import render_claim_type
+    from cruxible_client.contracts.subjects import render_subject, subject_digest
+    from tests.test_proposals.test_change_set_closure import (
+        SUBJECT_PATH,
+        claim_type,
+        core_assigned,
+        subject,
+    )
+
+    instance, _owner = initialize_local(tmp_path)
+    base_tree = instance.tree_at(instance.accepted_coordinate().git_oid)
+    subj = subject()
+    ct = claim_type(
+        "project.work_item.status",
+        pins=(
+            ArtifactPin(
+                role="example-subject",
+                target=subj.identity,
+                artifact_digest=subject_digest(subj).tagged,
+            ),
+        ),
+    )
+    proposed = core_assigned(
+        instance,
+        {
+            **base_tree,
+            SUBJECT_PATH: render_subject(subj),
+            "claim-types/project.work_item/status.json": render_claim_type(ct),
+        },
+    )
+    eval_v3 = evaluate_proposal_tree(
+        base_tree=base_tree,
+        current_tree=base_tree,
+        proposed_tree=proposed,
+        current=instance.accepted_coordinate(),
+        bodies=instance.body_store(),
+        timestamp=TIMESTAMP,
+        rebased=False,
+        actor_id="owner",
+        candidate_record_tag="playbill-validated-candidate-v3",
+    )
+    eval_v4 = evaluate_proposal_tree(
+        base_tree=base_tree,
+        current_tree=base_tree,
+        proposed_tree=proposed,
+        current=instance.accepted_coordinate(),
+        bodies=instance.body_store(),
+        timestamp=TIMESTAMP,
+        rebased=False,
+        actor_id="owner",
+        candidate_record_tag="playbill-validated-candidate-v4",
+    )
+    cand_v3 = eval_v3.candidate
+    cand_v4 = eval_v4.candidate
+    assert cand_v3 is not None and cand_v4 is not None
+    assert cand_v3.tag == "playbill-validated-candidate-v3"
+    assert cand_v4.tag == "playbill-validated-candidate-v4"
+    # Same edge commitment and exact same union of dependency proof edges.
+    assert cand_v4.closure_proof.dependency_edge_root == cand_v3.closure_proof.dependency_edge_root
+    v3_edges = [ref for member in cand_v3.members for ref in member.dependency_proof_refs]
+    v4_edges = [ref for member in cand_v4.members for ref in member.dependency_proof_refs]
+    assert len(v3_edges) > len(v4_edges)
+    assert {dependency_proof_order(ref) for ref in v4_edges} == {
+        dependency_proof_order(ref) for ref in v3_edges
+    }
+    assert len(v4_edges) == len({dependency_proof_order(ref) for ref in v4_edges})
+    assert all(
+        "dependency_proof_refs" not in ev.model_dump(mode="json") for ev in cand_v4.law_evidence
+    )
+    rec_v3 = build_change_set_record(
+        cand_v3, sequence=1, approvals=(), actor_binding=ChangeActorBinding(actor_id="owner")
+    )
+    rec_v4 = build_change_set_record(
+        cand_v4, sequence=1, approvals=(), actor_binding=ChangeActorBinding(actor_id="owner")
+    )
+    assert rec_v3.tag == "playbill-changeset-v3"
+    assert rec_v4.tag == "playbill-changeset-v4"
+    assert len(render_change_set(rec_v4)) < len(render_change_set(rec_v3))
+
+    # A v4 candidate carrying a duplicated or mis-owned edge is refused.
+    tampered = cand_v4.model_dump(mode="json")
+    scope_set = set(tampered["candidate"]["scope"])
+    edge = next(
+        ref
+        for m in tampered["members"]
+        for ref in m["dependency_proof_refs"]
+        if ref["source_path"] == m["path"]
+        and ref["target_path"] in scope_set
+        and ref["target_path"] != ref["source_path"]
+    )
+    target_member = next(m for m in tampered["members"] if m["path"] == edge["target_path"])
+    target_member["dependency_proof_refs"] = sorted(
+        [*target_member["dependency_proof_refs"], edge],
+        key=lambda item: canonical_bytes(item),
+    )
+    with pytest.raises(ValidationError, match="not owned by"):
+        CandidateRecord.model_validate(tampered)
+
+
+def test_mixed_v3_and_v4_ledger_replays_from_genesis(tmp_path: Path) -> None:
+    from cruxible_core.ledger.checkpoints import checkpoint_path
+    from cruxible_core.runtime.instance import PlaybillInstance
+
+    instance, _owner = initialize_local(tmp_path)
+    base1 = instance.accepted_coordinate()
+    tree1 = instance.tree_at(base1.git_oid)
+    body1 = instance.store_document_body(b"# Historical v3 doc\n")
+    shell1 = DocumentShell(
+        identity="document:hist-v3",
+        document_kind="design",
+        title="Historical v3",
+        media_type="text/markdown",
+        body_digest=body1.digest,
+        authority=DocumentAuthority(required_tier="graph_write"),
+        governance_scope=("project:playbill",),
+        lifecycle=DocumentLifecycle(revision=1),
+    )
+    eval_v3 = evaluate_proposal_tree(
+        base_tree=tree1,
+        current_tree=tree1,
+        proposed_tree={**tree1, "documents/hist-v3.json": render_document(shell1)},
+        current=base1,
+        bodies=instance.body_store(),
+        timestamp=TIMESTAMP,
+        rebased=False,
+        actor_id="owner",
+        candidate_record_tag="playbill-validated-candidate-v3",
+    )
+    assert eval_v3.candidate is not None
+    settled_v3 = instance.settle_and_activate(
+        base=base1,
+        candidate_tree=eval_v3.tree,
+        candidate=eval_v3.candidate,
+        approvals=(),
+        actor_binding=ChangeActorBinding(actor_id="owner"),
+        proposal_actor_id="owner",
+    )
+    assert settled_v3.status == "accepted"
+
+    base2 = instance.accepted_coordinate()
+    tree2 = instance.tree_at(base2.git_oid)
+    body2 = instance.store_document_body(b"# Current v4 doc\n")
+    shell2 = DocumentShell(
+        identity="document:curr-v4",
+        document_kind="design",
+        title="Current v4",
+        media_type="text/markdown",
+        body_digest=body2.digest,
+        authority=DocumentAuthority(required_tier="graph_write"),
+        governance_scope=("project:playbill",),
+        lifecycle=DocumentLifecycle(revision=1),
+    )
+    eval_v4 = evaluate_proposal_tree(
+        base_tree=tree2,
+        current_tree=tree2,
+        proposed_tree={**tree2, "documents/curr-v4.json": render_document(shell2)},
+        current=base2,
+        bodies=instance.body_store(),
+        timestamp=TIMESTAMP,
+        rebased=False,
+        actor_id="owner",
+    )
+    assert eval_v4.candidate is not None
+    settled_v4 = instance.settle_and_activate(
+        base=base2,
+        candidate_tree=eval_v4.tree,
+        candidate=eval_v4.candidate,
+        approvals=(),
+        actor_binding=ChangeActorBinding(actor_id="owner"),
+        proposal_actor_id="owner",
+    )
+    assert settled_v4.status == "accepted"
+
+    # Drop checkpoint to force complete genesis-to-HEAD replay across v3 + v4.
+    checkpoint_path(instance._checkpoint_directory(instance.root)).unlink(missing_ok=True)
+    reopened = PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
+    history = reopened.accepted_history()
+    assert history[-2].record is not None
+    assert history[-2].record.tag == "playbill-changeset-v3"
+    assert history[-1].record is not None
+    assert history[-1].record.tag == "playbill-changeset-v4"
+    assert reopened.accepted_coordinate() == instance.accepted_coordinate()

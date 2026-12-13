@@ -25,7 +25,7 @@ from cruxible_client.contracts.candidates import (
     CandidateMemberLawEvidence,
     CandidateRecord,
     ClosureProof,
-    MemberLawEvaluation,
+    MemberLawEvaluationRecord,
     SemanticCandidate,
     candidate_digest,
 )
@@ -150,18 +150,18 @@ class ChangeActorBinding(_StrictSettlementModel):
 
 
 class ChangeSetRecord(_StrictSettlementModel):
-    """The one governed-change receipt stored in every accepted generation's commit.
+    """Governed-change receipt stored in every accepted generation's commit.
 
-    The candidate signs a merkle manifest root, and the closure proof commits to
-    an incrementally maintainable edge root. Every accepted generation settles in
-    this receipt; no other receipt version is parsed or replayed.
+    Accepts both the frozen ``playbill-changeset-v3`` receipt (for historical
+    verification and replay) and ``playbill-changeset-v4`` (deduplicated member
+    proof refs with proof-free ``MemberLawEvaluationV3``).
     """
 
-    tag: Literal["playbill-changeset-v3"] = "playbill-changeset-v3"
+    tag: Literal["playbill-changeset-v3", "playbill-changeset-v4"] = "playbill-changeset-v4"
     sequence: int = Field(ge=1)
     members: tuple[CandidateMemberLawEvidence, ...]
     closure_proof: ClosureProof
-    law_evidence: tuple[MemberLawEvaluation, ...]
+    law_evidence: tuple[MemberLawEvaluationRecord, ...]
     required_tier: PermissionTier
     approval_requirements: tuple[ApprovalRequirement, ...]
     activation_policy: ActivationPolicy
@@ -190,7 +190,7 @@ class ChangeSetRecord(_StrictSettlementModel):
     @field_validator("law_digests")
     @classmethod
     def _law_digests(cls, value: dict[str, str]) -> dict[str, str]:
-        return _validated_change_set_law_digests(value, label="v3 change-set")
+        return _validated_change_set_law_digests(value, label="change-set")
 
     @field_validator("changeset_digest")
     @classmethod
@@ -200,7 +200,16 @@ class ChangeSetRecord(_StrictSettlementModel):
 
     @model_validator(mode="after")
     def _complete_correspondence(self) -> "ChangeSetRecord":
+        candidate_tag: Literal[
+            "playbill-validated-candidate-v3", "playbill-validated-candidate-v4"
+        ] = (
+            "playbill-validated-candidate-v3"
+            if self.tag == "playbill-changeset-v3"
+            else "playbill-validated-candidate-v4"
+        )
+        label = "v3 change-set" if self.tag == "playbill-changeset-v3" else "v4 change-set"
         CandidateRecord(
+            tag=candidate_tag,
             candidate=self.candidate,
             candidate_digest=self.candidate_digest,
             required_tier=self.required_tier,
@@ -212,7 +221,7 @@ class ChangeSetRecord(_StrictSettlementModel):
             law_digests=self.law_digests,
             compiler_digest=self.compiler_digest,
         )
-        _verify_multi_member_change_set(self, label="v3 change-set")
+        _verify_multi_member_change_set(self, label=label)
         return self
 
 
@@ -301,8 +310,15 @@ def build_change_set_record(
         "actor_binding": actor_binding,
         "mandate_digest": mandate_digest,
     }
-    digest = _receipt_digest("playbill-changeset-v3", values)
-    receipt = ChangeSetRecord.model_validate({**values, "changeset_digest": digest.tagged})
+    record_tag: Literal["playbill-changeset-v3", "playbill-changeset-v4"] = (
+        "playbill-changeset-v3"
+        if candidate.tag == "playbill-validated-candidate-v3"
+        else "playbill-changeset-v4"
+    )
+    digest = _receipt_digest(record_tag, values)
+    receipt = ChangeSetRecord.model_validate(
+        {**values, "tag": record_tag, "changeset_digest": digest.tagged}
+    )
     # Built here and final: sealed, it is rendered and digested once.
     seal(receipt)
     return receipt
@@ -558,6 +574,7 @@ def prepare_generation(
                 )
                 for member in candidate.members
             },
+            candidate_record_tag=candidate.tag,
         )
     )
     unproven = tuple(

@@ -36,6 +36,8 @@ from cruxible_client.contracts.candidates import (
     ClosureProof,
     LawEvaluationCoordinate,
     MemberLawEvaluation,
+    MemberLawEvaluationRecord,
+    MemberLawEvaluationV3,
     SemanticCandidate,
     candidate_digest,
     candidate_member_evidence_digest,
@@ -5191,6 +5193,9 @@ def _evaluate_scoped_members(
     settle_condition: DelegatedAuthorityVerdict | None = None,
     base_tree: Mapping[str, bytes] | None = None,
     base_changes: frozenset[str] | None = None,
+    candidate_record_tag: Literal[
+        "playbill-validated-candidate-v3", "playbill-validated-candidate-v4"
+    ] = "playbill-validated-candidate-v4",
 ) -> CandidateEvaluation:
     """Judge every scoped member under its own law and close the change set.
 
@@ -5314,6 +5319,7 @@ def _evaluate_scoped_members(
         candidate=candidate_dependencies,
         scope=scope,
         by_name=True,
+        deduplicate_proofs=candidate_record_tag == "playbill-validated-candidate-v4",
     )
     if facts.verdict == "refused":
         # Key Claims follow their keyed Subject (maintainer ruling): a succeeded
@@ -5800,7 +5806,7 @@ def _evaluate_scoped_members(
         or (accepted and all(item.approval_exempt for item in accepted))
         else _approval_requirements(current_tree)
     )
-    record = _candidate_record_v3(
+    record = _candidate_record(
         accepted,
         closure=closure_evaluation_v3(facts),
         current=current,
@@ -5809,6 +5815,7 @@ def _evaluate_scoped_members(
         manifest_root_value=candidate_state.merkle.root.tagged,
         timestamp=timestamp,
         approval_requirements=approval_requirements,
+        candidate_record_tag=candidate_record_tag,
     )
     return CandidateEvaluation(
         candidate_tree,
@@ -5826,10 +5833,13 @@ def _multi_member_evidence(
     closure: ClosureEvaluationV3,
     current: AcceptedProjectionCoordinate,
     timestamp: str,
-) -> tuple[tuple[CandidateMemberLawEvidence, ...], tuple[MemberLawEvaluation, ...]]:
+    candidate_record_tag: Literal[
+        "playbill-validated-candidate-v3", "playbill-validated-candidate-v4"
+    ] = "playbill-validated-candidate-v4",
+) -> tuple[tuple[CandidateMemberLawEvidence, ...], tuple[MemberLawEvaluationRecord, ...]]:
     """Render what the member laws returned as the member/law evidence pair."""
 
-    law_evidence: list[MemberLawEvaluation] = []
+    law_evidence: list[MemberLawEvaluationRecord] = []
     members: list[CandidateMemberLawEvidence] = []
     evaluation_coordinate = LawEvaluationCoordinate(
         git_oid=current.git_oid,
@@ -5839,20 +5849,33 @@ def _multi_member_evidence(
     )
     for item in accepted:
         proofs = closure.proofs_for(item.path)
-        evidence = MemberLawEvaluation(
-            path=item.path,
-            law_identifier=item.law_identifier,
-            law_digest=item.law_digest,
-            evaluation_time=timestamp,
-            evaluation_coordinate=evaluation_coordinate,
-            dependency_proof_refs=proofs,
-            policy_digests=item.policy_digests,
-            query_receipt_digests=item.query_receipt_digests,
-            result=item.result,
-        )
-        # Validated entries are sealed (``MemberLawEvaluation._sealed``): each is
-        # encoded and digested once however often the candidate and its receipt
-        # are verified in-process.
+        evidence: MemberLawEvaluationRecord
+        if candidate_record_tag == "playbill-validated-candidate-v3":
+            evidence = MemberLawEvaluation(
+                path=item.path,
+                law_identifier=item.law_identifier,
+                law_digest=item.law_digest,
+                evaluation_time=timestamp,
+                evaluation_coordinate=evaluation_coordinate,
+                dependency_proof_refs=proofs,
+                policy_digests=item.policy_digests,
+                query_receipt_digests=item.query_receipt_digests,
+                result=item.result,
+            )
+        else:
+            evidence = MemberLawEvaluationV3(
+                path=item.path,
+                law_identifier=item.law_identifier,
+                law_digest=item.law_digest,
+                evaluation_time=timestamp,
+                evaluation_coordinate=evaluation_coordinate,
+                policy_digests=item.policy_digests,
+                query_receipt_digests=item.query_receipt_digests,
+                result=item.result,
+            )
+        # Validated entries are sealed (``MemberLawEvaluation._sealed`` /
+        # ``MemberLawEvaluationV3._sealed``): each is encoded and digested once
+        # however often the candidate and its receipt are verified in-process.
         law_evidence.append(evidence)
         disposition = _member_disposition(
             predecessor_digest=item.predecessor_artifact_digest,
@@ -5900,7 +5923,7 @@ def _law_digests(accepted: list[_AcceptedMember]) -> dict[str, str]:
     }
 
 
-def _candidate_record_v3(
+def _candidate_record(
     accepted: list[_AcceptedMember],
     *,
     closure: ClosureEvaluationV3,
@@ -5910,6 +5933,9 @@ def _candidate_record_v3(
     manifest_root_value: str,
     timestamp: str,
     approval_requirements: tuple[ApprovalRequirement, ...],
+    candidate_record_tag: Literal[
+        "playbill-validated-candidate-v3", "playbill-validated-candidate-v4"
+    ] = "playbill-validated-candidate-v4",
 ) -> CandidateRecord:
     """Assemble the candidate this build produces: merkle root, edge root.
 
@@ -5930,14 +5956,19 @@ def _candidate_record_v3(
         closure=closure,
         current=current,
         timestamp=timestamp,
+        candidate_record_tag=candidate_record_tag,
     )
+    is_v3 = candidate_record_tag == "playbill-validated-candidate-v3"
     record = CandidateRecord(
+        tag=candidate_record_tag,
         candidate=semantic_candidate,
         candidate_digest=candidate_digest(semantic_candidate).tagged,
         required_tier=_aggregate_tier([item.required_tier for item in accepted]),
         approval_requirements=approval_requirements,
         activation_policy=_aggregate_activation([item.activation_policy for item in accepted]),
         closure_proof=ClosureProof(
+            tag="playbill-closure-proof-v3" if is_v3 else "playbill-closure-proof-v4",
+            strategy="dependency-closure-v3" if is_v3 else "dependency-closure-v4",
             paths=scope,
             dependency_edge_root=closure.dependency_edge_root,
             member_evidence_digest=candidate_member_evidence_digest(members),
@@ -5984,6 +6015,9 @@ def evaluate_proposal_tree(
     subject_assignment_authority: SubjectAssignmentAuthority | None = None,
     base_changes: frozenset[str] | None = None,
     settle_condition: DelegatedAuthorityVerdict | None = None,
+    candidate_record_tag: Literal[
+        "playbill-validated-candidate-v3", "playbill-validated-candidate-v4"
+    ] = "playbill-validated-candidate-v4",
 ) -> CandidateEvaluation:
     """Rebase, scope, judge every member, and close: the whole evaluation.
 
@@ -6158,6 +6192,7 @@ def evaluate_proposal_tree(
             delegated_mandate_digest=delegated_mandate_digest,
             subject_assignment_authority=subject_assignment_authority,
             settle_condition=settle_condition,
+            candidate_record_tag=candidate_record_tag,
         )
 
 

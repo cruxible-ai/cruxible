@@ -75,7 +75,7 @@ def test_handoff_keeps_frozen_successor_identical_to_restart(tmp_path):
     result = instance.settle_and_activate(**_input(instance, reviewer))
     assert result.status == "accepted"
     before = instance.accepted_history()
-    assert before[-1].record.tag == "playbill-changeset-v3"
+    assert before[-1].record.tag == "playbill-changeset-v4"
     reopened = PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
     assert reopened.accepted_history() == before
     assert reopened.accepted_coordinate() == result.accepted

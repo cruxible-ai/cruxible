@@ -77,6 +77,7 @@ class _Work:
         from cruxible_client.contracts.candidates import (
             CandidateMemberLawEvidence,
             MemberLawEvaluation,
+            MemberLawEvaluationV3,
         )
 
         self.counts: Counter[str] = Counter()
@@ -99,6 +100,7 @@ class _Work:
         for name, model in (
             ("members copied", CandidateMemberLawEvidence),
             ("law evaluations copied", MemberLawEvaluation),
+            ("law evaluations copied", MemberLawEvaluationV3),
         ):
             original_entry = model.model_copy
 

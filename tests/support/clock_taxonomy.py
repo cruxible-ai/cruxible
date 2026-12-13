@@ -318,6 +318,7 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     ("LineRunRequest", "evaluation_time"): "EVALUATION INSTANT",
     ("CadenceSchedule", "interval_seconds"): "VALIDITY WINDOW",
     ("MemberLawEvaluation", "evaluation_time"): "EVALUATION INSTANT",
+    ("MemberLawEvaluationV3", "evaluation_time"): "EVALUATION INSTANT",
     ("AuditEvidenceRef", "generation"): "SETTLEMENT ORDER",
     ("AuditFactors", "first_accepted_generation"): "SETTLEMENT ORDER",
     ("AuditFactors", "last_independent_verification_generation"): "SETTLEMENT ORDER",

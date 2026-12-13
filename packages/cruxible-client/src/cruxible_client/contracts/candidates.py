@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime, timezone
-from typing import Literal, cast
+from typing import Annotated, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cruxible_client.contracts.canonical import (
     AcceptanceLawDigest,
@@ -334,18 +334,97 @@ class MemberLawEvaluation(_StrictCandidateModel):
         return self
 
 
+class MemberLawEvaluationV3(_StrictCandidateModel):
+    """Structured output whose digest is recorded beside one changed member.
+
+    Proof references live once on ``CandidateMemberLawEvidence`` (deduplicated
+    across the change set under ``playbill-closure-proof-v4``) rather than
+    repeated inside each member's law evaluation.
+    """
+
+    tag: Literal["playbill-member-law-evaluation-v3"] = "playbill-member-law-evaluation-v3"
+    path: str
+    law_identifier: str
+    law_digest: str
+    evaluation_time: str
+    evaluation_coordinate: LawEvaluationCoordinate
+    policy_digests: tuple[str, ...] = ()
+    query_receipt_digests: tuple[str, ...] = ()
+    result: dict[str, object]
+    diagnostics: tuple[CompilerDiagnostic, ...] = ()
+
+    @field_validator("path")
+    @classmethod
+    def _path(cls, value: str) -> str:
+        if tuple(normalize_manifest_paths((value,))) != (value,):
+            raise ValueError("member law-evidence path must be canonical")
+        return value
+
+    @field_validator("law_identifier")
+    @classmethod
+    def _law_identifier(cls, value: str) -> str:
+        return governance_identifier(value, label="member law-evidence identifier")
+
+    @field_validator("law_digest")
+    @classmethod
+    def _law_digest(cls, value: str) -> str:
+        AcceptanceLawDigest.from_tagged(value)
+        return value
+
+    @field_validator("evaluation_time")
+    @classmethod
+    def _evaluation_time(cls, value: str) -> str:
+        return validate_candidate_timestamp(value)
+
+    @field_validator("policy_digests", "query_receipt_digests")
+    @classmethod
+    def _digests(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if value != tuple(sorted(set(value))):
+            raise ValueError("law-evidence digests must be sorted and unique")
+        for item in value:
+            Sha256Value.from_tagged(item)
+        return value
+
+    @field_validator("result")
+    @classmethod
+    def _result(cls, value: dict[str, object]) -> dict[str, object]:
+        normalized = normalize_canonical(value)
+        if not isinstance(normalized, dict):  # pragma: no cover - field type proves this
+            raise ValueError("member law result must be a canonical object")
+        return {str(key): item for key, item in normalized.items()}
+
+    @model_validator(mode="after")
+    def _sealed(self) -> "MemberLawEvaluationV3":
+        seal(self)
+        return self
+
+
+MemberLawEvaluationRecord = Annotated[
+    MemberLawEvaluation | MemberLawEvaluationV3,
+    Field(discriminator="tag"),
+]
+
+
 @sealed_memo
-def member_law_evidence_digest(evidence: MemberLawEvaluation) -> str:
+def member_law_evidence_digest(evidence: MemberLawEvaluation | MemberLawEvaluationV3) -> str:
     # The record's frozen tag is exactly this digest's domain. Its ordinary
     # canonical bytes are therefore the complete hash preimage; rendering and
     # digesting a sealed entry can share that one encoding, including proofs.
-    if evidence.tag == "playbill-member-law-evaluation-v2":
+    if evidence.tag in {
+        "playbill-member-law-evaluation-v2",
+        "playbill-member-law-evaluation-v3",
+    }:
         return Sha256Value(hashlib.sha256(model_canonical_bytes(evidence)).hexdigest()).tagged
     payload = evidence.model_dump(mode="json")
     payload.pop("tag")
+    domain = (
+        "playbill-member-law-evaluation-v3"
+        if isinstance(evidence, MemberLawEvaluationV3)
+        else "playbill-member-law-evaluation-v2"
+    )
     return typed_digest(
         Sha256Value,
-        "playbill-member-law-evaluation-v2",
+        domain,
         payload,
     ).tagged
 
@@ -439,22 +518,21 @@ def _validated_closure_proof_paths(value: tuple[str, ...]) -> tuple[str, ...]:
 
 
 class ClosureProof(_StrictCandidateModel):
-    """The v2 closure proof with an incrementally maintainable edge commitment.
+    """Incrementally maintainable closure proof over the candidate edge root.
 
-    `dependency_graph_digest` hashed the full edge lists of both trees, so it
-    could only ever be recomputed in full. `dependency_edge_root` commits to the
-    same candidate-tree edges through a per-source-member merkle trie, so a
-    change touching a handful of members re-hashes a handful of edge sets. The
-    parent tree's edge root is not restated here: the parent is byte-determined
-    by `C_s.parent_semantic_root`, so its root is derived, never asserted.
-
-    Everything else -- the closure paths and the member-evidence digest, which
-    still covers the unchanged `playbill-candidate-member-evidence-v2` member
-    shape -- is the v2 proof unchanged.
+    ``playbill-closure-proof-v3`` (``dependency-closure-v3``) is the frozen
+    historical format where each member carried all incident edges and repeated
+    them inside ``MemberLawEvaluation`` (v2). ``playbill-closure-proof-v4``
+    (``dependency-closure-v4``) keeps the exact same edge-root commitment and
+    union of dependency edges while assigning each scoped edge once (to its
+    ``source_path`` when in scope, otherwise its ``target_path``) on
+    ``members`` alone.
     """
 
-    tag: Literal["playbill-closure-proof-v3"] = "playbill-closure-proof-v3"
-    strategy: Literal["dependency-closure-v3"] = "dependency-closure-v3"
+    tag: Literal["playbill-closure-proof-v3", "playbill-closure-proof-v4"] = (
+        "playbill-closure-proof-v4"
+    )
+    strategy: Literal["dependency-closure-v3", "dependency-closure-v4"] = "dependency-closure-v4"
     paths: tuple[str, ...]
     dependency_edge_root: str
     member_evidence_digest: str
@@ -475,6 +553,17 @@ class ClosureProof(_StrictCandidateModel):
     def _digest(cls, value: str) -> str:
         Sha256Value.from_tagged(value)
         return value
+
+    @model_validator(mode="after")
+    def _tag_strategy_lockstep(self) -> "ClosureProof":
+        expected = (
+            "dependency-closure-v3"
+            if self.tag == "playbill-closure-proof-v3"
+            else "dependency-closure-v4"
+        )
+        if self.strategy != expected:
+            raise ValueError("closure proof tag and strategy disagree")
+        return self
 
 
 def candidate_member_evidence_digest(
@@ -498,11 +587,12 @@ def candidate_member_evidence_digest(
 
 def _verify_multi_member_binding(
     *,
+    candidate_tag: Literal["playbill-validated-candidate-v3", "playbill-validated-candidate-v4"],
     candidate: SemanticCandidate,
     candidate_digest_value: str,
     closure_proof: ClosureProof,
     members: tuple[CandidateMemberLawEvidence, ...],
-    law_evidence: tuple[MemberLawEvaluation, ...],
+    law_evidence: tuple[MemberLawEvaluationRecord, ...],
     law_digests: dict[str, str],
     label: str,
 ) -> None:
@@ -517,15 +607,43 @@ def _verify_multi_member_binding(
         raise ValueError(f"{label} structured law evidence differs from member paths")
     if {item.law_identifier for item in members} != set(law_digests):
         raise ValueError(f"{label} members and law mapping differ")
-    for member, evidence in zip(members, law_evidence, strict=True):
-        if (
-            member.law_identifier != evidence.law_identifier
-            or member.law_digest != evidence.law_digest
-            or law_digests[member.law_identifier] != member.law_digest
-            or member.dependency_proof_refs != evidence.dependency_proof_refs
-            or member.law_evidence_digest != member_law_evidence_digest(evidence)
-        ):
-            raise ValueError(f"{label} member does not reproduce its structured law evidence")
+    if candidate_tag == "playbill-validated-candidate-v3":
+        if closure_proof.tag != "playbill-closure-proof-v3":
+            raise ValueError(f"{label} closure proof version disagrees with candidate version")
+        for member, evidence in zip(members, law_evidence, strict=True):
+            if (
+                not isinstance(evidence, MemberLawEvaluation)
+                or member.law_identifier != evidence.law_identifier
+                or member.law_digest != evidence.law_digest
+                or law_digests[member.law_identifier] != member.law_digest
+                or member.dependency_proof_refs != evidence.dependency_proof_refs
+                or member.law_evidence_digest != member_law_evidence_digest(evidence)
+            ):
+                raise ValueError(f"{label} member does not reproduce its structured law evidence")
+    else:
+        if closure_proof.tag != "playbill-closure-proof-v4":
+            raise ValueError(f"{label} closure proof version disagrees with candidate version")
+        scope_set = set(paths)
+        seen_proofs: set[bytes] = set()
+        for member, evidence in zip(members, law_evidence, strict=True):
+            if (
+                not isinstance(evidence, MemberLawEvaluationV3)
+                or member.law_identifier != evidence.law_identifier
+                or member.law_digest != evidence.law_digest
+                or law_digests[member.law_identifier] != member.law_digest
+                or member.law_evidence_digest != member_law_evidence_digest(evidence)
+            ):
+                raise ValueError(f"{label} member does not reproduce its structured law evidence")
+            for ref in member.dependency_proof_refs:
+                owner = ref.source_path if ref.source_path in scope_set else ref.target_path
+                if owner != member.path:
+                    raise ValueError(
+                        f"{label} member dependency proof ref is not owned by {member.path}"
+                    )
+                encoded = dependency_proof_order(ref)
+                if encoded in seen_proofs:
+                    raise ValueError(f"{label} duplicate dependency proof reference across members")
+                seen_proofs.add(encoded)
     if candidate_member_evidence_digest(members) != closure_proof.member_evidence_digest:
         raise ValueError(f"{label} closure member-evidence digest does not reproduce")
 
@@ -552,13 +670,17 @@ def _validated_multi_member_law_digests(
 
 
 class CandidateRecord(_StrictCandidateModel):
-    """The one validated candidate: a v2 C_s with its v3 closure proof.
+    """Validated semantic candidate with its closure proof and member law evidence.
 
-    Every accepted generation is judged against one of these; settlement and
-    replay know no other candidate shape.
+    Accepts both the frozen ``playbill-validated-candidate-v3`` format (for
+    verifying and replaying historical v3 change sets) and
+    ``playbill-validated-candidate-v4`` (produced for new proposals, with
+    deduplicated member proof refs and proof-free ``MemberLawEvaluationV3``).
     """
 
-    tag: Literal["playbill-validated-candidate-v3"] = "playbill-validated-candidate-v3"
+    tag: Literal["playbill-validated-candidate-v3", "playbill-validated-candidate-v4"] = (
+        "playbill-validated-candidate-v4"
+    )
     candidate: SemanticCandidate
     candidate_digest: str
     required_tier: PermissionTier
@@ -566,7 +688,7 @@ class CandidateRecord(_StrictCandidateModel):
     activation_policy: ActivationPolicy
     closure_proof: ClosureProof
     members: tuple[CandidateMemberLawEvidence, ...]
-    law_evidence: tuple[MemberLawEvaluation, ...]
+    law_evidence: tuple[MemberLawEvaluationRecord, ...]
     law_digests: dict[str, str]
     compiler_digest: str
 
@@ -581,12 +703,12 @@ class CandidateRecord(_StrictCandidateModel):
     def _approval_requirements(
         cls, value: tuple[ApprovalRequirement, ...]
     ) -> tuple[ApprovalRequirement, ...]:
-        return _validated_multi_member_approval_requirements(value, label="v3")
+        return _validated_multi_member_approval_requirements(value, label="candidate")
 
     @field_validator("law_digests")
     @classmethod
     def _law_digests(cls, value: dict[str, str]) -> dict[str, str]:
-        return _validated_multi_member_law_digests(value, label="v3")
+        return _validated_multi_member_law_digests(value, label="candidate")
 
     @field_validator("compiler_digest")
     @classmethod
@@ -596,14 +718,16 @@ class CandidateRecord(_StrictCandidateModel):
 
     @model_validator(mode="after")
     def _complete_binding(self) -> "CandidateRecord":
+        label = "v3" if self.tag == "playbill-validated-candidate-v3" else "v4"
         _verify_multi_member_binding(
+            candidate_tag=self.tag,
             candidate=self.candidate,
             candidate_digest_value=self.candidate_digest,
             closure_proof=self.closure_proof,
             members=self.members,
             law_evidence=self.law_evidence,
             law_digests=self.law_digests,
-            label="v3",
+            label=label,
         )
         return self
 
@@ -619,6 +743,8 @@ __all__ = [
     "DependencyProofReference",
     "LawEvaluationCoordinate",
     "MemberLawEvaluation",
+    "MemberLawEvaluationRecord",
+    "MemberLawEvaluationV3",
     "SemanticCandidate",
     "candidate_digest",
     "candidate_member_evidence_digest",

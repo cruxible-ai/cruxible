@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
 from cruxible_client.contracts.candidates import (
     CandidateMemberLawEvidence,
-    MemberLawEvaluation,
+    MemberLawEvaluationRecord,
 )
 from cruxible_client.contracts.content_memo import seal
 from cruxible_client.contracts.errors import FormatError, ProjectionIntegrityError
@@ -555,7 +555,7 @@ class RetainedRecordReader:
         generation: AcceptedGenerationLocation,
         path: str,
         canonical_cache: BoundedCache[bool] | None = None,
-    ) -> tuple[MemberLawEvaluation, ...]:
+    ) -> tuple[MemberLawEvaluationRecord, ...]:
         """Detached copies of one path's member law evidence."""
 
         indexed = self._in_place(generation, canonical_cache)
@@ -1102,7 +1102,7 @@ class HistoryReader:
         artifact_digest: str,
         path: str,
         load_record: Callable[[str, str], bytes | None] | RetainedRecordReader,
-    ) -> MemberLawEvaluation | None:
+    ) -> MemberLawEvaluationRecord | None:
         location = self.claim_law_evidence(identity, artifact_digest=artifact_digest, path=path)
         if location is None:
             return None
@@ -1112,7 +1112,7 @@ class HistoryReader:
         self,
         location: AcceptedMemberLocation,
         load_record: Callable[[str, str], bytes | None] | RetainedRecordReader,
-    ) -> MemberLawEvaluation:
+    ) -> MemberLawEvaluationRecord:
         """The one law evaluation of a located Claim member, without copying its record."""
         self.read_member(location, load_record)
         evidence = self._reader(load_record).law_evidence(
@@ -1398,7 +1398,7 @@ def _record_members(
     return record.members
 
 
-def _law_evidence(record: ChangeSetRecord) -> tuple[MemberLawEvaluation, ...]:
+def _law_evidence(record: ChangeSetRecord) -> tuple[MemberLawEvaluationRecord, ...]:
     return record.law_evidence
 
 

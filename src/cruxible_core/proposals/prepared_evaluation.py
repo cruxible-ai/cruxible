@@ -706,6 +706,7 @@ class AdmittedEvaluation:
             or outcome.state is None
             or base != self.current
             or candidate_tree is not outcome.tree
+            or candidate.tag != outcome.candidate.tag
             or candidate.candidate_digest != outcome.candidate.candidate_digest
             or candidate.candidate.timestamp != self.timestamp
             or actor_id != self.actor_id

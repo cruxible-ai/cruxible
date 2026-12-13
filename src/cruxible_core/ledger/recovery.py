@@ -410,6 +410,11 @@ def candidate_from_change_set_record(record: ChangeSetRecord) -> CandidateRecord
     """Recover the validated candidate one accepted receipt settled."""
 
     return CandidateRecord(
+        tag=(
+            "playbill-validated-candidate-v3"
+            if record.tag == "playbill-changeset-v3"
+            else "playbill-validated-candidate-v4"
+        ),
         candidate=record.candidate,
         candidate_digest=record.candidate_digest,
         required_tier=record.required_tier,
@@ -623,6 +628,7 @@ def _verify_successor(
             for member in candidate.members
         },
         replaying_accepted=True,
+        candidate_record_tag=candidate.tag,
     )
     reproduced = reevaluated.candidate
     if reproduced is None or reevaluated.diagnostics or reevaluated.state is None:

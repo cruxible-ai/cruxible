@@ -6,7 +6,7 @@ from typing import Protocol, cast
 
 from cruxible_client.contracts.candidates import (
     CandidateMemberLawEvidence,
-    MemberLawEvaluation,
+    MemberLawEvaluationRecord,
 )
 from cruxible_client.contracts.compiler_upgrade import (
     COMPILER_UPGRADE_PATH,
@@ -141,7 +141,7 @@ def compiler_after_record(record: CompilerBoundRecord) -> CompilerCoordinate:
         return source
     if len(members) != 1 or upgrades[0].path != COMPILER_UPGRADE_PATH:
         raise SettlementIntegrityError("compiler upgrade must be a sole-purpose generation")
-    evidence = cast(tuple[MemberLawEvaluation, ...], getattr(record, "law_evidence", ()))
+    evidence = cast(tuple[MemberLawEvaluationRecord, ...], getattr(record, "law_evidence", ()))
     if len(evidence) != 1:
         raise SettlementIntegrityError("compiler upgrade law evidence is missing")
     target = CompilerCoordinate.model_validate(evidence[0].result["target_compiler"])
