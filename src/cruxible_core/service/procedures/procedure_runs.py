@@ -233,6 +233,7 @@ from cruxible_core.procedures.claims_context import AcceptedClaimsContext
 from cruxible_core.procedures.egress import (
     EPHEMERAL_RUN_RUNG_CEILING,
     SERVED_AUTHORITY_TERMS,
+    ActiveTerminalEgressReceipt,
     CaptureTerminalEgressSink,
     PreparedTerminalEgressV1,
     TerminalEgressError,
@@ -4545,7 +4546,7 @@ class _LineTerminalEgressSink:
 
     def deliver_terminal_egress(
         self, *, request: TerminalEgressRequestV1, admission: ProcedureRunAdmission | None = None
-    ) -> TerminalEgressReceiptV1:
+    ) -> ActiveTerminalEgressReceipt:
         if request.kind == "emit_capture":
             return self.capture.deliver_terminal_egress(request=request)
         return self.proposal.deliver_terminal_egress(request=request, admission=admission)

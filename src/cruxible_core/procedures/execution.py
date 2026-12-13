@@ -282,6 +282,7 @@ from cruxible_core.procedures.completeness import (
 from cruxible_core.procedures.egress import (
     RUNG_REQUIRED_OPERATIONS,
     SERVED_AUTHORITY_TERMS,
+    ActiveTerminalEgressReceipt,
     EffectiveRungTermV1,
     EffectiveRungV1,
     FindingsSinkProtocol,
@@ -293,7 +294,6 @@ from cruxible_core.procedures.egress import (
     TerminalEgressError,
     TerminalEgressItemV1,
     TerminalEgressPreparerProtocol,
-    TerminalEgressReceiptV1,
     TerminalEgressReceiptV2,
     TerminalEgressRequestV1,
     TerminalEgressRequestV2,
@@ -7711,7 +7711,7 @@ class ProcedureExecutor:
         *,
         admission: ProcedureRunAdmission,
         manifests: Mapping[str, TerminalItemDependencyManifestV2],
-    ) -> TerminalEgressReceiptV1:
+    ) -> ActiveTerminalEgressReceipt:
         """Hand the request to the sink; a preparer sink also receives the admission.
 
         An inbox post goes to the sink's inbox door with each item's manifest,
