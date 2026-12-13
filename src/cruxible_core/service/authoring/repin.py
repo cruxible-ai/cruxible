@@ -675,6 +675,22 @@ class _RepinPlanner:
                 law_digest=law_evidence.law_digest,
             )
             store = self.read_context.body_store()
+            from cruxible_core.service.evidence.attachments import (
+                active_attachment_verdict_captures,
+                merge_verdict_captures,
+            )
+
+            self.read_context.note_claim_attachments(claim.identity.qualified)
+            attached_verdict_captures = active_attachment_verdict_captures(
+                self.instance,
+                self.head,
+                claim.identity.qualified,
+                note_paths=self.read_context.note_paths,
+            )
+            all_verdict_captures = merge_verdict_captures(
+                law_evidence.verdict_captures,
+                attached_verdict_captures,
+            )
             captures = tuple(
                 item.model_copy(
                     update={
@@ -686,7 +702,7 @@ class _RepinPlanner:
                         )
                     }
                 )
-                for item in law_evidence.verdict_captures
+                for item in all_verdict_captures
             )
             subject_digest, object_digest = _referent_digests(self.head_tree, claim)
             referent_current = (
@@ -812,6 +828,39 @@ class _RepinPlanner:
 
         prev_by_digest = {item.capture_digest: item for item in predecessor_captures}
         kept_set = set(successor.backing.capture_digests)
+        from cruxible_client.contracts.claim_evidence_attachments import (
+            ClaimEvidenceAttachment,
+            parse_claim_evidence,
+        )
+        from cruxible_core.service.evidence.attachments import (
+            active_claim_evidence_rows,
+            merge_claim_with_attachments,
+        )
+
+        overlay_tree: Mapping[str, bytes] = (
+            self.head_tree
+            if self._staged_source_tree is None
+            else ChainMap(cast(Any, self._staged_source_tree), cast(Any, self.head_tree))
+        )
+        with self.instance.bind_accepted_projection(self.head) as proj:
+            att_rows = active_claim_evidence_rows(
+                proj.typed.connection, (successor.identity.qualified,)
+            ).get(successor.identity.qualified, ())
+        att_paths = {att_path for att_path, _digest in att_rows}
+        if self._staged_source_tree is not None:
+            att_paths.update(p for p in self._staged_source_tree if p.startswith("claim-evidence/"))
+        live_atts: list[ClaimEvidenceAttachment] = []
+        for att_path in sorted(att_paths):
+            raw_att = overlay_tree.get(att_path)
+            if raw_att is None:
+                continue
+            att = parse_claim_evidence(raw_att, path=att_path)
+            if att.lifecycle.state == "live" and att.claim == successor.identity:
+                kept_set.update(att.backing.capture_digests)
+                live_atts.append(att)
+        effective_successor = (
+            merge_claim_with_attachments(successor, tuple(live_atts)) if live_atts else successor
+        )
         evidence_items = [item for item in predecessor_captures if item.capture_digest in kept_set]
         new_digests = sorted(
             (digest for digest in kept_set if digest not in prev_by_digest),
@@ -821,14 +870,9 @@ class _RepinPlanner:
             return tuple(
                 sorted(evidence_items, key=lambda item: item.capture_digest.encode("ascii"))
             )
-        overlay_tree: Mapping[str, bytes] = (
-            self.head_tree
-            if self._staged_source_tree is None
-            else ChainMap(cast(Any, self._staged_source_tree), cast(Any, self.head_tree))
-        )
         staged_cc_paths = frozenset(
             capture_contract_path(pin.target.name)
-            for pin in successor.pins
+            for pin in effective_successor.pins
             if pin.role == "capture-contract"
         )
         contract_cache: dict[str, Any] = {}
@@ -861,7 +905,7 @@ class _RepinPlanner:
             if resolved_contract is None:
                 return None
             eligible = capture_citation_eligible(
-                successor,
+                effective_successor,
                 claim_type=claim_type,
                 capture_contract=resolved_contract,
                 capture_digest=cap_digest,
@@ -872,7 +916,7 @@ class _RepinPlanner:
                 continue
             decisions = (
                 evaluate_capture_evidence_admissions(
-                    successor,
+                    effective_successor,
                     claim_type=claim_type,
                     capture_digest=cap_digest,
                     capture_contract=resolved_contract,

@@ -292,7 +292,7 @@ def _incremental_attached_claim_rows(
     sections: dict[str, tuple[str, tuple[str, ...], str] | None] = (
         capture_sections if capture_sections is not None else {}
     )
-    section_rows: list[tuple[object, ...]] = []
+    section_rows_map: dict[tuple[str, str, str], tuple[object, ...]] = {}
     file_rows_map: dict[tuple[str, str, str], tuple[str, str, str, str, str, str]] = {}
     for claim_id, items in attached:
         subject_path = live_subjects.get(claim_id)
@@ -336,15 +336,18 @@ def _incremental_attached_claim_rows(
                 if found is not None:
                     source_id, section, digest = found
                     target = section_target(source_id, section)
-                    # Avoid colliding with an existing (target, relation, owner, capture) PK.
+                    # Deterministic role rule matching cold rebuild & live_file_citations:
+                    # 'evidence' always takes precedence over 'copy'.
                     exists_bl = connection.execute(
-                        "SELECT 1 FROM backlinks "
+                        "SELECT role FROM backlinks "
                         "WHERE target=? AND relation='cites' AND source_identity=? AND link_key=?",
                         (target, claim_id, capture_digest),
                     ).fetchone()
                     if exists_bl is None:
-                        section_rows.append(
-                            (
+                        bl_key = (target, claim_id, capture_digest)
+                        prev_bl = section_rows_map.get(bl_key)
+                        if prev_bl is None or (role == "evidence" and prev_bl[9] != "evidence"):
+                            section_rows_map[bl_key] = (
                                 "cites",
                                 target,
                                 "Claim",
@@ -358,9 +361,14 @@ def _incremental_attached_claim_rows(
                                 _subject_identity(subject_path),
                                 observed,
                             )
+                    elif role == "evidence" and str(exists_bl[0]) != "evidence":
+                        connection.execute(
+                            "UPDATE backlinks SET role=? "
+                            "WHERE target=? AND relation='cites' AND source_identity=? "
+                            "AND link_key=?",
+                            (role, target, claim_id, capture_digest),
                         )
-    deduped_sections = list({(row[1], row[3], row[4]): row for row in section_rows}.values())
-    return deduped_sections, list(file_rows_map.values())
+    return list(section_rows_map.values()), list(file_rows_map.values())
 
 
 def _claim_file_citation_rows(
@@ -543,7 +551,16 @@ def _claim_section_rows(
             )
         )
     # One Claim may cite one Capture in two roles (evidence and copy): one row.
-    return list({(row[1], row[3], row[4]): row for row in rows}.values())
+    # Deterministic role rule matching incremental updates & live_file_citations:
+    # 'evidence' always takes precedence over non-'evidence'.
+    rows.sort(key=lambda row: (str(row[1]), str(row[3]), str(row[4]), str(row[9])))
+    deduped_sections: dict[tuple[object, object, object], tuple[object, ...]] = {}
+    for row in rows:
+        key = (row[1], row[3], row[4])
+        existing = deduped_sections.get(key)
+        if existing is None or (row[9] == "evidence" and existing[9] != "evidence"):
+            deduped_sections[key] = row
+    return list(deduped_sections.values())
 
 
 __all__ = ["SCHEMA_SQL", "refresh_backlinks", "section_target"]

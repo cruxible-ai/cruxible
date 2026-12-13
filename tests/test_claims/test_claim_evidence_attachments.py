@@ -955,3 +955,493 @@ def test_replace_carry_preserves_attachments_and_unretired_replace_refuses(tmp_p
         d.code == "cruxible.claim.unretired_evidence_attachments"
         for d in unretired_sub.evaluation.diagnostics
     )
+
+
+def test_query_and_repin_verdicts_include_attached_captures_and_reobservations(
+    tmp_path: Path,
+) -> None:
+    """Cover W3D R1 #4: query and repin agree with direct verdicts on attached captures."""
+
+    from datetime import UTC, datetime, timedelta
+
+    from cruxible_client.contracts.claim_types import ClaimEvidenceFreshness, ClaimFreshnessDuration
+    from cruxible_client.contracts.claim_verdicts import evaluate_claim_verdict
+    from cruxible_core.evidence.claim_reobservations import ClaimReobservationStore
+    from cruxible_core.indexes.projection import AcceptedCoordinate
+    from cruxible_core.service.authoring.repin import _RepinPlanner
+    from cruxible_core.service.discovery.query import _AcceptedQueryFactsRead
+    from cruxible_core.service.evidence.attachments import active_claim_evidence_attachments
+    from cruxible_core.service.evidence.evidence import (
+        accepted_claim_providers,
+        service_evaluate_playbill_claim_verdict,
+    )
+    from tests.core_support._write_support import report_evidence
+
+    instance, _ = seed_write_surface(tmp_path)
+    # Give measured a 1-hour freshness window so we can test reobservations on an attached Capture.
+    ct_path = claim_type_path(f"{KIND}.measured")
+    head0 = instance.accepted_coordinate()
+    tree0 = dict(instance.tree_at(head0.git_oid))
+    ct0 = parse_claim_type(tree0[ct_path], path=ct_path)
+    ct_fresh = ct0.model_copy(
+        update={
+            "evidence_freshness": ClaimEvidenceFreshness(
+                stale_after=ClaimFreshnessDuration(microseconds=3_600_000_000)
+            ),
+            "lifecycle": ArtifactLifecycle(
+                state="live",
+                predecessor_digest=claim_type_digest(ct0).tagged,
+            ),
+        }
+    )
+    tree0[ct_path] = render_claim_type(ct_fresh)
+    sub_ct = instance.proposal_service().submit(
+        actor=OWNER,
+        request=ProposalAdmissionRequest(
+            target_ref="refs/proposals/owner/measured-freshness",
+            proposed_base_oid=head0.git_oid,
+        ),
+        candidate_tree=tree0,
+        timestamp="2026-12-03T12:00:30.000000Z",
+    )
+    assert sub_ct.candidate is not None, sub_ct.evaluation
+    service_activate_playbill_proposal(
+        instance, proposal_id=sub_ct.admission.proposal_id, activated_by=OWNER.actor_id
+    )
+
+    # 1. Seed Claim with own words only -> inline verdict is uncovered.
+    w_own = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Own words seed on measured.",
+                "changes": [{"op": "set", "subject": WI1, "field": "measured", "value": 42}],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w_own.status == "accepted", w_own.model_dump(mode="json")
+    claim_id = w_own.changes[0].claim
+    assert claim_id is not None
+    assert w_own.changes[0].verdict == "uncovered"
+
+    # 2. Attach admitted report evidence -> Claim becomes supported via attachment.
+    workspace = tmp_path / "ws"
+    w_att = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Attach admitted report evidence.",
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "measured",
+                        "value": 42,
+                        "evidence": report_evidence(workspace, "measured forty two"),
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w_att.status == "accepted", w_att.model_dump(mode="json")
+    assert w_att.changes[0].verdict == "supported"
+
+    head = instance.accepted_coordinate()
+    claim = parse_claim(
+        instance.blob_at(head.git_oid, claim_path(claim_id)) or b"", path=claim_path(claim_id)
+    )
+    atts = active_claim_evidence_attachments(instance, head, claim.identity.qualified)
+    assert len(atts) == 1
+    att_cap_digest = atts[0][1].backing.capture_digests[0]
+    now = datetime.now(UTC)
+
+    direct = service_evaluate_playbill_claim_verdict(
+        instance,
+        claim_identity=claim.identity.qualified,
+        evaluation_time=now,
+        at=AcceptedCoordinate.from_internal(head),
+    ).verdict
+    assert direct.verdict == "supported"
+    assert direct.currency == "current"
+
+    # Query facts read matches direct verdict and records attachment cache invalidation keys.
+    from cruxible_core.service.discovery.query import SharedQueryReadCache
+    from cruxible_core.service.evidence.evidence import (
+        ClaimVerdictReadContext,
+        _claim_read_history_index,
+    )
+
+    qctx = ClaimVerdictReadContext(instance, head)
+    qrec = qctx.record()
+    qcache = SharedQueryReadCache(
+        context=qctx, history=_claim_read_history_index(instance, coordinate=head)
+    )
+    qread = _AcceptedQueryFactsRead(
+        instance, coordinate=head, predicates=(f"{KIND}.measured",), shared_cache=qcache
+    )
+    facts = qread.build()
+    qctx.stop()
+    assert claim.identity.qualified in qrec.claim_attachments
+    qrow = next(r for r in facts.claims if r.accepted.claim.identity == claim.identity)
+    assert any(c.capture_digest == att_cap_digest for c in qrow.captures)
+    providers = accepted_claim_providers(instance, coordinate=head)
+    qverdict = evaluate_claim_verdict(
+        claim_statement_digest=qrow.accepted.statement_digest,
+        rule=qrow.rule,
+        evaluation_time=now,
+        captures=qrow.captures,
+        attestations=qrow.attestations,
+        providers=providers,
+        claim_effective_from=qrow.accepted.claim.statement.effective_from,
+        claim_effective_until=qrow.accepted.claim.statement.effective_until,
+        referent_current=qrow.referent_current,
+        resolved_authority_basis=qrow.resolved_authority_basis,
+        reobservations=qrow.reobservations_at(now),
+    )
+    assert qverdict.verdict == direct.verdict == "supported"
+    assert qverdict.currency == direct.currency == "current"
+
+    # Repin planner matches direct verdict and records attachment cache invalidation keys.
+    from cruxible_client.contracts.repin import RepinRequest
+    from cruxible_core.evidence.claim_reobservations import ObservedContent
+
+    planner = _RepinPlanner(
+        instance,
+        head=head,
+        read_at=head,
+        evaluation_time=now,
+        request=RepinRequest(because="test"),
+    )
+    prec = planner.read_context.record()
+    repin_check = planner._evaluate_claim_evidence(claim)
+    planner.read_context.stop()
+    assert repin_check is not None
+    assert repin_check.current_verdict.verdict == direct.verdict == "supported"
+    assert repin_check.current_verdict.currency == direct.currency == "current"
+    assert claim.identity.qualified in prec.claim_attachments
+
+    # 3. Past freshness horizon, record a content reobservation on the attached Capture ->
+    #    direct, query, and repin MUST all agree on current + supported!
+    future = now + timedelta(hours=3)
+    from cruxible_client.contracts.captures import observed_content, parse_capture_envelope
+    from cruxible_client.contracts.cas_contracts import BodyAccessContext
+
+    env = parse_capture_envelope(
+        instance.body_store().read(
+            att_cap_digest, access=BodyAccessContext(principal_id="test", can_read_body=True)
+        )
+    )
+    reobs_at = future - timedelta(minutes=5)
+    instance.recording_clock = lambda: reobs_at
+    seq = ClaimReobservationStore(instance).observe(
+        [
+            ObservedContent(
+                contract_digest=env.capture_contract_digest,
+                observed_content_digest=observed_content(env).digest,
+                capture_digest=att_cap_digest,
+            )
+        ],
+        earliest=reobs_at,
+        latest=reobs_at,
+        run_id="RUN-w3d-reobs",
+        node_id="observe",
+        actor_id="owner",
+    )
+    assert seq is not None
+    direct_future = service_evaluate_playbill_claim_verdict(
+        instance,
+        claim_identity=claim.identity.qualified,
+        evaluation_time=future,
+        at=AcceptedCoordinate.from_internal(head),
+    ).verdict
+    assert direct_future.verdict == "supported"
+    assert direct_future.currency == "current"
+
+    qread_future = _AcceptedQueryFactsRead(
+        instance, coordinate=head, predicates=(f"{KIND}.measured",)
+    )
+    qrow_future = next(
+        r for r in qread_future.build().claims if r.accepted.claim.identity == claim.identity
+    )
+    qverdict_future = evaluate_claim_verdict(
+        claim_statement_digest=qrow_future.accepted.statement_digest,
+        rule=qrow_future.rule,
+        evaluation_time=future,
+        captures=qrow_future.captures,
+        attestations=qrow_future.attestations,
+        providers=providers,
+        claim_effective_from=qrow_future.accepted.claim.statement.effective_from,
+        claim_effective_until=qrow_future.accepted.claim.statement.effective_until,
+        referent_current=qrow_future.referent_current,
+        resolved_authority_basis=qrow_future.resolved_authority_basis,
+        reobservations=qrow_future.reobservations_at(future),
+    )
+    assert qverdict_future.verdict == "supported"
+    assert qverdict_future.currency == "current"
+
+    planner_future = _RepinPlanner(
+        instance,
+        head=head,
+        read_at=head,
+        evaluation_time=future,
+        request=RepinRequest(because="test"),
+    )
+    repin_future = planner_future._evaluate_claim_evidence(claim)
+    assert repin_future is not None
+    assert repin_future.current_verdict.verdict == "supported"
+    assert repin_future.current_verdict.currency == "current"
+
+
+def test_backlinks_incremental_and_cold_role_parity_on_attachments(tmp_path: Path) -> None:
+    """Cover W3D R1 #5: deterministic evidence > copy backlink role on cold & incremental paths."""
+
+    from cruxible_client.contracts.write import SectionEvidence
+    from tests.test_service.test_notes import SOURCE, observed
+
+    instance, _ = seed_write_surface(tmp_path)
+    sec_obs = SectionEvidence(
+        file=SOURCE,
+        section=("Reason",),
+        observation=observed(b"# Reason\nmeasured section body\n"),
+    )
+
+    # Create Claim with inline section evidence (role='evidence').
+    w1 = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed section evidence Claim.",
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "status",
+                        "value": "ready",
+                        "evidence": sec_obs.model_dump(mode="json"),
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w1.status == "accepted", w1.model_dump(mode="json")
+    claim_id = w1.changes[0].claim
+    assert claim_id is not None
+
+    # Attach the exact same Capture as role='copy' (distinct citation_id!).
+    head1 = instance.accepted_coordinate()
+    base_claim = parse_claim(
+        instance.blob_at(head1.git_oid, claim_path(claim_id)) or b"", path=claim_path(claim_id)
+    )
+    cap_digest = base_claim.backing.capture_digests[0]
+    cit_copy = build_claim_citation(
+        base_claim.identity,
+        capture_digest=cap_digest,
+        role="copy",
+        origin="independent",
+    )
+    base_art_digest = claim_artifact_digest(base_claim).tagged
+    base_stmt_digest = claim_statement_digest(base_claim.statement).tagged
+    att_id = claim_evidence_id(
+        base_claim.identity,
+        claim_artifact_digest=base_art_digest,
+        claim_statement_digest=base_stmt_digest,
+        citations=(cit_copy,),
+    )
+    att = ClaimEvidenceAttachment(
+        identity=ArtifactIdentity(kind="ClaimEvidence", name=att_id),
+        claim=base_claim.identity,
+        claim_artifact_digest=base_art_digest,
+        claim_statement_digest=base_stmt_digest,
+        backing=ClaimBacking(
+            referent_context=base_claim.backing.referent_context,
+            capture_digests=(cap_digest,),
+            citations=(cit_copy,),
+        ),
+        pins=tuple(
+            p
+            for p in base_claim.pins
+            if p.role in {"capture-contract", "provider", "procedure", "line"}
+        ),
+    )
+    tree = dict(instance.tree_at(head1.git_oid))
+    tree[claim_evidence_path(att_id)] = render_claim_evidence(att)
+    sub = instance.proposal_service().submit(
+        actor=OWNER,
+        request=ProposalAdmissionRequest(
+            target_ref="refs/proposals/owner/attach-section-copy",
+            proposed_base_oid=head1.git_oid,
+        ),
+        candidate_tree=tree,
+        timestamp="2026-12-03T12:20:00.000000Z",
+    )
+    assert sub.candidate is not None, sub.evaluation
+    service_activate_playbill_proposal(
+        instance, proposal_id=sub.admission.proposal_id, activated_by=OWNER.actor_id
+    )
+
+    head2 = instance.accepted_coordinate()
+    with instance.bind_accepted_projection(head2) as inc_proj:
+        inc_role = inc_proj.typed.connection.execute(
+            "SELECT role FROM backlinks "
+            "WHERE relation='cites' AND source_identity=? AND link_key=?",
+            (base_claim.identity.qualified, cap_digest),
+        ).fetchone()
+        assert inc_role is not None and str(inc_role[0]) == "evidence"
+        inc_digest = inc_proj.manifest.logical_digest
+
+    # Wipe projections and rebuild cold -> role MUST stay 'evidence' with identical logical_digest!
+    proj_dir = instance.root / "projections"
+    for p in list(proj_dir.iterdir()):
+        if p.is_file():
+            p.unlink()
+    reopened = PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
+    with reopened.bind_accepted_projection(head2) as cold_proj:
+        cold_role = cold_proj.typed.connection.execute(
+            "SELECT role FROM backlinks "
+            "WHERE relation='cites' AND source_identity=? AND link_key=?",
+            (base_claim.identity.qualified, cap_digest),
+        ).fetchone()
+        assert cold_role is not None and str(cold_role[0]) == "evidence"
+        assert cold_proj.manifest.logical_digest == inc_digest
+
+
+def test_historical_snapshot_erasure_proves_attachment_only_provenance(tmp_path: Path) -> None:
+    """Cover W3D R1 #9: snapshot Capture cited only via a retired attachment stays erasable."""
+
+    from cruxible_client.contracts.capture_erasure import CaptureEraseRequest
+    from cruxible_core.service.evidence.attachments import active_claim_evidence_attachments
+    from cruxible_core.service.evidence.capture_erasure import service_erase_capture
+
+    instance, _ = seed_write_surface(tmp_path)
+    # Switch status to replace so changing value retires the attachment cleanly.
+    ct_path = claim_type_path(f"{KIND}.status")
+    head0 = instance.accepted_coordinate()
+    tree0 = dict(instance.tree_at(head0.git_oid))
+    ct0 = parse_claim_type(tree0[ct_path], path=ct_path)
+    ct_rep = ct0.model_copy(
+        update={
+            "revision_evidence": "replace",
+            "lifecycle": ArtifactLifecycle(
+                state="live",
+                predecessor_digest=claim_type_digest(ct0).tagged,
+            ),
+        }
+    )
+    tree0[ct_path] = render_claim_type(ct_rep)
+    sub0 = instance.proposal_service().submit(
+        actor=OWNER,
+        request=ProposalAdmissionRequest(
+            target_ref="refs/proposals/owner/status-replace-erasure",
+            proposed_base_oid=head0.git_oid,
+        ),
+        candidate_tree=tree0,
+        timestamp="2026-12-03T12:01:00.000000Z",
+    )
+    assert sub0.candidate is not None, sub0.evaluation
+    service_activate_playbill_proposal(
+        instance, proposal_id=sub0.admission.proposal_id, activated_by=OWNER.actor_id
+    )
+
+    src1, ev1 = _stage_snapshot(instance, source_id="snap.er1", payload=b"erasure base\n")
+    src2, ev2 = _stage_snapshot(instance, source_id="snap.er2", payload=b"erasure attached only\n")
+    src3, ev3 = _stage_snapshot(instance, source_id="snap.er3", payload=b"erasure replacement\n")
+
+    w1 = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed Claim with er1.",
+                "sources": [src1],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "status",
+                        "value": "ready",
+                        "evidence": ev1,
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w1.status == "accepted", w1.model_dump(mode="json")
+    claim_id = w1.changes[0].claim
+    assert claim_id is not None
+
+    # Attach er2 exclusively via ClaimEvidenceAttachment (never inline on claims/<id>.json!).
+    w2 = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Attach er2 via attachment only.",
+                "sources": [src2],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "status",
+                        "value": "ready",
+                        "evidence": ev2,
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w2.status == "accepted", w2.model_dump(mode="json")
+    head_att = instance.accepted_coordinate()
+    atts = active_claim_evidence_attachments(instance, head_att, f"Claim:{claim_id}")
+    assert len(atts) == 1
+    cap2_digest = atts[0][1].backing.capture_digests[0]
+
+    # Replace value -> er2 attachment retires and leaves active citation_uses!
+    w3 = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Replace value so er2 attachment retires.",
+                "sources": [src3],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "status",
+                        "value": "done",
+                        "evidence": ev3,
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w3.status == "accepted", w3.model_dump(mode="json")
+    head_after = instance.accepted_coordinate()
+    with instance.bind_accepted_projection(head_after) as proj:
+        still_cited = proj.typed.connection.execute(
+            "SELECT 1 FROM citation_uses WHERE capture_digest = ?",
+            (cap2_digest,),
+        ).fetchone()
+        assert still_cited is None
+
+    # Historical erasure MUST prove provenance from attachment member history and erase cleanly!
+    erased = service_erase_capture(
+        instance,
+        request=CaptureEraseRequest(
+            capture_digest=cap2_digest,
+            because="Erase snapshot whose only provenance was a retired attachment.",
+        ),
+        actor_id="owner",
+        previewing=False,
+        observe=lambda _coord: None,
+    )
+    assert erased.status == "erased"

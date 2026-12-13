@@ -201,14 +201,16 @@ def merge_verdict_captures(
     return tuple(by_digest[key] for key in sorted(by_digest, key=lambda d: d.encode("ascii")))
 
 
-def _read_attachment_law_evidence(
+def _read_attachment_law_evidence_at(
     instance: PlaybillInstance,
     history: HistoryReader,
     records: RetainedRecordReader,
     path: str,
+    location: object,
 ) -> ClaimEvidenceLawEvidence:
-    location = history.latest_member(path)
-    if location is None or not location.has_law_evidence:
+    from cruxible_core.indexes.history.history_index import AcceptedMemberLocation
+
+    if not isinstance(location, AcceptedMemberLocation) or not location.has_law_evidence:
         raise ProposalIntegrityError(
             f"accepted ClaimEvidenceAttachment has no law evidence: {path}"
         )
@@ -230,39 +232,86 @@ def _read_attachment_law_evidence(
     return parsed
 
 
+def batch_active_attachment_verdict_captures(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    claim_identities: Sequence[str],
+    *,
+    connection: sqlite3.Connection | None = None,
+    history: HistoryReader | None = None,
+    records: RetainedRecordReader | None = None,
+    note_paths: Callable[[str], None] | None = None,
+) -> dict[str, tuple[CaptureVerdictEvidence, ...]]:
+    """Read accepted ``verdict_captures`` for all active live attachments across many Claims."""
+
+    if not claim_identities:
+        return {}
+    qualified = sorted(
+        {cid if cid.startswith("Claim:") else f"Claim:{cid}" for cid in claim_identities}
+    )
+    if connection is not None:
+        grouped_rows = active_claim_evidence_rows(connection, qualified)
+    else:
+        with instance.bind_accepted_projection(coordinate) as projection:
+            grouped_rows = active_claim_evidence_rows(projection.typed.connection, qualified)
+    if not grouped_rows:
+        return {}
+    all_paths = tuple(
+        sorted({att_path for rows in grouped_rows.values() for att_path, _digest in rows})
+    )
+    if note_paths is not None:
+        for att_path in all_paths:
+            note_paths(att_path)
+    reader = records if records is not None else instance.retained_record_reader()
+
+    def _resolve(hist: HistoryReader) -> dict[str, tuple[CaptureVerdictEvidence, ...]]:
+        locs_by_path = hist.member_locations(all_paths)
+        law_by_path: dict[str, ClaimEvidenceLawEvidence] = {}
+        for att_path in all_paths:
+            locs = locs_by_path.get(att_path, ())
+            latest = locs[-1] if locs else None
+            law_by_path[att_path] = _read_attachment_law_evidence_at(
+                instance, hist, reader, att_path, latest
+            )
+        result: dict[str, tuple[CaptureVerdictEvidence, ...]] = {}
+        for claim_id, rows in grouped_rows.items():
+            captures: list[CaptureVerdictEvidence] = []
+            for att_path, _digest in rows:
+                captures.extend(law_by_path[att_path].verdict_captures)
+            if captures:
+                result[claim_id] = tuple(captures)
+        return result
+
+    if history is not None:
+        return _resolve(history)
+    with instance.accepted_history_reader(
+        at=AcceptedCoordinate.from_internal(coordinate)
+    ) as opened:
+        return _resolve(opened)
+
+
 def active_attachment_verdict_captures(
     instance: PlaybillInstance,
     coordinate: AcceptedProjectionCoordinate,
     claim_identity: str,
     *,
     connection: sqlite3.Connection | None = None,
+    history: HistoryReader | None = None,
     records: RetainedRecordReader | None = None,
     note_paths: Callable[[str], None] | None = None,
 ) -> tuple[CaptureVerdictEvidence, ...]:
     """Read accepted ``verdict_captures`` for every active live attachment on ``claim_identity``."""
 
     qualified = claim_identity if claim_identity.startswith("Claim:") else f"Claim:{claim_identity}"
-    if connection is not None:
-        rows = active_claim_evidence_rows(connection, [qualified]).get(qualified, ())
-    else:
-        with instance.bind_accepted_projection(coordinate) as projection:
-            rows = active_claim_evidence_rows(projection.typed.connection, [qualified]).get(
-                qualified, ()
-            )
-    if not rows:
-        return ()
-    if note_paths is not None:
-        for att_path, _digest in rows:
-            note_paths(att_path)
-    reader = records if records is not None else instance.retained_record_reader()
-    captures: list[CaptureVerdictEvidence] = []
-    with instance.accepted_history_reader(
-        at=AcceptedCoordinate.from_internal(coordinate)
-    ) as history:
-        for att_path, _digest in rows:
-            law = _read_attachment_law_evidence(instance, history, reader, att_path)
-            captures.extend(law.verdict_captures)
-    return tuple(captures)
+    return batch_active_attachment_verdict_captures(
+        instance,
+        coordinate,
+        (qualified,),
+        connection=connection,
+        history=history,
+        records=records,
+        note_paths=note_paths,
+    ).get(qualified, ())
 
 
 def claim_has_citation_id_sql(
@@ -381,6 +430,7 @@ __all__ = [
     "active_attachment_verdict_captures",
     "active_claim_evidence_attachments",
     "active_claim_evidence_rows",
+    "batch_active_attachment_verdict_captures",
     "claim_has_capture_digest_sql",
     "claim_has_citation_association_sql",
     "claim_has_citation_id_sql",
