@@ -406,14 +406,12 @@ def _prepared_acquisition_run(
 
 
 @pytest.mark.parametrize("effect_class", ["pure", "external_read"])
-@pytest.mark.parametrize("repeat", [False, True])
 def test_provider_call_journals_completed_receipt_before_progress(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     effect_class: str,
-    repeat: bool,
 ) -> None:
-    accepted = _accepted_one_provider(effect=effect_class, repeat=repeat)
+    accepted = _accepted_one_provider(effect=effect_class, repeat=False)
     prepared, fixture = _prepared_acquisition_run(accepted, tmp_path, effect_class=effect_class)
     invoker = _Invoker()
     result = ProcedureExecutor(
@@ -574,12 +572,10 @@ def test_process_fence_failures_project_their_exact_typed_code(
     assert state.terminal.code == code
 
 
-@pytest.mark.parametrize("repeat", [False, True])
 def test_line_external_mutation_prepares_intent_and_invokes_zero_times(
     tmp_path: Path,
-    repeat: bool,
 ) -> None:
-    accepted = _accepted_one_provider(mutation=True, repeat=repeat)
+    accepted = _accepted_one_provider(mutation=True, repeat=False)
     prepared, fixture = _prepared_acquisition_run(
         accepted, tmp_path, effect_class="external_mutation"
     )

@@ -9,12 +9,12 @@ from cruxible_client import Cruxible
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.authoring.inputs import ProcedureInput, QueryDefinitionInput
 from cruxible_client.contracts.get_reads import GetProcedureCard
-from cruxible_client.contracts.procedures.authored import ReadStep
+from cruxible_client.contracts.procedures.authored import ProjectStep, ReadStep
 from cruxible_client.contracts.query.definitions import QueryDefinition, QueryEvaluationPolicy
 from cruxible_client.contracts.query.grammar import QueryBudgets, QueryEntry
 from cruxible_client.transport.http import CruxibleClient
 from tests.core_support._light_capture_support import file_contract as capture_contract
-from tests.support.procedures import closed_transform_procedure
+from tests.support.procedures import procedure_limits, procedure_spec_data
 from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
 
 # Executor-only fixtures: these tests author Procedure step kinds the template
@@ -31,7 +31,17 @@ def test_sdk_concrete_procedure_prepares_submits_and_runs(
     transport._client = http  # type: ignore[assignment]
     pb = Cruxible._from_client(transport, instance_id=instance_id, workspace=tmp_path)
 
-    definition = closed_transform_procedure()
+    definition = ProcedureInput.model_validate(
+        procedure_spec_data(
+            procedure="replace-me",
+            description="Minimal observe-only Procedure.",
+            input={},
+            output={"count": "int"},
+            steps=[ProjectStep(project="result", fields={"count": 1})],
+            returns="result",
+            hard_caps=procedure_limits(wall_clock="PT30S", items=200, provider_calls=0),
+        )
+    )
     if state_tap:
         steps = list(definition.spec.steps)
         steps.insert(0, ReadStep(read="inventory", query="inventory"))
@@ -98,7 +108,17 @@ def test_sdk_concrete_procedure_prepares_submits_and_runs(
 
 
 def test_sdk_program_identity_follows_the_authored_spec() -> None:
-    definition = closed_transform_procedure()
+    definition = ProcedureInput.model_validate(
+        procedure_spec_data(
+            procedure="replace-me",
+            description="Minimal observe-only Procedure.",
+            input={},
+            output={"count": "int"},
+            steps=[ProjectStep(project="result", fields={"count": 1})],
+            returns="result",
+            hard_caps=procedure_limits(wall_clock="PT30S", items=200, provider_calls=0),
+        )
+    )
     revised = definition.model_copy(
         update={"spec": definition.spec.model_copy(update={"description": "Revised."})}
     )
@@ -125,7 +145,17 @@ def test_sdk_capture_terminal_prepares_but_cannot_continue(
     _approve_and_activate(http, instance_id, reviewer_key, submitted.proposal_id)
     pb.refresh()
 
-    definition = closed_transform_procedure()
+    definition = ProcedureInput.model_validate(
+        procedure_spec_data(
+            procedure="replace-me",
+            description="Minimal observe-only Procedure.",
+            input={},
+            output={"count": "int"},
+            steps=[ProjectStep(project="result", fields={"count": 1})],
+            returns="result",
+            hard_caps=procedure_limits(wall_clock="PT30S", items=200, provider_calls=0),
+        )
+    )
     result = {"$ref": "step", "step": str(definition.spec.returns)}
     steps: list[dict[str, object]] = [
         step.model_dump(mode="json", by_alias=True) for step in definition.spec.steps

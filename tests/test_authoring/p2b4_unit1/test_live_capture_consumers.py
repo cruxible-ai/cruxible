@@ -39,8 +39,6 @@ from cruxible_core.authoring.lowering import lower_authoring
 from cruxible_core.authoring.store import AuthoringIntentStore
 from cruxible_core.exhaust import (
     LocalJournalBackend,
-    ProcedureJournalRecordDraftV1,
-    journal_payload_bytes,
 )
 from cruxible_core.procedures.egress import (
     ProcedureProducerReceiptV1,
@@ -283,6 +281,13 @@ def run_capture_producers(
             ),
             producer_receipt_digest=producer_receipt_digest,
         )
+        from cruxible_core.exhaust.writer import ProcedureExhaustWriter
+
+        writer = ProcedureExhaustWriter(
+            journal=fixture.journal,
+            bodies=fixture.bodies,
+            fencing_token="writer",
+        )
         for event_kind, event_payload in (
             (
                 "terminal_egress",
@@ -312,27 +317,18 @@ def run_capture_producers(
                 },
             ),
         ):
-            stored_payload = fixture.bodies.store(
-                journal_payload_bytes(event_payload), journal_payload=True
-            )
-            fixture.journal.append(
-                ProcedureJournalRecordDraftV1(
-                    stream=prepared.admission.journal_stream,
-                    partition_id=prepared.admission.journal_partition_id,
-                    event_kind=event_kind,  # type: ignore[arg-type]
-                    accepted_coordinate=prepared.admission.accepted_coordinate,
-                    definition_digest=prepared.admission.definition_digest,
-                    actor_context=prepared.admission.actor_context,
-                    recorded_at=prepared.admission.occurrence_evaluation_time,
-                    payload_digest=stored_payload.digest,
-                    run_id=prepared.admission.run_id,
-                    procedure_artifact_digest=accepted.artifact_digest,
-                    admission_binding_digest=prepared.admission.admission_binding_digest,
-                ),
-                fencing_token="writer",
-                expected_head=fixture.journal.read_head(
-                    prepared.admission.journal_stream, prepared.admission.journal_partition_id
-                ),
+            writer.append(
+                stream=prepared.admission.journal_stream,
+                partition_id=prepared.admission.journal_partition_id,
+                event_kind=event_kind,  # type: ignore[arg-type]
+                accepted_coordinate=prepared.admission.accepted_coordinate,
+                definition_digest=prepared.admission.definition_digest,
+                actor_context=prepared.admission.actor_context,
+                recorded_at=prepared.admission.occurrence_evaluation_time,
+                payload=event_payload,
+                run_id=prepared.admission.run_id,
+                procedure_artifact_digest=accepted.artifact_digest,
+                admission_binding_digest=prepared.admission.admission_binding_digest,
             )
     records, payloads = _payloads(prepared, fixture)
     return ProducedCaptures(

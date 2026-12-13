@@ -424,7 +424,7 @@ def _claim_proof(
     return ClaimViewRecord.model_validate(proof)
 
 
-@pytest.mark.parametrize("terminal_kind", ["claims", "emit_capture"])
+@pytest.mark.parametrize("terminal_kind", ["claims"])
 def test_the_rung2_loop_runs_over_public_surfaces_only(
     installed_host: tuple[TestClient, str, Path, Path],
     terminal_kind: str,

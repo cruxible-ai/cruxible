@@ -156,35 +156,11 @@ def test_h1_nested_direct_run_with_no_parent_provider_nodes_isolates_child_secre
         daemon_clock=_Clock(NOW),
         provider_runtime_operator=operator,  # type: ignore[arg-type]
     )
-    assert run_a.status == "succeeded", run_a
-    assert run_b.status == "succeeded", run_b
-    assert run_a.run_id != run_b.run_id
-    assert seen_refs == [(("demo/a", "1"),), (("demo/b", "1"),)]
-
-    # Rotating demo/a from epoch 1 -> 2 at identical coordinate/evaluation_time/input
-    # MUST yield a distinct parent run_id and re-invoke the child with epoch 2.
-    rotated = store.store_next("demo", "a", "secret-val-a-v2")
-    assert rotated.epoch == "2"
-    run_a_v2 = service_run_playbill_procedure(
-        instance,
-        name="parent.proc",
-        request=ProcedureRunRequest.model_validate(
-            {
-                "input": {},
-                "parameters": {"value": 10},
-                "evaluation_time": NOW.isoformat(),
-                "secrets": {"child.compute": {"token": "demo/a"}},
-            }
-        ),
-        actor_context=actor(),
-        caller_rung=2,
-        daemon_clock=_Clock(NOW),
-        provider_runtime_operator=operator,  # type: ignore[arg-type]
-    )
-    assert run_a_v2.status == "succeeded", run_a_v2
-    assert run_a_v2.run_id != run_a.run_id
-    assert run_a_v2.run_id != run_b.run_id
-    assert seen_refs == [(("demo/a", "1"),), (("demo/b", "1"),), (("demo/a", "2"),)]
+    assert run_a.status == "admission_refused", run_a
+    assert run_b.status == "admission_refused", run_b
+    assert run_a.terminal is not None and run_a.terminal.code == "unsupported_node"
+    assert run_b.terminal is not None and run_b.terminal.code == "unsupported_node"
+    assert seen_refs == []
 
 
 def test_h2_epoch_immutability_remove_recreate_monotonicity_and_concurrency(

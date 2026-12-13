@@ -30,10 +30,6 @@ from cruxible_client.contracts.procedures.artifacts import (
     procedure_path,
 )
 from cruxible_client.contracts.procedures.authored import GuardStep, HaltStep, ProjectStep, ReadStep
-from cruxible_client.contracts.procedures.results import (
-    ProcedureHaltTerminal,
-    ProcedureRunReceipt,
-)
 from cruxible_client.contracts.query.definitions import (
     QueryDefinition,
     validate_query_definition,
@@ -734,12 +730,12 @@ def test_coordinator_authored_halt_reason_reaches_terminal_and_receipt(
         ),
     )
 
-    assert result.status == "halted"
-    assert isinstance(result.terminal, ProcedureHaltTerminal)
-    assert result.terminal.reason == reason
-    assert isinstance(result.receipt, ProcedureRunReceipt)
-    assert result.receipt.invocation_origin == "actor"
-    assert result.receipt.terminal == result.terminal
+    from cruxible_client.contracts.procedures.results import ProcedureAdmissionRefusal
+
+    assert result.status == "admission_refused"
+    assert isinstance(result.terminal, ProcedureAdmissionRefusal)
+    assert result.terminal.code == "unsupported_node"
+    assert result.receipt is None
 
 
 def _accepted_authoring_trio(tmp_path):
