@@ -14,7 +14,7 @@ from pydantic import (
 
 from cruxible_client.contracts.artifacts import ArtifactNameRef
 from cruxible_client.contracts.canonical import normalize_canonical
-from cruxible_client.contracts.claim_type_structure import ClaimRole
+from cruxible_client.contracts.claim_type_structure import HistoricalClaimRole
 from cruxible_client.contracts.procedures.model_base import _StrictProcedureModel
 from cruxible_client.contracts.shapes import (
     Predicate,
@@ -80,8 +80,8 @@ class ClaimTemplate(_StrictProcedureModel):
     effective_from: object = None
     effective_until: object = None
     when: Predicate | None = None
-    role: ClaimRole | None = None
-    replaces: tuple[ClaimRole, ...] | None = None
+    role: HistoricalClaimRole | None = None
+    replaces: tuple[HistoricalClaimRole, ...] | None = None
     inputs: tuple[object, ...] = ()
     rationale: str = "Claim from declared Procedure template."
     when_absent: Literal["keep", "surface", "mirror", "inverse"] = Field(

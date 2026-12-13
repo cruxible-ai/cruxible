@@ -60575,6 +60575,7 @@
                       "enum": [
                         "normative",
                         "observation",
+                        "environment_binding",
                         "derivation"
                       ],
                       "type": "string"
@@ -60594,6 +60595,7 @@
                     "enum": [
                       "normative",
                       "observation",
+                      "environment_binding",
                       "derivation"
                     ],
                     "type": "string"
@@ -93974,6 +93976,7 @@
                       "enum": [
                         "normative",
                         "observation",
+                        "environment_binding",
                         "derivation"
                       ],
                       "type": "string"
@@ -93993,6 +93996,7 @@
                     "enum": [
                       "normative",
                       "observation",
+                      "environment_binding",
                       "derivation"
                     ],
                     "type": "string"
@@ -102854,6 +102858,7 @@
                       "enum": [
                         "normative",
                         "observation",
+                        "environment_binding",
                         "derivation"
                       ],
                       "type": "string"
@@ -102873,6 +102878,7 @@
                     "enum": [
                       "normative",
                       "observation",
+                      "environment_binding",
                       "derivation"
                     ],
                     "type": "string"

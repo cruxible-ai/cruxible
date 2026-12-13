@@ -60,6 +60,7 @@ from cruxible_client.contracts.query.grammar import (
     QueryProjection,
     QueryReferenceInventory,
     QueryTraversalStep,
+    query_filter_uses_retired_claim_role,
     require_union_discriminators,
     sorted_unique,
     validate_ordering_keys,
@@ -536,6 +537,20 @@ class QueryDefinitionSpec(QueryDefinition):
             data = _query_wire_defaults(data)
             return query_spec_defaults(data)
         return data
+
+    @model_validator(mode="after")
+    def _refuse_retired_claim_roles(self) -> "QueryDefinitionSpec":
+        filters = (
+            self.where,
+            *(step.where for step in self.traversal),
+            *(include.where for include in self.includes),
+        )
+        if any(query_filter_uses_retired_claim_role(item) for item in filters):
+            raise ValueError(
+                "QueryDefinitionSpec compares against retired Claim role "
+                "'environment_binding'; use active roles (normative, observation, derivation)"
+            )
+        return self
 
 
 def query_definition_path(name: str) -> str:

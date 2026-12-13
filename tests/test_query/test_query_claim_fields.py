@@ -31,6 +31,7 @@ from cruxible_client.contracts.query.definitions import (
     QueryDefinition,
     QueryDefinitionSpec,
     QueryEvaluationPolicy,
+    parse_query_definition,
     query_definition_digest,
     query_definition_path,
     render_query_definition,
@@ -718,3 +719,97 @@ def test_the_columns_cost_nothing_beyond_the_read_that_holds_them(world: SimpleN
     assert [row.read_claims for row in results["fields"].rows] == [
         row.read_claims for row in results["values"].rows
     ]
+
+
+def test_historical_query_definition_parses_retired_claim_role_while_new_authoring_refuses(
+    world: SimpleNamespace,
+) -> None:
+    """Historical persisted QueryDefinitions comparing role=='environment_binding' stay
+    parseable, byte-identical, and runnable, while newly authored specs and proposals refuse."""
+
+    role_ref = QueryClaimFieldRef(binding="item", predicate=PRIORITY, field="role")
+    historical_where = QueryComparisonFilter(
+        left=role_ref,
+        operator="eq",
+        right=QueryLiteralRef(value="environment_binding"),
+        value_type="string",
+    )
+    historical_membership = QueryMembershipFilter(
+        left=role_ref,
+        values=(
+            QueryLiteralRef(value="environment_binding"),
+            QueryLiteralRef(value="normative"),
+        ),
+        value_type="string",
+    )
+    base_payload: dict[str, Any] = {
+        "artifact_format": "cruxible-query-definition-v3",
+        "identity": {"kind": "QueryDefinition", "name": "test.historical_env_binding_role"},
+        "entry": {"binding": "item", "subject_kinds": [KIND]},
+        "result_binding": "item",
+        "result_shape": "subject",
+        "result_cardinality": "many",
+        "dedupe": "subject",
+        "where": historical_where.model_dump(mode="json"),
+        "evaluation_policy": {
+            "visible_verdicts": list(ALL_VERDICTS),
+            "visible_currency": ["current", "not_applicable", "stale"],
+            "conflict_behavior": "surface_conflicts",
+        },
+        "default_budgets": {"max_results": 50, "max_traversal_depth": 0},
+        "maximum_budgets": {"max_results": 50, "max_traversal_depth": 0},
+    }
+    historical = QueryDefinition.model_validate(base_payload)
+    path = query_definition_path(historical.identity.name)
+    frozen_bytes = render_query_definition(historical)
+    parsed = parse_query_definition(frozen_bytes, path=path)
+    assert render_query_definition(parsed) == frozen_bytes
+
+    # Historical membership filter also parses and renders byte-identically.
+    membership_payload = {**base_payload, "where": historical_membership.model_dump(mode="json")}
+    membership_query = QueryDefinition.model_validate(membership_payload)
+    membership_bytes = render_query_definition(membership_query)
+    assert render_query_definition(parse_query_definition(membership_bytes, path=path)) == (
+        membership_bytes
+    )
+
+    # An accepted historical QueryDefinition still evaluates cleanly.
+    instance = world.instance
+    accepted = AcceptedQueryDefinition(
+        path=path,
+        query=parsed,
+        artifact_digest=query_definition_digest(parsed).tagged,
+    )
+    run = evaluate_accepted_query(
+        instance,
+        accepted,
+        coordinate=instance.accepted_coordinate(),
+        evaluation_time=_now(),
+    )
+    assert run.verdict == "completed"
+    assert run.rows == ()
+
+    # Newly authored QueryDefinitionSpec refuses retired role literals.
+    with pytest.raises(ValidationError, match="environment_binding"):
+        QueryDefinitionSpec.model_validate(base_payload)
+    with pytest.raises(ValidationError, match="environment_binding"):
+        QueryDefinitionSpec.model_validate(membership_payload)
+
+    # Raw live proposal admission also refuses retired role literals.
+    base = instance.accepted_coordinate()
+    tree = instance.tree_at(base.git_oid)
+    tree[path] = frozen_bytes
+    proposed = instance.proposal_service().submit(
+        actor=OWNER,
+        request=ProposalAdmissionRequest(
+            target_ref="refs/proposals/owner/retired-role-query",
+            proposed_base_oid=base.git_oid,
+        ),
+        candidate_tree=tree,
+        timestamp=_now().strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+    )
+    assert proposed.evaluation.verdict == "refused"
+    assert any(
+        diag.code == "cruxible.query_definition.retired_claim_role"
+        for diag in proposed.evaluation.diagnostics
+    )
