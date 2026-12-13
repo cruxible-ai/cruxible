@@ -103,10 +103,10 @@ def authored_capture_contract():
 
 @pytest.mark.parametrize("named", [False, True])
 def test_existing_signing_provider_is_rechecked_without_creation_gates(tmp_path, named):
+    from cruxible_client.contracts._legacy.providers import ProviderV1
     from cruxible_client.contracts.captures import capture_contract_digest, render_capture_contract
     from cruxible_client.contracts.providers import (
         NamedProviderIdentity,
-        ProviderV1,
         render_provider,
     )
 

@@ -8,6 +8,11 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import ValidationError
 
+from cruxible_client.contracts._legacy.providers import (
+    ProviderRuntimeArtifactPayloadV1,
+    ProviderV1,
+    ProviderV2,
+)
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactLifecycle
 from cruxible_client.contracts.provider_operations import OperationRefusal
 from cruxible_client.contracts.provider_registration import ProviderDeclares
@@ -17,11 +22,8 @@ from cruxible_client.contracts.providers import (
     ProviderImplementationManifest,
     ProviderLocalDistributionPin,
     ProviderLocalEnvBackendPin,
-    ProviderRuntimeArtifactPayloadV1,
     ProviderRuntimeManifest,
     ProviderSigningKey,
-    ProviderV1,
-    ProviderV2,
     evaluate_provider_law,
     parse_provider,
     provider_digest,

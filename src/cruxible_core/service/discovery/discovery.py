@@ -16,7 +16,7 @@ from cruxible_client.contracts.procedures.artifacts import AcceptedProcedure
 from cruxible_client.contracts.procedures.line_specs import AcceptedLineSpec
 from cruxible_client.contracts.provider_operations import operation_signature_digest
 from cruxible_client.contracts.provider_registration import DeclaredOperation
-from cruxible_client.contracts.providers import ProviderV2, parse_provider
+from cruxible_client.contracts.providers import RuntimeProvider, is_runtime_provider, parse_provider
 from cruxible_client.contracts.query.definitions import (
     AcceptedQueryDefinition,
     parse_query_definition,
@@ -58,15 +58,13 @@ def accepted_provider_operations(
         builds = [
             provider
             for path in paths
-            if isinstance(
-                provider := parse_provider(typed.member_bytes(path), path=path), ProviderV2
-            )
+            if is_runtime_provider(provider := parse_provider(typed.member_bytes(path), path=path))
         ]
     rows = [operation_row(build, operation) for build in builds for operation in build.operations]
     return tuple(sorted(rows, key=lambda item: (item.build, item.operation)))
 
 
-def operation_row(build: ProviderV2, operation: DeclaredOperation) -> OrientOperation:
+def operation_row(build: RuntimeProvider, operation: DeclaredOperation) -> OrientOperation:
     """One build's operation as the reads show it: the provider's own declaration."""
 
     return OrientOperation(

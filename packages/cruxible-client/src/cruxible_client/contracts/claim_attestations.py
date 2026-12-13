@@ -25,7 +25,7 @@ from cruxible_client.contracts.cas_contracts import BodyAccessContext
 from cruxible_client.contracts.errors import FormatError
 from cruxible_client.contracts.principals import PrincipalRegistrySnapshot
 from cruxible_client.contracts.projection import AcceptedCoordinate
-from cruxible_client.contracts.providers import ProviderV1
+from cruxible_client.contracts.providers import ProviderAny
 from cruxible_client.contracts.semantic import SemanticAddress
 from cruxible_client.contracts.temporal import ensure_utc
 from cruxible_client.contracts.types import PrincipalRecord
@@ -626,7 +626,7 @@ def verify_claim_attestation(
     referent_subject_content_digest: str,
     referent_object_content_digest: str | None,
     principals: PrincipalRegistrySnapshot,
-    providers: Mapping[str, ProviderV1],
+    providers: Mapping[str, ProviderAny],
     store: CaptureObjectStoreProtocol,
     current_subject_content_digest: str | None = None,
     current_object_content_digest: str | None = None,

@@ -175,7 +175,7 @@ from cruxible_client.contracts.provider_operations import LineBinding
 from cruxible_client.contracts.provider_registration import DeclaredOperation
 from cruxible_client.contracts.providers import (
     AcceptedProvider,
-    ProviderV2,
+    is_runtime_provider,
 )
 from cruxible_client.contracts.repairs import (
     RUNNABLE_REFUSAL_REPAIRS,
@@ -1823,7 +1823,7 @@ def _plan_external_occurrences(
             raise ExecutionError(
                 f"the bound build for node {node.node_id!r} is not live at this coordinate"
             ) from exc
-        if not isinstance(provider.provider, ProviderV2):
+        if not is_runtime_provider(provider.provider):
             raise ExecutionError(f"node {node.node_id!r} binds a build without a runtime")
         operation = binding.operation
         implementation = next(

@@ -94,7 +94,11 @@ from cruxible_client.contracts.provider_operations import (
     capture_list_fields,
 )
 from cruxible_client.contracts.provider_registration import DeclaredOperation, ProviderDeclares
-from cruxible_client.contracts.providers import AcceptedProvider, ProviderV2
+from cruxible_client.contracts.providers import (
+    AcceptedProvider,
+    RuntimeProvider,
+    is_runtime_provider,
+)
 from cruxible_client.contracts.semantic import SemanticAddress
 from cruxible_client.contracts.shapes import Contract, ContractRef, EnumResolver
 
@@ -607,7 +611,7 @@ class BindingSide:
 
 
 #: ``(slot, need, build, build digest, operation) -> fit``: how one operation fits one slot.
-SlotFitter = Callable[[str, SlotNeed, ProviderV2, str, DeclaredOperation], BindingFit]
+SlotFitter = Callable[[str, SlotNeed, RuntimeProvider, str, DeclaredOperation], BindingFit]
 
 
 def declared_kind(kind: object) -> DeclaredCaptureKind | None:
@@ -708,7 +712,7 @@ def slot_fitter(side: BindingSide) -> SlotFitter:
     def fit(
         slot: str,
         need: SlotNeed,
-        provider: ProviderV2,
+        provider: RuntimeProvider,
         build_digest: str,
         operation: DeclaredOperation,
     ) -> BindingFit:
@@ -740,7 +744,7 @@ class SlotBindingVerdict(_StrictLineModel):
 def judge_slot_binding(
     slot: str,
     need: SlotNeed,
-    provider: ProviderV2,
+    provider: RuntimeProvider,
     build_digest: str,
     operation: DeclaredOperation,
     *,
@@ -974,12 +978,12 @@ def evaluate_line_spec_law(
     if capture_contracts is not None and line.lifecycle.state == "live":
         providers_map = providers or {}
 
-        def _law_build(qualified: str, digest: str) -> ProviderV2 | None:
+        def _law_build(qualified: str, digest: str) -> RuntimeProvider | None:
             found = providers_map.get(qualified)
             if (
                 found is None
                 or found.artifact_digest != digest
-                or not isinstance(found.provider, ProviderV2)
+                or not is_runtime_provider(found.provider)
             ):
                 return None
             return found.provider
@@ -1089,7 +1093,7 @@ def bound_operation_of(
     if (
         accepted is None
         or accepted.artifact_digest != binding.build.artifact_digest
-        or not isinstance(accepted.provider, ProviderV2)
+        or not is_runtime_provider(accepted.provider)
         or accepted.provider.lifecycle.state != "live"
     ):
         return None
@@ -1133,7 +1137,7 @@ def line_binding_problem(
             )
         need = slots[key]
         provider = providers[binding.build.target.qualified].provider
-        assert isinstance(provider, ProviderV2)
+        assert is_runtime_provider(provider)
         verdict = judge_slot_binding(
             key,
             need,
@@ -1189,7 +1193,7 @@ def line_derive_output_grade_problem(
     definition: ProcedureDefinition,
     bindings: Mapping[str, LineBinding],
     *,
-    builds: Callable[[str, str], ProviderV2 | None],
+    builds: Callable[[str, str], RuntimeProvider | None],
     capture_contracts: Callable[[str], CaptureContractAny | None],
     child: Mapping[str, ProcedureDefinition] | None = None,
 ) -> tuple[str, str, str] | None:
@@ -1474,7 +1478,7 @@ _binding_secret_problem = binding_secret_problem
 def _no_fit(
     slot: str,
     need: SlotNeed,
-    provider: ProviderV2,
+    provider: RuntimeProvider,
     build_digest: str,
     operation: DeclaredOperation,
 ) -> BindingFit:

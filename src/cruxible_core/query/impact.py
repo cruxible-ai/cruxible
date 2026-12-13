@@ -39,7 +39,7 @@ from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactPin
 from cruxible_client.contracts.canonical import Sha256Value, canonical_bytes, typed_digest
 from cruxible_client.contracts.claim_verdicts import evaluate_claim_verdict
 from cruxible_client.contracts.errors import CruxibleError
-from cruxible_client.contracts.providers import ProviderV1
+from cruxible_client.contracts.providers import ProviderAny
 from cruxible_client.contracts.query.grammar import byte_sorted
 from cruxible_client.contracts.semantic import SemanticAddress
 from cruxible_client.contracts.source_references import CoverageDescriptor
@@ -233,7 +233,7 @@ def _verdict(
     row: ClaimFactRowV1,
     *,
     evaluation_time: datetime,
-    providers: Mapping[str, ProviderV1],
+    providers: Mapping[str, ProviderAny],
 ) -> tuple[str, str]:
     statement = row.accepted.claim.statement
     result = evaluate_claim_verdict(
@@ -256,7 +256,7 @@ def _sources(
     request: DependencyImpactRequestV1,
     rows: Sequence[ClaimFactRowV1],
     *,
-    providers: Mapping[str, ProviderV1],
+    providers: Mapping[str, ProviderAny],
     source_lineages: Mapping[str, Sequence[str]],
 ) -> tuple[DependencyImpactSourceV1, ...]:
     if request.address is not None:
@@ -375,7 +375,7 @@ def _claim_dependents(
     source: DependencyImpactSourceV1,
     *,
     evaluation_time: datetime,
-    providers: Mapping[str, ProviderV1],
+    providers: Mapping[str, ProviderAny],
 ) -> list[DependentImpactV1]:
     identity = _claim_identity(source)
     searched = set(source.searched_artifact_digests)

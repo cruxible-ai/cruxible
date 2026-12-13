@@ -31,7 +31,7 @@ from packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel
 from cruxible_client.contracts.canonical import canonical_digest
 from cruxible_client.contracts.procedures.results import failure_cause_message
 from cruxible_client.contracts.providers import (
-    Provider,
+    PackageRuntimeProvider,
     ProviderLocalDistributionPin,
     ProviderLocalEnvBackendPin,
 )
@@ -187,7 +187,7 @@ def _precompile_sealed_venv_bytecode(
 @dataclass(frozen=True)
 class PreparedProviderPackage:
     document: PackageRegistrationDocumentV1
-    provider: Provider
+    provider: PackageRuntimeProvider
     deployment: LocalProviderDeploymentV1
 
 

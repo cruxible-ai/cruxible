@@ -51,8 +51,9 @@ from cruxible_client.contracts.provider_operations import operation_signature_di
 from cruxible_client.contracts.provider_registration import DeclaredOperation
 from cruxible_client.contracts.providers import (
     AcceptedProvider,
-    Provider,
-    ProviderV2,
+    PackageRuntimeProvider,
+    is_package_runtime_provider,
+    is_runtime_provider,
 )
 from cruxible_core.providers.provider_process_leases import (
     ProviderDescendantProcessV1,
@@ -86,7 +87,7 @@ AllowedProviderBuildKey = tuple[str, str, str, str]
 def provider_build_identity_tuple(provider: object) -> AllowedProviderBuildKey | None:
     """Return exact ``(package, version, wheel_sha256, lock_sha256)`` for a packaged Provider."""
 
-    if not isinstance(provider, ProviderV2):
+    if not is_runtime_provider(provider):
         return None
     local_env = provider.runtime_artifact.local_env
     if local_env is None:
@@ -710,7 +711,7 @@ def _deployment_identity(deployment: LocalProviderDeploymentV1) -> str:
 
 
 def verify_provider_installation(
-    provider: Provider,
+    provider: PackageRuntimeProvider,
     deployment: LocalProviderDeploymentV1,
     *,
     shared_runtime_dir: Path | None = None,
@@ -3244,7 +3245,7 @@ class LocalProviderExecutionDriver:
         allowed_provider_builds: frozenset[AllowedProviderBuildKey] | None = None,
     ) -> BoundLocalProviderV1:
         provider = accepted_provider.provider
-        if not isinstance(provider, ProviderV2):
+        if not is_runtime_provider(provider):
             if allowed_provider_builds is not None:
                 require_provider_build_allowed_for_runtime(provider, allowed_provider_builds)
             raise ProviderLocalRuntimeRefused(
@@ -3296,7 +3297,7 @@ class LocalProviderExecutionDriver:
             raise ProviderLocalRuntimeRefused(
                 "no_compatible_artifact", "accepted Provider has no matching local environment"
             )
-        if isinstance(provider, Provider):
+        if is_package_runtime_provider(provider):
             verification = deployment.installation_verification
             if verification is None or provider.runtime_artifact.local_env is None:
                 raise ProviderLocalRuntimeRefused(

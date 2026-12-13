@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
+from cruxible_client.contracts._legacy.providers import Provider
 from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.providers import (
     AcceptedProvider,
-    Provider,
     ProviderRuntimeArtifactPayload,
     provider_digest,
     provider_expected_implementation_records,

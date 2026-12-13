@@ -34,7 +34,12 @@ from cruxible_client.contracts.procedures.line_specs import LineSpec
 from cruxible_client.contracts.provider_installation import SettleDemotion
 from cruxible_client.contracts.provider_operations import OperationEffect
 from cruxible_client.contracts.provider_registration import DeclaredOperation
-from cruxible_client.contracts.providers import ProviderV2, parse_provider, provider_path
+from cruxible_client.contracts.providers import (
+    RuntimeProvider,
+    is_runtime_provider,
+    parse_provider,
+    provider_path,
+)
 from cruxible_core.claims.closure import (
     ArtifactDependencyStateV1,
     DependencyIndexV1,
@@ -97,18 +102,18 @@ class LazyNeighbors:
 
 def _operation(
     tree: Mapping[str, bytes], build: ArtifactPin, name: str
-) -> tuple[ProviderV2, DeclaredOperation] | None:
+) -> tuple[RuntimeProvider, DeclaredOperation] | None:
     content = tree.get(provider_path(build.target.name))
     if content is None:
         return None
     provider = parse_provider(content, path=provider_path(build.target.name))
-    if not isinstance(provider, ProviderV2):
+    if not is_runtime_provider(provider):
         return None
     operation = next((item for item in provider.operations if item.name == name), None)
     return None if operation is None else (provider, operation)
 
 
-def _endpoints(provider: ProviderV2, operation: DeclaredOperation) -> frozenset[str] | None:
+def _endpoints(provider: RuntimeProvider, operation: DeclaredOperation) -> frozenset[str] | None:
     implementation = next(
         (
             item

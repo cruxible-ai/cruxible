@@ -52,7 +52,7 @@ from cruxible_client.contracts.provider_operations import (
     operation_signature_digest,
 )
 from cruxible_client.contracts.provider_registration import DeclaredOperation
-from cruxible_client.contracts.providers import ProviderV2
+from cruxible_client.contracts.providers import RuntimeProvider, is_runtime_provider
 from cruxible_client.contracts.shapes import Contract
 
 ReferenceLookup = Callable[[ArtifactIdentity], tuple[Any, str] | None]
@@ -74,7 +74,7 @@ _CARRIED_CLOSURES: ValueMemo[tuple[Contract, ...] | None] = ValueMemo(capacity=1
 
 
 def carried_closure(
-    provider: ProviderV2, build_digest: str, operation: DeclaredOperation
+    provider: RuntimeProvider, build_digest: str, operation: DeclaredOperation
 ) -> tuple[Contract, ...] | None:
     """The exact Contract closure ``operation`` pins, from the build's own carried copies.
 
@@ -316,7 +316,7 @@ def bind_procedure_references(
                 ),
             )
         provider, digest = resolve(binding.build.target)
-        if digest != binding.build.artifact_digest or not isinstance(provider, ProviderV2):
+        if digest != binding.build.artifact_digest or not is_runtime_provider(provider):
             raise ExecutionError(
                 f"Slot {name!r} binds {binding.spelling} at {binding.build.artifact_digest}, "
                 "which is not the live accepted build at this coordinate"

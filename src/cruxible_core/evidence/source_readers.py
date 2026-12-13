@@ -33,7 +33,7 @@ from cruxible_client.contracts.captures import (
     contract_source_kinds,
 )
 from cruxible_client.contracts.errors import FormatError
-from cruxible_client.contracts.providers import ProviderV1, provider_declares_capture_contract
+from cruxible_client.contracts.providers import ProviderAny, provider_declares_capture_contract
 from cruxible_client.contracts.source_references import (
     CasSourceReference,
     EvidenceCommitment,
@@ -96,7 +96,7 @@ class ProducerBindingV1(_StrictSourceReaderModel):
 class ExternalSourceReadRequestV1(_StrictSourceReaderModel):
     tag: Literal["playbill-external-source-read-v1"] = "playbill-external-source-read-v1"
     contract: CaptureContract
-    provider: ProviderV1
+    provider: ProviderAny
     binding: ProducerBindingV1
     coordinate_type: str
     coordinate: object

@@ -37,11 +37,13 @@ from cruxible_client.contracts.provider_installation import (
     StoppedAutomationV1,
 )
 from cruxible_client.contracts.providers import (
-    Provider,
+    BuiltProvider,
+    PackageRuntimeProvider,
     ProviderAny,
-    ProviderBuild,
     ProviderLocalDistributionPin,
     evaluate_provider_law,
+    is_package_runtime_provider,
+    is_provider_build,
     parse_provider,
     provider_digest,
     provider_path,
@@ -550,7 +552,7 @@ def _source_files(
 
 
 def _refuse_unproven_provider(
-    provider: ProviderBuild,
+    provider: BuiltProvider,
     sibling_control_domains: frozenset[str],
 ) -> None:
     """The Provider law, before anything is proposed, over what the build carries.
@@ -621,9 +623,9 @@ def _carried_from_newest(
 def _definition_changes(
     instance: PlaybillInstance,
     document: PackageRegistrationDocumentV1,
-    provider: Provider,
+    provider: PackageRuntimeProvider,
     accepted_oid: str,
-) -> tuple[Mapping[str, bytes], tuple[str, ...], ProviderBuild]:
+) -> tuple[Mapping[str, bytes], tuple[str, ...], BuiltProvider]:
     """The paths an install adds: the build's own path. No existing Provider is
     written, so no live definition owes a successor and the install never strands
     one. Every operation Contract is pinned to the package's own carried copy."""
@@ -634,7 +636,7 @@ def _definition_changes(
     runtime = provider.runtime_artifact
     assert isinstance(runtime.distribution, ProviderLocalDistributionPin)
     assert runtime.local_env is not None
-    desired: ProviderBuild = document.provider_definition(
+    desired: BuiltProvider = document.provider_definition(
         distribution=runtime.distribution,
         local_env=runtime.local_env,
         control_domain=provider.control_domain,
@@ -674,7 +676,7 @@ def _definition_changes(
                     )
                 ),
             )
-        assert isinstance(current, ProviderBuild)
+        assert is_provider_build(current)
         return candidate, tuple(sorted(changed)), current
     carried = _carried_from_newest(instance, tree, desired.provider_name, accepted_oid)
     if carried is not None:
@@ -731,7 +733,7 @@ def _with_build_move(
     base: AcceptedProjectionCoordinate,
     candidate: Mapping[str, bytes],
     changed: tuple[str, ...],
-    build: ProviderBuild,
+    build: BuiltProvider,
     only: tuple[str, ...],
 ) -> tuple[Mapping[str, bytes], tuple[str, ...], _InstallMove]:
     """The install's candidate with ``provider move --to <build>`` in the same change.
@@ -799,7 +801,7 @@ def _with_build_move(
 _PREPARED_PROVIDER: TypeAdapter[ProviderAny] = TypeAdapter(ProviderAny)
 
 
-def _prepared_provider(value: object) -> Provider:
+def _prepared_provider(value: object) -> PackageRuntimeProvider:
     """A retained preparation's Provider, in whichever format it was written.
 
     Only its runtime pins, implementations and control domain are read: the
@@ -807,14 +809,14 @@ def _prepared_provider(value: object) -> Provider:
     """
 
     provider = _PREPARED_PROVIDER.validate_python(value)
-    if not isinstance(provider, Provider):
+    if not is_package_runtime_provider(provider):
         raise ConfigError("a retained provider preparation names no package runtime")
     return provider
 
 
 def _retained_registration(
     prepared_path: Path,
-) -> tuple[PackageRegistrationDocumentV1, Provider]:
+) -> tuple[PackageRegistrationDocumentV1, PackageRuntimeProvider]:
     """A retained preparation's registration document and Provider."""
 
     saved = json.loads(prepared_path.read_bytes())
@@ -1172,7 +1174,9 @@ def _refuse_unavailable_lane(operator: ProviderRuntimeOperator) -> None:
 
 
 def _register_deployment(
-    operator: ProviderRuntimeOperator, configured: ProviderDeploymentConfigV1, provider: Provider
+    operator: ProviderRuntimeOperator,
+    configured: ProviderDeploymentConfigV1,
+    provider: PackageRuntimeProvider,
 ) -> None:
     """Publish the deployment; an operator config that already names it otherwise refuses typed.
 
@@ -1210,14 +1214,14 @@ class PreparedProviderRegistration:
     merge into the kit's single combined candidate tree."""
 
     provider_id: str
-    build: ProviderBuild
+    build: BuiltProvider
     path: str
     rendered: bytes
     operator: ProviderRuntimeOperator
     configured: ProviderDeploymentConfigV1
     prepared_path: Path
     document: PackageRegistrationDocumentV1
-    provider: Provider
+    provider: PackageRuntimeProvider
     rewrite_prepared: bool
     operations: tuple[ProviderOperationReadiness, ...]
     already_registered: bool
@@ -1357,7 +1361,7 @@ class _PreparedInstallation:
     """A package prepared here: its registration document, Provider and deployment."""
 
     document: PackageRegistrationDocumentV1
-    provider: Provider
+    provider: PackageRuntimeProvider
     configured: ProviderDeploymentConfigV1
     deployment: Any
     #: The retained preparation must be rewritten (a newer verification proof).
@@ -1745,7 +1749,7 @@ def _install_locked(
 
 def _operation_readiness(
     document: PackageRegistrationDocumentV1,
-    provider: Provider,
+    provider: PackageRuntimeProvider,
     deployment: Any,
     operator: ProviderRuntimeOperator,
     request: ProviderInstallRequest,

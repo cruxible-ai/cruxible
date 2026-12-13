@@ -118,7 +118,7 @@ from cruxible_client.contracts.policies import (
 )
 from cruxible_client.contracts.principals import PrincipalRegistrySnapshot
 from cruxible_client.contracts.projection import AcceptedCoordinate
-from cruxible_client.contracts.providers import ProviderV1, provider_digest
+from cruxible_client.contracts.providers import ProviderAny, provider_digest
 from cruxible_client.contracts.semantic import SemanticAddress, SourceMapping
 from cruxible_client.contracts.shapes import (
     ContractResolver,
@@ -2476,7 +2476,7 @@ class _ProviderHeadDigests(Mapping[str, str]):
     resolved population.
     """
 
-    def __init__(self, providers: Mapping[str, ProviderV1]) -> None:
+    def __init__(self, providers: Mapping[str, ProviderAny]) -> None:
         self._providers = providers
 
     def __getitem__(self, key: str) -> str:
@@ -2503,7 +2503,7 @@ def evaluate_claim_law(
     instance_id: str | None = None,
     accepted_coordinate: AcceptedCoordinate | None = None,
     accepted_referent_coordinates: frozenset[AcceptedCoordinate] | None = None,
-    providers: Mapping[str, ProviderV1] | None = None,
+    providers: Mapping[str, ProviderAny] | None = None,
     producer_artifact_digests: Mapping[str, str] | None = None,
     producer_receipt_resolver: ProducerReceiptResolverProtocol | None = None,
     ledger_resolver: LedgerMaterialResolverProtocol | None = None,
@@ -3002,7 +3002,7 @@ def evaluate_claim_law(
     # this evaluation resolved (e.g. SelectedRows); ``or {}`` would call its
     # __bool__/__len__, enumerating the whole population just to test for
     # None. An explicit identity check never does.
-    resolved_providers: Mapping[str, ProviderV1] = {} if providers is None else providers
+    resolved_providers: Mapping[str, ProviderAny] = {} if providers is None else providers
     verified_attestations: list[VerifiedClaimAttestationV1] = []
     if claim.backing.attestation_digests:
         if instance_id is None or accepted_coordinate is None:

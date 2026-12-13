@@ -274,13 +274,13 @@ def test_new_artifacts_take_the_named_format_and_recorded_old_bytes_still_replay
 def test_new_provider_identity_admits_v3_refuses_v2_and_replays_v1(tmp_path):
     from types import SimpleNamespace
 
+    from cruxible_client.contracts._legacy.providers import ProviderV1
     from cruxible_client.contracts.artifacts import ArtifactLifecycle
     from cruxible_client.contracts.captures import render_capture_contract
     from cruxible_client.contracts.errors import FormatError
     from cruxible_client.contracts.laws import ACCEPTANCE_LAWS, NAMED_PROVIDER_IDENTITY_LAW
     from cruxible_client.contracts.providers import (
         NamedProviderIdentity,
-        ProviderV1,
         provider_digest,
         render_provider,
     )
@@ -363,7 +363,8 @@ def test_new_provider_identity_admits_v3_refuses_v2_and_replays_v1(tmp_path):
         evaluated.candidate.law_evidence[0].law_identifier
         == NAMED_PROVIDER_IDENTITY_LAW.coordinate.identifier
     )
-    assert isinstance(signer, ProviderV1)
+    assert isinstance(signer, NamedProviderIdentity)
+    assert not isinstance(signer, ProviderV1)
 
 
 @pytest.mark.parametrize(

@@ -105,7 +105,7 @@ from cruxible_client.contracts.provider_installation import (
 )
 from cruxible_client.contracts.providers import (
     ProviderAny,
-    ProviderV2,
+    is_runtime_provider,
     parse_provider,
     parse_provider_build_name,
     provider_digest,
@@ -737,7 +737,7 @@ def _build_difference(
 ) -> str | None:
     """How the Provider held here differs from the bundled build, or None."""
 
-    if not isinstance(provider, ProviderV2):
+    if not is_runtime_provider(provider):
         return "no package Provider is held at that digest"
     runtime = provider.runtime_artifact
     if runtime.distribution.sha256 != package.provider.wheel.sha256:
@@ -2303,7 +2303,7 @@ def _provider_here(
     digest = provider_digest(held).tagged
     if held.lifecycle.state != "live":
         return "retired", digest, None
-    if not isinstance(held, ProviderV2):
+    if not is_runtime_provider(held):
         return "differs", digest, None
     same = inspected is None or _build_difference(held, inspected) is None
     return ("installed" if same else "differs"), digest, held.runtime_artifact.distribution.version

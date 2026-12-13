@@ -30,7 +30,7 @@ from cruxible_client.contracts.provider_execution import (
 )
 from cruxible_client.contracts.provider_operations import LineSecretRef
 from cruxible_client.contracts.provider_registration import DeclaredOperation
-from cruxible_client.contracts.providers import AcceptedProvider, Provider
+from cruxible_client.contracts.providers import AcceptedProvider, PackageRuntimeProvider
 from cruxible_core.providers.builtin_runtime import (
     BuiltinDispatchingInvoker,
     builtin_provider_binding,
@@ -1044,7 +1044,10 @@ class ProviderRuntimeOperator:
             ) from exc
 
     def register_deployment(
-        self, deployment: ProviderDeploymentConfigV1, *, provider: Provider | None = None
+        self,
+        deployment: ProviderDeploymentConfigV1,
+        *,
+        provider: PackageRuntimeProvider | None = None,
     ) -> None:
         """Publish prepared custody without replacing any older admitted deployment."""
         refuse_write_while_previewing("provider runtime configuration")

@@ -61,7 +61,7 @@ from cruxible_client.contracts.errors import (
     ProposalIntegrityError,
 )
 from cruxible_client.contracts.laws import CLAIM_LAW
-from cruxible_client.contracts.providers import ProviderV1, parse_provider
+from cruxible_client.contracts.providers import ProviderAny, parse_provider
 from cruxible_client.contracts.semantic import SemanticAddress
 from cruxible_client.contracts.source_references import (
     CasSourceReference,
@@ -246,14 +246,14 @@ class VerdictReads:
         )
 
 
-class _RecordingProviders(Mapping[str, ProviderV1]):
+class _RecordingProviders(Mapping[str, ProviderAny]):
     """Provider lookups attributed to the slot being resolved, absent ones included."""
 
-    def __init__(self, providers: Mapping[str, ProviderV1], reads: VerdictReads) -> None:
+    def __init__(self, providers: Mapping[str, ProviderAny], reads: VerdictReads) -> None:
         self._providers = providers
         self._reads = reads
 
-    def __getitem__(self, identity: str) -> ProviderV1:
+    def __getitem__(self, identity: str) -> ProviderAny:
         self._reads.providers.add(identity)
         return self._providers[identity]
 
@@ -276,7 +276,7 @@ class ClaimVerdictReadContext:
     instance: PlaybillInstance
     coordinate: AcceptedProjectionCoordinate
     _claims: dict[str, ClaimArtifact] = dataclass_field(default_factory=dict, init=False)
-    _providers: Mapping[str, ProviderV1] | None = dataclass_field(default=None, init=False)
+    _providers: Mapping[str, ProviderAny] | None = dataclass_field(default=None, init=False)
     _source_bytes: dict[str, bytes] = dataclass_field(default_factory=dict, init=False)
     _tree: Mapping[str, bytes] = dataclass_field(init=False)
     _history: "ClaimReadHistoryIndex | None" = dataclass_field(default=None, init=False)
@@ -417,7 +417,7 @@ class ClaimVerdictReadContext:
         assert self._attestations is not None
         return tuple(self._attestations.get(key, ()))
 
-    def providers(self) -> Mapping[str, ProviderV1]:
+    def providers(self) -> Mapping[str, ProviderAny]:
         if self._providers is None:
             object.__setattr__(
                 self,
@@ -558,7 +558,7 @@ class ClaimVerdictReadContext:
         return values
 
 
-class _AcceptedClaimProviders(Mapping[str, ProviderV1]):
+class _AcceptedClaimProviders(Mapping[str, ProviderAny]):
     """One request's provider closure, selected from its immutable accepted coordinate."""
 
     def __init__(
@@ -566,9 +566,9 @@ class _AcceptedClaimProviders(Mapping[str, ProviderV1]):
     ) -> None:
         self._instance = instance
         self._coordinate = coordinate
-        self._selected: dict[str, ProviderV1] = {}
+        self._selected: dict[str, ProviderAny] = {}
 
-    def __getitem__(self, identity: str) -> ProviderV1:
+    def __getitem__(self, identity: str) -> ProviderAny:
         if identity not in self._selected:
             if not identity.startswith("Provider:"):
                 raise KeyError(identity)
@@ -593,13 +593,13 @@ class _AcceptedClaimProviders(Mapping[str, ProviderV1]):
 
 def accepted_claim_providers(
     instance: ClaimReadSourceProtocol, *, coordinate: AcceptedProjectionCoordinate
-) -> Mapping[str, ProviderV1]:
+) -> Mapping[str, ProviderAny]:
     if isinstance(instance, PlaybillInstance):
         return _AcceptedClaimProviders(instance, coordinate)
     # Cold accepted replay has no published projection yet. Its source tree is
     # the explicit reconstruction oracle, never the live service read path.
     tree = instance.tree_at(coordinate.git_oid)
-    result: dict[str, ProviderV1] = {}
+    result: dict[str, ProviderAny] = {}
     for path in sorted(tree, key=lambda item: item.encode("utf-8")):
         if not path.startswith("providers/"):
             continue
