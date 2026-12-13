@@ -14,7 +14,6 @@
     "cruxible_set",
     "cruxible_retire",
     "cruxible_write",
-    "cruxible_authoring_submit_file",
     "cruxible_proposal_list",
     "cruxible_proposal_review",
     "cruxible_proposal_approve",

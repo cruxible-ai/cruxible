@@ -20,7 +20,6 @@ from cruxible_core.cli.payloads import PayloadFile
 
 #: File arguments that are real artifacts, not one-off payloads.
 ARTIFACT_FILES: dict[tuple[tuple[str, ...], str], str] = {
-    (("authoring", "bind"), "source_path"): "cited workspace file",
     (("block", "sync"), "paths"): "block pages",
     (("source", "apply"), "file"): "declarative sources file",
     (("source", "export"), "file"): "output sources file written by the command",

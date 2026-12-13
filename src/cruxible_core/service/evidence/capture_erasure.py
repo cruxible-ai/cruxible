@@ -112,7 +112,7 @@ def _refuse(
 _PROHIBITED_REPAIR = (
     "A contract's erasure policy is fixed for its identity, so this body stays. For sources "
     "that may capture secrets, propose a contract under a new name whose input sets "
-    "erasable: true (capture-contract propose), and capture under it"
+    "erasable: true (`cruxible write`), and capture under it"
 )
 
 

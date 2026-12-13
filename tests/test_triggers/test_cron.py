@@ -118,16 +118,12 @@ def test_the_trigger_example_says_cron_is_utc_and_how_to_convert(
 ) -> None:
     import json
 
-    from click.testing import CliRunner
-
     from cruxible_client.authoring.examples import (
         authoring_example_note,
         trigger_example,
     )
     from cruxible_client.contracts.cron import CRON_UTC_HINT
     from cruxible_client.contracts.triggers import CronSchedule
-    from cruxible_core.cli.main import cli
-    from cruxible_core.mcp.handlers import handle_playbill_authoring_example
 
     assert "UTC" in CRON_UTC_HINT and "14:00 UTC" in CRON_UTC_HINT
     assert trigger_example.__doc__ is not None and CRON_UTC_HINT.split(";")[0] in " ".join(
@@ -148,13 +144,6 @@ def test_the_trigger_example_says_cron_is_utc_and_how_to_convert(
     # The schema an agent reads says UTC on the expression itself.
     description = CronSchedule.model_json_schema()["properties"]["expression"]["description"]
     assert "evaluated in UTC" in description and CRON_UTC_HINT in description
-
-    printed = CliRunner().invoke(cli, ["authoring", "example", "trigger"])
-    assert printed.exit_code == 0, printed.output
-    # stdout stays one JSON document; the hint rides beside it.
-    assert json.loads(printed.stdout)["schedule"]["kind"] == "cron"
-    assert printed.stderr.strip() == f"# {note}"
-    assert handle_playbill_authoring_example("trigger").note == note
 
 
 def test_a_cron_line_tick_follows_its_last_fire_and_never_precedes_its_floor() -> None:

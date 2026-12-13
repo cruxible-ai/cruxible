@@ -274,17 +274,13 @@ def _author(world: Any, *, procedure: bool = True) -> None:
     ).proposal
     assert proposed.candidate is not None, proposed.evaluation.diagnostics
     world.approve(proposed.admission.proposal_id)
-    draft = world.pb.changes(rationale="Ship open increment Procedures.")
-    for selected in ("kit-call", None) if procedure else (None,):
-        draft.procedure(
-            definition=ProcedureInput(kind="procedure", spec=_graph(world, provider=selected))
-        )
-    intent = draft.prepare()
-    assert not intent.refused, intent.diagnostics
-    submitted = intent.submit(accept="never")
-    assert submitted._candidate_status is not None
-    assert submitted._candidate_status.proposal_id is not None
-    world.approve(submitted._candidate_status.proposal_id)
+    with world.pb.tx(because="Ship open increment Procedures.", accept="never") as tx:
+        for selected in ("kit-call", None) if procedure else (None,):
+            tx.add_definitions(
+                ProcedureInput(kind="procedure", spec=_graph(world, provider=selected))
+            )
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    world.approve(tx.receipt.proposal_id)
     world.pb.refresh()
     if procedure:
         stored = parse_procedure(
@@ -342,19 +338,20 @@ def _run(world: Any, name: str, n: int) -> Any:
     path = next(p for p in tree if p.startswith("providers/kit-call/"))
     build = parse_provider(tree[path], path=path)
     line_name = name + "-run"
-    intent = (
-        world.pb.changes(rationale="Bind the installed kit operation.")
-        .line(
-            name=line_name,
-            procedure=name,
-            bindings={"increment": build.identity.name},
-            parameters={"n": n},
+    from cruxible_client.contracts.authoring.inputs import LineInput
+
+    with world.pb.tx(because="Bind the installed kit operation.", accept="never") as tx:
+        tx.add_definitions(
+            LineInput(
+                kind="line",
+                name=line_name,
+                procedure_name=name,
+                bindings={"increment": build.identity.name},
+                parameters={"n": n},
+            )
         )
-        .prepare()
-    )
-    assert not intent.refused, intent.diagnostics
-    submitted = intent.submit(accept="never")
-    world.approve(submitted._candidate_status.proposal_id)
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    world.approve(tx.receipt.proposal_id)
     world.pb.refresh()
     line_path = "lines/" + line_name + ".json"
     line = parse_line_spec(_tree(world)[line_path], path=line_path)
@@ -392,14 +389,10 @@ def test_fresh_consumer_installs_the_bundled_provider_with_no_contract_prerequis
                 hard_caps=procedure_limits(provider_calls=0),
             ),
         )
-        intent = (
-            publisher.pb.changes(rationale="A pure kit definition.")
-            .procedure(definition=pure)
-            .prepare()
-        )
-        assert not intent.refused, intent.diagnostics
-        submitted = intent.submit(accept="never")
-        publisher.approve(submitted._candidate_status.proposal_id)
+        with publisher.pb.tx(because="A pure kit definition.", accept="never") as tx:
+            tx.add_definitions(pure)
+        assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+        publisher.approve(tx.receipt.proposal_id)
         release = _build(publisher, project)
         # The inline boundaries ship as the Procedure's co-proposed Contracts;
         # the bundled provider's operation Contract does not: its build carries it.
@@ -573,18 +566,20 @@ def test_a_kit_bundles_its_provider_installs_it_first_and_its_blueprint_takes_an
         # A second provider of the same interface fills the Blueprint's slot.
         other = _package(tmp_path / "local", provider_checkout, name="other-call")
         _install(consumer, other)
-        draft = consumer.pb.changes(rationale="Increment with the other provider.")
-        draft.line(
-            name="acme.increment-other",
-            procedure=BLUEPRINT,
-            bindings={"increment": "other-call"},
-            parameters={"n": 5},
-        )
-        intent = draft.prepare()
-        assert not intent.refused, intent.diagnostics
-        submitted = intent.submit(accept="never")
-        assert submitted._candidate_status is not None
-        consumer.approve(submitted._candidate_status.proposal_id)
+        from cruxible_client.contracts.authoring.inputs import LineInput
+
+        with consumer.pb.tx(because="Increment with the other provider.", accept="never") as tx:
+            tx.add_definitions(
+                LineInput(
+                    kind="line",
+                    name="acme.increment-other",
+                    procedure_name=BLUEPRINT,
+                    bindings={"increment": "other-call"},
+                    parameters={"n": 5},
+                )
+            )
+        assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+        consumer.approve(tx.receipt.proposal_id)
         consumer.pb.refresh()
         other_run = consumer.pb.line("acme.increment-other").run()
         assert other_run.status == "succeeded", other_run
@@ -598,22 +593,22 @@ def _run_exact_build(
     world: Any, procedure: str, build: PackageRuntimeProvider, *, name: str, n: int
 ) -> Any:
     """Accept an exact Line over the released open Procedure and invoke the real child."""
+    from cruxible_client.contracts.authoring.inputs import LineInput
     from cruxible_client.contracts.procedures.line_specs import parse_line_spec
     from tests.test_server.test_provider_installation import _run_line
 
-    intent = (
-        world.pb.changes(rationale="Select this exact coexisting build.")
-        .line(
-            name=name,
-            procedure=procedure,
-            bindings={"increment": build.identity.name},
-            parameters={"n": n},
+    with world.pb.tx(because="Select this exact coexisting build.", accept="never") as tx:
+        tx.add_definitions(
+            LineInput(
+                kind="line",
+                name=name,
+                procedure_name=procedure,
+                bindings={"increment": build.identity.name},
+                parameters={"n": n},
+            )
         )
-        .prepare()
-    )
-    assert not intent.refused, intent.diagnostics
-    submitted = intent.submit(accept="never")
-    world.approve(submitted._candidate_status.proposal_id)
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    world.approve(tx.receipt.proposal_id)
     world.pb.refresh()
     path = f"lines/{name}.json"
     line = parse_line_spec(_tree(world)[path], path=path)

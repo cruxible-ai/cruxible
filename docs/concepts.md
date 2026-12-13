@@ -517,42 +517,42 @@ person, an agent or a Line, is checked against the vocabulary and the current
 state before it can be accepted. A bad change is refused with a reason and a
 repair, and leaves nothing half done. Every change is a **change set**: one or
 more changes, proposed against the generation they were made on, and accepted
-or refused as a whole. Two lanes lead to a change set, over the same engine.
+or refused as a whole. All values and definitions travel through one unified
+write surface (`POST /write`, CLI `cruxible write`, SDK `cx.tx(...)`).
 
 **Values** change with `set` (replace one field's value), `add` (one more
 value in a many-valued field), `retire` (end one Claim, by its ID or by
-naming its value) and `write` (several of these, plus any document sections,
-as one atomic change with one reason). In the SDK, use `with cx.tx(because=...) as tx:`
-with plain typed `Subject` models (`tx.schema`, `tx.put`, `tx.update`, `tx.retire`,
-`tx.note`, `cite(...)`, and `cx.section(...)`), or the lower-level `cx.set(...)`,
-`cx.retire(...)`, and `cx.changes(because=...)`. A value change is accepted in
+naming its value) and `write` (several of these, plus any document sections and
+definitions, as one atomic change with one reason). In the SDK, use
+`with cx.tx(because=...) as tx:` with plain typed `Subject` models
+(`tx.schema`, `tx.put`, `tx.update`, `tx.retire`, `tx.note`, `tx.stage`,
+`cite(...)`, and `cx.section(...)`), or the single-change helpers `cx.set(...)`,
+`cx.add(...)`, and `cx.retire(...)`. A change is accepted in
 the same call when the approval
 policy and the caller's tier allow it, and otherwise stops at a proposal that
 names who may approve it. `--no-accept` stops it at a proposal anyway;
 `--dry-run` runs every check and writes nothing; `--expect` and
 `--expect-absent` make it compare-and-set on the current value.
 
-**Definitions** go through `authoring`: Subjects, named queries, Procedures,
-Blueprints, Lines, Triggers, mandates, acquisition policies and the approval
-policy, alone or as members of one change set. `cruxible authoring submit
-PAYLOAD` checks and lands a payload in one call when no approval is required
-and the caller may activate; otherwise the typed outcome names the proposal,
-the reason it stopped and the next step. `--no-accept` keeps the proposal;
-`--dry-run` returns every refusal without saving anything. For staged work on
-a large definition, `authoring compile` keeps a durable intent that `compile
---intent-id`, `preflight` and `submit --intent-id` revise and advance. In the
-SDK, `cx.changes(rationale=...)` collects definitions and Claims into one
-change set that `.submit()` sends. `cruxible authoring example NAME` prints a
-template for each input.
+**Definitions** submit through the same `cruxible write` and `cx.tx(...)`
+surface: SubjectKinds, Subjects, ClaimTypes, Contracts, Capabilities,
+CaptureContracts, named queries, Procedures, Lines, Triggers, mandates,
+Runbooks, Sources, and policies, alone or together in one atomic change set.
+`cruxible write PAYLOAD` checks and lands a payload in one call when no
+approval is required and the caller may activate; otherwise the typed outcome
+names the proposal, the reason it stopped and the next step. `--no-accept`
+keeps the proposal; `--dry-run` returns every refusal without saving anything.
+`cruxible write --schema` prints the full JSON schema for every accepted
+definition and change member.
 
-**Vocabulary** keeps its own group, `cruxible claim-type`: `propose` defines
-or revises a ClaimType (landing at once when the policy allows, like any
-change), `migrate` succeeds one and decides, in the same change
+**Vocabulary** also has `cruxible vocabulary` (export, plan, apply over
+`.cruxible/vocabulary.yaml`) and `cruxible claim-type` (`migrate` and
+`retire`): `migrate` succeeds a ClaimType and decides, in the same change
 set, what happens to every Claim that depends on it (carry it to the new
-version, retire it, or say it again under the new vocabulary), and `upgrade`
-moves older ClaimTypes to the current format. Changing vocabulary disposes
-dependent Claims, so it is never a side effect of another write ([Evolving
-your vocabulary](evolving-your-vocabulary.md) walks through one). With floor
+version, retire it, or say it again under the new vocabulary). Changing
+vocabulary disposes dependent Claims, so it is never a side effect of another
+write ([Evolving your vocabulary](evolving-your-vocabulary.md) walks through
+one). With floor
 delivery on, the daemon rewrites the workspace's typed stub
 (`.cruxible/schema.py`) when an activation changes vocabulary; with it off,
 rerun `cruxible stub`.

@@ -15,8 +15,6 @@ from typing import Any
 import pytest
 
 from cruxible_client.contracts.write import (
-    RetireRequest,
-    SetRequest,
     WriteRequest,
 )
 from cruxible_core.errors import PrincipalRefusedError
@@ -135,11 +133,9 @@ def test_an_active_principal_still_writes_and_previews(instance: PlaybillInstanc
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
-@pytest.mark.parametrize("verb", ["set", "retire", "write"])
 def test_the_runtime_refuses_an_unbound_credential_with_the_mint_repair(
     instance: PlaybillInstance,
     monkeypatch: pytest.MonkeyPatch,
-    verb: str,
     dry_run: bool,
 ) -> None:
     """Through the runtime facade: an unbound credential is refused, dry run or not."""
@@ -177,30 +173,7 @@ def test_the_runtime_refuses_an_unbound_credential_with_the_mint_repair(
     )
     instance_id = instance.descriptor.instance_id
     with pytest.raises(PrincipalRefusedError) as refused:
-        if verb == "set":
-            playbill_api.playbill_set(
-                instance_id,
-                request=SetRequest.model_validate(
-                    {
-                        "because": "b",
-                        **{k: v for k, v in _SET.items() if k != "op"},
-                        "dry_run": dry_run,
-                    }
-                ),
-            )
-        elif verb == "retire":
-            playbill_api.playbill_retire(
-                instance_id,
-                request=RetireRequest.model_validate(
-                    {
-                        "because": "b",
-                        "target": {"subject": WI1, "field": "status"},
-                        "dry_run": dry_run,
-                    }
-                ),
-            )
-        else:
-            playbill_api.playbill_write(instance_id, request=_request(_SET, dry_run=dry_run))
+        playbill_api.playbill_write(instance_id, request=_request(_SET, dry_run=dry_run))
     assert refused.value.error_code == "cruxible.identity.credential_unbound"
     assert refused.value.repair is not None
     assert refused.value.repair.operation == "credential.mint"  # type: ignore[union-attr]

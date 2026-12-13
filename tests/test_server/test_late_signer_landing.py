@@ -109,17 +109,20 @@ def test_a_late_reviewer_lands_and_approves_a_change_set_and_a_document(
     dependency-closure migration"). It recompiles at the head from its retained
     input, as its author's readmit does; a Document lands by its bytes."""
 
+    from cruxible_client.contracts.write import WriteRequest
+
     http, instance_id, reviewer_key = independent
     transport = _transport(http)
-    compiled = transport.compile_authoring_input(
-        instance_id, input=authoring_example("subject-kind").model_dump(mode="json")
+    submitted = transport.write(
+        instance_id,
+        request=WriteRequest(
+            because="Propose subject kind for late signer landing test.",
+            definitions=authoring_example("subject-kind").members,  # type: ignore[union-attr]
+            accept="never",
+        ),
     )
-    assert compiled.verdict == "passed", compiled.frontier
-    submitted = transport.submit_authoring_intent(
-        instance_id, str(compiled.certificate.intent_id), accept="never"
-    )
-    change_set = submitted.status.proposal_id
-    assert change_set is not None
+    assert submitted.proposal is not None, submitted
+    change_set = submitted.proposal.proposal_id
     instance = get_playbill_manager().get(instance_id)
     body = service_store_playbill_body(instance, content=b"# Late review\n").digest
     document = service_propose_playbill_document(

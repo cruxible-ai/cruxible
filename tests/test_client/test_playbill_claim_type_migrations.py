@@ -146,36 +146,8 @@ def test_client_parses_v3_attributed_retirement_result_and_warning() -> None:
     assert result.warnings == [warning]
 
 
-def test_client_preserves_named_builtin_proposal_lint() -> None:
-    warning = {
-        "code": "cruxible.claim_type.evidence_policy_admits_no_accepted_contract",
-        "field_path": "$.evidence_admission_policy.rules",
-        "source_id": None,
-        "contract_identity": "CaptureContract:available",
-        "contract_digest": "sha256:" + "7" * 64,
-        "replacement_rule_fragment": {"capture_contract_digests": ["sha256:" + "7" * 64]},
-    }
-
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "proposal": _result()["proposal"],
-                "lint": {"tag": "playbill-claim-type-proposal-lint-v1", "warnings": [warning]},
-            },
-        )
-
+def test_client_retired_claim_type_propose_methods_are_gone() -> None:
     client = CruxibleClient(base_url="http://cruxible")
-    client._client = httpx.Client(  # type: ignore[attr-defined]
-        base_url="http://cruxible", transport=httpx.MockTransport(handler)
-    )
-
     assert not hasattr(client, "propose_claim_type")
-    result = client.propose_builtin_claim_type(
-        "inst",
-        builtin="semantic.alias",
-        proposal_name="warn",
-    )
-
-    assert result.lint is not None
-    assert [item.model_dump(mode="json") for item in result.lint.warnings] == [warning]
+    assert not hasattr(client, "propose_claim_type_input")
+    assert not hasattr(client, "propose_builtin_claim_type")

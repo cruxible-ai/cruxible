@@ -11,8 +11,6 @@ from click.testing import CliRunner
 
 from cruxible_client.contracts.write import (
     FileEvidence,
-    RetireRequest,
-    SetRequest,
     WriteOutcome,
     WriteRequest,
     as_write_request,
@@ -51,12 +49,6 @@ class _ServiceClient:
         return service_playbill_write(
             self.instance, request=as_write_request(request), caller=caller()
         )
-
-    def set(self, instance_id: str, *, request: SetRequest) -> WriteOutcome:
-        return self._answer(instance_id, request)
-
-    def retire(self, instance_id: str, *, request: RetireRequest) -> WriteOutcome:
-        return self._answer(instance_id, request)
 
     def write(self, instance_id: str, *, request: WriteRequest) -> WriteOutcome:
         return self._answer(instance_id, request)
@@ -145,119 +137,6 @@ class _ServiceClient:
             unregistered_cited_ids=unregistered_cited_ids,
         )
 
-    def compile_authoring(
-        self,
-        instance_id: str,
-        *,
-        payload: dict[str, Any],
-        intent_id: str | None = None,
-        reference_expectations: list[dict[str, Any]] | None = None,
-        program_stamp: dict[str, Any] | None = None,
-    ) -> Any:
-        from pydantic import TypeAdapter
-
-        from cruxible_client.contracts.authoring.models import (
-            AuthoringPayload,
-            AuthoringProgramStamp,
-            AuthoringReferenceExpectation,
-        )
-        from cruxible_client.contracts.candidates import canonical_candidate_timestamp
-        from cruxible_client.contracts.temporal import utc_now
-        from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
-        from cruxible_core.runtime.playbill_api import _authoring_preflight_result
-
-        assert instance_id == "inst_write"
-        coordinator = AuthoringIntentCoordinator.for_instance(self.instance)
-        parsed = TypeAdapter(AuthoringPayload).validate_python(payload)
-        expectations = (
-            tuple(
-                AuthoringReferenceExpectation.model_validate(item)
-                for item in reference_expectations
-            )
-            if reference_expectations is not None
-            else None
-        )
-        stamp = (
-            AuthoringProgramStamp.model_validate(program_stamp)
-            if program_stamp is not None
-            else None
-        )
-        actor = caller().actor
-        result = coordinator.compile(
-            actor=actor,
-            payload=parsed,
-            canonical_timestamp=canonical_candidate_timestamp(utc_now()),
-            intent_id=intent_id,
-            reference_expectations=expectations,
-            program_stamp=stamp,
-        )
-        return _authoring_preflight_result(coordinator, actor=actor, result=result)
-
-    def submit_authoring(
-        self,
-        instance_id: str,
-        *,
-        payload: dict[str, Any] | None = None,
-        intent_id: str | None = None,
-        reference_expectations: list[dict[str, Any]] | None = None,
-        program_stamp: dict[str, Any] | None = None,
-        accept: Any = "if_allowed",
-    ) -> Any:
-        from pydantic import TypeAdapter
-
-        from cruxible_client.contracts.authoring.models import (
-            AuthoringPayload,
-            AuthoringProgramStamp,
-            AuthoringReferenceExpectation,
-        )
-        from cruxible_client.contracts.candidates import canonical_candidate_timestamp
-        from cruxible_client.contracts.temporal import utc_now
-        from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
-        from cruxible_core.runtime.playbill_api import _authoring_preflight_result
-        from cruxible_core.service.authoring.landing import service_land_authoring_submit
-
-        assert instance_id == "inst_write"
-        assert payload is not None
-        coordinator = AuthoringIntentCoordinator.for_instance(self.instance)
-        parsed = TypeAdapter(AuthoringPayload).validate_python(payload)
-        expectations = (
-            tuple(
-                AuthoringReferenceExpectation.model_validate(item)
-                for item in reference_expectations
-            )
-            if reference_expectations is not None
-            else None
-        )
-        stamp = (
-            AuthoringProgramStamp.model_validate(program_stamp)
-            if program_stamp is not None
-            else None
-        )
-        actor = caller().actor
-        result = coordinator.compile_and_submit(
-            actor=actor,
-            payload=parsed,
-            canonical_timestamp=canonical_candidate_timestamp(utc_now()),
-            intent_id=intent_id,
-            reference_expectations=expectations,
-            program_stamp=stamp,
-        )
-        submitted = service_land_authoring_submit(
-            coordinator,
-            actor=actor,
-            submitted=result,
-            accept=accept,
-            may_activate=True,
-        )
-        preflight = result.intent.last_preflight
-        if preflight is None:
-            return submitted
-        return submitted.model_copy(
-            update={
-                "preflight": _authoring_preflight_result(coordinator, actor=actor, result=preflight)
-            }
-        )
-
 
 @pytest.fixture
 def served(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _ServiceClient:
@@ -310,7 +189,7 @@ def test_set_prints_before_and_after_then_revises_on_the_next_set(served: _Servi
     assert "verdict supported" in first.output
     assert "next: cruxible get project.work_item/wi-1" in first.output
     request = served.requests[0]
-    assert isinstance(request, SetRequest)
+    assert isinstance(request, WriteRequest)
     assert request.surface == "cli" and request.accept == "if_allowed"
 
     second = _run("set", WI1, "status", "done", "--because", "Shipped.", "--json")
@@ -381,7 +260,7 @@ def test_dry_run_no_accept_and_at_reach_the_request(served: _ServiceClient) -> N
 def test_expect_compares_the_value_on_set_and_retire(served: _ServiceClient) -> None:
     first = _run("set", WI1, "status", "ready", "--because", "x", "--expect-absent")
     assert first.exit_code == 0, first.output
-    assert served.requests[-1].expect == ()
+    assert served.requests[-1].changes[0].expect == ()
     taken = _run("set", WI1, "status", "done", "--because", "x", "--expect-absent")
     assert taken.exit_code == 1
     assert "holds 'ready', not [] as expected" in taken.output
@@ -393,14 +272,14 @@ def test_expect_compares_the_value_on_set_and_retire(served: _ServiceClient) -> 
     assert stale.exit_code == 1
     assert "cruxible.write.slot_changed (change 0)" in stale.output
     assert "holds 'ready', not 'blocked' as expected" in stale.output
-    assert served.requests[-1].expect == "blocked"
+    assert served.requests[-1].changes[0].expect == "blocked"
     done = _run("set", WI1, "status", "done", "--because", "x", "--expect", "ready")
     assert done.exit_code == 0, done.output
     assert "set project.work_item/wi-1 status: ready -> done" in done.output
 
     many = _run("retire", WI1, "status", "--because", "x", "--expect", "done", "--expect", "ready")
     assert many.exit_code == 1 and "holds 'done'" in many.output
-    assert served.requests[-1].expect == ("done", "ready")
+    assert served.requests[-1].changes[0].expect == ("done", "ready")
     ended = _run("retire", WI1, "status", "--because", "x", "--expect", "done")
     assert ended.exit_code == 0, ended.output
 
@@ -469,7 +348,7 @@ def test_retire_takes_a_claim_id_or_a_subject_and_field(served: _ServiceClient) 
     by_slot = _run("retire", WI1, "title", "--because", "Gone.", "--reason", "was-wrong")
     assert by_slot.exit_code == 0, by_slot.output
     request = served.requests[-1]
-    assert isinstance(request, RetireRequest) and request.reason == "was-wrong"
+    assert isinstance(request, WriteRequest) and request.changes[0].reason == "was-wrong"
     # Text names the Claim by its 12-hex handle; --full-ids prints it whole.
     assert title["changes"][0]["claim"][:16] in by_slot.output
     assert title["changes"][0]["claim"] not in by_slot.output
@@ -482,8 +361,8 @@ def test_retire_names_one_value_of_a_many_valued_field(served: _ServiceClient) -
     assert by_value.exit_code == 0, by_value.output
     assert "retire project.work_item/wi-1 governs: project.work_item/wi-2" in by_value.output
     request = served.requests[-1]
-    assert isinstance(request, RetireRequest)
-    assert request.target.value == f"{KIND}/wi-2"  # type: ignore[union-attr]
+    assert isinstance(request, WriteRequest)
+    assert request.changes[0].target.value == f"{KIND}/wi-2"  # type: ignore[union-attr]
     missing = _run("retire", WI1, "governs", f"{KIND}/wi-2", "--because", "Again.")
     assert missing.exit_code == 1 and "cruxible.write.value_not_present" in missing.output
 
@@ -494,7 +373,14 @@ def test_write_applies_a_file_of_changes_and_prints_its_schema(
     schema = _run("write", "--schema")
     assert schema.exit_code == 0, schema.output
     printed = json.loads(schema.stdout)
-    assert set(printed["properties"]) == {"because", "subject", "changes", "docs", "sources"}
+    assert set(printed["properties"]) == {
+        "because",
+        "subject",
+        "definitions",
+        "changes",
+        "docs",
+        "sources",
+    }
 
     changes = tmp_path / "changes.yaml"
     changes.write_text(
@@ -825,7 +711,7 @@ def test_a_subject_named_by_key_text_reaches_core_as_written(served: _ServiceCli
     result = _run("set", f"{KIND}/WI-1", "status", "ready", "--because", "Checked.")
 
     assert result.exit_code == 0, result.output
-    assert served.requests[0].subject == f"{KIND}/WI-1"
+    assert served.requests[0].changes[0].subject == f"{KIND}/WI-1"
     assert "set project.work_item/wi-1 status: ready" in result.output
     assert "+ subject" not in result.output
 
@@ -1027,7 +913,8 @@ def test_none_reaches_core_as_a_none_value(served: _ServiceClient) -> None:
     assert refused.exit_code == 1, refused.output
     assert "cruxible.write.inverse_undeclared" in refused.output
     request = served.requests[-1]
-    assert isinstance(request, SetRequest) and request.value.model_dump() == {"none": None}
+    assert isinstance(request, WriteRequest)
+    assert request.changes[0].value.model_dump() == {"none": None}
     added = _run("add", WI1, "governs", f"{KIND}/wi-2", "--none", "--because", "Not it.")
     assert "cruxible.write.inverse_undeclared" in added.output
     (change,) = served.requests[-1].changes

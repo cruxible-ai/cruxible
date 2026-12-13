@@ -9,7 +9,15 @@ from cruxible_client.authoring.files import add_catalog_entry
 from cruxible_client.authoring.page_writes import PageWriteError
 from cruxible_client.authoring.sdk_types import Duration
 from cruxible_client.contracts.errors import WriteRefusalError
-from cruxible_client.contracts.write import SectionEvidence
+from cruxible_client.contracts.write import (
+    AppendSection,
+    CreateChange,
+    CreatedSubject,
+    ReplaceSection,
+    SectionEvidence,
+    SetChange,
+    WriteRequest,
+)
 from cruxible_core.runtime.playbill_manager import get_playbill_manager
 from tests.core_support._write_support import KIND, cited_captures
 from tests.test_server.test_playbill_sdk_write import _sdk
@@ -25,17 +33,39 @@ def _context(playbill_http, tmp_path):
     return cx, get_playbill_manager().get(instance_id), tmp_path / "sdk-workspace"
 
 
-def _batch(cx, *, field="status", value="ready"):
-    return (
-        cx.changes(because="Recorded the rationale")
-        .append_section("notes.md", "# Decision\nThe checks passed.\n\n")
-        .set(
-            f"{KIND}/wi-1",
-            field,
-            value,
-            evidence=SectionEvidence(file="notes.md", section=("Decision",)),
+class _DocBatch:
+    def __init__(self, cx, *, field="status", value="ready"):
+        self._cx = cx
+        self._field = field
+        self._value = value
+
+    def write(self, **kwargs):
+        return self._cx._write(  # noqa: SLF001
+            WriteRequest(
+                because="Recorded the rationale",
+                docs=(
+                    AppendSection(
+                        file="notes.md",
+                        text="# Decision\nThe checks passed.\n\n",
+                    ),
+                ),
+                changes=(
+                    SetChange(
+                        subject=f"{KIND}/wi-1",
+                        field=self._field,
+                        value=self._value,
+                        evidence=SectionEvidence(file="notes.md", section=("Decision",)),
+                    ),
+                ),
+                surface="sdk",
+                full_coordinate=True,
+                **kwargs,
+            )
         )
-    )
+
+
+def _batch(cx, *, field="status", value="ready"):
+    return _DocBatch(cx, field=field, value=value)
 
 
 def test_sdk_create_catalog_citation_retry_and_hand_edit_drift(playbill_http, tmp_path):
@@ -63,13 +93,24 @@ def test_sdk_create_catalog_citation_retry_and_hand_edit_drift(playbill_http, tm
 def test_replace_cas_dry_run_docs_only_and_document_followup(playbill_http, tmp_path):
     cx, _, workspace = _context(playbill_http, tmp_path)
     before = cx.coordinate
-    preview = (
-        cx.changes(because="Prose only")
-        .append_section("notes.md", "# Decision\nold")
-        .write(dry_run=True)
+    preview = cx._write(  # noqa: SLF001
+        WriteRequest(
+            because="Prose only",
+            docs=(AppendSection(file="notes.md", text="# Decision\nold"),),
+            dry_run=True,
+            surface="sdk",
+            full_coordinate=True,
+        )
     )
     assert preview.status == "would_accept" and not (workspace / "notes.md").exists()
-    created = cx.changes(because="Prose only").append_section("notes.md", "# Decision\nold").write()
+    created = cx._write(  # noqa: SLF001
+        WriteRequest(
+            because="Prose only",
+            docs=(AppendSection(file="notes.md", text="# Decision\nold"),),
+            surface="sdk",
+            full_coordinate=True,
+        )
+    )
     assert not created.changes and cx.coordinate != before
     assert not (workspace / ".cruxible/files.yaml").exists()
     assert [item.source.source_id for item in cx.sources.list().items] == ["doc-notes.md"]
@@ -79,10 +120,20 @@ def test_replace_cas_dry_run_docs_only_and_document_followup(playbill_http, tmp_
     assert created.hint == DOCS_ONLY_HINT
     assert preview.hint == DOCS_ONLY_HINT
     digest = created.docs[0].after_digest
-    replaced = (
-        cx.changes(because="Revise prose")
-        .replace_section("notes.md", ("Decision",), "# Decision\nnew", expect=digest)
-        .write()
+    replaced = cx._write(  # noqa: SLF001
+        WriteRequest(
+            because="Revise prose",
+            docs=(
+                ReplaceSection(
+                    file="notes.md",
+                    section=("Decision",),
+                    text="# Decision\nnew",
+                    expect=digest,
+                ),
+            ),
+            surface="sdk",
+            full_coordinate=True,
+        )
     )
     # Already registered in the ledger: prose-only replacement needs no new generation.
     assert replaced.proposal is None and cx.coordinate == after_register
@@ -104,9 +155,21 @@ def test_replace_cas_dry_run_docs_only_and_document_followup(playbill_http, tmp_
     assert base64.b64decode(retained.content_base64) == b"# Decision\nold\n\n"
 
     with pytest.raises(WriteRefusalError) as caught:
-        cx.changes(because="Stale").replace_section(
-            "notes.md", ("Decision",), "# Decision\nthird", expect=digest
-        ).write()
+        cx._write(  # noqa: SLF001
+            WriteRequest(
+                because="Stale",
+                docs=(
+                    ReplaceSection(
+                        file="notes.md",
+                        section=("Decision",),
+                        text="# Decision\nthird",
+                        expect=digest,
+                    ),
+                ),
+                surface="sdk",
+                full_coordinate=True,
+            )
+        )
     assert caught.value.error_code == "cruxible.doc.section_changed" and caught.value.repair_line
     add_catalog_entry(
         workspace,
@@ -121,10 +184,19 @@ def test_replace_cas_dry_run_docs_only_and_document_followup(playbill_http, tmp_
             "governance_scope": ["project"],
         },
     )
-    documented = (
-        cx.changes(because="Document edit")
-        .replace_section("notes.md", ("Decision",), "# Decision\nfinal")
-        .write()
+    documented = cx._write(  # noqa: SLF001
+        WriteRequest(
+            because="Document edit",
+            docs=(
+                ReplaceSection(
+                    file="notes.md",
+                    section=("Decision",),
+                    text="# Decision\nfinal",
+                ),
+            ),
+            surface="sdk",
+            full_coordinate=True,
+        )
     )
     assert documented.docs[0].written and "files propose" in documented.docs[0].next
     assert "--file doc-notes.md" in documented.docs[0].next
@@ -138,15 +210,33 @@ def test_captured_only_and_projection_paths_refuse_without_writing(playbill_http
     assert caught.value.error_code == "cruxible.write.evidence_required"
     assert not (workspace / "notes.md").exists()
     with pytest.raises(WriteRefusalError, match="protected_path"):
-        cx.changes(because="Forbidden").append_section(".cruxible/floor/notes.md", "# A").write()
+        cx._write(  # noqa: SLF001
+            WriteRequest(
+                because="Forbidden",
+                docs=(AppendSection(file=".cruxible/floor/notes.md", text="# A"),),
+                surface="sdk",
+                full_coordinate=True,
+            )
+        )
     (workspace / "notes.md").write_text(
         "# Decision\n<!-- cruxible:block:summary:ref:aaaaaaaaaaaa -->\n"
         "## Protected\nbody\n<!-- /cruxible:block:summary -->\n"
     )
     with pytest.raises(WriteRefusalError, match="projection_edit"):
-        cx.changes(because="Forbidden").replace_section(
-            "notes.md", ("Decision", "Protected"), "## Protected\nnew"
-        ).write()
+        cx._write(  # noqa: SLF001
+            WriteRequest(
+                because="Forbidden",
+                docs=(
+                    ReplaceSection(
+                        file="notes.md",
+                        section=("Decision", "Protected"),
+                        text="## Protected\nnew",
+                    ),
+                ),
+                surface="sdk",
+                full_coordinate=True,
+            )
+        )
 
 
 def test_awaiting_approval_still_writes_file(playbill_http, tmp_path):
@@ -175,51 +265,23 @@ def test_retry_after_admission_before_file_write_keeps_the_same_claim(
     assert second.docs[0].written and (workspace / "notes.md").exists()
 
 
-@pytest.mark.parametrize("keyword", ["supported_by", "evidence"])
-def test_batch_section_handle_cites_its_operation(playbill_http, tmp_path, keyword):
-    cx, _, _ = _context(playbill_http, tmp_path)
-    batch = cx.changes(because="Recorded the rationale")
-    assert batch.append_section("notes.md", "# Decision\nReady", id="basis") is batch
-    batch.set(f"{KIND}/wi-1", "status", "ready", **{keyword: batch.section("basis")})
-    result = batch.write()
-    assert result.status == "accepted" and result.docs[0].written
-    assert result.changes[0].verdict == "supported"
-    assert (
-        batch.replace_section("notes.md", ("Decision",), "# Decision\nDone", id="revision") is batch
-    )
-
-
-def test_batch_refuses_two_evidence_arguments(playbill_http, tmp_path):
-    cx, _, _ = _context(playbill_http, tmp_path)
-    batch = cx.changes(because="Reason")
-    with pytest.raises(ValueError, match="choose evidence"):
-        batch.set(
-            f"{KIND}/wi-1",
-            "status",
-            "ready",
-            evidence=batch.section("a"),
-            supported_by=batch.section("b"),
-        )
-
-
-@pytest.mark.parametrize("lane", ["batch", "new", "direct"])
+@pytest.mark.parametrize("lane", ["tx_update", "tx_new", "direct"])
 def test_typed_set_carries_new_section_and_catalogues_after_admission(
     playbill_http, tmp_path, lane
 ):
     cx, instance, workspace = _context(playbill_http, tmp_path)
     evidence = cx.section("decisions.md", ("Decision",), text="# Decision\nThe checks passed.")
     assert not (workspace / "decisions.md").exists()
-    if lane == "batch":
-        result = (
-            cx.changes(because="Ready")
-            .set(f"{KIND}/wi-1", "status", "ready", evidence=evidence)
-            .write()
-        )
-    elif lane == "new":
-        new_batch = cx.changes(because="Ready")
-        created = new_batch.create(KIND, key="new-doc-item")
-        new_batch.set(created, "status", "ready", evidence=evidence)
-        result = new_batch.write()
+    if lane == "tx_update":
+        with cx.tx(because="Ready") as tx:
+            tx.update_raw(KIND, "wi-1", status="ready", cite=evidence)
+        assert tx.receipt is not None and tx.receipt.outcome is not None
+        result = tx.receipt.outcome
+    elif lane == "tx_new":
+        with cx.tx(because="Ready") as tx:
+            tx.put_raw(KIND, "new-doc-item", status="ready", cite=evidence)
+        assert tx.receipt is not None and tx.receipt.outcome is not None
+        result = tx.receipt.outcome
         assert result.subjects_added
     else:
         result = cx.set(f"{KIND}/wi-1", "status", "ready", evidence=evidence, because="Ready")
@@ -300,11 +362,10 @@ def test_a_write_catalogues_the_workspace_file_it_cites(playbill_http, tmp_path)
     catalog = workspace / ".cruxible/files.yaml"
 
     def cite(anchor="def handler", path="app/forms.py", **kwargs):
-        return (
-            cx.changes(because="Read the handler")
-            .set(f"{KIND}/wi-1", "status", "ready", evidence=FileEvidence(file=f"{path}#{anchor}"))
-            .write(**kwargs)
-        )
+        with cx.tx(because="Read the handler", **kwargs) as tx:
+            tx.update_raw(KIND, "wi-1", status="ready", cite=FileEvidence(file=f"{path}#{anchor}"))
+        assert tx.receipt is not None and tx.receipt.outcome is not None
+        return tx.receipt.outcome
 
     # A dry run says what it would catalogue and writes nothing.
     preview = cite(dry_run=True)
@@ -377,11 +438,35 @@ def test_define_and_add_carry_evidence_like_set(playbill_http, tmp_path):
     cx, _, workspace = _context(playbill_http, tmp_path)
     because = "Loaded."
     note = cx.section("notes.md", heading="wi-f33", body="Why this item exists, at length.")
-    batch = cx.changes(because=because)
-    created = batch.create(KIND, key="wi-f33", evidence=note)
-    batch.set(created, "title", "F33", evidence=note)
-    batch.add(created, "governs", f"{KIND}/wi-1", evidence=note)
-    outcome = batch.write()
+    outcome = cx._write(  # noqa: SLF001
+        WriteRequest(
+            because=because,
+            docs=(note.operation,),
+            changes=(
+                CreateChange(
+                    label="c1",
+                    subject_kind=KIND,
+                    key="wi-f33",
+                    evidence=note.citation,
+                ),
+                SetChange(
+                    subject=CreatedSubject(created="c1"),
+                    field="title",
+                    value="F33",
+                    evidence=note.citation,
+                ),
+                {
+                    "op": "add",
+                    "subject": {"created": "c1"},
+                    "field": "governs",
+                    "value": f"{KIND}/wi-1",
+                    "evidence": note.citation,
+                },
+            ),
+            surface="sdk",
+            full_coordinate=True,
+        )
+    )
     assert outcome.status == "accepted" and len(outcome.docs) == 1, outcome
     section = (workspace / "notes.md").read_bytes()
     assert section == b"# wi-f33\n\nWhy this item exists, at length.\n\n"
@@ -404,21 +489,29 @@ def test_define_and_add_carry_evidence_like_set(playbill_http, tmp_path):
     assert linked == claims, linked
 
     # Without evidence the key Claim rests on the write's because, as before.
-    bare_batch = cx.changes(because=because)
-    bare_batch.create(KIND, key="wi-f33-bare")
-    assert bare_batch.write().status == "accepted"
+    with cx.tx(because=because) as bare_tx:
+        bare_tx.put_raw(KIND, "wi-f33-bare")
+    assert bare_tx.receipt is not None and bare_tx.receipt.status == "accepted"
     (key,) = cx.get(f"{KIND}/wi-f33-bare").claims(f"{KIND}.slug")
     assert _own_words_size(cx, key.claim_id) == len(because)
 
     # An existing section (the write above catalogued its file) is a working selection.
-    cited_batch = cx.changes(because=because)
-    cited_batch.create(
-        KIND,
-        key="wi-f33-cited",
-        evidence=SectionEvidence(file="notes.md", section=("wi-f33",)),
+    cited = cx._write(  # noqa: SLF001
+        WriteRequest(
+            because=because,
+            changes=(
+                CreateChange(
+                    label="cited",
+                    subject_kind=KIND,
+                    key="wi-f33-cited",
+                    evidence=SectionEvidence(file="notes.md", section=("wi-f33",)),
+                ),
+            ),
+            surface="sdk",
+            full_coordinate=True,
+        )
     )
-    cited = cited_batch.write()
-    assert cited.status == "accepted"
+    assert cited.status == "accepted", cited
     (key,) = cx.get(f"{KIND}/wi-f33-cited").claims(f"{KIND}.slug")
     captures = cx.get(key.claim_id, detail="evidence").value.captures
     assert [item.source for item in captures] == ["doc-notes.md"]
@@ -426,13 +519,21 @@ def test_define_and_add_carry_evidence_like_set(playbill_http, tmp_path):
     from cruxible_client.contracts.write import ContractEvidence
 
     with pytest.raises(WriteRefusalError) as refused:
-        contract_batch = cx.changes(because=because)
-        contract_batch.create(
-            KIND,
-            key="wi-f33-contract",
-            evidence=ContractEvidence(contract="repo.reports"),
+        cx._write(  # noqa: SLF001
+            WriteRequest(
+                because=because,
+                changes=(
+                    CreateChange(
+                        label="c2",
+                        subject_kind=KIND,
+                        key="wi-f33-contract",
+                        evidence=ContractEvidence(contract="repo.reports"),
+                    ),
+                ),
+                surface="sdk",
+                full_coordinate=True,
+            )
         )
-        contract_batch.write()
     assert refused.value.error_code == "cruxible.write.create_contract_evidence"
 
 
@@ -504,12 +605,11 @@ def test_typed_carried_section_reports_post_admission_cas_conflict(
 def test_typed_shared_section_evidence_authors_one_operation(playbill_http, tmp_path):
     cx, _, _ = _context(playbill_http, tmp_path)
     evidence = cx.section("notes.md", ("Decision",), text="# Decision\nBoth are ready")
-    result = (
-        cx.changes(because="Ready together")
-        .set(f"{KIND}/wi-1", "status", "ready", evidence=evidence)
-        .set(f"{KIND}/wi-2", "status", "ready", evidence=evidence)
-        .write()
-    )
+    with cx.tx(because="Ready together") as tx:
+        tx.update_raw(KIND, "wi-1", status="ready", cite=evidence)
+        tx.update_raw(KIND, "wi-2", status="ready", cite=evidence)
+    assert tx.receipt is not None and tx.receipt.outcome is not None
+    result = tx.receipt.outcome
     assert result.status == "accepted" and len(result.docs) == 1
 
 

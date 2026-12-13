@@ -44,7 +44,7 @@ from tests.core_support._knowledge_loop_support import SUBJECT_KIND
 from tests.core_support._subject_kind_support import create_by_slug_input
 from tests.support.short_temporary_root import short_temporary_directory
 from tests.test_claims.test_claims import _claim_type
-from tests.test_cli.test_playbill_knowledge_loop_smoke import CLAIM_SOURCE_ID, _claim_authoring
+from tests.test_cli.test_playbill_knowledge_loop_smoke import CLAIM_SOURCE_ID
 
 # -- the resolver -------------------------------------------------------------
 
@@ -319,46 +319,66 @@ def test_first_run_from_an_empty_folder_needs_no_git_and_no_flags(
             )
         }
     )
+    from cruxible_client.contracts.claim_type_inputs import (
+        ClaimTypeInputRecord,
+        lower_claim_type_input,
+    )
+
+    lowered_ct = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            claim_type_input_from_artifact(claim_type, source_ids=(CLAIM_SOURCE_ID,))
+        ),
+        tree={},
+    )
     proposed = _json(
-        "claim-type",
-        "propose",
-        "--input",
+        "write",
         _write(
             scratch / "claim-type.json",
-            claim_type_input_from_artifact(claim_type, source_ids=(CLAIM_SOURCE_ID,)),
+            {
+                "because": "Declare work item status ClaimType.",
+                "definitions": [
+                    {"kind": "claim_type", "claim_type": lowered_ct.model_dump(mode="json")}
+                ],
+            },
         ),
-        "--name",
-        "seed-claim-type",
     )
-    assert proposed["proposal"]["outcome"]["status"] == "landed", proposed
+    assert proposed["status"] == "accepted", proposed
+    subject_members = create_by_slug_input(SUBJECT_KIND, "wi-42", declare=True).model_dump(  # type: ignore[attr-defined]
+        mode="json"
+    )["members"]
     subject = _json(
-        "authoring",
-        "submit",
+        "write",
         _write(
             scratch / "subject.json",
-            create_by_slug_input(SUBJECT_KIND, "wi-42", declare=True).model_dump(mode="json"),  # type: ignore[attr-defined]
+            {"because": "Declare subject kind and wi-42.", "definitions": subject_members},
         ),
         "--no-accept",
     )
-    activated = _json("proposal", "activate", str(subject["status"]["proposal_id"]))
+    activated = _json("proposal", "activate", str(subject["proposal"]["proposal_id"]))
     assert activated["status"] == "accepted", activated
-    bound = _json(
-        "authoring",
-        "bind",
-        "--file",
-        str(source_file),
-        "--anchor",
-        "status: ready",
-        "--payload-file",
+    written = _json(
+        "write",
         _write(
             scratch / "claim.json",
-            _claim_authoring("wi-42", "ready").model_dump(mode="json"),
+            {
+                "because": "Record status from claim-status.md.",
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": f"{SUBJECT_KIND}/wi-42",
+                        "field": claim_type.predicate,
+                        "value": "ready",
+                        "role": "normative",
+                        "evidence": {
+                            "kind": "file",
+                            "file": "claim-status.md#status: ready",
+                        },
+                    }
+                ],
+            },
         ),
     )
-    submitted = _run(
-        "authoring", "submit", "--intent-id", str(bound["certificate"]["intent_id"]), "--brief"
-    )
-    assert "outcome: accepted" in submitted.stdout
+    assert written["status"] == "accepted", written
 
     # 5. Editing the cited file is drift, and next says so.
     assert not [item for item in _json("next")["items"] if item["reason"] == "citation_drifted"]

@@ -1,4 +1,4 @@
-"""A retired source list refuses typed on every surface (ruling 2026-11-16)."""
+"""A retired source list refuses typed on ClaimTypeInputRecord (ruling 2026-11-16)."""
 
 from __future__ import annotations
 
@@ -7,15 +7,17 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from cruxible_client import Cruxible
-from cruxible_client.contracts.claim_type_inputs import ClaimTypeSourcesRetired
-from cruxible_client.transport.http import CruxibleClient
+from cruxible_client.contracts.claim_type_inputs import (
+    ClaimTypeInputRecord,
+    ClaimTypeSourcesRetired,
+    lower_claim_type_input,
+)
 from tests.core_support._claim_type_support import claim_type_input_example
 
 CODE = "cruxible.claim_type.sources_retired"
 
 
-def test_http_refuses_anticipated_source_ids_with_its_code_and_the_evidence_repair(
+def test_retired_claim_type_propose_route_is_gone(
     playbill_http: tuple[TestClient, str, Path],
 ) -> None:
     client, instance_id, _private_key = playbill_http
@@ -30,25 +32,18 @@ def test_http_refuses_anticipated_source_ids_with_its_code_and_the_evidence_repa
             "proposal_name": "retired-sources",
         },
     )
-    assert 400 <= response.status_code < 500, response.text
-    body = response.json()
-    assert body["error_code"] == CODE, body
-    assert "evidence: [<contract name>, ...]" in body["message"]
-    assert "evidence: [<contract name>, ...]" in str(body["repair"]), body
+    assert response.status_code in {404, 405}, response.text
 
 
-def test_the_sdk_refuses_sources_with_the_same_typed_error(
-    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
-) -> None:
-    client, instance_id, _private_key = playbill_http
-    transport = CruxibleClient(base_url="http://cruxible")
-    transport._client = client  # type: ignore[assignment]
-    (tmp_path / ".cruxible").mkdir()
-    cx = Cruxible._from_client(transport, instance_id=instance_id, workspace=tmp_path)
+def test_lowering_anticipated_source_ids_refuses_with_the_typed_error() -> None:
+    record = ClaimTypeInputRecord.model_validate(
+        {
+            **claim_type_input_example().model_dump(mode="json"),
+            "anticipated_source_ids": ["corpus.runbook"],
+        }
+    )
     with pytest.raises(ClaimTypeSourcesRetired) as caught:
-        cx.changes(rationale="A field.").field(
-            "dev.item", "seen", "string{max_len: 64}", sources=["osv.dev"]
-        )
+        lower_claim_type_input(record, tree={})
     assert caught.value.error_code == CODE
-    assert "dev.item.seen: sources= is retired" in str(caught.value)
     assert "evidence: [<contract name>, ...]" in str(caught.value)
+    assert "evidence: [<contract name>, ...]" in str(caught.value.repair)

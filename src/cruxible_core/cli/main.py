@@ -57,8 +57,6 @@ MUTATING_COMMAND_TARGETS: dict[tuple[str, ...], str] = {
     ("ledger", "set-mirror"): "active",
     ("ledger", "publish"): "active",
     ("document", "propose"): "active",
-    ("claim-type", "propose"): "active",
-    ("capture-contract", "propose"): "active",
     ("claim-type", "migrate"): "active",
     ("claim-type", "retire"): "active",
     ("block", "depublish"): "active",
@@ -72,10 +70,6 @@ MUTATING_COMMAND_TARGETS: dict[tuple[str, ...], str] = {
     ("action", "run"): "active",
     ("prediction", "propose"): "active",
     ("prediction", "settle"): "active",
-    ("authoring", "bind"): "active",
-    ("authoring", "compile"): "active",
-    ("authoring", "preflight"): "active",
-    ("authoring", "submit"): "active",
     ("procedure", "run"): "active",
     ("procedure", "measure"): "active",
     ("procedure", "dispose"): "active",
@@ -155,10 +149,7 @@ WORKSPACE_INDEPENDENT_COMMANDS: dict[tuple[str, ...], WorkspaceIndependence] = {
     ("context", "connect"): _always,
     ("context", "use"): _always,
     ("context", "clear"): _always,
-    ("authoring", "example"): _always,
     ("document", "propose"): _with_option("template"),
-    ("claim-type", "propose"): _with_option("template"),
-    ("capture-contract", "propose"): _with_option("template"),
     ("write",): _with_option("schema"),
     ("console",): _with_option("instance"),
 }
@@ -452,11 +443,6 @@ def handle_errors(f: Any) -> Any:
                 command_path = _command_path(ctx)
                 _raise_held_workspace_refusal(ctx, command_path, kwargs)
                 target_mode = MUTATING_COMMAND_TARGETS.get(command_path)
-                if command_path in {
-                    ("claim-type", "propose"),
-                    ("capture-contract", "propose"),
-                } and kwargs.get("template"):
-                    target_mode = None
                 if command_path == ("write",) and kwargs.get("schema"):
                     target_mode = None
                 if command_path in {("line", "evaluate"), ("runbook", "run")} and kwargs.get(
@@ -734,10 +720,8 @@ _ROOT_HELP_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "runbook",
             "action",
             "claim-type",
-            "capture-contract",
             "vocabulary",
             "kit",
-            "authoring",
             "prediction",
             "duplicates",
             "block",
@@ -1092,20 +1076,9 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         module="playbill",
         attr="proposal_group",
     ),
-    "capture-contract": _group(
-        "Define captured evidence shapes and policies.",
-        {
-            "propose": _command(
-                "playbill", "propose_capture_contract", "Propose a CaptureContract input."
-            )
-        },
-        module="playbill",
-        attr="capture_contract_group",
-    ),
     "claim-type": _group(
-        "Propose and upgrade the governed predicate vocabulary.",
+        "Upgrade and retire the governed predicate vocabulary.",
         {
-            "propose": _command("playbill", "propose_claim_type", "Propose a ClaimType interface."),
             "migrate": _command(
                 "playbill",
                 "migrate_claim_type",
@@ -1161,41 +1134,6 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         },
         module="playbill",
         attr="prediction_group",
-    ),
-    "authoring": _group(
-        "Author, preflight, submit, and resume governed writes.",
-        {
-            "example": _command(
-                "playbill",
-                "authoring_example_command",
-                "Print an authoring payload template.",
-            ),
-            "get": _command("playbill", "get_authoring_intent", "Read one authoring intent."),
-            "list": _command(
-                "playbill",
-                "list_pending_authoring_intents",
-                "List pending authoring intents.",
-            ),
-            "compile": _command("playbill", "compile_authoring", "Author and preflight a payload."),
-            "bind": _command(
-                "playbill",
-                "bind_authoring_selection",
-                "Bind a workspace anchor as evidence and compile the Claim.",
-            ),
-            "preflight": _command(
-                "playbill",
-                "preflight_authoring_intent",
-                "Recheck an authoring intent.",
-            ),
-            "submit": _command("playbill", "submit_authoring_intent", "Submit a passing intent."),
-            "status": _command(
-                "playbill",
-                "authoring_intent_status",
-                "Read the path to acceptance.",
-            ),
-        },
-        module="playbill",
-        attr="authoring_group",
     ),
     "compiler": _group(
         "Propose a governed compiler upgrade.",

@@ -639,7 +639,6 @@ def test_pipeline_publication_retry_after_interruption_auto_accept(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Successor adding a model input recovers cleanly across interruption and draft retries."""
-    from cruxible_client.authoring.sdk import Intent
     from cruxible_core.cli import provider_publish as pp_mod
 
     _http, client, instance_id, _reviewer, runtime = publisher
@@ -751,12 +750,14 @@ def test_pipeline_publication_retry_after_interruption_auto_accept(
         )
 
     pipe_v2 = make_v2()
-    # 1. Dry run before provider definitions land returns a preflight Intent (no wheel build).
+    from cruxible_client import TxReceipt
+
+    # 1. Dry run before provider definitions land returns a preflight TxReceipt (no wheel build).
     head_before_dry = client.head(instance_id).coordinate
     proposals_before_dry = {p.proposal_id for p in client.list_proposals(instance_id).entries}
     pre_defs_preview = pipe_v2.publish_provider(reducer_v2, runtime_wheel=runtime, dry_run=True)
-    assert isinstance(pre_defs_preview, Intent)
-    assert not pre_defs_preview.refused
+    assert isinstance(pre_defs_preview, TxReceipt)
+    assert pre_defs_preview.status in ("would_accept", "would_await_approval")
     assert pre_defs_preview.proposal_id is None
     assert client.head(instance_id).coordinate == head_before_dry
     assert {
@@ -855,7 +856,6 @@ def test_pipeline_publication_retry_after_interruption_review_required(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Under review-required policy, rejection, approval, and post-publish restart all recover."""
-    from cruxible_client.authoring.sdk import Intent
     from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
 
     http, client, instance_id, reviewer, runtime = publisher
@@ -1000,15 +1000,20 @@ def test_pipeline_publication_retry_after_interruption_review_required(
     assert isinstance(proc_before, dict)
     head_before_v2 = client.head(instance_id).coordinate
 
+    from cruxible_client import TxReceipt
+
     # 1. Dry run submits nothing and builds no wheel.
     draft_v2 = make_v2()
     dry1 = draft_v2.publish_provider(reducer_v2, runtime_wheel=runtime, dry_run=True)
-    assert isinstance(dry1, Intent) and not dry1.refused and dry1.proposal_id is None
+    assert isinstance(dry1, TxReceipt)
+    assert dry1.status in ("would_accept", "would_await_approval")
+    assert dry1.proposal_id is None
     assert client.head(instance_id).coordinate == head_before_v2
 
     # 2. Submit provider definitions -> awaiting approval (no wheel build, Procedure untouched).
     defs1 = draft_v2.publish_provider(reducer_v2, runtime_wheel=runtime)
-    assert isinstance(defs1, Intent) and defs1.proposal_id is not None
+    assert isinstance(defs1, TxReceipt)
+    assert defs1.status == "proposed" and defs1.proposal_id is not None
     assert (
         cx._get("Procedure:suc.triage", "proof", None, None).proof["artifact_digest"]
         == (  # noqa: SLF001
@@ -1020,8 +1025,8 @@ def test_pipeline_publication_retry_after_interruption_review_required(
     client.withdraw_proposal(instance_id, defs1.proposal_id, reason="Retry definitions cleanly")
     assert client.head(instance_id).coordinate == head_before_v2
     defs2 = make_v2().publish_provider(reducer_v2, runtime_wheel=runtime)
-    assert isinstance(defs2, Intent)
-    assert defs2.proposal_id is not None
+    assert isinstance(defs2, TxReceipt)
+    assert defs2.status == "proposed" and defs2.proposal_id is not None
     accept(defs2.proposal_id)
 
     # 4. After definitions are approved, fresh draft has ONLY QueryDefinition left to create.
@@ -1109,3 +1114,112 @@ def test_pipeline_publication_retry_after_interruption_review_required(
     item_after = cx.get(SucItemV2, "i1")
     assert item_after.status == "triaged"
     assert item_after.severity == "high"
+
+
+def test_discover_succession_raises_pipeline_error_on_dependency_proof_read_failure(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """W2A R1 #3: proof read failure on a discovered Line or Mandate raises PipelineError."""
+
+    from cruxible_client.authoring.automation import (
+        _compute_succession_closure,
+        _head_coordinate,
+    )
+    from cruxible_client.contracts.authoring.inputs import ProcedureInput
+    from cruxible_client.contracts.procedures.authored import ClaimsStep, ReadStep
+    from tests.support.procedures import procedure_spec, ref
+
+    client, instance_id, _key = playbill_http
+    workspace = tmp_path / "ws"
+    cx = _make_sdk(client, instance_id, workspace)
+
+    with cx.tx(because="Seed schema for succession read failure test") as tx:
+        tx.schema(SucItemV1)
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+
+    pipe = cx.pipeline(
+        "suc.daily_q",
+        inputs=[cx.state_input("one_item", model=SucItemV1, subject="i1")],
+        outputs=SucItemV1.emit(cx, role="normative"),
+    )
+    with cx.tx(because="Stage query for slot-free procedure") as tx:
+        tx.stage(pipe)
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+
+    proc_spec = procedure_spec(
+        procedure="suc.daily",
+        input={},
+        output={},
+        steps=[
+            ReadStep(
+                read="rows",
+                query="suc.daily_q.state.one_item",
+                params={"subject_id": "i1"},
+            ),
+            ClaimsStep(
+                claims=[{"type": "suc.item.status", "value": "triaged", "role": "normative"}],
+                for_each=ref("$steps.rows.rows"),
+                subject={"kind": "suc.item", "key": {"id": "i1"}, "create": "never"},
+            ),
+        ],
+    )
+    with cx.tx(because="Author slot-free procedure, line, and mandate") as tx:
+        tx.add_definitions(
+            ProcedureInput(kind="procedure", spec=proc_spec),
+            LineInput(
+                kind="line",
+                name="suc.daily",
+                procedure_name="suc.daily",
+                max_authority="propose",
+            ),
+            ProcedureMandateInput(
+                kind="procedure_mandate",
+                name="m.daily",
+                line_name="suc.daily",
+                grants="propose",
+                namespace=("claims",),
+                expires="P30D",
+            ),
+        )
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+
+    orig_get = Cruxible._get  # noqa: SLF001
+
+    def fail_line_proof(
+        self: Cruxible, ref: str, detail: Any = None, range_: Any = None, at: Any = None
+    ) -> Any:
+        if ref == "Line:suc.daily" and detail == "proof":
+            raise TimeoutError("simulated timeout reading Line:suc.daily")
+        return orig_get(self, ref, detail, range_, at)
+
+    coord = _head_coordinate(cx)
+    monkeypatch.setattr(Cruxible, "_get", fail_line_proof)
+    with pytest.raises(PipelineError, match="Line:suc.daily"):
+        _compute_succession_closure(
+            cx,
+            name="suc.daily",
+            coordinate=coord,
+            procedure=proc_spec,
+            carry_lines=True,
+            renew_mandate=False,
+        )
+
+    def fail_mandate_proof(
+        self: Cruxible, ref: str, detail: Any = None, range_: Any = None, at: Any = None
+    ) -> Any:
+        if ref == "ProcedureMandate:m.daily" and detail == "proof":
+            raise TimeoutError("simulated timeout reading ProcedureMandate:m.daily")
+        return orig_get(self, ref, detail, range_, at)
+
+    monkeypatch.setattr(Cruxible, "_get", fail_mandate_proof)
+    with pytest.raises(PipelineError, match="ProcedureMandate:m.daily"):
+        _compute_succession_closure(
+            cx,
+            name="suc.daily",
+            coordinate=coord,
+            procedure=proc_spec,
+            carry_lines=True,
+            renew_mandate=False,
+        )

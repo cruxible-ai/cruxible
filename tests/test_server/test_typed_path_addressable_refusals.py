@@ -11,7 +11,6 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from cruxible_client import Cruxible
-from cruxible_client.advanced import AuthoringRefusalError
 from cruxible_client.authoring.tx import TxRefusalError
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactPin
 from cruxible_client.contracts.canonical import ArtifactDigest
@@ -266,11 +265,11 @@ def test_http_error_round_trip_preserves_typed_code_repair_and_context() -> None
     assert getattr(decoded, "context", {}).get("pattern") == CANONICAL_NAME_PATTERN
 
 
-def test_tx_and_authoring_surface_typed_identity_refusal_instead_of_untyped_core_error(
+def test_tx_surfaces_typed_identity_refusal_instead_of_untyped_core_error(
     playbill_http: tuple[TestClient, str, Path], tmp_path: Path
 ) -> None:
-    """Bad artifact names in cx.tx and ChangeSetDraft refuse with typed cruxible.* codes."""
-    from cruxible_client.contracts.authoring.inputs import ProcedureMandateInput
+    """Bad artifact names in cx.tx refuse with typed cruxible.* codes."""
+    from cruxible_client.contracts.authoring.inputs import ProcedureMandateInput, TriggerInput
     from cruxible_client.contracts.triggers import GenerationAcceptedSchedule
 
     client, instance_id, _key = playbill_http
@@ -280,7 +279,7 @@ def test_tx_and_authoring_surface_typed_identity_refusal_instead_of_untyped_core
     ws.mkdir(parents=True, exist_ok=True)
     cx = Cruxible._from_client(transport, instance_id=instance_id, workspace=ws)  # noqa: SLF001
 
-    # 1. cx.tx with invalid ProcedureMandate name -> typed TxRefusalError (not bare CoreError).
+    # 1. cx.tx.retire_mandate with invalid ProcedureMandate name -> typed TxRefusalError.
     with pytest.raises(TxRefusalError) as tx_exc:
         with cx.tx(because="Retire invalid mandate name") as tx:
             tx.retire_mandate("Bad Mandate!")
@@ -288,31 +287,32 @@ def test_tx_and_authoring_surface_typed_identity_refusal_instead_of_untyped_core
     assert CANONICAL_NAME_PATTERN in str(tx_exc.value)
     assert CANONICAL_NAME_PATTERN in (tx_exc.value.repair_line or "")
 
-    # 2. ChangeSetDraft with invalid ProcedureMandate name -> typed AuthoringRefusalError.
-    draft = cx.change_set(rationale="Author bad mandate name")
-    draft.procedure_mandate(
-        ProcedureMandateInput(
-            kind="procedure_mandate",
-            name="UPPER_MANDATE",
-            line_name="some.line",
-            grants="propose",
-            expires="P7D",
-        )
-    )
-    with pytest.raises(AuthoringRefusalError) as auth_exc:
-        draft.submit()
+    # 2. cx.tx.add_definitions with invalid ProcedureMandate name -> typed TxRefusalError.
+    with pytest.raises(TxRefusalError) as auth_exc:
+        with cx.tx(because="Author bad mandate name") as tx:
+            tx.add_definitions(
+                ProcedureMandateInput(
+                    kind="procedure_mandate",
+                    name="UPPER_MANDATE",
+                    line_name="some.line",
+                    grants="propose",
+                    expires="P7D",
+                )
+            )
     assert auth_exc.value.error_code == "cruxible.procedure_mandate.identity_invalid"
     assert CANONICAL_NAME_PATTERN in str(auth_exc.value)
     assert CANONICAL_NAME_PATTERN in (auth_exc.value.repair_line or "")
 
-    # 3. ChangeSetDraft with invalid Trigger name -> typed AuthoringRefusalError.
-    trig_draft = cx.change_set(rationale="Author bad trigger name")
-    trig_draft.trigger(
-        name="../escape",
-        line="some.line",
-        schedule=GenerationAcceptedSchedule(),
-    )
-    with pytest.raises(AuthoringRefusalError) as trig_exc:
-        trig_draft.submit()
+    # 3. cx.tx.add_definitions with invalid Trigger name -> typed TxRefusalError.
+    with pytest.raises(TxRefusalError) as trig_exc:
+        with cx.tx(because="Author bad trigger name") as tx:
+            tx.add_definitions(
+                TriggerInput(
+                    kind="trigger",
+                    name="../escape",
+                    line_name="some.line",
+                    schedule=GenerationAcceptedSchedule(),
+                )
+            )
     assert trig_exc.value.error_code == "cruxible.trigger.identity_invalid"
     assert CANONICAL_NAME_PATTERN in str(trig_exc.value)

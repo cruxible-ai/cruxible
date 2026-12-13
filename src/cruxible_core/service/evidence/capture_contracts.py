@@ -54,7 +54,7 @@ def service_propose_capture_contract(
         instance,
         dry_run=dry_run,
         at=at,
-        operation="cruxible.capture-contract.propose",
+        operation="cruxible.write",
         describe=f"proposing CaptureContract {input.name}",
         actor_id=actor_id,
         proposed_base=coordinate,

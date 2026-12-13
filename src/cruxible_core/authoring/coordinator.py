@@ -99,7 +99,7 @@ class AuthoringProgramStampError(CruxibleError):
 
 
 #: Revising an intent that cannot take the revision: the revision starts a new intent.
-_NEW_INTENT_REPAIR = RepairOperation(operation="cruxible.authoring.compile")
+_NEW_INTENT_REPAIR = RepairOperation(operation="cruxible.write")
 
 
 def _intent_submitted(current: AuthoringIntent) -> AuthoringIntentRefused:

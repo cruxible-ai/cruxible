@@ -12,10 +12,6 @@ from pydantic import TypeAdapter
 
 from cruxible_client import contracts
 from cruxible_client.authoring.doc_writes import write_workspace
-from cruxible_client.authoring.examples import (
-    AUTHORING_EXAMPLE_NAMES,
-    authoring_example,
-)
 from cruxible_client.authoring.files import FileCatalogEditError, WorkspaceCatalog
 from cruxible_client.authoring.section_read import SectionReadError, read_section
 from cruxible_client.authoring.source_file import (
@@ -25,11 +21,8 @@ from cruxible_client.authoring.source_file import (
 )
 from cruxible_client.contracts.authoring.inputs import (
     AuthoringInput,
-    CapabilityInput,
     CaptureContractInput,
     ChangeSetInput,
-    ContractInput,
-    ProcedureMandateInput,
     lower_authoring_input,
 )
 from cruxible_client.contracts.errors import WriteRefusalError
@@ -42,7 +35,6 @@ from cruxible_client.contracts.write import (
     WriteRequest,
 )
 from cruxible_core.cli.main import cli
-from cruxible_core.mcp import handlers
 
 COORDINATE = contracts.AcceptedCoordinate(
     git_oid="1" * 40,
@@ -103,80 +95,6 @@ def test_change_set_input_accepts_capture_contract_wrapped_and_flat() -> None:
     lowered_flat = lower_authoring_input(flat)
     assert lowered_flat.tag == "playbill-change-set-authoring-payload-v1"
     assert lowered_flat.members[0].tag == "playbill-capture-contract-authoring-payload-v1"
-
-
-@pytest.mark.parametrize(
-    ("arg", "expected_cls", "expected_kind", "expected_tag"),
-    [
-        (
-            "capability",
-            CapabilityInput,
-            "capability",
-            "cruxible-capability-authoring-payload-v1",
-        ),
-        (
-            "procedure_mandate",
-            ProcedureMandateInput,
-            "procedure_mandate",
-            "cruxible-procedure-mandate-authoring-payload-v3",
-        ),
-        (
-            "procedure-mandate",
-            ProcedureMandateInput,
-            "procedure_mandate",
-            "cruxible-procedure-mandate-authoring-payload-v3",
-        ),
-        (
-            "capture_contract",
-            CaptureContractInput,
-            "capture_contract",
-            "playbill-capture-contract-authoring-payload-v1",
-        ),
-        (
-            "capture-contract",
-            CaptureContractInput,
-            "capture_contract",
-            "playbill-capture-contract-authoring-payload-v1",
-        ),
-        ("contract", ContractInput, "contract", "cruxible-contract-authoring-payload-v1"),
-        ("subject_kind", ChangeSetInput, "change_set", "playbill-change-set-authoring-payload-v1"),
-    ],
-)
-def test_authoring_example_cli_supports_capability_and_snake_case_names(
-    arg: str, expected_cls: type[Any], expected_kind: str, expected_tag: str
-) -> None:
-    adapter: TypeAdapter[AuthoringInput] = TypeAdapter(AuthoringInput)
-    result = CliRunner().invoke(cli, ["authoring", "example", arg])
-    assert result.exit_code == 0, result.output
-    data = json.loads(result.stdout)
-    assert data["kind"] == expected_kind
-    if arg == "capability":
-        assert "in" in data
-        assert "in_" not in data
-    parsed = adapter.validate_python(data)
-    assert isinstance(parsed, expected_cls)
-    lowered = lower_authoring_input(parsed)
-    assert lowered.tag == expected_tag
-
-
-def test_authoring_example_list_and_mcp_parity() -> None:
-    listed = CliRunner().invoke(cli, ["authoring", "example"])
-    assert listed.exit_code == 0, listed.output
-    assert tuple(listed.stdout.split()) == AUTHORING_EXAMPLE_NAMES
-    assert "capability" in AUTHORING_EXAMPLE_NAMES
-    assert "capture-contract" in AUTHORING_EXAMPLE_NAMES
-    assert "contract" in AUTHORING_EXAMPLE_NAMES
-
-    cap = handlers.handle_playbill_authoring_example("capability")
-    assert cap.name == "capability"
-    assert cap.payload == authoring_example("capability")
-    assert "in" in cap.payload.model_dump(mode="json")
-
-    mandate = handlers.handle_playbill_authoring_example(
-        "procedure_mandate"  # type: ignore[arg-type]
-    )
-    assert mandate.name == "procedure-mandate"
-    assert mandate.payload == authoring_example("procedure-mandate")
 
 
 def test_proposal_readmit_json_is_compact_by_default_and_full_with_flag(

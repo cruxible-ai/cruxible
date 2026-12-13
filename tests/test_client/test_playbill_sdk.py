@@ -10,49 +10,24 @@ import pytest
 from cruxible_client import Cruxible
 from cruxible_client import __version__ as CLIENT_VERSION
 from cruxible_client import contracts as api
-from cruxible_client.advanced import (
-    CaptureRef,
-    Cardinality,
-    ClaimRole,
-    ClaimTypeRef,
-    Disposition,
-    ExactContent,
-    ExactContentTypeError,
-    ReferentSensitivity,
-    SubjectRef,
-)
 from cruxible_client.authoring.blocks import (
     ProjectionIndependentEvidenceForbidden,
+    assert_independent_projection_evidence,
     render_projection_opening,
 )
 from cruxible_client.authoring.sdk import SDK_CONTRACT_SNAPSHOT_DIGEST, ClaimView
 from cruxible_client.authoring.sdk_types import IncompatibleDaemonVersion
 from cruxible_client.contracts.artifacts import (
     ArtifactIdentity,
-    ArtifactLifecycle,
 )
-from cruxible_client.contracts.authoring.models import (
-    ClaimAuthoringPayload,
-    WorkingSelectionObservation,
-)
-from cruxible_client.contracts.claim_types import (
-    ClaimAttestationConsequencePolicy,
-    ClaimAttestationConsequenceRule,
-)
-from cruxible_client.contracts.claims import LiteralClaimObject, SubjectClaimObject
 from cruxible_client.contracts.declared_blocks import (
     ProjectionBlockStampV1,
     ProjectionClaimBacking,
-)
-from cruxible_client.contracts.policies import (
-    ClaimAdmissionPolicy,
-    ClaimResolutionPolicy,
 )
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.semantic import SemanticAddress
 from cruxible_core import __version__ as DAEMON_VERSION
 from tests.support.claim_types import claim_type as build_claim_type
-from tests.support.preflight_results import stub_diagnostic, stub_preflight_result
 from tests.support.procedures import named, procedure_definition
 from tests.test_client._read_fakes import ClaimTypeRead
 
@@ -67,7 +42,6 @@ _COORDINATE = api.AcceptedCoordinate(
 
 class _Client:
     def __init__(self) -> None:
-        self.compiled: dict[str, Any] | None = None
         self.curation_observation: object | None = None
         self.coverage_observations: object | None = None
         self.curation_actions: list[tuple[str, dict[str, object]]] = []
@@ -229,24 +203,6 @@ class _Client:
     def suppress_curation(self, _instance_id: str, **values: object) -> api.CurationActionResult:
         return self._curation_action("suppress", values)
 
-    def compile_authoring(
-        self, _instance_id: str, **values: object
-    ) -> api.AuthoringPreflightResult:
-        self.compiled = dict(values)
-        return stub_preflight_result(intent_id="AIT-" + "1" * 32)
-
-    def get_authoring_intent(
-        self, _instance_id: str, _intent_id: str
-    ) -> api.AuthoringIntentViewRecord:
-        assert self.compiled is not None
-        return api.AuthoringIntentViewRecord(
-            intent={
-                "intent_id": "AIT-" + "1" * 32,
-                "intent_revision": 1,
-                "payload": self.compiled["payload"],
-            }
-        )
-
     def close(self) -> None:
         return None
 
@@ -359,31 +315,23 @@ def test_sdk_declared_block_refuses_every_citation_role_inside_it(
     selector = pb.file("corpus/runbook.md")
     selection = selector.anchor("within 48 hours")
     outside = selector.anchor("Preamble the author wrote")
-    common: dict[str, Any] = {
-        "subject": "secops.policy/patch-sla",
-        "predicate": "secops.policy.patch_sla",
-        "value": 48,
-        "role": ClaimRole.NORMATIVE,
-        "rationale": "Declared policy.",
-        "self_source": None,
-        "qualifier": None,
-        "effective_period": None,
-        "revises": None,
-        "dispositions": {},
-        "subject_definition": None,
-        "claim_type_definition": None,
-    }
 
     with pytest.raises(ProjectionIndependentEvidenceForbidden) as evidence_refusal:
-        pb.claim(supported_by=selection, copied_from=None, **common)
+        assert_independent_projection_evidence(
+            source_id=selection.source_id,
+            content=selection.content,
+            start_byte=selection.start_byte,
+            end_byte=selection.end_byte,
+        )
     assert evidence_refusal.value.code == "cruxible.projection.evidence_from_projection"
-    with pytest.raises(ProjectionIndependentEvidenceForbidden):
-        pb.claim(supported_by=None, copied_from=selection, **common)
-
-    copy = pb.claim(supported_by=None, copied_from=outside, **common)
-    assert copy.payload.citation_role == "copy"
-    assert isinstance(copy.payload.source, WorkingSelectionObservation)
-    assert copy.payload.source.source_content == page
+    # Selection of prose outside the declared projection block passes cleanly.
+    assert_independent_projection_evidence(
+        source_id=outside.source_id,
+        content=outside.content,
+        start_byte=outside.start_byte,
+        end_byte=outside.end_byte,
+    )
+    assert outside.content == page
 
 
 def test_sdk_procedure_run_binds_its_typed_input_contract_coordinate(tmp_path: Path) -> None:
@@ -648,441 +596,6 @@ def test_procedure_run_track_record_reads_the_procedure_card_from_get(tmp_path: 
     assert request.detail == "summary"
 
 
-def test_subject_draft_prepares_through_the_authoring_coordinator(tmp_path: Path) -> None:
-    _workspace(tmp_path)
-    client = _Client()
-    pb = Cruxible._from_client(  # type: ignore[arg-type]
-        client,
-        instance_id="inst_test",
-        workspace=tmp_path,
-        clock=lambda: datetime(2026, 8, 24, 12, tzinfo=UTC),
-    )
-    subject = pb.subject(
-        subject="secops.policy/patch-sla",
-        pins=(),
-        lifecycle=ArtifactLifecycle(),
-    )
-
-    prepared = subject.prepare()
-
-    assert prepared.intent_id == "AIT-" + "1" * 32
-    assert client.compiled is not None
-    assert client.compiled["payload"]["tag"] == "playbill-subject-authoring-payload-v1"
-    assert client.compiled["payload"]["subject"]["identity"] == {
-        "kind": "Subject",
-        "name": "secops.policy/patch-sla",
-    }
-
-
-def test_cold_claim_prepares_one_payload_with_dependencies_and_program_stamp(
-    tmp_path: Path,
-) -> None:
-    _workspace(tmp_path)
-    client = _Client()
-    pb = Cruxible._from_client(  # type: ignore[arg-type]
-        client,
-        instance_id="inst_test",
-        workspace=tmp_path,
-        clock=lambda: datetime(2026, 8, 24, 12, tzinfo=UTC),
-    )
-    subject = pb.subject(
-        subject="secops.policy/patch-sla",
-        pins=(),
-        lifecycle=ArtifactLifecycle(),
-    )
-    claim_type = pb.claim_type(
-        predicate="secops.policy.patch_sla",
-        subject_kinds=("secops.policy",),
-        value_type="int",
-        cardinality=Cardinality.ONE,
-        permitted_roles=(ClaimRole.NORMATIVE,),
-        referent_sensitivity=ReferentSensitivity.IDENTITY,
-        admission_policy=ClaimAdmissionPolicy(),
-        resolution_policy=ClaimResolutionPolicy(
-            cardinality="one",
-            eligible_verdicts=("supported",),
-            selector="only_contender",
-        ),
-        pins=(),
-        evidence_freshness=None,
-    )
-    draft = pb.claim(
-        subject=subject.address,
-        predicate=claim_type.predicate,
-        value=48,
-        role=ClaimRole.NORMATIVE,
-        rationale="The runbook fixes the KEV deadline.",
-        supported_by=pb.file("corpus/runbook.md").anchor("within 48 hours"),
-        copied_from=None,
-        self_source=None,
-        qualifier=None,
-        effective_period=None,
-        revises=None,
-        dispositions={},
-        subject_definition=subject,
-        claim_type_definition=claim_type,
-    )
-
-    intent = draft.prepare()
-
-    assert not intent.refused
-    assert client.compiled is not None
-    payload = ClaimAuthoringPayload.model_validate(client.compiled["payload"])
-    assert payload.dependency_drafts.subject == subject.shell
-    assert payload.dependency_drafts.claim_type == claim_type.definition
-    assert client.compiled["reference_expectations"] == []
-    stamp = client.compiled["program_stamp"]
-    assert stamp["tag"] == "playbill-authoring-program-stamp-v1"
-
-
-def test_subject_values_build_typed_objects_and_only_refs_pin_a_coordinate(
-    tmp_path: Path,
-) -> None:
-    _workspace(tmp_path)
-    pb = Cruxible._from_client(  # type: ignore[arg-type]
-        _Client(),
-        instance_id="inst_test",
-        workspace=tmp_path,
-    )
-    common: dict[str, object] = {
-        "subject": "sec.vuln/cve-2026-0001",
-        "predicate": "sec.vuln.affects_package",
-        "role": ClaimRole.OBSERVATION,
-        "rationale": "The vulnerability affects this accepted package.",
-        "supported_by": None,
-        "copied_from": None,
-        "self_source": "affected package",
-        "qualifier": None,
-        "effective_period": None,
-        "revises": None,
-        "dispositions": {},
-        "subject_definition": None,
-        "claim_type_definition": None,
-    }
-    subject_ref = SubjectRef("sec.package/demo", pb.coordinate)
-
-    by_ref = pb.claim(value=subject_ref, **common)  # type: ignore[arg-type]
-    by_address = pb.claim(value="sec.package/demo", **common)  # type: ignore[arg-type]
-
-    assert isinstance(by_ref.payload.statement.object, SubjectClaimObject)
-    assert by_ref.payload.statement.object.address.artifact_path == (
-        "subjects/sec.package/demo.json"
-    )
-    assert by_address.payload.statement.object == by_ref.payload.statement.object
-    assert [item.payload_path for item in by_ref.reference_expectations] == [
-        "statement.object.address"
-    ]
-    assert by_address.reference_expectations == ()
-
-
-def test_address_shaped_strings_follow_the_accepted_claim_type_object_kind(
-    tmp_path: Path,
-) -> None:
-    _workspace(tmp_path)
-    client = _Client()
-    client.claim_type_value_types.update(
-        {
-            "docs.reference": "string{max_len: 256}",
-            "sec.vuln.affects_package": "subject<sec.package>",
-        }
-    )
-    pb = Cruxible._from_client(  # type: ignore[arg-type]
-        client,
-        instance_id="inst_test",
-        workspace=tmp_path,
-    )
-    common: dict[str, object] = {
-        "subject": "sec.vuln/cve-2026-0001",
-        "role": ClaimRole.OBSERVATION,
-        "rationale": "Preserve the ClaimType's governed object kind.",
-        "supported_by": None,
-        "copied_from": None,
-        "self_source": "object kind matrix",
-        "qualifier": None,
-        "effective_period": None,
-        "revises": None,
-        "dispositions": {},
-        "subject_definition": None,
-        "claim_type_definition": None,
-    }
-
-    literal = pb.claim(predicate="docs.reference", value="docs/readme", **common)  # type: ignore[arg-type]
-    subject = pb.claim(
-        predicate="sec.vuln.affects_package",
-        value="sec.package/demo",
-        **common,  # type: ignore[arg-type]
-    )
-
-    assert literal.payload.statement.object == LiteralClaimObject(value="docs/readme")
-    assert subject.payload.statement.object == SubjectClaimObject(
-        address=SemanticAddress.whole_artifact("subjects/sec.package/demo.json")
-    )
-
-
-# Every keyword `Cruxible.claim` requires but the object-kind oracles do not vary.
-_OBJECT_KIND_CLAIM_DEFAULTS: dict[str, Any] = {
-    "subject": "sec.vuln/cve-2026-0001",
-    "role": ClaimRole.OBSERVATION,
-    "supported_by": None,
-    "copied_from": None,
-    "qualifier": None,
-    "effective_period": None,
-    "revises": None,
-    "dispositions": {},
-    "subject_definition": None,
-    "claim_type_definition": None,
-}
-
-
-def test_address_shaped_string_on_a_native_string_type_stays_literal(tmp_path: Path) -> None:
-    """A slash in a string does not turn its native literal value into a Subject link."""
-
-    _workspace(tmp_path)
-    client = _Client()
-    client.claim_type_value_types.update({"docs.exact": "string{max_len: 256}"})
-    pb = Cruxible._from_client(  # type: ignore[arg-type]
-        client,
-        instance_id="inst_test",
-        workspace=tmp_path,
-    )
-
-    draft = pb.claim(
-        predicate="docs.exact",
-        value="docs/readme",
-        rationale="A bounded string preserves the declared literal type.",
-        self_source="native string value type",
-        **_OBJECT_KIND_CLAIM_DEFAULTS,  # type: ignore[arg-type]
-    )
-
-    assert draft.payload.statement.object == LiteralClaimObject(value="docs/readme")
-    assert draft.reference_expectations == ()
-
-
-def test_an_unknown_native_claim_value_type_is_refused(
-    tmp_path: Path,
-) -> None:
-    _workspace(tmp_path)
-    client = _Client()
-    client.claim_type_value_types.update({"docs.future": "kind_from_a_newer_daemon"})
-    pb = Cruxible._from_client(  # type: ignore[arg-type]
-        client,
-        instance_id="inst_test",
-        workspace=tmp_path,
-    )
-
-    with pytest.raises(ValueError, match="unknown field type"):
-        pb.claim(
-            predicate="docs.future",
-            value="docs/readme",
-            rationale="An unknown native type cannot be guessed as a literal.",
-            self_source="unknown value type",
-            **_OBJECT_KIND_CLAIM_DEFAULTS,  # type: ignore[arg-type]
-        )
-
-
-def test_claim_type_builder_writes_native_values_with_identity_rules(tmp_path: Path) -> None:
-    _workspace(tmp_path)
-    pb = Cruxible._from_client(  # type: ignore[arg-type]
-        _Client(),
-        instance_id="inst_test",
-        workspace=tmp_path,
-        clock=lambda: datetime(2026, 8, 24, 12, tzinfo=UTC),
-    )
-    policy = ClaimAttestationConsequencePolicy(
-        rules=(
-            ClaimAttestationConsequenceRule(
-                rule_id="two-independent-unsure",
-                stance="unsure",
-                minimum_independent_control_components=2,
-            ),
-        )
-    )
-
-    draft = pb.claim_type(
-        predicate="secops.policy.patch_sla",
-        subject_kinds=("secops.policy",),
-        value_type="int",
-        cardinality=Cardinality.ONE,
-        permitted_roles=(ClaimRole.NORMATIVE,),
-        referent_sensitivity=ReferentSensitivity.IDENTITY,
-        admission_policy=ClaimAdmissionPolicy(),
-        resolution_policy=ClaimResolutionPolicy(
-            cardinality="one",
-            eligible_verdicts=("supported",),
-            selector="only_contender",
-        ),
-        pins=(),
-        evidence_freshness=None,
-        attestation_consequence_policy=policy,
-    )
-
-    assert draft.definition.artifact_format == "cruxible-claim-type-v11"
-    assert draft.definition.attestation_consequence_policy == policy
-    assert draft.definition.evidence_requirement == "self"
-    assert draft.definition.revision_evidence == "replace"
-    # The short form's one rule: own words and workspace citations together.
-    (rule,) = draft.definition.evidence_admission_policy.rules
-    assert [item.target.name for item in rule.capture_contracts] == [
-        "playbill.coordinator-self-source-v1"
-    ]
-    assert rule.capture_contract_families == ("procedure_output", "workspace_file")
-
-
-def test_claim_requires_exactly_one_explicit_source_role(tmp_path: Path) -> None:
-    _workspace(tmp_path)
-    pb = Cruxible._from_client(  # type: ignore[arg-type]
-        _Client(), instance_id="inst_test", workspace=tmp_path
-    )
-    try:
-        pb.claim(
-            subject="secops.policy/patch-sla",
-            predicate="secops.policy.patch_sla",
-            value=48,
-            role=ClaimRole.NORMATIVE,
-            rationale="rationale",
-            supported_by=None,
-            copied_from=None,
-            self_source=None,
-            qualifier=None,
-            effective_period=None,
-            revises=None,
-            dispositions={"CLM-" + "1" * 32: Disposition.NOT_TESTED},
-            subject_definition=None,
-            claim_type_definition=None,
-        )
-    except ValueError as exc:
-        assert "exactly one" in str(exc)
-    else:  # pragma: no cover - assertion form keeps the refusal readable
-        raise AssertionError("claim unexpectedly accepted an omitted source role")
-
-
-def test_typed_refs_emit_coordinate_assertions_without_entering_the_payload(
-    tmp_path: Path,
-) -> None:
-    _workspace(tmp_path)
-    client = _Client()
-    pb = Cruxible._from_client(  # type: ignore[arg-type]
-        client, instance_id="inst_test", workspace=tmp_path
-    )
-    coordinate = AcceptedCoordinate.model_validate(_COORDINATE.model_dump(mode="json"))
-    draft = pb.claim(
-        subject=SubjectRef("secops.policy/patch-sla", coordinate),
-        predicate=ClaimTypeRef("secops.policy.patch_sla", coordinate),
-        value=48,
-        role=ClaimRole.NORMATIVE,
-        rationale="A self-authored test claim.",
-        supported_by=None,
-        copied_from=None,
-        self_source="Patch within 48 hours.",
-        qualifier=None,
-        effective_period=None,
-        revises=None,
-        dispositions={},
-        subject_definition=None,
-        claim_type_definition=None,
-    )
-    draft.prepare()
-
-    assert client.compiled is not None
-    assert client.compiled["reference_expectations"] == [
-        {
-            "tag": "playbill-authoring-reference-expectation-v1",
-            "payload_path": "statement.predicate",
-            "artifact_kind": "ClaimType",
-            "address": "secops.policy.patch_sla",
-            "minted_coordinate": coordinate.model_dump(mode="json"),
-        },
-        {
-            "tag": "playbill-authoring-reference-expectation-v1",
-            "payload_path": "statement.subject",
-            "artifact_kind": "Subject",
-            "address": "secops.policy/patch-sla",
-            "minted_coordinate": coordinate.model_dump(mode="json"),
-        },
-    ]
-    payload = client.compiled["payload"]
-    assert "reference_expectations" not in payload
-    assert "program_stamp" not in payload
-
-
-def test_plain_strings_never_forge_coordinate_assertions_or_change_yaml_shorthand(
-    tmp_path: Path,
-) -> None:
-    _workspace(tmp_path)
-    client = _Client()
-    pb = Cruxible._from_client(  # type: ignore[arg-type]
-        client, instance_id="inst_test", workspace=tmp_path
-    )
-    claim_id = "CLM-" + "1" * 32
-    common = {
-        "subject": "secops.policy/patch-sla.yaml",
-        "predicate": "secops.policy.patch_sla",
-        "value": 48,
-        "role": ClaimRole.NORMATIVE,
-        "rationale": "String references resolve at the daemon's accepted coordinate.",
-        "supported_by": None,
-        "copied_from": None,
-        "self_source": "Patch within 48 hours.",
-        "qualifier": None,
-        "effective_period": None,
-        "subject_definition": None,
-        "claim_type_definition": None,
-    }
-
-    fresh = pb.claim(**common, revises=None, dispositions={})  # type: ignore[arg-type]
-    revision = pb.claim(  # type: ignore[arg-type]
-        **common,
-        revises=claim_id,
-        dispositions={claim_id: Disposition.SUPPORT},
-    )
-
-    assert fresh.payload.statement.subject == revision.payload.statement.subject
-    assert fresh.payload.statement.subject.artifact_path == (
-        "subjects/secops.policy/patch-sla.json"
-    )
-    assert fresh.reference_expectations == ()
-    assert revision.reference_expectations == ()
-
-
-def test_capture_ref_builds_v3_authoring_and_owns_the_contract_expectation(
-    tmp_path: Path,
-) -> None:
-    _workspace(tmp_path)
-    pb = Cruxible._from_client(  # type: ignore[arg-type]
-        _Client(),
-        instance_id="inst_test",
-        workspace=tmp_path,
-    )
-    capture = CaptureRef(
-        capture_digest="sha256:" + "7" * 64,
-        contract_address="capture-contracts/repo.work-items.json",
-        coordinate=pb.coordinate,
-        citation_role="evidence",
-    )
-
-    draft = pb.claim(
-        subject="secops.policy/patch-sla",
-        predicate="secops.policy.patch_sla",
-        value=48,
-        role=ClaimRole.NORMATIVE,
-        rationale="Reuse the already accepted observation.",
-        supported_by=capture,
-        copied_from=None,
-        self_source=None,
-        qualifier=None,
-        effective_period=None,
-        revises=None,
-        dispositions={},
-        subject_definition=None,
-        claim_type_definition=None,
-    )
-
-    assert isinstance(draft.payload, ClaimAuthoringPayload)
-    assert draft.payload.source.capture_digest == capture.capture_digest
-    assert [item.payload_path for item in draft.reference_expectations] == ["source"]
-    assert draft.reference_expectations[0].address == capture.contract_address
-
-
 def test_claim_view_mints_capture_refs_from_typed_admission_accounts(tmp_path: Path) -> None:
     _workspace(tmp_path)
 
@@ -1160,42 +673,6 @@ def test_claim_view_mints_capture_refs_from_typed_admission_accounts(tmp_path: P
     assert capture.capture_digest == "sha256:" + "7" * 64
     assert capture.contract_address == "capture-contracts/repo.work-items.json"
     assert capture.citation_role == "evidence"
-
-
-def test_capture_ref_from_a_copy_cannot_be_promoted_to_independent_evidence(
-    tmp_path: Path,
-) -> None:
-    _workspace(tmp_path)
-    pb = Cruxible._from_client(  # type: ignore[arg-type]
-        _Client(),
-        instance_id="inst_test",
-        workspace=tmp_path,
-    )
-    capture = CaptureRef(
-        capture_digest="sha256:" + "7" * 64,
-        contract_address="capture-contracts/repo.work-items.json",
-        coordinate=pb.coordinate,
-        citation_role="copy",
-    )
-
-    with pytest.raises(ValueError, match="cannot be promoted to independent evidence"):
-        pb.claim(
-            subject="secops.policy/patch-sla",
-            predicate="secops.policy.patch_sla",
-            value=48,
-            role=ClaimRole.NORMATIVE,
-            rationale="A projection copy is not independent support.",
-            supported_by=capture,
-            copied_from=None,
-            self_source=None,
-            qualifier=None,
-            effective_period=None,
-            revises=None,
-            dispositions={},
-            subject_definition=None,
-            claim_type_definition=None,
-        )
-    assert capture.coordinate == pb.coordinate
 
 
 def test_connect_accepts_current_daemon_package_with_current_served_snapshot(
@@ -1338,166 +815,6 @@ def test_connect_across_patch_skew_serves_reads_and_refuses_writes_before_sendin
             cx.proposal(proposal).reject(reason="no")
         assert not [path for path in paths if path.endswith(("/activate", "/reject"))]
         assert paths.count("/version") == 1
-
-
-def test_refusal_diagnostic_maps_exact_payload_path_to_the_call_expression(
-    tmp_path: Path,
-) -> None:
-    _workspace(tmp_path)
-
-    class _RefusingClient(_Client):
-        def compile_authoring(
-            self, _instance_id: str, **values: object
-        ) -> api.AuthoringPreflightResult:
-            self.compiled = dict(values)
-            return stub_preflight_result(
-                verdict="refused",
-                intent_id="AIT-" + "1" * 32,
-                diagnostics=(
-                    stub_diagnostic(
-                        "cruxible.test.role_refused",
-                        "role is not admitted",
-                        stage="admission",
-                        offending_element="statement.role",
-                    ),
-                ),
-            )
-
-    pb = Cruxible._from_client(  # type: ignore[arg-type]
-        _RefusingClient(), instance_id="inst_test", workspace=tmp_path
-    )
-    intent = pb.claim(
-        subject="secops.policy/patch-sla",
-        predicate="secops.policy.patch_sla",
-        value=48,
-        role=ClaimRole.NORMATIVE,
-        rationale="Map this refusal to its exact decision.",
-        supported_by=None,
-        copied_from=None,
-        self_source="Patch within 48 hours.",
-        qualifier=None,
-        effective_period=None,
-        revises=None,
-        dispositions={},
-        subject_definition=None,
-        claim_type_definition=None,
-    ).prepare()
-
-    diagnostic = intent.diagnostics[0]
-    assert diagnostic.offending_element == "statement.role"
-    assert diagnostic.call_site is not None
-    assert diagnostic.call_site.expression == "ClaimRole.NORMATIVE"
-
-
-def test_exact_content_authors_the_object_the_wire_has_always_carried(tmp_path: Path) -> None:
-    _workspace(tmp_path)
-    client = _Client()
-    pb = Cruxible._from_client(client, instance_id="inst_test", workspace=tmp_path)
-    with pytest.raises(
-        ExactContentTypeError, match="prose lives in Documents; cite a Document section"
-    ):
-        pb.claim(
-            predicate="docs.exact",
-            value=ExactContent("the ruling exactly as it was written\n"),
-            rationale="The bytes are the object.",
-            self_source="body",
-            **_OBJECT_KIND_CLAIM_DEFAULTS,
-        )
-
-
-def test_exact_content_keeps_bytes_that_are_not_text(tmp_path: Path) -> None:
-    _workspace(tmp_path)
-    client = _Client()
-    pb = Cruxible._from_client(client, instance_id="inst_test", workspace=tmp_path)
-    with pytest.raises(
-        ExactContentTypeError, match="prose lives in Documents; cite a Document section"
-    ):
-        pb.claim(
-            predicate="docs.exact",
-            value=ExactContent(b"\xff\xfe not utf-8"),
-            rationale="The bytes are the object.",
-            self_source="body",
-            **_OBJECT_KIND_CLAIM_DEFAULTS,
-        )
-
-
-def test_exact_content_on_a_literal_predicate_refuses_before_the_wire(
-    tmp_path: Path,
-) -> None:
-    """The preflight kind check: exact bytes name their own kind, so the only
-    question left is whether the predicate states one."""
-
-    _workspace(tmp_path)
-    client = _Client()
-    pb = Cruxible._from_client(  # type: ignore[arg-type]
-        client,
-        instance_id="inst_test",
-        workspace=tmp_path,
-    )
-
-    with pytest.raises(ExactContentTypeError) as refused:
-        pb.claim(
-            predicate="docs.plain",
-            value=ExactContent("a body a literal predicate cannot hold"),
-            rationale="The predicate states a literal.",
-            self_source="literal predicate",
-            **_OBJECT_KIND_CLAIM_DEFAULTS,  # type: ignore[arg-type]
-        )
-
-    assert refused.value.code == "cruxible.sdk.exact_content_retired"
-    assert "docs.plain" in str(refused.value)
-    assert "cite a Document section" in str(refused.value)
-
-
-def test_a_string_value_reads_the_object_kind_from_the_sets_own_definition(
-    tmp_path: Path,
-) -> None:
-    """Card 85: the same set already answered, so the accepted coordinate is not asked.
-
-    The typed ref path never needed a lookup. The string convenience path did,
-    and it went straight past the definition sitting in this very set to read
-    the accepted ClaimType -- which in a first generation is a coordinate that
-    does not exist yet.
-    """
-
-    _workspace(tmp_path)
-    client = _Client()
-    pb = Cruxible._from_client(  # type: ignore[arg-type]
-        client,
-        instance_id="inst_test",
-        workspace=tmp_path,
-    )
-    reads_before = client.claim_type_reads
-
-    draft = pb.changes(rationale="Define the predicate and state one Claim under it.")
-    draft.claim_type(build_claim_type("sec.vuln.affects", value_type=("sec.package",)))
-    draft.claim(
-        subject="sec.vuln/cve-2026-0001",
-        predicate="sec.vuln.affects",
-        value="sec.package/click",
-        role=ClaimRole.OBSERVATION,
-        rationale="The advisory names this package.",
-        supported_by=None,
-        copied_from=None,
-        self_source="affects: click\n",
-        qualifier=None,
-        effective_period=None,
-        revises=None,
-        dispositions={},
-        subject_definition=None,
-        claim_type_definition=None,
-    )
-
-    compiled = draft._compiled()
-    claim = next(
-        member
-        for member in compiled.payload.members
-        if member.model_dump(mode="json")["tag"].startswith("cruxible-claim-authoring-payload-")
-    )
-
-    assert isinstance(claim.statement.object, SubjectClaimObject)
-    assert claim.statement.object.address.artifact_path == "subjects/sec.package/click.json"
-    assert client.claim_type_reads == reads_before, "the set's own definition answered"
 
 
 def test_sdk_measure_and_readings_carry_the_run_and_observation_basis(tmp_path: Path) -> None:

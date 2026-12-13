@@ -85,11 +85,19 @@ from cruxible_client.contracts.capture_contract_inputs import (
 from cruxible_client.contracts.capture_reads import BodyRestricted as BodyRestricted
 from cruxible_client.contracts.change_control import StateCoordinate
 from cruxible_client.contracts.claim_evidence import ClaimsDiagnostic, RunCompleteness
+from cruxible_client.contracts.claim_type_inputs import (
+    ClaimTypeLintCode as ClaimTypeLintCode,
+)
+from cruxible_client.contracts.claim_type_inputs import (
+    ClaimTypeLintWarning as ClaimTypeLintWarning,
+)
+from cruxible_client.contracts.claim_type_inputs import (
+    ClaimTypeProposalLint as ClaimTypeProposalLint,
+)
 from cruxible_client.contracts.claim_type_structure import (
     is_observation_only_claim_type as is_observation_only_claim_type,
 )
 from cruxible_client.contracts.claims import ClaimStatementCard as ClaimStatementCard
-from cruxible_client.contracts.codes import CurrentCode
 from cruxible_client.contracts.compact_query import (
     QUERY_ANSWER_MAX_RESULTS as QUERY_ANSWER_MAX_RESULTS,
 )
@@ -1277,51 +1285,6 @@ class LedgerMirrorCleared(BaseModel):
     previous_mirror_url: str | None = None
     #: A preview's accepted coordinate; commit it with ``at`` set to its git oid.
     coordinate: AcceptedCoordinate | None = None
-
-
-ClaimTypeLintCode: TypeAlias = Literal[
-    "cruxible.claim_type.evidence_policy_admits_no_accepted_contract",
-    "cruxible.claim_type.anticipated_source_contract_omitted",
-    "cruxible.claim_type.attestation_threshold_disabled",
-    # A permitted role no evidence rule admits: a write in that role lands uncovered.
-    "cruxible.claim_type.permitted_role_unadmitted",
-    # The field's short name is reserved, so it always reads by its full predicate.
-    "cruxible.claim_type.field_name_reserved",
-    "cruxible.claim_type.inverse_on_enum_or_boolean",
-    "cruxible.claim_type.stale_eligible_never_current",
-    "cruxible.claim_type.description_missing",
-    "cruxible.claim_type.subject_kind_undeclared",
-    # Definition-time modelling hints: a field naming what the ledger records, a
-    # long free string (prose), an enum whose members name things (a kind).
-    "cruxible.claim_type.field_restates_ledger",
-    "cruxible.claim_type.string_holds_prose",
-    "cruxible.claim_type.enum_members_name_things",
-]
-
-
-class ClaimTypeLintWarning(BaseModel):
-    """One advisory finding about a ClaimType's evidence policy, with its fix."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    code: Annotated[ClaimTypeLintCode, CurrentCode]
-    field_path: str
-    source_id: str | None = None
-    # Evidence-policy warnings name the contract they concern; others name none.
-    contract_identity: str | None = None
-    contract_digest: str | None = None
-    #: The rule fragment that would resolve the warning, as authored input.
-    replacement_rule_fragment: dict[str, Any]
-    #: The definition warned about (``ClaimType:<predicate>``,
-    #: ``SubjectKind:<name>``) when one lint covers several: a change set's.
-    artifact: str | None = Field(default=None, exclude_if=lambda value: value is None)
-
-
-class ClaimTypeProposalLint(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    tag: Literal["playbill-claim-type-proposal-lint-v1"] = "playbill-claim-type-proposal-lint-v1"
-    warnings: tuple[ClaimTypeLintWarning, ...]
 
 
 class ClaimTypeInputProposalResult(BaseModel):

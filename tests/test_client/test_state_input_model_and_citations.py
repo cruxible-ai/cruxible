@@ -1616,12 +1616,9 @@ def test_procedure_run_evidence_and_c14_withholding_direct(
         ],
         returns=ReturnFields(fields={"pub_count": "$ext_pub.count", "sec_count": "$ext_sec.count"}),
     )
-    intent = (
-        cx.change_set(rationale="Author direct capture consumer")
-        .procedure(definition=ProcedureInput(kind="procedure", spec=proc_spec))
-        .submit()
-    )
-    assert intent.outcome is not None and intent.outcome.status == "landed"
+    with cx.tx(because="Author direct capture consumer") as tx_proc:
+        tx_proc.add_definitions(ProcedureInput(kind="procedure", spec=proc_spec))
+    assert tx_proc.receipt is not None and tx_proc.receipt.status == "accepted"
 
     proc_handle = cx.accepted_procedure("sym.inspect_caps")
     run_state = proc_handle.run(input=proc_handle.input())
@@ -1819,17 +1816,39 @@ def test_live_line_run_state_input_model_accumulate_and_run_source_captures(
     test_echo = test_doc["summary"][0]["digest_json"]
 
     # Register, publish, bind Line + settle Mandate, and run live!
-    intent = pipe.submit()
-    assert intent.outcome is not None and intent.outcome.status == "landed"
+    with cx.tx(because="Register sym.live_pipe pipeline") as tx_reg:
+        tx_reg.stage(pipe)
+    assert tx_reg.receipt is not None and tx_reg.receipt.status == "accepted"
     pub = pipe.publish_provider(reducer_file, fn="reduce", runtime_wheel=runtime)
     assert pub.install.registered, pub.install
-    bind_intent = pipe.bind_line(
-        max_authority="settle",
-        mandate="settle",
-        allow_create=True,
-        expires="P30D",
-    ).submit()
-    assert bind_intent.outcome is not None and bind_intent.outcome.status == "landed"
+    pipe_bound = cx.pipeline(
+        "sym.live_pipe",
+        inputs=[
+            cx.file_input(
+                "feed",
+                capture_contract="sym.live_feed",
+                logical_source="sym.live_feed",
+                path="feeds/update.json",
+            ),
+            cx.state_input("items", model=Item),
+            cx.state_input("single_item", model=Item, subject="item-a"),
+            cx.state_input("retired_item", model=Item, subject="item-b"),
+        ],
+        outputs=[
+            Item.emit(cx, fields=["status", "tags", "aliases"], role="normative"),
+            Summary.emit(cx, role="normative"),
+        ],
+        fn=ns["reduce"],
+    )
+    with cx.tx(because="Bind sym.live_pipe Line and settle Mandate") as tx_bind:
+        tx_bind.stage(
+            pipe_bound,
+            provider=pub,
+            mandate="settle",
+            allow_create=True,
+            expires="P30D",
+        )
+    assert tx_bind.receipt is not None and tx_bind.receipt.status == "accepted"
 
     run = cx.line("sym.live_pipe").run()
     assert run.succeeded, (run.status, run.outcome.terminal)

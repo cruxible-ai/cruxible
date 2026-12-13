@@ -111,17 +111,38 @@ def test_same_write_subject_and_note_via_world_sdk_and_cli_json(
     http, instance_id, _ = playbill_http
 
     # Register one minted kind alongside the seeded keyed project.work_item kind.
-    minted_kind = "project.finding"
-    kind_changes = cx.changes(rationale="Register minted finding kind.")
-    kind_changes.field(
-        minted_kind,
-        "summary",
-        "string{min_len: 1, max_len: 200}",
-        description="Finding summary.",
+    from cruxible_client.contracts.authoring.inputs import ClaimTypeInput, SubjectKindInput
+    from cruxible_client.contracts.claim_type_inputs import (
+        ClaimTypeInputRecord,
+        lower_claim_type_input,
     )
-    kind_changes.subject_kind(name=minted_kind, minted=True)
-    seeded_kind = kind_changes.submit()
-    assert seeded_kind.outcome is not None and seeded_kind.outcome.status == "landed"
+
+    minted_kind = "project.finding"
+    summary_ct = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": f"{minted_kind}.summary",
+                "allowed_subject_kinds": [minted_kind],
+                "value": "string{min_len: 1, max_len: 200}",
+                "cardinality": "one",
+                "permitted_roles": ["normative"],
+                "default_role": "normative",
+                "description": "Finding summary.",
+            }
+        ),
+        tree={},
+    )
+    with cx.tx(because="Register minted finding kind.") as seed_tx:
+        seed_tx.add_definitions(
+            SubjectKindInput(
+                kind="subject_kind",
+                name=minted_kind,
+                minted=True,
+                description="Minted finding subject.",
+            ),
+            ClaimTypeInput(kind="claim_type", claim_type=summary_ct),
+        )
+    assert seed_tx.receipt is not None and seed_tx.receipt.status == "accepted"
     cx.refresh()
     # 1. SDK cx.tx(): minted Subject + Note with dry_run / submit parity.
     with cx.tx(because="Preview minted + note.", dry_run=True) as dry_tx:

@@ -38,6 +38,7 @@ import re
 import shlex
 from collections import ChainMap
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
@@ -58,6 +59,7 @@ from cruxible_client.contracts.authoring.models import (
     AuthoringExistingClaimDisposition,
     AuthoringIntent,
     AuthoringNoneClaimObject,
+    AuthoringPayload,
     AuthoringReferenceExpectation,
     AuthoringSlotExpectation,
     ChangeSetAuthoringPayload,
@@ -246,6 +248,7 @@ from cruxible_client.contracts.write import (
 )
 from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
 from cruxible_core.authoring.lowering import (
+    CHANGE_SET_SINGLETON_ONLY_MEMBERS,
     AuthoringLoweringError,
     claim_staging_order,
     subject_creation_paths,
@@ -636,10 +639,10 @@ def _sdk_create_repair(kind: str, keys: Sequence[str], named: str) -> str:
     parts = ", ".join(
         f"{json.dumps(predicate.removeprefix(kind + '.'))}: <value>" for predicate in keys
     )
-    key = f", key={{{parts}}}" if keys else ""
+    key = f", create_key={{{parts}}}" if keys else ""
     return (
-        f"Create it in this write: new = batch.create({json.dumps(kind)}{key}), and pass new "
-        f"where this change names {named} (or pass a cx.new_subject(...) draft there)"
+        f"Create it in this transaction: new = tx.put_raw({json.dumps(kind)}{key}), and pass new "
+        f"where this change names {named}"
     )
 
 
@@ -2524,8 +2527,8 @@ class _Planner:
                 change=index,
                 repair=(
                     f"Declare `inverse` on ClaimType {claim_type.predicate} (its "
-                    "key and evidence_rules) through claim-type propose; or retire the values "
-                    "that no longer hold"
+                    "key and evidence_rules) through `cruxible write` (or `cruxible vocabulary "
+                    "apply`); or retire the values that no longer hold"
                 ),
                 field_path=path,
             )
@@ -5996,7 +5999,7 @@ def _first_cycle(edges: Mapping[int, set[int]]) -> tuple[int, ...]:
 
 @dataclass(frozen=True)
 class _Lowered:
-    payload: ChangeSetAuthoringPayload
+    payload: AuthoringPayload
     claim_ids: tuple[str, ...]
     identity_by_change: dict[int, str]
     # Maps canonical member identity back to the caller's original request change index
@@ -6044,6 +6047,9 @@ def _lower(
     drafts: list[tuple[int | None, AuthoringChangeSetMember]] = [
         (None, def_member) for def_member in plan.definition_members
     ]
+    definition_identities = {
+        authoring_member_identity(def_member) for def_member in plan.definition_members
+    }
     drafts.extend((None, source_member) for source_member in plan.source_members)
     drafts.extend(
         (plan.creation_changes.get(creation.member_identity), creation)
@@ -6182,8 +6188,16 @@ def _lower(
                         planned_at=planned_at,
                     )
                 )
+    definition_positions = frozenset(
+        position for position, identity in enumerate(ordered) if identity in definition_identities
+    )
     base_expectations = _pinned_claims(
-        members, minted=set(claim_ids), planned_at=planned_at, slots=pins
+        members,
+        minted=set(claim_ids),
+        planned_at=planned_at,
+        slots=pins,
+        read_at=read_at,
+        definition_positions=definition_positions,
     )
     if extra_expectations:
         deduped: dict[
@@ -6212,8 +6226,14 @@ def _lower(
         for identity, (index, _member) in by_identity.items()
         if index is not None and index in planned_by_index
     }
+    singleton_types = tuple(item.payload for item in CHANGE_SET_SINGLETON_ONLY_MEMBERS)
+    payload: AuthoringPayload = (
+        cast(AuthoringPayload, members[0])
+        if len(members) == 1 and isinstance(members[0], singleton_types)
+        else ChangeSetAuthoringPayload(members=tuple(members), rationale=rationale)
+    )
     return _Lowered(
-        payload=ChangeSetAuthoringPayload(members=tuple(members), rationale=rationale),
+        payload=payload,
         claim_ids=tuple(claim_ids),
         identity_by_change=identity_by_change,
         request_change_by_identity=request_change_by_identity,
@@ -6227,6 +6247,8 @@ def _pinned_claims(
     minted: set[str],
     planned_at: AcceptedProjectionCoordinate,
     slots: Mapping[int, _SlotPin],
+    read_at: AcceptedProjectionCoordinate | None = None,
+    definition_positions: AbstractSet[int] = frozenset(),
 ) -> tuple[AuthoringReferenceExpectation | AuthoringSlotExpectation, ...]:
     """Pin what the plan read: each slot's live membership, and each Claim's version.
 
@@ -6235,31 +6257,39 @@ def _pinned_claims(
     membership at the head the candidate is evaluated at, and settlement
     refuses any other head, so a Claim that joined or left a slot refuses the
     write before it becomes a proposal anyone could activate. The Claim pins
-    add that each named Claim is still the version the plan read.
+    add that each named Claim is still the version the plan read (or, for
+    caller-authored Claim definitions in ``definition_positions``, the version
+    at the caller's ``read_at`` coordinate when supplied).
     """
 
     coordinate = AcceptedCoordinate.from_internal(planned_at)
-    pins: list[tuple[str, str]] = []
+    definition_coordinate = AcceptedCoordinate.from_internal(read_at or planned_at)
+    pins: list[tuple[str, str, AcceptedCoordinate]] = []
     for position, member in enumerate(members):
         prefix = f"members[{position}]"
+        pin_coord = definition_coordinate if position in definition_positions else coordinate
         if isinstance(member, ClaimRetirementMember):
-            pins.append((f"{prefix}.retires", member.retires))
+            pins.append((f"{prefix}.retires", member.retires, pin_coord))
         elif isinstance(member, ClaimAuthoringPayload):
             if member.revises is not None:
-                pins.append((f"{prefix}.revises", member.revises))
+                pins.append((f"{prefix}.revises", member.revises, pin_coord))
             for ordinal, item in enumerate(member.existing_claim_dispositions):
                 if item.claim_id not in minted:
                     pins.append(
-                        (f"{prefix}.existing_claim_dispositions[{ordinal}].claim_id", item.claim_id)
+                        (
+                            f"{prefix}.existing_claim_dispositions[{ordinal}].claim_id",
+                            item.claim_id,
+                            pin_coord,
+                        )
                     )
     expectations: list[AuthoringReferenceExpectation | AuthoringSlotExpectation] = [
         AuthoringReferenceExpectation(
             payload_path=path,
             artifact_kind="Claim",
             address=claim_id,
-            minted_coordinate=coordinate,
+            minted_coordinate=pin_coord,
         )
-        for path, claim_id in pins
+        for path, claim_id, pin_coord in pins
     ]
     expectations.extend(
         AuthoringSlotExpectation(
@@ -6300,7 +6330,7 @@ def _bind_pending(
     Work grows with this change set and indexed identity probes, never the instance.
     """
 
-    if not plan.pending:
+    if not plan.pending or not isinstance(lowered.payload, ChangeSetAuthoringPayload):
         return
     paths = subject_creation_paths(
         instance,
@@ -6522,8 +6552,6 @@ def _render_evidence_repair(
             f"--because {shlex.quote(because)} --capture {placeholder}{role}{contend}"
         )
     if surface == "sdk":
-        # Rendered against the builder signatures: ``cx.set`` takes ``because``;
-        # a batch ``add`` does not, so it goes on ``cx.changes`` instead.
         arguments = [json.dumps(subject), json.dumps(change.field), json.dumps(value)]
         options = [f"evidence=CaptureEvidence(capture={json.dumps(placeholder)})"]
         if change.role is not None:
@@ -6536,8 +6564,7 @@ def _render_evidence_repair(
                 f"{', '.join(options)})"
             )
         return (
-            f"cx.changes(because={json.dumps(because)})"
-            f".add({', '.join([*arguments, *options])}).write()"
+            f"cx.add({', '.join(arguments)}, because={json.dumps(because)}, {', '.join(options)})"
         )
     evidence = json.dumps({"kind": "capture", "capture": placeholder})
     if isinstance(change, SetChange):
@@ -7177,6 +7204,49 @@ def _refusal(error: WriteRefusalError | ReadRefusalError) -> WriteRefusal:
     )
 
 
+def _definition_lint(
+    instance: PlaybillInstance,
+    plan: _Plan,
+    lowered: _Lowered,
+    coordinate: AcceptedProjectionCoordinate,
+) -> Any:
+    """Compute advisory vocabulary lint only when this write carries definitions."""
+
+    if not plan.definition_members:
+        return None
+    from cruxible_client.contracts import ClaimTypeProposalLint
+    from cruxible_core.service.authoring.lints import lint_authoring_payload
+
+    lint = lint_authoring_payload(instance, lowered.payload, coordinate=coordinate)
+    if lint is None:
+        return None
+    return ClaimTypeProposalLint.model_validate(lint.model_dump(mode="json"))
+
+
+def _definition_kit_warnings(
+    instance: PlaybillInstance,
+    plan: _Plan,
+    candidate_digest: str | None,
+) -> tuple[str, ...]:
+    """Warnings for kit-bundled definitions retired by this write (S7)."""
+
+    if not plan.definition_members or candidate_digest is None:
+        return ()
+    from cruxible_core.service.discovery.kit_owners import kit_retirement_warnings
+
+    return kit_retirement_warnings(instance, candidate_digest)
+
+
+def _definition_frontier(plan: _Plan, preflight: PreflightResult | None) -> Any:
+    """Expose structured preflight diagnostics when a definition write refuses."""
+
+    if not plan.definition_members or preflight is None or preflight.verdict == "passed":
+        return None
+    from cruxible_client.contracts.authoring.models import DiagnosticFrontier
+
+    return DiagnosticFrontier.model_validate(preflight.frontier.model_dump(mode="json"))
+
+
 def _preflight_refusal(result: PreflightResult, lowered: _Lowered | None = None) -> WriteRefusal:
     diagnostics = result.frontier.diagnostics
     if not diagnostics:
@@ -7186,7 +7256,11 @@ def _preflight_refusal(result: PreflightResult, lowered: _Lowered | None = None)
     first = diagnostics[0]
     change: int | None = None
     element = first.offending_element or ""
-    if lowered is not None and element.startswith("members["):
+    if (
+        lowered is not None
+        and isinstance(lowered.payload, ChangeSetAuthoringPayload)
+        and element.startswith("members[")
+    ):
         position = element[len("members[") :].split("]", 1)[0]
         if position.isdigit():
             identity = authoring_member_identity(lowered.payload.members[int(position)])
@@ -7697,8 +7771,30 @@ def _service_write(
             subjects_added=subjects_added,
             coordinate=compact_coordinate(instance, head),
             refusal=refusal,
+            frontier=_definition_frontier(plan, intent.last_preflight),
+            lint=_definition_lint(instance, plan, lowered, head),
         )
+    kit_warnings = _definition_kit_warnings(instance, plan, status.candidate_digest)
     if status.state == "accepted":
+        if status.proposal_id is None and _no_proposal_is_unchanged(plan, request):
+            unchanged_coord = (
+                head
+                if status.accepted_generation is None
+                else instance.resolve_accepted_coordinate(
+                    git_oid=status.accepted_generation.git_oid,
+                    semantic_root=status.accepted_generation.semantic_root,
+                    generation_root=status.accepted_generation.generation_root,
+                    compiler_digest=status.accepted_generation.compiler_digest,
+                )
+            )
+            return WriteOutcome(
+                status="unchanged",
+                changes=_unchanged_at(instance, unchanged_coord, plan, changes),
+                coordinate=compact_coordinate(instance, unchanged_coord),
+                accepted_coordinate=_full(unchanged_coord) if request.full_coordinate else None,
+                lint=_definition_lint(instance, plan, lowered, unchanged_coord),
+                kit_warnings=kit_warnings,
+            )
         return _accepted(
             instance,
             plan=plan,
@@ -7709,6 +7805,8 @@ def _service_write(
             subjects_added=subjects_added,
             proposal=None,
             candidate=admitted[-1] if admitted else None,
+            lint=_definition_lint(instance, plan, lowered, head),
+            kit_warnings=kit_warnings,
         )
     assert status.proposal_id is not None
     proposal_id = status.proposal_id
@@ -7881,6 +7979,7 @@ def _service_write(
                 return WriteOutcome(
                     status="awaiting_approval",
                     changes=changes,
+                    definitions_applied=len(plan.definition_members) or None,
                     subjects_added=subjects_added,
                     proposal=WriteProposalRef(
                         proposal_id=receipt.proposal_id, state="awaiting_external_approval"
@@ -7888,6 +7987,8 @@ def _service_write(
                     coordinate=compact_coordinate(instance, checked_at),
                     approval=approval,
                     blast_radius=recompiled_blast_radius,
+                    lint=_definition_lint(instance, plan, lowered, checked_at),
+                    kit_warnings=_definition_kit_warnings(instance, plan, receipt.candidate_digest),
                     next=approval.approve or approval.activate,
                 )
         if (
@@ -7924,6 +8025,8 @@ def _service_write(
                 proposal=WriteProposalRef(proposal_id=receipt.proposal_id, state="accepted"),
                 candidate=admitted[-1] if admitted else None,
                 blast_radius=pre_blast_radius,
+                lint=_definition_lint(instance, plan, lowered, evaluated_at),
+                kit_warnings=kit_warnings,
             )
         return WriteOutcome(
             status="refused",
@@ -8000,6 +8103,8 @@ def _service_write(
         blast_radius=blast_radius,
         warnings=warnings,
         retained_citations_omitted=retained_omitted,
+        lint=_definition_lint(instance, plan, lowered, evaluated_at),
+        kit_warnings=kit_warnings,
         next=approval.approve or approval.activate,
     )
 
@@ -8042,6 +8147,7 @@ def _already_done(
             changes=changes,
             coordinate=compact_coordinate(instance, head),
             base=None if request.dry_run else compact_coordinate(instance, head),
+            accepted_coordinate=_full(head) if request.full_coordinate else None,
             warnings=warnings,
             next=None if first is None else _render_get(request.surface, first),
         )
@@ -8049,6 +8155,7 @@ def _already_done(
         status="unchanged",
         changes=changes,
         coordinate=compact_coordinate(instance, head),
+        accepted_coordinate=_full(head) if request.full_coordinate else None,
         warnings=warnings,
         next=None if first is None else _render_get(request.surface, first),
     )
@@ -8353,6 +8460,8 @@ def _accepted(
     proposal: WriteProposalRef | None,
     candidate: CandidateRecord | None = None,
     blast_radius: Any = None,
+    lint: Any = None,
+    kit_warnings: tuple[str, ...] = (),
 ) -> WriteOutcome:
     coordinate = (
         instance.accepted_coordinate()
@@ -8389,9 +8498,17 @@ def _accepted(
         blast_radius=blast_radius,
         warnings=warnings,
         retained_citations_omitted=retained_omitted,
+        lint=lint,
+        kit_warnings=kit_warnings,
         next=_first_repair(warnings)
         or (None if first is None else _render_get(request.surface, first)),
     )
+
+
+def _no_proposal_is_unchanged(plan: _Plan, request: WriteRequest) -> bool:
+    """Whether a zero-change write reports ``unchanged`` across preview and submit."""
+
+    return not request.docs and all(item.op in ("set", "add") for item in plan.changes)
 
 
 def _unchanged_at(
@@ -8431,6 +8548,16 @@ def _dry_run_snapshot_sizes(request: WriteRequest) -> dict[str, int]:
         if isinstance(reg.spec, SnapshotSourceSpec)
         and reg.spec.body_digest in inline_snapshot_digests
     }
+    from cruxible_client.contracts.authoring.inputs import SourceInput
+
+    for defn in request.definitions:
+        if (
+            isinstance(defn, SourceInput)
+            and not defn.retire
+            and isinstance(defn.spec, SnapshotSourceSpec)
+            and defn.spec.body_digest in inline_snapshot_digests
+        ):
+            sizes.setdefault(defn.spec.body_digest, defn.spec.byte_length)
     for change_item in request.changes:
         for ev in _iter_evidence_items(getattr(change_item, "evidence", None)):
             if (
@@ -8482,6 +8609,7 @@ def _dry_run(
         unchanged=lambda item: item.revises is not None and claim_path(item.revises) not in changed,
     )
     compact = compact_coordinate(instance, head)
+    lint = _definition_lint(instance, plan, lowered, head)
     if computed.result.verdict != "passed":
         return WriteOutcome(
             status="would_refuse",
@@ -8489,6 +8617,18 @@ def _dry_run(
             subjects_added=subjects_added,
             coordinate=compact,
             refusal=_preflight_refusal(computed.result, lowered),
+            frontier=_definition_frontier(plan, computed.result),
+            lint=lint,
+        )
+    from cruxible_core.authoring.preflight import preflight_changes_nothing
+
+    if _no_proposal_is_unchanged(plan, request) and preflight_changes_nothing(computed.result):
+        return WriteOutcome(
+            status="unchanged",
+            changes=_unchanged_at(instance, head, plan, changes),
+            coordinate=compact,
+            accepted_coordinate=_full(head) if request.full_coordinate else None,
+            lint=lint,
         )
     changed_map = {} if computed.lowered is None else dict(computed.lowered.changed_members)
     changes, warnings, retained_omitted = _with_verdicts(
@@ -8533,6 +8673,7 @@ def _dry_run(
             blast_radius=blast_radius,
             warnings=warnings,
             retained_citations_omitted=retained_omitted,
+            lint=lint,
             next=commit,
         )
     approvers = (
@@ -8556,6 +8697,7 @@ def _dry_run(
         ),
         warnings=warnings,
         retained_citations_omitted=retained_omitted,
+        lint=lint,
         next=commit,
     )
 

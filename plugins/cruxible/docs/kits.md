@@ -807,7 +807,7 @@ The base kit cannot be removed:
 ~~~text
 $ cruxible kit remove base
 Error: cruxible.kit.base_required: the base kit stays installed: it holds the capabilities and Contracts that workspace reads and web fetches name, and a definition it retired could not be added back.
-Repair: Leave the base kit installed; to stop using one of its definitions, retire that definition in an authored change (cruxible authoring submit).
+Repair: Leave the base kit installed; to stop using one of its definitions, retire that definition in an authored change (cruxible write).
 ~~~
 
 ## Automation that comes with a kit
@@ -837,7 +837,7 @@ The standard start:
    can take one grant, `scope: observations`, instead of a per-ClaimType
    scope ([Lines and
    automation](lines-and-automation.md#one-grant-for-a-line-that-observes)).
-2. **Submit** it (`cruxible authoring submit automation.json`) and **approve**
+2. **Submit** it (`cruxible write automation.json`) and **approve**
    the proposal under your approval policy. A Runbook may name Lines the same
    change set adds, and a Trigger may aim at a Runbook it adds.
 3. **Preview** the start: `cruxible runbook preview security.start` shows, per

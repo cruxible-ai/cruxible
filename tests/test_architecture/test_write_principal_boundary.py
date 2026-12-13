@@ -25,7 +25,7 @@ ROUTES = (
     REPO_ROOT / "src/cruxible_core/server/routes/playbill.py",
     REPO_ROOT / "src/cruxible_core/server/routes/hosted_instances.py",
 )
-BOUNDARY = frozenset({"_actor_id", "_write_actor_context", "_authoring_coordinator"})
+BOUNDARY = frozenset({"_actor_id", "_write_actor_context"})
 
 EXEMPT: dict[str, str] = {
     # Daemon-wide operator levers the runtime bootstrap secret drives before,

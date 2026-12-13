@@ -18,6 +18,7 @@ from cruxible_client.contracts.procedures.authored import (
     ClaimsStep,
     ProjectStep,
 )
+from cruxible_client.contracts.write import WriteRequest
 from cruxible_client.transport.http import CruxibleClient
 from tests.support.procedures import procedure_limits, procedure_spec_data, ref
 from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
@@ -67,18 +68,25 @@ def _members(*names: str) -> ChangeSetInput:
     )
 
 
+def _defs(payload: object) -> tuple[object, ...]:
+    if isinstance(payload, ChangeSetInput):
+        return payload.members
+    return (payload,)
+
+
 def _accept(http: TestClient, instance_id: str, key: Path, payload: object) -> str:
     transport = _transport(http)
-    compiled = transport.compile_authoring_input(
+    submitted = transport.write(
         instance_id,
-        input=payload.model_dump(mode="json"),  # type: ignore[attr-defined]
+        request=WriteRequest(
+            because="Accept line authoring fixtures.",
+            definitions=_defs(payload),  # type: ignore[arg-type]
+            accept="never",
+        ),
     )
-    assert compiled.verdict == "passed", compiled.frontier
-    submitted = transport.submit_authoring_intent(
-        instance_id, str(compiled.certificate.intent_id), accept="never"
-    )
-    proposal_id = submitted.status.proposal_id
-    assert proposal_id is not None
+    assert not submitted.refused, submitted
+    assert submitted.proposal is not None, submitted
+    proposal_id = submitted.proposal.proposal_id
     _approve_and_activate(http, instance_id, key, proposal_id)
     return proposal_id
 
@@ -134,10 +142,15 @@ def test_line_parameters_are_checked_against_the_procedure_input_at_authoring(
             line.model_copy(update={"parameters": {"count": 1}}),
         ),
     )
-    compiled = _transport(http).compile_authoring_input(
-        instance_id, input=change_set.model_dump(mode="json")
+    compiled = _transport(http).write(
+        instance_id,
+        request=WriteRequest(
+            because="Check line parameters.",
+            definitions=change_set.members,
+            dry_run=True,
+        ),
     )
-    assert compiled.verdict != "passed"
+    assert compiled.refused
     frontier = str(compiled.frontier)
     assert "cruxible.authoring.line_parameters_refused" in frontier
     assert "count" in frontier
@@ -174,10 +187,15 @@ def test_a_line_budget_wider_than_its_procedure_names_each_widened_cap(
     assert isinstance(line, LineInput)
     wide = line.model_copy(update={"budgets": {"max_items": 1000, "max_provider_calls": 100}})
     _accept(http, instance_id, key, _members("procedure"))
-    compiled = _transport(http).compile_authoring_input(
-        instance_id, input=wide.model_dump(mode="json")
+    compiled = _transport(http).write(
+        instance_id,
+        request=WriteRequest(
+            because="Check line budget caps.",
+            definitions=(wide,),
+            dry_run=True,
+        ),
     )
-    assert compiled.verdict != "passed"
+    assert compiled.refused
     frontier = str(compiled.frontier)
     assert "cruxible.authoring.line_budget_exceeds_caps" in frontier
     assert "max_items 1000 > 200" in frontier

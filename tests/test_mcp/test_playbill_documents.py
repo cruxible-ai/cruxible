@@ -69,7 +69,7 @@ def test_playbill_permission_tiers_separate_inert_proposal_approval_and_activati
     # Init is an MCP tool and the daemon's route alike, ADMIN-gated on both.
     assert TOOL_PERMISSIONS["cruxible_init"] == PermissionMode.ADMIN
     assert "cruxible_init" not in RUNTIME_OPERATION_PERMISSIONS
-    assert TOOL_PERMISSIONS["cruxible_authoring_submit_file"] == PermissionMode.GOVERNED_WRITE
+    assert TOOL_PERMISSIONS["cruxible_write"] == PermissionMode.GOVERNED_WRITE
 
 
 def test_playbill_handlers_decode_bytes_and_submit_only_public_attestation(monkeypatch) -> None:

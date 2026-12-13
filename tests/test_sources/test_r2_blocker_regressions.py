@@ -157,22 +157,19 @@ def test_r2_b2_refused_multi_change_batch_uploads_zero_bytes_to_cas(
     before_head = instance.accepted_coordinate().git_oid
 
     with pytest.raises(WriteRefusalError) as refused:
-        (
-            cx.changes(because="Batch where second change fails locally")
-            .set(
-                WI1,
-                "evidence_note",
-                "alpha",
-                evidence=SnapshotEvidence(snapshot=f"{f1}#Alpha valid line."),
+        with cx.tx(because="Batch where second change fails locally") as tx:
+            tx.update_raw(
+                KIND,
+                "wi-1",
+                evidence_note="alpha",
+                cite=SnapshotEvidence(snapshot=f"{f1}#Alpha valid line."),
             )
-            .set(
-                WI2,
-                "evidence_note",
-                "missing",
-                evidence=SnapshotEvidence(snapshot=f"{f2}#MISSING_ANCHOR_TEXT"),
+            tx.update_raw(
+                KIND,
+                "wi-2",
+                evidence_note="missing",
+                cite=SnapshotEvidence(snapshot=f"{f2}#MISSING_ANCHOR_TEXT"),
             )
-            .write()
-        )
     assert refused.value.error_code == "cruxible.snapshot.anchor_not_found"
     assert instance.accepted_coordinate().git_oid == before_head
     assert not instance.body_store().verify(d1), "refused batch must leave 0 bytes in CAS"

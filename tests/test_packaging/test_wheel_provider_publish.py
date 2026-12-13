@@ -51,10 +51,13 @@ import cruxible_client
 import cruxible_core
 from cruxible_client import Cruxible
 from cruxible_client.advanced import (
+    CapabilityInput,
+    CaptureContractInput,
     CaptureContractInputRecord,
     CaptureDecoding,
     CaptureDecodingLimits,
     CaptureLayout,
+    ContractInput,
     ExtractField,
     LayoutRecordSet,
 )
@@ -66,106 +69,115 @@ assert client_file.is_relative_to(venv_prefix), client_file
 assert core_file.is_relative_to(venv_prefix), core_file
 
 with Cruxible.connect() as cx:
-    rows = (
-        cx.change_set(rationale="Seed row and nested detail Contracts for wheel publish test.")
-        .contract(
-            "demo.feed.detail",
-            version=1,
-            fields={"code": "string{min_len: 1, max_len: 32}"},
-            description="Nested detail pinned by demo.feed.row.",
+    with cx.tx(because="Seed row and nested detail Contracts for wheel publish test.") as rows_tx:
+        rows_tx.add_definitions(
+            ContractInput(
+                kind="contract",
+                name="demo.feed.detail",
+                version=1,
+                fields={"code": "string{min_len: 1, max_len: 32}"},
+                description="Nested detail pinned by demo.feed.row.",
+            ),
+            ContractInput(
+                kind="contract",
+                name="demo.feed.row",
+                version=1,
+                fields={
+                    "item_id": "string{min_len: 1, max_len: 64}",
+                    "detail": "demo.feed.detail@1",
+                },
+                description="Row Contract for demo.feed.json.",
+            ),
+            ContractInput(
+                kind="contract",
+                name="demo.partial_struct.detail",
+                version=1,
+                fields={"code": "string{min_len: 1, max_len: 32}"},
+                description="Nested detail pinned by demo.partial_struct.row.",
+            ),
+            ContractInput(
+                kind="contract",
+                name="demo.partial_struct.row",
+                version=1,
+                fields={
+                    "item_id": "string{min_len: 1, max_len: 64}",
+                    "detail": "demo.partial_struct.detail@1",
+                },
+                description="Row Contract referenced via structured dict in partial --declares.",
+            ),
+            ContractInput(
+                kind="contract",
+                name="demo.partial_str.detail",
+                version=1,
+                fields={"note": "string{min_len: 1, max_len: 64}"},
+                description="Nested detail pinned by demo.partial_str.row.",
+            ),
+            ContractInput(
+                kind="contract",
+                name="demo.partial_str.row",
+                version=1,
+                fields={
+                    "item_id": "string{min_len: 1, max_len: 64}",
+                    "detail": "demo.partial_str.detail@1",
+                },
+                description="Row Contract referenced via string spelling in partial --declares.",
+            ),
         )
-        .contract(
-            "demo.feed.row",
-            version=1,
-            fields={
-                "item_id": "string{min_len: 1, max_len: 64}",
-                "detail": "demo.feed.detail@1",
-            },
-            description="Row Contract for demo.feed.json.",
-        )
-        .contract(
-            "demo.partial_struct.detail",
-            version=1,
-            fields={"code": "string{min_len: 1, max_len: 32}"},
-            description="Nested detail pinned by demo.partial_struct.row.",
-        )
-        .contract(
-            "demo.partial_struct.row",
-            version=1,
-            fields={
-                "item_id": "string{min_len: 1, max_len: 64}",
-                "detail": "demo.partial_struct.detail@1",
-            },
-            description="Row Contract referenced via structured dict in partial --declares.",
-        )
-        .contract(
-            "demo.partial_str.detail",
-            version=1,
-            fields={"note": "string{min_len: 1, max_len: 64}"},
-            description="Nested detail pinned by demo.partial_str.row.",
-        )
-        .contract(
-            "demo.partial_str.row",
-            version=1,
-            fields={
-                "item_id": "string{min_len: 1, max_len: 64}",
-                "detail": "demo.partial_str.detail@1",
-            },
-            description="Row Contract referenced via string spelling in partial --declares.",
-        )
-        .submit()
-    )
-    assert rows.outcome is not None and rows.outcome.status == "landed", rows.diagnostics
+    assert rows_tx.receipt is not None and rows_tx.receipt.status == "accepted", rows_tx.receipt
+    cx.refresh()
 
-    accepted = (
-        cx.change_set(rationale="Accept CaptureContract with structured row Contract.")
-        .capture_contract(
-            CaptureContractInputRecord(
-                name="demo.feed.json",
-                shape="foreign_span",
-                decoding=CaptureDecoding(
-                    format="json",
-                    limits=CaptureDecodingLimits(decoded_bytes=65536, depth=16, records=100),
+    with cx.tx(because="Accept CaptureContract with structured row Contract.") as acc_tx:
+        acc_tx.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="demo.feed.json",
+                    shape="foreign_span",
+                    decoding=CaptureDecoding(
+                        format="json",
+                        limits=CaptureDecodingLimits(decoded_bytes=65536, depth=16, records=100),
+                    ),
+                    layout=CaptureLayout(
+                        records={
+                            "rows": LayoutRecordSet(
+                                at="/rows/*",
+                                row="demo.feed.row@1",
+                                fields={
+                                    "item_id": ExtractField(at="/item_id"),
+                                    "detail": ExtractField(
+                                        at="/detail", type="demo.feed.detail@1"
+                                    ),
+                                },
+                            )
+                        }
+                    ),
                 ),
-                layout=CaptureLayout(
-                    records={
-                        "rows": LayoutRecordSet(
-                            at="/rows/*",
-                            row="demo.feed.row@1",
-                            fields={
-                                "item_id": ExtractField(at="/item_id"),
-                                "detail": ExtractField(at="/detail", type="demo.feed.detail@1"),
-                            },
-                        )
-                    }
-                ),
-            )
+            ),
+            ContractInput(
+                kind="contract",
+                name="demo.feed.in",
+                version=1,
+                fields={"doc": "capture<demo.feed.json>"},
+                description="Input referencing accepted CaptureKind demo.feed.json.",
+            ),
+            ContractInput(
+                kind="contract",
+                name="demo.feed.out",
+                version=1,
+                fields={"count": "int{min: 0}"},
+                description="Output count.",
+            ),
+            CapabilityInput(
+                kind="capability",
+                name="demo.feed.consume",
+                version=1,
+                description="Consume accepted demo.feed.json captures.",
+                effect="pure",
+                in_="demo.feed.in@1",
+                out="demo.feed.out@1",
+            ),
         )
-        .contract(
-            "demo.feed.in",
-            version=1,
-            fields={"doc": "capture<demo.feed.json>"},
-            description="Input referencing accepted CaptureKind demo.feed.json.",
-        )
-        .contract(
-            "demo.feed.out",
-            version=1,
-            fields={"count": "int{min: 0}"},
-            description="Output count.",
-        )
-        .capability(
-            "demo.feed.consume",
-            version=1,
-            description="Consume accepted demo.feed.json captures.",
-            effect="pure",
-            in_="demo.feed.in@1",
-            out="demo.feed.out@1",
-        )
-        .submit()
-    )
-    assert accepted.outcome is not None and accepted.outcome.status == "landed", (
-        accepted.diagnostics
-    )
+    assert acc_tx.receipt is not None and acc_tx.receipt.status == "accepted", acc_tx.receipt
 
     print(
         json.dumps(

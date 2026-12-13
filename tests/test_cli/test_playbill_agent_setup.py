@@ -237,10 +237,18 @@ def test_cosign_setup_on_an_existing_instance_gives_a_reviewer_that_can_approve(
     )  # fmt: skip
     assert added.exit_code == 0, added.output
     assert "Principal reviewer: registered and active" in added.output
-    example = _run("authoring", "example", "approval-policy", principal="owner")
+    from cruxible_client.authoring.examples import authoring_example
+
     policy = tmp_path / "policy.json"
-    policy.write_text(example.stdout[example.stdout.index("{") :])
-    submitted = _run("authoring", "submit", str(policy), principal="owner")
+    policy.write_text(
+        json.dumps(
+            {
+                "because": "Require independent approval.",
+                "definitions": [authoring_example("approval-policy").model_dump(mode="json")],
+            }
+        )
+    )
+    submitted = _run("write", str(policy), principal="owner")
     assert submitted.exit_code == 0, submitted.output
 
     # The owner's next change is a candidate it cannot land alone.

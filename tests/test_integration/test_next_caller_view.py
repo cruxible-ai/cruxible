@@ -35,7 +35,7 @@ def _conflict_with_uncovered_member() -> PlaybillNextItemV1:
         related_identities=(_CLAIM,),
         detail={"contender_count": 2, "predicate": "owner", "qualifier": None},
         repair=PlaybillNextRepairV1(
-            operation="cruxible.authoring.example",
+            operation="cruxible.write",
             target=_SUBJECT,
             required_change="revise_claims_into_distinct_qualifiers",
             arguments={"claim_ids": [_CLAIM]},
@@ -48,7 +48,7 @@ def _conflict_with_uncovered_member() -> PlaybillNextItemV1:
         related_identities=(_SUBJECT,),
         detail={"currency": "current", "predicate": "owner", "verdict": "uncovered"},
         repair=PlaybillNextRepairV1(
-            operation="cruxible.authoring.bind",
+            operation="cruxible.rebind",
             target=_CLAIM,
             required_change="add_admissible_evidence",
             arguments={"claim_id": "CLM-0001"},
@@ -158,7 +158,7 @@ def test_a_read_only_caller_keeps_the_row_and_its_nested_findings_withheld() -> 
     (finding,) = kept.findings
     assert finding.reason == "claim_uncovered" and finding.repair is None
     assert finding.repair_requires is not None
-    assert finding.repair_requires.tool == "cruxible_authoring_bind"
+    assert finding.repair_requires.tool == "cruxible_write"
 
 
 def _block_sync_row() -> PlaybillNextItemV1:
@@ -347,7 +347,7 @@ def _unreviewed_capture_row(subject: str) -> PlaybillNextItemV1:
         subject_identity=subject,
         detail={"claim_id": "CLM-0001", "capture_digest": "sha256:" + "c" * 64},
         repair=PlaybillNextRepairV1(
-            operation="cruxible.authoring.example",
+            operation="cruxible.write",
             target=subject,
             required_change="adjudicate_unreviewed_evidence",
             arguments={"claim_id": "CLM-0001", "capture_digest": "sha256:" + "c" * 64},
@@ -362,7 +362,7 @@ def _supporting_capture_row(subject: str) -> PlaybillNextItemV1:
         subject_identity=subject,
         detail={"claim_id": "CLM-0001", "capture_digest": "sha256:" + "d" * 64},
         repair=PlaybillNextRepairV1(
-            operation="cruxible.authoring.example",
+            operation="cruxible.write",
             target=subject,
             required_change="cite_supporting_evidence",
             arguments={"claim_id": "CLM-0001", "capture_digest": "sha256:" + "d" * 64},
@@ -450,8 +450,11 @@ _SDK_REPAIRS: tuple[tuple[str, dict[str, object]], ...] = (
         {"line": "hourly", "since": "2026-08-24T16:00:00Z", "until": "2026-08-24T17:00:00Z"},
     ),
     ("cruxible.prediction.settle", {"prediction_id": "RSC-0001"}),
-    ("cruxible.authoring.example", {"example": "procedure-mandate"}),
-    ("cruxible.authoring.submit", {"line": "hourly", "payload": _LINE_SUCCESSOR}),
+    (
+        "cruxible.write",
+        {"example": "procedure-mandate", "mandate_name": "triage", "line": "hourly"},
+    ),
+    ("cruxible.write", {"line": "hourly", "definitions": [_LINE_SUCCESSOR]}),
     ("cruxible.proposal.approve", {"proposal_id": "PRP-0001", "signer_id": "reviewer"}),
     ("cruxible.claim.retire", {"claim_id": "CLM-0001"}),
     ("cruxible.block.repin", {"source_id": "SRC-1", "block_id": "b1", "claim_id": "CLM-0001"}),
@@ -492,31 +495,36 @@ def test_the_inbox_repair_renders_on_every_surface() -> None:
 
 
 def test_the_line_successor_repair_carries_its_payload_on_every_surface() -> None:
-    """The settled-prior-refusals repair is a submit of the payload it names, as is."""
+    """The settled-prior-refusals repair is a write of the Line definition it names."""
     import json
     import shlex
 
     from cruxible_core.service.discovery.next import _repair_command
 
-    arguments = {"line": "hourly", "payload": _LINE_SUCCESSOR}
-    cli = _repair_command("cruxible.authoring.submit", arguments=arguments)
+    arguments = {"line": "hourly", "definitions": [_LINE_SUCCESSOR]}
+    cli = _repair_command("cruxible.write", arguments=arguments, operands=("because",))
     assert cli is not None
     head, here = cli.split(" <<< ", 1)
-    assert head == "cruxible authoring submit -"
+    assert head == "cruxible write --because '<TEXT>' -"
     (word,) = shlex.split(here)
-    assert json.loads(word) == _LINE_SUCCESSOR
-    assert _repair_command("cruxible.authoring.submit", arguments=arguments, surface="mcp") == (
-        f"cruxible_authoring_submit(payload={json.dumps(_LINE_SUCCESSOR)})"
+    assert json.loads(word) == {"definitions": [_LINE_SUCCESSOR]}
+    assert (
+        _repair_command("cruxible.write", arguments=arguments, surface="mcp", operands=("because",))
+        == f'cruxible_write(definitions={json.dumps([_LINE_SUCCESSOR])}, because="<TEXT>")'
     )
-    assert _repair_command("cruxible.authoring.submit", arguments=arguments, surface="sdk") == (
-        'cx.changes().line(name="hourly", procedure="triage", '
-        'max_authority="propose", parameters={"queue": "it\'s due"}, '
-        'budgets={"max_items": 5}, occurrence_epoch=2).submit()'
+    sdk = _repair_command(
+        "cruxible.write", arguments=arguments, surface="sdk", operands=("because",)
     )
-    # Without a payload there is nothing to submit, on any surface.
+    assert sdk is not None
+    assert sdk.startswith(
+        "from cruxible_client.contracts.authoring.inputs import LineInput; "
+        'cx.tx(because="<TEXT>").add_definitions(LineInput.model_validate('
+    )
+    assert sdk.endswith(")).commit()")
+    # Without definitions or changes there is nothing to compose, on any surface.
     for surface in (None, "mcp", "sdk"):
         assert (
-            _repair_command("cruxible.authoring.submit", arguments={}, surface=surface)  # type: ignore[arg-type]
+            _repair_command("cruxible.write", arguments={}, surface=surface)  # type: ignore[arg-type]
             is None
         )
 
@@ -530,20 +538,10 @@ def test_every_sdk_rendered_repair_is_python() -> None:
         _repair_command(operation, arguments=arguments, surface="sdk")  # type: ignore[arg-type]
         for operation, arguments in _SDK_REPAIRS
     ]
-    commands.append(
-        _item(
-            severity="warning",
-            reason="claim_new_evidence_unreviewed",
-            subject_identity=_CLAIM,
-            detail={},
-            repair=_repair(_unreviewed_capture_row(_CLAIM)).model_copy(update={"command": None}),
-            surface="sdk",
-        ).repair.command  # type: ignore[union-attr]
-    )
 
     assert all(command is not None for command in commands), commands
     for command in commands:
-        # A line may import what it calls (authoring_example), then make the call.
+        # A line may import what it calls (LineInput), then make the call.
         *setup, last = ast.parse(str(command), mode="exec").body
         assert all(isinstance(statement, ast.ImportFrom) for statement in setup), command
         assert isinstance(last, ast.Expr) and isinstance(last.value, ast.Call), command

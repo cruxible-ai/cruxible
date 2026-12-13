@@ -326,8 +326,8 @@ entry: `value` (below), `description`, `default_role`, `permitted_roles`,
 `evidence_admission_policy`,
 `evidence_freshness` (`{stale_after: P30D}`), `inverse`, `requires_complete_input`
 and `incomplete_fallback`, `allowed_subject_kinds` (for a field several kinds
-share), and the rest that `cruxible claim-type propose --template --expanded`
-prints with their defaults. Anything shorthand cannot say is written this way,
+share), and the rest of the ClaimType definition fields with their defaults
+(which `cruxible vocabulary export` renders faithfully). Anything shorthand cannot say is written this way,
 so an export never loses meaning (a ClaimType's `inverse` included; when some
 field cannot be written faithfully, export refuses once, naming each one).
 Export writes every field's `permitted_roles`, and `evidence_requirement:
@@ -581,7 +581,8 @@ Preflight: passed
 ~~~
 
 `cruxible claim-type retire PREDICATE --because TEXT` does the same from the
-command line, and `ChangeSetDraft.retire_claim_type(predicate)` from Python.
+command line, and `ClaimTypeSuccessionInput` (via `cx.tx(...)` / `tx.add_definitions(...)`)
+from Python.
 
 ### Change what kind of value a field holds
 
@@ -716,8 +717,8 @@ one first.
 
 Cruxible ships `semantic.alias` and `semantic.distinct_from` (Keeping
 knowledge current). An instance
-created before one shipped adopts it with `cruxible claim-type propose
---builtin NAME`.
+created before one shipped adopts a built-in ClaimType via `cruxible write`
+(in `definitions`) or `cx.tx(...)`.
 
 ## What the file does not do
 
@@ -729,17 +730,16 @@ another way:
   or an old member's Claims go different ways, each Claim needs its own new
   value. Widen in the file, move the values with writes, then narrow in the
   file ([the worked example](#a-worked-example-splitting-a-category)). Or,
-  from Python, change the field and every dependent in one change set:
-  `ChangeSetDraft.succeed_claim_type(successor, dependents=[...])`, with
-  `carry`, `re_author`, `retire` and `rescind` for each dependent (For AI
+  from Python, stage a `ClaimTypeSuccessionInput` in `with cx.tx(because=...) as tx:`
+  with `carry`, `re_author`, `retire` and `rescind` for each dependent (For AI
   agents); `cruxible claim-type
   migrate` takes the same change as a file.
-- **Other definitions.** Saved queries, CaptureKinds, Contracts, Procedures
-  and Documents go through authoring (`cruxible authoring submit`,
-  `capture-contract propose`, `files propose`).
-- **One field from the command line.** `cruxible claim-type propose --input
-  FILE` still proposes a single ClaimType, and `claim-type retire` retires
-  fields; export afterwards so the file catches up.
+- **Other definitions.** Saved queries, CaptureKinds, Contracts, Procedures,
+  and Documents go through `cruxible write` (`definitions`), `cx.tx(...)`, or
+  `cruxible files propose`.
+- **One field from the command line.** `cruxible write` (with a `claim_type`
+  entry in `definitions`) proposes a single ClaimType, and `claim-type retire`
+  retires fields; export afterwards so the file catches up.
 
 ## Upgrading a kit you've edited
 

@@ -1,11 +1,9 @@
-"""From a bare folder to authoring by tools alone: `cruxible_init` and submit by path.
+"""From a bare folder to authoring by tools alone: `cruxible_init` and `cruxible_write`.
 
 `cruxible_init` makes the MCP workspace folder an instance (host, binding,
 owner key outside the folder, folder identity record) over the daemon the
-adapter finds, and the same server session then authors as the owner.
-`cruxible_authoring_submit_file` submits a workspace file as `cruxible
-authoring submit FILE` does, read beneath the workspace root without
-following a link. The end-to-end tests drive one real scratch daemon
+adapter finds, and the same server session then authors as the owner through
+`cruxible_write`. The end-to-end tests drive one real scratch daemon
 (`daemon_world` in this directory's conftest).
 """
 
@@ -13,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from pathlib import Path
 from typing import Any
 
@@ -30,11 +27,8 @@ from cruxible_core.mcp.daemon import ensure_local_daemon as real_ensure_local_da
 from cruxible_core.mcp.server import create_server
 from cruxible_core.mcp.target import require_instance_id
 from cruxible_core.runtime.permissions import reset_permissions
-from tests.core_support._claim_type_support import claim_type_input_from_artifact
 from tests.core_support._knowledge_loop_support import SUBJECT_KIND
 from tests.core_support._subject_kind_support import create_by_slug_input
-from tests.test_claims.test_claims import _claim_type
-from tests.test_cli.test_playbill_knowledge_loop_smoke import CLAIM_SOURCE_ID
 
 
 @pytest.fixture
@@ -53,12 +47,11 @@ def _no_key_material(result: object, key_dir: Path) -> None:
     assert "PRIVATE KEY" not in text
 
 
-def _subject_file(folder: Path, slug: str) -> str:
-    path = folder / "changes" / f"{slug}.json"
-    path.parent.mkdir(exist_ok=True)
+def _subject_definitions(slug: str) -> list[dict[str, Any]]:
     payload = create_by_slug_input(SUBJECT_KIND, slug, declare=True).model_dump(mode="json")  # type: ignore[attr-defined]
-    path.write_text(json.dumps(payload), encoding="utf-8")
-    return f"changes/{slug}.json"
+    if payload.get("kind") == "change_set":
+        return list(payload["members"])
+    return [payload]
 
 
 def test_init_by_tool_then_author_submit_and_approve_in_the_same_session(
@@ -89,23 +82,26 @@ def test_init_by_tool_then_author_submit_and_approve_in_the_same_session(
     assert whoami.identity.can_author is True
     _no_key_material(whoami, key_dir)
 
-    # Submit by workspace path: lands at once under self_approval_allowed.
-    submitted = handlers.handle_playbill_authoring_submit_file(
-        instance_id, _subject_file(folder, "wi-1")
+    # Write definitions directly: lands at once under self_approval_allowed.
+    written = handlers.handle_playbill_write(
+        instance_id,
+        because="Seed work item wi-1 via MCP write.",
+        definitions=_subject_definitions("wi-1"),
     )
-    assert isinstance(submitted.outcome, contracts.AuthoringLanded), submitted.outcome
-    _no_key_material(submitted, key_dir)
+    assert written.status == "accepted", written
+    _no_key_material(written, key_dir)
 
     # A held proposal, approved with the owner's key from the folder record.
-    proposed = handlers.handle_playbill_propose_claim_type(
+    proposed = handlers.handle_playbill_write(
         instance_id,
-        claim_type_input_from_artifact(_claim_type(), source_ids=(CLAIM_SOURCE_ID,)),
-        "init-tool-claim-type",
+        because="Propose work item wi-2 held for explicit approval.",
+        definitions=[{"kind": "subject", "subject_kind": SUBJECT_KIND, "key": "wi-2"}],
         accept="never",
     )
+    assert proposed.proposal is not None, proposed
     approved = handlers.handle_playbill_approve(
         instance_id,
-        proposed.proposal.proposal["admission"]["proposal_id"],
+        proposed.proposal.proposal_id,
         signer_id=None,
         candidate_digest=None,
     )
@@ -179,15 +175,14 @@ def test_a_lower_tier_refuses_init_and_read_only_refuses_submit(
 
     monkeypatch.setenv("CRUXIBLE_MODE", "read_only")
     reset_permissions()
-    is_error, text = _call("cruxible_authoring_submit_file", {"path": "x.json"})
+    is_error, text = _call("cruxible_write", {"because": "test", "changes": []})
     assert is_error and "needs the governed_write tier; this MCP server runs at read_only" in text
     reset_permissions()
 
 
-def test_submit_by_path_leaves_a_proposal_under_independent_approval(
+def test_write_leaves_a_proposal_under_independent_approval(
     world: dict[str, Path],
 ) -> None:
-    folder = world["folder"]
     result = CliRunner().invoke(
         cli,
         [
@@ -206,52 +201,15 @@ def test_submit_by_path_leaves_a_proposal_under_independent_approval(
     handlers.reset_client_cache()
     instance_id = require_instance_id()
 
-    submitted = handlers.handle_playbill_authoring_submit_file(
-        instance_id, _subject_file(folder, "wi-2")
+    written = handlers.handle_playbill_write(
+        instance_id,
+        because="Seed work item wi-2 under independent approval.",
+        definitions=_subject_definitions("wi-2"),
     )
 
-    assert not isinstance(submitted.outcome, contracts.AuthoringLanded)
-    assert submitted.outcome.proposal_id is not None
+    assert written.status == "awaiting_approval", written
+    assert written.proposal is not None and written.proposal.proposal_id is not None
     assert handlers.handle_init().approval_policy == "independent_approval_required"
-
-
-@pytest.fixture
-def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    folder = tmp_path / "ws"
-    (folder / ".cruxible").mkdir(parents=True)
-    monkeypatch.setenv("CRUXIBLE_MCP_WORKSPACE_ROOT", str(folder))
-    monkeypatch.setattr(
-        handlers,
-        "handle_playbill_authoring_submit",
-        lambda *args, **kwargs: pytest.fail("a refused file reached the daemon"),
-    )
-    return folder
-
-
-@pytest.mark.parametrize("path", ["../outside.json", "/etc/hosts", "./x.json", "a//b.json", ""])
-def test_submit_by_path_refuses_a_path_outside_the_workspace(workspace: Path, path: str) -> None:
-    (workspace.parent / "outside.json").write_text("{}", encoding="utf-8")
-    with pytest.raises(DataValidationError, match="not a relative path beneath the root"):
-        handlers.handle_playbill_authoring_submit_file("inst_x", path)
-
-
-def test_submit_by_path_refuses_a_symlink_and_an_oversize_file(workspace: Path) -> None:
-    target = workspace / "real.json"
-    target.write_text("{}", encoding="utf-8")
-    (workspace / "link.json").symlink_to(target)
-    os.symlink(workspace, workspace / "dir-link")
-    for path in ("link.json", "dir-link/real.json"):
-        with pytest.raises(DataValidationError, match="symbolic link|not a readable"):
-            handlers.handle_playbill_authoring_submit_file("inst_x", path)
-
-    big = workspace / "big.json"
-    big.write_bytes(b" " * (handlers.AUTHORING_FILE_MAX_BYTES + 1))
-    with pytest.raises(DataValidationError, match="larger than"):
-        handlers.handle_playbill_authoring_submit_file("inst_x", "big.json")
-
-    (workspace / "bad.yaml").write_text("kind: nothing-like-an-input\n", encoding="utf-8")
-    with pytest.raises(DataValidationError, match="not an authoring input"):
-        handlers.handle_playbill_authoring_submit_file("inst_x", "bad.yaml")
 
 
 def test_init_with_reviewer_enables_mcp_only_independent_approval(
@@ -295,11 +253,13 @@ def test_init_with_reviewer_enables_mcp_only_independent_approval(
     _no_key_material(base_approved, reviewer_key_dir)
 
     # An author's change awaits approval and is approved by reviewer over MCP alone.
-    submitted = handlers.handle_playbill_authoring_submit_file(
-        instance_id, _subject_file(folder, "wi-cosign")
+    written = handlers.handle_playbill_write(
+        instance_id,
+        because="Seed work item wi-cosign for independent approval.",
+        definitions=_subject_definitions("wi-cosign"),
     )
-    assert not isinstance(submitted.outcome, contracts.AuthoringLanded)
-    proposal_id = submitted.outcome.proposal_id
+    assert written.status == "awaiting_approval" and written.proposal is not None, written
+    proposal_id = written.proposal.proposal_id
     assert proposal_id is not None
     review = handlers.handle_playbill_review(instance_id, proposal_id, include_body=None)
     assert isinstance(review, contracts.ProposalReviewSummary)

@@ -5,13 +5,13 @@ from __future__ import annotations
 import base64
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, ClassVar, Literal
 
 import pytest
 from fastapi.testclient import TestClient
 
-from cruxible_client import Cruxible, CruxibleClient
-from cruxible_client.contracts.authoring.inputs import SourceInput, lower_authoring_input
+from cruxible_client import Cruxible, CruxibleClient, Field, Subject
+from cruxible_client.contracts.authoring.inputs import CaptureContractInput, SourceInput
 from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.captures import parse_capture_envelope
 from cruxible_client.contracts.sources import RemoteSourceSpec
@@ -26,6 +26,17 @@ OPEN_PAYLOAD = b"open-source-summary-payload"
 RESTRICTED_PAYLOAD = b"restricted-secret-summary-payload-42-bytes"
 
 
+class _SecItem(Subject):
+    """Item citing a restricted Capture."""
+
+    kind: ClassVar[str] = "sec.item"
+    slug: Annotated[str, Field(key=True, min_len=1, max_len=64)]
+    status: Annotated[
+        Literal["open", "closed"],
+        Field(role="observation", contracts=(RESTRICTED_FOREIGN_CONTRACT,)),
+    ]
+
+
 def _seed_open_and_restricted_sources(
     http: TestClient, instance_id: str, tmp_path: Path
 ) -> tuple[str, str, str]:
@@ -37,76 +48,57 @@ def _seed_open_and_restricted_sources(
         workspace=tmp_path,
         clock=lambda: datetime.now(UTC),
     )
-    cs = cx.change_set(rationale="Seed open and restricted CaptureContracts and Sources.")
-    cs.capture_contract(
-        CaptureContractInputRecord(
-            name=OPEN_CONTRACT,
-            shape="http_response",
-            grade="observed",
-            max_bytes=4096,
-            body_access="open",
-        )
-    )
-    cs.capture_contract(
-        CaptureContractInputRecord(
-            name=RESTRICTED_CONTRACT,
-            shape="http_response",
-            grade="observed",
-            max_bytes=4096,
-            body_access="restricted",
-            erasable=True,
-        )
-    )
-    cs.capture_contract(
-        CaptureContractInputRecord(
-            name=RESTRICTED_FOREIGN_CONTRACT,
-            shape="foreign_span",
-            grade="observed",
-            max_bytes=4096,
-            body_access="restricted",
-        )
-    )
-    cs.field("sec.item", "slug", "string{min_len: 1, max_len: 64}", key=True)
-    cs.field(
-        "sec.item",
-        "status",
-        "enum[open, closed]",
-        default_role="observation",
-        evidence=(RESTRICTED_FOREIGN_CONTRACT,),
-    )
-    cs.subject_kind(name="sec.item", description="Item citing a restricted Capture.")
-    cs._member(  # noqa: SLF001
-        lower_authoring_input(
+    with cx.tx(because="Seed open and restricted CaptureContracts and Sources.") as seed_tx:
+        seed_tx.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name=OPEN_CONTRACT,
+                    shape="http_response",
+                    grade="observed",
+                    max_bytes=4096,
+                    body_access="open",
+                ),
+            ),
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name=RESTRICTED_CONTRACT,
+                    shape="http_response",
+                    grade="observed",
+                    max_bytes=4096,
+                    body_access="restricted",
+                    erasable=True,
+                ),
+            ),
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name=RESTRICTED_FOREIGN_CONTRACT,
+                    shape="foreign_span",
+                    grade="observed",
+                    max_bytes=4096,
+                    body_access="restricted",
+                ),
+            ),
             SourceInput(
                 kind="source",
                 source_id="src-open",
                 spec=RemoteSourceSpec(uri="https://feeds.example.com/open.json"),
-            )
-        ),
-        {"kind": "source", "source_id": "src-open"},
-    )
-    cs._member(  # noqa: SLF001
-        lower_authoring_input(
+            ),
             SourceInput(
                 kind="source",
                 source_id="src-restricted",
                 spec=RemoteSourceSpec(uri="https://feeds.example.com/restricted.json"),
-            )
-        ),
-        {"kind": "source", "source_id": "src-restricted"},
-    )
-    cs._member(  # noqa: SLF001
-        lower_authoring_input(
+            ),
             SourceInput(
                 kind="source",
                 source_id="src-restricted-cited",
                 spec=RemoteSourceSpec(uri="https://feeds.example.com/restricted-cited.json"),
-            )
-        ),
-        {"kind": "source", "source_id": "src-restricted-cited"},
-    )
-    submitted = cs.submit(accept="if_allowed")
-    assert submitted.outcome is not None and submitted.outcome.status == "landed", submitted
+            ),
+        )
+        seed_tx.schema(_SecItem)
+    assert seed_tx.receipt is not None and seed_tx.receipt.status == "accepted", seed_tx.receipt
 
     adm_open = http.post(
         f"/api/v1/{instance_id}/sources/src-open/admit-capture",

@@ -582,11 +582,16 @@ def _authoring_claims(world: World) -> object:
 
 
 def _submit_and_activate(world: World, value: Any) -> object:
-    submitted = playbill_api.playbill_authoring_submit_input(world.instance_id, input=value)
-    assert submitted.status.state == "accepted", submitted.status
-    assert submitted.outcome.status == "landed", submitted.outcome
+    from cruxible_client.contracts.write import WriteRequest
+
+    definitions = value.members if isinstance(value, ChangeSetInput) else (value,)
+    outcome = playbill_api.playbill_write(
+        world.instance_id,
+        request=WriteRequest(because="Scale guard authoring check.", definitions=definitions),
+    )
+    assert outcome.status == "accepted", outcome
     world.generation += 1
-    return submitted
+    return outcome
 
 
 def _authoring_trigger(world: World) -> object:

@@ -8,7 +8,14 @@ from click.testing import CliRunner
 from cruxible_client import contracts
 from cruxible_client.contracts.recompilation import RecompiledMemberChange
 from cruxible_core.cli.main import cli
-from tests.test_cli.test_playbill_and_activate import COORDINATE, PROPOSAL_ID
+
+COORDINATE = contracts.AcceptedCoordinate(
+    git_oid="1" * 64,
+    semantic_root="sha256:" + "2" * 64,
+    generation_root="sha256:" + "3" * 64,
+    compiler_digest="sha256:" + "4" * 64,
+)
+PROPOSAL_ID = "sha256:" + "7" * 64
 
 
 @pytest.mark.parametrize("status", ("pending_review", "ready_to_activate"))

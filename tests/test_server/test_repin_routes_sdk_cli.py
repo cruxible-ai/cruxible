@@ -124,11 +124,10 @@ def test_sdk_repin_end_to_end_diamond_value_changed_and_propose_only(
         f"{KIND}/wi-2", "status", "ready", based_on=[a_id], because="Branch B depends on A."
     )
     b_id = _full_claim_id(instance, w_b.changes[0].claim or "")
-    batch_builder = cx.changes(because="Create branch C and join D.")
-    batch_builder.create(KIND, key="wi-3")
-    batch_builder.create(KIND, key="wi-4")
-    batch = batch_builder.write()
-    assert batch.status == "accepted"
+    with cx.tx(because="Create branch C and join D.") as create_tx:
+        create_tx.put_raw(KIND, "wi-3")
+        create_tx.put_raw(KIND, "wi-4")
+    assert create_tx.receipt is not None and create_tx.receipt.status == "accepted"
     w_c = cx.set(
         f"{KIND}/wi-3", "status", "ready", based_on=[a_id], because="Branch C depends on A."
     )

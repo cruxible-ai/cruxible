@@ -246,13 +246,14 @@ def test_the_client_sends_its_configured_principal_and_refuses_a_malformed_one(
 
 
 def _compile(client: TestClient, headers: dict[str, str]) -> object:
-    from tests.test_authoring.test_authoring_preflight import _self_source_payload
+    from cruxible_client.authoring.examples import subject_kind_example
 
     return client.post(
-        f"/api/v1/{INSTANCE}/authoring/compile",
+        f"/api/v1/{INSTANCE}/write",
         json={
-            "tag": "cruxible-authoring-intent-compile-request-v4",
-            "payload": _self_source_payload().model_dump(mode="json"),
+            "because": "Check actor permission.",
+            "definitions": [m.model_dump(mode="json") for m in subject_kind_example().members],
+            "dry_run": True,
         },
         headers=headers,
     )
@@ -408,21 +409,23 @@ def test_the_write_verbs_refuse_a_caller_that_cannot_author_with_the_whoami_repa
 
     change = {"subject": "project.work_item/wi-1", "field": "status", "value": "ready"}
     requests = {
-        "set": {"because": "b", "dry_run": dry_run, **change},
         "write": {
             "because": "b",
             "dry_run": dry_run,
             "accept": "if_allowed",
             "changes": [{"op": "set", **change}],
         },
-        "retire": {
+        "write_retire": {
             "because": "b",
             "dry_run": dry_run,
-            "target": {"subject": change["subject"], "field": "status"},
+            "accept": "if_allowed",
+            "changes": [
+                {"op": "retire", "target": {"subject": change["subject"], "field": "status"}}
+            ],
         },
     }
     for verb, body in requests.items():
-        refused = client.post(f"/api/v1/{INSTANCE}/{verb}", json=body, headers=headers)
+        refused = client.post(f"/api/v1/{INSTANCE}/write", json=body, headers=headers)
         assert refused.status_code == 403, (verb, refused.text)
         answer = refused.json()
         assert answer["error_code"] == code, verb
@@ -530,21 +533,6 @@ def _attributed_writes() -> dict[str, dict[str, Callable[[], object]]]:
                 INSTANCE,
                 bundle=None,
                 file="f.md",
-                proposal_name="p",  # type: ignore[arg-type]
-            ),
-            "builtin_claim_type": lambda: api.playbill_propose_builtin_claim_type(
-                INSTANCE,
-                builtin="semantic.alias",
-                proposal_name="p",  # type: ignore[arg-type]
-            ),
-            "capture_contract": lambda: api.playbill_propose_capture_contract(
-                INSTANCE,
-                input=None,
-                proposal_name="p",  # type: ignore[arg-type]
-            ),
-            "claim_type_input": lambda: api.playbill_propose_claim_type_input(
-                INSTANCE,
-                input=None,
                 proposal_name="p",  # type: ignore[arg-type]
             ),
             "claim_type_migration": lambda: api.playbill_migrate_claim_type(

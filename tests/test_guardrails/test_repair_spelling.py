@@ -314,15 +314,6 @@ def test_a_composed_repair_keeps_every_control_it_carries() -> None:
     assert render_repair(plain, surface="cli") == "cruxible block repin status tiers"
 
 
-def test_the_sdk_preflight_repair_runs_preflight() -> None:
-    """Review round 2, finding 5: prepare() re-runs preflight; status() only reads it."""
-
-    preflight = RepairOperation(
-        operation="cruxible.authoring.preflight", arguments={"intent_id": "AIT-1"}
-    )
-    assert render_repair(preflight, surface="sdk") == 'cx.resume_intent("AIT-1").prepare()'
-
-
 def test_next_rows_built_by_the_previous_derivation_are_rebuilt() -> None:
     """Review round 2, finding 4: the rows' commands changed, so the stored state rebuilds.
 
@@ -335,3 +326,65 @@ def test_next_rows_built_by_the_previous_derivation_are_rebuilt() -> None:
     # At least the rebuild that changed the rows' commands (16; 17 moved freshness).
     assert facts.FORMAT >= 16
     assert f"CHECK(v={facts.FORMAT})" in "".join(facts._SCHEMA)
+
+
+def test_example_only_write_repairs_emit_commands_on_all_three_surfaces() -> None:
+    """W2A R1 #5: example-only cruxible.write repairs compose usable next commands everywhere."""
+
+    import json
+
+    from pydantic import TypeAdapter
+
+    from cruxible_client.contracts.repair_spelling import (
+        _EXAMPLE_TO_DEFINITION_KIND,
+        _mcp_example_definition,
+        next_repair_command,
+    )
+    from cruxible_client.contracts.write import WriteDefinitionInput
+
+    adapter: TypeAdapter[object] = TypeAdapter(WriteDefinitionInput)
+    for example, extra in (
+        ("line", {}),
+        ("trigger", {}),
+        ("subject-kind", {}),
+        ("procedure-mandate", {}),
+        ("claim-revision", {"claim_id": "CLM-" + "a" * 32}),
+    ):
+        args = {"example": example, **extra}
+        cli_cmd = next_repair_command("cruxible.write", arguments=args, surface="cli")
+        mcp_cmd = next_repair_command("cruxible.write", arguments=args, surface="mcp")
+        sdk_cmd = next_repair_command("cruxible.write", arguments=args, surface="sdk")
+        assert cli_cmd == "cruxible write --example", (example, cli_cmd)
+        assert mcp_cmd is not None and mcp_cmd.startswith("cruxible_write("), (example, mcp_cmd)
+        assert "<TEXT>" in mcp_cmd, (example, mcp_cmd)
+        assert sdk_cmd is not None and "authoring_example(" in sdk_cmd, (example, sdk_cmd)
+        # W2A R2 #1: validate the actual MCP definitions payload against WriteDefinitionInput.
+        prefix = "cruxible_write(definitions="
+        assert mcp_cmd.startswith(prefix), (example, mcp_cmd)
+        defs_json = mcp_cmd.removeprefix(prefix).rsplit(", because=", 1)[0]
+        parsed_defs = json.loads(defs_json)
+        assert isinstance(parsed_defs, list) and len(parsed_defs) == 1
+        adapter.validate_python(parsed_defs[0])
+
+    # Every registered example kind produces a schema-valid WriteDefinitionInput.
+    for example_name in _EXAMPLE_TO_DEFINITION_KIND:
+        adapter.validate_python(_mcp_example_definition(example_name, {}))
+
+
+def test_sdk_create_repair_uses_valid_put_raw_create_key() -> None:
+    """W2A R1 #5: _sdk_create_repair emits create_key= (not key=) matching Tx.put_raw."""
+
+    from cruxible_client.authoring.tx import Tx
+    from cruxible_client.contracts.write import CreateChange
+    from cruxible_core.service.authoring.write_verbs import _sdk_create_repair
+
+    rendered = _sdk_create_repair("dev.item", ("dev.item.slug",), "dev.item/abc")
+    assert 'tx.put_raw("dev.item", create_key={"slug": <value>})' in rendered
+    assert ", key={" not in rendered
+
+    # Calling Tx.put_raw with the exact rendered keyword produces a valid CreateChange.
+    tx = Tx(None, because="test")  # type: ignore[arg-type]
+    tx._resolve_existing_subject_id = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    tx.put_raw("dev.item", create_key={"slug": "abc"})
+    assert len(tx._changes) == 1
+    assert isinstance(tx._changes[0], CreateChange)

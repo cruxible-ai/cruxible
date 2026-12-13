@@ -13,22 +13,15 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
-from pydantic import TypeAdapter
 
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactPin
-from cruxible_client.contracts.authoring.inputs import lower_authoring_input
-from cruxible_client.contracts.authoring.models import (
-    AuthoringChangeSetMember,
-    SubjectKindAuthoringPayload,
-    authoring_member_identity,
-)
 from cruxible_client.contracts.captures import capture_contract_digest
 from cruxible_client.contracts.get_reads import GetRequest
 from cruxible_client.contracts.procedures.line_specs import line_identity_digest
 from cruxible_client.transport.http import CruxibleClient
 from cruxible_core.cli.main import cli
 from tests.core_support._light_capture_support import procedure_contract
-from tests.core_support._subject_kind_support import bare_slug_claim_type, create_by_key
+from tests.core_support._subject_kind_support import bare_slug_claim_type
 from tests.test_server.test_playbill_procedure_rung2_public import (  # noqa: F401
     DOCUMENT_ROW,
     LINE_NAME,
@@ -80,49 +73,45 @@ def _stand_up_line(
     claim_type["permitted_roles"] = list(roles)
     for rule in claim_type["evidence_admission_policy"]["rules"]:
         rule["claim_roles"] = list(roles)
-    members: list[dict[str, Any]] = [
+    from cruxible_client.contracts.write import WriteRequest
+
+    definitions: list[dict[str, Any]] = [
+        {"kind": "capture_contract", "capture_contract": contract.model_dump(mode="json")},
+        {"kind": "contract", **{**DOCUMENT_ROW, "fields": {"severity": "string"}}},
+        {"kind": "claim_type", "claim_type": claim_type},
         {
-            "tag": "playbill-capture-contract-authoring-payload-v1",
-            "capture_contract": contract.model_dump(mode="json"),
-        },
-        {"tag": "cruxible-contract-authoring-payload-v1", **DOCUMENT_ROW},
-        {"tag": "playbill-claim-type-authoring-payload-v1", "claim_type": claim_type},
-        {
-            "tag": "playbill-claim-type-authoring-payload-v1",
+            "kind": "claim_type",
             "claim_type": bare_slug_claim_type(SUBJECT_KIND).model_dump(mode="json"),  # type: ignore[attr-defined]
         },
-        SubjectKindAuthoringPayload(
-            name=SUBJECT_KIND, keys=(f"{SUBJECT_KIND}.slug",), uniqueness="unique"
-        ).model_dump(mode="json"),
-        create_by_key(SUBJECT_KIND, SUBJECT_ID).model_dump(mode="json"),  # type: ignore[attr-defined]
-        *_workspace_file_members(instance_id),
-        lower_authoring_input(_authored(definition)).model_dump(mode="json", by_alias=True),
         {
-            "tag": "cruxible-line-authoring-payload-v2",
+            "kind": "subject_kind",
+            "name": SUBJECT_KIND,
+            "keys": [f"{SUBJECT_KIND}.slug"],
+            "uniqueness": "unique",
+        },
+        {"kind": "subject", "subject_kind": SUBJECT_KIND, "key": SUBJECT_ID},
+        *_workspace_file_members(instance_id),
+        _authored(definition).model_dump(mode="json", by_alias=True),
+        {
+            "kind": "line",
             "name": LINE_NAME,
             "procedure_name": PROCEDURE_NAME,
             "acquisition": {"advisory.capture": _policy().model_dump(mode="json")},
             "max_authority": "settle",
         },
     ]
-    adapter = TypeAdapter(AuthoringChangeSetMember)
-    members.sort(
-        key=lambda item: authoring_member_identity(adapter.validate_python(item)).encode("utf-8")
-    )
-    compiled = transport.compile_authoring(
+    submitted = transport.write(
         instance_id,
-        payload={
-            "tag": "playbill-change-set-authoring-payload-v1",
-            "members": members,
-            "rationale": "Stand up the advisory severity Line.",
-        },
+        request=WriteRequest.model_validate(
+            {
+                "because": "Stand up the advisory severity Line.",
+                "definitions": definitions,
+                "accept": "never",
+            }
+        ),
     )
-    assert compiled.verdict == "passed", compiled.frontier
-    submitted = transport.submit_authoring_intent(
-        instance_id, str(compiled.certificate.intent_id), accept="never"
-    )
-    assert submitted.status.proposal_id is not None, submitted
-    _approve_and_activate(http, instance_id, reviewer_key, submitted.status.proposal_id)
+    assert submitted.proposal is not None, submitted
+    _approve_and_activate(http, instance_id, reviewer_key, submitted.proposal.proposal_id)
 
 
 def _grant(
@@ -168,9 +157,9 @@ def test_line_grant_settles_a_real_observation_line_run(
     record = json.loads(granted.stdout)
     assert record["mandate"]["scope"] == "observations"
     assert record["scope"]["claim_types"][0]["claim_type"] == PREDICATE
-    outcome = record["result"]["outcome"]
+    outcome = record["result"]
     # The instance's policy lets this operator land a Mandate directly.
-    assert outcome["status"] == "landed", outcome
+    assert outcome["status"] == "accepted", outcome
 
     proof = transport.get(
         instance_id, request=GetRequest(ref=f"Mandate:{LINE_NAME}-settle", detail="proof")
@@ -210,13 +199,14 @@ def test_line_grant_refuses_a_procedure_that_writes_a_normative_claim_type(
     assert f"{PREDICATE} permits normative, observation" in refused.stderr
 
     # The daemon's own lowering refuses the same payload, whoever sends it.
-    from cruxible_client.contracts.authoring.inputs import ChangeSetInput, ProcedureMandateInput
+    from cruxible_client.contracts.authoring.inputs import ProcedureMandateInput
+    from cruxible_client.contracts.write import WriteRequest
 
-    preview = transport.preview_authoring_input(
+    preview = transport.write(
         instance_id,
-        input=ChangeSetInput(
-            kind="change_set",
-            members=(
+        request=WriteRequest(
+            because="Preview invalid observations mandate.",
+            definitions=(
                 ProcedureMandateInput(
                     kind="procedure_mandate",
                     name=f"{LINE_NAME}-settle",
@@ -227,9 +217,10 @@ def test_line_grant_refuses_a_procedure_that_writes_a_normative_claim_type(
                     scope="observations",
                 ),
             ),
-        ).model_dump(mode="json"),
+            dry_run=True,
+        ),
     )
-    assert preview.verdict == "refused"
+    assert preview.refused and preview.frontier is not None
     codes = {item.code for item in preview.frontier.diagnostics}
     assert "cruxible.authoring.procedure_mandate_observations_not_observation" in codes, codes
 

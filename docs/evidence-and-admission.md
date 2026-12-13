@@ -136,13 +136,12 @@ the analysis actually covers the paths the Claim is about.
 ~~~
 
 Save the row Contract as `scan-match.json` and submit it with
-`cruxible authoring submit scan-match.json`:
+`cruxible write scan-match.json`:
 
 ~~~json
 {
-  "kind": "change_set",
-  "rationale": "Type the rows of a completed scope scan.",
-  "members": [
+  "because": "Type the rows of a completed scope scan.",
+  "definitions": [
     {
       "kind": "contract",
       "name": "audit.scan-match",
@@ -153,8 +152,8 @@ Save the row Contract as `scan-match.json` and submit it with
 }
 ~~~
 
-Save this as `scope-scan.json` and submit it with `cruxible capture-contract
-propose --input scope-scan.json`:
+Save this as `scope-scan.json` and submit it with `cruxible write scope-scan.json`
+(wrapped in `{"because": "...", "definitions": [{"kind": "capture_contract", ...}]}`):
 
 ~~~json
 {
@@ -187,7 +186,7 @@ propose --input scope-scan.json`:
 Here `http_response` is the Capture shape used by the built-in `workspace.file`
 reader for the report. The following Procedure captures the complete report
 as one artifact. Save it as `record-scan.json` and submit it with `cruxible
-authoring submit record-scan.json`:
+write record-scan.json` (in a `definitions` list):
 
 ~~~json
 {
@@ -219,11 +218,11 @@ The producer and reviewer still have to verify scope and completeness before
 asserting absence. Use a stable logical source for the same scope, query and
 analysis configuration on each rerun.
 
-Declare an `audit.check` Subject kind keyed by the string `audit.check.slug`.
-Start from `cruxible authoring example subject-kind` and replace
-`project.work_item` with `audit.check`. This ClaimType stores the first matching
-path or an explicit `none` for a complete scan with zero matches. Submit it
-with `cruxible claim-type propose --input first-match.json`:
+Declare an `audit.check` Subject kind keyed by the string `audit.check.slug`
+(via `.cruxible/vocabulary.yaml` and `cruxible vocabulary apply`, or via
+`cruxible write` with `definitions`). This ClaimType stores the first matching
+path or an explicit `none` for a complete scan with zero matches (add it to
+`.cruxible/vocabulary.yaml` or submit via `cruxible write`):
 
 ~~~json
 {
@@ -345,9 +344,9 @@ evidence: [catalog.quotes]
 ~~~
 
 ~~~text
-$ cruxible claim-type propose --input lead-time.yaml --name add-lead-time
-admitted  sha256:5f33eb98…  verdict=candidate
-landed: accepted at f91d19c76229
+$ cruxible write lead-time.yaml --because "Add lead-time field."
+status: accepted
+coordinate: f91d19c76229
 ~~~
 
 Each contract in `evidence` is admitted for the field's permitted roles
@@ -375,8 +374,8 @@ with the authored form:
 {"name": "catalog.fetched", "shape": "http_response"}
 ~~~
 
-`cruxible capture-contract propose --template` prints this form;
-`--template --expanded` includes its defaults. Propose it with `--input FILE`.
+`cruxible write --schema` prints the full definition schema including defaults;
+submit a `capture_contract` entry in `definitions` via `cruxible write`.
 The shapes are `http_response`, `procedure_output`, `foreign_span` and
 `database_snapshot`. Grade defaults to `observed`; a `derived` kind (a
 provider derive's output) is declared on `procedure_output`, `http_response`
@@ -596,8 +595,8 @@ contradiction back for review:
 
 ~~~text
 $ cruxible next
-repair  claim_contradicting_evidence_available  Claim:CLM-ef7f11e2…  next=cruxible.authoring.example
-  repair: cruxible authoring example claim-revision
+repair  claim_contradicting_evidence_available  Claim:CLM-ef7f11e2…  next=cruxible.write
+  repair: cruxible write --example
   or: cruxible retire CLM-ef7f11e2…
 ~~~
 

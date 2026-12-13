@@ -31,9 +31,13 @@ from cruxible_client._error_base import CoreError
 from cruxible_client._safe_files import read_regular_file
 from cruxible_client.authoring.floor_apply import write_workspace_file
 from cruxible_client.contracts.artifacts import ArtifactLifecycle
-from cruxible_client.contracts.authoring.inputs import ChangeSetInput, lower_authoring_input
-from cruxible_client.contracts.authoring.models import ChangeSetAuthoringPayload
-from cruxible_client.contracts.authoring_landing import landing_for_surface
+from cruxible_client.contracts.authoring.inputs import ChangeSetInput
+from cruxible_client.contracts.authoring.models import (
+    AuthoringDiagnostic,
+    DiagnosticFrontier,
+    RepairAlternative,
+)
+from cruxible_client.contracts.authoring_landing import landing_from_write_outcome
 from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.claim_type_inputs import (
     ClaimTypeEvidenceRulesRequired,
@@ -150,8 +154,7 @@ _HEADER = (
     "# Cruxible vocabulary: each kind and its fields (ClaimTypes).",
     "# Written by `cruxible vocabulary export`. Edit it, then `cruxible vocabulary plan`",
     "# and `cruxible vocabulary apply`. A kind or field left out is untouched; only",
-    "# `retired: true` retires. A field states what differs from the defaults",
-    "# (`cruxible claim-type propose --template --expanded` shows them).",
+    "# `retired: true` retires. A field states only what differs from the defaults.",
 )
 
 
@@ -1029,7 +1032,7 @@ def _mapped_claims(
             raise VocabularyFileError(
                 f"{predicate}: Claim {claim_id} ({subject}) cites "
                 f"{len(cited) or 'no'} Captures, so becomes cannot say it again with its own "
-                "evidence; re-author it with cx.changes().succeed_claim_type(...)",
+                "evidence; re-author it with cx.tx(because=...)",
                 code="cruxible.vocabulary.mapping_invalid",
             )
         ((capture, role),) = cited.items()
@@ -1439,18 +1442,23 @@ def _plan(
     elif not preview:
         preflight = VocabularyPreflight(verdict="not_run", note="apply runs its own preflight")
     else:
+        from cruxible_client.contracts.write import WriteRequest
+
+        request = WriteRequest(
+            because=change_set.rationale or "Apply the vocabulary file.",
+            definitions=change_set.members,
+            dry_run=True,
+            surface=surface,
+            full_coordinate=True,
+        )
         try:
-            result = cx._client.preview_authoring_input(
-                cx._instance_id, input=change_set.model_dump(mode="json", exclude_unset=True)
-            )
+            result = cx._client.write(cx._instance_id, request=request)
         except PermissionDeniedError as exc:
             preflight = VocabularyPreflight(
                 verdict="not_run", note=f"the preflight needs governed write: {exc}"
             )
         else:
-            preflight = VocabularyPreflight(
-                verdict=result.verdict, frontier=result.frontier, lint=result.lint
-            )
+            preflight = _vocabulary_preflight_from_write(result)
     plan = VocabularyPlan(
         path=shown,
         based_on=file.based_on,
@@ -1545,6 +1553,50 @@ def _moved_repair(surface: VocabularySurface) -> str:
     )
 
 
+def _frontier_from_write(result: Any) -> DiagnosticFrontier | None:
+    if result.frontier is not None:
+        return cast(DiagnosticFrontier, result.frontier)
+    if result.refusal is None:
+        return None
+    repairs = (
+        (
+            RepairAlternative(
+                kind="replace_input",
+                description=result.refusal.repair,
+            ),
+        )
+        if result.refusal.repair
+        else ()
+    )
+    return DiagnosticFrontier(
+        diagnostics=(
+            AuthoringDiagnostic(
+                code=result.refusal.code,
+                stage="lowering",
+                offending_element=result.refusal.field_path or "definitions",
+                message=result.refusal.message,
+                owner="writer",
+                disposition="edit_and_retry" if repairs else "terminal",
+                repairs=repairs,
+            ),
+        )
+    )
+
+
+def _vocabulary_preflight_from_write(result: Any) -> VocabularyPreflight:
+    if result.refused:
+        return VocabularyPreflight(
+            verdict="refused",
+            frontier=_frontier_from_write(result),
+            lint=result.lint,
+        )
+    return VocabularyPreflight(
+        verdict="passed",
+        frontier=DiagnosticFrontier(),
+        lint=result.lint,
+    )
+
+
 def apply_vocabulary(
     cx: Cruxible,
     path: str | Path | None = None,
@@ -1561,45 +1613,36 @@ def apply_vocabulary(
     ``next`` says how to redo the edit over the current definitions.
     """
 
+    from cruxible_client.contracts.write import WriteRequest
+
     planned = _plan(cx, path, rationale=rationale, preview=False, surface=surface)
     if planned.change_set is None:
         return VocabularyApplyResult(status="unchanged", plan=planned.plan)
-    pinned = cx.at(planned.file.based_on.coordinate)
-    lowered = lower_authoring_input(planned.change_set)
-    assert isinstance(lowered, ChangeSetAuthoringPayload)
-    draft = pinned.changes(rationale=planned.change_set.rationale)
-    for member in lowered.members:
-        draft._member(member, {"kind": "vocabulary_file", "member": member.model_dump(mode="json")})
-    intent = draft.submit(accept=write_accept(accept), raise_on_refusal=False)
-    preflight = intent._preflight
-    plan = planned.plan.model_copy(
-        update={
-            "preflight": VocabularyPreflight(
-                verdict="not_run" if preflight is None else preflight.verdict,
-                frontier=None if preflight is None else preflight.frontier,
-                lint=None if preflight is None else preflight.lint,
-            )
-        }
+    request = WriteRequest(
+        because=planned.change_set.rationale or "Apply the vocabulary file.",
+        definitions=planned.change_set.members,
+        accept=write_accept(accept),
+        surface=surface,
+        full_coordinate=True,
     )
-    if intent.refused:
-        assert preflight is not None
-        codes = {
-            item.code
-            for item in (() if preflight.frontier is None else preflight.frontier.diagnostics)
-        }
+    result = cx._client.write(cx._instance_id, request=request)
+    if result.status == "accepted" and result.accepted_coordinate is not None:
+        cx._observe_read(result.accepted_coordinate, expected=None)
+    preflight = _vocabulary_preflight_from_write(result)
+    plan = planned.plan.model_copy(update={"preflight": preflight})
+    if result.refused:
+        frontier = preflight.frontier
+        codes = {item.code for item in (() if frontier is None else frontier.diagnostics)}
         moved = _moved_since_export(cx, planned) if codes & _MOVED_CODES else ()
         return VocabularyApplyResult(
             status="refused",
             plan=plan,
-            frontier=preflight.frontier,
+            frontier=frontier,
             moved=moved,
             next=_moved_repair(surface) if moved else None,
         )
-    # Spelled for the surface that applies it (an Intent spells it for the SDK).
-    outcome = landing_for_surface(intent.outcome, surface)
-    status: Literal["landed", "proposed"] = (
-        "landed" if outcome is not None and outcome.status == "landed" else "proposed"
-    )
+    outcome = landing_from_write_outcome(result)
+    status: Literal["landed", "proposed"] = "landed" if outcome.status == "landed" else "proposed"
     return VocabularyApplyResult(
         status=status,
         plan=plan,

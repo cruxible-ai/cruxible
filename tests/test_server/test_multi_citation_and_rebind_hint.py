@@ -611,12 +611,11 @@ def test_multi_citation_reobservation_records_all_captures_and_refreshes_freshne
 
     t2b = _T0 + timedelta(minutes=105)
     now[0] = t2b
-    batch_out = (
-        cx.changes(because="HTTP multi-citation restatement alongside sibling title write.")
-        .set(f"{KIND}/wi-1", "status", "ready", evidence=[ev_spec, ev_notes])
-        .set(f"{KIND}/wi-2", "title", "Sibling change")
-        .write()
-    )
+    with cx.tx(because="HTTP multi-citation restatement alongside sibling title write.") as tx:
+        tx.update_raw(KIND, "wi-1", status="ready", cite=[ev_spec, ev_notes])
+        tx.update_raw(KIND, "wi-2", title="Sibling change")
+    assert tx.receipt is not None and tx.receipt.outcome is not None
+    batch_out = tx.receipt.outcome
     assert batch_out.status == "accepted"
     assert batch_out.changes[0].already_live is True
     assert _claim_artifact(cx, instance_id, claim_handle) == claim_before

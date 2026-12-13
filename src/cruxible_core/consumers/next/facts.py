@@ -130,7 +130,9 @@ if TYPE_CHECKING:
 #: 30: reference-counted ``intern_slots``, ``intern_read_keys``, and ``intern_digests``
 #: with automatic zero-ref reclamation triggers so fixed-population revisions never
 #: accumulate obsolete dictionary entries between rebuilds.
-FORMAT = 30
+#: 31: next repair operations unified onto ``cruxible.write`` and ``cruxible.rebind``
+#: after retiring the legacy ``cruxible.authoring.*`` lanes.
+FORMAT = 31
 #: (<TEXT>, <CLAIM_ID>), and a due dispatch names its Line. A state built at 15 stores
 #: rows with the old commands and ids, so it must rebuild once. (15: subject-end entries
 #: per (end, pair) key; live key-object index.)

@@ -23,18 +23,9 @@ from cruxible_client.contracts.attestation_evidence import (
     ClaimAttestationEvidenceResult,
 )
 from cruxible_client.contracts.attestations import AnyApprovalAttestation
-from cruxible_client.contracts.authoring.inputs import AuthoringInput
-from cruxible_client.contracts.authoring.models import (
-    AuthoringExpectation,
-    AuthoringPayload,
-    AuthoringProgramStamp,
-    PreflightResult,
-)
 from cruxible_client.contracts.authoring_landing import AuthoringAccept
 from cruxible_client.contracts.backlinks import BacklinksRequest, BacklinksResult
-from cruxible_client.contracts.builtin_claim_types import BuiltinClaimTypeName
 from cruxible_client.contracts.candidates import canonical_candidate_timestamp
-from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.capture_erasure import CaptureEraseRequest, CaptureEraseResult
 from cruxible_client.contracts.capture_reads import CaptureRead, CaptureReadRequest
 from cruxible_client.contracts.claim_attestations import (
@@ -123,14 +114,9 @@ from cruxible_client.contracts.uploads import (
 )
 from cruxible_client.contracts.validation_messages import validation_lines
 from cruxible_client.contracts.write import (
-    RetireRequest,
-    SetRequest,
     WriteOutcome,
     WriteRequest,
-    as_write_request,
 )
-from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
-from cruxible_core.claims.claim_type_inputs import ClaimTypeInputRecord
 from cruxible_core.claims.claim_type_migrations import (
     ClaimTypeMigrationRequest,
     ClaimTypeMigrationResult,
@@ -156,7 +142,7 @@ from cruxible_core.exhaust.consumption import (
     record_consumption,
 )
 from cruxible_core.governance.actor_context import GovernedActorContext
-from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProjectionCoordinate
+from cruxible_core.indexes.projection import AcceptedCoordinate
 from cruxible_core.ledger.ledger_mirror import LedgerMirrorStateV1
 from cruxible_core.proposals.proposals import AuthenticatedActor
 from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
@@ -198,9 +184,7 @@ from cruxible_core.service.authoring.documents import (
 )
 from cruxible_core.service.authoring.landing import (
     land_direct_proposal,
-    service_land_authoring_submit,
 )
-from cruxible_core.service.authoring.lints import lint_authoring_payload
 from cruxible_core.service.authoring.projection_sync import (
     service_read_playbill_block_sync_backing,
 )
@@ -215,10 +199,6 @@ from cruxible_core.service.change_preview import (
 from cruxible_core.service.claims.claim_reads import (
     service_read_claim_backings,
     service_read_claim_batch,
-)
-from cruxible_core.service.claims.claim_types import (
-    service_propose_playbill_builtin_claim_type,
-    service_propose_playbill_claim_type_input,
 )
 from cruxible_core.service.discovery.audit import (
     PlaybillAuditRequestV1,
@@ -246,7 +226,6 @@ from cruxible_core.service.discovery.since import (
     service_playbill_since,
     validate_playbill_since_request,
 )
-from cruxible_core.service.evidence.capture_contracts import service_propose_capture_contract
 from cruxible_core.service.evidence.capture_erasure import service_erase_capture
 from cruxible_core.service.evidence.capture_reads import service_read_playbill_capture
 from cruxible_core.service.evidence.claim_attestations import (
@@ -944,7 +923,7 @@ def playbill_kit_build(instance_id: str, request: KitBuildRequest) -> KitBuildRe
     checks_change_sets = request.automation_template is not None or bool(request.recipes)
     if checks_change_sets:
         # Checking the template and recipes is their authoring preview: its own gate.
-        check_permission("cruxible_authoring_compile", instance_id=instance_id)
+        check_permission("cruxible_write", instance_id=instance_id)
     # The manifest records the building principal, so the builder must be one.
     actor_id = _attributed_actor(instance_id, "Kit build").actor_id
     return _proposal_validation_boundary(
@@ -1896,101 +1875,6 @@ def _evaluation_time(value: datetime | None) -> datetime:
     return utc_now() if value is None else value
 
 
-def playbill_propose_builtin_claim_type(
-    instance_id: str,
-    *,
-    builtin: BuiltinClaimTypeName,
-    proposal_name: str,
-    base: AcceptedCoordinate | None = None,
-    dry_run: bool | None = None,
-    at: str | None = None,
-    accept: AuthoringAccept = "if_allowed",
-) -> contracts.ClaimTypeInputProposalResult:
-    check_permission("cruxible_propose", instance_id=instance_id)
-    with change_entry(dry_run, "direct"):
-        instance = get_playbill_manager().get(instance_id)
-        result = _proposal_validation_boundary(
-            "claim type",
-            lambda: service_propose_playbill_builtin_claim_type(
-                instance,
-                builtin=builtin,
-                actor_id=_attributed_actor_id(instance_id),
-                proposal_name=proposal_name,
-                timestamp=canonical_candidate_timestamp(utc_now()),
-                base=base,
-                dry_run=dry_run,
-                at=at,
-            ),
-        )
-        result = result.model_copy(
-            update={"proposal": _land_direct(instance_id, instance, result.proposal, accept=accept)}
-        )
-        return contracts.ClaimTypeInputProposalResult.model_validate(result.model_dump(mode="json"))
-
-
-def playbill_propose_capture_contract(
-    instance_id: str,
-    *,
-    input: CaptureContractInputRecord,
-    proposal_name: str,
-    base: AcceptedCoordinate | None = None,
-    dry_run: bool | None = None,
-    at: str | None = None,
-    accept: AuthoringAccept = "if_allowed",
-) -> contracts.ProposalInspection:
-    check_permission("cruxible_capture_contract_propose", instance_id=instance_id)
-    with change_entry(dry_run, "direct"):
-        instance = get_playbill_manager().get(instance_id)
-        result = _proposal_validation_boundary(
-            "capture contract input",
-            lambda: service_propose_capture_contract(
-                instance,
-                input=input,
-                base=base,
-                actor_id=_attributed_actor_id(instance_id),
-                proposal_name=proposal_name,
-                timestamp=canonical_candidate_timestamp(utc_now()),
-                dry_run=dry_run,
-                at=at,
-            ),
-        )
-        return contracts.ProposalInspection.model_validate(
-            _land_direct(instance_id, instance, result, accept=accept).model_dump(mode="json")
-        )
-
-
-def playbill_propose_claim_type_input(
-    instance_id: str,
-    *,
-    input: ClaimTypeInputRecord,
-    proposal_name: str,
-    base: AcceptedCoordinate | None = None,
-    dry_run: bool | None = None,
-    at: str | None = None,
-    accept: AuthoringAccept = "if_allowed",
-) -> contracts.ClaimTypeInputProposalResult:
-    check_permission("cruxible_propose", instance_id=instance_id)
-    with change_entry(dry_run, "direct"):
-        instance = get_playbill_manager().get(instance_id)
-        result = _proposal_validation_boundary(
-            "claim type input",
-            lambda: service_propose_playbill_claim_type_input(
-                instance,
-                input=input,
-                base=base,
-                actor_id=_attributed_actor_id(instance_id),
-                proposal_name=proposal_name,
-                timestamp=canonical_candidate_timestamp(utc_now()),
-                dry_run=dry_run,
-                at=at,
-            ),
-        )
-        result = result.model_copy(
-            update={"proposal": _land_direct(instance_id, instance, result.proposal, accept=accept)}
-        )
-        return contracts.ClaimTypeInputProposalResult.model_validate(result.model_dump(mode="json"))
-
-
 def playbill_migrate_claim_type(
     instance_id: str,
     *,
@@ -2038,22 +1922,8 @@ def _write_outcome(instance_id: str, request: WriteRequest) -> WriteOutcome:
         )
 
 
-def playbill_set(instance_id: str, *, request: SetRequest) -> WriteOutcome:
-    """Put one value in one field of one Subject; see ``service_playbill_write``."""
-
-    check_permission("cruxible_set", instance_id=instance_id)
-    return _write_outcome(instance_id, as_write_request(request))
-
-
-def playbill_retire(instance_id: str, *, request: RetireRequest) -> WriteOutcome:
-    """End one live Claim, by ID or by its Subject and field."""
-
-    check_permission("cruxible_retire", instance_id=instance_id)
-    return _write_outcome(instance_id, as_write_request(request))
-
-
 def playbill_write(instance_id: str, *, request: WriteRequest) -> WriteOutcome:
-    """Apply a batch of create, set, add and retire changes as one change set."""
+    """Apply definitions, document edits, and value changes as one atomic change set."""
 
     check_permission("cruxible_write", instance_id=instance_id)
     return _write_outcome(instance_id, request)
@@ -2100,14 +1970,6 @@ def playbill_append_claim_attestation(
         request=request,
         actor_id=_attributed_actor_id(instance_id),
     )
-
-
-def _authoring_coordinator(
-    instance_id: str,
-) -> tuple[AuthoringIntentCoordinator, AuthenticatedActor]:
-    actor = AuthenticatedActor(actor_id=_attributed_actor_id(instance_id))
-    instance = get_playbill_manager().get(instance_id)
-    return AuthoringIntentCoordinator.for_instance(instance), actor
 
 
 def playbill_prediction_list(
@@ -2302,232 +2164,6 @@ def _wait_for_action_fire(
         if remaining <= 0:
             return contracts.ActionRunOutcome(status="timed_out")
         time.sleep(min(_WAIT_POLL_SECONDS, remaining))
-
-
-def playbill_authoring_get(
-    instance_id: str,
-    intent_id: str,
-) -> contracts.AuthoringIntentViewRecord:
-    check_permission("cruxible_authoring_get", instance_id=instance_id)
-    coordinator, actor = _authoring_coordinator(instance_id)
-    result = coordinator.get(intent_id, actor=actor)
-    return contracts.AuthoringIntentViewRecord.model_validate(result.model_dump(mode="json"))
-
-
-def playbill_authoring_list(
-    instance_id: str,
-) -> contracts.AuthoringIntentListRecord:
-    check_permission("cruxible_authoring_list", instance_id=instance_id)
-    coordinator, actor = _authoring_coordinator(instance_id)
-    result = coordinator.list_pending(actor=actor)
-    return contracts.AuthoringIntentListRecord.model_validate(result.model_dump(mode="json"))
-
-
-def _authoring_preflight_result(
-    coordinator: AuthoringIntentCoordinator,
-    *,
-    actor: AuthenticatedActor,
-    result: PreflightResult,
-    payload: AuthoringPayload | None = None,
-) -> contracts.AuthoringPreflightResult:
-    """Serve one preflight with its advisory lint; ``payload`` when nothing was stored."""
-
-    values = result.model_dump(mode="json")
-    if payload is None:
-        payload = coordinator.store.get(
-            result.certificate.intent_id,
-            actor_id=actor.actor_id,
-        ).payload
-
-    def _at() -> AcceptedProjectionCoordinate:
-        at = result.certificate.accepted_coordinate
-        return coordinator.instance.resolve_accepted_coordinate(
-            git_oid=at.git_oid,
-            semantic_root=at.semantic_root,
-            generation_root=at.generation_root,
-            compiler_digest=at.compiler_digest,
-        )
-
-    lint = lint_authoring_payload(coordinator.instance, payload, coordinate=_at())
-    if lint is not None:
-        values["lint"] = lint.model_dump(mode="json")
-    from cruxible_core.authoring.preflight import preflight_changes_nothing
-
-    if preflight_changes_nothing(result):
-        values["unchanged"] = True
-    return contracts.AuthoringPreflightResult.model_validate(values)
-
-
-def playbill_authoring_compile(
-    instance_id: str,
-    *,
-    payload: AuthoringPayload,
-    intent_id: str | None = None,
-    reference_expectations: tuple[AuthoringExpectation, ...] | None = None,
-    program_stamp: AuthoringProgramStamp | None = None,
-) -> contracts.AuthoringPreflightResult:
-    check_permission("cruxible_authoring_compile", instance_id=instance_id)
-    coordinator, actor = _authoring_coordinator(instance_id)
-    result = coordinator.compile(
-        actor=actor,
-        payload=payload,
-        canonical_timestamp=canonical_candidate_timestamp(utc_now()),
-        intent_id=intent_id,
-        reference_expectations=reference_expectations,
-        program_stamp=program_stamp,
-    )
-    return _authoring_preflight_result(coordinator, actor=actor, result=result)
-
-
-def playbill_authoring_compile_and_submit(
-    instance_id: str,
-    *,
-    payload: AuthoringPayload,
-    reference_expectations: tuple[AuthoringExpectation, ...] | None = None,
-    program_stamp: AuthoringProgramStamp | None = None,
-    intent_id: str | None = None,
-    accept: AuthoringAccept = "if_allowed",
-) -> contracts.AuthoringSubmitResultRecord:
-    check_permission("cruxible_authoring_compile", instance_id=instance_id)
-    check_permission("cruxible_authoring_submit", instance_id=instance_id)
-    coordinator, actor = _authoring_coordinator(instance_id)
-    result = coordinator.compile_and_submit(
-        actor=actor,
-        payload=payload,
-        canonical_timestamp=canonical_candidate_timestamp(utc_now()),
-        intent_id=intent_id,
-        reference_expectations=reference_expectations,
-        program_stamp=program_stamp,
-    )
-    submitted = service_land_authoring_submit(
-        coordinator,
-        actor=actor,
-        submitted=result,
-        accept=accept,
-        may_activate=_permits("cruxible_proposal_activate", instance_id=instance_id),
-    )
-    preflight = result.intent.last_preflight
-    if preflight is None:
-        return submitted
-    return submitted.model_copy(
-        update={
-            "preflight": _authoring_preflight_result(coordinator, actor=actor, result=preflight)
-        }
-    )
-
-
-def playbill_authoring_submit_input(
-    instance_id: str,
-    *,
-    input: AuthoringInput,
-    intent_id: str | None = None,
-    accept: AuthoringAccept = "if_allowed",
-) -> contracts.AuthoringSubmitResultRecord:
-    """Compile one tagless input and submit it; the preflight it ran rides along."""
-
-    check_permission("cruxible_authoring_compile", instance_id=instance_id)
-    check_permission("cruxible_authoring_submit", instance_id=instance_id)
-    coordinator, actor = _authoring_coordinator(instance_id)
-    result = coordinator.submit_input(
-        actor=actor,
-        input=input,
-        canonical_timestamp=canonical_candidate_timestamp(utc_now()),
-        intent_id=intent_id,
-    )
-    submitted = service_land_authoring_submit(
-        coordinator,
-        actor=actor,
-        submitted=result,
-        accept=accept,
-        may_activate=_permits("cruxible_proposal_activate", instance_id=instance_id),
-    )
-    preflight = result.intent.last_preflight
-    if preflight is None:
-        return submitted
-    return submitted.model_copy(
-        update={
-            "preflight": _authoring_preflight_result(coordinator, actor=actor, result=preflight)
-        }
-    )
-
-
-def playbill_authoring_preview_input(
-    instance_id: str,
-    *,
-    input: AuthoringInput,
-) -> contracts.AuthoringPreflightResult:
-    """Preflight one tagless input exactly as a submit would, and save no intent.
-
-    Every refusal the submit would return comes back in the frontier; nothing is
-    stored, so the certificate names an intent that does not exist.
-    """
-
-    check_permission("cruxible_authoring_compile", instance_id=instance_id)
-    with change_entry(True, "direct"):
-        coordinator, actor = _authoring_coordinator(instance_id)
-        intent, computed = coordinator.preview_input(
-            actor=actor,
-            input=input,
-            canonical_timestamp=canonical_candidate_timestamp(utc_now()),
-        )
-        return _authoring_preflight_result(
-            coordinator, actor=actor, result=computed.result, payload=intent.payload
-        )
-
-
-def playbill_authoring_compile_input(
-    instance_id: str,
-    *,
-    input: AuthoringInput,
-    intent_id: str | None = None,
-) -> contracts.AuthoringPreflightResult:
-    check_permission("cruxible_authoring_compile", instance_id=instance_id)
-    coordinator, actor = _authoring_coordinator(instance_id)
-    result = coordinator.compile_input(
-        actor=actor,
-        input=input,
-        canonical_timestamp=canonical_candidate_timestamp(utc_now()),
-        intent_id=intent_id,
-    )
-    return _authoring_preflight_result(coordinator, actor=actor, result=result)
-
-
-def playbill_authoring_preflight(
-    instance_id: str,
-    intent_id: str,
-) -> contracts.AuthoringPreflightResult:
-    check_permission("cruxible_authoring_preflight", instance_id=instance_id)
-    coordinator, actor = _authoring_coordinator(instance_id)
-    result = coordinator.preflight(intent_id, actor=actor)
-    return _authoring_preflight_result(coordinator, actor=actor, result=result)
-
-
-def playbill_authoring_submit(
-    instance_id: str,
-    intent_id: str,
-    *,
-    accept: AuthoringAccept = "if_allowed",
-) -> contracts.AuthoringSubmitResultRecord:
-    check_permission("cruxible_authoring_submit", instance_id=instance_id)
-    coordinator, actor = _authoring_coordinator(instance_id)
-    result = coordinator.submit(intent_id, actor=actor)
-    return service_land_authoring_submit(
-        coordinator,
-        actor=actor,
-        submitted=result,
-        accept=accept,
-        may_activate=_permits("cruxible_proposal_activate", instance_id=instance_id),
-    )
-
-
-def playbill_authoring_status(
-    instance_id: str,
-    intent_id: str,
-) -> contracts.CandidateStatusRecord:
-    check_permission("cruxible_authoring_status", instance_id=instance_id)
-    coordinator, actor = _authoring_coordinator(instance_id)
-    result = coordinator.status(intent_id, actor=actor)
-    return contracts.CandidateStatusRecord.model_validate(result.model_dump(mode="json"))
 
 
 def playbill_block_declare(

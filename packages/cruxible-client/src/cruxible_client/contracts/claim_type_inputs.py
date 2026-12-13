@@ -12,7 +12,7 @@ tree) it is given.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal, TypeAlias, cast
 
 from pydantic import (
     BaseModel,
@@ -64,6 +64,7 @@ from cruxible_client.contracts.claim_types import (
     claim_type_path,
     parse_claim_type,
 )
+from cruxible_client.contracts.codes import CurrentCode
 from cruxible_client.contracts.errors import FormatError
 from cruxible_client.contracts.policies import (
     CAPTURE_CONTRACT_REF_ROLE,
@@ -738,7 +739,7 @@ def claim_type_input_defaults(
         raise ClaimTypeInputIncomplete(
             f"{ClaimTypeInputIncomplete.error_code}: a new ClaimType states "
             f"{', '.join(missing)}; every other field has a default "
-            "(`cruxible claim-type propose --template --expanded` shows them)"
+            "(`cruxible vocabulary export` shows live fields)"
         )
     if "allowed_subject_kinds" not in stated:
         data["allowed_subject_kinds"] = [value.predicate.rpartition(".")[0]]
@@ -1028,6 +1029,51 @@ def lower_claim_type_input(
         raise ClaimTypeInputValidationError(exc) from exc
 
 
+ClaimTypeLintCode: TypeAlias = Literal[
+    "cruxible.claim_type.evidence_policy_admits_no_accepted_contract",
+    "cruxible.claim_type.anticipated_source_contract_omitted",
+    "cruxible.claim_type.attestation_threshold_disabled",
+    # A permitted role no evidence rule admits: a write in that role lands uncovered.
+    "cruxible.claim_type.permitted_role_unadmitted",
+    # The field's short name is reserved, so it always reads by its full predicate.
+    "cruxible.claim_type.field_name_reserved",
+    "cruxible.claim_type.inverse_on_enum_or_boolean",
+    "cruxible.claim_type.stale_eligible_never_current",
+    "cruxible.claim_type.description_missing",
+    "cruxible.claim_type.subject_kind_undeclared",
+    # Definition-time modelling hints: a field naming what the ledger records, a
+    # long free string (prose), an enum whose members name things (a kind).
+    "cruxible.claim_type.field_restates_ledger",
+    "cruxible.claim_type.string_holds_prose",
+    "cruxible.claim_type.enum_members_name_things",
+]
+
+
+class ClaimTypeLintWarning(BaseModel):
+    """One advisory finding about a ClaimType's evidence policy, with its fix."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    code: Annotated[ClaimTypeLintCode, CurrentCode]
+    field_path: str
+    source_id: str | None = None
+    # Evidence-policy warnings name the contract they concern; others name none.
+    contract_identity: str | None = None
+    contract_digest: str | None = None
+    #: The rule fragment that would resolve the warning, as authored input.
+    replacement_rule_fragment: dict[str, Any]
+    #: The definition warned about (``ClaimType:<predicate>``,
+    #: ``SubjectKind:<name>``) when one lint covers several: a change set's.
+    artifact: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class ClaimTypeProposalLint(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tag: Literal["playbill-claim-type-proposal-lint-v1"] = "playbill-claim-type-proposal-lint-v1"
+    warnings: tuple[ClaimTypeLintWarning, ...]
+
+
 __all__ = [
     "CLAIM_TYPE_LINT_TEXT",
     "ClaimDurationInput",
@@ -1039,8 +1085,11 @@ __all__ = [
     "ClaimTypeInputRecord",
     "ClaimTypeInputReferenceError",
     "ClaimTypeInputValidationError",
+    "ClaimTypeLintCode",
+    "ClaimTypeLintWarning",
     "ClaimTypeMemberDescriptionInput",
     "ClaimTypeMemberDescriptionsStale",
+    "ClaimTypeProposalLint",
     "claim_type_input_defaults",
     "claim_type_input_template",
     "default_evidence_policy",

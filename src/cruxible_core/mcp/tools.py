@@ -16,7 +16,6 @@ from cruxible_client import contracts
 from cruxible_client.authoring.links import GuidanceLinkOutcome
 from cruxible_client.contracts._read_limits import PROPOSAL_REASON_CODE_HELP
 from cruxible_client.contracts.attestations import AnyApprovalAttestation
-from cruxible_client.contracts.authoring.inputs import AuthoringInput, ClaimInput
 from cruxible_client.contracts.authoring.models import (
     BlockDetachResult,
     SnapshotSelectionObservation,
@@ -24,8 +23,6 @@ from cruxible_client.contracts.authoring.models import (
 )
 from cruxible_client.contracts.authoring_landing import AuthoringAccept
 from cruxible_client.contracts.backlinks import BacklinksResult
-from cruxible_client.contracts.builtin_claim_types import BuiltinClaimTypeName
-from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.capture_erasure import CaptureEraseRequest, CaptureEraseResult
 from cruxible_client.contracts.capture_reads import CaptureRead, CaptureReadRequest
 from cruxible_client.contracts.captures import CanonicalDuration
@@ -110,6 +107,7 @@ from cruxible_client.contracts.write import (
     SubjectRef,
     SubjectTarget,
     WriteAccept,
+    WriteDefinitionInput,
     WriteOutcome,
     WriteRetireReason,
     WriteRole,
@@ -118,7 +116,6 @@ from cruxible_client.contracts.write import (
     bare_json_schema,
 )
 from cruxible_client.kits import compact_kit_change
-from cruxible_core.claims.claim_type_inputs import ClaimTypeInputRecord
 from cruxible_core.claims.claim_type_migrations import ClaimTypeMigrationRequest
 from cruxible_core.coverage.adapter import WorkingSourceObservation
 from cruxible_core.coverage.contracts import CoverageAccessProfile, CoverageCardBudget
@@ -171,6 +168,10 @@ class McpSourceBinding(BaseModel):
 
 class McpProcedureBindings(RootModel[ProcedureBindings]):
     """Provider choices keyed by the accepted Procedure's declared slot names."""
+
+
+class McpWriteDefinition(RootModel[WriteDefinitionInput]):
+    """One governed definition input."""
 
 
 class McpProcedureSecretBindings(RootModel[ProcedureSecretBindings]):
@@ -1110,59 +1111,6 @@ def register_tools(
         )
 
     @_tool
-    def cruxible_capture_contract_propose(
-        instance_id: InstanceId = None,
-        *,
-        input: CaptureContractInputRecord,
-        proposal_name: str,
-        dry_run: DryRun = None,
-        at: PreviewAt = None,
-        accept: AuthoringAccept = "if_allowed",
-    ) -> contracts.ProposalInspection:
-        """Propose a CaptureContract: name and shape, optional policy or budget; edits merge."""
-        return handlers.handle_playbill_propose_capture_contract(
-            require_instance_id(instance_id),
-            input.model_dump(mode="json", exclude_unset=True),
-            proposal_name,
-            dry_run=dry_run,
-            at=at,
-            accept=accept,
-        )
-
-    @_tool
-    def cruxible_claim_type_propose(
-        instance_id: InstanceId = None,
-        *,
-        input: ClaimTypeInputRecord | None = None,
-        builtin: BuiltinClaimTypeName | None = None,
-        proposal_name: str,
-        dry_run: DryRun = None,
-        at: PreviewAt = None,
-        accept: AuthoringAccept = "if_allowed",
-    ) -> contracts.ClaimTypeInputProposalResult:
-        """Propose one governed ClaimType, or adopt a builtin by name; lands when allowed."""
-        if (input is None) == (builtin is None):
-            raise ValueError("pass exactly one of input or builtin")
-        if builtin is not None:
-            return handlers.handle_playbill_adopt_builtin_claim_type(
-                require_instance_id(instance_id),
-                builtin,
-                proposal_name,
-                dry_run=dry_run,
-                at=at,
-                accept=accept,
-            )
-        assert input is not None
-        return handlers.handle_playbill_propose_claim_type(
-            require_instance_id(instance_id),
-            input.model_dump(mode="json"),
-            proposal_name,
-            dry_run=dry_run,
-            at=at,
-            accept=accept,
-        )
-
-    @_tool
     def cruxible_claim_type_migrate(
         instance_id: InstanceId = None,
         *,
@@ -1212,128 +1160,6 @@ def register_tools(
             because=because,
             evidence=None if evidence is None else _dump(evidence),
             valid_until=valid_until,
-        )
-
-    @_tool
-    def cruxible_authoring_example(
-        name: contracts.AuthoringExampleName,
-        claim_id: str | None = None,
-        capture_digest: str | None = None,
-    ) -> contracts.AuthoringExampleResult:
-        """Return one model-constructed input template with no daemon call."""
-        return handlers.handle_playbill_authoring_example(
-            name,
-            claim_id=claim_id,
-            capture_digest=capture_digest,
-        )
-
-    @_tool
-    def cruxible_authoring_get(
-        instance_id: InstanceId = None,
-        *,
-        intent_id: str,
-    ) -> contracts.AuthoringIntentViewRecord:
-        """Read one actor-scoped authoring intent."""
-        return handlers.handle_playbill_authoring_get(require_instance_id(instance_id), intent_id)
-
-    @_tool
-    def cruxible_authoring_list(
-        instance_id: InstanceId = None,
-    ) -> contracts.AuthoringIntentListRecord:
-        """List the authenticated writer's pending intents."""
-        return handlers.handle_playbill_authoring_list(require_instance_id(instance_id))
-
-    @_tool
-    def cruxible_authoring_compile(
-        instance_id: InstanceId = None,
-        *,
-        payload: AuthoringInput,
-        intent_id: str | None = None,
-    ) -> contracts.AuthoringPreflightResult:
-        """Create or update an intent and return its complete preflight."""
-        return handlers.handle_playbill_authoring_compile(
-            require_instance_id(instance_id),
-            payload.model_dump(mode="json"),
-            intent_id=intent_id,
-        )
-
-    @_tool
-    def cruxible_authoring_bind(
-        instance_id: InstanceId = None,
-        *,
-        source_path: str,
-        anchor: str,
-        payload: ClaimInput,
-        window_lines: int | None = None,
-        occurrence: Annotated[
-            int | None,
-            Field(ge=1, description="The 1-based anchor occurrence when it is not unique."),
-        ] = None,
-    ) -> contracts.AuthoringPreflightResult:
-        """Bind one exact workspace anchor as evidence and compile the Claim it observes."""
-        return handlers.handle_playbill_authoring_bind(
-            require_instance_id(instance_id),
-            source_path=source_path,
-            anchor=anchor,
-            payload=payload,
-            window_lines=window_lines,
-            occurrence=occurrence,
-        )
-
-    @_tool
-    def cruxible_authoring_preflight(
-        instance_id: InstanceId = None,
-        *,
-        intent_id: str,
-    ) -> contracts.AuthoringPreflightResult:
-        """Recompute one intent's complete binding preflight."""
-        return handlers.handle_playbill_authoring_preflight(
-            require_instance_id(instance_id), intent_id
-        )
-
-    @_tool
-    def cruxible_authoring_submit(
-        instance_id: InstanceId = None,
-        *,
-        payload: AuthoringInput | None = None,
-        intent_id: str | None = None,
-        accept: AuthoringAccept = "if_allowed",
-    ) -> contracts.AuthoringSubmitResultRecord:
-        """Compile and submit a payload in one call, or submit a staged intent by ID.
-
-        With both, the payload replaces that staged intent's payload first. A
-        refused preflight returns the unsubmitted intent with its diagnostics.
-        Lands when policy and caller allow; accept="never" keeps the proposal.
-        Idempotent: resubmitting an accepted intent reports its coordinate.
-        """
-        return handlers.handle_playbill_authoring_submit(
-            require_instance_id(instance_id),
-            payload=None if payload is None else payload.model_dump(mode="json"),
-            intent_id=intent_id,
-            accept=accept,
-        )
-
-    @_tool
-    def cruxible_authoring_submit_file(
-        instance_id: InstanceId = None,
-        *,
-        path: Annotated[str, Field(description="Workspace-relative YAML or JSON file.")],
-        accept: AuthoringAccept = "if_allowed",
-    ) -> contracts.AuthoringSubmitResultRecord:
-        """Submit one authoring input file; accept="never" keeps the proposal."""
-        return handlers.handle_playbill_authoring_submit_file(
-            require_instance_id(instance_id), path, accept=accept
-        )
-
-    @_tool
-    def cruxible_authoring_status(
-        instance_id: InstanceId = None,
-        *,
-        intent_id: str,
-    ) -> contracts.CandidateStatusRecord:
-        """Read exactly what separates an intent from acceptance."""
-        return handlers.handle_playbill_authoring_status(
-            require_instance_id(instance_id), intent_id
         )
 
     @_tool
@@ -1695,13 +1521,36 @@ def register_tools(
         *,
         changes: Annotated[
             list[McpChange] | SkipJsonSchema[None],
-            Field(description='Use {"created": label} in subject, value, or about.subjects.'),
+            Field(
+                description='Use {"created": label} in subject, value, or about.subjects.',
+                json_schema_extra=bare_json_schema,
+            ),
+        ] = None,
+        definitions: Annotated[
+            list[McpWriteDefinition] | SkipJsonSchema[None],
+            WithJsonSchema(
+                {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {"kind": {"type": "string"}},
+                        "required": ["kind"],
+                    },
+                }
+            ),
+            Field(json_schema_extra=bare_json_schema),
         ] = None,
         because: Annotated[str, Field(description="Rationale.")],
-        docs: list[McpDocOp] | SkipJsonSchema[None] = None,
+        docs: Annotated[
+            list[McpDocOp] | SkipJsonSchema[None],
+            Field(json_schema_extra=bare_json_schema),
+        ] = None,
         subject: Annotated[
             str | SkipJsonSchema[None],
-            Field(description="Default Subject (kind/id) for changes."),
+            Field(
+                description="Default Subject (kind/id) for changes.",
+                json_schema_extra=bare_json_schema,
+            ),
         ] = None,
         dry_run: Annotated[bool, Field(description="Validate without committing.")] = False,
         accept: Annotated[
@@ -1710,12 +1559,13 @@ def register_tools(
         ] = "if_allowed",
         at: Annotated[
             str | SkipJsonSchema[None],
-            Field(description="Base coordinate; default head."),
+            Field(description="Base coordinate; default head.", json_schema_extra=bare_json_schema),
         ] = None,
     ) -> WriteOutcome:
-        """Write doc sections and Claims together. Cite prose with kind=section evidence."""
+        """Write definitions, doc sections, and Claims together."""
         return handlers.handle_playbill_write(
             require_instance_id(instance_id),
+            definitions=[item.root for item in definitions] if definitions else [],
             changes=_observed_rebinds(changes or []),
             docs=docs or [],
             because=because,

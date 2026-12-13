@@ -195,9 +195,7 @@ class EvidenceRecaptureOperationV1(_StrictClaimServiceModel):
     tag: Literal["playbill-evidence-recapture-operation-v1"] = (
         "playbill-evidence-recapture-operation-v1"
     )
-    operation: Annotated[Literal["cruxible.authoring.bind"], CurrentCode] = (
-        "cruxible.authoring.bind"
-    )
+    operation: Annotated[Literal["cruxible.rebind"], CurrentCode] = "cruxible.rebind"
     claim_identity: str
     capture_contract_identity: str
     logical_source: str

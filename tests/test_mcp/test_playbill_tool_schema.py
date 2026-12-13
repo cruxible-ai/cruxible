@@ -131,57 +131,27 @@ def test_playbill_tools_publish_typed_output_schemas() -> None:
         assert tool.outputSchema is not None, name
 
 
-def test_authoring_tools_expose_payload_and_opaque_intent_not_plumbing() -> None:
+def test_write_tool_exposes_changes_and_definitions_not_plumbing() -> None:
     schemas = _schemas()
-    compile_schema = schemas["cruxible_authoring_compile"].inputSchema
-    submit_schema = schemas["cruxible_authoring_submit"].inputSchema
+    write_schema = schemas["cruxible_write"].inputSchema
 
-    assert set(compile_schema["properties"]) == {"instance_id", "payload", "intent_id"}
-    assert set(submit_schema["properties"]) == {"instance_id", "payload", "intent_id", "accept"}
-    assert submit_schema["properties"]["accept"]["default"] == "if_allowed"
-    assert submit_schema["properties"]["accept"]["enum"] == ["if_allowed", "never"]
-    forbidden = {"base", "claim_id", "candidate_digest", "predecessor_digest"}
-    assert forbidden.isdisjoint(compile_schema["properties"])
-    assert forbidden.isdisjoint(submit_schema["properties"])
-
-    example_schema = schemas["cruxible_authoring_example"].inputSchema
-    assert example_schema["properties"]["name"]["enum"] == [
-        "claim-existing-capture",
-        "claim-flow-a",
-        "claim-self-source",
-        "claim-subject-relation",
-        "claim-revision",
-        "procedure",
-        "claim-adjudicate-contradicting-evidence",
-        "claim-cite-supporting-evidence",
-        "claim-adjudicate-unreviewed-evidence",
-        "query-definition",
-        "query-claims-by-type",
-        "query-ontology",
-        "query-procedures",
-        "subject",
-        "subject-kind",
-        "approval-policy",
-        "procedure-runtime-policy",
-        "procedure-mandate",
-        "capture-contract",
-        "contract",
-        "capability",
-        "line",
-        "trigger",
-        "change-set",
-        "claim-type-succession",
-    ]
-    bind_schema = schemas["cruxible_authoring_bind"].inputSchema
-    assert set(bind_schema["properties"]) == {
+    assert {
         "instance_id",
-        "source_path",
-        "anchor",
-        "payload",
-        "window_lines",
-        "occurrence",
-    }
-    assert forbidden.isdisjoint(bind_schema["properties"])
+        "because",
+        "changes",
+        "definitions",
+    } <= set(write_schema["properties"])
+    forbidden = {"base", "claim_id", "candidate_digest", "predecessor_digest"}
+    assert forbidden.isdisjoint(write_schema["properties"])
+    for retired in (
+        "cruxible_authoring_compile",
+        "cruxible_authoring_submit",
+        "cruxible_authoring_example",
+        "cruxible_authoring_bind",
+        "cruxible_claim_type_propose",
+        "cruxible_capture_contract_propose",
+    ):
+        assert retired not in schemas
 
 
 def test_since_schema_exposes_the_frozen_history_wire() -> None:
@@ -295,19 +265,17 @@ def test_depublish_names_the_stored_file_identity() -> None:
     )
 
 
-def test_bare_key_reference_schema_agrees_across_sdk_cli_http_and_mcp() -> None:
+def test_bare_key_reference_schema_agrees_across_sdk_and_write_request() -> None:
     from pydantic import TypeAdapter
 
     from cruxible_client.contracts.authoring.inputs import AuthoringInput
     from cruxible_client.contracts.subject_kinds import SubjectKeyReference
-    from cruxible_core.server.playbill_request_models import AuthoringInputCompileRequest
+    from cruxible_client.contracts.write import WriteRequest
 
     expected = SubjectKeyReference.model_json_schema()
     schemas = [
-        TypeAdapter(AuthoringInput).json_schema(),  # CLI's input adapter
-        AuthoringInputCompileRequest.model_json_schema(),
-        _schemas()["cruxible_authoring_compile"].inputSchema,
-        _schemas()["cruxible_authoring_submit"].inputSchema,
+        TypeAdapter(AuthoringInput).json_schema(),
+        WriteRequest.model_json_schema(),
     ]
     for schema in schemas:
         reference = schema["$defs"]["SubjectKeyReference"]

@@ -89,8 +89,7 @@ only setup tool: it takes `principal_id` and creates the owner only under
 
 ~~~bash
 cruxible principal add reviewer --key-dir DIR --signer-key OWNER_KEY --mode graph_write
-cruxible authoring example approval-policy > policy.json
-cruxible authoring submit policy.json
+cruxible write policy.json
 ~~~
 
 Some operator acts have no MCP tool, so an agent asks for them or runs them
@@ -608,25 +607,25 @@ and `cruxible python --check script.py` type-checks it against the vocabulary
 
 ### Definitions
 
-`cx.change_set(rationale=...)` (alias of `cx.changes(rationale=...)`) collects
-definitions, automation, and Claims into one change set that lands whole or not
-at all. Add fields with `.field(...)`, and chain `.subject_kind(...)`, `.contract(...)`,
-`.capability(...)`, `.capture_contract(...)`, `.procedure(...)`, `.line(...)`,
-`.procedure_mandate(...)`, and `.trigger(...)` using `cruxible_client.advanced`
-exports (`ContractInput`, `CapabilityInput`, `CaptureContractInputRecord`,
-`ProcedureSequence`, `ProcedureMandateInput`, `item_ref`, and schedule types):
+`with cx.tx(because=...) as tx:` collects schema definitions (`tx.schema(...)`),
+low-level definitions (`tx.add_definitions(...)`), pipelines (`tx.stage(...)`),
+and value changes (`tx.put(...)`, `tx.update(...)`, `tx.put_raw(...)`) into one
+atomic change set that lands whole or not at all. Low-level definition inputs
+(`SubjectKindInput`, `ClaimTypeInput`, `ContractInput`, `CapabilityInput`,
+`CaptureContractInput`, `ProcedureInput`, `ProcedureSequence`, `LineInput`,
+`ProcedureMandateInput`, `TriggerInput`, `item_ref`, and schedule types) live
+in `cruxible_client.advanced` and `cruxible_client.contracts.authoring.inputs`:
 
 ~~~python
-draft = cx.changes(rationale="Record a fitment finding as a note.")
-note = draft.subject(cx.new_subject("catalog.note", key="af-208-civic-fit"))  # usable in this set
-draft.claim(subject=note, predicate="catalog.note.about", value="catalog.part/af-208",
-            role="observation", rationale="Checked at the shop.", self_source="about: af-208\n")
-intent = draft.submit()            # intent.outcome.status: 'landed'
+with cx.tx(because="Record a fitment finding as a note.") as tx:
+    tx.put_raw("catalog.note", "af-208-civic-fit", about=["catalog.part/af-208"], role="observation")
+tx.receipt.status                  # 'accepted'
 ~~~
 
-`.submit(accept="never")` keeps the proposal, and `.prepare()` checks
-without submitting. On the CLI, `cruxible authoring submit FILE|-`;
-`cruxible authoring example NAME` prints a template for every input kind.
+`accept="never"` keeps the proposal open for review, and `dry_run=True` checks
+without submitting. On the CLI, pass a JSON or YAML document (or `-` from stdin)
+with `definitions` and/or `changes` to `cruxible write FILE|-` (`cruxible write
+--schema` prints the full JSON schema).
 
 ### Evolving vocabulary
 
@@ -660,9 +659,10 @@ leaves the answer `unknown`. On a rerun, a match in a new file can surface in
 changes outside cited passages and scanned scopes can go unnoticed.
 
 For a change that needs a judgment per Claim, the SDK states it directly.
-`ChangeSetDraft.succeed_claim_type(successor, dependents=[...])` changes a
-field together with what happens to every Claim written under it, so "I need
-this distinction, and here is everything it changes" lands as one generation.
+Stage a `ClaimTypeSuccessionInput` via `tx.add_definitions(...)` inside
+`with cx.tx(because=...) as tx:` to change a field together with what happens to
+every Claim written under it, so "I need this distinction, and here is
+everything it changes" lands as one generation.
 The successor names its predecessor and pins its current digest. Each
 dependent takes one disposition:
 
@@ -729,9 +729,9 @@ automation](lines-and-automation.md) guide walks through one. From the SDK:
   `cruxible_client.authoring.procedures.Sequence`), `ContractInput`,
   `CapabilityInput`, `CaptureContractInputRecord`, `LineInput`,
   `ProcedureMandateInput`, `TriggerInput`, and `item_ref` directly from
-  `cruxible_client`, and author them together via `cx.change_set(rationale=...)`
-  with `.contract(...)`, `.capability(...)`, `.capture_contract(...)`,
-  `.procedure(...)`, `.line(...)`, `.procedure_mandate(...)`, and `.trigger(...)`.
+  `cruxible_client.advanced`, and stage them atomically via
+  `with cx.tx(because=...) as tx: tx.add_definitions(...)` (or `tx.stage(pipe, ...)`
+  for declarative `cx.pipeline(...)` reducers).
   `ProcedureSequence` provides `read`, `call` (fetch, then derive), `extract`,
   `transform` (filter and dedupe), `claims` and `inbox` steps, typed references
   (`handle["field"]`) and typed predicates (`eq`, `gt`, `present`, `all_of`, ...),

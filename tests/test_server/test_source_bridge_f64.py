@@ -21,11 +21,11 @@ import json
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 
 import pytest
 
-from cruxible_client import Cruxible
+from cruxible_client import Cruxible, Field, Subject
 from cruxible_client.advanced import (
     CaptureContractInputRecord,
     CaptureDecoding,
@@ -34,9 +34,10 @@ from cruxible_client.advanced import (
 )
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.authoring.inputs import (
+    CaptureContractInput,
+    ContractInput,
     QueryDefinitionInput,
     SourceInput,
-    lower_authoring_input,
 )
 from cruxible_client.contracts.capture_contract_inputs import lower_capture_contract_input
 from cruxible_client.contracts.captures import (
@@ -70,6 +71,25 @@ from tests.test_server.test_provider_publish import (  # noqa: F401 (fixtures)
 pytestmark = pytest.mark.executor_only
 
 
+class F64Advisory(Subject):
+    """Security advisory subject."""
+
+    kind = "sec.advisory"
+    slug: Annotated[str, Field(key=True, min_len=1, max_len=64)]
+    status: Annotated[
+        Literal["affected", "not_affected"],
+        Field(role="observation", contracts=("sec.raw_feed",)),
+    ]
+
+
+class F64Baseline(Subject):
+    """Governed component baseline threshold."""
+
+    kind = "sec.baseline"
+    component: Annotated[str, Field(key=True, min_len=1, max_len=64)]
+    min_major: Annotated[int, Field(min=1, max=100, role="normative")]
+
+
 def _setup_world(
     offline_http: tuple[Any, str, Any],
     tmp_path: Path,
@@ -99,27 +119,24 @@ def _setup_world(
         if entry.accepted_generation is None:
             _approve_and_activate(http, instance_id, reviewer, entry.proposal_id)
 
-    vocab = cx.change_set(rationale="Seed F6.4 advisory & baseline vocabulary.")
-    vocab.capture_contract(
-        CaptureContractInputRecord(
-            name="sec.raw_feed",
-            shape="http_response",
-            grade="observed",
-            max_bytes=4096,
+    with cx.tx(because="Seed F6.4 advisory & baseline vocabulary.", accept="never") as vocab_tx:
+        vocab_tx.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="sec.raw_feed",
+                    shape="http_response",
+                    grade="observed",
+                    max_bytes=4096,
+                ),
+            )
         )
+        vocab_tx.schema(F64Advisory)
+    assert vocab_tx.receipt is not None and vocab_tx.receipt.proposal_id is not None, (
+        vocab_tx.receipt
     )
-    vocab.field("sec.advisory", "slug", "string{min_len: 1, max_len: 64}", key=True)
-    vocab.field(
-        "sec.advisory",
-        "status",
-        "enum[affected, not_affected]",
-        default_role="observation",
-        evidence=("sec.raw_feed",),
-    )
-    vocab.subject_kind(name="sec.advisory", description="Security advisory subject.")
-    vocab_intent = vocab.submit(accept="never")
-    assert vocab_intent.proposal_id is not None, vocab_intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, vocab_intent.proposal_id)
+    _approve_and_activate(http, instance_id, reviewer, vocab_tx.receipt.proposal_id)
+    cx.refresh()
     return http, client, instance_id, reviewer, workspace, cx
 
 
@@ -155,21 +172,18 @@ def _register_source(
     media_type: str = "application/json",
     rationale: str,
 ) -> None:
-    cs = cx.change_set(rationale=rationale)
-    cs._member(  # noqa: SLF001
-        lower_authoring_input(
+    with cx.tx(because=rationale, accept="never") as tx:
+        tx.add_definitions(
             SourceInput(
                 kind="source",
                 source_id=source_id,
                 spec=spec,
                 media_type=media_type,
             )
-        ),
-        {"kind": "source", "source_id": source_id},
-    )
-    intent = cs.submit(accept="never")
-    assert intent.proposal_id is not None, intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, intent.proposal_id)
+        )
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    _approve_and_activate(http, instance_id, reviewer, tx.receipt.proposal_id)
+    cx.refresh()
 
 
 def _retire_source(
@@ -180,14 +194,11 @@ def _retire_source(
     *,
     source_id: str,
 ) -> None:
-    cs = cx.change_set(rationale=f"Retire Source:{source_id}.")
-    cs._member(  # noqa: SLF001
-        lower_authoring_input(SourceInput(kind="source", source_id=source_id, retire=True)),
-        {"kind": "source", "source_id": source_id, "retire": True},
-    )
-    intent = cs.submit(accept="never")
-    assert intent.proposal_id is not None, intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, intent.proposal_id)
+    with cx.tx(because=f"Retire Source:{source_id}.", accept="never") as tx:
+        tx.add_definitions(SourceInput(kind="source", source_id=source_id, retire=True))
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    _approve_and_activate(http, instance_id, reviewer, tx.receipt.proposal_id)
+    cx.refresh()
 
 
 def _advisory_status_by_slug(cx: Cruxible) -> dict[str, str]:
@@ -228,21 +239,31 @@ def test_snapshot_source_bridge_and_retirement_fail_closed(
         rationale="Register detached snapshot Source in universal CAS.",
     )
 
-    pipe = cx.pipeline(
-        "sec.snap_triage",
-        inputs=cx.source_input(
-            "feed",
-            source_id="snap-advisories",
-            capture_contract="sec.raw_feed",
-        ),
-        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
-        description="Reduce detached CAS snapshot source into advisory Claims.",
-        rationale="Author snapshot-backed pipeline.",
+    def _build_snap_pipe() -> Any:
+        return cx.pipeline(
+            "sec.snap_triage",
+            inputs=cx.source_input(
+                "feed",
+                source_id="snap-advisories",
+                capture_contract="sec.raw_feed",
+            ),
+            outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
+            description="Reduce detached CAS snapshot source into advisory Claims.",
+            rationale="Author snapshot-backed pipeline.",
+        )
+
+    pipe = _build_snap_pipe()
+    with cx.tx(because="Preview snapshot-backed pipeline.", dry_run=True) as prev_tx:
+        prev_tx.stage(pipe)
+    assert prev_tx.receipt is not None and prev_tx.receipt.status in (
+        "would_accept",
+        "would_await_approval",
     )
-    assert pipe.preview().ready
-    pipe_intent = pipe.submit(accept="never")
-    assert pipe_intent.proposal_id is not None, pipe_intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, pipe_intent.proposal_id)
+    with cx.tx(because="Author snapshot-backed pipeline.", accept="never") as pipe_tx:
+        pipe_tx.stage(pipe)
+    assert pipe_tx.receipt is not None and pipe_tx.receipt.proposal_id is not None, pipe_tx.receipt
+    _approve_and_activate(http, instance_id, reviewer, pipe_tx.receipt.proposal_id)
+    cx.refresh()
 
     # Snapshot source_input compiles to native ReadNode(source_id=...) with no sentinel.
     snap_inst = get_playbill_manager().get(instance_id)
@@ -274,16 +295,22 @@ def test_snapshot_source_bridge_and_retirement_fail_closed(
 """,
         encoding="utf-8",
     )
-    _publish_offline(pipe, reducer_file, offline_wheelhouse, http, instance_id, reviewer)
+    pub = _publish_offline(
+        _build_snap_pipe(), reducer_file, offline_wheelhouse, http, instance_id, reviewer
+    )
+    cx.refresh()
 
-    bind_intent = pipe.bind_line(
-        "sec.snap_line",
-        max_authority="settle",
-        mandate="settle",
-        allow_create=True,
-    ).submit(accept="never")
-    assert bind_intent.proposal_id is not None, bind_intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, bind_intent.proposal_id)
+    with cx.tx(because="Bind snapshot Line.", accept="never") as bind_tx:
+        bind_tx.stage(
+            _build_snap_pipe(),
+            line_name="sec.snap_line",
+            provider=pub,
+            mandate="settle",
+            allow_create=True,
+        )
+    assert bind_tx.receipt is not None and bind_tx.receipt.proposal_id is not None, bind_tx.receipt
+    _approve_and_activate(http, instance_id, reviewer, bind_tx.receipt.proposal_id)
+    cx.refresh()
 
     # Non-workspace snapshot Source must NEVER trigger false line_input_missing in next.
     next_res = cx.next()
@@ -339,22 +366,28 @@ def test_remote_source_bridge_origin_freshness_budget_and_direct_capture_input(
             }
         )
     )
-    neg_cs = cx.change_set(rationale="Seed negative-case CaptureContracts for F6.4 checks.")
-    neg_cs.capture_contract(nomat_cc)
-    neg_cs.capture_contract(
-        CaptureContractInputRecord(
-            name="sec.derived_not_source",
-            shape="procedure_output",
-            grade="derived",
-            decoding=CaptureDecoding(
-                format="json",
-                limits=CaptureDecodingLimits(decoded_bytes=4096, depth=8, records=64),
+    with cx.tx(
+        because="Seed negative-case CaptureContracts for F6.4 checks.",
+        accept="never",
+    ) as neg_tx:
+        neg_tx.add_definitions(
+            CaptureContractInput(kind="capture_contract", capture_contract=nomat_cc),
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="sec.derived_not_source",
+                    shape="procedure_output",
+                    grade="derived",
+                    decoding=CaptureDecoding(
+                        format="json",
+                        limits=CaptureDecodingLimits(decoded_bytes=4096, depth=8, records=64),
+                    ),
+                ),
             ),
         )
-    )
-    neg_intent = neg_cs.submit(accept="never")
-    assert neg_intent.proposal_id is not None, neg_intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, neg_intent.proposal_id)
+    assert neg_tx.receipt is not None and neg_tx.receipt.proposal_id is not None, neg_tx.receipt
+    _approve_and_activate(http, instance_id, reviewer, neg_tx.receipt.proposal_id)
+    cx.refresh()
 
     _register_source(
         cx,
@@ -417,22 +450,32 @@ def test_remote_source_bridge_origin_freshness_budget_and_direct_capture_input(
         )
 
     # Author remote-backed pipeline with max_age=PT60S freshness gate.
-    pipe = cx.pipeline(
-        "sec.remote_triage",
-        inputs=cx.source_input(
-            "feed",
-            source_id="remote-advisories",
-            capture_contract="sec.raw_feed",
-            max_age="PT60S",
-        ),
-        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
-        description="Reduce governed remote Source into advisory Claims.",
-        rationale="Author remote-backed pipeline.",
+    def _build_remote_pipe() -> Any:
+        return cx.pipeline(
+            "sec.remote_triage",
+            inputs=cx.source_input(
+                "feed",
+                source_id="remote-advisories",
+                capture_contract="sec.raw_feed",
+                max_age="PT60S",
+            ),
+            outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
+            description="Reduce governed remote Source into advisory Claims.",
+            rationale="Author remote-backed pipeline.",
+        )
+
+    pipe = _build_remote_pipe()
+    with cx.tx(because="Preview remote-backed pipeline.", dry_run=True) as prev_tx:
+        prev_tx.stage(pipe)
+    assert prev_tx.receipt is not None and prev_tx.receipt.status in (
+        "would_accept",
+        "would_await_approval",
     )
-    assert pipe.preview().ready
-    pipe_intent = pipe.submit(accept="never")
-    assert pipe_intent.proposal_id is not None, pipe_intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, pipe_intent.proposal_id)
+    with cx.tx(because="Author remote-backed pipeline.", accept="never") as pipe_tx:
+        pipe_tx.stage(pipe)
+    assert pipe_tx.receipt is not None and pipe_tx.receipt.proposal_id is not None, pipe_tx.receipt
+    _approve_and_activate(http, instance_id, reviewer, pipe_tx.receipt.proposal_id)
+    cx.refresh()
 
     # Remote source_input compiles to native ReadNode(source_id=...) with no sentinel.
     rem_inst = get_playbill_manager().get(instance_id)
@@ -459,16 +502,22 @@ def test_remote_source_bridge_origin_freshness_budget_and_direct_capture_input(
 """,
         encoding="utf-8",
     )
-    _publish_offline(pipe, reducer_file, offline_wheelhouse, http, instance_id, reviewer)
+    pub = _publish_offline(
+        _build_remote_pipe(), reducer_file, offline_wheelhouse, http, instance_id, reviewer
+    )
+    cx.refresh()
 
-    bind_intent = pipe.bind_line(
-        "sec.remote_line",
-        max_authority="settle",
-        mandate="settle",
-        allow_create=True,
-    ).submit(accept="never")
-    assert bind_intent.proposal_id is not None, bind_intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, bind_intent.proposal_id)
+    with cx.tx(because="Bind remote Line.", accept="never") as bind_tx:
+        bind_tx.stage(
+            _build_remote_pipe(),
+            line_name="sec.remote_line",
+            provider=pub,
+            mandate="settle",
+            allow_create=True,
+        )
+    assert bind_tx.receipt is not None and bind_tx.receipt.proposal_id is not None, bind_tx.receipt
+    _approve_and_activate(http, instance_id, reviewer, bind_tx.receipt.proposal_id)
+    cx.refresh()
 
     # 1. Missing observation refuses cleanly.
     missing_run = cx.line("sec.remote_line").run()
@@ -505,6 +554,7 @@ def test_remote_source_bridge_origin_freshness_budget_and_direct_capture_input(
     assert _advisory_status_by_slug(cx)["ADV-REM-1"] == "affected"
 
     # 4. Direct source_input(capture_contract=...) (no source_id) works on direct Procedure runs.
+    cx.refresh()
     direct_pipe = cx.pipeline(
         "sec.direct_triage",
         inputs=cx.source_input("feed", capture_contract="sec.raw_feed"),
@@ -512,10 +562,17 @@ def test_remote_source_bridge_origin_freshness_budget_and_direct_capture_input(
         description="Direct capture-input pipeline without source_id.",
         rationale="Author direct capture-input pipeline.",
     )
-    assert direct_pipe.preview().ready
-    dp_intent = direct_pipe.submit(accept="never")
-    assert dp_intent.proposal_id is not None, dp_intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, dp_intent.proposal_id)
+    with cx.tx(because="Preview direct capture-input pipeline.", dry_run=True) as dp_prev:
+        dp_prev.stage(direct_pipe)
+    assert dp_prev.receipt is not None and dp_prev.receipt.status in (
+        "would_accept",
+        "would_await_approval",
+    )
+    with cx.tx(because="Author direct capture-input pipeline.", accept="never") as dp_tx:
+        dp_tx.stage(direct_pipe)
+    assert dp_tx.receipt is not None and dp_tx.receipt.proposal_id is not None, dp_tx.receipt
+    _approve_and_activate(http, instance_id, reviewer, dp_tx.receipt.proposal_id)
+    cx.refresh()
 
     _publish_offline(direct_pipe, reducer_file, offline_wheelhouse, http, instance_id, reviewer)
 
@@ -552,54 +609,51 @@ def test_state_input_baseline_reuse_without_rebuild_or_reapproval(
         offline_installer_http, tmp_path, monkeypatch
     )
     # Seed baseline SubjectKind + QueryDefinition + initial baseline Claim.
-    base_cs = cx.change_set(rationale="Seed baseline SubjectKind and active_baselines Query.")
-    base_cs.field("sec.baseline", "component", "string{min_len: 1, max_len: 64}", key=True)
-    base_cs.field(
-        "sec.baseline",
-        "min_major",
-        "int{min: 1, max: 100}",
-        default_role="normative",
-    )
-    base_cs.subject_kind(name="sec.baseline", description="Governed component baseline threshold.")
-    base_cs.contract(
-        "sec.baseline_row",
-        version=1,
-        fields={
-            "component": "string{min_len: 1, max_len: 64}",
-            "min_major": "int{min: 1, max: 100}",
-        },
-        description="Projected baseline threshold row.",
-    )
-    base_cs.query_definition(
-        QueryDefinitionInput(
-            kind="query_definition",
-            query_definition=QueryDefinitionSpec(
-                identity=ArtifactIdentity(kind="QueryDefinition", name="sec.active_baselines"),
-                entry=QueryEntry(binding="b", subject_kinds=("sec.baseline",)),
-                result_binding="b",
-                projection=QueryProjection(
-                    fields=(
-                        QueryProjectionField(
-                            name="component",
-                            value=QueryClaimValueRef(
-                                binding="b", predicate="sec.baseline.component"
+    with cx.tx(
+        because="Seed baseline SubjectKind and active_baselines Query.",
+        accept="never",
+    ) as base_tx:
+        base_tx.schema(F64Baseline)
+        base_tx.add_definitions(
+            ContractInput(
+                kind="contract",
+                name="sec.baseline_row",
+                version=1,
+                fields={
+                    "component": "string{min_len: 1, max_len: 64}",
+                    "min_major": "int{min: 1, max: 100}",
+                },
+                description="Projected baseline threshold row.",
+            ),
+            QueryDefinitionInput(
+                kind="query_definition",
+                query_definition=QueryDefinitionSpec(
+                    identity=ArtifactIdentity(kind="QueryDefinition", name="sec.active_baselines"),
+                    entry=QueryEntry(binding="b", subject_kinds=("sec.baseline",)),
+                    result_binding="b",
+                    projection=QueryProjection(
+                        fields=(
+                            QueryProjectionField(
+                                name="component",
+                                value=QueryClaimValueRef(
+                                    binding="b", predicate="sec.baseline.component"
+                                ),
                             ),
-                        ),
-                        QueryProjectionField(
-                            name="min_major",
-                            value=QueryClaimValueRef(
-                                binding="b", predicate="sec.baseline.min_major"
+                            QueryProjectionField(
+                                name="min_major",
+                                value=QueryClaimValueRef(
+                                    binding="b", predicate="sec.baseline.min_major"
+                                ),
                             ),
-                        ),
-                    )
+                        )
+                    ),
+                    row_contract="sec.baseline_row@1",
                 ),
-                row_contract="sec.baseline_row@1",
             ),
         )
-    )
-    base_intent = base_cs.submit(accept="never")
-    assert base_intent.proposal_id is not None, base_intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, base_intent.proposal_id)
+    assert base_tx.receipt is not None and base_tx.receipt.proposal_id is not None, base_tx.receipt
+    _approve_and_activate(http, instance_id, reviewer, base_tx.receipt.proposal_id)
+    cx.refresh()
 
     # Seed initial baseline: openssl requires major >= 3.
     with cx.tx(
@@ -628,27 +682,37 @@ def test_state_input_baseline_reuse_without_rebuild_or_reapproval(
         rationale="Register workspace current advisory feed Source.",
     )
 
-    pipe = cx.pipeline(
-        "sec.baseline_triage",
-        inputs=[
-            cx.source_input(
-                "feed",
-                source_id="ws-current-feed",
-                capture_contract="sec.raw_feed",
-            ),
-            cx.state_input(
-                "baselines",
-                query="sec.active_baselines",
-            ),
-        ],
-        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
-        description="Evaluate advisory feed against governed state_input baselines.",
-        rationale="Author baseline-aware triage pipeline.",
+    def _build_base_pipe() -> Any:
+        return cx.pipeline(
+            "sec.baseline_triage",
+            inputs=[
+                cx.source_input(
+                    "feed",
+                    source_id="ws-current-feed",
+                    capture_contract="sec.raw_feed",
+                ),
+                cx.state_input(
+                    "baselines",
+                    query="sec.active_baselines",
+                ),
+            ],
+            outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
+            description="Evaluate advisory feed against governed state_input baselines.",
+            rationale="Author baseline-aware triage pipeline.",
+        )
+
+    pipe = _build_base_pipe()
+    with cx.tx(because="Preview baseline-aware triage pipeline.", dry_run=True) as prev_tx:
+        prev_tx.stage(pipe)
+    assert prev_tx.receipt is not None and prev_tx.receipt.status in (
+        "would_accept",
+        "would_await_approval",
     )
-    assert pipe.preview().ready
-    pipe_intent = pipe.submit(accept="never")
-    assert pipe_intent.proposal_id is not None, pipe_intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, pipe_intent.proposal_id)
+    with cx.tx(because="Author baseline-aware triage pipeline.", accept="never") as pipe_tx:
+        pipe_tx.stage(pipe)
+    assert pipe_tx.receipt is not None and pipe_tx.receipt.proposal_id is not None, pipe_tx.receipt
+    _approve_and_activate(http, instance_id, reviewer, pipe_tx.receipt.proposal_id)
+    cx.refresh()
 
     reducer_file = tmp_path / "baseline_reducer.py"
     reducer_file.write_text(
@@ -664,17 +728,23 @@ def test_state_input_baseline_reuse_without_rebuild_or_reapproval(
 """,
         encoding="utf-8",
     )
-    pub = _publish_offline(pipe, reducer_file, offline_wheelhouse, http, instance_id, reviewer)
+    pub = _publish_offline(
+        _build_base_pipe(), reducer_file, offline_wheelhouse, http, instance_id, reviewer
+    )
     original_provider_id = pub.install.provider_id
+    cx.refresh()
 
-    bind_intent = pipe.bind_line(
-        "sec.baseline_line",
-        max_authority="settle",
-        mandate="settle",
-        allow_create=True,
-    ).submit(accept="never")
-    assert bind_intent.proposal_id is not None, bind_intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, bind_intent.proposal_id)
+    with cx.tx(because="Bind baseline Line.", accept="never") as bind_tx:
+        bind_tx.stage(
+            _build_base_pipe(),
+            line_name="sec.baseline_line",
+            provider=pub,
+            mandate="settle",
+            allow_create=True,
+        )
+    assert bind_tx.receipt is not None and bind_tx.receipt.proposal_id is not None, bind_tx.receipt
+    _approve_and_activate(http, instance_id, reviewer, bind_tx.receipt.proposal_id)
+    cx.refresh()
 
     # Routine Input 1: observed_major=3 against baseline min_major=3 -> not_affected.
     run1 = cx.line("sec.baseline_line").run()

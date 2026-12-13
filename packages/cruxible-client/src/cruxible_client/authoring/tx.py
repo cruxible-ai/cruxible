@@ -2189,7 +2189,7 @@ class Tx:
         findings: Any = None,
         enable: bool = False,
     ) -> Tx:
-        """Stage a ``PipelineDraft`` for registration or single-tx succession inside this tx.
+        """Stage a ``Pipeline`` for registration or single-tx succession inside this tx.
 
         Pass ``replace_mandate="old_mandate", mandate_name="new_mandate", expires=...`` (or
         call ``tx.retire_mandate("old_mandate")`` before ``tx.stage(..., mandate_name=...)``)
@@ -2308,7 +2308,7 @@ class Tx:
         When ``line_name`` is omitted, resolves the Mandate's current Line automatically.
         """
         self._ensure_open()
-        from cruxible_client.authoring.automation import MandateRenewalDraft
+        from cruxible_client.authoring.automation import _plan_mandate_renewal
         from cruxible_client.authoring.pipeline import PipelineError
         from cruxible_client.authoring.sdk import _get_coordinate
         from cruxible_client.contracts.procedure_mandates import ProcedureMandate
@@ -2366,10 +2366,11 @@ class Tx:
                 "Mandate name."
             )
         current = ProcedureMandate.model_validate(env)
-        draft = MandateRenewalDraft(
-            self._cx.at(coord),
+        mandate_input = _plan_mandate_renewal(
+            self._cx,
             line_name=resolved_line or current.line.target.name,
             mandate_name=clean_mandate,
+            coordinate=coord,
             preserve_scope=preserve_scope,
             expires=expires,
             expires_at=expires_at,
@@ -2379,12 +2380,10 @@ class Tx:
             subject_creation=resolved_sc,
             subjects=subjects,
             suspended=suspended,
-            rationale=self._because,
         )
-        plan = draft._plan()
         if self._at is None or self._at == "head":
             self._at = coord
-        self._definitions.append(plan["mandate_input"])
+        self._definitions.append(mandate_input)
         return self
 
     def note(
@@ -2446,6 +2445,54 @@ class Tx:
         self._changes.append(AboutChange(ref=note_ref, subjects=tuple(targets)))
         return self
 
+    def append_section(
+        self,
+        file: str,
+        *,
+        text: str,
+        under: str | Sequence[str] | None = None,
+        heading: str | None = None,
+        id: str | None = None,
+    ) -> Tx:
+        """Append a Markdown section to ``file`` atomically within this transaction."""
+        from cruxible_client.authoring.sdk import _under
+        from cruxible_client.contracts.write import AppendSection
+
+        self._ensure_open()
+        if under is None:
+            op = AppendSection(id=id, file=file, text=text, heading=heading)
+        else:
+            op = AppendSection(id=id, file=file, under=_under(under), text=text, heading=heading)
+        self._docs.append(op)
+        return self
+
+    def replace_section(
+        self,
+        file: str,
+        section: str | Sequence[str],
+        *,
+        text: str,
+        expect: str | None = None,
+        heading: str | None = None,
+        id: str | None = None,
+    ) -> Tx:
+        """Replace a Markdown section in ``file`` atomically within this transaction."""
+        from cruxible_client.authoring.sdk import _under
+        from cruxible_client.contracts.write import ReplaceSection
+
+        self._ensure_open()
+        self._docs.append(
+            ReplaceSection(
+                id=id,
+                file=file,
+                section=_under(section),
+                text=text,
+                expect=expect,
+                heading=heading,
+            )
+        )
+        return self
+
     def commit(self) -> TxReceipt:
         """Submit all staged definitions, value changes, and pipelines as one atomic proposal."""
         if self._closed:
@@ -2503,6 +2550,8 @@ class Tx:
                         repair_line="Refresh and rebuild the transaction at the current head.",
                     )
 
+        if request_at == "head":
+            request_at = None
         request = WriteRequest(
             because=self._because,
             definitions=tuple(self._definitions),

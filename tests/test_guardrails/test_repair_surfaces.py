@@ -148,8 +148,8 @@ COMPUTED_PRODUCERS: Mapping[tuple[str, str], Mapping[str, frozenset[str]]] = {
         "cruxible.get": frozenset({"ref", "detail", "range"})
     },
     ("src/cruxible_core/service/discovery/next.py", "_restating_repair"): {
-        "cruxible.authoring.bind": frozenset({"claim_id", "citation_id", "source_id"}),
-        "cruxible.authoring.example": frozenset({"example", "claim_id", "capture_digest"}),
+        "cruxible.rebind": frozenset({"claim_id", "citation_id", "source_id"}),
+        "cruxible.write": frozenset({"example", "claim_id", "capture_digest", "rule_id"}),
         "cruxible.set": frozenset(
             {"subject", "field", "value", "role", "capture_digest", "evidence_contract", "claim_id"}
         ),
@@ -165,10 +165,10 @@ COMPUTED_PRODUCERS: Mapping[tuple[str, str], Mapping[str, frozenset[str]]] = {
         )
     },
     ("src/cruxible_core/service/discovery/next.py", "_claim_slot_rows"): {
-        "cruxible.authoring.example": frozenset({"example", "claim_id", "capture_digest"})
+        "cruxible.write": frozenset({"claim_ids", "qualifier_field"})
     },
     ("src/cruxible_core/service/discovery/next.py", "_contest_repair"): {
-        "cruxible.authoring.example": frozenset({"example", "claim_id", "capture_digest"})
+        "cruxible.write": frozenset({"claim_ids", "qualifier_field"})
     },
     ("src/cruxible_core/service/discovery/next.py", "_citation_drift_item"): {
         "cruxible.rebind": frozenset({"claim_id", "citation", "section_file", "section"}),

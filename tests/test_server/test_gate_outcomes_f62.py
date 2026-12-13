@@ -5,13 +5,20 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 
 import pytest
 
-from cruxible_client import Cruxible
+from cruxible_client import Cruxible, Field, Subject
 from cruxible_client.advanced import CaptureContractInputRecord
+from cruxible_client.contracts.authoring.inputs import (
+    CaptureContractInput,
+    LineInput,
+    ProcedureMandateInput,
+    RunbookInput,
+)
 from cruxible_client.contracts.gate_outcome import GateOutcome
+from cruxible_client.contracts.procedures.line_specs import LineFindings
 from cruxible_client.contracts.text_display import runbook_run_lines
 from cruxible_client.transport.http import CruxibleClient
 from cruxible_core.runtime import host_api
@@ -23,6 +30,14 @@ from tests.test_server.test_provider_installation import (  # noqa: F401 (fixtur
 from tests.test_server.test_provider_publish import publisher  # noqa: F401 (fixture)
 
 pytestmark = pytest.mark.executor_only
+
+
+class GateAdvisory(Subject):
+    """Advisory subject for F6.2 gate tests."""
+
+    kind = "sec.advisory"
+    slug: Annotated[str, Field(key=True, max_len=64)]
+    status: Annotated[Literal["affected", "not_affected"], Field(role="normative")]
 
 
 def _setup_world(
@@ -51,25 +66,21 @@ def _setup_world(
         if entry.accepted_generation is None:
             _approve_and_activate(http, instance_id, reviewer, entry.proposal_id)
 
-    vocab = cx.change_set(rationale="Seed gate outcome vocabulary.")
-    vocab.capture_contract(
-        CaptureContractInputRecord(
-            name="sec.gate_feed",
-            shape="http_response",
-            grade="observed",
+    with cx.tx(because="Seed gate outcome vocabulary.", accept="never") as tx:
+        tx.schema(GateAdvisory)
+        tx.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="sec.gate_feed",
+                    shape="http_response",
+                    grade="observed",
+                ),
+            )
         )
-    )
-    vocab.field("sec.advisory", "slug", "string{max_len: 64}", key=True)
-    vocab.field(
-        "sec.advisory",
-        "status",
-        "enum[affected, not_affected]",
-        default_role="normative",
-    )
-    vocab.subject_kind(name="sec.advisory", description="Advisory subject for F6.2 gate tests.")
-    vocab_intent = vocab.submit(accept="never")
-    assert vocab_intent.proposal_id is not None, vocab_intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, vocab_intent.proposal_id)
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    _approve_and_activate(http, instance_id, reviewer, tx.receipt.proposal_id)
+    cx.refresh()
     return http, client, instance_id, reviewer, runtime, workspace, cx
 
 
@@ -93,30 +104,42 @@ def test_pipeline_declared_domain_refusal_vs_settled_no_changes_and_operational_
         encoding="utf-8",
     )
 
-    pipe = cx.pipeline(
-        "sec.gate_triage",
-        inputs=cx.file_input(
-            "feed",
-            capture_contract="sec.gate_feed",
-            logical_source="sec.gate_feed",
-            path="feeds/input.json",
-        ),
-        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent", role="normative"),
-        refusals={
-            "ambiguous_waiver": "Multiple active waivers conflict for one or more advisories.",
-            "unsupported_format": "Feed document cannot be interpreted.",
-        },
-        description="Triage advisories with declared domain refusals.",
-        rationale="Author sec.gate_triage pipeline with declared refusals.",
-    )
-    preview = pipe.preview()
-    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
-    assert preview.plan.refusal_contract == "sec.gate_triage.refusal@1"
-    assert preview.plan.refusal_codes == ("ambiguous_waiver", "unsupported_format")
+    def _build_pipe() -> Any:
+        return cx.pipeline(
+            "sec.gate_triage",
+            inputs=cx.file_input(
+                "feed",
+                capture_contract="sec.gate_feed",
+                logical_source="sec.gate_feed",
+                path="feeds/input.json",
+            ),
+            outputs=cx.target(
+                "sec.advisory", fields=("status",), create="if_absent", role="normative"
+            ),
+            refusals={
+                "ambiguous_waiver": "Multiple active waivers conflict for one or more advisories.",
+                "unsupported_format": "Feed document cannot be interpreted.",
+            },
+            description="Triage advisories with declared domain refusals.",
+            rationale="Author sec.gate_triage pipeline with declared refusals.",
+        )
 
-    pipe_intent = pipe.submit(accept="never")
-    assert pipe_intent.proposal_id is not None, pipe_intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, pipe_intent.proposal_id)
+    pipe = _build_pipe()
+    plan = pipe.plan()
+    assert plan.refusal_contract == "sec.gate_triage.refusal@1"
+    assert plan.refusal_codes == ("ambiguous_waiver", "unsupported_format")
+    with cx.tx(because="Preview sec.gate_triage pipeline.", dry_run=True) as preview_tx:
+        preview_tx.stage(pipe)
+    assert preview_tx.receipt is not None and preview_tx.receipt.status in (
+        "would_accept",
+        "would_await_approval",
+    ), preview_tx.receipt
+
+    with cx.tx(because="Author sec.gate_triage pipeline.", accept="never") as pipe_tx:
+        pipe_tx.stage(pipe)
+    assert pipe_tx.receipt is not None and pipe_tx.receipt.proposal_id is not None, pipe_tx.receipt
+    _approve_and_activate(http, instance_id, reviewer, pipe_tx.receipt.proposal_id)
+    cx.refresh()
 
     reducer = tmp_path / "gate_triage.py"
     reducer.write_text(
@@ -136,30 +159,51 @@ def test_pipeline_declared_domain_refusal_vs_settled_no_changes_and_operational_
         "    return [{'slug': r['id'], 'status': r['status']} for r in doc['items']]\n",
         encoding="utf-8",
     )
-    pub = pipe.publish_provider(reducer, runtime_wheel=runtime)
+    pub = _build_pipe().publish_provider(reducer, runtime_wheel=runtime)
     assert pub.install.status == "awaiting_approval", pub.install
     _approve_and_activate(http, instance_id, reviewer, pub.install.proposal_id)
+    cx.refresh()
 
-    # Bind two Lines: one settle-mandated, one propose-only.
-    settle_line = pipe.bind_line(
-        "sec.gate_triage.settle",
-        max_authority="settle",
-        mandate="settle",
-        allow_create=True,
-        expires="P30D",
-    ).submit(accept="never")
-    assert settle_line.proposal_id is not None, settle_line.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, settle_line.proposal_id)
+    # Bind two Lines: one settle-mandated (via tx.stage), one propose-only.
+    with cx.tx(because="Bind settle Line for sec.gate_triage.", accept="never") as settle_tx:
+        settle_tx.stage(
+            _build_pipe(),
+            line_name="sec.gate_triage.settle",
+            provider=pub,
+            mandate="settle",
+            allow_create=True,
+            expires="P30D",
+        )
+    assert settle_tx.receipt is not None and settle_tx.receipt.proposal_id is not None, (
+        settle_tx.receipt
+    )
+    _approve_and_activate(http, instance_id, reviewer, settle_tx.receipt.proposal_id)
+    cx.refresh()
 
-    propose_line = pipe.bind_line(
-        "sec.gate_triage.propose",
-        max_authority="propose",
-        mandate="propose",
-        allow_create=True,
-        expires="P30D",
-    ).submit(accept="never")
-    assert propose_line.proposal_id is not None, propose_line.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, propose_line.proposal_id)
+    with cx.tx(because="Bind propose Line for sec.gate_triage.", accept="never") as propose_tx:
+        propose_tx.add_definitions(
+            LineInput(
+                kind="line",
+                name="sec.gate_triage.propose",
+                procedure_name="sec.gate_triage",
+                bindings={"reduce": pub.install.build},
+                findings=LineFindings(inbox=("item_held",)),
+                max_authority="propose",
+            ),
+            ProcedureMandateInput(
+                kind="procedure_mandate",
+                name="sec.gate_triage.propose.mandate",
+                line_name="sec.gate_triage.propose",
+                grants="propose",
+                namespace=("claims", "subjects/sec.advisory"),
+                expires="P30D",
+            ),
+        )
+    assert propose_tx.receipt is not None and propose_tx.receipt.proposal_id is not None, (
+        propose_tx.receipt
+    )
+    _approve_and_activate(http, instance_id, reviewer, propose_tx.receipt.proposal_id)
+    cx.refresh()
 
     # 1. SETTLED
     run_settled = cx.line("sec.gate_triage.settle").run()
@@ -268,22 +312,28 @@ def test_runbook_gate_outcome_preserves_partial_progress_domain_refusal_and_pend
         encoding="utf-8",
     )
 
-    pipe = cx.pipeline(
-        "sec.rb_step",
-        inputs=cx.file_input(
-            "feed",
-            capture_contract="sec.gate_feed",
-            logical_source="sec.rb_feed",
-            path_param="feed_path",
-        ),
-        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent", role="normative"),
-        refusals={"ambiguous_waiver": "Conflicting waivers require human adjudication."},
-        description="Parameterized step pipeline for Runbook gate tests.",
-        rationale="Author sec.rb_step pipeline.",
-    )
-    pipe_intent = pipe.submit(accept="never")
-    assert pipe_intent.proposal_id is not None, pipe_intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, pipe_intent.proposal_id)
+    def _build_rb_pipe() -> Any:
+        return cx.pipeline(
+            "sec.rb_step",
+            inputs=cx.file_input(
+                "feed",
+                capture_contract="sec.gate_feed",
+                logical_source="sec.rb_feed",
+                path_param="feed_path",
+            ),
+            outputs=cx.target(
+                "sec.advisory", fields=("status",), create="if_absent", role="normative"
+            ),
+            refusals={"ambiguous_waiver": "Conflicting waivers require human adjudication."},
+            description="Parameterized step pipeline for Runbook gate tests.",
+            rationale="Author sec.rb_step pipeline.",
+        )
+
+    with cx.tx(because="Author sec.rb_step pipeline.", accept="never") as pipe_tx:
+        pipe_tx.stage(_build_rb_pipe())
+    assert pipe_tx.receipt is not None and pipe_tx.receipt.proposal_id is not None, pipe_tx.receipt
+    _approve_and_activate(http, instance_id, reviewer, pipe_tx.receipt.proposal_id)
+    cx.refresh()
 
     reducer = tmp_path / "rb_step.py"
     reducer.write_text(
@@ -303,34 +353,77 @@ def test_runbook_gate_outcome_preserves_partial_progress_domain_refusal_and_pend
         "    return [{'slug': r['id'], 'status': r['status']} for r in doc['items']]\n",
         encoding="utf-8",
     )
-    pub = pipe.publish_provider(reducer, runtime_wheel=runtime)
+    pub = _build_rb_pipe().publish_provider(reducer, runtime_wheel=runtime)
     assert pub.install.status == "awaiting_approval", pub.install
     _approve_and_activate(http, instance_id, reviewer, pub.install.proposal_id)
+    cx.refresh()
 
     # Bind Step 1 (settle), Step 2 (settle), Step 2b (propose-only), Step 3 (settle).
+    line_defs: list[Any] = []
     for line_name, feed_rel, auth in (
         ("sec.rb.step1", "feeds/step1.json", "settle"),
         ("sec.rb.step2", "feeds/step2.json", "settle"),
         ("sec.rb.step2_propose", "feeds/step2.json", "propose"),
         ("sec.rb.step3", "feeds/step3.json", "settle"),
     ):
-        li = pipe.bind_line(
-            line_name,
-            parameters={"feed_path": feed_rel},
-            max_authority=auth,
-            mandate=auth,
-            allow_create=True,
-            expires="P30D",
-        ).submit(accept="never")
-        assert li.proposal_id is not None, li.diagnostics
-        _approve_and_activate(http, instance_id, reviewer, li.proposal_id)
+        line_defs.append(
+            LineInput(
+                kind="line",
+                name=line_name,
+                procedure_name="sec.rb_step",
+                bindings={"reduce": pub.install.build},
+                parameters={"feed_path": feed_rel},
+                findings=LineFindings(inbox=("item_held",)),
+                max_authority=auth,
+            )
+        )
+        if auth == "propose":
+            line_defs.append(
+                ProcedureMandateInput(
+                    kind="procedure_mandate",
+                    name=f"{line_name}.mandate",
+                    line_name=line_name,
+                    grants="propose",
+                    namespace=("claims", "subjects/sec.advisory"),
+                    expires="P30D",
+                )
+            )
+        else:
+            from cruxible_client.contracts.authoring.models import MandateScopeAuthoring
+
+            line_defs.append(
+                ProcedureMandateInput(
+                    kind="procedure_mandate",
+                    name=f"{line_name}.mandate",
+                    line_name=line_name,
+                    grants="settle",
+                    namespace=("claims",),
+                    scope=(
+                        MandateScopeAuthoring.model_validate(
+                            {
+                                "claim_type": "sec.advisory.status",
+                                "changes": {
+                                    "create": {"basis": ["extracted", "derived"]},
+                                    "revise": {"basis": ["extracted", "derived"]},
+                                },
+                            }
+                        ),
+                    ),
+                    subject_creation=("sec.advisory",),
+                    expires="P30D",
+                )
+            )
+    with cx.tx(because="Bind F6.2 Runbook step Lines and Mandates.", accept="never") as lines_tx:
+        lines_tx.add_definitions(*line_defs)
+    assert lines_tx.receipt is not None and lines_tx.receipt.proposal_id is not None, (
+        lines_tx.receipt
+    )
+    _approve_and_activate(http, instance_id, reviewer, lines_tx.receipt.proposal_id)
+    cx.refresh()
 
     # Author two Runbooks: one ending in settle steps, one with step2 propose-only.
-    from cruxible_client.contracts.authoring.inputs import RunbookInput, lower_authoring_input
-
-    rb_draft = cx.change_set(rationale="Author F6.2 test Runbooks.")
-    rb_draft._member(  # noqa: SLF001
-        lower_authoring_input(
+    with cx.tx(because="Author F6.2 test Runbooks.", accept="never") as rb_tx:
+        rb_tx.add_definitions(
             RunbookInput.model_validate(
                 {
                     "kind": "runbook",
@@ -341,12 +434,7 @@ def test_runbook_gate_outcome_preserves_partial_progress_domain_refusal_and_pend
                         {"line": "sec.rb.step3"},
                     ],
                 }
-            )
-        ),
-        {},
-    )
-    rb_draft._member(  # noqa: SLF001
-        lower_authoring_input(
+            ),
             RunbookInput.model_validate(
                 {
                     "kind": "runbook",
@@ -357,13 +445,11 @@ def test_runbook_gate_outcome_preserves_partial_progress_domain_refusal_and_pend
                         {"line": "sec.rb.step3"},
                     ],
                 }
-            )
-        ),
-        {},
-    )
-    rb_intent = rb_draft.submit(accept="never")
-    assert rb_intent.proposal_id is not None, rb_intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, rb_intent.proposal_id)
+            ),
+        )
+    assert rb_tx.receipt is not None and rb_tx.receipt.proposal_id is not None, rb_tx.receipt
+    _approve_and_activate(http, instance_id, reviewer, rb_tx.receipt.proposal_id)
+    cx.refresh()
 
     # Case A: Step 1 SETTLES -> Step 2 DECLARED DOMAIN REFUSAL -> Step 3 NOT_RUN!
     res_decline = cx.runbook("sec.rb.gate").run()

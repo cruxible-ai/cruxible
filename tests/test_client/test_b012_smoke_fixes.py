@@ -8,7 +8,7 @@ Covers:
 2. Single-file workspace.file reads populate envelope.source.coordinate['relative_path']
    (parity with workspace.files globs), so direct Capture proof readers see the file path
    without having to walk Run source_read receipts.
-3. SDK ergonomics: tx.stage(..., provider=pub) / pipe.bind_line(provider=pub) accept
+3. SDK ergonomics: tx.stage(..., provider=pub) accepts
    PublishResult or ProviderInstallResult directly, and RunSourceCapture exposes .capture_id.
 """
 

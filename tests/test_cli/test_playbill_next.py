@@ -25,7 +25,7 @@ HEALTHY_STATUS = {
 }
 
 AUTHOR = {
-    "operation": "cruxible.authoring.example",
+    "operation": "cruxible.write",
     "target": "Claim:c",
     "required_change": "author_the_claim",
 }

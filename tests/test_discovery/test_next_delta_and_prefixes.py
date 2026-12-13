@@ -99,7 +99,7 @@ def _result(item_ids: tuple[str, ...], *, digest_hex: str = "9"):  # type: ignor
             related_identities=(),
             detail={},
             repair=PlaybillNextRepairV1(
-                operation="cruxible.authoring.example",
+                operation="cruxible.write",
                 target=f"Claim:{item_id}",
                 required_change="restate",
                 arguments={},
@@ -321,8 +321,7 @@ def test_v2_removed_item_ids_are_presentation_only_and_shape_checked() -> None:
     ("operation", "arguments", "forbidden"),
     [
         ("cruxible.claim.retire", {"claim_id": "CLM-" + "1" * 32}, "REQUEST_FILE"),
-        ("cruxible.authoring.example", {}, "PAYLOAD_FILE"),
-        ("cruxible.authoring.bind", {}, "PAYLOAD_FILE"),
+        ("cruxible.rebind", {"claim_id": "CLM-" + "1" * 32}, "PAYLOAD_FILE"),
         ("cruxible.files.propose", {}, "BUNDLE_FILE"),
     ],
 )
@@ -396,21 +395,3 @@ def test_restating_and_contest_repairs_run_on_the_default_profile_on_every_surfa
     assert _repair_command("cruxible.write", arguments=one, surface="sdk") == (
         f'cx.retire("{claim}")'
     )
-
-
-def test_a_repair_command_fills_the_placeholder_when_the_row_names_the_file() -> None:
-    from cruxible_core.service.discovery.next import _repair_command
-
-    command = _repair_command(
-        "cruxible.authoring.bind",
-        arguments={"payload_file": "/" + "tmp/bind payload.json"},
-    )
-
-    assert command == ("cruxible authoring bind --payload-file '/" + "tmp/bind payload.json'")
-
-
-def test_dropping_a_placeholder_drops_the_flag_that_introduced_it() -> None:
-    """A dangling `--payload-file` with no operand is worse than neither."""
-    from cruxible_core.service.discovery.next import _repair_command
-
-    assert _repair_command("cruxible.authoring.bind", arguments={}) == ("cruxible authoring bind")

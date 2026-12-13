@@ -31,16 +31,9 @@ from cruxible_client._error_base import CoreError
 from cruxible_client._safe_files import read_regular_file
 from cruxible_client.authoring.files import catalog_step, media_type_for
 from cruxible_client.authoring.floor_apply import write_workspace_file
-from cruxible_client.contracts.authoring.models import (
-    AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST,
-    AUTHORING_SDK_VERSION,
-    AuthoringProgramOperation,
-    AuthoringProgramStamp,
-    ChangeSetAuthoringPayload,
-    SourceAuthoringPayload,
-    authoring_program_digest,
-)
-from cruxible_client.contracts.authoring_landing import AuthoringLanding, landing_for_surface
+from cruxible_client.contracts.authoring.inputs import SourceInput
+from cruxible_client.contracts.authoring.models import SourceAuthoringPayload
+from cruxible_client.contracts.authoring_landing import AuthoringLanding, landing_from_write_outcome
 from cruxible_client.contracts.documents import DocumentLink
 from cruxible_client.contracts.file_catalog import (
     FileCatalog,
@@ -1405,18 +1398,6 @@ def _render_sources_yaml(
     return "\n".join(_EXPORT_HEADER) + "\n" + body
 
 
-def _source_program_stamp(operation: str, decisions: Mapping[str, object]) -> AuthoringProgramStamp:
-    op = AuthoringProgramOperation(operation=operation, decisions=dict(decisions))
-    return AuthoringProgramStamp(
-        program_digest=authoring_program_digest(
-            sdk_contract_snapshot_digest=AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST,
-            operations=(op,),
-        ),
-        sdk_version=AUTHORING_SDK_VERSION,
-        sdk_contract_snapshot_digest=AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST,
-    )
-
-
 def submit_source_members(
     client: Any,
     instance_id: str,
@@ -1433,53 +1414,65 @@ def submit_source_members(
     tuple[str, ...],
     AcceptedCoordinate | None,
 ]:
-    """Compile, preflight, and (unless dry_run) submit governed SourceAuthoringPayloads."""
+    """Preflight and (unless dry_run) submit governed SourceAuthoringPayloads via POST /write."""
 
-    payload = ChangeSetAuthoringPayload(members=tuple(members), rationale=rationale)
-    stamp = _source_program_stamp(
-        "cruxible.source.submit",
-        {"sources": [member.source_id for member in members]},
-    )
-    if dry_run:
-        compiled = client.compile_authoring(
-            instance_id,
-            payload=payload.model_dump(mode="json"),
-            reference_expectations=[],
-            program_stamp=stamp.model_dump(mode="json"),
+    definitions = tuple(
+        SourceInput(
+            kind="source",
+            source_id=member.source_id,
+            spec=member.spec,
+            media_type=member.media_type,
+            document_id=member.document_id,
+            replace=member.replace,
+            retire=member.retire,
+            predecessor_digest=member.predecessor_digest,
         )
-        preflight = getattr(compiled, "preflight", None) or compiled
-        if preflight.verdict != "passed":
-            raw_diags = preflight.frontier.diagnostics if preflight.frontier else ()
+        for member in members
+    )
+    request = WriteRequest(
+        because=rationale,
+        definitions=definitions,
+        dry_run=dry_run,
+        accept=write_accept(accept),
+        surface=surface,
+        full_coordinate=True,
+    )
+    outcome = client.write(instance_id, request=request)
+    if dry_run:
+        if outcome.refused:
+            raw_diags = outcome.frontier.diagnostics if outcome.frontier else ()
             kept = [item for item in raw_diags if item.code not in ignore_diagnostic_codes]
-            if kept or not raw_diags:
-                diags = tuple(f"{item.code}: {item.message}" for item in kept)
+            if kept:
+                return "refused", None, tuple(f"{item.code}: {item.message}" for item in kept), None
+            if not raw_diags and (
+                outcome.refusal is None or outcome.refusal.code not in ignore_diagnostic_codes
+            ):
+                diags = (
+                    (f"{outcome.refusal.code}: {outcome.refusal.message}",)
+                    if outcome.refusal is not None
+                    else ()
+                )
                 return "refused", None, diags, None
         return "would_land", None, (), None
 
-    submitted = client.submit_authoring(
-        instance_id,
-        payload=payload.model_dump(mode="json"),
-        reference_expectations=[],
-        program_stamp=stamp.model_dump(mode="json"),
-        accept=write_accept(accept),
-    )
-    preflight = submitted.preflight
-    if preflight is not None and preflight.verdict != "passed":
-        diags = tuple(
-            f"{item.code}: {item.message}"
-            for item in (preflight.frontier.diagnostics if preflight.frontier else ())
-        )
-        return "refused", None, diags, None
-    outcome = landing_for_surface(submitted.outcome, surface)
-    if outcome is not None and outcome.status == "refused":
-        diags = (f"{outcome.code}: {outcome.message}",) if hasattr(outcome, "code") else ()
-        return "refused", outcome, diags, None
-    if outcome is not None and outcome.status == "landed":
+    if outcome.refused:
+        raw_diags = outcome.frontier.diagnostics if outcome.frontier else ()
+        err_diags: tuple[str, ...]
+        if raw_diags:
+            err_diags = tuple(f"{item.code}: {item.message}" for item in raw_diags)
+        elif outcome.refusal is not None:
+            err_diags = (f"{outcome.refusal.code}: {outcome.refusal.message}",)
+        else:
+            err_diags = ()
+        return "refused", None, err_diags, None
+
+    landing = landing_from_write_outcome(outcome)
+    if landing.status == "landed":
         coord = AcceptedCoordinate.model_validate(
-            outcome.accepted_coordinate.model_dump(mode="json")
+            landing.accepted_coordinate.model_dump(mode="json")
         )
-        return "landed", outcome, (), coord
-    return "proposed", outcome, (), None
+        return "landed", landing, (), coord
+    return "proposed", landing, (), None
 
 
 # -- export / plan / apply ------------------------------------------------------------

@@ -33,12 +33,6 @@ ERROR_ENVELOPE_FIELDS = {
 SPLIT_COMPONENT_NAMES = {
     "PredictionObservationSelector-Input",
     "PredictionObservationSelector-Output",
-    # Landed with the statement-first Claim projection, not with this batch:
-    # `ClaimStatementCard` returns the Claim object union that authoring also
-    # accepts. Both spellings are byte-identical, so the pair is a FastAPI
-    # naming artifact rather than a moved schema.
-    "SubjectClaimObject-Input",
-    "SubjectClaimObject-Output",
     # The authored Procedure value template is recursive (a template holds
     # templates); FastAPI names the request and response copies apart though
     # both spellings are byte-identical, a naming artifact like the pair above.

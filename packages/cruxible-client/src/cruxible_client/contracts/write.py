@@ -49,22 +49,29 @@ from typing_extensions import TypeAliasType
 
 from cruxible_client.contracts import AcceptedCoordinate
 from cruxible_client.contracts.authoring.inputs import (
+    ApprovalPolicyInput,
     CapabilityInput,
     CaptureContractInput,
+    ClaimInput,
+    ClaimRetirementInput,
     ClaimTypeInput,
     ClaimTypeSuccessionInput,
     ContractInput,
     LineInput,
     ProcedureInput,
     ProcedureMandateInput,
+    ProcedureRuntimePolicyInput,
     QueryDefinitionInput,
     RunbookInput,
     SourceInput,
+    SubjectInput,
     SubjectKindInput,
+    SubjectSuccessionInput,
     TriggerInput,
     _authored_procedure_input_shape,
 )
 from cruxible_client.contracts.authoring.models import (
+    DiagnosticFrontier,
     SnapshotSelectionObservation,
     WorkingDigestCoordinate,
     WorkingSelectionObservation,
@@ -77,6 +84,7 @@ from cruxible_client.contracts.claim_handles import (
     CLAIM_ID_INPUT_PATTERN,
     parse_claim_slot_ref,
 )
+from cruxible_client.contracts.claim_type_inputs import ClaimTypeProposalLint
 from cruxible_client.contracts.codes import CurrentCode, code_told_union
 from cruxible_client.contracts.doc_sections import HeadingText, SectionPath, section_digest
 from cruxible_client.contracts.get_reads import GetCoordinate, ReadSurface
@@ -1629,9 +1637,8 @@ def _refuse_definition_target(value: object) -> object:
         )
     else:
         how = (
-            "a definition retires through authoring: submit its member with "
-            '"retire": true in a change set (cruxible authoring example procedure shows '
-            "the key), with cruxible authoring submit"
+            "a definition retires through a governed write: pass its definition input with "
+            '"retire": true in definitions (or via cx.tx(...))'
         )
     raise PydanticCustomError(
         "retire_target_is_definition",
@@ -1664,9 +1671,15 @@ class RetireRequest(_WriteRequestBase):
 
 
 WriteDefinitionInput: TypeAlias = Annotated[
-    ClaimTypeInput
+    ClaimInput
+    | ClaimTypeInput
     | ClaimTypeSuccessionInput
+    | ClaimRetirementInput
+    | SubjectInput
+    | SubjectSuccessionInput
     | SubjectKindInput
+    | ApprovalPolicyInput
+    | ProcedureRuntimePolicyInput
     | ContractInput
     | CapabilityInput
     | CaptureContractInput
@@ -2055,6 +2068,23 @@ class WriteOutcome(_StrictWriteModel):
         ),
     )
     refusal: WriteRefusal | None = Field(default=None, exclude_if=_omit_none)
+    frontier: DiagnosticFrontier | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Structured preflight diagnostics when a definition write refuses.",
+    )
+    lint: ClaimTypeProposalLint | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Advisory vocabulary lint warnings for authored ClaimTypes and SubjectKinds.",
+    )
+    kit_warnings: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=_omit_empty,
+        description=(
+            "Advisory warnings when a write retires a definition bundled by an installed kit."
+        ),
+    )
     required_workspace_sources: tuple[str, ...] = Field(
         default=(),
         exclude_if=_omit_empty,

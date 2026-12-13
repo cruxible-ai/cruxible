@@ -9,12 +9,20 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
 from cruxible_client import Cruxible
+from cruxible_client.authoring.vocabulary_file import lower_entry
+from cruxible_client.contracts.authoring.inputs import (
+    CaptureContractInput,
+    ClaimTypeInput,
+    ClaimTypeSuccessionInput,
+    SubjectKindInput,
+)
 from cruxible_client.contracts.claim_type_inputs import (
     ClaimTypeInputRecord,
     lower_claim_type_input,
@@ -24,13 +32,13 @@ from cruxible_client.contracts.claim_types import (
     claim_type_digest,
     retired_successor,
 )
-from cruxible_client.contracts.policies import ClaimAdmissionPolicy, ClaimResolutionPolicy
 from cruxible_client.contracts.shapes import (
     ContractFormatError,
     EnumType,
     StringType,
     coerce_field_type,
 )
+from cruxible_client.contracts.vocabulary_file import VocabularyField
 from cruxible_client.transport.http import CruxibleClient
 from cruxible_core.cli.main import cli
 from tests.support.claim_types import claim_type as build_claim_type
@@ -46,38 +54,57 @@ def _cx(http: TestClient, instance_id: str, tmp_path: Path) -> Cruxible:
     return Cruxible._from_client(transport, instance_id=instance_id, workspace=workspace)
 
 
+def _field_def(predicate: str, entry: dict[str, Any]) -> ClaimTypeInput:
+    parsed = VocabularyField.model_validate(entry)
+    return ClaimTypeInput(kind="claim_type", claim_type=lower_entry(predicate, parsed, None))
+
+
 def _bare_vocabulary(cx: Cruxible) -> None:
     """A kind keyed by a slug and one enum field, both with no evidence rules."""
 
-    changes = cx.changes(rationale="A bare vocabulary.")
-    changes.claim_type(
-        build_claim_type(
-            "dev.item.slug",
-            value_type=SLUG,
-            permitted_roles=("normative",),
-            canonical_form=("nfc", "trim"),
-            description="The item's short name.",
-        )
+    defs = (
+        ClaimTypeInput(
+            kind="claim_type",
+            claim_type=build_claim_type(
+                "dev.item.slug",
+                value_type=SLUG,
+                permitted_roles=("normative",),
+                canonical_form=("nfc", "trim"),
+                description="The item's short name.",
+            ),
+        ),
+        ClaimTypeInput(
+            kind="claim_type",
+            claim_type=build_claim_type(
+                "dev.item.state",
+                value_type=EnumType(members=("open", "done")),
+                permitted_roles=("normative",),
+                description="Whether the item is done.",
+            ),
+        ),
+        SubjectKindInput(
+            kind="subject_kind",
+            name="dev.item",
+            keys=("dev.item.slug",),
+            description="An item.",
+        ),
     )
-    changes.claim_type(
-        build_claim_type(
-            "dev.item.state",
-            value_type=EnumType(members=("open", "done")),
-            permitted_roles=("normative",),
-            description="Whether the item is done.",
-        )
-    )
-    changes.subject_kind(name="dev.item", keys=["dev.item.slug"], description="An item.")
-    intent = changes.prepare()
-    codes = {(item.artifact, item.code) for item in intent.warnings}
-    # F21: prepare() on a change set returns the lint the propose route returns.
+    with cx.tx(because="A bare vocabulary.", dry_run=True) as preview:
+        preview.add_definitions(*defs)
+    assert preview.receipt is not None and preview.receipt.outcome is not None
+    lint = preview.receipt.outcome.lint
+    warnings = () if lint is None else lint.warnings
+    codes = {(item.artifact, item.code) for item in warnings}
+    # F21: dry-run on /write returns the lint for every ClaimType definition.
     assert (
         "ClaimType:dev.item.state",
         "cruxible.claim_type.evidence_policy_admits_no_accepted_contract",
     ) in codes
     # A key's Claims are covered by their Subject's creation: no warning.
     assert all(artifact != "ClaimType:dev.item.slug" for artifact, _code in codes), codes
-    assert intent.submit().outcome.status == "landed"
+    with cx.tx(because="A bare vocabulary.") as tx:
+        tx.add_definitions(*defs)
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
     cx.refresh()
 
 
@@ -96,75 +123,59 @@ def test_prepare_lints_a_field_with_no_evidence_rules_and_the_write_says_uncover
     assert outcome.hint is not None and "uncovered" in outcome.hint
 
 
-def _drafted_field(cx: Cruxible, name: str, value: object) -> object:
-    return cx.claim_type(
-        predicate=f"dev.item.{name}",
-        subject_kinds=["dev.item"],
-        value_type=value,  # type: ignore[arg-type]
-        cardinality="one",
-        permitted_roles=["normative"],
-        referent_sensitivity="identity",
-        admission_policy=ClaimAdmissionPolicy(),
-        resolution_policy=ClaimResolutionPolicy(
-            cardinality="one", eligible_verdicts=("supported",), selector="only_contender"
-        ),
-        pins=[],
-        evidence_freshness=None,
-        canonical_form=("nfc", "trim"),
-    )
-
-
-def test_a_field_drafted_with_no_sources_takes_the_short_forms_own_words_rule(
-    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
-) -> None:
-    """F21: `cx.claim_type(sources=[])` admitted nothing, so every write landed uncovered."""
-
-    http, instance_id, _ = playbill_http
-    cx = _cx(http, instance_id, tmp_path)
-    slug = _drafted_field(cx, "slug", SLUG)
-    state = _drafted_field(cx, "state", EnumType(members=("open", "done")))
-    short_form = lower_claim_type_input(
-        ClaimTypeInputRecord(predicate="dev.item.state", cardinality="one"), tree={}
-    )
-    assert state.definition.evidence_admission_policy == short_form.evidence_admission_policy
-
-    changes = cx.changes(rationale="A vocabulary drafted with cx.claim_type.")
-    changes.claim_type(slug)
-    changes.claim_type(state)
-    changes.subject_kind(name="dev.item", keys=["dev.item.slug"], description="An item.")
-    assert changes.submit().outcome.status == "landed"
-    cx.refresh()
-
-    outcome = cx.set("dev.item/a", "dev.item.state", "open", because="It is open.")
-    assert [item.verdict for item in outcome.changes] == ["supported"]
-    assert outcome.hint is None
-
-
 STATE = {"open": "Not done.", "done": "Done."}
 
 
 def _field_vocabulary(cx: Cruxible) -> None:
     """F6/F7: a kind keyed by a slug, a label, an enum with meanings and a relation."""
 
-    changes = cx.changes(rationale="Project items, defined with the short form.")
-    changes.field("dev.item", "slug", SLUG, description="The item's short name.", key=True)
-    changes.field("dev.item", "title", StringType(min_len=1, max_len=120), description="Its label.")
-    changes.field(
-        "dev.item",
-        "state",
-        EnumType(members=tuple(STATE)),
-        description="Whether it is done.",
-        members=STATE,
-        default_role="normative",
+    defs = (
+        _field_def(
+            "dev.item.slug",
+            {
+                "value": SLUG.model_dump(mode="json"),
+                "description": "The item's short name.",
+                "key": True,
+            },
+        ),
+        _field_def(
+            "dev.item.title",
+            {
+                "value": StringType(min_len=1, max_len=120).model_dump(mode="json"),
+                "description": "Its label.",
+            },
+        ),
+        _field_def(
+            "dev.item.state",
+            {
+                "enum": STATE,
+                "description": "Whether it is done.",
+                "default_role": "normative",
+            },
+        ),
+        _field_def(
+            "dev.item.blocks",
+            {
+                "link": "dev.item",
+                "description": "Items it blocks.",
+                "many": True,
+            },
+        ),
+        SubjectKindInput(
+            kind="subject_kind",
+            name="dev.item",
+            keys=("dev.item.slug",),
+            description="A planned piece of work.",
+        ),
     )
-    changes.field(
-        "dev.item", "blocks", "subject<dev.item>", description="Items it blocks.", many=True
-    )
-    changes.subject_kind(name="dev.item", description="A planned piece of work.")
-    intent = changes.prepare()
-    assert not intent.refused, intent.diagnostics
-    assert intent.warnings == ()
-    assert intent.submit().outcome.status == "landed"
+    with cx.tx(because="Project items, defined with the short form.", dry_run=True) as preview:
+        preview.add_definitions(*defs)
+    assert preview.receipt is not None and preview.receipt.outcome is not None
+    lint = preview.receipt.outcome.lint
+    assert lint is None or lint.warnings == ()
+    with cx.tx(because="Project items, defined with the short form.") as tx:
+        tx.add_definitions(*defs)
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
     cx.refresh()
 
 
@@ -175,7 +186,6 @@ def test_a_field_lowers_through_the_short_forms_defaults(
     cx = _cx(http, instance_id, tmp_path)
     _field_vocabulary(cx)
 
-    # The same request through claim-type propose's lowering gives the same bytes.
     accepted = ClaimType.model_validate(
         cx.get("ClaimType:dev.item.state", detail="proof").value["envelope"]
     )
@@ -201,14 +211,18 @@ def test_a_field_lowers_through_the_short_forms_defaults(
 
     # Edit: what is not given keeps its accepted value; live Claims are carried.
     cx.refresh()
-    edit = cx.changes(rationale="Say more about the state.")
-    edit.field(
-        "dev.item",
-        "state",
-        EnumType(members=tuple(STATE)),
-        description="Whether the item is done.",
+    edited_ct = lower_entry(
+        "dev.item.state",
+        VocabularyField.model_validate({"enum": STATE, "description": "Whether the item is done."}),
+        accepted,
     )
-    assert edit.submit().outcome.status == "landed"
+    with cx.tx(because="Say more about the state.") as edit_tx:
+        edit_tx.add_definitions(
+            ClaimTypeSuccessionInput(
+                kind="claim_type_succession", successor=edited_ct, carry_all=True
+            )
+        )
+    assert edit_tx.receipt is not None and edit_tx.receipt.status == "accepted"
     cx.refresh()
     edited = ClaimType.model_validate(
         cx.get("ClaimType:dev.item.state", detail="proof").value["envelope"]
@@ -218,56 +232,10 @@ def test_a_field_lowers_through_the_short_forms_defaults(
     assert cx.get("dev.item/a").value is not None
 
 
-def test_editing_a_field_keeps_what_the_edit_leaves_out(
+def test_retiring_fields_is_a_write_step_that_retires_their_claims(
     playbill_http: tuple[TestClient, str, Path], tmp_path: Path
 ) -> None:
-    """Review F-001: an edit that left out many=True turned a many-valued field one-valued."""
-
-    http, instance_id, _ = playbill_http
-    cx = _cx(http, instance_id, tmp_path)
-    _field_vocabulary(cx)
-
-    edit = cx.changes(rationale="Say more about blocks.")
-    edit.field(
-        "dev.item", "blocks", "subject<dev.item>", description="Other items this one blocks."
-    )
-    assert edit.submit().outcome.status == "landed"
-    cx.refresh()
-    edited = ClaimType.model_validate(
-        cx.get("ClaimType:dev.item.blocks", detail="proof").value["envelope"]
-    )
-    assert edited.cardinality == "many"
-    assert edited.resolution_policy.cardinality == "many"
-    assert edited.description == "Other items this one blocks."
-
-
-def test_a_stated_cardinality_change_takes_the_short_forms_resolution_policy(
-    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
-) -> None:
-    """Review F-001 (round 2): many=False on an empty many-valued field raised before prepare."""
-
-    http, instance_id, _ = playbill_http
-    cx = _cx(http, instance_id, tmp_path)
-    _field_vocabulary(cx)
-
-    for many, cardinality, selector in ((False, "one", "only_contender"), (True, "many", "all")):
-        edit = cx.changes(rationale=f"blocks becomes {cardinality}-valued.")
-        edit.field("dev.item", "blocks", "subject<dev.item>", many=many)
-        assert edit.submit().outcome.status == "landed"
-        cx.refresh()
-        edited = ClaimType.model_validate(
-            cx.get("ClaimType:dev.item.blocks", detail="proof").value["envelope"]
-        )
-        assert edited.cardinality == cardinality
-        assert edited.resolution_policy.cardinality == cardinality
-        assert edited.resolution_policy.selector == selector
-        assert edited.description == "Items it blocks."
-
-
-def test_retiring_fields_is_a_change_set_step_that_retires_their_claims(
-    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
-) -> None:
-    """F12: retiring a field took migrate, a hand-built request and an approval."""
+    """F12: retiring a field lands in one transaction and retires its live Claims."""
 
     http, instance_id, _ = playbill_http
     cx = _cx(http, instance_id, tmp_path)
@@ -276,14 +244,26 @@ def test_retiring_fields_is_a_change_set_step_that_retires_their_claims(
     cx.set("dev.item/a", "dev.item.title", "First item", because="Its label.")
     cx.refresh()
 
-    retired = cx.changes(rationale="State and title move to notes.")
-    retired.retire_claim_type("dev.item.state")
-    retired.retire_claim_type("dev.item.title")
-    intent = retired.prepare()
-    assert not intent.refused, intent.diagnostics
-    landed = intent.submit()
-    # It lands when policy allows, like any other change set.
-    assert landed.outcome.status == "landed"
+    state_ct = ClaimType.model_validate(
+        cx.get("ClaimType:dev.item.state", detail="proof").value["envelope"]
+    )
+    title_ct = ClaimType.model_validate(
+        cx.get("ClaimType:dev.item.title", detail="proof").value["envelope"]
+    )
+    with cx.tx(because="State and title move to notes.") as retire_tx:
+        retire_tx.add_definitions(
+            ClaimTypeSuccessionInput(
+                kind="claim_type_succession",
+                successor=retired_successor(state_ct),
+                retire_dependents="was-rescinded",
+            ),
+            ClaimTypeSuccessionInput(
+                kind="claim_type_succession",
+                successor=retired_successor(title_ct),
+                retire_dependents="was-rescinded",
+            ),
+        )
+    assert retire_tx.receipt is not None and retire_tx.receipt.status == "accepted"
 
     cx.refresh()
     predicates = {item.predicate for item in cx.orient(section="claim_types").claim_types or ()}
@@ -386,56 +366,57 @@ def test_describe_shows_types_keys_member_meanings_and_the_kinds_description(
 def test_definition_lint_names_ledger_fields_prose_strings_and_enums_of_things(
     playbill_http: tuple[TestClient, str, Path], tmp_path: Path
 ) -> None:
-    """F17/F19: warnings, not refusals, from prepare and the propose route alike."""
+    """F17/F19: warnings, not refusals, from dry-run write."""
 
     http, instance_id, _ = playbill_http
     cx = _cx(http, instance_id, tmp_path)
-    changes = cx.changes(rationale="A vocabulary with three modelling slips.")
-    changes.field("dev.item", "slug", SLUG, description="Its short name.", key=True)
-    changes.field("dev.item", "decided_by", SLUG, description="Who decided.")
-    changes.field(
-        "dev.item", "criteria", StringType(min_len=1, max_len=240), description="What done means."
-    )
-    changes.field(
-        "dev.item",
-        "release",
-        EnumType(members=("0.5.0", "post-0.5.0", "unscheduled")),
-        description="The release it is planned for.",
-    )
-    changes.subject_kind(name="dev.item", description="An item.")
-    intent = changes.prepare()
-    assert not intent.refused, intent.diagnostics
-    found = {(item.artifact, item.code) for item in intent.warnings}
+    with cx.tx(because="A vocabulary with three modelling slips.", dry_run=True) as preview:
+        preview.add_definitions(
+            _field_def(
+                "dev.item.slug",
+                {
+                    "value": SLUG.model_dump(mode="json"),
+                    "description": "Its short name.",
+                    "key": True,
+                },
+            ),
+            _field_def(
+                "dev.item.decided_by",
+                {"value": SLUG.model_dump(mode="json"), "description": "Who decided."},
+            ),
+            _field_def(
+                "dev.item.criteria",
+                {
+                    "value": StringType(min_len=1, max_len=240).model_dump(mode="json"),
+                    "description": "What done means.",
+                },
+            ),
+            _field_def(
+                "dev.item.release",
+                {
+                    "enum": ["0.5.0", "post-0.5.0", "unscheduled"],
+                    "description": "The release it is planned for.",
+                },
+            ),
+            SubjectKindInput(
+                kind="subject_kind",
+                name="dev.item",
+                keys=("dev.item.slug",),
+                description="An item.",
+            ),
+        )
+    assert preview.receipt is not None and preview.receipt.outcome is not None
+    assert preview.receipt.outcome.lint is not None
+    warnings = preview.receipt.outcome.lint.warnings
+    found = {(item.artifact, item.code) for item in warnings}
     expected = {
         ("ClaimType:dev.item.decided_by", "cruxible.claim_type.field_restates_ledger"),
         ("ClaimType:dev.item.criteria", "cruxible.claim_type.string_holds_prose"),
         ("ClaimType:dev.item.release", "cruxible.claim_type.enum_members_name_things"),
     }
     assert found == expected
-    release = next(
-        item for item in intent.warnings if item.artifact == "ClaimType:dev.item.release"
-    )
+    release = next(item for item in warnings if item.artifact == "ClaimType:dev.item.release")
     assert release.replacement_rule_fragment["members"] == ["0.5.0", "post-0.5.0"]
-
-    # The propose route (claim-type propose) lints the same definition the same.
-    proposed = http.post(
-        f"/api/v1/{instance_id}/claim-types/proposals",
-        json={
-            "input": {
-                "predicate": "dev.item.criteria",
-                "cardinality": "one",
-                "value": {"kind": "string", "min_len": 1, "max_len": 240},
-                "description": "What done means.",
-                "allowed_subject_kinds": ["dev.item"],
-            },
-            "proposal_name": "criteria",
-            "dry_run": True,
-        },
-    )
-    assert proposed.status_code == 200, proposed.text
-    assert "cruxible.claim_type.string_holds_prose" in {
-        item["code"] for item in proposed.json()["lint"]["warnings"]
-    }
 
 
 def test_a_domain_date_and_a_long_key_do_not_take_the_modelling_lints(
@@ -447,27 +428,80 @@ def test_a_domain_date_and_a_long_key_do_not_take_the_modelling_lints(
 
     http, instance_id, _ = playbill_http
     cx = _cx(http, instance_id, tmp_path)
-    changes = cx.changes(rationale="Decisions keyed by a long reference.")
     reference = StringType(min_len=1, max_len=256)
-    changes.field("dev.decision", "ref", reference, description="Its reference.", key=True)
-    changes.field("dev.decision", "decided_on", DateType(), description="When it took effect.")
-    changes.field("dev.decision", "created_at", DateTimeType(), description="When it was written.")
-    changes.field("dev.decision", "summary", StringType(max_len=240), description="A summary.")
-    changes.subject_kind(name="dev.decision", description="A decision.")
-    intent = changes.prepare()
-    assert not intent.refused, intent.diagnostics
-    found = {(item.artifact, item.code) for item in intent.warnings}
+    defs = (
+        _field_def(
+            "dev.decision.ref",
+            {
+                "value": reference.model_dump(mode="json"),
+                "description": "Its reference.",
+                "key": True,
+            },
+        ),
+        _field_def(
+            "dev.decision.decided_on",
+            {"value": DateType().model_dump(mode="json"), "description": "When it took effect."},
+        ),
+        _field_def(
+            "dev.decision.created_at",
+            {
+                "value": DateTimeType().model_dump(mode="json"),
+                "description": "When it was written.",
+            },
+        ),
+        _field_def(
+            "dev.decision.summary",
+            {
+                "value": StringType(max_len=240).model_dump(mode="json"),
+                "description": "A summary.",
+            },
+        ),
+        SubjectKindInput(
+            kind="subject_kind",
+            name="dev.decision",
+            keys=("dev.decision.ref",),
+            description="A decision.",
+        ),
+    )
+    with cx.tx(because="Decisions keyed by a long reference.", dry_run=True) as preview:
+        preview.add_definitions(*defs)
+    assert preview.receipt is not None and preview.receipt.outcome is not None
+    assert preview.receipt.outcome.lint is not None
+    found = {(item.artifact, item.code) for item in preview.receipt.outcome.lint.warnings}
     assert found == {
         # An instant the ledger already records, and a prose string, still warn.
         ("ClaimType:dev.decision.created_at", "cruxible.claim_type.field_restates_ledger"),
         ("ClaimType:dev.decision.summary", "cruxible.claim_type.string_holds_prose"),
     }
-    assert intent.submit().outcome.status == "landed"
+    with cx.tx(because="Decisions keyed by a long reference.") as tx:
+        tx.add_definitions(*defs)
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
     cx.refresh()
-    # The accepted SubjectKind still marks the key when only the field is edited.
-    edit = cx.changes(rationale="A longer description.")
-    edit.field("dev.decision", "ref", reference, description="Its full reference.", key=True)
-    assert not any(item.code.endswith("string_holds_prose") for item in edit.prepare().warnings)
+    existing_ref = ClaimType.model_validate(
+        cx.get("ClaimType:dev.decision.ref", detail="proof").value["envelope"]
+    )
+    revised_ref = lower_entry(
+        "dev.decision.ref",
+        VocabularyField.model_validate(
+            {
+                "value": reference.model_dump(mode="json"),
+                "description": "Its full reference.",
+                "key": True,
+            }
+        ),
+        existing_ref,
+    )
+    with cx.tx(because="A longer description.", dry_run=True) as edit_prev:
+        edit_prev.add_definitions(
+            ClaimTypeSuccessionInput(
+                kind="claim_type_succession", successor=revised_ref, carry_all=True
+            )
+        )
+    assert edit_prev.receipt is not None and edit_prev.receipt.outcome is not None
+    edit_warnings = (
+        () if edit_prev.receipt.outcome.lint is None else edit_prev.receipt.outcome.lint.warnings
+    )
+    assert not any(item.code.endswith("string_holds_prose") for item in edit_warnings)
 
 
 def test_vocabulary_lint_does_not_grow_with_unrelated_capture_contracts(
@@ -489,9 +523,6 @@ def test_vocabulary_lint_does_not_grow_with_unrelated_capture_contracts(
     http, instance_id, _ = playbill_http
     cx = _cx(http, instance_id, tmp_path)
     rows = {"read": 0}
-    # Only this thread's reads are the lint's: the daemon's consumer threads
-    # (Trigger runner, floor delivery) read the same projection after every
-    # accepted generation, and counting them made the totals depend on timing.
     lint_thread = threading.get_ident()
     for name in ("envelopes", "envelopes_by_digest", "envelope", "first_envelope"):
         original = getattr(TypedStateReader, name)
@@ -505,22 +536,28 @@ def test_vocabulary_lint_does_not_grow_with_unrelated_capture_contracts(
         monkeypatch.setattr(TypedStateReader, name, counted)
 
     def add_contracts(start: int, stop: int) -> None:
-        changes = cx.changes(rationale="Unrelated contracts.")
-        for index in range(start, stop):
-            changes.capture_contract(
-                CaptureContractInputRecord(name=f"unrelated.c{index}", shape="http_response")
+        with cx.tx(because="Unrelated contracts.") as c_tx:
+            c_tx.add_definitions(
+                *(
+                    CaptureContractInput(
+                        kind="capture_contract",
+                        capture_contract=CaptureContractInputRecord(
+                            name=f"unrelated.c{index}", shape="http_response"
+                        ),
+                    )
+                    for index in range(start, stop)
+                )
             )
-        assert changes.submit().outcome.status == "landed"
+        assert c_tx.receipt is not None and c_tx.receipt.status == "accepted"
         cx.refresh()
 
-    named = f"CaptureContract:{'unrelated.c0'}"
+    named = "CaptureContract:unrelated.c0"
     fields = [
         lower_claim_type_input(
             ClaimTypeInputRecord(predicate=f"dev.item.f{index}", cardinality="one"), tree={}
         )
         for index in range(10)
     ]
-    # One field also names an accepted contract by identity: one indexed read.
     rule = fields[0].evidence_admission_policy.rules[0]
     named_rule = rule.model_copy(
         update={
@@ -596,31 +633,9 @@ def test_vocabulary_lint_does_not_grow_with_unrelated_capture_contracts(
     large = lint_rows()
     large_steps = reader_steps()
     assert small == large == 1, (small, large)
-    # Counted in VM steps, not rows: the digest index supplies the first row
-    # (LIMIT 1 stops the index walk), never a full scan with a sort.
     assert small_steps[:2] == large_steps[:2], (small_steps, large_steps)
     assert "capture_contracts_by_digest" in large_steps[2], large_steps
     assert "TEMP B-TREE" not in large_steps[2], large_steps
-
-
-def test_accept_takes_a_bool_and_refuses_other_values_before_the_wire(
-    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
-) -> None:
-    """Walkthrough W8: `intent.submit(accept=True)` failed at the daemon."""
-
-    http, instance_id, _ = playbill_http
-    cx = _cx(http, instance_id, tmp_path)
-    kept = cx.changes(rationale="Kept as a proposal.")
-    kept.field("dev.item", "slug", SLUG, key=True)
-    kept.subject_kind(name="dev.item")
-    assert kept.prepare().submit(accept=False).outcome.status == "proposed"
-
-    landed = cx.changes(rationale="Landed.")
-    landed.field("dev.other", "slug", SLUG, key=True)
-    landed.subject_kind(name="dev.other")
-    with pytest.raises(ValueError, match="accept is 'if_allowed' or 'never'"):
-        landed.prepare().submit(accept="yes")  # type: ignore[arg-type]
-    assert landed.prepare().submit(accept=True).outcome.status == "landed"  # type: ignore[arg-type]
 
 
 def test_date_and_datetime_fields_take_python_values(
@@ -636,12 +651,35 @@ def test_date_and_datetime_fields_take_python_values(
 
     http, instance_id, _ = playbill_http
     cx = _cx(http, instance_id, tmp_path)
-    changes = cx.changes(rationale="Releases with a day and an instant.")
-    changes.field("dev.release", "ref", SLUG, description="Its reference.", key=True)
-    changes.field("dev.release", "ships_on", DateType(), description="The day it ships.")
-    changes.field("dev.release", "cut_at", DateTimeType(), description="When it was cut.")
-    changes.subject_kind(name="dev.release", description="A release.")
-    assert changes.prepare().submit().outcome.status == "landed"
+    with cx.tx(because="Releases with a day and an instant.") as seed_tx:
+        seed_tx.add_definitions(
+            _field_def(
+                "dev.release.ref",
+                {
+                    "value": SLUG.model_dump(mode="json"),
+                    "description": "Its reference.",
+                    "key": True,
+                },
+            ),
+            _field_def(
+                "dev.release.ships_on",
+                {"value": DateType().model_dump(mode="json"), "description": "The day it ships."},
+            ),
+            _field_def(
+                "dev.release.cut_at",
+                {
+                    "value": DateTimeType().model_dump(mode="json"),
+                    "description": "When it was cut.",
+                },
+            ),
+            SubjectKindInput(
+                kind="subject_kind",
+                name="dev.release",
+                keys=("dev.release.ref",),
+                description="A release.",
+            ),
+        )
+    assert seed_tx.receipt is not None and seed_tx.receipt.status == "accepted"
     cx.refresh()
 
     day = cx.set("dev.release/r1", "dev.release.ships_on", date(2026, 11, 22), because="Planned.")
@@ -685,95 +723,3 @@ def test_file_without_a_catalog_names_the_call_that_creates_it(
     cx.sources.add("notes.md")
     assert not (workspace / ".cruxible" / "files.yaml").exists()
     assert cx.file("notes.md").anchor("Ships Friday").source_id == "doc-notes.md"
-
-
-def test_draft_field_uses_keyed_bounded_lookups_and_handles_retired_claim_types(
-    playbill_http: tuple[TestClient, str, Path],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """D1: keyed ClaimType lookups avoid orient scans, bound cache, and see retired types."""
-
-    http, instance_id, _ = playbill_http
-    cx = _cx(http, instance_id, tmp_path)
-    # Prime coordinate before counting requests from Draft.field().
-    _ = cx.coordinate
-
-    get_calls: list[str] = []
-    orient_calls: list[str] = []
-    orig_get = cx._client.get
-    orig_orient = cx._client.orient
-
-    def tracked_get(*args: object, **kwargs: object) -> object:
-        req = kwargs.get("request")
-        ref = getattr(req, "ref", None) or kwargs.get("ref") or (args[1] if len(args) > 1 else "")
-        get_calls.append(str(ref))
-        return orig_get(*args, **kwargs)  # type: ignore[arg-type]
-
-    def tracked_orient(*args: object, **kwargs: object) -> object:
-        orient_calls.append(str(kwargs.get("section")))
-        return orig_orient(*args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(cx._client, "get", tracked_get)
-    monkeypatch.setattr(cx._client, "orient", tracked_orient)
-
-    # 1. Declaring fields uses exact keyed lookups (zero orient scans) and caches
-    #    both hits and misses at the same coordinate.
-    draft = cx.changes(rationale="Seed fields via keyed lookups.")
-    draft.field("dev.batch", "slug", "string{max_len: 32}", key=True)
-    draft.field("dev.batch", "attr_0", "string{max_len: 64}")
-    draft.field("dev.batch", "attr_retire", "string{max_len: 64}")
-    draft.subject_kind(name="dev.batch", description="Batched kind.")
-
-    assert orient_calls == []
-    assert get_calls == [
-        "ClaimType:dev.batch.slug",
-        "ClaimType:dev.batch.attr_0",
-        "ClaimType:dev.batch.attr_retire",
-    ]
-    # Repeated check of an already-checked absent predicate at the same head hits LRU cache.
-    assert cx._accepted_field("dev.batch.attr_0") is None
-    assert len(get_calls) == 3
-
-    landed = draft.submit()
-    assert landed.outcome.status == "landed"
-
-    # 2. An unrelated write advancing the head does NOT trigger orient(section="claim_types").
-    cx.refresh()
-    unrelated = cx.set("dev.batch/item-1", "dev.batch.attr_0", "hello", because="Unrelated write.")
-    assert unrelated.status == "accepted"
-    cx.refresh()
-    orient_calls.clear()
-    get_calls.clear()
-
-    edit_draft = cx.changes(rationale="Edit one existing field and add one new field.")
-    edit_draft.field("dev.batch", "attr_0", "string{max_len: 128}", description="Widened.")
-    edit_draft.field("dev.batch", "attr_new", "int")
-    assert orient_calls == []
-    assert get_calls == ["ClaimType:dev.batch.attr_0", "ClaimType:dev.batch.attr_new"]
-
-    # 3. A retired ClaimType is still returned with lifecycle.state == "retired"
-    #    (never misreported as absent by orient(section="claim_types")).
-    retire_draft = cx.changes(rationale="Retire attr_retire.")
-    retire_draft.retire_claim_type("dev.batch.attr_retire")
-    assert retire_draft.submit().outcome.status == "landed"
-    cx.refresh()
-    orient_calls.clear()
-    get_calls.clear()
-
-    retired = cx._accepted_field("dev.batch.attr_retire")
-    assert retired is not None
-    assert retired.lifecycle.state == "retired"
-    assert orient_calls == []
-    assert get_calls == ["ClaimType:dev.batch.attr_retire"]
-    # Second lookup at same coordinate hits cache without another get.
-    retired_again = cx._accepted_field("dev.batch.attr_retire")
-    assert retired_again is not None
-    assert retired_again.lifecycle.state == "retired"
-    assert len(get_calls) == 1
-
-    # 4. Connection ClaimType cache is strictly bounded by _CLAIM_TYPE_CACHE_MAX.
-    for idx in range(cx._CLAIM_TYPE_CACHE_MAX + 32):
-        cx._cache_claim_type_envelope((f"synthetic.pred_{idx}", f"{idx:040x}"), None)
-    assert len(cx._claim_type_envelopes) == cx._CLAIM_TYPE_CACHE_MAX
-    assert ("synthetic.pred_0", f"{0:040x}") not in cx._claim_type_envelopes

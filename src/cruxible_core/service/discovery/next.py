@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import json
-import shlex
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
@@ -104,11 +103,7 @@ from cruxible_client.contracts.procedures.line_specs import (
 )
 from cruxible_client.contracts.public_names import public_name
 from cruxible_client.contracts.refusal_receipts import PriorRefusalCoverage
-from cruxible_client.contracts.repair_spelling import (
-    CLI_ONLY_OPERATIONS,
-    _mcp_call,
-    _sdk_example,
-)
+from cruxible_client.contracts.repair_spelling import CLI_ONLY_OPERATIONS
 from cruxible_client.contracts.repair_spelling import (
     next_repair_command as _repair_command,
 )
@@ -944,12 +939,6 @@ class PlaybillNextResultV2(_StrictNextModel):
         return self.delta_since is None and len(self.items) == self.total_items
 
 
-_ATTESTATION_REPAIR_EXAMPLES: Mapping[str, str] = {
-    "cite_supporting_evidence": "claim-cite-supporting-evidence",
-    "adjudicate_unreviewed_evidence": "claim-adjudicate-unreviewed-evidence",
-}
-
-
 NextCallerSurface: TypeAlias = Literal["cli", "mcp", "sdk"]
 
 #: Every repair operation's served door: the tool that performs it. The tool's
@@ -959,11 +948,6 @@ NextCallerSurface: TypeAlias = Literal["cli", "mcp", "sdk"]
 #: every surface (MCP included): repin declares the block at the instance, and
 #: sync reads its backings.
 _REPAIR_TOOLS: Mapping[str, str | None] = {
-    # The template starts the repair; compile is the door that performs it.
-    "cruxible.authoring.example": "cruxible_authoring_compile",
-    # A payload the queue filled in full: submitting it is the repair.
-    "cruxible.authoring.submit": "cruxible_authoring_submit",
-    "cruxible.authoring.bind": "cruxible_authoring_bind",
     "cruxible.claim.retire": "cruxible_retire",
     # A re-bind is one change kind of the typed write; it has no tool of its own.
     "cruxible.rebind": "cruxible_write",
@@ -1329,34 +1313,6 @@ def _item(
         surface=surface,
         operands=repair.operands_to_add,
     )
-    example = (
-        _ATTESTATION_REPAIR_EXAMPLES.get(repair.required_change)
-        if repair.operation == "cruxible.authoring.example"
-        else None
-    )
-    if example is not None and isinstance(repair.arguments, Mapping):
-        claim_id = repair.arguments.get("claim_id")
-        capture_digest = repair.arguments.get("capture_digest")
-        if isinstance(claim_id, str) and isinstance(capture_digest, str) and surface == "mcp":
-            command = _mcp_call(
-                "cruxible_authoring_example",
-                name=example,
-                claim_id=claim_id,
-                capture_digest=capture_digest,
-            )
-        elif isinstance(claim_id, str) and isinstance(capture_digest, str) and surface == "sdk":
-            command = _sdk_example(example, claim_id=claim_id, capture_digest=capture_digest)
-        elif isinstance(claim_id, str) and isinstance(capture_digest, str):
-            command = " ".join(
-                (
-                    "cruxible authoring example",
-                    shlex.quote(example),
-                    "--attestation-claim-id",
-                    shlex.quote(claim_id),
-                    "--capture-digest",
-                    shlex.quote(capture_digest),
-                )
-            )
     repair = repair.model_copy(
         update={
             "command": command,
@@ -2365,7 +2321,7 @@ def _claim_threshold_rows(
                     )
                     if rule.stance == "contradict"
                     else _restating_repair(
-                        "cruxible.authoring.example",
+                        "cruxible.write",
                         target=claim.identity.qualified,
                         required_change="resolve_attestation_threshold",
                         arguments={
@@ -2433,7 +2389,7 @@ def _contradicting_attestation_rows(
                 # Restate it if it stands, else state what holds or retire it:
                 # no Capture to cite, so the authoring door is a plain revision.
                 repair=_restating_repair(
-                    "cruxible.authoring.example",
+                    "cruxible.write",
                     target=claim.identity.qualified,
                     required_change=required_change,
                     arguments=(
@@ -2584,7 +2540,7 @@ def _claim_slot_rows(
                 _contest_repair(subject, identities, arguments)
                 if len(identities) <= _MAX_CONTEST_OPTIONS
                 else PlaybillNextRepairV1(
-                    operation="cruxible.authoring.example",
+                    operation="cruxible.write",
                     target=subject,
                     required_change="revise_claims_into_distinct_qualifiers",
                     arguments=arguments,
@@ -2641,7 +2597,7 @@ def _claim_slot_rows(
                         "verdict": verdict.verdict,
                     },
                     repair=_evidence_repair(
-                        "cruxible.authoring.bind",
+                        "cruxible.rebind",
                         target=claim.identity.qualified,
                         required_change="recapture_expired_evidence",
                         claim_id=claim.identity.name,
@@ -2685,7 +2641,7 @@ def _claim_slot_rows(
                             "predicate": claim.statement.predicate,
                         },
                         repair=_evidence_repair(
-                            "cruxible.authoring.bind",
+                            "cruxible.rebind",
                             target=claim.identity.qualified,
                             required_change="recapture_expiring_evidence",
                             claim_id=claim.identity.name,
@@ -2726,7 +2682,7 @@ def _claim_slot_rows(
                 # the repair reads the ClaimType's rules instead of restating it.
                 repair=(
                     _evidence_repair(
-                        "cruxible.authoring.bind",
+                        "cruxible.rebind",
                         target=claim.identity.qualified,
                         required_change="add_admissible_evidence",
                         claim_id=claim.identity.name,
@@ -2786,7 +2742,7 @@ def _contest_repair(
     if "qualifier_field" in arguments:
         options.append(
             PlaybillNextRepairV1(
-                operation="cruxible.authoring.example",
+                operation="cruxible.write",
                 target=subject,
                 required_change="revise_claims_into_distinct_qualifiers",
                 arguments=dict(arguments),
@@ -3638,7 +3594,7 @@ class _DoorFold:
                         )
                         if statement.stance == "contradict"
                         else _restating_repair(
-                            "cruxible.authoring.example",
+                            "cruxible.write",
                             target=statement.claim_identity.qualified,
                             required_change=required_change,
                             arguments={
@@ -4201,7 +4157,7 @@ def _citation_unobserved_item(
             **collapsed_detail,
         },
         repair=_restating_repair(
-            "cruxible.authoring.bind",
+            "cruxible.rebind",
             target=commitment.claim_identity,
             required_change="observe_cited_source",
             arguments={
@@ -5107,7 +5063,7 @@ def _line_demotion_repair(line_identity: str, spec: LineSpec | None) -> Playbill
 
     if spec is None:
         return PlaybillNextRepairV1(
-            operation="cruxible.authoring.example",
+            operation="cruxible.write",
             target=line_identity,
             required_change="demote_the_line_to_propose_or_bind_a_fixed_procedure",
             arguments={"example": "line"},
@@ -5129,10 +5085,11 @@ def _line_demotion_repair(line_identity: str, spec: LineSpec | None) -> Playbill
         occurrence_epoch=spec.occurrence_epoch,
     )
     return PlaybillNextRepairV1(
-        operation="cruxible.authoring.submit",
+        operation="cruxible.write",
+        operands_to_add=("because",),
         target=line_identity,
         required_change="demote_the_line_to_propose_or_bind_a_fixed_procedure",
-        arguments={"line": spec.identity.name, "payload": payload.model_dump(mode="json")},
+        arguments={"line": spec.identity.name, "definitions": [payload.model_dump(mode="json")]},
     )
 
 
@@ -6161,7 +6118,7 @@ def _triggers_health(
         message="; ".join(f"no trigger schedules {action}" for action in unscheduled),
     )
     author = PlaybillNextRepairV1(
-        operation="cruxible.authoring.example",
+        operation="cruxible.write",
         target=unscheduled[0],
         required_change="author_a_trigger_aimed_at_the_unscheduled_action",
         arguments={"example": "trigger"},
@@ -6790,7 +6747,8 @@ def _mandate_items(
                         "expires_at": format_datetime(mandate.expires_at),
                     },
                     repair=PlaybillNextRepairV1(
-                        operation="cruxible.authoring.example",
+                        operation="cruxible.write",
+                        operands_to_add=("because",),
                         target=identity,
                         required_change="renew_or_retire_mandate",
                         arguments={
@@ -6861,7 +6819,7 @@ def _undeclared_kind_items(
                     },
                 },
                 repair=PlaybillNextRepairV1(
-                    operation="cruxible.authoring.example",
+                    operation="cruxible.write",
                     target=f"SubjectKind:{kind}",
                     required_change="author_a_subject_kind_declaring_how_new_subjects_are_named",
                     arguments={"example": "subject-kind"},

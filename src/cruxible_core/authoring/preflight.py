@@ -429,9 +429,8 @@ def _reference_diagnostics(
                     offending_element=expectation.payload_path,
                     message=(
                         "The accepted coordinate that minted this ref cannot be "
-                        "verified. Re-mint the reference against the current "
-                        "coordinate, then revise the intent with cruxible authoring "
-                        "compile PAYLOAD --intent-id ID."
+                        "verified. Re-read the artifact at the current coordinate "
+                        "and resubmit the write."
                     ),
                     owner="daemon",
                     disposition="terminal",

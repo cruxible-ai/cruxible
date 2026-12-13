@@ -77,7 +77,11 @@ def _assert_none_landed(outcome: WriteOutcome, *, status: str = "accepted") -> N
     assert change.after is not None and change.after.object == {"none": None}  # type: ignore[union-attr]
 
 
-def test_the_transport_set_carries_the_none(world: tuple[CruxibleClient, str, Path]) -> None:
+def test_the_transport_set_request_carries_the_none(
+    world: tuple[CruxibleClient, str, Path],
+) -> None:
+    from cruxible_client.contracts.write import as_write_request
+
     transport, instance_id, workspace = world
     request = SetRequest(
         subject=WI1,
@@ -89,14 +93,17 @@ def test_the_transport_set_carries_the_none(world: tuple[CruxibleClient, str, Pa
     # The body the transport sends keeps the member that is the whole value.
     assert request.model_dump(mode="json", exclude_none=True)["value"] == {"none": None}
     _assert_none_landed(
-        transport.set(instance_id, request=request.model_copy(update={"dry_run": True})),
+        transport.write(
+            instance_id,
+            request=as_write_request(request.model_copy(update={"dry_run": True})),
+        ),
         status="would_accept",
     )
-    _assert_none_landed(transport.set(instance_id, request=request))
-    refused = transport.set(
+    _assert_none_landed(transport.write(instance_id, request=as_write_request(request)))
+    refused = transport.write(
         instance_id,
-        request=SetRequest(
-            subject=WI1, field=NO_INVERSE, value=NoneValue(none=None), because="Closed."
+        request=as_write_request(
+            SetRequest(subject=WI1, field=NO_INVERSE, value=NoneValue(none=None), because="Closed.")
         ),
     )
     assert refused.refused and refused.refusal is not None

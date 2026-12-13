@@ -230,7 +230,8 @@ def test_create_and_compile_refuse_working_selection_with_bind_repair(
         )
 
     assert raised.value.field_path == "input.source"
-    assert "authoring bind" in raised.value.repair
+    assert "cruxible write" in raised.value.repair
+    assert "authoring bind" not in raised.value.repair
 
 
 def test_a_spec_lowers_with_the_contracts_its_graph_names_and_no_digests(
@@ -654,7 +655,7 @@ def test_subject_kind_omitted_uniqueness_lowers_to_unique(tmp_path: Path) -> Non
 
 def test_subject_kind_and_claim_type_description_lints_reach_preflight(tmp_path: Path) -> None:
     from cruxible_client.contracts.authoring.inputs import ClaimTypeInput, SubjectKindInput
-    from cruxible_core.runtime.playbill_api import _authoring_preflight_result
+    from cruxible_core.service.authoring.lints import lint_authoring_payload
 
     instance, _owner = initialize_local(tmp_path)
     key = lower_claim_type_input(
@@ -681,17 +682,22 @@ def test_subject_kind_and_claim_type_description_lints_reach_preflight(tmp_path:
         actor = AuthenticatedActor(actor_id="owner")
         result = coordinator.compile(actor=actor, payload=payload, canonical_timestamp=TIMESTAMP)
         assert result.verdict == "passed", result
-        served = _authoring_preflight_result(
-            coordinator, actor=actor, result=result, payload=payload
+        assert result.certificate is not None
+        at = result.certificate.accepted_coordinate
+        coordinate = instance.resolve_accepted_coordinate(
+            git_oid=at.git_oid,
+            semantic_root=at.semantic_root,
+            generation_root=at.generation_root,
+            compiler_digest=at.compiler_digest,
         )
+        lint = lint_authoring_payload(instance, payload, coordinate=coordinate)
         if described:
-            assert served.lint is None
+            assert lint is None
         else:
-            assert served.lint is not None
+            assert lint is not None
             # One warning per definition, each naming the definition it is about.
             assert [
-                (warning.artifact, warning.code, warning.field_path)
-                for warning in served.lint.warnings
+                (warning.artifact, warning.code, warning.field_path) for warning in lint.warnings
             ] == [
                 (
                     "ClaimType:catalog.part.name",

@@ -278,8 +278,8 @@ they work best:
 - **Python SDK (`cruxible python`):** typed handles from `.cruxible/world.pyi`,
   atomic write batches, and zero-setup execution from any repository
   ([SDK reference](packages/cruxible-client/README.md)).
-- **CLI & local files:** `orient`, `query`, `get`, `next`, `set`, `write`, and
-  `authoring` (with `--json`), plus readable YAML mirrors in `.cruxible/floor/`
+- **CLI & local files:** `orient`, `query`, `get`, `next`, `set`, and `write`
+  (with `--json`), plus readable YAML mirrors in `.cruxible/floor/`
   to grep alongside your Markdown docs ([CLI reference](docs/cli-reference.md)).
 - **MCP:** `uvx cruxible mcp` for agents without a shell or code environment;
   also serves core and installed kit skills over the MCP Skills extension

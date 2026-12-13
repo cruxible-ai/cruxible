@@ -99,7 +99,7 @@ def service_propose_playbill_claim_type(
         instance,
         dry_run=dry_run,
         at=at,
-        operation="cruxible.claim-type.propose",
+        operation="cruxible.write",
         describe=f"proposing ClaimType {claim_type.predicate}",
         actor_id=actor_id,
         proposed_base=proposed_base,
@@ -227,7 +227,7 @@ def service_propose_playbill_claim_type_input(
         instance,
         dry_run=dry_run,
         at=at,
-        operation="cruxible.claim-type.propose",
+        operation="cruxible.write",
         describe=f"proposing ClaimType {claim_type.predicate}",
         actor_id=actor_id,
         proposed_base=coordinate,
@@ -273,7 +273,7 @@ class BuiltinClaimTypeSuperseded(FormatError):
             f"{self.error_code}: this instance holds a ClaimType {builtin} that differs from "
             "the built-in (an edit or an earlier version), so adopting would replace it; "
             f"read it with `cruxible get ClaimType:{builtin}` and change it with "
-            "`cruxible claim-type propose --input`"
+            "`cruxible write` (or `cruxible vocabulary apply`)"
         )
 
 

@@ -226,12 +226,13 @@ cruxible line dispatch catalog.supplier_sync
 cruxible line dispatch catalog.supplier_sync --resolve OCC_ID --because "Reviewed and resolved"
 ~~~
 
-When the pipeline or its Mandate needs to evolve later, re-stage `pipe` with
-`tx.stage(next_pipe, carry_lines=True, renew_mandate=True, expires="P30D")` for single-proposal
-succession, or use `cx.automation("catalog.supplier_sync").succeed(...)` and
-`cx.line("catalog.supplier_sync").renew_mandate(mandate_name, preserve_scope=True, expires="P30D").preview()`.
-Low-level `pipe.preview()`, `pipe.submit()`, `pipe.bind_line(...)`, and
-`ChangeSetDraft.merge(...)` remain available when assembling custom drafts.
+When the pipeline or its Mandate needs to evolve later, re-stage `pipe` inside
+`with cx.tx(because=...) as tx:` via
+`tx.stage(next_pipe, carry_lines=True, renew_mandate=True, expires="P30D")` for
+single-proposal succession, or renew a Mandate in place with
+`tx.renew_mandate(mandate_name, preserve_scope=True, expires="P30D")`. Use
+`dry_run=True` on `cx.tx(...)` to preview without submitting, and
+`accept="never"` to keep the proposal open for review.
 
 ## A worked example: discontinued parts
 
@@ -293,13 +294,12 @@ that names each record's Subject, a row Contract that types the record, and
 the rule for each field. Every Procedure that reads the kind reads it through
 that one declaration.
 
-The row Contract comes first, as a change set (`row.json`):
+The row Contract comes first, as a write payload (`row.json`):
 
 ~~~json
 {
-  "kind": "change_set",
-  "rationale": "The row Contract for Acme's discontinued-parts file.",
-  "members": [
+  "because": "The row Contract for Acme's discontinued-parts file.",
+  "definitions": [
     {
       "kind": "contract",
       "name": "catalog.discontinued-line",
@@ -314,30 +314,34 @@ The row Contract comes first, as a change set (`row.json`):
 Then the kind, with its decoding and layout (`supplier-file.yaml`):
 
 ~~~yaml
-name: catalog.acme-discontinued
-shape: http_response
-decoding:
-  format: csv
-  csv: {header: true}
-  limits: {decoded_bytes: 1048576, depth: 4, records: 10000}
-layout:
-  records:
-    parts:
-      at: /*
-      key:
-        part: {at: part, type: "key_part<catalog.part:name>"}
-      row: catalog.discontinued-line@1
-      fields:
-        reason: {at: reason}
+because: Add Acme discontinued-parts capture contract.
+definitions:
+  - kind: capture_contract
+    capture_contract:
+      name: catalog.acme-discontinued
+      shape: http_response
+      decoding:
+        format: csv
+        csv: {header: true}
+        limits: {decoded_bytes: 1048576, depth: 4, records: 10000}
+      layout:
+        records:
+          parts:
+            at: /*
+            key:
+              part: {at: part, type: "key_part<catalog.part:name>"}
+            row: catalog.discontinued-line@1
+            fields:
+              reason: {at: reason}
 ~~~
 
 ~~~text
-$ cruxible authoring submit row.json --brief
-outcome: accepted
+$ cruxible write row.json
+status: accepted
 ...
-$ cruxible capture-contract propose --input supplier-file.yaml
-admitted  sha256:6f108ce0…  verdict=candidate
-landed: accepted at f5091acc7af1
+$ cruxible write supplier-file.yaml
+status: accepted
+coordinate: f5091acc7af1
 ~~~
 
 A layout needs a `json` or `csv` decoding. A CSV record set is every data row
@@ -390,8 +394,8 @@ procedure.claims(
     subject={"kind": "catalog.part", "key": {"name": item("key", "part")}},
 )
 
-cx.changes(rationale="The Acme discontinued-parts check.") \
-    .procedure(definition=procedure).submit()
+with cx.tx(because="The Acme discontinued-parts check.") as tx:
+    tx.add_definitions(procedure.build())
 ~~~
 
 The pieces:
@@ -467,13 +471,12 @@ nothing. Each file counts as one provider call against the run's budget.
 ### Write the Line, its Trigger and its mandate
 
 A Line, its Triggers and its mandate are definitions like any other, so they
-go in through authoring as one change set, saved here as `automation.json`:
+go in through `cruxible write` as one payload, saved here as `automation.json`:
 
 ~~~json
 {
-  "kind": "change_set",
-  "rationale": "Check Acme's discontinued-parts list every morning; propose what it lists for review.",
-  "members": [
+  "because": "Check Acme's discontinued-parts list every morning; propose what it lists for review.",
+  "definitions": [
     {
       "kind": "line",
       "name": "catalog.acme-discontinued",
@@ -501,8 +504,8 @@ go in through authoring as one change set, saved here as `automation.json`:
 ~~~
 
 ~~~text
-$ cruxible authoring submit automation.json --brief
-outcome: accepted
+$ cruxible write automation.json
+status: accepted
 ...
 ~~~
 
@@ -544,7 +547,7 @@ it authorizes. Its validity is `expires_at` (an instant) or `expires` (a span:
 the change was prepared, and the span counts from it. The accepted Mandate
 holds both as instants, so a template with `expires` is portable and its
 window starts when it is submitted. Cron schedules are always UTC: 06:00 UTC, here. `cruxible
-authoring example line`, `trigger` and `procedure-mandate` print templates.
+write --schema` prints the `line`, `trigger`, and `procedure_mandate` definition schemas.
 
 ### Run it once
 
@@ -1152,21 +1155,19 @@ rule](upgrading.md#provider-moves-and-observation-settle)). The output and the
 proposal's review say which applied: `retains observation settle on ...;
 retains Line enablement`, or `settle -> propose:` and the reason.
 
-In Python, use `cx.change_set(rationale=...)` with top-level `cruxible_client`
-exports (`ContractInput`, `CapabilityInput`, `CaptureContractInputRecord`,
-`ProcedureSequence`, `LineInput`, `ProcedureMandateInput`, `TriggerInput`,
-`item_ref`) in first-install order:
+In Python, stage `ContractInput`, `CapabilityInput`, `CaptureContractInput`,
+`ProcedureSequence`, `LineInput`, `ProcedureMandateInput`, and `TriggerInput`
+(from `cruxible_client.advanced` / `cruxible_client.contracts.authoring.inputs`)
+inside `with cx.tx(because=...) as tx:` in first-install order:
 
 1. Publish and register the provider first with `cruxible provider publish FILE`
-   (either author its Contracts, `pure` Capability, CaptureContract, and
-   Procedure first via `cx.change_set(...)`, or pass the Contracts and
+   (either stage its Contracts, `pure` Capability, CaptureContract, and
+   Procedure first via `tx.add_definitions(...)`, or pass the Contracts and
    CaptureKinds in `--declares FILE` and accept the provider registration).
-2. Once the provider build is registered on the instance, submit the Line,
-   Mandate, and Trigger in `cx.change_set(rationale=...)` by chaining
-   `.line(...)`, `.procedure_mandate(...)`, and `.trigger(...)` (alongside any
-   remaining `.contract(...)`, `.capability(...)`, `.capture_contract(...)`,
-   and `.procedure(...)` members) so the Line's slot binds to the accepted
-   provider build.
+2. Once the provider build is registered on the instance, stage the `LineInput`,
+   `ProcedureMandateInput`, and `TriggerInput` via `tx.add_definitions(...)`
+   (alongside any remaining definitions) so the Line's slot binds to the
+   accepted provider build.
 
 ## Recovering missed work
 

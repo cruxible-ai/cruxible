@@ -120,17 +120,21 @@ def _propose_subject_kind(daemon: Path, name: str, *, description: str | None = 
     ``description`` makes a different proposal defining the same artifacts.
     """
 
-    example = _ok("authoring", "example", "subject-kind", principal="owner")
-    payload = example.stdout[example.stdout.index("{") :].replace("project.work_item", name)
+    from cruxible_client.authoring.examples import authoring_example
+
+    raw = json.dumps(authoring_example("subject-kind").model_dump(mode="json")).replace(
+        "project.work_item", name
+    )
     if description is not None:
         old = "The work item's readable name; its key."
-        assert old in payload
-        payload = payload.replace(old, description)
+        assert old in raw
+        raw = raw.replace(old, description)
+    members = json.loads(raw)["members"]
     path = daemon / f"{name}-{description is not None}.json"
-    path.write_text(payload)
-    submitted = _ok("authoring", "submit", str(path), "--json", principal="owner")
+    path.write_text(json.dumps({"because": f"Declare {name}.", "definitions": members}))
+    submitted = _ok("write", str(path), "--json", principal="owner")
     record = _json(submitted)
-    proposal_id = record["outcome"]["proposal_id"]
+    proposal_id = record["proposal"]["proposal_id"]
     assert FULL_ID.fullmatch(proposal_id), record
     return str(proposal_id)
 
@@ -275,20 +279,24 @@ def test_cli_text_names_proposals_by_twelve_characters_and_json_keeps_full_ids(
     assert proposal_id in {item["subject_identity"] for item in next_json["items"]}
 
 
-def test_authoring_submit_brief_names_the_handle(daemon: Path) -> None:
+def test_write_text_names_the_proposal_handle(daemon: Path) -> None:
+    from cruxible_client.authoring.examples import authoring_example
+
     _init(daemon)
-    example = _ok("authoring", "example", "subject-kind", principal="owner")
+    members = json.loads(
+        json.dumps(authoring_example("subject-kind").model_dump(mode="json")).replace(
+            "project.work_item", "beta.item"
+        )
+    )["members"]
     path = daemon / "beta.json"
-    path.write_text(
-        example.stdout[example.stdout.index("{") :].replace("project.work_item", "beta.item")
-    )
+    path.write_text(json.dumps({"because": "Declare beta.item.", "definitions": members}))
 
-    brief = _ok("authoring", "submit", str(path), "--brief", principal="owner")
+    written = _ok("write", str(path), principal="owner")
 
-    (line,) = [item for item in brief.stdout.splitlines() if item.startswith("proposal: ")]
-    handle = line.removeprefix("proposal: ")
-    assert re.fullmatch(r"[0-9a-f]{12}", handle), brief.stdout
-    assert not FULL_ID.search(brief.stdout)
+    match = re.search(r"proposal(?: approve)? ([0-9a-f]{12})\b", written.stdout)
+    assert match is not None, written.stdout
+    handle = match.group(1)
+    assert not FULL_ID.search(written.stdout)
     assert _proposal_id_from_list(handle).startswith(f"sha256:{handle}")
 
 

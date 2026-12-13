@@ -92,7 +92,7 @@ generation by the first 12 hex of its Git OID, and `CLM-`, `RUN-`, `RBR-`,
 takes the id back resolves the handle as a unique prefix, including `retire`,
 `rebind`, `--based-on`, `claim attest` and `prediction` for a Claim, and refuses
 an unknown or ambiguous one. `init`, `next`, `get`, the `proposal` commands,
-`kit status`, the write verbs, `authoring submit --brief` and `runbook run`
+`kit status`, the write verbs, and `runbook run`
 take `--full-ids` to print every id and digest whole; `--json` output always
 carries them whole. A review's `Candidate:` line stays whole, since `proposal
 approve --candidate-digest` compares it exactly, as do cursors and Capture
@@ -100,8 +100,7 @@ digests.
 
 Every argument that takes a one-off payload also accepts `-` to read it from
 stdin, so a heredoc or a pipe works and nothing lands on disk: `write -`,
-`authoring compile -`, `authoring submit -`, `authoring bind --payload-file -`,
-`claim-type propose --input -`, `claim-type migrate -`, `prediction propose -`,
+`claim-type migrate -`, `prediction propose -`,
 `prediction settle --request -`, `query --spec -`, `coverage resolve
 --grep-results -`, `coverage resolve --bindings -`, the Procedure and Line input, `--at`,
 `--resolution-contract` and `--trigger-event` files, access profiles and
@@ -1370,7 +1369,7 @@ cruxible kit run KIT[:SCRIPT] [--list] [--from KIT] [--json] [-- ARGS...]
 
 `adopt` renders one of an installed kit's recipes (`KIT` alone names its
 `default` recipe) with the `--param` values and submits it through the ordinary
-authoring submit, under your approval policy; `--dry-run` previews, `--render`
+`write` surface, under your approval policy; `--dry-run` previews, `--render`
 prints the change set, `--list` names each recipe's parameters; the preview
 names the target, each Mandate's scope and expiry, each Line's providers and
 network origins, and its `--yes` rerun line keeps the selectors you gave. `run`
@@ -1717,34 +1716,30 @@ card lists its `ends`, and an end's card the pairs naming it (`pairs`, paged by
 ## claim-type
 
 ~~~text
-cruxible claim-type propose --template
-cruxible claim-type propose --input FILE|- --name NAME [--dry-run|--commit] [--at OID] [--json]
-cruxible claim-type propose --builtin semantic.alias|semantic.distinct_from [--name NAME]
-  [--dry-run|--commit] [--json]
 cruxible claim-type retire PREDICATE... --because TEXT [--reason superseded|was-wrong|was-rescinded]
   [--dry-run] [--no-accept] [--json]
 cruxible claim-type migrate REQUEST_FILE|- [--no-accept] [--json]
 ~~~
 
 Read the accepted ClaimTypes with `cruxible orient --section
-claim_types`, one ClaimType with `cruxible get ClaimType:PREDICATE`.
+claim_types`, one ClaimType with `cruxible get ClaimType:PREDICATE`. Declare or
+edit ClaimTypes through the vocabulary file (`cruxible vocabulary plan` /
+`apply`), through `cx.tx(...)` (`tx.schema(...)` / `tx.add_definitions(...)`),
+or through `cruxible write` (`definitions` with `kind: "claim_type"` or
+`kind: "claim_type_succession"`).
 
 A ClaimType is the governed interface a predicate must satisfy before any Claim
-may state it. `propose --input` takes a `ClaimTypeInputRecord`. A new
-ClaimType states `predicate` and `cardinality`; `value` declares its native
-Contract field type and defaults to `string{max_len: 256}`. `allowed_subject_kinds`
-defaults to the predicate prefix. Every
-other field has a default: `permitted_roles` of `[default_role]` or
-`[normative]`, one rule admitting the writer's own words and workspace file
-and section citations (none when `evidence_requirement` is `captured`), plus
-the shaped contracts listed in `evidence: [CONTRACT, ...]`, no admission
-requirements, and supported,
-current resolution. An edit of a held predicate states only what changes; an
-omitted field keeps its accepted value. `propose --template` prints that
-minimal record for a literal `project.work_item.status` without contacting the
-daemon, and `--template --expanded` prints every default it takes. A proposal
-lands when policy and the caller's tier allow (`--no-accept` only proposes),
-and an edit carries the Claims that use the field to the new version.
+may state it. A new ClaimType states `predicate` and `cardinality`; `value`
+declares its native Contract field type and defaults to `string{max_len: 256}`.
+`allowed_subject_kinds` defaults to the predicate prefix. Every other field has
+a default: `permitted_roles` of `[default_role]` or `[normative]`, one rule
+admitting the writer's own words and workspace file and section citations (none
+when `evidence_requirement` is `captured`), plus the shaped contracts listed in
+`evidence: [CONTRACT, ...]`, no admission requirements, and supported, current
+resolution. An edit of a held predicate states only what changes; an omitted
+field keeps its accepted value. A proposal lands when policy and the caller's
+tier allow (`--no-accept` only proposes), and an edit carries the Claims that
+use the field to the new version.
 `evidence: [CONTRACT, ...]` is the short form of a field's rules: each shaped
 CaptureContract listed is admitted for the field's permitted roles (directly;
 derivationally for `derivation`), about the Claim's own Subject. Workspace file
@@ -1780,8 +1775,8 @@ string with no pattern bounded above 200 characters, other than the default
 Document section the Claim cites) and
 `cruxible.claim_type.enum_members_name_things` (an enum member that looks like
 a version, a date or an identifier, which names a thing that is better a kind
-and a `subject<K>` field). A change set's preflight (`authoring compile`,
-`authoring submit`, the SDK's `prepare()`) returns the same lint for every
+and a `subject<K>` field). A write's preflight (`cruxible write --dry-run`,
+`cruxible write`, `tx.commit(dry_run=True)`) returns the same lint for every
 ClaimType it defines, each warning naming its definition in `artifact`. Expert proposals, migration preflight and submission, and SDK cold-dependency
 preflight deliver the same typed lint; advisories never enter candidate identity,
 the approval frontier, or its certificate. `migrate` atomically succeeds the
@@ -1795,18 +1790,17 @@ accepted ClaimType marked retired, and each field's live Claims retire with it
 under `--reason` (default `superseded`); retired Claims and Documents in the
 closure are carried. It lands when policy and the caller's tier allow. The
 change-set member is a `claim_type_succession` with `retire_dependents: REASON`;
-the SDK spelling is `cx.changes(rationale=...).retire_claim_type(predicate)`.
+the SDK spelling is `tx.add_definitions(ClaimTypeSuccessionInput(..., retire_dependents=...))` inside `cx.tx(...)`.
 
 Cruxible ships builtin ClaimTypes, and a new instance starts with every one of them.
 `semantic.alias` states another name a Subject is known by (any kind; many
 values; stored in the canonical form `nfc, casefold, collapse_whitespace,
 trim`). `semantic.distinct_from` states that its object Subject is a different
 thing from its subject, whatever names or keys they share (any kinds; many
-values): `duplicates` never groups the pair. An instance created before a builtin shipped adopts it with
-`propose --builtin NAME`, which asks the daemon to propose its exact builtin
-definition; MCP's
-`cruxible_claim_type_propose` takes `builtin` in place of `input`, and the SDK
-offers `Cruxible.builtin_claim_type(name).propose(...)`. Add an alias with
+values): `duplicates` never groups the pair. An instance created before a builtin shipped adopts it via
+`cruxible write` (or MCP `cruxible_write`) with a `claim_type` definition, or
+the SDK (`tx.add_definitions(ClaimTypeInput(...))` inside `cx.tx(...)`).
+Add an alias with
 `cruxible add KIND/ID semantic.alias other-name --because TEXT`.
 
 These Subject references resolve through aliases: a write's subject, a
@@ -1856,7 +1850,7 @@ accepted before the rule is not refused again on recovery replay.
 
 `migrate` is the operator form of a ClaimType succession: one vocabulary change,
 built from a request file, with nothing else in the generation. The agent form is
-the `claim_type_succession` change-set member under `cruxible authoring`, which
+the `claim_type_succession` definition member under `cruxible write`, which
 lands the succession in the same generation as the Claims that speak the new
 vocabulary and adds one disposition the operator form has no use for --
 `re_author`, whose successor is a sibling Claim member of the same set. Both
@@ -1865,8 +1859,8 @@ the other's law.
 
 A ClaimType has one format, `cruxible-claim-type-v11`, with identity evidence
 rules (`cruxible-claim-evidence-admission-policy-v4`); every authoring path
-writes it: `propose --input`, the SDK draft, the authoring examples and
-change-set members. A rule that names an exact contract digest no accepted
+writes it: `cruxible write`, `cx.tx(...)`, `authoring_example(...)` and
+definition members. A rule that names an exact contract digest no accepted
 contract version carries is refused, never authored as an exact-digest rule.
 Accepted state under an earlier ClaimType format is not read: such an instance
 reseeds (see [Upgrading](upgrading.md)).
@@ -2020,28 +2014,6 @@ contract cannot be retired while live evidence rules name it, and cannot move
 while exact-digest rules or ResolutionContract windows still name its previous
 version; the refusal names them.
 
-## capture-contract
-
-~~~text
-cruxible capture-contract propose --input FILE [--name NAME] [--no-accept]
-  [--dry-run [--at COORDINATE]] [--json]
-cruxible capture-contract propose --template [--expanded]
-~~~
-
-The authored input is `{name: catalog.fetched, shape: http_response}`.
-`shape` is `http_response`, `procedure_output`, `foreign_span` or
-`database_snapshot`. Optional fields: `grade` (`observed` by default;
-`derived` for a provider derive's output, declared on `procedure_output`, `http_response` or
-`foreign_span` with `json` or `csv` decoding; a `procedure_output` kind takes only a pure
-operation's output), `replay` (`attested` for HTTP,
-`exact` otherwise), `retention` (`P30D`), `erasable` (`false`), `max_bytes`
-(16777216) and `selector_privacy` (`direct_allowed` or `pseudonymous_required`).
-The engine expands the shape into stored components. The template requires no
-daemon. An edit names the held contract and states only changed fields;
-omitted fields keep their accepted values. It may raise `max_bytes` or set
-`lifecycle: retired`; incompatible edits require a new name. The proposal lands
-when policy and your tier allow; `--no-accept` keeps it for review.
-
 ## claim
 
 ~~~text
@@ -2064,8 +2036,8 @@ whether it counts toward the verdict, for example `counts toward verdict: no
 attestation counts only through the ClaimType's consequence policy. With no
 policy, `next` resurfaces each principal's standing contradiction of a live
 Claim as `claim_contradicting_evidence_available` (detail `attestation_basis`
-`examined_existing`), whose repair revises the Claim (`authoring example
-claim-revision`), with retiring it as the alternative; the verdict does not
+`examined_existing`), whose repair revises the Claim (`cruxible write`),
+with retiring it as the alternative; the verdict does not
 move.
 
 Claims are read through `cruxible query`, `cruxible get` and `cruxible orient`.
@@ -2090,8 +2062,8 @@ Later proposals with identical content keep their own reasons without changing
 an earlier generation's history or floor entry. Generations accepted before
 this identity was recorded retain the unique candidate-and-actor lookup.
 
-Claims are written through `cruxible set`, `add`, `retire` and `write`, or authored
-through `cruxible authoring submit`/`compile`. `cruxible retire` retires a Claim with its
+Claims are written through `cruxible set`, `add`, `retire` and `write` (with
+optional `definitions`). `cruxible retire` retires a Claim with its
 complete dependent Claim closure in one change set. When a Claim shares anything
 with a retired Claim, `get CLM-... --detail why` also carries a
 `retirement_context` section. It is review context, not queue work, so `next` does not
@@ -2121,72 +2093,37 @@ attestation read or write (in the same daemon, or the first after a restart)
 rolls the sole durable unpublished event forward, and refuses as corrupt rather
 than choosing between ambiguous histories.
 
-## authoring
+## Definitions and Subject kinds
 
-~~~text
-cruxible authoring submit PAYLOAD|- [--dry-run] [--no-accept] [--brief]
-cruxible authoring submit --intent-id INTENT_ID [PAYLOAD|-] [--dry-run] [--no-accept]
-  [--brief]
-cruxible authoring example [NAME]
-cruxible authoring example claim-cite-supporting-evidence
-  --attestation-claim-id CLAIM_ID --capture-digest DIGEST
-cruxible authoring compile PAYLOAD|- [--intent-id INTENT_ID]
-cruxible authoring bind --file PATH --anchor TEXT [--occurrence N]
-  [--window-lines N] [--workspace-root DIR]
-  --payload-file CLAIM_STUB|-
-cruxible authoring preflight INTENT_ID [--brief]
-cruxible authoring status INTENT_ID
-cruxible authoring get INTENT_ID
-cruxible authoring list
-~~~
+All governed definitions (SubjectKinds, ClaimTypes, Contracts, Capabilities,
+CaptureContracts, Procedures, Lines, Triggers, ProcedureMandates, Runbooks,
+QueryDefinitions, Sources, and policies) submit through the single unified
+write surface: `cruxible write PAYLOAD|-` (with a `definitions` list alongside
+optional `changes`), MCP `cruxible_write`, or Python `with cx.tx(because=...) as tx:`
+(`tx.schema(...)`, `tx.add_definitions(...)`, and `tx.stage(pipe, ...)`).
+`--dry-run` checks without submitting; `--no-accept` keeps the proposal open
+for review. `cruxible write --schema` prints the full JSON schema for every
+accepted change and definition member.
 
-Authoring commands emit JSON; `--brief` selects the compact rendering where offered.
-PAYLOAD is a tagless authoring input file, or `-` for stdin. `authoring submit
-PAYLOAD` compiles, checks and lands in one call when no approval is required and
-the caller has GRAPH_WRITE. Otherwise `outcome` reports `proposed`, the proposal
-ID, the typed stop reason and the next step; `landed` carries the accepted
-coordinate. A payload that fails preflight reads `refused` (reason
-`preflight_refused`) with the diagnostics and no proposal, and the command
-exits 1 (also under `--json`). Rerunning preflight cannot help, since the faults
-are in the payload: the next step is `cruxible authoring submit REVISED_PAYLOAD
---intent-id ID`. `--no-accept` keeps the proposal. `--dry-run` returns the
-preflight the submit would run, with every refusal, and saves no intent; a
-refused dry run, like a refused `compile` or `preflight`, names its diagnostics
-on stderr and exits 1. Durable
-intents are optional, for staged work on large definitions: `compile PAYLOAD`
-creates one (its ID is `certificate.intent_id`), `compile PAYLOAD --intent-id ID`
-revises it (the daemon keeps every revision), and `submit --intent-id ID`
-submits it. Compile runs the same checks submit runs: a refused compile prints
-the record, names its diagnostics on stderr and exits 1, as submit does. `preflight` and `submit` check a refused intent whose base the
-accepted head moved past again at the head; when it passes there it advances to
-the head (same payload and identity, the next revision), and a payload fault
-still refuses. `get` and `list`
-find staged work again after the context that started it is gone. An intent
-command naming an ID with no intent here refuses
-`cruxible.authoring.intent_not_found`, and one naming another actor's intent
-`cruxible.authoring.intent_other_actor` (both repair with `authoring list`).
-Revising a submitted intent refuses `cruxible.authoring.intent_submitted`,
-naming its proposal and the withdraw command, and a revision of another kind
-refuses `cruxible.authoring.intent_kind_changed` (both repair with a new
-`compile`).
-`authoring example` prints a model-generated template for NAME, or lists the
-names without one. Every example compiles as printed once the definitions it
-names exist: the `procedure` example calls a `workspace.file@1` slot, extracts
-over its CaptureKind's layout and ends in `claims`, and the `line`, `trigger`
-and `procedure-mandate` examples build on it.
+A `capture_contract` definition accepts `{kind: "capture_contract", name: "catalog.fetched",
+shape: "http_response"}` (with optional `grade`, `replay`, `retention`, `erasable`,
+`max_bytes`, and `selector_privacy`; omitted edit fields keep accepted values).
+`approval_policy` and `procedure_runtime_policy` must be submitted alone in
+`definitions` (never mixed with other members).
 
-`authoring bind` reads `--file` through the workspace's file catalog (the
-current worktree's, or `--workspace-root`'s): the stub's `source_id` must be the
-name the catalog gives that file, so a mistyped name is refused instead of
+When citing workspace files from `cruxible write` or `cx.tx(...)`, pass
+`evidence: {"kind": "file", "file": "PATH#ANCHOR"}` or `FileEvidence(...)`:
+the client reads the file beneath the workspace root, derives commitments, and
+submits them atomically with the write.
 minting a citation `next` and coverage never match. An evidence-only catalog
 entry (`name` and `locator`) is enough.
 
 A Claim input names the Claim it revises with `revises`, a Claim ID; omit it
-to state a new Claim. `authoring example claim-revision` prints one. The three
+to state a new Claim. `authoring_example("claim-revision")` builds one in Python. The three
 attestation examples (`claim-cite-supporting-evidence`,
 `claim-adjudicate-contradicting-evidence`, `claim-adjudicate-unreviewed-evidence`)
-revise the Claim named by `--attestation-claim-id` to cite the Capture named by
-`--capture-digest`, and require both.
+revise the Claim named by `claim_id` to cite the Capture named by
+`capture_digest`, and require both.
 
 **Intent retention.** A local daemon keeps an authoring intent only while it is
 in progress. Only unsubmitted drafts expire, after a day untouched; submitted work
@@ -2216,8 +2153,8 @@ the ClaimType it needs, and retire a Claim the set does not otherwise touch. Two
 one cardinality-one slot are un-authorable in a single set by construction, not
 merely unrepaired: dispositioning one needs the other's Claim ID, which the
 daemon mints only at create from the already-frozen payload, so that refusal's
-repair is to merge the two decisions or split the set. `authoring example change-set`
-prints a mixed set to start from, and `authoring example claim-type-succession`
+repair is to merge the two decisions or split the set. `cruxible write --example`
+prints a mixed write file, and `authoring_example("claim-type-succession")`
 prints a vocabulary evolution.
 
 A `claim_type_succession` member succeeds an accepted ClaimType and settles its
@@ -2254,7 +2191,7 @@ approval or activation conditions without impersonating the actors who own them.
 selects the 1-based `N`th match. The resulting selector records the total number
 observed while its start/end bytes name the selected occurrence; multiple matches
 are therefore truthful input metadata, not an unresolved selection.
-Use `authoring example claim-subject-relation` for a subject-valued Claim such as
+Use `authoring_example("claim-subject-relation")` for a subject-valued Claim such as
 `sec.vulnerability/<cve> → sec.vuln.affects_package → sec.package/<package>`.
 Both endpoint Subjects must already be accepted and admitted by the ClaimType.
 A projection block's marker grammar is a page-level shape rather than an
@@ -2485,10 +2422,10 @@ working (it resolves the Subject holding the slug, or creates it):
 }
 ~~~
 
-`cruxible authoring example subject-kind` prints a complete one. A change-set
-`claim_type` member takes the full definition; alternatively propose the slug
-field first with `cruxible claim-type propose --input` (a minimal record with
-its `canonical_form`), then submit the `subject_kind` member alone. Existing
+`authoring_example("subject-kind")` builds a complete one. A `definitions`
+`claim_type` member takes the full definition; alternatively submit the slug
+field first in `definitions` (or `.cruxible/vocabulary.yaml` via `vocabulary apply`),
+then submit the `subject_kind` member alone. Existing
 Subjects keep their ids; give each its slug Claim (`cruxible set
 dev.decision/<id> slug <id> --because ...`) so its key resolves to it.
 
@@ -2730,8 +2667,8 @@ and `--receipt full` adds its replay receipt (`receipt.replay`: the Claims each
 row read, traversal paths, bound parameters, verdict, and the
 `playbill-query-execution-receipt-v1` whose digests replay it).
 
-Author named queries with a `query_definition` input through `cruxible authoring
-submit` (or `compile` for a staged intent); it lands when policy and the
+Author named queries with a `query_definition` input through `cruxible write`
+(with `--dry-run` to preview); it lands when policy and the
 caller's tier allow. A filter's `now` is the read's evaluation time
 (`--evaluation-time`; a Line's run reads at its own evaluation instant) and takes
 a fixed offset: `where: incident.opened_at < now - 3d` or `due_at < now + 12h`,
@@ -2744,9 +2681,8 @@ questions](asking-questions.md)). A definition needs only `identity`, `entry` an
 the rest defaults to one row per Subject (`result_shape: subject`,
 `result_cardinality: many`, `dedupe: subject`), supported and current values
 with conflicts surfaced, and bounded budgets.
-The SDK equivalent is `cx.query_definition(definition=QueryDefinitionInput(...)).submit()`,
-followed by the normal approval flow. `cx.changes().query_definition(...)`
-includes a query in a changeset. Omitted ClaimType pins resolve against the intent
+The SDK equivalent is `tx.add_definitions(QueryDefinitionInput(...))` inside
+`cx.tx(...)`, followed by the normal approval flow. Omitted ClaimType pins resolve against the intent
 base or sibling definitions; explicit pins remain assertions. SDK `vocabulary=`
 accepts World ClaimType references and retains their stale-reference checks.
 Use `cx.query(name=NAME, receipt="full")` to read the accepted result and receipt.
@@ -2776,12 +2712,12 @@ statuses are an analyst's judgment, project
 (`{"kind": "comparison", "left": <that ref>, "operator": "eq", "right":
 {"kind": "literal", "value": "normative"}, "value_type": "string"}`).
 
-`authoring example query-definition` prints a named query in the authored
+`authoring_example("query-definition")` builds a named query in the authored
 form (`query`, `params`, `from`, `where`, `fields`), with the parameter types
-beside it. `authoring example query-claims-by-type` provides a Claim query without
-placeholder digests. `authoring example query-ontology` and `authoring example query-procedures`
-provide artifact queries; MCP's authoring-example and authoring-compile tools use
-these same typed inputs. Both are `query_definition` inputs.
+beside it. `authoring_example("query-claims-by-type")` provides a Claim query without
+placeholder digests. `authoring_example("query-ontology")` and `authoring_example("query-procedures")`
+provide artifact queries; MCP `cruxible_write` accepts
+these same typed inputs in `definitions`. Both are `query_definition` inputs.
 
 All Query definitions use `cruxible-query-definition-v3`; artifact queries use
 `playbill-query-artifacts-entry-v2`. Select `ClaimType` or `Procedure`:
@@ -3058,8 +2994,8 @@ call's Capture field (`listing.capture`), say how old a Capture may be
 oversized read does. It also names its `bindings` (a slot bound by name to
 `provider[/build]#operation`; slots left out are fitted by capability),
 `budgets`, `max_authority`, `findings` routed to its inbox
-and an optional `trigger_input`. `authoring example line` prints a Line over
-the `authoring example procedure` Procedure, with its parameters, an
+and an optional `trigger_input`. `authoring_example("line")` builds a Line over
+the `authoring_example("procedure")` Procedure, with its parameters, an
 acquisition rule and `max_authority: propose`.
 
 When a Line runs on its own is not the Line's own: a `trigger` input authors a
@@ -3112,8 +3048,8 @@ Trigger aimed at a Line does nothing until the Line is enabled**: `get` shows
 `triggers_inactive: not enabled` on the Line card and on its `orient --section
 lines` row until then. Internal-action Triggers need no enablement. Retiring
 a Line with live Triggers aimed at it refuses unless they are retired or
-retargeted in the same change set. `authoring example trigger` prints
-an hourly cron Trigger for the `authoring example line` Line, and `get Trigger:NAME` reads
+retargeted in the same change set. `authoring_example("trigger")` builds
+an hourly cron Trigger for the `authoring_example("line")` Line, and `get Trigger:NAME` reads
 one. A Trigger never fires retroactively: it matches only Captures recorded
 strictly after its version was accepted and fixed windows that close strictly
 after it, and admission refuses an earlier one supplied or queued anyway
@@ -3227,8 +3163,8 @@ repair is the Line successor itself, filled from the live Line: the row's
 `repair.arguments.payload` is a `line` authoring input with the same name,
 Procedure, acquisition policy, parameters, budgets and trigger input, capped at
 `max_authority: propose` so its results are reviewed again, and its command
-submits it as is (`cruxible authoring submit - <<< '{...}'`; on MCP,
-`cruxible_authoring_submit(payload=...)`). Read the runs first; to point the
+submits it as is (`cruxible write --because TEXT - <<< '{"definitions":[...]}'`; on MCP,
+`cruxible_write(definitions=[...], because=...)`). Read the runs first; to point the
 Line at a fixed Procedure instead, submit the same payload with
 `procedure_name` naming it. Either starts a new Line version, and the row
 closes.
@@ -3298,15 +3234,15 @@ protects, and refuses the run if that file exists but cannot be read as one.
 A Line whose runs can propose or settle needs a current accepted
 ProcedureMandate over its exact Procedure; without one each run refuses
 `line_mandate_required`, and `enable` refuses up front with
-`cruxible.line.mandate_required`, both naming `authoring example
-procedure-mandate`. An observe-only Line -- one whose Procedure's terminals, or
+`cruxible.line.mandate_required`, both pointing to `cruxible write` for a
+`procedure_mandate` definition. An observe-only Line -- one whose Procedure's terminals, or
 whose `max_authority`, stop at observe -- needs no mandate. A mandate grants authority
 only: the Procedure declares `hard_caps`, and the Line owns the operating
 budget (`budgets`) within them -- a Line budget that exceeds a cap is refused
 (`cruxible.authoring.line_budget_exceeds_caps`) naming each widened cap with
 both values, and a Line that states none runs at the caps. A direct run's
-ephemeral Line spec carries the caps as its budget. The `authoring example
-procedure` template's `hard_caps.wall_clock` is `PT10M`: a wall-clock cap
+ephemeral Line spec carries the caps as its budget. The `authoring_example("procedure")`
+template's `hard_caps.wall_clock` is `PT10M`: a wall-clock cap
 catches an obviously bad run, not compute management, so the example leaves a
 large safety factor rather than a tight one.
 
@@ -4233,8 +4169,8 @@ A `mandate_expiring` row is a live, unsuspended ProcedureMandate whose
 `expires_at` falls after the evaluation time and within the clamped lead time
 `min(--expiring-within, ttl / 4)` (so short-lived mandates do not warn right
 after creation). Renew the mandate in place (e.g.
-`cx.line(...).renew_mandate(..., expires=...).submit()`, `tx.renew_mandate(...)`,
-or a successor from `cruxible authoring example procedure-mandate`) so its window
+`tx.renew_mandate(...)`, or a `procedure_mandate` definition via
+`cruxible write`) so its window
 reaches past the lead time, or retire it, to close the row.
 
 ## duplicates
@@ -4579,18 +4515,17 @@ holds; `write -` reads the change set from stdin, so a heredoc or a pipe needs
 no file. A refusal prints its code, the nearest valid names and the repair, and
 exits 1.
 
-Two lanes change accepted state. Value changes are these verbs: one change uses
-its verb (`set`, `add`, `retire`; MCP `cruxible_set` and `cruxible_retire`; SDK
-`cx.set` and `cx.retire`), and several changes that must land together use
-`write` (MCP `cruxible_write`; SDK `cx.changes(because=..., subject=...)` with
-`.set`, `.add` and `.retire`, then `.write()`): atomic, one proposal under a
-review policy, one generation, one `because`, one preview. Each is applied
-under the approval policy, accepting in the same call when it and your tier
-allow. Definitions go through authoring instead (`cruxible authoring submit`,
-or `compile` for a staged intent; SDK `cx.changes(rationale=...)`): every check
-up front, a proposal, then review and activation. ClaimTypes keep their own
-`claim-type` group, because changing vocabulary disposes the Claims that
-depend on it.
+One unified write lane changes accepted state. Single-change helpers (`set`,
+`add`, `retire`; MCP `cruxible_set` and `cruxible_retire`; SDK `cx.set`,
+`cx.add`, `cx.retire`) and multi-change or definition writes (`write`; MCP
+`cruxible_write`; SDK `with cx.tx(because=...) as tx:` with `tx.schema`,
+`tx.add_definitions`, `tx.put`, `tx.update`, `tx.retire`, `tx.stage`, and
+`tx.note`) all submit through `POST /write`: atomic, one proposal under the
+approval policy, one generation, one `because`, one dry-run preview. Each lands
+in the same call when policy and tier allow, or waits for review and
+activation. ClaimTypes also keep `claim-type migrate` and `claim-type retire`
+(plus `cruxible vocabulary`) for vocabulary evolution that disposes dependent
+Claims.
 
 ## note, link, backlinks and section
 
@@ -4984,7 +4919,7 @@ authoring input, never the authority: the signed ledger stays the record.
 
 `export` writes it from the accepted vocabulary at the head, and is its only
 writer. A field states what differs from the defaults
-(`cruxible claim-type propose --template --expanded` shows them), in shorthand
+(`cruxible write --schema` shows them), in shorthand
 where shorthand says the same thing and in the full ClaimType input form
 otherwise (evidence rules, multi-kind predicates); every entry is checked by
 lowering it back to the accepted digest, and export refuses rather than write
@@ -5456,7 +5391,7 @@ if not, why: `can_author` and `authoring_refusal` carry exactly the code, detail
 and repair authoring would return (`cruxible.identity.principal_unconfigured`,
 `principal_absent`, `principal_revoked`, `credential_unbound`,
 `permission_insufficient`, or `cruxible.instance.decommissioned`). Authoring
-refuses such an actor at `authoring compile` and `submit`, before any payload is compiled or
+refuses such an actor at `cruxible write` (dry-run and submit), before any payload is lowered or
 preflighted, rather than at proposal evaluation
 (`cruxible.proposal.creator_principal_invalid`).
 `proposal list` prints a labeled `COORDINATE_TIME` column and deterministically
@@ -6026,5 +5961,5 @@ one epoch (`--epoch`) or all epochs of `REALM/NAME`, updating the active pointer
 and pruning empty directories.
 
 Bind a Provider operation's declared secret slot to a logical `REALM/NAME`
-reference in a Line (`secrets` in `LineInput` / `ChangeSetDraft.line()`) or on a
+reference in a Line (`secrets` in `LineInput`) or on a
 direct run (`cruxible procedure run --secret SLOT.SECRET_SLOT=REALM/NAME`).

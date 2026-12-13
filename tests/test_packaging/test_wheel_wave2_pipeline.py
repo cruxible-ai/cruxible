@@ -77,21 +77,24 @@ _SCRIPT_1_SEED_AND_PREFLIGHT = r"""
 import json
 import sys
 from pathlib import Path
+from typing import Annotated, Literal
 
 import cruxible_client
 import cruxible_core
-from cruxible_client import Cruxible
+from cruxible_client import Cruxible, Field, Subject
 from cruxible_client.advanced import (
+    CaptureContractInput,
     CaptureContractInputRecord,
     CaptureDecoding,
     CaptureDecodingLimits,
     CaptureLayout,
+    ContractInput,
     ExtractField,
     LayoutRecordSet,
-    ProcedureInput,
     ProcedureSequence,
 )
 from cruxible_client.authoring.procedures import item
+from cruxible_client.authoring.tx import TxRefusalError
 from cruxible_client.contracts.procedures.authored import ClaimsSubjectSpec, ClaimTemplateSpec
 
 venv_prefix = Path(sys.prefix).resolve()
@@ -100,35 +103,46 @@ core_file = Path(cruxible_core.__file__).resolve()
 assert client_file.is_relative_to(venv_prefix), client_file
 assert core_file.is_relative_to(venv_prefix), core_file
 
+
+class WheelAdvisory(Subject):
+    '''Security advisory subject.'''
+
+    kind = "sec.advisory"
+    slug: Annotated[str, Field(key=True, min_len=1, max_len=64)]
+    status: Annotated[
+        Literal["affected", "not_affected", "under_investigation"],
+        Field(role="observation", contracts=("sec.raw_feed",)),
+    ]
+
+
+class WheelBadAdvisory(Subject):
+    '''Security advisory subject.'''
+
+    kind = "sec.advisory"
+    slug: Annotated[str, Field(key=True, min_len=1, max_len=64)]
+
+
 with Cruxible.connect() as cx:
     # Seed vocabulary and raw feed CaptureContract.
-    seed_draft = cx.change_set(
-        rationale="Seed sec.advisory vocabulary and sec.raw_feed CaptureContract."
-    )
-    seed_draft.capture_contract(
-        CaptureContractInputRecord(
-            name="sec.raw_feed",
-            shape="http_response",
-            grade="observed",
+    with cx.tx(
+        because="Seed sec.advisory vocabulary and sec.raw_feed CaptureContract.",
+        accept="never",
+    ) as seed_tx:
+        seed_tx.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="sec.raw_feed",
+                    shape="http_response",
+                    grade="observed",
+                ),
+            )
         )
-    )
-    seed_draft.field("sec.advisory", "slug", "string{min_len: 1, max_len: 64}", key=True)
-    seed_draft.field(
-        "sec.advisory",
-        "status",
-        "enum[affected, not_affected, under_investigation]",
-        default_role="observation",
-        evidence=("sec.raw_feed",),
-    )
-    seed_draft.subject_kind(
-        name="sec.advisory",
-        description="Security advisory subject.",
-    )
-    seed_intent = seed_draft.submit(accept="never")
-    assert seed_intent.proposal_id is not None, seed_intent.diagnostics
+        seed_tx.schema(WheelAdvisory)
+    assert seed_tx.receipt is not None and seed_tx.receipt.proposal_id is not None, seed_tx.receipt
 
-    # Exercise F5.2 unified single-pass preview: protected workspace path and
-    # duplicate implicit key ClaimType on an unsubmitted draft.
+    # Exercise F5.2 unified single-pass dry-run preflight: protected workspace path and
+    # duplicate implicit key ClaimType in one pass.
     bad_seq = ProcedureSequence(
         "sec.bad_preflight",
         slots={"read_file": {"capability": "workspace.file@1"}},
@@ -150,39 +164,46 @@ with Cruxible.connect() as cx:
             create="if_absent",
         ),
     )
-    bad_draft = cx.change_set(rationale="Preflight check.")
-    bad_draft.contract(
-        "sec.bad_row",
-        version=1,
-        fields={"slug": "string{min_len: 1, max_len: 64}"},
-        description="Row contract for preflight check.",
-    )
-    bad_draft.capture_contract(
-        CaptureContractInputRecord(
-            name="sec.bad_layout",
-            shape="http_response",
-            grade="observed",
-            decoding=CaptureDecoding(
-                format="json",
-                limits=CaptureDecodingLimits(decoded_bytes=65536, depth=16, records=100),
-            ),
-            layout=CaptureLayout(
-                records={
-                    "items": LayoutRecordSet(
-                        at="/items/*",
-                        row="sec.bad_row@1",
-                        fields={"slug": ExtractField(at="/slug")},
-                    )
-                }
-            ),
-        )
-    )
-    bad_draft.field("sec.advisory", "slug", "string{min_len: 1, max_len: 64}", key=True)
-    bad_draft.subject_kind(name="sec.advisory", description="Security advisory subject.")
-    bad_draft.procedure(definition=ProcedureInput(kind="procedure", spec=bad_seq.spec()))
-    bad_preview = bad_draft.preview()
-    assert not bad_preview.ready
-    codes = {d.code for d in (*bad_preview.local_diagnostics, *bad_preview.diagnostics)}
+    try:
+        with cx.tx(because="Preflight check.", dry_run=True) as bad_tx:
+            bad_tx.add_definitions(
+                ContractInput(
+                    kind="contract",
+                    name="sec.bad_row",
+                    version=1,
+                    fields={"slug": "string{min_len: 1, max_len: 64}"},
+                    description="Row contract for preflight check.",
+                ),
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="sec.bad_layout",
+                        shape="http_response",
+                        grade="observed",
+                        decoding=CaptureDecoding(
+                            format="json",
+                            limits=CaptureDecodingLimits(
+                                decoded_bytes=65536, depth=16, records=100
+                            ),
+                        ),
+                        layout=CaptureLayout(
+                            records={
+                                "items": LayoutRecordSet(
+                                    at="/items/*",
+                                    row="sec.bad_row@1",
+                                    fields={"slug": ExtractField(at="/slug")},
+                                )
+                            }
+                        ),
+                    ),
+                ),
+            )
+            bad_tx.schema(WheelBadAdvisory)
+            bad_tx.add_definitions(bad_seq.build())
+        raise AssertionError("expected TxRefusalError on invalid preflight")
+    except TxRefusalError as exc:
+        assert exc.outcome is not None and exc.outcome.frontier is not None
+        codes = {d.code for d in exc.outcome.frontier.diagnostics}
     assert any("workspace_protected_path" in c for c in codes), sorted(codes)
     assert any("claims_implicit_key_duplicate" in c for c in codes), sorted(codes)
 
@@ -191,7 +212,7 @@ with Cruxible.connect() as cx:
             {
                 "client_file": str(client_file),
                 "core_file": str(core_file),
-                "seed_proposal_id": seed_intent.proposal_id,
+                "seed_proposal_id": seed_tx.receipt.proposal_id,
                 "preflight_codes": sorted(codes),
             }
         )
@@ -200,7 +221,6 @@ with Cruxible.connect() as cx:
 
 _SCRIPT_2_AUTHOR_PIPELINE = r"""
 import json
-from typing import Any
 
 from cruxible_client import Cruxible
 
@@ -221,15 +241,23 @@ with Cruxible.connect() as cx:
         description="Triage advisories into sec.advisory status Claims.",
         rationale="Author declarative sec.triage pipeline from wheel gate.",
     )
-    preview = pipe.preview()
-    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
-    intent = pipe.submit(accept="never")
-    assert intent.proposal_id is not None, intent.diagnostics
+    with cx.tx(because="Preview sec.triage pipeline.", dry_run=True) as prev_tx:
+        prev_tx.stage(pipe)
+    assert prev_tx.receipt is not None and prev_tx.receipt.status in (
+        "would_accept",
+        "would_await_approval",
+    ), prev_tx.receipt
+    with cx.tx(
+        because="Author declarative sec.triage pipeline from wheel gate.",
+        accept="never",
+    ) as tx:
+        tx.stage(pipe)
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
     plan = pipe.plan()
     print(
         json.dumps(
             {
-                "proposal_id": intent.proposal_id,
+                "proposal_id": tx.receipt.proposal_id,
                 "plan": {
                     "input_contract": plan.input_contract,
                     "output_contract": plan.output_contract,
@@ -243,9 +271,11 @@ with Cruxible.connect() as cx:
 
 _SCRIPT_3_BIND_LINE = r"""
 import json
-from typing import Any
+import sys
 
 from cruxible_client import Cruxible
+
+pub1_build = sys.argv[1]
 
 with Cruxible.connect() as cx:
     pipe = cx.pipeline(
@@ -264,14 +294,16 @@ with Cruxible.connect() as cx:
         description="Triage advisories into sec.advisory status Claims.",
         rationale="Bind sec.triage Line and settle Mandate.",
     )
-    intent = pipe.bind_line(
-        max_authority="settle",
-        mandate="settle",
-        allow_create=True,
-        expires="P30D",
-    ).submit(accept="never")
-    assert intent.proposal_id is not None, intent.diagnostics
-    print(json.dumps({"line_proposal_id": intent.proposal_id}))
+    with cx.tx(because="Bind sec.triage Line and settle Mandate.", accept="never") as tx:
+        tx.stage(
+            pipe,
+            provider=pub1_build,
+            mandate="settle",
+            allow_create=True,
+            expires="P30D",
+        )
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    print(json.dumps({"line_proposal_id": tx.receipt.proposal_id}))
 """
 
 _SCRIPT_4_RUN_AND_CHECK_1 = r"""
@@ -342,26 +374,31 @@ with Cruxible.connect() as cx:
         description="Triage advisories v2 feed with updated reducer.",
         rationale="Succeed sec.triage automation onto advisories_v2 feed and v2 reducer.",
     )
-    succ = pipe_v2.succeed(
-        carry_lines=True,
-        bindings={"reduce": f"{pub2_build}#sec.triage.reduce"},
-        rationale="Succeed sec.triage onto v2 feed and v2 reducer build.",
-    )
-    preview = succ.preview()
-    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
-    assert len(preview.affected_lines) == 1
-    assert preview.affected_lines[0].name == "sec.triage"
-    assert preview.affected_lines[0].action == "carried"
-    assert len(preview.affected_mandates) == 1
-    assert preview.affected_mandates[0].name == "sec.triage.mandate"
-    assert preview.affected_mandates[0].old_grants == "settle"
-    assert preview.affected_mandates[0].new_grants == "propose"
-    assert preview.affected_mandates[0].disposition == "demoted_to_propose"
-    assert preview.affected_mandates[0].reason == "procedure_changed"
+    with cx.tx(
+        because="Succeed sec.triage onto v2 feed and v2 reducer build.",
+        dry_run=True,
+    ) as prev_tx:
+        prev_tx.stage(
+            pipe_v2,
+            carry_lines=True,
+            bindings={"reduce": f"{pub2_build}#sec.triage.reduce"},
+        )
+    assert prev_tx.receipt is not None and prev_tx.receipt.status in (
+        "would_accept",
+        "would_await_approval",
+    ), prev_tx.receipt
 
-    intent = succ.submit(accept="never")
-    assert intent.proposal_id is not None, intent.diagnostics
-    print(json.dumps({"succeed_proposal_id": intent.proposal_id}))
+    with cx.tx(
+        because="Succeed sec.triage onto v2 feed and v2 reducer build.",
+        accept="never",
+    ) as succ_tx:
+        succ_tx.stage(
+            pipe_v2,
+            carry_lines=True,
+            bindings={"reduce": f"{pub2_build}#sec.triage.reduce"},
+        )
+    assert succ_tx.receipt is not None and succ_tx.receipt.proposal_id is not None, succ_tx.receipt
+    print(json.dumps({"succeed_proposal_id": succ_tx.receipt.proposal_id}))
 """
 
 _SCRIPT_6_RENEW_MANDATE = r"""
@@ -370,25 +407,18 @@ import json
 from cruxible_client import Cruxible
 
 with Cruxible.connect() as cx:
-    renewal = cx.line("sec.triage").renew_mandate(
-        "sec.triage.mandate",
-        preserve_scope=True,
-        expires="P60D",
-        rationale="Renew sec.triage settle Mandate after v2 succession.",
-    )
-    preview = renewal.preview()
-    assert preview.ready, preview.diagnostics
-    assert preview.restored_from_demotion is True, preview
-    assert preview.previous_grants == "propose", preview
-    assert preview.proposed_grants == "settle", preview
-    assert preview.duration_changed is True, preview
-    assert preview.scope_predicates == ("sec.advisory.status",), preview
-    assert preview.subject_creation == ("sec.advisory",), preview
-    assert preview.line_digest, preview
-
-    intent = renewal.submit(accept="never")
-    assert intent.proposal_id is not None, intent.diagnostics
-    print(json.dumps({"renew_proposal_id": intent.proposal_id}))
+    with cx.tx(
+        because="Renew sec.triage settle Mandate after v2 succession.",
+        accept="never",
+    ) as ren_tx:
+        ren_tx.renew_mandate(
+            "sec.triage.mandate",
+            line_name="sec.triage",
+            preserve_scope=True,
+            expires="P60D",
+        )
+    assert ren_tx.receipt is not None and ren_tx.receipt.proposal_id is not None, ren_tx.receipt
+    print(json.dumps({"renew_proposal_id": ren_tx.receipt.proposal_id}))
 """
 
 _SCRIPT_7_RUN_AND_CHECK_2 = r"""
@@ -795,7 +825,11 @@ def test_installed_wheel_wave2_pipeline_publish_succeed_renew_gate(
         # 5. Bind Line + settle Mandate, independently approve, and Run 1.
         script3 = workspace / "s3_bind_line.py"
         script3.write_text(_SCRIPT_3_BIND_LINE, encoding="utf-8")
-        res3 = _run([cli_bin, "python", str(script3)], cwd=workspace, env=base_env)
+        res3 = _run(
+            [cli_bin, "python", str(script3), str(pub1["install"]["build"])],
+            cwd=workspace,
+            env=base_env,
+        )
         out3 = _parse_last_json(res3.stdout)
         approve_as_reviewer(reviewer_env, str(out3["line_proposal_id"]))
 
