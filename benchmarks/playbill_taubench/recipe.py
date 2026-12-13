@@ -25,9 +25,9 @@ differ in exactly one field, the boolean :attr:`ArmSetupV1.deliver_coverage`.
 that call is the entire difference between the arms. There is no second code
 path, no alternate tool implementation, and no branch anywhere else.
 
-The file floor is the pointer-model v2 export
+The file floor is the pointer-model v7 export
 ---------------------------------------------
-Arms 3 and 4 get the same deterministic floor-v2 cards, accepted Documents,
+Arms 3 and 4 get the same deterministic floor-v7 cards, accepted Documents,
 and coverage boundary. The unshipped native projection is deliberately absent:
 the pointer-model surface is ordinary source material plus a compact, read-only
 floor, not a second editable knowledge tree.
@@ -519,7 +519,7 @@ def coverage_config(bundle_dir: Path = BUNDLE_DIR) -> dict[str, Any]:
         ],
         "floor_output": {
             "tag": "playbill-floor-output-v1",
-            "format": "playbill-floor-export-v2",
+            "format": "playbill-floor-export-v7",
         },
     }
 
