@@ -6549,20 +6549,36 @@ def _citation_contract_identity(
     instance: PlaybillInstance,
     head: AcceptedProjectionCoordinate,
     contract_digest: str,
+    *,
+    connection: Any | None = None,
+    cache: dict[tuple[str, str], str] | None = None,
 ) -> str:
     """Resolve one CaptureContract digest to its qualified identity at ``head`` (O(1))."""
 
-    with instance.bind_accepted_projection(head) as projection:
-        row = projection.typed.connection.execute(
+    cache_key = (head.git_oid, contract_digest)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+    if connection is not None:
+        row = connection.execute(
             "SELECT identity FROM capture_contracts WHERE artifact_digest=?",
             (contract_digest,),
         ).fetchone()
+    else:
+        with instance.bind_accepted_projection(head) as projection:
+            row = projection.typed.connection.execute(
+                "SELECT identity FROM capture_contracts WHERE artifact_digest=?",
+                (contract_digest,),
+            ).fetchone()
     if row is not None:
-        return str(row[0])
-    historical = instance.accepted_capture_contract_version(
-        AcceptedCoordinate.from_internal(head), contract_digest
-    )
-    return contract_digest if historical is None else historical.contract.identity.qualified
+        resolved = str(row[0])
+    else:
+        historical = instance.accepted_capture_contract_version(
+            AcceptedCoordinate.from_internal(head), contract_digest
+        )
+        resolved = contract_digest if historical is None else historical.contract.identity.qualified
+    if cache is not None:
+        cache[cache_key] = resolved
+    return resolved
 
 
 def _iter_evidence_items(evidence: object) -> tuple[object, ...]:
@@ -6645,6 +6661,8 @@ def _citation_rebind_key(
     citation: ClaimCitation,
     *,
     planned: _Planned | None = None,
+    connection: Any | None = None,
+    contract_cache: dict[tuple[str, str], str] | None = None,
 ) -> tuple[str, str, str, str | None] | None:
     """The (role, origin, contract, located_source) key that decides rebind compatibility."""
 
@@ -6655,7 +6673,13 @@ def _citation_rebind_key(
     except (CruxibleError, OSError, ValueError):
         envelope = None
     if envelope is not None:
-        contract = _citation_contract_identity(instance, head, envelope.capture_contract_digest)
+        contract = _citation_contract_identity(
+            instance,
+            head,
+            envelope.capture_contract_digest,
+            connection=connection,
+            cache=contract_cache,
+        )
         located: str | None = None
         if (
             (citation.role, citation.origin) == ("copy", "self_source")
@@ -6792,98 +6816,128 @@ def _retained_citation_warnings(
     number of additional retained-citation warnings omitted.
     """
 
+    eligible = [
+        (position, outcome, plan.changes[position])
+        for position, outcome in enumerate(changes)
+        if (
+            plan.changes[position].op in ("set", "add")
+            and plan.changes[position].revises is not None
+            and plan.changes[position].unchanged_outcome is not None
+            and not outcome.already_live
+        )
+    ]
+    if not eligible:
+        return [], 0
     warnings: list[CitationsRetainedWarning] = []
     omitted = 0
-    for position, outcome in enumerate(changes):
-        planned = plan.changes[position]
-        if (
-            planned.op not in ("set", "add")
-            or planned.revises is None
-            or planned.unchanged_outcome is None
-            or outcome.already_live
-        ):
-            continue
-        path = claim_path(planned.revises)
-        prev_raw = instance.blob_at(base_head.git_oid, path)
-        after_raw = after_claim_bytes(path)
-        if prev_raw is None or after_raw is None:
-            continue
-        prev_claim = parse_claim(prev_raw, path=path)
-        after_claim = parse_claim(after_raw, path=path)
-        prev_ids = {item.citation_id for item in prev_claim.backing.citations}
-        after_ids = {item.citation_id for item in after_claim.backing.citations}
-        retained = tuple(
-            item for item in prev_claim.backing.citations if item.citation_id in after_ids
-        )
-        added = tuple(
-            item for item in after_claim.backing.citations if item.citation_id not in prev_ids
-        )
-        if not retained or not added:
-            continue
-        if len(warnings) >= MAX_RETAINED_CITATION_WARNINGS:
-            omitted += 1
-            continue
-        retained_short_ids = tuple(item.citation_id.partition(":")[2][:12] for item in retained)
-        added_key = _citation_rebind_key(instance, head, added[0], planned=planned)
-        matching = (
-            [
-                item
-                for item in retained
-                if _citation_rebind_key(instance, base_head, item) == added_key
-            ]
-            if added_key is not None
-            else []
-        )
-        if len(matching) == 1:
-            target_cit = matching[0].citation_id.partition(":")[2][:12]
-            use_new_evidence = True
-        elif len(matching) > 1:
-            target_cit = _ID
-            use_new_evidence = True
-        else:
-            target_cit = retained_short_ids[0] if len(retained) == 1 else _ID
-            use_new_evidence = False
-        kinds = {_retained_citation_kind(instance, item) for item in retained}
-        retained_kind: Literal["file", "section", "capture"] = (
-            next(iter(kinds)) if len(kinds) == 1 else "capture"
-        )
-        claim_id = outcome.claim or planned.revises
-        repair = _render_retained_rebind(
-            surface,
-            claim_id,
-            citation=target_cit,
-            evidence=(
-                None
-                if planned.change is None or isinstance(planned.change.evidence, tuple)
-                else planned.change.evidence
-            ),
-            added_capture=added[0].capture_digest,
-            matching=use_new_evidence,
-            retained_kind=retained_kind,
-        )
-        drifted = _observed_whole_snapshot_drifted(
-            instance, head=head, plan=plan, retained=retained
-        )
-        shown = ", ".join(
-            f"{cid} (drifted)" if cid in drifted else cid for cid in retained_short_ids
-        )
-        count = len(retained_short_ids)
-        noun = "citation" if count == 1 else "citations"
-        replace_what = "it" if count == 1 else "a retained citation"
-        message = (
-            f"{claim_id} kept {count} earlier {noun} ({shown}); same-value {planned.op} "
-            f"accumulates evidence. To replace {replace_what} instead of accumulating, run: "
-            f"{repair}"
-        )
-        warnings.append(
-            CitationsRetainedWarning(
-                change=planned.index,
-                claim=claim_id,
-                retained_citations=retained_short_ids,
-                message=message,
-                repair=repair,
+    contract_cache: dict[tuple[str, str], str] = {}
+    with (
+        instance.bind_accepted_projection(base_head) as base_proj,
+        (
+            nullcontext(base_proj)
+            if head.git_oid == base_head.git_oid
+            else instance.bind_accepted_projection(head)
+        ) as head_proj,
+    ):
+        base_conn = base_proj.typed.connection
+        head_conn = head_proj.typed.connection
+        for _position, outcome, planned in eligible:
+            assert planned.revises is not None
+            path = claim_path(planned.revises)
+            prev_raw = instance.blob_at(base_head.git_oid, path)
+            after_raw = after_claim_bytes(path)
+            if prev_raw is None or after_raw is None:
+                continue
+            prev_claim = parse_claim(prev_raw, path=path)
+            after_claim = parse_claim(after_raw, path=path)
+            prev_ids = {item.citation_id for item in prev_claim.backing.citations}
+            after_ids = {item.citation_id for item in after_claim.backing.citations}
+            retained = tuple(
+                item for item in prev_claim.backing.citations if item.citation_id in after_ids
             )
-        )
+            added = tuple(
+                item for item in after_claim.backing.citations if item.citation_id not in prev_ids
+            )
+            if not retained or not added:
+                continue
+            if len(warnings) >= MAX_RETAINED_CITATION_WARNINGS:
+                omitted += 1
+                continue
+            retained_short_ids = tuple(item.citation_id.partition(":")[2][:12] for item in retained)
+            added_key = _citation_rebind_key(
+                instance,
+                head,
+                added[0],
+                planned=planned,
+                connection=head_conn,
+                contract_cache=contract_cache,
+            )
+            matching = (
+                [
+                    item
+                    for item in retained
+                    if _citation_rebind_key(
+                        instance,
+                        base_head,
+                        item,
+                        connection=base_conn,
+                        contract_cache=contract_cache,
+                    )
+                    == added_key
+                ]
+                if added_key is not None
+                else []
+            )
+            if len(matching) == 1:
+                target_cit = matching[0].citation_id.partition(":")[2][:12]
+                use_new_evidence = True
+            elif len(matching) > 1:
+                target_cit = _ID
+                use_new_evidence = True
+            else:
+                target_cit = retained_short_ids[0] if len(retained) == 1 else _ID
+                use_new_evidence = False
+            kinds = {_retained_citation_kind(instance, item) for item in retained}
+            retained_kind: Literal["file", "section", "capture"] = (
+                next(iter(kinds)) if len(kinds) == 1 else "capture"
+            )
+            claim_id = outcome.claim or planned.revises
+            repair = _render_retained_rebind(
+                surface,
+                claim_id,
+                citation=target_cit,
+                evidence=(
+                    None
+                    if planned.change is None or isinstance(planned.change.evidence, tuple)
+                    else planned.change.evidence
+                ),
+                added_capture=added[0].capture_digest,
+                matching=use_new_evidence,
+                retained_kind=retained_kind,
+            )
+            drifted = _observed_whole_snapshot_drifted(
+                instance, head=head, plan=plan, retained=retained
+            )
+            shown = ", ".join(
+                f"{cid} (drifted)" if cid in drifted else cid for cid in retained_short_ids
+            )
+            count = len(retained_short_ids)
+            noun = "citation" if count == 1 else "citations"
+            replace_what = "it" if count == 1 else "a retained citation"
+            message = (
+                f"{claim_id} kept {count} earlier {noun} ({shown}); same-value {planned.op} "
+                f"accumulates evidence. To replace {replace_what} instead of accumulating, run: "
+                f"{repair}"
+            )
+            warnings.append(
+                CitationsRetainedWarning(
+                    change=planned.index,
+                    claim=claim_id,
+                    retained_citations=retained_short_ids,
+                    message=message,
+                    repair=repair,
+                )
+            )
     return warnings, omitted
 
 
