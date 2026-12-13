@@ -53,9 +53,7 @@ from cruxible_core.coverage.contracts import (
 )
 from cruxible_core.coverage.indexes import (
     CoverageScanBudget,
-    EvidenceCitationIndexV1,
     EvidenceCitationIndexV2,
-    WorkingOccurrenceOverlayV1,
     WorkingOccurrenceOverlayV2,
     evidence_citation_index_digest,
     working_occurrence_overlay_digest,
@@ -181,7 +179,7 @@ def _accepted_evidence_inputs_v2(
 
 
 def accepted_evidence_sources(
-    index: EvidenceCitationIndexV1 | EvidenceCitationIndexV2,
+    index: EvidenceCitationIndexV2,
 ) -> tuple[LogicalSourceIdentity, ...]:
     """The logical sources accepted evidence names, in canonical order."""
 
@@ -401,7 +399,7 @@ def _publish_manifest_v2(
     *,
     instance_id: str,
     index: EvidenceCitationIndexV2,
-    overlay: WorkingOccurrenceOverlayV1 | WorkingOccurrenceOverlayV2,
+    overlay: WorkingOccurrenceOverlayV2,
     access_profile: CoverageAccessProfile,
     index_digest: str,
     overlay_digest: str,

@@ -97,12 +97,10 @@ def test_coverage_groups_two_captures_of_the_same_content_as_one_row(tmp_path: P
         ),
     )
     world.publish(world.claim(1, [first.capture_digest]), world.claim(2, [second.capture_digest]))
-    by_content, _ = coverage_rows(world.reader, bodies=fixture.store, at=AT, version=2)
+    by_content, _ = coverage_rows(world.reader, bodies=fixture.store, at=AT)
     (row,) = by_content.citations
     assert set(row.capture_digests) == {first.capture_digest, second.capture_digest}
     assert row.commitment_digest == source_read.bytes_digest
-    by_commitment, _ = coverage_rows(world.reader, bodies=fixture.store, at=AT, version=1)
-    assert len(by_commitment.citations) == 1
 
 
 # -- refusal matching keys a Capture by its content -----------------------------

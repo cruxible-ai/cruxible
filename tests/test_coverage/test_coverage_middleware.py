@@ -32,7 +32,6 @@ from cruxible_core.coverage.contracts import (
 from cruxible_core.coverage.middleware import (
     CoverageExactPathRuleV1,
     CoveragePathPrefixRuleV1,
-    CoverageWorkspaceConfigV1,
     CoverageWorkspaceConfigV2,
     FloorGenerationPairV1,
     FloorOutputV1,
@@ -99,7 +98,7 @@ class _Recorder:
         return self.calls[0]
 
 
-def _config(**overrides: object) -> CoverageWorkspaceConfigV1:
+def _config(**overrides: object) -> CoverageWorkspaceConfigV2:
     base: dict[str, object] = {
         "rules": (
             CoveragePathPrefixRuleV1(
@@ -110,7 +109,7 @@ def _config(**overrides: object) -> CoverageWorkspaceConfigV1:
         )
     }
     base.update(overrides)
-    return CoverageWorkspaceConfigV1(**base)  # type: ignore[arg-type]
+    return CoverageWorkspaceConfigV2(**base)  # type: ignore[arg-type]
 
 
 def _floor_config(**overrides: object) -> CoverageWorkspaceConfigV2:
@@ -171,7 +170,7 @@ def test_the_path_normalizer_is_non_lossy_and_keeps_the_extension() -> None:
 
 
 def test_an_exact_rule_beats_a_prefix_rule_and_the_longest_prefix_wins() -> None:
-    config = CoverageWorkspaceConfigV1(
+    config = CoverageWorkspaceConfigV2(
         rules=(
             CoveragePathPrefixRuleV1(path_prefix="corpus/", plane="external", identity_prefix="a."),
             CoveragePathPrefixRuleV1(
@@ -196,19 +195,19 @@ def test_an_identity_the_frozen_grammar_refuses_binds_nothing_rather_than_raisin
     )
     # Capital letters are outside the frozen external-identity grammar.
     assert config.identity_for("corpus/handbook.md") == "Corpus.handbook.md"
-    assert CoverageWorkspaceConfigV1(rules=(config,)).source_for("corpus/handbook.md") is None
+    assert CoverageWorkspaceConfigV2(rules=(config,)).source_for("corpus/handbook.md") is None
 
 
 def test_ambiguous_rules_are_refused_at_load_rather_than_resolved_by_file_order() -> None:
     with pytest.raises(ValueError, match="at most one exact coverage rule"):
-        CoverageWorkspaceConfigV1(
+        CoverageWorkspaceConfigV2(
             rules=(
                 CoverageExactPathRuleV1(path="a.md", plane="external", identity="one"),
                 CoverageExactPathRuleV1(path="a.md", plane="external", identity="two"),
             )
         )
     with pytest.raises(ValueError, match="at most one coverage rule"):
-        CoverageWorkspaceConfigV1(
+        CoverageWorkspaceConfigV2(
             rules=(
                 CoveragePathPrefixRuleV1(path_prefix="c/", plane="external", identity_prefix="a."),
                 CoveragePathPrefixRuleV1(path_prefix="c/", plane="external", identity_prefix="b."),
@@ -216,12 +215,9 @@ def test_ambiguous_rules_are_refused_at_load_rather_than_resolved_by_file_order(
         )
 
 
-@pytest.mark.parametrize("model", [CoverageWorkspaceConfigV1, CoverageWorkspaceConfigV2])
-def test_workspace_config_refuses_two_transport_bindings(
-    model: type[CoverageWorkspaceConfigV1] | type[CoverageWorkspaceConfigV2],
-) -> None:
+def test_workspace_config_refuses_two_transport_bindings() -> None:
     with pytest.raises(ValueError, match="both URL and socket"):
-        model(
+        CoverageWorkspaceConfigV2(
             server_url="https://playbill.example.test",
             server_socket=".b2-playbill.sock",
         )
@@ -481,33 +477,18 @@ def test_floor_hits_are_freshness_only_and_a_stale_floor_gets_one_batch_line(
     )
 
 
-@pytest.mark.parametrize(
-    "config",
-    [
-        CoverageWorkspaceConfigV1(
-            rules=(
-                CoveragePathPrefixRuleV1(
-                    path_prefix=".cruxible/floor/",
-                    plane="external",
-                    identity_prefix="floor.",
-                ),
-            )
-        ),
-        CoverageWorkspaceConfigV2(
-            rules=(
-                CoveragePathPrefixRuleV1(
-                    path_prefix=".cruxible/floor/",
-                    plane="external",
-                    identity_prefix="floor.",
-                ),
-            )
-        ),
-    ],
-)
 def test_floor_hits_never_become_evidence_without_a_floor_declaration(
     workspace: Path,
-    config: CoverageWorkspaceConfigV1 | CoverageWorkspaceConfigV2,
 ) -> None:
+    config = CoverageWorkspaceConfigV2(
+        rules=(
+            CoveragePathPrefixRuleV1(
+                path_prefix=".cruxible/floor/",
+                plane="external",
+                identity_prefix="floor.",
+            ),
+        )
+    )
     recorder = _Recorder()
     delivery = coverage_middleware(root=workspace, config=config, resolve=recorder).after_tool(
         HarnessToolEventV1(kind="read", paths=(".cruxible/floor/claim.json",))

@@ -51,7 +51,6 @@ from typing import Literal
 from cruxible_client.contracts.get_display import render_claim_line
 from cruxible_client.contracts.read_values import ClaimLine
 from cruxible_core.coverage.contracts import (
-    CoverageCardV1,
     CoverageCardV2,
     CoverageResultV3,
     CoverageSpanResultV3,
@@ -81,7 +80,7 @@ def _reasons(codes: tuple[str, ...]) -> str:
     return "" if not codes else "  [" + " ".join(codes) + "]"
 
 
-def render_card(card: CoverageCardV1 | CoverageCardV2) -> str:
+def render_card(card: CoverageCardV2) -> str:
     """Render one card as a single greppable line.
 
     A drift line carries the whole §11.6.2 binding -- accepted Claim addresses,
@@ -105,7 +104,7 @@ def render_card(card: CoverageCardV1 | CoverageCardV2) -> str:
         parts.append("claims " + " ".join(item.artifact_path for item in card.claim_addresses))
     if card.capture_digests:
         parts.append("captures " + " ".join(card.capture_digests))
-    if isinstance(card, CoverageCardV2) and card.citation_associations:
+    if card.citation_associations:
         parts.append(
             "citations "
             + " ".join(item.reference.citation_id for item in card.citation_associations)
@@ -181,9 +180,7 @@ def render_coverage_result(result: CoverageResultV3) -> tuple[str, ...]:
     return tuple(lines)
 
 
-def _card_where(
-    card: CoverageCardV1 | CoverageCardV2, paths: Mapping[LogicalSourceIdentity, str]
-) -> str:
+def _card_where(card: CoverageCardV2, paths: Mapping[LogicalSourceIdentity, str]) -> str:
     where = paths.get(card.observed_source) or source_label(card.observed_source)
     if card.line_overlay is not None:
         where += f":{card.line_overlay.start_line}-{card.line_overlay.end_line}"

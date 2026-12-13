@@ -183,8 +183,22 @@ CoveragePathRuleV1 = Annotated[
 ]
 
 
-class CoverageWorkspaceConfigV1(_StrictMiddlewareModel):
-    """`.cruxible/coverage.json`: which instance, which bindings, which budget.
+class FloorOutputV1(_StrictMiddlewareModel):
+    """A client-owned floor destination; the daemon never sees this path."""
+
+    tag: Literal["playbill-floor-output-v1"] = "playbill-floor-output-v1"
+    format: Literal[
+        "playbill-floor-export-v2",
+        "playbill-floor-export-v5",
+        "playbill-floor-export-v6",
+        "playbill-floor-export-v7",
+    ] = "playbill-floor-export-v2"
+    # Opt-in parts a refresh exports; "discovery" adds the discovery cards.
+    include: tuple[Literal["discovery"], ...] = ()
+
+
+class CoverageWorkspaceConfigV2(_StrictMiddlewareModel):
+    """`.cruxible/coverage.json`: which instance, which bindings, which budget, and optional floor.
 
     Rule precedence is deterministic and stated rather than emergent: an exact
     rule wins over every prefix rule, and among prefix rules the longest
@@ -192,7 +206,7 @@ class CoverageWorkspaceConfigV1(_StrictMiddlewareModel):
     one prefix, are refused at load rather than resolved by file order.
     """
 
-    tag: Literal["playbill-coverage-workspace-config-v1"] = "playbill-coverage-workspace-config-v1"
+    tag: Literal["playbill-coverage-workspace-config-v2"] = "playbill-coverage-workspace-config-v2"
     instance_id: str | None = None
     server_url: str | None = None
     server_socket: str | None = None
@@ -200,9 +214,10 @@ class CoverageWorkspaceConfigV1(_StrictMiddlewareModel):
     rules: tuple[CoveragePathRuleV1, ...] = ()
     scan_budget: CoverageScanBudget | None = None
     max_observed_paths: int = Field(default=64, ge=1)
+    floor_output: FloorOutputV1 | None = None
 
     @model_validator(mode="after")
-    def _rules_are_unambiguous(self) -> "CoverageWorkspaceConfigV1":
+    def _rules_are_unambiguous(self) -> "CoverageWorkspaceConfigV2":
         if self.server_url is not None and self.server_socket is not None:
             raise ValueError("coverage workspace cannot select both URL and socket transports")
         exact = [item.path for item in self.rules if isinstance(item, CoverageExactPathRuleV1)]
@@ -259,80 +274,7 @@ class CoverageWorkspaceConfigV1(_StrictMiddlewareModel):
         return WorkingPathBindingsV1(bindings=tuple(bound)), tuple(unbound)
 
 
-class FloorOutputV1(_StrictMiddlewareModel):
-    """A client-owned floor destination; the daemon never sees this path."""
-
-    tag: Literal["playbill-floor-output-v1"] = "playbill-floor-output-v1"
-    format: Literal[
-        "playbill-floor-export-v2",
-        "playbill-floor-export-v5",
-        "playbill-floor-export-v6",
-        "playbill-floor-export-v7",
-    ] = "playbill-floor-export-v2"
-    # Opt-in parts a refresh exports; "discovery" adds the discovery cards.
-    include: tuple[Literal["discovery"], ...] = ()
-
-
-class CoverageWorkspaceConfigV2(_StrictMiddlewareModel):
-    """Coverage config succession adding one optional client-owned floor."""
-
-    tag: Literal["playbill-coverage-workspace-config-v2"] = "playbill-coverage-workspace-config-v2"
-    instance_id: str | None = None
-    server_url: str | None = None
-    server_socket: str | None = None
-    root: str = "."
-    rules: tuple[CoveragePathRuleV1, ...] = ()
-    scan_budget: CoverageScanBudget | None = None
-    max_observed_paths: int = Field(default=64, ge=1)
-    floor_output: FloorOutputV1 | None = None
-
-    @model_validator(mode="after")
-    def _rules_are_unambiguous(self) -> "CoverageWorkspaceConfigV2":
-        if self.server_url is not None and self.server_socket is not None:
-            raise ValueError("coverage workspace cannot select both URL and socket transports")
-        exact = [item.path for item in self.rules if isinstance(item, CoverageExactPathRuleV1)]
-        if len(set(exact)) != len(exact):
-            raise ValueError("a working path may declare at most one exact coverage rule")
-        prefixes = [
-            item.path_prefix for item in self.rules if isinstance(item, CoveragePathPrefixRuleV1)
-        ]
-        if len(set(prefixes)) != len(prefixes):
-            raise ValueError("a path prefix may declare at most one coverage rule")
-        return self
-
-    def source_for(self, path: str) -> LogicalSourceIdentity | None:
-        for rule in self.rules:
-            if isinstance(rule, CoverageExactPathRuleV1) and rule.path == path:
-                return _logical_source(rule.plane, rule.identity)
-
-        best: LogicalSourceIdentity | None = None
-        best_length = -1
-        for rule in self.rules:
-            if not isinstance(rule, CoveragePathPrefixRuleV1):
-                continue
-            identity = rule.identity_for(path)
-            if identity is None or len(rule.path_prefix) <= best_length:
-                continue
-            source = _logical_source(rule.plane, identity)
-            if source is not None:
-                best, best_length = source, len(rule.path_prefix)
-        return best
-
-    def bindings_for(self, paths: Iterable[str]) -> tuple[WorkingPathBindingsV1, tuple[str, ...]]:
-        bound: list[WorkingPathBindingV1] = []
-        claimed: set[bytes] = set()
-        unbound: list[str] = []
-        for path in sorted(set(paths)):
-            source = self.source_for(path)
-            if source is None or source.sort_key in claimed:
-                unbound.append(path)
-                continue
-            claimed.add(source.sort_key)
-            bound.append(WorkingPathBindingV1(path=path, source=source))
-        return WorkingPathBindingsV1(bindings=tuple(bound)), tuple(unbound)
-
-
-CoverageWorkspaceConfig = CoverageWorkspaceConfigV1 | CoverageWorkspaceConfigV2
+CoverageWorkspaceConfig = CoverageWorkspaceConfigV2
 
 
 class FloorManifestFileV1(_StrictMiddlewareModel):
@@ -697,8 +639,6 @@ class CoverageMiddlewareV1:
     def _floor_freshness_line(self, event: HarnessToolEventV1) -> str | None:
         """Render at most one floor freshness line, independent of evidence coverage."""
 
-        if not isinstance(self._config, CoverageWorkspaceConfigV2):
-            return None
         floor_output = self._config.floor_output
         if floor_output is None or not self._event_touches_floor(event):
             return None
@@ -875,7 +815,6 @@ __all__ = [
     "CoverageMiddlewareV1",
     "CoveragePathPrefixRuleV1",
     "CoveragePathRuleV1",
-    "CoverageWorkspaceConfigV1",
     "CoverageWorkspaceConfigV2",
     "CoverageWorkspaceConfig",
     "FloorFreshnessManifestV2",

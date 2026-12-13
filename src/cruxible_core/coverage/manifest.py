@@ -73,9 +73,7 @@ from cruxible_core.coverage.contracts import (
     logical_sources_sorted,
 )
 from cruxible_core.coverage.indexes import (
-    EvidenceCitationIndexV1,
     EvidenceCitationIndexV2,
-    WorkingOccurrenceOverlayV1,
     WorkingOccurrenceOverlayV2,
     WorkingSourceCommitmentV1,
     evidence_citation_index_digest,
@@ -84,8 +82,7 @@ from cruxible_core.coverage.indexes import (
 from cruxible_core.indexes.projection import AcceptedCoordinate
 
 COVERAGE_DIRECTORY: Final = "coverage"
-COVERAGE_MANIFEST_FILE: Final = "coverage-manifest-v1.json"
-COVERAGE_MANIFEST_TAG: Final = "playbill-coverage-manifest-v1"
+_LEGACY_COVERAGE_MANIFEST_FILE: Final = "coverage-manifest-v1.json"
 COVERAGE_MANIFEST_FILE_V2: Final = "coverage-manifest-v2.json"
 COVERAGE_MANIFEST_TAG_V2: Final = "playbill-coverage-manifest-v2"
 
@@ -196,7 +193,7 @@ class CoverageWorkingSetScopeV1(_StrictManifestModel):
         return hash((type(self), *(self.__dict__[name] for name in type(self).model_fields)))
 
 
-class CoverageManifestBodyV1(_StrictManifestModel):
+class CoverageManifestBodyV2(_StrictManifestModel):
     """Exactly the fields the manifest digest commits to.
 
     No wall-clock value appears here. The epoch is a monotonic counter and the
@@ -206,8 +203,8 @@ class CoverageManifestBodyV1(_StrictManifestModel):
     than a new record.
     """
 
-    tag: Literal["playbill-coverage-manifest-v1"] = COVERAGE_MANIFEST_TAG
-    format_version: Literal[1] = 1
+    tag: Literal["playbill-coverage-manifest-v2"] = COVERAGE_MANIFEST_TAG_V2
+    format_version: Literal[2] = 2
     instance_id: str
     at: AcceptedCoordinate
     index_digest: str
@@ -254,7 +251,7 @@ class CoverageManifestBodyV1(_StrictManifestModel):
         return value
 
     @model_validator(mode="after")
-    def _manifest_shape(self) -> "CoverageManifestBodyV1":
+    def _manifest_shape(self) -> "CoverageManifestBodyV2":
         if (self.completeness == "partial") != bool(self.truncation_reason_codes):
             raise ValueError("manifest completeness must agree with its truncation reasons")
         if self.completeness == "complete" and not self.scope.complete:
@@ -313,27 +310,9 @@ class CoverageManifestBodyV1(_StrictManifestModel):
         return hash((type(self), *(self.__dict__[name] for name in type(self).model_fields)))
 
 
-class CoverageManifestFileV1(_StrictManifestModel):
+class CoverageManifestFileV2(_StrictManifestModel):
     """The on-disk record: one digest-committed body plus non-committed metadata."""
 
-    tag: Literal["playbill-coverage-manifest-file-v1"] = "playbill-coverage-manifest-file-v1"
-    body: CoverageManifestBodyV1
-    manifest_digest: str
-    written_at: str
-
-    @field_validator("manifest_digest")
-    @classmethod
-    def _manifest_digest(cls, value: str) -> str:
-        CoverageManifestDigest.from_tagged(value)
-        return value
-
-
-class CoverageManifestBodyV2(CoverageManifestBodyV1):
-    tag: Literal["playbill-coverage-manifest-v2"] = COVERAGE_MANIFEST_TAG_V2  # type: ignore[assignment]
-    format_version: Literal[2] = 2  # type: ignore[assignment]
-
-
-class CoverageManifestFileV2(_StrictManifestModel):
     tag: Literal["playbill-coverage-manifest-file-v2"] = "playbill-coverage-manifest-file-v2"
     body: CoverageManifestBodyV2
     manifest_digest: str
@@ -344,93 +323,6 @@ class CoverageManifestFileV2(_StrictManifestModel):
     def _manifest_digest(cls, value: str) -> str:
         CoverageManifestDigest.from_tagged(value)
         return value
-
-
-def coverage_manifest_digest(body: CoverageManifestBodyV1) -> CoverageManifestDigest:
-    return typed_digest(
-        CoverageManifestDigest,
-        COVERAGE_MANIFEST_TAG,
-        {key: value for key, value in body.model_dump(mode="json").items() if key != "tag"},
-    )
-
-
-def render_coverage_manifest(body: CoverageManifestBodyV1, *, written_at: str) -> bytes:
-    record = CoverageManifestFileV1(
-        body=body,
-        manifest_digest=coverage_manifest_digest(body).tagged,
-        written_at=written_at,
-    )
-    return canonical_bytes(record.model_dump(mode="json")) + b"\n"
-
-
-def _coverage_manifest_body_with_digests(
-    *,
-    instance_id: str,
-    index: EvidenceCitationIndexV1,
-    overlay: WorkingOccurrenceOverlayV1 | WorkingOccurrenceOverlayV2,
-    access_profile: CoverageAccessProfile,
-    index_digest: str,
-    overlay_digest: str,
-    epoch: int = 0,
-    watcher_health: CoverageWatcherHealthV1 = "absent",
-    scope: CoverageWorkingSetScopeV1 | None = None,
-) -> CoverageManifestBodyV1:
-    """Internal helper reusing caller-computed digests inside trusted service paths."""
-
-    reasons = set(overlay.truncation_reason_codes)
-    if index.truncated:
-        reasons.add("evidence_index_truncated")
-    declared = scope or CoverageWorkingSetScopeV1(
-        sources=overlay.scope,
-        complete=not reasons,
-        truncation_reason_codes=byte_sorted(tuple(reasons)),
-    )
-    if not declared.complete:
-        reasons.update(declared.truncation_reason_codes)
-    return CoverageManifestBodyV1(
-        instance_id=instance_id,
-        at=index.at,
-        index_digest=index_digest,
-        overlay_digest=overlay_digest,
-        scope=declared,
-        sources=overlay.sources,
-        access_profile=access_profile,
-        epoch=epoch,
-        watcher_health=watcher_health,
-        completeness="partial" if reasons else "complete",
-        truncation_reason_codes=byte_sorted(tuple(reasons)),
-    )
-
-
-def coverage_manifest_body(
-    *,
-    instance_id: str,
-    index: EvidenceCitationIndexV1,
-    overlay: WorkingOccurrenceOverlayV1 | WorkingOccurrenceOverlayV2,
-    access_profile: CoverageAccessProfile,
-    epoch: int = 0,
-    watcher_health: CoverageWatcherHealthV1 = "absent",
-    scope: CoverageWorkingSetScopeV1 | None = None,
-) -> CoverageManifestBodyV1:
-    """Summarize one already-built index and overlay as a publishable manifest.
-
-    The scope defaults to exactly the sources the overlay observed, and its
-    completeness inherits every truncation the index or the overlay recorded, so
-    a manifest can never declare a boundary broader than the work that was
-    actually done inside it.
-    """
-
-    return _coverage_manifest_body_with_digests(
-        instance_id=instance_id,
-        index=index,
-        overlay=overlay,
-        access_profile=access_profile,
-        index_digest=evidence_citation_index_digest(index),
-        overlay_digest=working_occurrence_overlay_digest(overlay),
-        epoch=epoch,
-        watcher_health=watcher_health,
-        scope=scope,
-    )
 
 
 def coverage_manifest_digest_v2(body: CoverageManifestBodyV2) -> CoverageManifestDigest:
@@ -454,7 +346,7 @@ def _coverage_manifest_body_v2_with_digests(
     *,
     instance_id: str,
     index: EvidenceCitationIndexV2,
-    overlay: WorkingOccurrenceOverlayV1 | WorkingOccurrenceOverlayV2,
+    overlay: WorkingOccurrenceOverlayV2,
     access_profile: CoverageAccessProfile,
     index_digest: str,
     overlay_digest: str,
@@ -493,12 +385,14 @@ def coverage_manifest_body_v2(
     *,
     instance_id: str,
     index: EvidenceCitationIndexV2,
-    overlay: WorkingOccurrenceOverlayV1 | WorkingOccurrenceOverlayV2,
+    overlay: WorkingOccurrenceOverlayV2,
     access_profile: CoverageAccessProfile,
     epoch: int = 0,
     watcher_health: CoverageWatcherHealthV1 = "absent",
     scope: CoverageWorkingSetScopeV1 | None = None,
 ) -> CoverageManifestBodyV2:
+    """Summarize one already-built index and overlay as a publishable manifest."""
+
     return _coverage_manifest_body_v2_with_digests(
         instance_id=instance_id,
         index=index,
@@ -512,63 +406,8 @@ def coverage_manifest_body_v2(
     )
 
 
-def advance_coverage_manifest(
-    previous: CoverageManifestBodyV1,
-    *,
-    index: EvidenceCitationIndexV1,
-    overlay: WorkingOccurrenceOverlayV1 | WorkingOccurrenceOverlayV2,
-    access_profile: CoverageAccessProfile | None = None,
-    watcher_health: CoverageWatcherHealthV1 | None = None,
-    scope: CoverageWorkingSetScopeV1 | None = None,
-) -> CoverageManifestBodyV1:
-    """Republish over a fresh observation, advancing the epoch by exactly one."""
-
-    return coverage_manifest_body(
-        instance_id=previous.instance_id,
-        index=index,
-        overlay=overlay,
-        access_profile=access_profile or previous.access_profile,
-        epoch=previous.epoch + 1,
-        watcher_health=watcher_health or previous.watcher_health,
-        scope=scope,
-    )
-
-
-def coverage_manifest_path(directory: Path) -> Path:
-    return directory / COVERAGE_MANIFEST_FILE
-
-
 def coverage_manifest_path_v2(directory: Path) -> Path:
     return directory / COVERAGE_MANIFEST_FILE_V2
-
-
-def write_coverage_manifest(
-    directory: Path,
-    body: CoverageManifestBodyV1,
-    *,
-    written_at: str = "",
-) -> Path:
-    """Publish one manifest atomically, refusing to move the epoch backwards.
-
-    A reader either sees the whole previous manifest or the whole new one; there
-    is no window in which it can see half of either, which is the entire reason
-    a coverage answer may cite an epoch at all.
-    """
-
-    existing = load_coverage_manifest_file(directory)
-    if existing is not None and body.epoch <= existing.body.epoch:
-        raise CoverageManifestError(
-            "a coverage manifest epoch is monotonic; publishing must advance it"
-        )
-    directory.mkdir(parents=True, exist_ok=True)
-    target = coverage_manifest_path(directory)
-    temporary = directory / f".coverage-manifest-{secrets.token_hex(12)}.tmp"
-    try:
-        temporary.write_bytes(render_coverage_manifest(body, written_at=written_at))
-        os.replace(temporary, target)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return target
 
 
 def write_coverage_manifest_v2(
@@ -579,7 +418,7 @@ def write_coverage_manifest_v2(
 ) -> Path:
     """Publish v2 atomically after discarding any superseded local v1 cache."""
 
-    coverage_manifest_path(directory).unlink(missing_ok=True)
+    (directory / _LEGACY_COVERAGE_MANIFEST_FILE).unlink(missing_ok=True)
     existing = load_coverage_manifest_file_v2(directory)
     if existing is not None and body.epoch <= existing.body.epoch:
         raise CoverageManifestError(
@@ -596,29 +435,10 @@ def write_coverage_manifest_v2(
     return target
 
 
-def load_coverage_manifest_file(directory: Path) -> CoverageManifestFileV1 | None:
-    """Load and re-verify the published manifest, deleting one that does not hold."""
-
-    target = coverage_manifest_path(directory)
-    try:
-        content = target.read_bytes()
-    except FileNotFoundError:
-        return None
-    try:
-        record = CoverageManifestFileV1.model_validate_json(content)
-    except ValidationError:
-        target.unlink(missing_ok=True)
-        return None
-    if record.manifest_digest != coverage_manifest_digest(record.body).tagged:
-        target.unlink(missing_ok=True)
-        return None
-    return record
-
-
 def load_coverage_manifest_file_v2(directory: Path) -> CoverageManifestFileV2 | None:
     """Read v2 only; a local v1 cache is discarded rather than migrated."""
 
-    coverage_manifest_path(directory).unlink(missing_ok=True)
+    (directory / _LEGACY_COVERAGE_MANIFEST_FILE).unlink(missing_ok=True)
     target = coverage_manifest_path_v2(directory)
     try:
         content = target.read_bytes()
@@ -638,35 +458,24 @@ def load_coverage_manifest_file_v2(directory: Path) -> CoverageManifestFileV2 | 
 def discard_coverage_manifest(directory: Path) -> None:
     """Delete the manifest; the only cost is provable freshness."""
 
-    coverage_manifest_path(directory).unlink(missing_ok=True)
+    (directory / _LEGACY_COVERAGE_MANIFEST_FILE).unlink(missing_ok=True)
     coverage_manifest_path_v2(directory).unlink(missing_ok=True)
 
 
 __all__ = [
     "COVERAGE_DIRECTORY",
-    "COVERAGE_MANIFEST_FILE",
     "COVERAGE_MANIFEST_FILE_V2",
-    "COVERAGE_MANIFEST_TAG",
     "COVERAGE_MANIFEST_TAG_V2",
-    "CoverageManifestBodyV1",
     "CoverageManifestBodyV2",
     "CoverageManifestDigest",
     "CoverageManifestError",
-    "CoverageManifestFileV1",
     "CoverageManifestFileV2",
     "CoverageWorkingSetScopeV1",
-    "advance_coverage_manifest",
-    "coverage_manifest_body",
     "coverage_manifest_body_v2",
-    "coverage_manifest_digest",
     "coverage_manifest_digest_v2",
-    "coverage_manifest_path",
     "coverage_manifest_path_v2",
     "discard_coverage_manifest",
-    "load_coverage_manifest_file",
     "load_coverage_manifest_file_v2",
-    "render_coverage_manifest",
     "render_coverage_manifest_v2",
-    "write_coverage_manifest",
     "write_coverage_manifest_v2",
 ]
