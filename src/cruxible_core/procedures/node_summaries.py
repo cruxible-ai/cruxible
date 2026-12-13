@@ -12,12 +12,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable, Mapping
-from typing import TYPE_CHECKING, cast, get_args
+from typing import TYPE_CHECKING
 
 from cruxible_client.contracts.claim_evidence import CompleteWhenResult, FindingKind
 from cruxible_client.contracts.procedures.node_summary import (
     NODE_SUMMARY_CAPTURE_DIGESTS_MAX,
-    NODE_SUMMARY_GUARD_OPERANDS_MAX,
     NODE_SUMMARY_INT_MAX,
     NODE_SUMMARY_TEXT_MAX,
     CallRunSummary,
@@ -25,10 +24,6 @@ from cruxible_client.contracts.procedures.node_summary import (
     ClaimsRunSummary,
     ExtractCompleteWhen,
     ExtractRunSummary,
-    GuardOperand,
-    GuardOperator,
-    GuardRunSummary,
-    HaltRunSummary,
     NodeRunSummary,
     ReobservationRefusalReason,
 )
@@ -48,9 +43,6 @@ if TYPE_CHECKING:
 #: The finding a held Claim the source no longer contains is surfaced as.
 _SURFACED: FindingKind = "claim_not_in_source"
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
-_OPERATORS = frozenset(
-    member for part in get_args(GuardOperator) for member in (get_args(part) or (part,))
-)
 
 
 def record_summary(
@@ -150,64 +142,6 @@ def call_summary(capture_fields: Iterable[str], output: object) -> CallRunSummar
     )
 
 
-def halt_summary(reason: str | None) -> HaltRunSummary:
-    if reason is None:
-        return HaltRunSummary()
-    text, cut = _text(reason)
-    return HaltRunSummary(reason=text, reason_truncated=cut)
-
-
-def _operand(value: object) -> tuple[int | bool | None, bool]:
-    """A numeric or bool operand within the bound, and whether one was left out past it."""
-
-    if isinstance(value, bool):
-        return value, False
-    if isinstance(value, int):
-        return _bounded(value)
-    return None, False
-
-
-def _comparisons(trace: object) -> Iterable[GuardOperand]:
-    """Every comparison in a guard's operand trace with a numeric or bool operand."""
-
-    if not isinstance(trace, Mapping):
-        return
-    if "not" in trace:
-        yield from _comparisons(trace["not"])
-        return
-    for combinator in ("all", "any"):
-        if combinator in trace:
-            for child in trace[combinator] if isinstance(trace[combinator], list) else ():
-                yield from _comparisons(child)
-            return
-    operator = trace.get("operator")
-    if not isinstance(operator, str) or operator not in _OPERATORS:
-        return
-    if "present" in trace:
-        (left, left_out), (right, right_out) = _operand(trace["present"]), (None, False)
-    else:
-        (left, left_out), (right, right_out) = (
-            _operand(trace.get("left")),
-            _operand(trace.get("right")),
-        )
-    if left is not None or right is not None or left_out or right_out:
-        yield GuardOperand(
-            operator=cast(GuardOperator, operator),
-            left=left,
-            right=right,
-            out_of_range=left_out or right_out,
-        )
-
-
-def guard_summary(verdict: bool, trace: object) -> GuardRunSummary:
-    found = list(_comparisons(trace))
-    return GuardRunSummary(
-        branch="then" if verdict else "else",
-        operands=tuple(found[:NODE_SUMMARY_GUARD_OPERANDS_MAX]),
-        operands_truncated=_count(len(found) - NODE_SUMMARY_GUARD_OPERANDS_MAX),
-    )
-
-
 _RECEIPT_DELIVERIES: dict[str, ClaimsDelivery] = {
     "playbill-terminal-egress-receipt-v3": "proposed",
     "playbill-terminal-egress-unchanged-receipt-v1": "unchanged",
@@ -294,8 +228,6 @@ __all__ = [
     "claims_summary",
     "complete_when_summary",
     "extract_summary",
-    "guard_summary",
-    "halt_summary",
     "record_summary",
     "row_count",
 ]

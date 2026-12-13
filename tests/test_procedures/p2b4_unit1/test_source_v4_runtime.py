@@ -83,9 +83,10 @@ from cruxible_core.exhaust.producer_receipts import (
     journal_producer_receipt_resolver,
 )
 from cruxible_core.procedures.egress import (
-    CaptureTerminalEgressSink,
+    ProcedureProducerReceiptV1,
+    TerminalEgressChildReceiptV1,
     TerminalEgressReceiptV2,
-    compute_effective_rung,
+    procedure_producer_receipt_digest,
 )
 from cruxible_core.procedures.execution import (
     PreparedProcedureRun,
@@ -927,29 +928,22 @@ def test_two_run_ids_under_one_semantic_key_keep_independent_source_results(
     assert second_replay.output == second.output
 
 
-@pytest.mark.parametrize("budget_refusal", [False, True])
-def test_live_v5_capture_terminal_uses_the_v2_topological_receipt_chain(
+def test_live_v5_source_capture_and_historical_terminal_receipt_chain(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    budget_refusal: bool,
 ) -> None:
+    from cruxible_client.contracts.captures import (
+        CaptureRunCoordinate,
+        build_procedure_capture_v2,
+    )
+    from cruxible_client.contracts.temporal import format_datetime
+    from cruxible_core.exhaust.records import ProcedureJournalRecordDraftV1
+
     accepted, prepared, fixture, policy, contract = _source_fixture(
         tmp_path,
-        include_terminal=True,
-        capture_budget=10 if budget_refusal else None,
+        include_terminal=False,
     )
     contract_digest = capture_contract_digest(contract).tagged
-    rung = compute_effective_rung(
-        procedure_terminal_capability=accepted.procedure.definition.terminal_capability,
-        requested_terminal_rung=0,
-        selector_privacies={},
-        taint_labels=(),
-        procedure_definition_digest=prepared.admission.definition_digest,
-        line_spec_digest=prepared.admission.line_spec_digest or "",
-        sensitivity_policy_digest=prepared.admission.sensitivity_policy_digest or "",
-        mandate_coordinate_digest=prepared.admission.mandate_coordinate_digest or "",
-        calibration_coordinate_digest=prepared.admission.calibration_coordinate_digest or "",
-    )
     result = ProcedureExecutor(
         journal=fixture.journal,
         bodies=fixture.bodies,
@@ -962,24 +956,107 @@ def test_live_v5_capture_terminal_uses_the_v2_topological_receipt_chain(
         ),
         capture_contracts={contract_digest: contract},
         acquisition_rules=_acquisition_rules(policy),
-        effective_rung=rung,
-        egress_sink=CaptureTerminalEgressSink(
-            store=fixture.bodies,
-            contracts={contract_digest: contract},
-            producer=accepted.procedure.identity,
-            producer_binding_digest=accepted.artifact_digest,
-        ),
     ).execute(prepared, accepted)
+    assert result.status == "succeeded"
+    # Append one frozen historical emit_capture terminal_egress record to verify
+    # journal_producer_receipt_resolver keeps verifying both live and historical arms.
+    item_manifest_digest = digest("historical-terminal-manifest", "unit1")
+    producer_receipt = ProcedureProducerReceiptV1(
+        admission_binding_digest=prepared.admission.admission_binding_digest,
+        run_id=prepared.admission.run_id,
+        accepted_coordinate=prepared.admission.accepted_coordinate,
+        procedure_identity=accepted.procedure.identity,
+        procedure_artifact_digest=accepted.artifact_digest,
+        terminal_node_id="emit",
+        item_manifest_digests=(item_manifest_digest,),
+        capture_contract_digest=contract_digest,
+    )
+    producer_receipt_digest = procedure_producer_receipt_digest(producer_receipt)
+    built = build_procedure_capture_v2(
+        store=fixture.bodies,
+        contract=contract,
+        source_body=canonical_bytes({"answer": 42}),
+        run_coordinate=CaptureRunCoordinate(
+            run_kind="procedure",
+            run_id=prepared.admission.run_id,
+            bound_generation=prepared.admission.accepted_coordinate.generation_root,
+            executable_identity=accepted.procedure.identity,
+            executable_digest=accepted.artifact_digest,
+        ),
+        producer_receipt_digest=producer_receipt_digest,
+        producer=accepted.procedure.identity,
+        producer_binding_digest=accepted.artifact_digest,
+        observed_at=prepared.admission.occurrence_evaluation_time,
+    )
+    terminal_receipt = TerminalEgressReceiptV2(
+        kind="emit_capture",
+        run_id=prepared.admission.run_id,
+        node_id="emit",
+        disposition="emitted",
+        bound_artifact_digest=contract_digest,
+        children=(
+            TerminalEgressChildReceiptV1(
+                child_index=0,
+                item_key="result",
+                egress_digest=built.capture_digest,
+            ),
+        ),
+        producer_receipt_digest=producer_receipt_digest,
+    )
+    for event_kind, event_payload in (
+        (
+            "terminal_egress",
+            {
+                "node_id": "emit",
+                "kind": "emit_capture",
+                "verdict": "delivered",
+                "children": [
+                    {
+                        "child_index": 0,
+                        "item_key": "result",
+                        "manifest_digest": item_manifest_digest,
+                    }
+                ],
+                "receipt": terminal_receipt.model_dump(mode="json"),
+            },
+        ),
+        (
+            "produced_capture",
+            {
+                "tag": "playbill-procedure-produced-capture-v1",
+                "node_id": "emit",
+                "capture_digest": built.capture_digest,
+                "capture_contract_digest": contract_digest,
+                "producer_receipt_digest": producer_receipt_digest,
+                "observed_at": format_datetime(prepared.admission.occurrence_evaluation_time),
+            },
+        ),
+    ):
+        stored_payload = fixture.bodies.store(
+            journal_payload_bytes(event_payload), journal_payload=True
+        )
+        fixture.journal.append(
+            ProcedureJournalRecordDraftV1(
+                stream=prepared.admission.journal_stream,
+                partition_id=prepared.admission.journal_partition_id,
+                event_kind=event_kind,  # type: ignore[arg-type]
+                accepted_coordinate=prepared.admission.accepted_coordinate,
+                definition_digest=prepared.admission.definition_digest,
+                actor_context=prepared.admission.actor_context,
+                recorded_at=prepared.admission.occurrence_evaluation_time,
+                payload_digest=stored_payload.digest,
+                run_id=prepared.admission.run_id,
+                procedure_artifact_digest=accepted.artifact_digest,
+                admission_binding_digest=prepared.admission.admission_binding_digest,
+            ),
+            fencing_token="writer",
+            expected_head=fixture.journal.read_head(
+                prepared.admission.journal_stream, prepared.admission.journal_partition_id
+            ),
+        )
 
     records, payloads = _payloads(prepared, fixture)
     kinds = [item.record.event_kind for item in records]
-    if budget_refusal:
-        assert result.status != "succeeded"
-        assert "terminal_egress" not in kinds
-        assert kinds.count("produced_capture") == 1  # Source succeeded; emission did not.
-        assert "max_capture_bytes" in str(payloads[-1])
-        return
-    assert result.status == "succeeded"
     assert kinds.count("produced_capture") == 2
     terminal = payloads[kinds.index("terminal_egress")]
     assert isinstance(terminal, dict)
@@ -1196,7 +1273,7 @@ def test_live_v5_capture_terminal_uses_the_v2_topological_receipt_chain(
         )
         with pytest.raises(CaptureFormatError, match=completed_digest):
             damaged_resolver.producer_receipt(completed_digest, run_id=run_id)
-    assert result.receipt.chain_head_digest == records[-1].record_digest
+    assert result.receipt.chain_head_digest == records[-3].record_digest
 
 
 def test_a_warm_production_proof_rests_on_its_split_source_request_body(

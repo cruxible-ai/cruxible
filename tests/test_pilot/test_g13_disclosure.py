@@ -935,40 +935,6 @@ def test_r5_a_trigger_fed_run_without_versioned_consumption_fails_closed(
     _assert_legacy_withheld(instance, state.run_id)
 
 
-def test_r5_a_parent_run_with_children_without_versioned_consumption_fails_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from cruxible_core.governance.actor_context import GovernedActorContext
-    from cruxible_core.service.procedures.procedure_runs import (
-        ProcedureRunRequest,
-        service_run_playbill_procedure,
-    )
-    from tests.core_support._support import initialize_local
-    from tests.test_procedures import test_nested_source_runs as nested
-
-    instance, owner = initialize_local(tmp_path)
-    child, parent = nested.blueprints()
-    nested.accept_blueprint(instance, owner, child)
-    nested.accept_blueprint(instance, owner, parent)
-    state = service_run_playbill_procedure(
-        instance,
-        name="parent",
-        request=ProcedureRunRequest(input={}, parameters={"positive": True}),
-        actor_context=GovernedActorContext(
-            actor_id="owner",
-            actor_type="human_user",
-            org_id=instance.descriptor.instance_id,
-            operation_id="test-nested",
-            timestamp=datetime(2026, 8, 21, 12, 3, tzinfo=UTC),
-        ),
-    )
-    assert state.status == "succeeded" and state.run_id is not None
-    # Proven empty (a pure parent and its children): nothing withheld.
-    assert procedure_run_status(instance, state.run_id, viewer=None, access=READER).withheld is None
-    _legacy_shaped(monkeypatch)
-    _assert_legacy_withheld(instance, state.run_id)
-
-
 def test_r6_an_uncited_restricted_prefix_is_never_read_for_a_read_only_reader(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

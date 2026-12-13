@@ -69,10 +69,12 @@ NOW = datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc)
 
 
 def test_direct_lane_requires_line_authority_for_effectful_terminals() -> None:
-    effectful = {"emit_capture", "post_inbox", "claims"}
+    effectful = {"post_inbox", "claims"}
+    assert DIRECT_NODE_KINDS == {"read", "extract", "project", "call"}
     assert DIRECT_NODE_KINDS.isdisjoint(effectful)
-    # Every terminal, the inbox included, runs under a Line's authority.
+    # Every active terminal, the inbox included, runs under a Line's authority.
     assert LINE_NODE_KINDS == effectful
+    assert "emit_capture" not in DIRECT_NODE_KINDS and "emit_capture" not in LINE_NODE_KINDS
 
 
 def test_a_post_inbox_procedure_runs_on_a_line() -> None:

@@ -46,7 +46,6 @@ from cruxible_client.contracts.procedures.models import (
     InboxEgressNode,
     LayoutExtractNode,
     ProcedureDefinition,
-    RepeatNode,
 )
 from cruxible_client.contracts.semantic import SemanticAddress
 from cruxible_client.contracts.shapes import (
@@ -161,21 +160,9 @@ class ProcedureArtifact(_StrictProcedureArtifactModel):
 ProcedureRunnable = Literal["direct", "line", "unsupported"]
 
 #: Node kinds the direct run lane executes.
-DIRECT_NODE_KINDS = frozenset(
-    {
-        "read",
-        "extract",
-        "project",
-        "guard",
-        "repeat",
-        "halt",
-        "call",
-        "select",
-        "invoke",
-    }
-)
+DIRECT_NODE_KINDS = frozenset({"read", "extract", "project", "call"})
 #: Node kinds only a Line runs: they egress under the Line's authority.
-LINE_NODE_KINDS = frozenset({"claims", "emit_capture", "post_inbox"})
+LINE_NODE_KINDS = frozenset({"claims", "post_inbox"})
 
 
 class ProcedureNodeSupport(_StrictProcedureArtifactModel):
@@ -198,14 +185,6 @@ def procedure_runnability(
         elif node.kind not in DIRECT_NODE_KINDS:
             rows.append(
                 ProcedureNodeSupport(node_id=node.node_id, kind=node.kind, runs_on="nowhere")
-            )
-        if isinstance(node, RepeatNode):
-            rows.extend(
-                ProcedureNodeSupport(
-                    node_id=f"{node.node_id}.{body.node_id}", kind=body.operation, runs_on="line"
-                )
-                for body in node.body
-                if body.operation != "transform"
             )
     if any(row.runs_on == "nowhere" for row in rows):
         return "unsupported", tuple(rows)

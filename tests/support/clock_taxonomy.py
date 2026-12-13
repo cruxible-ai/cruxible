@@ -596,7 +596,6 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     ("ReviewOperationalStoreManifestV1", "initialized_generation"): "SETTLEMENT ORDER",
     ("RuntimeCredentialMetadata", "created_at"): "ASSERTION TIME",
     ("RuntimeCredentialMetadata", "revoked_at"): "ASSERTION TIME",
-    ("ServedNestedProcedureRunner", "evaluation_time"): "EVALUATION INSTANT",
     # The instant the daemon stamped the terminal lifecycle state; nothing is
     # evaluated against it, it records when the operator's act landed.
     ("Decommission", "decommissioned_at"): "ASSERTION TIME",

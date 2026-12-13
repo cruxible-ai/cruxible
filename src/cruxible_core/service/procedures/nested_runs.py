@@ -1,73 +1,43 @@
-"""Nested runs reuse the served admission, provider, evidence and terminal doors."""
+"""Historical nested run delegation recovery (live InvokeNode execution is retired)."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
-from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactPin
+from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.errors import ExecutionError
-from cruxible_client.contracts.procedure_mandates import ProcedureMandateAny
-from cruxible_client.contracts.procedures.acquisition_rules import (
-    LineAcquisitionRule,
-    child_acquisition,
-)
 from cruxible_client.contracts.procedures.artifacts import (
-    DIRECT_NODE_KINDS,
     AcceptedProcedure,
     parse_procedure,
 )
 from cruxible_client.contracts.procedures.models import (
-    TERMINAL_REQUIRED_RUNGS,
     InvokeNode,
     ProcedureBudget,
-    ProcedureHardCaps,
-    caps_budget,
 )
-from cruxible_client.contracts.provider_execution import ProviderSecretResolutionPlan
-from cruxible_client.contracts.provider_operations import LineBinding
-from cruxible_core.claims.enum_resolution import accepted_enum_resolver
-from cruxible_core.documents.workspace_file import WorkspaceFileReader
 from cruxible_core.errors import RequestRefusedError
-from cruxible_core.exhaust.line_inbox import LineInboxStore
 from cruxible_core.exhaust.payloads import UnavailablePayload, read_payload
-from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProjectionCoordinate
 from cruxible_core.indexes.typed_state import OWNER_BY_IDENTITY_KIND
-from cruxible_core.procedures.egress import CaptureTerminalEgressSink
 from cruxible_core.procedures.execution import (
-    ProcedureBoundaryRefused,
-    ProcedureClockProtocol,
     ProcedureRunAdmission,
-    ProcedureRunResultV1,
     procedure_node_pin_sets,
 )
-from cruxible_core.procedures.inbox_delivery import InboxTerminalEgressSink
 from cruxible_core.procedures.nested import (
     ParentInvocationContext,
     ProcedureDelegation,
     constrained_budget,
-    constrained_caps,
 )
-from cruxible_core.procedures.proposal_delivery import ProposalTerminalEgressSink
 from cruxible_core.procedures.reference_binding import (
     recorded_slot_bindings,
     replay_procedure_references,
     resolved_pin,
 )
 from cruxible_core.runtime.instance import PlaybillInstance
-from cruxible_core.service.procedures.capture_observations import InstanceCaptureObservations
-from cruxible_core.storage.material_reservations import (
-    ProcedureMaterialReservationStore,
-    ReservedCaptureStore,
-)
 
 
 def retained_delegation(
     instance: PlaybillInstance, admission: ProcedureRunAdmission
 ) -> ProcedureDelegation | UnavailablePayload:
-    """Rebuild delegation from the recorded parent call, never a caller's ancestry claim."""
+    """Rebuild delegation from a retained historical parent call."""
     from cruxible_core.procedures.execution import read_admission_payload
     from cruxible_core.service.procedures.procedure_runs import (
         ProcedureRunRecoveryRequired,
@@ -195,278 +165,3 @@ def retained_delegation(
         if isinstance(retained, UnavailablePayload):
             return retained
     return delegation
-
-
-if TYPE_CHECKING:
-    from cruxible_core.service.procedures.procedure_runs import ProviderRuntimeOperatorProtocol
-
-
-@dataclass
-class ServedNestedProcedureRunner:
-    instance: PlaybillInstance
-    coordinate: AcceptedProjectionCoordinate
-    head_at_admission: AcceptedProjectionCoordinate
-    evaluation_time: datetime
-    provider_runtime_operator: ProviderRuntimeOperatorProtocol | None
-    workspace_file_reader: WorkspaceFileReader | None
-    clock: ProcedureClockProtocol
-    mandates: Mapping[str, ProcedureMandateAny] = field(default_factory=dict)
-    #: The root run's bindings (its Line's, or a direct run's ephemeral spec),
-    #: keyed by slot or ``<invoke node path>.<slot>``; a child binds through it.
-    bindings: Mapping[str, LineBinding] = field(default_factory=dict)
-    #: The root run's acquisition rules (its Line's, or a direct run's request),
-    #: keyed by capture output or ``<invoke node path>.<alias>.<field>``; a
-    #: child runs its own capture outputs under the rules keyed by its path.
-    acquisition: Mapping[str, LineAcquisitionRule] = field(default_factory=dict)
-    #: Pre-admitted secret plans for descendant slots, keyed by dotted binding
-    #: path from the root run, so child runs execute with the exact epochs the
-    #: root admission committed.
-    secret_plans: Mapping[str, ProviderSecretResolutionPlan] = field(default_factory=dict)
-    #: The invoke node path of the Procedure this runner runs children for.
-    prefix: str = ""
-
-    def _child_prefix(self, node: InvokeNode) -> str:
-        return self.prefix + node.node_id + "."
-
-    def _child_secret_plans(self, prefix: str) -> dict[str, ProviderSecretResolutionPlan]:
-        return {
-            path[len(prefix) :]: plan
-            for path, plan in self.secret_plans.items()
-            if path.startswith(prefix)
-        }
-
-    def _accepted(self, pin: ArtifactPin, *, prefix: str) -> AcceptedProcedure:
-        from cruxible_core.providers.operation_index import child_bindings
-        from cruxible_core.service.procedures.procedure_runs import _accepted_procedure
-
-        accepted = _accepted_procedure(
-            self.instance,
-            name=pin.target.name,
-            coordinate=self.coordinate,
-            bind_references=True,
-            bindings=child_bindings(self.bindings, prefix),
-        )
-        if accepted.artifact_digest != pin.artifact_digest:
-            raise ProcedureBoundaryRefused(
-                "pin_binding_mismatch",
-                "An exact child Procedure is not accepted at the parent coordinate.",
-            )
-        return accepted
-
-    def preflight(self, accepted: AcceptedProcedure, admission: ProcedureRunAdmission) -> None:
-        from cruxible_core.service.procedures.procedure_runs import (
-            ProcedureRunStateV2,
-            _plan_direct_external_run,
-        )
-
-        parent_binding = admission.parent_binding
-        ancestors = (
-            () if parent_binding is None else tuple(pin.target for pin in parent_binding.ancestors)
-        )
-
-        def visit(
-            parent: AcceptedProcedure,
-            budget: ProcedureBudget,
-            caps: ProcedureHardCaps,
-            lineage: tuple[ArtifactIdentity, ...],
-            prefix: str,
-        ) -> None:
-            graph = parent.procedure.definition
-            for node in graph.nodes:
-                if not isinstance(node, InvokeNode):
-                    continue
-                if node.procedure.target in lineage:
-                    raise ProcedureBoundaryRefused(
-                        "pin_binding_mismatch", "Recursive Procedure invocation is unsupported."
-                    )
-                child_prefix = prefix + node.node_id + "."
-                child = self._accepted(resolved_pin(parent, node.procedure), prefix=child_prefix)
-                definition = child.procedure.definition
-                supported = set(DIRECT_NODE_KINDS)
-                if admission.invocation_origin == "line":
-                    # A Line's child runs under the root Line's authority; its
-                    # inbox posts land in that Line's inbox.
-                    supported |= {"emit_capture", "post_inbox", "claims"}
-                if any(step.kind not in supported for step in definition.nodes):
-                    raise ProcedureBoundaryRefused(
-                        "pin_binding_mismatch",
-                        "The child requires a terminal or node unavailable in the parent lane.",
-                    )
-                required_rung = max(
-                    (TERMINAL_REQUIRED_RUNGS.get(step.kind, 0) for step in definition.nodes),
-                    default=0,
-                )
-                if required_rung > graph.terminal_capability:
-                    raise ProcedureBoundaryRefused(
-                        "pin_binding_mismatch", "The child exceeds the parent terminal capability."
-                    )
-                child_caps = constrained_caps(definition.hard_caps, caps)
-                child_budget = constrained_budget(
-                    caps_budget(definition.hard_caps), budget, child_caps
-                )
-                plan = _plan_direct_external_run(
-                    self.instance,
-                    child,
-                    coordinate=self.coordinate,
-                    head_at_admission=self.head_at_admission,
-                    evaluation_time=self.evaluation_time,
-                    provider_runtime_operator=self.provider_runtime_operator,
-                    budget=child_budget,
-                    acquisition=child_acquisition(self.acquisition, child_prefix),
-                    pre_admitted_secret_plans=self._child_secret_plans(child_prefix),
-                )
-                if isinstance(plan, ProcedureRunStateV2):
-                    raise ProcedureBoundaryRefused(
-                        "pin_binding_mismatch",
-                        "Child external admission was refused.",
-                        details=plan.model_dump(mode="json"),
-                    )
-                visit(
-                    child,
-                    child_budget,
-                    child_caps,
-                    (*lineage, child.procedure.identity),
-                    child_prefix,
-                )
-
-        visit(
-            accepted,
-            admission.budget,
-            admission.hard_caps,
-            (*ancestors, accepted.procedure.identity),
-            self.prefix,
-        )
-
-    def run(
-        self, context: ParentInvocationContext, value: object, parameters: object
-    ) -> ProcedureRunResultV1:
-        from cruxible_core.service.procedures.procedure_runs import (
-            PROCEDURE_RUN_FENCING_TOKEN,
-            ProcedureRunStateV2,
-            _activate_writer,
-            _CurrentProcedureAuthority,
-            _journal_for_write,
-            _LineTerminalEgressSink,
-            _prepare_direct_external_run,
-            accepted_contract_resolver,
-            accepted_key_rules,
-        )
-        from cruxible_core.service.procedures.procedures import (
-            PlaybillProcedureStateTapReader,
-            service_execute_direct_procedure,
-        )
-
-        parent = context.admission
-        if not isinstance(parameters, dict):  # an invoke node's parameters are a record
-            raise ExecutionError("an invoked child's parameters are a record")
-        child_parameters: Mapping[str, object] = parameters
-        if parent.accepted_coordinate != AcceptedCoordinate.from_internal(self.coordinate):
-            raise ProcedureBoundaryRefused(
-                "pin_binding_mismatch", "Nested runner names another accepted state."
-            )
-        child_prefix = self._child_prefix(context.node)
-        accepted = self._accepted(
-            resolved_pin(context.accepted, context.node.procedure), prefix=child_prefix
-        )
-        caps = constrained_caps(accepted.procedure.definition.hard_caps, parent.hard_caps)
-        budget = constrained_budget(
-            caps_budget(accepted.procedure.definition.hard_caps), context.remaining, caps
-        )
-        planned = _prepare_direct_external_run(
-            self.instance,
-            accepted,
-            coordinate=self.coordinate,
-            head_at_admission=self.head_at_admission,
-            evaluation_time=self.evaluation_time,
-            invocation_input=value,
-            parameters=child_parameters,
-            actor_context=parent.actor_context,
-            state_reader=PlaybillProcedureStateTapReader(
-                instance=self.instance, evaluation_time=self.evaluation_time
-            ),
-            journal_stream=parent.journal_stream,
-            lane=parent.lane,
-            provider_runtime_operator=self.provider_runtime_operator,
-            effective_budget=budget,
-            effective_caps=caps,
-            acquisition=child_acquisition(self.acquisition, child_prefix),
-            pre_admitted_secret_plans=self._child_secret_plans(child_prefix),
-        )
-        if isinstance(planned, ProcedureRunStateV2):
-            raise ProcedureBoundaryRefused(
-                "pin_binding_mismatch",
-                "Child admission was refused.",
-                details=planned.model_dump(mode="json"),
-            )
-        base, rules, contracts = planned
-        prepared = context.bind(base)
-        context.verify(prepared.admission, accepted)
-        sink = None
-        capture_store = None
-        if parent.invocation_origin == "line":
-            capture_store = ReservedCaptureStore(
-                bodies=self.instance.body_store(),
-                reservations=ProcedureMaterialReservationStore(
-                    self.instance.body_store().reservation_root
-                ),
-                admission=prepared.admission,
-                event_kind="terminal_egress",
-            )
-            sink = _LineTerminalEgressSink(
-                capture=CaptureTerminalEgressSink(
-                    store=capture_store,
-                    contracts=contracts,
-                    producer=accepted.procedure.identity,
-                    producer_binding_digest=accepted.artifact_digest,
-                ),
-                proposal=ProposalTerminalEgressSink(
-                    instance=self.instance,
-                    accepted_mandates=self.mandates,
-                    delegation=ProcedureDelegation(context, accepted),
-                ),
-                # A child posts under the Line its root run ran as.
-                inbox=None
-                if (line := parent.line_identity) is None
-                else InboxTerminalEgressSink(store=LineInboxStore(self.instance), line=line),
-            )
-        journal, root = _journal_for_write(self.instance)
-        _activate_writer(
-            journal, prepared.admission.journal_stream, prepared.admission.journal_partition_id
-        )
-        operator = self.provider_runtime_operator
-        result = service_execute_direct_procedure(
-            prepared,
-            accepted,
-            journal=journal,
-            bodies=self.instance.body_store(),
-            run_index_path=root / "procedure-run-index.sqlite",
-            fencing_token=PROCEDURE_RUN_FENCING_TOKEN,
-            activation_authority=_CurrentProcedureAuthority(self.instance),
-            provider_runtime_invoker_factory=(
-                None
-                if operator is None
-                else lambda: operator.invoker_for(
-                    self.instance,
-                    accepted_oid=self.coordinate.git_oid,
-                    pins=accepted.procedure.pins,
-                )
-            ),
-            acquisition_rules=rules,
-            capture_contracts=contracts,
-            workspace_file_reader=self.workspace_file_reader,
-            effective_rung=context.child_rung(accepted),
-            egress_sink=sink,
-            enum_resolver=accepted_enum_resolver(self.instance, self.coordinate),
-            contract_resolver=accepted_contract_resolver(self.instance, self.coordinate),
-            key_rules=accepted_key_rules(self.instance, self.coordinate),
-            capture_observations=InstanceCaptureObservations(self.instance),
-            clock=self.clock,
-            nested_runner=replace(self, prefix=child_prefix),
-            parent_context=context,
-            state_reader=PlaybillProcedureStateTapReader(
-                instance=self.instance, evaluation_time=self.evaluation_time
-            ),
-        )
-        if result.status == "succeeded" and capture_store is not None:
-            capture_store.release()
-        return result

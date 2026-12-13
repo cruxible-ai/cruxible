@@ -662,12 +662,12 @@ def _run(  # type: ignore[no-untyped-def]
 
 
 def test_source_is_served_on_the_direct_lane_and_terminals_only_on_a_line() -> None:
-    """A Source reads; it runs on its own. Every terminal waits for a Line."""
+    """A Source reads; it runs on its own. Every active terminal waits for a Line."""
 
     assert "call" in DIRECT_NODE_KINDS
     # Terminals and post_inbox stay dark on the direct lane.
     assert DIRECT_NODE_KINDS.isdisjoint({"emit_capture", "post_inbox", "claims"})
-    assert {"emit_capture", "claims"} <= LINE_NODE_KINDS
+    assert {"post_inbox", "claims"} == LINE_NODE_KINDS
 
 
 def test_the_sdk_authors_a_source_node(tmp_path: Path) -> None:

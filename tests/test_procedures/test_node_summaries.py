@@ -16,7 +16,6 @@ from cruxible_client.contracts.claim_evidence import (
 from cruxible_client.contracts.procedures.node_summary import (
     NODE_RUN_SUMMARY_ADAPTER,
     NODE_SUMMARY_CAPTURE_DIGESTS_MAX,
-    NODE_SUMMARY_GUARD_OPERANDS_MAX,
     NODE_SUMMARY_INT_MAX,
     NODE_SUMMARY_MAX_BYTES,
     NODE_SUMMARY_TEXT_MAX,
@@ -47,8 +46,6 @@ from cruxible_core.procedures.node_summaries import (
     claims_delivery,
     claims_summary,
     extract_summary,
-    guard_summary,
-    halt_summary,
     record_summary,
     row_count,
 )
@@ -141,31 +138,6 @@ def test_claims_delivery_reads_the_receipt_kind() -> None:
     assert claims_delivery(object()) == "delivered"
 
 
-def test_guard_summary_keeps_numeric_and_bool_operands_only() -> None:
-    trace = {
-        "all": [
-            {"left": 3, "operator": "gt", "right": 1},
-            {"left": "secret", "operator": "eq", "right": "value"},
-            {"left": "kev", "operator": "in", "right": ["kev", "epss"]},
-            {"not": {"operator": "present", "ref": "$steps.x", "present": True}},
-            {"any": [{"left": True, "operator": "eq", "right": "yes"}]},
-        ]
-    }
-    summary = guard_summary(False, trace)
-    assert summary.branch == "else"
-    assert summary.operands == (
-        GuardOperand(operator="gt", left=3, right=1),
-        GuardOperand(operator="present", left=True),
-        GuardOperand(operator="eq", left=True),
-    )
-    assert "secret" not in summary.model_dump_json() and "kev" not in summary.model_dump_json()
-    wide = guard_summary(
-        True, {"any": [{"left": n, "operator": "eq", "right": n} for n in range(11)]}
-    )
-    assert len(wide.operands) == NODE_SUMMARY_GUARD_OPERANDS_MAX
-    assert wide.operands_truncated == 11 - NODE_SUMMARY_GUARD_OPERANDS_MAX
-
-
 def test_counts_of_records_rows_and_captures() -> None:
     assert row_count([1, 2]) == 2
     assert row_count({"records": [1], "rows": [1], "count": 1}) == 1
@@ -204,14 +176,6 @@ def _worst_cases() -> list[Any]:
         extract_summary(extract),  # type: ignore[arg-type]
         ReadRunSummary(rows=big),
         call_summary(many, many),
-        guard_summary(
-            False,
-            {"any": [{"left": -HUGE, "operator": "not_in", "right": HUGE} for _ in range(20)]},
-        ),
-        guard_summary(
-            True,
-            {"all": [{"left": -big, "operator": "ge", "right": big} for _ in range(20)]},
-        ),
         claims_summary(
             [],
             SimpleNamespace(counts=dict.fromkeys(kinds, HUGE), same=HUGE),  # type: ignore[arg-type]
@@ -220,7 +184,6 @@ def _worst_cases() -> list[Any]:
             reobservations_refused=dict.fromkeys(get_args(ReobservationRefusalReason), HUGE),
         ),
         EgressRunSummary(kind="post_inbox", emitted=big, unposted=big),
-        halt_summary(WIDE_TEXT),
         RepeatRunSummary(attempts=big),
     ]
 
@@ -233,15 +196,11 @@ def test_every_summary_kind_is_bounded_and_round_trips(summary: Any) -> None:
 
 
 def test_oversized_source_values_are_left_out_and_marked() -> None:
-    extract, *_, guard, _, _, _, halt, _ = _worst_cases()
+    extract, *_ = _worst_cases()
     check = extract.complete_when
     assert check.count_at == WIDE_TEXT[:NODE_SUMMARY_TEXT_MAX] and check.count_at_truncated
     assert check.expected is None and check.observed is None and check.out_of_range
     assert extract.invalid_records == NODE_SUMMARY_INT_MAX
-    (first, *_) = guard.operands
-    assert first == GuardOperand(operator="not_in", out_of_range=True)
-    assert guard.operands_truncated == 20 - NODE_SUMMARY_GUARD_OPERANDS_MAX
-    assert halt.reason_truncated and len(halt.reason) == NODE_SUMMARY_TEXT_MAX
 
 
 def test_the_contract_refuses_unbounded_scalars() -> None:

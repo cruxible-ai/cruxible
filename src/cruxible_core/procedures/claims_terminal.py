@@ -34,9 +34,7 @@ from cruxible_client.contracts.procedures.extract import (
 from cruxible_client.contracts.procedures.layout_extract import LayoutExtractNode
 from cruxible_client.contracts.procedures.models import (
     CallNode,
-    InvokeNode,
     ReadNode,
-    RepeatNode,
 )
 from cruxible_client.contracts.shapes import (
     FieldInvalid,
@@ -298,7 +296,7 @@ def expand_claims(
         producer = nodes.get(alias)
         if isinstance(producer, LayoutExtractNode):
             found: tuple[tuple[Any, ...], tuple[str, ...], bool] = ((producer,), (), False)
-        elif producer is None or isinstance(producer, ReadNode | InvokeNode | RepeatNode):
+        elif producer is None or isinstance(producer, ReadNode):
             # Accepted-state reads and opaque computations cannot be receipted
             # as extraction. A derivation must bind its exact Claim inputs.
             found = ((), (), True)
