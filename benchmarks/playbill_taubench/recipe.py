@@ -165,9 +165,7 @@ def run_cli(*args: str) -> str:
 
 
 def run_cli_json(*args: str) -> Any:
-    # Authoring emits its structured result without an output selector.
-    extra = () if args[:1] == ("authoring",) else ("--json",)
-    return json.loads(run_cli(*args, *extra))
+    return json.loads(run_cli(*args, "--json"))
 
 
 # -- step 1: stand up a served instance -------------------------------------
@@ -221,23 +219,15 @@ def approve_and_activate(proposal_id: str, *, key_dir: Path) -> dict[str, Any]:
 # -- step 2: seed the world -------------------------------------------------
 
 
-def _work_item_kind_input() -> str:
-    """The authoring input declaring work items keyed by their slug (one-key, unique)."""
+def seed(bundle_dir: Path = BUNDLE_DIR, *, name: str, key_dir: Path) -> dict[str, Any]:
+    """Build the benchmark world through the unified ``cruxible write`` writer.
+
+    The pure seed planner remains useful for pinning the bundle bytes. Every
+    definition and Claim lands through ``cruxible write --no-accept`` so
+    approval and activation stay separate governed acts the harness performs.
+    """
 
     from cruxible_client.authoring.examples import subject_kind_example
-
-    return subject_kind_example().model_dump_json(exclude_none=True)
-
-
-def seed(bundle_dir: Path = BUNDLE_DIR, *, name: str, key_dir: Path) -> dict[str, Any]:
-    """Build the benchmark world through the surviving sanctioned writers.
-
-    The pure seed planner remains useful for pinning the bundle bytes, but the
-    retired seed-apply and direct-Claim adapters no longer orchestrate writes.
-    This recipe therefore drives Subjects, Claims, QueryDefinitions, and
-    Procedures through AuthoringIntent. ClaimTypes retain their sanctioned
-    direct proposal surface.
-    """
 
     planning = plan_seed_directory(bundle_dir, proposal_name=name)
     applied: list[dict[str, Any]] = []
@@ -253,46 +243,26 @@ def seed(bundle_dir: Path = BUNDLE_DIR, *, name: str, key_dir: Path) -> dict[str
             }
         )
 
-    def proposal_id(answer: Mapping[str, Any]) -> str:
+    def write_proposal_id(answer: Mapping[str, Any]) -> str:
         proposal = answer.get("proposal")
-        if isinstance(proposal, Mapping):
-            nested = proposal.get("proposal")
-            if isinstance(nested, Mapping):
-                proposal = nested
-            admission = proposal.get("admission")
-            if isinstance(admission, Mapping) and isinstance(admission.get("proposal_id"), str):
-                return str(admission["proposal_id"])
-        raise RuntimeError(f"proposal response omitted its identity: {answer}")
+        if isinstance(proposal, Mapping) and isinstance(proposal.get("proposal_id"), str):
+            return str(proposal["proposal_id"])
+        raise RuntimeError(f"write response omitted its proposal identity: {answer}")
 
-    def authoring_proposal_id(
-        *,
-        kind: Literal["subject", "query_definition"],
-        payload: Mapping[str, Any],
+    input_dir = key_dir / "seed-authoring-inputs"
+    input_dir.mkdir(parents=True, exist_ok=True)
+
+    def write_definitions(
         stem: str,
+        *,
+        because: str,
+        definitions: Sequence[Mapping[str, Any]],
     ) -> str:
-        authoring_dir = key_dir / "seed-authoring-inputs"
-        authoring_dir.mkdir(parents=True, exist_ok=True)
-        authoring_path = authoring_dir / f"{kind}-{stem}.json"
-        # A Subject is created by its kind and key; core assigns the id, which
-        # for the bundle's slug-keyed work items is the bundle's own subject_id.
-        document: dict[str, Any] = (
-            {
-                "kind": "subject",
-                "subject_kind": payload["subject_kind"],
-                "key": payload["subject_id"],
-                "rationale": f"Seed work item {payload['subject_id']}.",
-            }
-            if kind == "subject"
-            # A Query names the ClaimTypes it reads; the authoring compiler
-            # resolves them against the accepted base.
-            else {"kind": kind, "query_definition": dict(payload)}
-        )
-        authoring_path.write_text(json.dumps(document, sort_keys=True) + "\n", encoding="utf-8")
-        submitted = run_cli_json("authoring", "submit", "--no-accept", str(authoring_path))
-        proposal = submitted["status"].get("proposal_id")
-        if not isinstance(proposal, str):
-            raise RuntimeError(f"authoring {kind} did not submit: {submitted}")
-        return proposal
+        write_path = input_dir / f"{stem}.json"
+        document = {"because": because, "definitions": list(definitions)}
+        write_path.write_text(json.dumps(document, sort_keys=True) + "\n", encoding="utf-8")
+        submitted = run_cli_json("write", str(write_path), "--no-accept")
+        return write_proposal_id(submitted)
 
     from cruxible_client.contracts.captures import (
         COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT,
@@ -311,8 +281,6 @@ def seed(bundle_dir: Path = BUNDLE_DIR, *, name: str, key_dir: Path) -> dict[str
     identities = {
         capture_contract_digest(item).tagged: item.identity.qualified for item in contracts
     }
-    input_dir = key_dir / "seed-authoring-inputs"
-    input_dir.mkdir(parents=True, exist_ok=True)
     for path in sorted((bundle_dir / "claim-types").glob("*.json")):
         value = json.loads(path.read_text())
         for field in ("artifact_format", "identity", "lifecycle", "subject_scope", "slot_policy"):
@@ -337,38 +305,45 @@ def seed(bundle_dir: Path = BUNDLE_DIR, *, name: str, key_dir: Path) -> dict[str
                 rule["capture_contract_families"] = ["workspace_file"]
             rule["capture_contracts"] = shaped
         authoring_input = ClaimTypeInputRecord.model_validate(value)
-        input_path = input_dir / f"claim-type-{path.stem}.json"
-        input_path.write_text(authoring_input.model_dump_json())
-        answer = run_cli_json(
-            "claim-type",
-            "propose",
-            "--input",
-            str(input_path),
-            "--name",
-            f"{name}-{path.stem}",
-            "--no-accept",
+        claim_type_doc = authoring_input.model_dump(mode="json")
+        claim_type_doc["identity"] = {"kind": "ClaimType", "name": authoring_input.predicate}
+        pid = write_definitions(
+            f"claim-type-{path.stem}",
+            because=f"Seed claim type {path.stem} ({name}).",
+            definitions=[{"kind": "claim_type", "claim_type": claim_type_doc}],
         )
-        record(f"claim_type:{path.stem}", "playbill_propose_claim_type_input", proposal_id(answer))
+        record(f"claim_type:{path.stem}", "cruxible.write", pid)
 
     # Every new Subject is of a declared kind: work items are named by their slug.
-    kinds_path = key_dir / "seed-authoring-inputs" / "subject-kind-project.work_item.json"
-    kinds_path.parent.mkdir(parents=True, exist_ok=True)
-    kinds_path.write_text(_work_item_kind_input() + "\n", encoding="utf-8")
-    declared = run_cli_json("authoring", "submit", "--no-accept", str(kinds_path))
+    kind_example = subject_kind_example()
     record(
         "subject_kind:project.work_item",
-        "playbill_authoring_submit",
-        str(declared["status"]["proposal_id"]),
+        "cruxible.write",
+        write_definitions(
+            "subject-kind-project.work_item",
+            because=kind_example.rationale,
+            definitions=[
+                member.model_dump(mode="json", exclude_none=True) for member in kind_example.members
+            ],
+        ),
     )
 
     for path in sorted((bundle_dir / "subjects").glob("*.json")):
+        payload = json.loads(path.read_text(encoding="utf-8"))
         record(
             f"subject:project.work_item/{path.stem}",
-            "playbill_authoring_submit",
-            authoring_proposal_id(
-                kind="subject",
-                payload=json.loads(path.read_text(encoding="utf-8")),
-                stem=path.stem,
+            "cruxible.write",
+            write_definitions(
+                f"subject-{path.stem}",
+                because=f"Seed work item {payload['subject_id']}.",
+                definitions=[
+                    {
+                        "kind": "subject",
+                        "subject_kind": payload["subject_kind"],
+                        "key": payload["subject_id"],
+                        "rationale": f"Seed work item {payload['subject_id']}.",
+                    }
+                ],
             ),
         )
 
@@ -389,9 +364,9 @@ def seed(bundle_dir: Path = BUNDLE_DIR, *, name: str, key_dir: Path) -> dict[str
             "Working notes nobody governs.",
         ),
     }
-    # Bind reads a file through the workspace's file catalog, the one mapping
+    # File evidence reads through the workspace's file catalog, the one mapping
     # from a file to its source name. The bundle keeps its bodies catalog-free
-    # (they are the arms' corpus), so binding runs in a scratch workspace that
+    # (they are the arms' corpus), so writes run in a scratch workspace that
     # catalogs each working source as evidence-only.
     catalog_root = Path(tempfile.mkdtemp(prefix="taubench-seed-"))
     shutil.copytree(bundle_dir / SEED_BODY_DIRECTORY, catalog_root, dirs_exist_ok=True)
@@ -412,28 +387,44 @@ def seed(bundle_dir: Path = BUNDLE_DIR, *, name: str, key_dir: Path) -> dict[str
             source_id, file_path, anchor = working_sources[path.stem]
             if source["source_id"] != source_id:
                 raise RuntimeError(f"seed source mapping disagrees for {path}")
-            prepared = run_cli_json(
-                "authoring",
-                "bind",
-                "--file",
-                str(catalog_root / file_path.relative_to(bundle_dir / SEED_BODY_DIRECTORY)),
+            rel_file = file_path.relative_to(bundle_dir / SEED_BODY_DIRECTORY).as_posix()
+            claim_write = {
+                "because": payload["rationale"],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": payload["subject"],
+                        "field": payload["predicate"],
+                        "value": payload["object"]["value"],
+                        "role": payload["role"],
+                        "evidence": {
+                            "kind": "file",
+                            "file": rel_file,
+                            "anchor": anchor,
+                        },
+                    }
+                ],
+            }
+            claim_path = input_dir / f"claim-{path.stem}.json"
+            claim_path.write_text(json.dumps(claim_write, sort_keys=True) + "\n", encoding="utf-8")
+            submitted = run_cli_json(
+                "write",
+                str(claim_path),
                 "--workspace-root",
                 str(catalog_root),
-                "--anchor",
-                anchor,
-                "--payload-file",
-                str(path),
+                "--no-accept",
             )
-            intent_id = prepared["certificate"]["intent_id"]
-            submitted = run_cli_json(
-                "authoring", "submit", "--no-accept", "--intent-id", str(intent_id)
-            )
+            pid = write_proposal_id(submitted)
         else:
-            submitted = run_cli_json("authoring", "submit", "--no-accept", str(path))
+            pid = write_definitions(
+                f"claim-{path.stem}",
+                because=payload.get("rationale") or f"Seed claim {path.stem}.",
+                definitions=[payload],
+            )
         record(
             f"claim_input:{payload['subject']}#{payload['predicate']}",
-            "playbill_authoring_submit",
-            str(submitted["status"]["proposal_id"]),
+            "cruxible.write",
+            pid,
         )
 
     shutil.rmtree(catalog_root, ignore_errors=True)
@@ -441,20 +432,28 @@ def seed(bundle_dir: Path = BUNDLE_DIR, *, name: str, key_dir: Path) -> dict[str
     for path in sorted((bundle_dir / "query-definitions").glob("*.json")):
         record(
             f"query_definition:{path.stem}",
-            "playbill_authoring_submit",
-            authoring_proposal_id(
-                kind="query_definition",
-                payload=json.loads(path.read_text(encoding="utf-8")),
-                stem=path.stem,
+            "cruxible.write",
+            write_definitions(
+                f"query-definition-{path.stem}",
+                because=f"Seed query definition {path.stem}.",
+                definitions=[
+                    {
+                        "kind": "query_definition",
+                        "query_definition": json.loads(path.read_text(encoding="utf-8")),
+                    }
+                ],
             ),
         )
 
     for path in sorted((bundle_dir / "procedures").glob("*.json")):
-        submitted = run_cli_json("authoring", "submit", "--no-accept", str(path))
         record(
             f"procedure:{path.stem}",
-            "playbill_authoring_submit",
-            str(submitted["status"]["proposal_id"]),
+            "cruxible.write",
+            write_definitions(
+                f"procedure-{path.stem}",
+                because=f"Seed procedure {path.stem}.",
+                definitions=[json.loads(path.read_text(encoding="utf-8"))],
+            ),
         )
 
     return {"plan_digest": planning.plan_digest, "groups": applied}

@@ -2200,7 +2200,9 @@ class Cruxible:
 
         if isinstance(at, _Unset):
             return None if self._coordinate is None else _api_coordinate(self.coordinate)
-        if at is None or isinstance(at, str):
+        if at is None or at == "head":
+            return None
+        if isinstance(at, str):
             return at
         return api.AcceptedCoordinate.model_validate(at.model_dump(mode="json"))
 

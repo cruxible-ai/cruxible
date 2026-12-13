@@ -113,18 +113,7 @@ def test_the_seed_bundle_uses_only_surviving_governed_writers(
         "query_definition:project.work_items",
         "procedure:project.work_item.digest",
     ]
-    assert [item["operation"] for item in groups] == [
-        "playbill_propose_claim_type_input",
-        "playbill_authoring_submit",
-        "playbill_authoring_submit",
-        "playbill_authoring_submit",
-        "playbill_authoring_submit",
-        "playbill_authoring_submit",
-        "playbill_authoring_submit",
-        "playbill_authoring_submit",
-        "playbill_authoring_submit",
-        "playbill_authoring_submit",
-    ]
+    assert [item["operation"] for item in groups] == ["cruxible.write"] * 10
     # Each group settled its own generation, in the order the plan named them.
     coordinates = [item["accepted_coordinate"]["generation_root"] for item in groups]
     assert len(set(coordinates)) == len(coordinates)

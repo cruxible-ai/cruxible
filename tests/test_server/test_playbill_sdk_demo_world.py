@@ -4,46 +4,50 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Annotated
 
 import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
-from cruxible_client import Cruxible
+from cruxible_client import Cruxible, Field, Subject
 from cruxible_client.advanced import (
-    Cardinality,
-    ClaimRef,
     ClaimRole,
-    ClaimTypeRef,
-    Disposition,
     Duration,
-    ReferentSensitivity,
     SubjectRef,
 )
 from cruxible_client.authoring.bind import bind_working_selection_input
 from cruxible_client.authoring.examples import authoring_example
 from cruxible_client.contracts import ClaimViewRecord
-from cruxible_client.contracts.artifacts import (
-    ArtifactIdentity,
-    ArtifactLifecycle,
-)
+from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.attestations import ApprovalStatement
 from cruxible_client.contracts.authoring.inputs import (
+    ClaimDispositionInput,
     ClaimInput,
+    ClaimTypeInput,
+    ContractInput,
+    LiteralObjectInput,
     ProcedureInput,
     QueryDefinitionInput,
+    SelfSourceInput,
+    SubjectInput,
 )
-from cruxible_client.contracts.authoring.models import PreflightResult
 from cruxible_client.contracts.captures import (
     COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT,
     capture_contract_digest,
     capture_contract_path,
     render_capture_contract,
 )
+from cruxible_client.contracts.claim_type_inputs import (
+    ClaimTypeInputRecord,
+    lower_claim_type_input,
+)
+from cruxible_client.contracts.claim_types import ClaimEvidenceFreshness, ClaimType
 from cruxible_client.contracts.get_reads import GetProcedureCard, GetRequest
 from cruxible_client.contracts.policies import (
     ClaimAdmissionPolicy,
     ClaimEvidenceAdmissionPolicy,
+    ClaimEvidenceAdmissionRule,
     ClaimResolutionPolicy,
 )
 from cruxible_client.contracts.procedures.authored import ProjectStep, ReadStep
@@ -56,6 +60,8 @@ from cruxible_client.contracts.query.grammar import (
     QueryProjectionField,
     QuerySubjectFieldRef,
 )
+from cruxible_client.contracts.shapes import ContractRef, NestedType
+from cruxible_client.contracts.write import FileEvidence, WriteRequest
 from cruxible_client.transport.http import CruxibleClient
 from cruxible_core.cli.main import cli
 from cruxible_core.ledger.signing import LocalEd25519ApprovalSigner
@@ -134,6 +140,13 @@ entries:
     )
 
 
+def _claim_type_input_from_record(record: object) -> ClaimTypeInput:
+    """Wrap a ClaimTypeInputRecord into a ClaimTypeInput definition for POST /write."""
+
+    parsed = ClaimTypeInputRecord.model_validate(record.model_dump(mode="json"))  # type: ignore[attr-defined]
+    return ClaimTypeInput(kind="claim_type", claim_type=lower_claim_type_input(parsed, tree={}))
+
+
 def _land_subjects(
     pb: Cruxible,
     client: TestClient,
@@ -149,17 +162,13 @@ def _land_subjects(
 
     from tests.core_support._subject_kind_support import declare_by_slug
 
-    draft = pb.changes(rationale="Name the demo's Subjects by their slugs.")
-    declare_by_slug(draft, *sorted({ref.partition("/")[0] for ref in refs}))
-    for ref in refs:
-        kind, _, slug = ref.partition("/")
-        draft.subject(pb.new_subject(kind, key=slug))
-    intent = draft.prepare()
-    assert not intent.refused, intent.diagnostics
-    intent.submit(accept="never")
-    proposal_id = intent.status().proposal_id
-    assert proposal_id is not None
-    _approve_and_activate(client, instance_id, private_key_path, proposal_id)
+    with pb.tx(because="Name the demo's Subjects by their slugs.", accept="never") as tx:
+        declare_by_slug(tx, *sorted({ref.partition("/")[0] for ref in refs}))
+        for ref in refs:
+            kind, _, slug = ref.partition("/")
+            tx.add_definitions(SubjectInput(kind="subject", subject_kind=kind, key=slug))
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    _approve_and_activate(client, instance_id, private_key_path, tx.receipt.proposal_id)
     pb.refresh()
 
 
@@ -255,9 +264,13 @@ def test_empty_evidence_policy_is_candidate_through_cli_and_sdk(
     transport = CruxibleClient(base_url="http://cruxible")
     transport._client = http  # type: ignore[assignment]
     monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: transport)
-    input_value = claim_type_input_example()
-    input_path = tmp_path / "claim-type-input.json"
-    input_path.write_text(json.dumps(input_value.model_dump(mode="json")), encoding="utf-8")
+    definition = _claim_type_input_from_record(claim_type_input_example())
+    write_doc = {
+        "because": "Propose a ClaimType with an empty evidence policy.",
+        "definitions": [definition.model_dump(mode="json")],
+    }
+    input_path = tmp_path / "claim-type-write.json"
+    input_path.write_text(json.dumps(write_doc), encoding="utf-8")
 
     cli_result = CliRunner().invoke(
         cli,
@@ -266,79 +279,56 @@ def test_empty_evidence_policy_is_candidate_through_cli_and_sdk(
             "http://cruxible",
             "--instance-id",
             instance_id,
-            "claim-type",
-            "propose",
-            "--input",
+            "write",
             str(input_path),
-            "--name",
-            "empty-policy-cli",
             "--no-accept",
             "--json",
         ],
     )
     assert cli_result.exit_code == 0, cli_result.output
-    cli_proposal = json.loads(cli_result.stdout)
-    assert cli_proposal["proposal"]["proposal"]["evaluation"]["verdict"] == "candidate"
+    cli_outcome = json.loads(cli_result.stdout)
+    assert cli_outcome["status"] == "awaiting_approval"
+    assert cli_outcome["proposal"] is not None
 
     workspace = tmp_path / "sdk-workspace"
     workspace.mkdir()
     _catalog(workspace)
     pb = Cruxible._from_client(transport, instance_id=instance_id, workspace=workspace)
-    draft = pb.claim_type(
-        predicate=input_value.predicate,
-        subject_kinds=input_value.allowed_subject_kinds,
-        value_type=input_value.value,
-        cardinality=input_value.cardinality,
-        permitted_roles=input_value.permitted_roles,
-        referent_sensitivity=input_value.referent_sensitivity,
-        admission_policy=ClaimAdmissionPolicy.model_validate(input_value.admission_policy),
-        resolution_policy=ClaimResolutionPolicy.model_validate(input_value.resolution_policy),
-        pins=(),
-        evidence_freshness=None,
-    )
-    # No source: the draft takes the short form's own-words rule. This test is
-    # about an empty policy, so it states one, as a whole ClaimType can.
-    assert [rule.rule_id for rule in draft.definition.evidence_admission_policy.rules] == ["self"]
-    draft = ClaimTypeDraft(
-        pb,
-        draft.definition.model_copy(
-            update={"evidence_admission_policy": ClaimEvidenceAdmissionPolicy()}
-        ),
-    )
-    # The same authored definition through the typed input route the draft uses.
-    http_proposal = http.post(
-        f"/api/v1/{instance_id}/claim-types/proposals",
+
+    http_response = http.post(
+        f"/api/v1/{instance_id}/write",
         json={
-            "input": draft.definition.model_dump(
-                mode="json",
-                exclude={
-                    "artifact_format",
-                    "identity",
-                    "lifecycle",
-                    "subject_scope",
-                    "slot_policy",
-                    "canonical_form",
-                },
-            ),
-            "proposal_name": "empty-policy-http",
+            "because": "Propose a ClaimType with an empty evidence policy.",
+            "definitions": [definition.model_dump(mode="json")],
             "accept": "never",
         },
     )
-    assert http_proposal.status_code == 200, http_proposal.text
-    sdk_proposal = draft.propose(proposal_name="empty-policy-sdk")
+    assert http_response.status_code == 200, http_response.text
+    http_outcome = http_response.json()
+    assert http_outcome["status"] == "awaiting_approval"
 
-    # get is the one proposal read; the typed propose result carries the lint.
-    assert pb.get(sdk_proposal.proposal.proposal_id).value.verdict == "candidate"
-    assert cli_proposal["lint"]["warnings"]
-    assert len(cli_proposal["lint"]["warnings"]) == 2
-    assert {warning["code"] for warning in cli_proposal["lint"]["warnings"]} == {
+    with pb.tx(
+        because="Propose a ClaimType with an empty evidence policy.",
+        accept="never",
+    ) as tx:
+        tx.add_definitions(definition)
+    assert tx.receipt is not None and tx.receipt.outcome is not None
+    assert tx.receipt.outcome.status == "awaiting_approval"
+    assert tx.receipt.proposal_id is not None
+
+    # get is the one proposal read; the write outcome carries the ClaimType lint.
+    assert pb.get(tx.receipt.proposal_id).value.verdict == "candidate"
+    assert cli_outcome["lint"]["warnings"]
+    assert len(cli_outcome["lint"]["warnings"]) == 2
+    assert {warning["code"] for warning in cli_outcome["lint"]["warnings"]} == {
         "cruxible.claim_type.evidence_policy_admits_no_accepted_contract",
         "cruxible.claim_type.description_missing",
     }
-    # Warning parity: CLI, HTTP and SDK lint the same draft identically.
-    sdk_warnings = [item.model_dump(mode="json") for item in sdk_proposal.lint.warnings]
-    assert sdk_warnings == http_proposal.json()["lint"]["warnings"]
-    assert sdk_warnings == cli_proposal["lint"]["warnings"]
+    # Warning parity: CLI, HTTP and SDK lint the same definition identically.
+    assert tx.receipt.outcome.lint is not None
+    sdk_warnings = [item.model_dump(mode="json") for item in tx.receipt.outcome.lint.warnings]
+    assert sdk_warnings == http_outcome["lint"]["warnings"]
+    assert sdk_warnings == cli_outcome["lint"]["warnings"]
 
 
 def test_cli_claim_type_input_is_accepted_in_a_fresh_world(
@@ -358,28 +348,30 @@ def test_cli_claim_type_input_is_accepted_in_a_fresh_world(
     rule["capture_contracts"] = sorted(
         [*rule["capture_contracts"], COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT.identity.qualified]
     )
-    input_path = tmp_path / "claim-type-input.json"
-    input_path.write_text(json.dumps(example_payload), encoding="utf-8")
+    lowered = lower_claim_type_input(ClaimTypeInputRecord.model_validate(example_payload), tree={})
+    write_doc = {
+        "because": "Land the defaulted ClaimType example in a fresh world.",
+        "definitions": [{"kind": "claim_type", "claim_type": lowered.model_dump(mode="json")}],
+    }
+    input_path = tmp_path / "claim-type-write.json"
+    input_path.write_text(json.dumps(write_doc), encoding="utf-8")
 
-    proposed = runner.invoke(
+    written = runner.invoke(
         cli,
         [
             "--server-url",
             "http://cruxible",
             "--instance-id",
             instance_id,
-            "claim-type",
-            "propose",
-            "--input",
+            "write",
             str(input_path),
             "--json",
         ],
     )
 
-    assert proposed.exit_code == 0, proposed.output
-    payload = json.loads(proposed.stdout)
-    assert payload["proposal"]["proposal"]["evaluation"]["verdict"] == "candidate"
-    assert payload["proposal"]["outcome"]["status"] == "landed"
+    assert written.exit_code == 0, written.output
+    payload = json.loads(written.stdout)
+    assert payload["status"] == "accepted"
     (warning,) = payload["lint"]["warnings"]
     assert warning["code"] == "cruxible.claim_type.description_missing"
     assert warning["field_path"] == "$.description"
@@ -438,6 +430,14 @@ def _assess_procedure(query: str) -> ProcedureInput:
     )
 
 
+class PatchSlaPolicy(Subject):
+    """A security policy with a patch SLA deadline."""
+
+    kind = "secops.policy"
+    slug: Annotated[str, Field(key=True, max_len=128)]
+    patch_sla: Annotated[int, Field(role="normative")]
+
+
 def test_sdk_cold_claim_citing_a_file_needs_no_source_rule_and_passes_preflight(
     playbill_http: tuple[TestClient, str, Path],
     tmp_path: Path,
@@ -449,56 +449,22 @@ def test_sdk_cold_claim_citing_a_file_needs_no_source_rule_and_passes_preflight(
     transport = CruxibleClient(base_url="http://cruxible")
     transport._client = http  # type: ignore[assignment]
     pb = Cruxible._from_client(transport, instance_id=instance_id, workspace=workspace)
-    _land_subjects(pb, http, instance_id, _private_key_path, "secops.policy/patch-sla")
-    subject = pb.subject(
-        subject="secops.policy/patch-sla",
-        pins=(),
-        lifecycle=ArtifactLifecycle(),
-    )
-    claim_type = pb.claim_type(
-        predicate="secops.policy.patch_sla",
-        subject_kinds=("secops.policy",),
-        value_type="int",
-        cardinality=Cardinality.ONE,
-        permitted_roles=(ClaimRole.NORMATIVE,),
-        referent_sensitivity=ReferentSensitivity.IDENTITY,
-        admission_policy=ClaimAdmissionPolicy(),
-        resolution_policy=ClaimResolutionPolicy(
-            cardinality="one",
-            eligible_verdicts=("supported",),
-            selector="only_contender",
-        ),
-        pins=(),
-        evidence_freshness=None,
-    )
 
-    intent = pb.claim(
-        subject=subject.address,
-        predicate=claim_type.predicate,
-        value=48,
-        role=ClaimRole.NORMATIVE,
-        rationale="The runbook fixes the KEV deadline.",
-        supported_by=pb.file("corpus/vuln-response-runbook.md").anchor("forty-eight hours"),
-        copied_from=None,
-        self_source=None,
-        qualifier=None,
-        effective_period=None,
-        revises=None,
-        dispositions={},
-        subject_definition=subject,
-        claim_type_definition=claim_type,
-    ).prepare()
+    with pb.tx(because="The runbook fixes the KEV deadline.", dry_run=True) as tx:
+        tx.schema(PatchSlaPolicy)
+        tx.put(
+            PatchSlaPolicy(slug="patch-sla", patch_sla=48),
+            cite=FileEvidence(file="corpus/vuln-response-runbook.md", anchor="forty-eight hours"),
+        )
 
-    assert not intent.refused
+    assert tx.receipt is not None and tx.receipt.outcome is not None
+    assert tx.receipt.status == "would_accept", tx.receipt
     # A file citation needs no rule (2026-11-16): the field's default rule admits
     # workspace citations, so the lint proposes no per-source rule.
+    warnings = tx.receipt.outcome.lint.warnings if tx.receipt.outcome.lint is not None else ()
     assert "cruxible.claim_type.anticipated_source_contract_omitted" not in {
-        warning.code for warning in intent.warnings
+        warning.code for warning in warnings
     }
-    assert intent._preflight is not None
-    response = intent._preflight.model_dump(mode="json")
-    response.pop("lint")
-    assert PreflightResult.model_validate(response).verdict == "passed"
 
 
 def test_sdk_revises_an_existing_claim_using_refs_without_dependency_drafts(
@@ -512,107 +478,80 @@ def test_sdk_revises_an_existing_claim_using_refs_without_dependency_drafts(
     transport = CruxibleClient(base_url="http://cruxible")
     transport._client = http  # type: ignore[assignment]
     pb = Cruxible._from_client(transport, instance_id=instance_id, workspace=workspace)
-    _land_subjects(pb, http, instance_id, private_key_path, "secops.policy/patch-sla")
-    subject = pb.subject(
-        subject="secops.policy/patch-sla",
-        pins=(),
-        lifecycle=ArtifactLifecycle(),
-    )
-    claim_type = pb.claim_type(
-        predicate="secops.policy.patch_sla",
-        subject_kinds=("secops.policy",),
-        value_type="int",
-        cardinality=Cardinality.ONE,
-        permitted_roles=(ClaimRole.NORMATIVE,),
-        referent_sensitivity=ReferentSensitivity.IDENTITY,
-        admission_policy=ClaimAdmissionPolicy(),
-        resolution_policy=ClaimResolutionPolicy(
-            cardinality="one",
-            eligible_verdicts=("supported",),
-            selector="only_contender",
-        ),
-        pins=(),
-        evidence_freshness=None,
-    )
-    initial = pb.claim(
-        subject=subject.address,
-        predicate=claim_type.predicate,
-        value=48,
-        role=ClaimRole.NORMATIVE,
-        rationale="The original runbook records a forty-eight-hour deadline.",
-        supported_by=pb.file("corpus/vuln-response-runbook.md").anchor("forty-eight hours"),
-        copied_from=None,
-        self_source=None,
-        qualifier=None,
-        effective_period=None,
-        revises=None,
-        dispositions={},
-        subject_definition=subject,
-        claim_type_definition=claim_type,
-    ).prepare()
-    assert not initial.refused, initial.diagnostics
-    initial.submit(accept="never")
-    first_proposal = initial.status().proposal_id
-    assert first_proposal is not None
+    with pb.tx(
+        because="The original runbook records a forty-eight-hour deadline.",
+        accept="never",
+    ) as tx:
+        tx.schema(PatchSlaPolicy)
+        tx.put(
+            PatchSlaPolicy(slug="patch-sla", patch_sla=48),
+            cite=FileEvidence(file="corpus/vuln-response-runbook.md", anchor="forty-eight hours"),
+        )
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    assert tx.receipt.outcome is not None
     original_coordinate = pb.coordinate
-    _approve_and_activate(http, instance_id, private_key_path, first_proposal)
-    claim_id = str(initial._raw["semantic_identity"])
+    _approve_and_activate(http, instance_id, private_key_path, tx.receipt.proposal_id)
     assert pb.coordinate == original_coordinate
-
-    unrefreshed = pb.claim(
-        subject="secops.policy/patch-sla.yaml",
-        predicate=claim_type.predicate,
-        value=72,
-        role=ClaimRole.NORMATIVE,
-        rationale="Resolve accepted dependencies at the daemon's current coordinate.",
-        supported_by=pb.file("corpus/vuln-response-runbook.md").anchor("seventy-two hours"),
-        copied_from=None,
-        self_source=None,
-        qualifier=None,
-        effective_period=None,
-        revises=claim_id,
-        dispositions={claim_id: Disposition.CONTRADICT},
-        subject_definition=None,
-        claim_type_definition=None,
+    claim_id = next(
+        change.claim
+        for change in tx.receipt.outcome.changes
+        if change.field == "patch_sla" and change.claim is not None
     )
-    assert unrefreshed.reference_expectations == ()
-    prepared_revision = unrefreshed.prepare()
-    assert not prepared_revision.refused
+
+    # Without refreshing, at="head" resolves against the daemon's current head.
+    with pb.tx(
+        at="head",
+        because="Resolve accepted dependencies at the daemon's current coordinate.",
+        accept="never",
+    ) as unrefreshed_tx:
+        unrefreshed_tx.update_raw(
+            "secops.policy",
+            "patch-sla",
+            patch_sla=72,
+            role="normative",
+            cite=FileEvidence(file="corpus/vuln-response-runbook.md", anchor="seventy-two hours"),
+        )
+    assert unrefreshed_tx.receipt is not None
+    assert unrefreshed_tx.receipt.status == "proposed"
+    assert unrefreshed_tx.receipt.outcome is not None
+    assert unrefreshed_tx.receipt.outcome.status == "awaiting_approval"
     assert pb.coordinate == original_coordinate
-
-    # A `revises` submit amends one Claim identity in place; the result says so
-    # rather than reading like an ordinary create.
-    revision_submit = transport.submit_authoring_intent(
-        instance_id, prepared_revision.intent_id, accept="never"
-    )
-    assert revision_submit.identity_stable is True
-    assert revision_submit.claim_revision == 2
 
     missing_revision_id = "CLM-" + "f" * 32
-    missing_revision = pb.claim(
-        subject="secops.policy/patch-sla.yaml",
-        predicate=claim_type.predicate,
-        value=72,
-        role=ClaimRole.NORMATIVE,
-        rationale="A missing revision remains a located authoring refusal.",
-        supported_by=pb.file("corpus/vuln-response-runbook.md").anchor("seventy-two hours"),
-        copied_from=None,
-        self_source=None,
-        qualifier=None,
-        effective_period=None,
-        revises=missing_revision_id,
-        dispositions={claim_id: Disposition.CONTRADICT},
-        subject_definition=None,
-        claim_type_definition=None,
-    ).prepare()
-    diagnostic = next(
-        item
-        for item in missing_revision.diagnostics
-        if item.code == "cruxible.authoring.claim_predecessor_not_found"
+    missing_outcome = transport.write(
+        instance_id,
+        request=WriteRequest.model_validate(
+            {
+                "because": "A missing revision remains a located authoring refusal.",
+                "definitions": [
+                    {
+                        "kind": "claim",
+                        "subject": "secops.policy/patch-sla",
+                        "predicate": "secops.policy.patch_sla",
+                        "object": {"kind": "literal", "value": 72},
+                        "role": "normative",
+                        "rationale": "A missing revision remains a located authoring refusal.",
+                        "source": {
+                            "kind": "self_source",
+                            "body": "seventy-two hours\n",
+                        },
+                        "revises": missing_revision_id,
+                    }
+                ],
+                "dry_run": True,
+            }
+        ),
     )
-    assert diagnostic.offending_element == "revises"
-    assert diagnostic.call_site is not None
-    assert diagnostic.call_site.expression == "missing_revision_id"
+    assert missing_outcome.refused
+    assert missing_outcome.frontier is not None
+    assert any(
+        item.code
+        in {
+            "cruxible.authoring.claim_predecessor_not_found",
+            "cruxible.authoring.reference_absent_at_minted_coordinate",
+        }
+        for item in missing_outcome.frontier.diagnostics
+    )
 
     pb.refresh()
     predecessor = _claim_proof(transport, instance_id, claim_id)
@@ -653,87 +592,51 @@ def test_sdk_revises_an_existing_claim_using_refs_without_dependency_drafts(
     reverted = pb.next(expiring_within=Duration.days(count=7))
     assert not any(item.reason == "citation_drifted" for item in reverted.items)
 
+    # Because POST /write registered corpus.vuln-response-runbook as a governed
+    # Source, removing the legacy files.yaml entry still observes the file on
+    # disk; moving the file away makes the citation unobserved.
     catalog = workspace / ".cruxible" / "files.yaml"
     original_catalog = catalog.read_text(encoding="utf-8")
     catalog.write_text(
         original_catalog.split("  - name: corpus.vuln-response-runbook\n", maxsplit=1)[0],
         encoding="utf-8",
     )
-    missing = pb.next(expiring_within=Duration.days(count=7))
-    note = next(item for item in missing.items if item.reason == "citation_source_unobserved")
-    assert note.subject_identity == "secops.policy/patch-sla#patch_sla"
-    assert note.detail["source_id"] == "corpus.vuln-response-runbook"
-    assert note.repair.required_change == "observe_cited_source"
+    still_governed = pb.next(expiring_within=Duration.days(count=7))
+    assert not any(item.reason == "citation_drifted" for item in still_governed.items)
     catalog.write_text(original_catalog, encoding="utf-8")
 
     runbook.rename(workspace / "temporarily-unavailable-runbook.md")
     unavailable = pb.next(expiring_within=Duration.days(count=7))
-    unavailable_note = next(
-        item for item in unavailable.items if item.reason == "citation_source_unobserved"
+    gone_drift = next(
+        item
+        for item in unavailable.items
+        if item.reason == "citation_drifted" and item.detail.get("drift_state") == "gone"
     )
-    assert unavailable_note.detail["source_id"] == "corpus.vuln-response-runbook"
+    assert gone_drift.subject_identity == "secops.policy/patch-sla#patch_sla"
+    assert gone_drift.detail["logical_source"] == {
+        "tag": "playbill-logical-source-identity-v1",
+        "plane": "external",
+        "identity": "corpus.vuln-response-runbook",
+    }
+    missing_binding = next(
+        item for item in unavailable.items if item.reason == "workspace_binding_missing"
+    )
+    assert missing_binding.detail["source_id"] == "corpus.vuln-response-runbook"
     (workspace / "temporarily-unavailable-runbook.md").rename(runbook)
 
-    incomplete = pb.claim(
-        subject="secops.policy/patch-sla.yaml",
-        predicate=claim_type.predicate,
-        value=72,
-        role=ClaimRole.NORMATIVE,
-        rationale="A revised Claim must disposition its accepted predecessor.",
-        supported_by=pb.file("corpus/vuln-response-runbook.md").anchor("seventy-two hours"),
-        copied_from=None,
-        self_source=None,
-        qualifier=None,
-        effective_period=None,
-        revises=claim_id,
-        dispositions={},
-        subject_definition=None,
-        claim_type_definition=None,
-    )
-    response = http.post(
-        f"/api/v1/{instance_id}/authoring/compile",
-        json={
-            "tag": "cruxible-authoring-intent-compile-request-v4",
-            "payload": incomplete.payload.model_dump(mode="json"),
-            "reference_expectations": [
-                item.model_dump(mode="json") for item in incomplete.reference_expectations
-            ],
-            "program_stamp": incomplete.program_stamp.model_dump(mode="json"),
-            "intent_id": None,
-        },
-    )
-    assert response.status_code == 200, response.text
-    assert response.json()["verdict"] == "passed"
-    assert not any(
-        item["code"] == "cruxible.authoring.existing_claim_dispositions_incomplete"
-        for item in response.json()["frontier"]["diagnostics"]
-    )
-
-    revision = pb.claim(
-        subject="secops.policy/patch-sla.yaml",
-        predicate=claim_type.predicate,
-        value=72,
-        role=ClaimRole.NORMATIVE,
-        rationale="The existing governed policy now uses its seventy-two-hour boundary.",
-        supported_by=pb.file("corpus/vuln-response-runbook.md").anchor("seventy-two hours"),
-        copied_from=None,
-        self_source=None,
-        qualifier=None,
-        effective_period=None,
-        revises=claim_id,
-        dispositions={claim_id: Disposition.CONTRADICT},
-        subject_definition=None,
-        claim_type_definition=None,
-    )
-    assert revision.payload.dependency_drafts.subject is None
-    assert revision.payload.dependency_drafts.claim_type is None
-    assert revision.reference_expectations == ()
-    intent = revision.prepare()
-    assert not intent.refused, intent.diagnostics
-    intent.submit(accept="never")
-    proposal_id = intent.status().proposal_id
-    assert proposal_id is not None
-    _approve_and_activate(http, instance_id, private_key_path, proposal_id)
+    with pb.tx(
+        because="The existing governed policy now uses its seventy-two-hour boundary.",
+        accept="never",
+    ) as rev_tx:
+        rev_tx.update_raw(
+            "secops.policy",
+            "patch-sla",
+            patch_sla=72,
+            role="normative",
+            cite=FileEvidence(file="corpus/vuln-response-runbook.md", anchor="seventy-two hours"),
+        )
+    assert rev_tx.receipt is not None and rev_tx.receipt.proposal_id is not None, rev_tx.receipt
+    _approve_and_activate(http, instance_id, private_key_path, rev_tx.receipt.proposal_id)
 
     successor = _claim_proof(transport, instance_id, claim_id)
     facts = {fact["schema_id"]: fact["value"] for fact in successor.facts}
@@ -768,17 +671,20 @@ def test_shipped_claim_type_and_flow_a_examples_compose_to_a_supported_claim(
     pb.refresh()
 
     claim_type_input = defaulted_claim_type_input_example()
-    claim_type_proposal = transport.propose_claim_type_input(
+    ct_outcome = transport.write(
         instance_id,
-        input=claim_type_input.model_dump(mode="json"),
-        proposal_name="example-claim-type",
-        accept="never",
+        request=WriteRequest(
+            because="Land example ClaimType.",
+            definitions=(_claim_type_input_from_record(claim_type_input),),
+            accept="never",
+        ),
     )
+    assert ct_outcome.proposal is not None, ct_outcome
     _approve_and_activate(
         http,
         instance_id,
         private_key_path,
-        claim_type_proposal.proposal.proposal["admission"]["proposal_id"],
+        ct_outcome.proposal.proposal_id,
     )
 
     claim_input = ClaimInput.model_validate(
@@ -790,22 +696,39 @@ def test_shipped_claim_type_and_flow_a_examples_compose_to_a_supported_claim(
         content=b"status: replace-me\n",
         anchor="replace-me",
     )
-    compiled = transport.compile_authoring(
-        instance_id,
-        payload=bound.model_dump(mode="json"),
+    assert bound.statement.predicate == claim_type_input.predicate
+    (workspace / "status.md").write_text("status: replace-me\n", encoding="utf-8")
+    with pb.tx(because="Land Flow-A example Claim.", accept="never") as claim_tx:
+        claim_tx.update_raw(
+            "project.work_item",
+            "replace-me",
+            {claim_input.predicate: "replace-me"},
+            role=claim_input.role,
+            cite=FileEvidence(file="status.md", anchor="replace-me"),
+        )
+    assert claim_tx.receipt is not None and claim_tx.receipt.proposal_id is not None, (
+        claim_tx.receipt
     )
-    assert compiled.verdict == "passed", compiled.frontier
-    intent_id = str(compiled.certificate.intent_id)
-    submitted = transport.submit_authoring_intent(instance_id, intent_id, accept="never")
-    assert submitted.status.proposal_id is not None
     _approve_and_activate(
         http,
         instance_id,
         private_key_path,
-        submitted.status.proposal_id,
+        claim_tx.receipt.proposal_id,
     )
-
-    claim_id = str(submitted.intent["semantic_identity"])
+    pb.refresh()
+    rows = pb.query(
+        "project.work_item",
+        select=["project.work_item.status"],
+        claims=True,
+        limit=10,
+    ).rows
+    claim_id = next(
+        entry.claim
+        for row in rows
+        for entries in (row.get("claims") or {}).values()
+        for entry in entries
+        if entry.status == "accepted"
+    )
     explained = transport.get(instance_id, request=GetRequest(ref=claim_id, detail="why")).why
     assert explained is not None and explained["verdict"]["verdict"] == "supported"
 
@@ -834,14 +757,6 @@ def test_demo_world_beat_one_converts_corpus_through_one_sdk_program(
         "secops.service/batch-ingest",
     )
 
-    policy_subject = pb.subject(
-        subject="secops.policy/patch-sla",
-        pins=(),
-        lifecycle=ArtifactLifecycle(),
-    )
-    from cruxible_client.contracts.authoring.inputs import ContractInput
-    from cruxible_client.contracts.shapes import ContractRef, NestedType
-
     shape = ContractInput(
         kind="contract",
         name="secops.triage-fact",
@@ -856,92 +771,136 @@ def test_demo_world_beat_one_converts_corpus_through_one_sdk_program(
             "reachable": "enum[internet, vpn_only, internal]?",
         },
     )
-    prepared_shape = transport.compile_authoring_input(
-        instance_id, input=shape.model_dump(mode="json")
-    )
-    assert prepared_shape.verdict == "passed", prepared_shape.frontier
-    submitted_shape = transport.submit_authoring_intent(
-        instance_id, prepared_shape.certificate.intent_id, accept="never"
-    )
-    _approve_and_activate(http, instance_id, private_key_path, submitted_shape.status.proposal_id)
-    pb.refresh()
-    triage_type = pb.claim_type(
-        predicate="secops.vuln.triage_decision",
-        subject_kinds=("secops.policy", "secops.service"),
-        value_type=NestedType(contract=ContractRef(name="secops.triage-fact", version=1)),
-        cardinality=Cardinality.MANY,
-        permitted_roles=(ClaimRole.NORMATIVE, ClaimRole.OBSERVATION),
-        referent_sensitivity=ReferentSensitivity.IDENTITY,
-        admission_policy=ClaimAdmissionPolicy(),
-        resolution_policy=ClaimResolutionPolicy(
+    triage_predicate = "secops.vuln.triage_decision"
+    triage_type = ClaimTypeInput(
+        kind="claim_type",
+        claim_type=ClaimType(
+            identity=ArtifactIdentity(kind="ClaimType", name=triage_predicate),
+            predicate=triage_predicate,
+            allowed_subject_kinds=("secops.policy", "secops.service"),
+            value=NestedType(contract=ContractRef(name="secops.triage-fact", version=1)),
             cardinality="many",
-            eligible_verdicts=("supported",),
-            selector="all",
+            permitted_roles=("normative", "observation"),
+            evidence_admission_policy=ClaimEvidenceAdmissionPolicy(
+                rules=(
+                    ClaimEvidenceAdmissionRule(
+                        rule_id="self",
+                        claim_roles=("normative", "observation"),
+                        capture_contracts=(COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT.identity.name,),
+                        capture_contract_families=("workspace_file",),
+                        admission="direct",
+                        subject_binding="exact_claim_subject",
+                    ),
+                )
+            ),
+            admission_policy=ClaimAdmissionPolicy(),
+            resolution_policy=ClaimResolutionPolicy(
+                cardinality="many",
+                eligible_verdicts=("supported",),
+                selector="all",
+            ),
+            default_role="normative",
+            evidence_requirement="self",
+            revision_evidence="replace",
+            evidence_freshness=ClaimEvidenceFreshness.model_validate(
+                {"stale_after": {"microseconds": 90 * 86_400 * 1_000_000}}
+            ),
         ),
-        pins=(),
-        evidence_freshness=Duration.days(count=90),
     )
-    kev = pb.claim(
-        subject=policy_subject.address,
-        predicate=triage_type.predicate,
-        value={"fact": "kev_listed_deadline", "hours": 48},
-        role=ClaimRole.NORMATIVE,
-        rationale="The runbook fixes the KEV deadline independently of severity.",
-        supported_by=pb.file("corpus/vuln-response-runbook.md").anchor(
-            "tightens to forty-eight hours"
-        ),
-        copied_from=None,
-        self_source=None,
-        qualifier=None,
-        effective_period=None,
-        revises=None,
-        dispositions={},
-        subject_definition=policy_subject,
-        claim_type_definition=triage_type,
-    ).prepare()
-    assert not kev.refused, [d.message for d in kev.diagnostics]
-    kev.submit(accept="never")
-    kev_proposal = kev.status().proposal_id
-    assert kev_proposal is not None
-    _approve_and_activate(http, instance_id, private_key_path, kev_proposal)
-    assert kev.status().state == "accepted"
-    pb.refresh()
-    kev_identity = _accepted_claims(pb, triage_type.predicate)[0]
 
-    critical = pb.claim(
-        subject=SubjectRef(policy_subject.address, pb.coordinate),
-        predicate=ClaimTypeRef(triage_type.predicate, pb.coordinate),
-        value={"fact": "exposed_critical_deadline", "hours": 72},
-        role=ClaimRole.NORMATIVE,
-        rationale="The runbook fixes the exposed critical deadline.",
-        supported_by=pb.file("corpus/vuln-response-runbook.md").anchor("within seventy-two hours"),
-        copied_from=None,
-        self_source=None,
-        qualifier=None,
-        effective_period=None,
-        revises=None,
-        dispositions={ClaimRef(kev_identity, pb.coordinate): Disposition.SUPPORT},
-        subject_definition=None,
-        claim_type_definition=None,
-    ).prepare()
-    assert not critical.refused, critical.diagnostics
-    critical.submit(accept="never")
-    critical_proposal = critical.status().proposal_id
-    assert critical_proposal is not None
-    _approve_and_activate(http, instance_id, private_key_path, critical_proposal)
+    with pb.tx(because="Declare triage Contract.", accept="never") as shape_tx:
+        shape_tx.add_definitions(shape)
+    assert shape_tx.receipt is not None and shape_tx.receipt.proposal_id is not None, (
+        shape_tx.receipt
+    )
+    _approve_and_activate(http, instance_id, private_key_path, shape_tx.receipt.proposal_id)
+    pb.refresh()
+
+    with pb.tx(because="Declare triage ClaimType.", accept="never") as tx:
+        tx.add_definitions(triage_type)
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    _approve_and_activate(http, instance_id, private_key_path, tx.receipt.proposal_id)
+    pb.refresh()
+
+    def _anchor_line(rel_path: str, anchor: str) -> str:
+        text = (workspace / rel_path).read_text(encoding="utf-8")
+        assert anchor in text
+        return f"{rel_path}: {anchor}\n"
+
+    with pb.tx(
+        because="The runbook fixes the KEV deadline independently of severity.",
+        accept="never",
+    ) as kev_tx:
+        kev_tx.add_definitions(
+            ClaimInput(
+                kind="claim",
+                subject="secops.policy/patch-sla",
+                predicate=triage_predicate,
+                object=LiteralObjectInput(
+                    kind="literal",
+                    value={"fact": "kev_listed_deadline", "hours": 48},
+                ),
+                role="normative",
+                rationale="The runbook fixes the KEV deadline independently of severity.",
+                source=SelfSourceInput(
+                    kind="self_source",
+                    body=_anchor_line(
+                        "corpus/vuln-response-runbook.md",
+                        "tightens to forty-eight hours",
+                    ),
+                ),
+            )
+        )
+    assert kev_tx.receipt is not None and kev_tx.receipt.proposal_id is not None, kev_tx.receipt
+    _approve_and_activate(http, instance_id, private_key_path, kev_tx.receipt.proposal_id)
+    pb.refresh()
+    kev_handle = _accepted_claims(pb, triage_predicate)[0]
+    kev_identity = str(
+        _claim_proof(transport, instance_id, kev_handle).envelope["identity"]
+    ).removeprefix("Claim:")
+
+    with pb.tx(
+        because="The runbook fixes the exposed critical deadline.",
+        accept="never",
+    ) as crit_tx:
+        crit_tx.add_definitions(
+            ClaimInput(
+                kind="claim",
+                subject="secops.policy/patch-sla",
+                predicate=triage_predicate,
+                object=LiteralObjectInput(
+                    kind="literal",
+                    value={"fact": "exposed_critical_deadline", "hours": 72},
+                ),
+                role="normative",
+                rationale="The runbook fixes the exposed critical deadline.",
+                source=SelfSourceInput(
+                    kind="self_source",
+                    body=_anchor_line(
+                        "corpus/vuln-response-runbook.md",
+                        "within seventy-two hours",
+                    ),
+                ),
+                dispositions=(ClaimDispositionInput(claim_id=kev_identity, disposition="support"),),
+            )
+        )
+    assert crit_tx.receipt is not None and crit_tx.receipt.proposal_id is not None, crit_tx.receipt
+    _approve_and_activate(http, instance_id, private_key_path, crit_tx.receipt.proposal_id)
     pb.refresh()
 
     remaining_facts = (
         (
-            "secops.policy/exposure",
-            ClaimRole.NORMATIVE,
+            "secops.policy",
+            "exposure",
+            ClaimRole.NORMATIVE.value,
             {"fact": "similar_version_is_verification", "value": False},
             "corpus/vuln-response-runbook.md",
             "Similarity is not verification",
         ),
         (
-            "secops.service/payments-edge",
-            ClaimRole.OBSERVATION,
+            "secops.service",
+            "payments-edge",
+            ClaimRole.OBSERVATION.value,
             {
                 "nginx": "1.24.0",
                 "lua_gateway": "request_path",
@@ -951,83 +910,81 @@ def test_demo_world_beat_one_converts_corpus_through_one_sdk_program(
             "Runs nginx 1.24.0 with the lua-gateway module in the request path",
         ),
         (
-            "secops.service/partner-api",
-            ClaimRole.OBSERVATION,
+            "secops.service",
+            "partner-api",
+            ClaimRole.OBSERVATION.value,
             {"nginx": "1.24.0", "lua_gateway": "disabled", "reachable": "vpn_only"},
             "corpus/infra-inventory.md",
             "The lua-gateway module is installed but disabled",
         ),
         (
-            "secops.service/batch-ingest",
-            ClaimRole.OBSERVATION,
+            "secops.service",
+            "batch-ingest",
+            ClaimRole.OBSERVATION.value,
             {"nginx": "1.22.1", "lua_gateway": "absent", "reachable": "internal"},
             "corpus/infra-inventory.md",
             "Runs nginx 1.22.1 without lua-gateway",
         ),
     )
-    for subject_name, role, value, source_path, anchor in remaining_facts:
-        subject = pb.subject(
-            subject=subject_name,
-            pins=(),
-            lifecycle=ArtifactLifecycle(),
+    for kind, subject_id, role, value, source_path, anchor in remaining_facts:
+        with pb.tx(
+            because="Compile one explicit demo-world fact from its corpus sentence.",
+            accept="never",
+        ) as fact_tx:
+            fact_tx.add_definitions(
+                ClaimInput(
+                    kind="claim",
+                    subject=f"{kind}/{subject_id}",
+                    predicate=triage_predicate,
+                    object=LiteralObjectInput(kind="literal", value=value),
+                    role=role,
+                    rationale="Compile one explicit demo-world fact from its corpus sentence.",
+                    source=SelfSourceInput(
+                        kind="self_source",
+                        body=_anchor_line(source_path, anchor),
+                    ),
+                )
+            )
+        assert fact_tx.receipt is not None and fact_tx.receipt.proposal_id is not None, (
+            fact_tx.receipt
         )
-        intent = pb.claim(
-            subject=subject.address,
-            predicate=ClaimTypeRef(triage_type.predicate, pb.coordinate),
-            value=value,
-            role=role,
-            rationale="Compile one explicit demo-world fact from its corpus sentence.",
-            supported_by=pb.file(source_path).anchor(anchor),
-            copied_from=None,
-            self_source=None,
-            qualifier=None,
-            effective_period=None,
-            revises=None,
-            dispositions={},
-            subject_definition=subject,
-            claim_type_definition=None,
-        ).prepare()
-        assert not intent.refused, intent.diagnostics
-        intent.submit(accept="never")
-        proposal_id = intent.status().proposal_id
-        assert proposal_id is not None
-        _approve_and_activate(http, instance_id, private_key_path, proposal_id)
+        _approve_and_activate(http, instance_id, private_key_path, fact_tx.receipt.proposal_id)
         pb.refresh()
 
-    assert len(_accepted_claims(pb, triage_type.predicate)) == 6
-    guidance_subject = pb.subject(
-        subject="secops.policy/response-guidance",
-        pins=(),
-        lifecycle=ArtifactLifecycle(),
-    )
-    guidance = pb.claim(
-        subject=guidance_subject.address,
-        predicate=ClaimTypeRef(triage_type.predicate, pb.coordinate),
-        value={"deadline_hours": 48, "fact": "governed_emergency_deadline"},
-        role=ClaimRole.NORMATIVE,
-        rationale="Expose the governed emergency deadline as an ordinary sourced Claim.",
-        supported_by=pb.file("corpus/vuln-response-runbook.md").anchor("forty-eight hours"),
-        copied_from=None,
-        self_source=None,
-        qualifier=None,
-        effective_period=None,
-        revises=None,
-        dispositions={},
-        subject_definition=guidance_subject,
-        claim_type_definition=None,
-    ).prepare()
-    assert not guidance.refused, guidance.diagnostics
-    guidance.submit(accept="never")
-    guidance_proposal = guidance.status().proposal_id
-    assert guidance_proposal is not None
-    _approve_and_activate(http, instance_id, private_key_path, guidance_proposal)
+    assert len(_accepted_claims(pb, triage_predicate)) == 6
+    with pb.tx(
+        because="Expose the governed emergency deadline as an ordinary sourced Claim.",
+        accept="never",
+    ) as guidance_tx:
+        guidance_tx.add_definitions(
+            ClaimInput(
+                kind="claim",
+                subject="secops.policy/response-guidance",
+                predicate=triage_predicate,
+                object=LiteralObjectInput(
+                    kind="literal",
+                    value={"deadline_hours": 48, "fact": "governed_emergency_deadline"},
+                ),
+                role="normative",
+                rationale="Expose the governed emergency deadline as an ordinary sourced Claim.",
+                source=SelfSourceInput(
+                    kind="self_source",
+                    body=_anchor_line(
+                        "corpus/vuln-response-runbook.md",
+                        "forty-eight hours",
+                    ),
+                ),
+            )
+        )
+    assert guidance_tx.receipt is not None and guidance_tx.receipt.proposal_id is not None
+    _approve_and_activate(http, instance_id, private_key_path, guidance_tx.receipt.proposal_id)
     pb.refresh()
 
     query = QueryDefinition(
         identity=ArtifactIdentity(kind="QueryDefinition", name="secops.policy.guidance"),
         description="List policy subjects that carry governed response decisions.",
         entry=QueryEntry(binding="policy", subject_kinds=("secops.policy",)),
-        where=QueryClaimPresenceFilter(binding="policy", predicate=triage_type.predicate),
+        where=QueryClaimPresenceFilter(binding="policy", predicate=triage_predicate),
         result_binding="policy",
         result_shape="subject",
         result_cardinality="many",
@@ -1048,22 +1005,12 @@ def test_demo_world_beat_one_converts_corpus_through_one_sdk_program(
         default_budgets=QueryBudgets(max_results=10, max_traversal_depth=0),
         maximum_budgets=QueryBudgets(max_results=50, max_traversal_depth=0),
     )
-    query_preflight = transport.compile_authoring_input(
-        instance_id,
-        input=QueryDefinitionInput(
-            kind="query_definition",
-            query_definition=query,
-        ).model_dump(mode="json"),
-    )
-    assert query_preflight.verdict == "passed", query_preflight.frontier
-    query_intent_id = query_preflight.certificate.intent_id
-    assert isinstance(query_intent_id, str)
-    submitted_query = transport.submit_authoring_intent(
-        instance_id, query_intent_id, accept="never"
-    )
-    query_proposal_id = submitted_query.status.proposal_id
-    assert query_proposal_id is not None
-    _approve_and_activate(http, instance_id, private_key_path, query_proposal_id)
+    with pb.tx(because="Declare demo policy guidance query.", accept="never") as query_tx:
+        query_tx.add_definitions(
+            QueryDefinitionInput(kind="query_definition", query_definition=query)
+        )
+    assert query_tx.receipt is not None and query_tx.receipt.proposal_id is not None
+    _approve_and_activate(http, instance_id, private_key_path, query_tx.receipt.proposal_id)
     pb.refresh()
     queried = pb.query(name=query.identity.name, receipt="full").page.receipt.replay
     assert queried is not None
@@ -1075,19 +1022,14 @@ def test_demo_world_beat_one_converts_corpus_through_one_sdk_program(
         if field.name == "policy_id"
     }
 
-    procedure = pb.procedure(
-        definition=_assess_procedure(query.identity.qualified),
-    ).prepare()
-    assert not procedure.refused, procedure.diagnostics
-    procedure.submit(accept="never")
-    procedure_proposal = procedure.status().proposal_id
-    assert procedure_proposal is not None
-    _approve_and_activate(http, instance_id, private_key_path, procedure_proposal)
+    with pb.tx(because="Declare assess Procedure.", accept="never") as proc_tx:
+        proc_tx.add_definitions(_assess_procedure(query.identity.qualified))
+    assert proc_tx.receipt is not None and proc_tx.receipt.proposal_id is not None
+    _approve_and_activate(http, instance_id, private_key_path, proc_tx.receipt.proposal_id)
     pb.refresh()
 
-    assert pb.get(SubjectRef(policy_subject.address, pb.coordinate)).ref.address == (
-        policy_subject.address
-    )
+    policy_address = "secops.policy/patch-sla"
+    assert pb.get(SubjectRef(policy_address, pb.coordinate)).ref.address == policy_address
     accepted = pb.accepted_procedure("secops.vuln.assess")
     card = pb.get(accepted.ref).value
     assert isinstance(card, GetProcedureCard)

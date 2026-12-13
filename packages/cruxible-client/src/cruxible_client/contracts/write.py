@@ -2078,6 +2078,13 @@ class WriteOutcome(_StrictWriteModel):
         exclude_if=_omit_none,
         description="Advisory vocabulary lint warnings for authored ClaimTypes and SubjectKinds.",
     )
+    kit_warnings: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=_omit_empty,
+        description=(
+            "Advisory warnings when a write retires a definition bundled by an installed kit."
+        ),
+    )
     required_workspace_sources: tuple[str, ...] = Field(
         default=(),
         exclude_if=_omit_empty,

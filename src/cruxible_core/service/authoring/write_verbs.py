@@ -7190,6 +7190,20 @@ def _definition_lint(
     return ClaimTypeProposalLint.model_validate(lint.model_dump(mode="json"))
 
 
+def _definition_kit_warnings(
+    instance: PlaybillInstance,
+    plan: _Plan,
+    candidate_digest: str | None,
+) -> tuple[str, ...]:
+    """Warnings for kit-bundled definitions retired by this write (S7)."""
+
+    if not plan.definition_members or candidate_digest is None:
+        return ()
+    from cruxible_core.service.discovery.kit_owners import kit_retirement_warnings
+
+    return kit_retirement_warnings(instance, candidate_digest)
+
+
 def _definition_frontier(plan: _Plan, preflight: PreflightResult | None) -> Any:
     """Expose structured preflight diagnostics when a definition write refuses."""
 
@@ -7727,6 +7741,7 @@ def _service_write(
             frontier=_definition_frontier(plan, intent.last_preflight),
             lint=_definition_lint(instance, plan, lowered, head),
         )
+    kit_warnings = _definition_kit_warnings(instance, plan, status.candidate_digest)
     if status.state == "accepted":
         return _accepted(
             instance,
@@ -7739,6 +7754,7 @@ def _service_write(
             proposal=None,
             candidate=admitted[-1] if admitted else None,
             lint=_definition_lint(instance, plan, lowered, head),
+            kit_warnings=kit_warnings,
         )
     assert status.proposal_id is not None
     proposal_id = status.proposal_id
@@ -7920,6 +7936,7 @@ def _service_write(
                     approval=approval,
                     blast_radius=recompiled_blast_radius,
                     lint=_definition_lint(instance, plan, lowered, checked_at),
+                    kit_warnings=_definition_kit_warnings(instance, plan, receipt.candidate_digest),
                     next=approval.approve or approval.activate,
                 )
         if (
@@ -7957,6 +7974,7 @@ def _service_write(
                 candidate=admitted[-1] if admitted else None,
                 blast_radius=pre_blast_radius,
                 lint=_definition_lint(instance, plan, lowered, evaluated_at),
+                kit_warnings=kit_warnings,
             )
         return WriteOutcome(
             status="refused",
@@ -8034,6 +8052,7 @@ def _service_write(
         warnings=warnings,
         retained_citations_omitted=retained_omitted,
         lint=_definition_lint(instance, plan, lowered, evaluated_at),
+        kit_warnings=kit_warnings,
         next=approval.approve or approval.activate,
     )
 
@@ -8390,6 +8409,7 @@ def _accepted(
     candidate: CandidateRecord | None = None,
     blast_radius: Any = None,
     lint: Any = None,
+    kit_warnings: tuple[str, ...] = (),
 ) -> WriteOutcome:
     coordinate = (
         instance.accepted_coordinate()
@@ -8427,6 +8447,7 @@ def _accepted(
         warnings=warnings,
         retained_citations_omitted=retained_omitted,
         lint=lint,
+        kit_warnings=kit_warnings,
         next=_first_repair(warnings)
         or (None if first is None else _render_get(request.surface, first)),
     )

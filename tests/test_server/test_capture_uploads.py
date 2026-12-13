@@ -21,7 +21,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cruxible_client.contracts.artifacts import ArtifactPin
-from cruxible_client.contracts.authoring.inputs import lower_authoring_input
 from cruxible_client.contracts.captures import capture_contract_digest
 from cruxible_client.contracts.procedures.models import (
     CallNode,
@@ -644,24 +643,19 @@ def _workspace_file_members(instance_id: str) -> list[dict[str, Any]]:
         return []
     return [
         {
-            "tag": "cruxible-capability-authoring-payload-v1",
+            "kind": "capability",
             "name": WORKSPACE_FILE,
             "version": 1,
             "description": "Read one workspace file; core's builtin serves it.",
             "effect": "pure",
-            "in": {"name": "workspace.file.request", "version": 1},
-            "out": {"name": "workspace.file.result", "version": 1},
+            "in": "workspace.file.request@1",
+            "out": "workspace.file.result@1",
         }
     ]
 
 
 def _author_acquire(transport: CruxibleClient, instance_id: str) -> None:
-    from pydantic import TypeAdapter
-
-    from cruxible_client.contracts.authoring.models import (
-        AuthoringChangeSetMember,
-        authoring_member_identity,
-    )
+    from cruxible_client.contracts.write import WriteRequest
 
     contract = capture_contract()
     contract_pin = ArtifactPin(
@@ -670,39 +664,28 @@ def _author_acquire(transport: CruxibleClient, instance_id: str) -> None:
         artifact_digest=capture_contract_digest(contract).tagged,
     )
     definition = _definition(contract_pin)
-    members: list[dict[str, Any]] = [
-        {
-            "tag": "playbill-capture-contract-authoring-payload-v1",
-            "capture_contract": contract.model_dump(mode="json"),
-        },
-        lower_authoring_input(_authored(definition, contracts=_contracts())).model_dump(
-            mode="json", by_alias=True
-        ),
+    definitions: list[Any] = [
+        {"kind": "capture_contract", "capture_contract": contract.model_dump(mode="json")},
+        _authored(definition, contracts=_contracts()).model_dump(mode="json", by_alias=True),
         # The capability the read slot names, unless the instance holds it (base kit).
         *_workspace_file_members(instance_id),
     ]
-    adapter = TypeAdapter(AuthoringChangeSetMember)
-    members.sort(
-        key=lambda item: authoring_member_identity(adapter.validate_python(item)).encode("utf-8")
-    )
-    compiled = transport.compile_authoring(
+    submitted = transport.write(
         instance_id,
-        payload={
-            "tag": "playbill-change-set-authoring-payload-v1",
-            "members": members,
-            "rationale": "An acquire Procedure that reads uploaded advisories.",
-        },
+        request=WriteRequest.model_validate(
+            {
+                "because": "An acquire Procedure that reads uploaded advisories.",
+                "definitions": definitions,
+                "accept": "never",
+            }
+        ),
     )
-    assert compiled.verdict == "passed", compiled.frontier
-    submitted = transport.submit_authoring_intent(
-        instance_id, str(compiled.certificate.intent_id), accept="never"
-    )
-    assert submitted.status.proposal_id is not None, submitted
+    assert submitted.proposal is not None, submitted
     _approve_and_activate(
         transport._client,  # type: ignore[arg-type]
         instance_id,
         transport.reviewer_key,  # type: ignore[attr-defined]
-        submitted.status.proposal_id,
+        submitted.proposal.proposal_id,
     )
 
 

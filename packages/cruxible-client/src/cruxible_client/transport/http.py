@@ -1741,7 +1741,7 @@ class CruxibleClient:
 
         response = self._client.post(
             f"/api/v1/{instance_id}/write",
-            json=request.model_dump(mode="json", exclude_none=True),
+            json=request.model_dump(mode="json", by_alias=True),
         )
         return self._parse_model(response, WriteOutcome)
 

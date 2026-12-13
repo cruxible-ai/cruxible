@@ -2502,6 +2502,8 @@ class Tx:
                         repair_line="Refresh and rebuild the transaction at the current head.",
                     )
 
+        if request_at == "head":
+            request_at = None
         request = WriteRequest(
             because=self._because,
             definitions=tuple(self._definitions),
