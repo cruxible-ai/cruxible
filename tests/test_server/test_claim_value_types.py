@@ -63,11 +63,19 @@ def _claim_type(predicate: str, value: str) -> ClaimType:
 
 
 def _landed(transport: CruxibleClient, instance_id: str, payload: object) -> None:
-    submitted = transport.submit_authoring_input(
+    from cruxible_client.contracts.write import WriteRequest
+
+    if isinstance(payload, ChangeSetInput):
+        definitions = payload.members
+        because = payload.rationale or "Author definitions."
+    else:
+        definitions = (payload,)  # type: ignore[assignment]
+        because = "Author definition."
+    outcome = transport.write(
         instance_id,
-        input=payload.model_dump(mode="json"),  # type: ignore[attr-defined]
+        request=WriteRequest(because=because, definitions=definitions),
     )
-    assert submitted.model_dump(mode="json")["outcome"]["status"] == "landed", submitted
+    assert outcome.status == "accepted", outcome
 
 
 @pytest.fixture
@@ -122,14 +130,18 @@ def test_capture_and_key_valued_claims_are_written_and_read_back(
 
 
 def test_set_writes_a_capture_valued_field(work_item: tuple[CruxibleClient, str]) -> None:
+    from cruxible_client.contracts.write import as_write_request
+
     transport, instance_id = work_item
-    outcome = transport.set(
+    outcome = transport.write(
         instance_id,
-        request=SetRequest(
-            subject="project.work_item/replace-me",
-            field="project.work_item.attachment",
-            value=DIGEST,
-            because="The attached file.",
+        request=as_write_request(
+            SetRequest(
+                subject="project.work_item/replace-me",
+                field="project.work_item.attachment",
+                value=DIGEST,
+                because="The attached file.",
+            )
         ),
     )
     assert outcome.status == "accepted", outcome
@@ -138,26 +150,32 @@ def test_set_writes_a_capture_valued_field(work_item: tuple[CruxibleClient, str]
 def test_set_writes_key_valued_fields(work_item: tuple[CruxibleClient, str]) -> None:
     """``set`` checks a key value with the kind's identity rules, as acceptance does."""
 
+    from cruxible_client.contracts.write import as_write_request
+
     transport, instance_id = work_item
     for field in ("project.work_item.parent", "project.work_item.parent_slug"):
-        outcome = transport.set(
+        outcome = transport.write(
             instance_id,
-            request=SetRequest(
-                subject="project.work_item/replace-me",
-                field=field,
-                value="replace-me",
-                because="Its parent item.",
+            request=as_write_request(
+                SetRequest(
+                    subject="project.work_item/replace-me",
+                    field=field,
+                    value="replace-me",
+                    because="Its parent item.",
+                )
             ),
         )
         assert outcome.status == "accepted", outcome
     # A key not in the kind's canonical form (its slug is casefolded) is refused.
-    refused = transport.set(
+    refused = transport.write(
         instance_id,
-        request=SetRequest(
-            subject="project.work_item/replace-me",
-            field="project.work_item.parent",
-            value="Replace-Me",
-            because="Its parent item.",
+        request=as_write_request(
+            SetRequest(
+                subject="project.work_item/replace-me",
+                field="project.work_item.parent",
+                value="Replace-Me",
+                because="Its parent item.",
+            )
         ),
     )
     assert refused.status == "refused"

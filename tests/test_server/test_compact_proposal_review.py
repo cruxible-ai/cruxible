@@ -4,20 +4,31 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Annotated, ClassVar, Literal
 
 import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
-from cruxible_client import Cruxible, CruxibleClient
+from cruxible_client import Cruxible, CruxibleClient, Field, Subject
 from cruxible_client.advanced import FileEvidence
 from cruxible_client.contracts.artifacts import ArtifactLifecycle
-from cruxible_client.contracts.authoring.inputs import ChangeSetInput, ClaimTypeSuccessionInput
+from cruxible_client.contracts.authoring.inputs import ClaimTypeSuccessionInput
 from cruxible_client.contracts.claim_types import claim_type_digest
 from cruxible_client.contracts.claims import ClaimType
 from cruxible_client.contracts.proposal_summary import ProposalReviewSummary
 from cruxible_client.contracts.shapes import EnumType
 from cruxible_core.cli.main import cli
+
+
+class _DemoItem(Subject):
+    """Tracked item."""
+
+    kind: ClassVar[str] = "demo.item"
+    slug: Annotated[str, Field(key=True, min_len=1, max_len=64)]
+    status: Annotated[Literal["draft", "active"], Field(description="Current status.")]
+    summary: Annotated[str | None, Field(min_len=1, max_len=200)] = None
+    notes: Annotated[str | None, Field(min_len=1, max_len=200)] = None
 
 
 def test_compact_proposal_review_json_on_25_claim_47_dependent_succession(
@@ -96,58 +107,55 @@ def test_compact_proposal_review_json_on_25_claim_47_dependent_succession(
             cx = Cruxible._from_client(transport, instance_id=instance_id, workspace=workspace)
 
             # Seed vocabulary and 25 root Claims with 47 downstream based_on dependents.
-            seed = cx.change_set(rationale="Seed demo.item vocabulary.")
-            seed.field("demo.item", "slug", "string{min_len: 1, max_len: 64}", key=True)
-            seed.field("demo.item", "status", "enum[draft, active]", description="Current status.")
-            seed.field("demo.item", "summary", "string{min_len: 1, max_len: 200}")
-            seed.field("demo.item", "notes", "string{min_len: 1, max_len: 200}")
-            seed.subject_kind(name="demo.item", description="Tracked item.")
-            assert seed.submit().outcome.status == "landed"
+            with cx.tx(because="Seed demo.item vocabulary.") as seed_tx:
+                seed_tx.schema(_DemoItem)
+            assert seed_tx.receipt is not None and seed_tx.receipt.status == "accepted"
             cx.refresh()
 
-            batch = cx.changes(because="Create 25 items with initial status.")
-            for i in range(25):
-                batch.create("demo.item", key=f"item-{i:02d}")
-                batch.set(
-                    f"demo.item/item-{i:02d}",
-                    "status",
-                    "draft",
-                    evidence=FileEvidence(file="spec.md#Details"),
-                )
-            written = batch.write()
-            assert written.status == "accepted", written
-            status_claims = [c.claim for c in written.changes if c.field == "status"]
+            with cx.tx(because="Create 25 items with initial status.") as batch_tx:
+                for i in range(25):
+                    batch_tx.put_raw(
+                        "demo.item",
+                        f"item-{i:02d}",
+                        status="draft",
+                        cite=FileEvidence(file="spec.md#Details"),
+                    )
+            assert batch_tx.receipt is not None and batch_tx.receipt.status == "accepted"
+            assert batch_tx.receipt.outcome is not None
+            status_claims = [
+                c.claim for c in batch_tx.receipt.outcome.changes if c.field == "status"
+            ]
             assert len(status_claims) == 25
             cx.refresh()
 
-            dep_batch = cx.changes(because="Create 47 dependent Claims.")
-            dep_count = 0
-            for i in range(25):
-                if dep_count < 47:
-                    dep_batch.set(
-                        f"demo.item/item-{i:02d}",
-                        "summary",
-                        f"Summary derived from item-{i:02d} status",
-                        based_on=[status_claims[i]],
-                        evidence=FileEvidence(file="spec.md#Details"),
-                    )
-                    dep_count += 1
-                if dep_count < 47:
-                    dep_batch.set(
-                        f"demo.item/item-{i:02d}",
-                        "notes",
-                        f"Secondary note derived from item-{i:02d} status",
-                        based_on=[status_claims[i]],
-                        evidence=FileEvidence(file="spec.md#Details"),
-                    )
-                    dep_count += 1
-            dep_written = dep_batch.write()
-            assert dep_written.status == "accepted", dep_written
+            with cx.tx(because="Create 47 dependent Claims.") as dep_tx:
+                dep_count = 0
+                for i in range(25):
+                    if dep_count < 47:
+                        dep_tx.update_raw(
+                            "demo.item",
+                            f"item-{i:02d}",
+                            summary=f"Summary derived from item-{i:02d} status",
+                            based_on=[status_claims[i]],
+                            cite=FileEvidence(file="spec.md#Details"),
+                        )
+                        dep_count += 1
+                    if dep_count < 47:
+                        dep_tx.update_raw(
+                            "demo.item",
+                            f"item-{i:02d}",
+                            notes=f"Secondary note derived from item-{i:02d} status",
+                            based_on=[status_claims[i]],
+                            cite=FileEvidence(file="spec.md#Details"),
+                        )
+                        dep_count += 1
+            assert dep_tx.receipt is not None and dep_tx.receipt.status == "accepted"
             cx.refresh()
 
             # Propose ClaimType succession carrying all 25 Claims (kept pending for review).
-            env = cx._accepted_claim_type_envelope("demo.item.status", cx.coordinate)
-            current_ct = ClaimType.model_validate(env)
+            proof = cx.get("ClaimType:demo.item.status", detail="proof").value
+            assert isinstance(proof, dict)
+            current_ct = ClaimType.model_validate(proof["envelope"])
             successor_ct = current_ct.model_copy(
                 update={
                     "value": current_ct.value.model_copy(
@@ -158,29 +166,19 @@ def test_compact_proposal_review_json_on_25_claim_47_dependent_succession(
                     ),
                 }
             )
-            cs = ChangeSetInput(
-                kind="change_set",
-                rationale="Add archived state to demo.item.status.",
-                members=(
+            with cx.tx(
+                because="Add archived state to demo.item.status.",
+                accept="never",
+            ) as succ_tx:
+                succ_tx.add_definitions(
                     ClaimTypeSuccessionInput(
                         kind="claim_type_succession",
                         successor=successor_ct,
                         carry_all=True,
-                    ),
-                ),
-            )
-            submitted = http.post(
-                f"/api/v1/{instance_id}/authoring/submit",
-                json={"input": cs.model_dump(mode="json"), "accept": "never"},
-            )
-            assert submitted.status_code == 200, submitted.text
-            body = submitted.json()
-            proposal_id = (
-                body.get("proposal_id")
-                or (body.get("outcome") or {}).get("proposal_id")
-                or (body.get("intent") or {}).get("proposal_id")
-            )
-            assert proposal_id, body
+                    )
+                )
+            assert succ_tx.receipt is not None and succ_tx.receipt.proposal_id is not None
+            proposal_id = succ_tx.receipt.proposal_id
 
             monkeypatch.setattr(
                 "cruxible_core.cli.commands._common._get_client",
@@ -345,7 +343,6 @@ def test_cli_next_json_is_compact_and_trims_alternatives_unless_verbose(
 ) -> None:
     """A4: cruxible next --json emits compact single-line JSON without duplicate fields."""
     from datetime import UTC, datetime
-    from typing import ClassVar
 
     from cruxible_client import Cruxible, Subject, cite
     from cruxible_client.contracts import NextResult
@@ -435,7 +432,6 @@ def test_proposal_review_hoists_repeated_citations_and_cited_texts(
 ) -> None:
     """A4: sibling claims deduplicate repeated exact citations and repeated excerpt texts."""
     from datetime import UTC, datetime
-    from typing import ClassVar
 
     from cruxible_client import Cruxible, Subject, cite
 

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Annotated, ClassVar
 
 import pytest
 import yaml
 from fastapi.testclient import TestClient
 
-from cruxible_client import Cruxible, CruxibleClient
+from cruxible_client import Cruxible, CruxibleClient, Field, Subject
 from cruxible_client.authoring.examples import authoring_example
 from cruxible_client.authoring.selectors import SourceSelectionError
 from cruxible_client.authoring.source_file import SourceFileError
@@ -17,9 +18,16 @@ from cruxible_client.contracts.authoring.inputs import (
     ChangeSetInput,
     ContractInput,
 )
-from cruxible_client.contracts.shapes import StringType
 from cruxible_client.contracts.vocabulary_file import VocabularyExportRefused
 from cruxible_client.contracts.workspace_layout import VOCABULARY_FILE_PATH
+from cruxible_client.contracts.write import WriteRequest
+
+
+class _DevItem(Subject):
+    """A work item."""
+
+    kind: ClassVar[str] = "dev.item"
+    slug: Annotated[str, Field(key=True, min_len=1, max_len=64, description="Readable slug.")]
 
 
 def _transport(http: TestClient) -> CruxibleClient:
@@ -62,12 +70,16 @@ def test_change_set_input_accepts_and_updates_capture_contract_end_to_end(
         }
     )
     assert isinstance(create_payload.members[1], CaptureContractInput)
-    submitted = transport.submit_authoring_input(
-        instance_id, input=create_payload.model_dump(mode="json")
+    submitted = transport.write(
+        instance_id,
+        request=WriteRequest(
+            because=create_payload.rationale or "Author contract and capture contract.",
+            definitions=create_payload.members,
+        ),
     )
-    assert submitted.model_dump(mode="json")["outcome"]["status"] == "landed", submitted
+    assert submitted.status == "accepted", submitted
 
-    # Revise the same CaptureContract using a merge-patch record inside a ChangeSetInput.
+    # Revise the same CaptureContract using a merge-patch record inside WriteRequest.
     update_payload = ChangeSetInput.model_validate(
         {
             "kind": "change_set",
@@ -83,10 +95,14 @@ def test_change_set_input_accepts_and_updates_capture_contract_end_to_end(
             ],
         }
     )
-    updated = transport.submit_authoring_input(
-        instance_id, input=update_payload.model_dump(mode="json")
+    updated = transport.write(
+        instance_id,
+        request=WriteRequest(
+            because=update_payload.rationale or "Retire capture contract.",
+            definitions=update_payload.members,
+        ),
     )
-    assert updated.model_dump(mode="json")["outcome"]["status"] == "landed", updated
+    assert updated.status == "accepted", updated
 
 
 def test_capability_example_submits_cleanly_with_its_contracts(
@@ -110,10 +126,14 @@ def test_capability_example_submits_cleanly_with_its_contracts(
         rationale="Author the example capability alongside its input and output contracts.",
         members=(summary_in, summary_out, capability),
     )
-    submitted = transport.submit_authoring_input(
-        instance_id, input=bundle.model_dump(mode="json", by_alias=True)
+    submitted = transport.write(
+        instance_id,
+        request=WriteRequest(
+            because=bundle.rationale or "Author capability with contracts.",
+            definitions=bundle.members,
+        ),
     )
-    assert submitted.model_dump(mode="json")["outcome"]["status"] == "landed", submitted
+    assert submitted.status == "accepted", submitted
 
 
 def test_sdk_protected_cruxible_paths_refuse_cleanly(
@@ -143,18 +163,9 @@ def test_vocabulary_export_preserves_pending_edit_protection(
     workspace = tmp_path / "ws"
     cx = _cx(http, instance_id, workspace)
 
-    changes = cx.changes(rationale="Seed one kind for vocabulary export check.")
-    changes.field(
-        "dev.item",
-        "slug",
-        StringType(min_len=1, max_len=64),
-        description="Readable slug.",
-        key=True,
-    )
-    changes.subject_kind(name="dev.item", description="A work item.")
-    prepared = changes.prepare()
-    assert not prepared.refused, prepared.diagnostics
-    assert prepared.submit().outcome.status == "landed"
+    with cx.tx(because="Seed one kind for vocabulary export check.") as seed_tx:
+        seed_tx.schema(_DevItem)
+    assert seed_tx.receipt is not None and seed_tx.receipt.status == "accepted"
     cx.refresh()
 
     cx.vocabulary.export()

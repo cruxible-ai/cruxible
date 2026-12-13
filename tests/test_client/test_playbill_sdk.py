@@ -28,7 +28,6 @@ from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.semantic import SemanticAddress
 from cruxible_core import __version__ as DAEMON_VERSION
 from tests.support.claim_types import claim_type as build_claim_type
-from tests.support.preflight_results import stub_preflight_result
 from tests.support.procedures import named, procedure_definition
 from tests.test_client._read_fakes import ClaimTypeRead
 
@@ -43,7 +42,6 @@ _COORDINATE = api.AcceptedCoordinate(
 
 class _Client:
     def __init__(self) -> None:
-        self.compiled: dict[str, Any] | None = None
         self.curation_observation: object | None = None
         self.coverage_observations: object | None = None
         self.curation_actions: list[tuple[str, dict[str, object]]] = []
@@ -204,24 +202,6 @@ class _Client:
 
     def suppress_curation(self, _instance_id: str, **values: object) -> api.CurationActionResult:
         return self._curation_action("suppress", values)
-
-    def compile_authoring(
-        self, _instance_id: str, **values: object
-    ) -> api.AuthoringPreflightResult:
-        self.compiled = dict(values)
-        return stub_preflight_result(intent_id="AIT-" + "1" * 32)
-
-    def get_authoring_intent(
-        self, _instance_id: str, _intent_id: str
-    ) -> api.AuthoringIntentViewRecord:
-        assert self.compiled is not None
-        return api.AuthoringIntentViewRecord(
-            intent={
-                "intent_id": "AIT-" + "1" * 32,
-                "intent_revision": 1,
-                "payload": self.compiled["payload"],
-            }
-        )
 
     def close(self) -> None:
         return None

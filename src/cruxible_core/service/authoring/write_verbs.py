@@ -58,6 +58,7 @@ from cruxible_client.contracts.authoring.models import (
     AuthoringExistingClaimDisposition,
     AuthoringIntent,
     AuthoringNoneClaimObject,
+    AuthoringPayload,
     AuthoringReferenceExpectation,
     AuthoringSlotExpectation,
     ChangeSetAuthoringPayload,
@@ -242,6 +243,7 @@ from cruxible_client.contracts.write import (
 )
 from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
 from cruxible_core.authoring.lowering import (
+    CHANGE_SET_SINGLETON_ONLY_MEMBERS,
     AuthoringLoweringError,
     claim_staging_order,
     subject_creation_paths,
@@ -5985,7 +5987,7 @@ def _first_cycle(edges: Mapping[int, set[int]]) -> tuple[int, ...]:
 
 @dataclass(frozen=True)
 class _Lowered:
-    payload: ChangeSetAuthoringPayload
+    payload: AuthoringPayload
     claim_ids: tuple[str, ...]
     identity_by_change: dict[int, str]
     # Maps canonical member identity back to the caller's original request change index
@@ -6201,8 +6203,14 @@ def _lower(
         for identity, (index, _member) in by_identity.items()
         if index is not None and index in planned_by_index
     }
+    singleton_types = tuple(item.payload for item in CHANGE_SET_SINGLETON_ONLY_MEMBERS)
+    payload: AuthoringPayload = (
+        cast(AuthoringPayload, members[0])
+        if len(members) == 1 and isinstance(members[0], singleton_types)
+        else ChangeSetAuthoringPayload(members=tuple(members), rationale=rationale)
+    )
     return _Lowered(
-        payload=ChangeSetAuthoringPayload(members=tuple(members), rationale=rationale),
+        payload=payload,
         claim_ids=tuple(claim_ids),
         identity_by_change=identity_by_change,
         request_change_by_identity=request_change_by_identity,
@@ -6289,7 +6297,7 @@ def _bind_pending(
     Work grows with this change set and indexed identity probes, never the instance.
     """
 
-    if not plan.pending:
+    if not plan.pending or not isinstance(lowered.payload, ChangeSetAuthoringPayload):
         return
     paths = subject_creation_paths(
         instance,
@@ -7201,7 +7209,11 @@ def _preflight_refusal(result: PreflightResult, lowered: _Lowered | None = None)
     first = diagnostics[0]
     change: int | None = None
     element = first.offending_element or ""
-    if lowered is not None and element.startswith("members["):
+    if (
+        lowered is not None
+        and isinstance(lowered.payload, ChangeSetAuthoringPayload)
+        and element.startswith("members[")
+    ):
         position = element[len("members[") :].split("]", 1)[0]
         if position.isdigit():
             identity = authoring_member_identity(lowered.payload.members[int(position)])
