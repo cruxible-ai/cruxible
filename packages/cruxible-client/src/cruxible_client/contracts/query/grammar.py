@@ -1012,6 +1012,7 @@ def query_filter_uses_retired_claim_role(query_filter: QueryFilter | None) -> bo
 
     if query_filter is None:
         return False
+    operands: tuple[QueryValueRef, ...]
     if isinstance(query_filter, QueryComparisonFilter):
         operands = (query_filter.left, query_filter.right)
     elif isinstance(query_filter, QueryMembershipFilter):
