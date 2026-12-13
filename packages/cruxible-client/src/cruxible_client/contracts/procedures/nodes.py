@@ -138,6 +138,15 @@ class ReadNode(_StrictProcedureModel):
                 raise ValueError("a Source read names its capture_contract")
             if self.logical_source is not None and not self.logical_source.strip():
                 raise ValueError("logical_source must be non-empty when declared")
+            if self.acquisition is not None and (
+                self.acquisition.on_stale == "omit"
+                or self.acquisition.on_unavailable == "omit"
+                or self.acquisition.on_oversized == "omit"
+            ):
+                raise ValueError(
+                    "a Source read requires a Capture at admission and does not support "
+                    "on_stale, on_unavailable, or on_oversized='omit'"
+                )
             if (
                 self.parameters != {}
                 or self.subject_kind is not None

@@ -1957,9 +1957,19 @@ def procedure_acquisition_rules(
     accepted: AcceptedProcedure,
     line_rules: Mapping[str, LineAcquisitionRule] | None = None,
 ) -> dict[str, AcquisitionRule]:
-    """The run's acquisition rule per capture output: the Line's, else the core default."""
+    """The run's acquisition rule per capture output: Line > Source binding > core default."""
 
-    return resolve_acquisition_rules(_source_input_names(accepted), line_rules=line_rules or {})
+    from cruxible_core.service.procedures.source_inputs import (
+        _effective_binding_rule,
+        governed_source_bindings,
+    )
+
+    rules = resolve_acquisition_rules(_source_input_names(accepted), line_rules=line_rules or {})
+    for binding in governed_source_bindings(accepted):
+        output_key = binding.get("output_key")
+        if isinstance(output_key, str) and output_key in rules:
+            rules[output_key] = _effective_binding_rule(rules, output_key, binding)
+    return rules
 
 
 def _plan_selection_decision(

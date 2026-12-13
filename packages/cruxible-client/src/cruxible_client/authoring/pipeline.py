@@ -3208,7 +3208,7 @@ class PipelineDraft:
                         )
                     state_step_specs.append((inp, claim_subj_param, resolved_sk))
 
-        state_only = not file_step_specs and not direct_capture_inputs
+        state_only = not file_step_specs and not direct_capture_inputs and not source_step_specs
         observed_at_field: str | None = None
         if state_only or list_reads:
             candidate_obs = "cruxible_observed_at"

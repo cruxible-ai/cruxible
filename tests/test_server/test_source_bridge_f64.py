@@ -258,6 +258,13 @@ def test_snapshot_source_bridge_and_retirement_fail_closed(
         for n in snap_doc["definition"]["nodes"]
     )
     assert "source_bindings" not in snap_doc["definition"]["annotations"]["cruxible_pipeline_v1"]
+    # Source-backed pipeline is NOT misclassified as state-only: no cruxible_observed_at field.
+    in_contract_raw = snap_inst.blob_at(
+        snap_inst.accepted_coordinate().git_oid, "contracts/sec.snap_triage.in/v1.json"
+    )
+    assert in_contract_raw is not None
+    in_contract_doc = json.loads(in_contract_raw)
+    assert "cruxible_observed_at" not in in_contract_doc["fields"]
 
     reducer_file = tmp_path / "snap_reducer.py"
     reducer_file.write_text(

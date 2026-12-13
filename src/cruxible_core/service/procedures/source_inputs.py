@@ -834,6 +834,8 @@ def _effective_binding_rule(
                 updates["on_unavailable"] = raw_on_unavailable
             if raw_on_oversized in {"refuse", "omit"}:
                 updates["on_oversized"] = raw_on_oversized
+            if updates:
+                updates["declared_by"] = "line"
         return existing.model_copy(update=updates) if updates else existing
     decl_kwargs: dict[str, Any] = {}
     if isinstance(raw_max_age, str):
@@ -852,6 +854,26 @@ def _effective_binding_rule(
         {output_key: LineAcquisitionRule.model_validate(decl_kwargs)} if decl_kwargs else {}
     )
     return resolve_acquisition_rules((output_key,), line_rules=line_rules)[output_key]
+
+
+def _require_supported_binding_rule(output_key: str, rule: AcquisitionRule) -> None:
+    """Governed Source bindings require a Capture at admission; omission is unsupported."""
+
+    unsupported = [
+        name
+        for name, behavior in (
+            ("on_stale", rule.on_stale),
+            ("on_unavailable", rule.on_unavailable),
+            ("on_oversized", rule.on_oversized),
+        )
+        if behavior == "omit"
+    ]
+    if unsupported:
+        raise TriggerCaptureRefused(
+            "trigger_capture_invalid",
+            f"Governed Source binding {output_key!r} does not support omission policy "
+            f"({', '.join(f'{name}=omit' for name in unsupported)}); use 'refuse'.",
+        )
 
 
 def _latest_source_capture_record(
@@ -1239,6 +1261,7 @@ def bind_governed_source_captures(
                         f"governed root/path ({ws_source.spec.root}:{ws_source.spec.path}).",
                     )
                 ws_rule = _effective_binding_rule(rules, output_key, binding)
+                _require_supported_binding_rule(output_key, ws_rule)
                 ws_failure = capture_selection_failure(
                     ws_rule, already_env, evaluation_time=evaluation_time
                 )
@@ -1296,6 +1319,7 @@ def bind_governed_source_captures(
                 f"{source.source_class!r}; re-author the pipeline for the new source class.",
             )
         rule = _effective_binding_rule(rules, output_key, binding)
+        _require_supported_binding_rule(output_key, rule)
         if output_key in already:
             # Already bound via trigger_input: verify exact governed Source identity,
             # snapshot body commitment, remote origin law, and binding acquisition rule.
