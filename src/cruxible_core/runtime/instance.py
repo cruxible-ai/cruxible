@@ -81,6 +81,7 @@ from cruxible_core.authoring.assignment_records import SubjectAssignmentRecords
 from cruxible_core.compiler.assembler import ProjectionAssembler
 from cruxible_core.compiler.compiler import (
     current_compiler_coordinate,
+    merkle_domains_for_compiler,
     require_installed_compiler,
 )
 from cruxible_core.compiler.projection_artifacts import (
@@ -2083,7 +2084,9 @@ class PlaybillInstance:
             receive_limits=self._receive_limits,
             require_writable=self.require_writable,
             ledger_publisher=self.request_ledger_mirror,
-            tree_state_provider=derive_indexed_state,
+            tree_state_provider=lambda tree: derive_indexed_state(
+                tree, domains=merkle_domains_for_compiler(self.accepted_coordinate().compiler)
+            ),
         )
 
     def bind_receive_limits(self, limits: ProposalReceiveLimits) -> None:
@@ -2818,6 +2821,8 @@ class PlaybillInstance:
         if self._accepted_history_index.path.parent != paths["projections"]:
             raise ProjectionIntegrityError("history index storage binding changed")
 
+        blobs_by_seq: dict[int, Mapping[str, bytes]] = {}
+
         def envelopes(
             sequence: int, indexed_revision: Callable[[str, str], int]
         ) -> tuple[ArtifactEnvelopeRow, ...]:
@@ -2857,6 +2862,7 @@ class PlaybillInstance:
                         limits=TreeReadLimits(),
                     )
                 }
+                blobs_by_seq[sequence] = sources
                 return parse_static_owners(sources, accepted=coordinate).envelopes
             # A successor needs envelopes only for its changed members, published
             # or not. Read their bytes at this generation. The index supplies
@@ -2869,15 +2875,77 @@ class PlaybillInstance:
                 for path in changed
                 if is_candidate_card_path(path) or registered_path_kind(path) != "changeset"
             )
+            member_blobs = self._ledger.blobs_at(generation.oid, member_paths)
+            blobs_by_seq[sequence] = member_blobs
             parsed = parse_static_owners(
-                self._ledger.blobs_at(generation.oid, member_paths),
+                member_blobs,
                 accepted=coordinate,
                 indexed_revision=indexed_revision,
             )
             selected = frozenset(changed)
             return tuple(row for row in parsed.envelopes if row.path in selected)
 
-        with self._accepted_history_index.read(recovered, envelopes, at=at) as reader:
+        def links(sequence: int) -> tuple[tuple[str, str, str], ...]:
+            from cruxible_client.contracts.accepted_attestations import parse_accepted_attestation
+            from cruxible_client.contracts.claims import SubjectClaimObject, parse_claim
+            from cruxible_client.contracts.documents import parse_document
+            from cruxible_client.contracts.notes import parse_note
+
+            sources = blobs_by_seq.pop(sequence, None)
+            if sources is None:
+                generation = recovered.history[sequence]
+                entries = self._ledger.list_tree_with_sizes(
+                    generation.oid,
+                    paths=("claims", "attestations", "notes", "documents"),
+                )
+                if not entries:
+                    return ()
+                sources = self._ledger.blobs_at(
+                    generation.oid, tuple(entry.path for entry in entries)
+                )
+            rows: list[tuple[str, str, str]] = []
+            for path, raw in sources.items():
+                if path.startswith("claims/"):
+                    claim = parse_claim(raw, path=path)
+                    subj_path = claim.statement.subject.artifact_path
+                    rows.append((subj_path, path, "claim_subject"))
+                    if subj_path.startswith("subjects/"):
+                        subj_kind = subj_path[len("subjects/") :].split("/", 1)[0]
+                        if subj_kind:
+                            rows.append((subj_kind, path, "claim_subject_kind"))
+                    if isinstance(claim.statement.object, SubjectClaimObject):
+                        rows.append(
+                            (claim.statement.object.address.artifact_path, path, "claim_object")
+                        )
+                    for pin in claim.pins:
+                        if pin.target.kind == "Claim":
+                            rows.append((pin.target.qualified, path, "claim_pin"))
+                    if claim.backing is not None:
+                        for digest in getattr(claim.backing, "input_claim_digests", ()) or ():
+                            rows.append((str(digest), path, "claim_input_digest"))
+                elif path.startswith("attestations/"):
+                    att = parse_accepted_attestation(raw, path=path)
+                    rows.append((att.statement.claim_identity.qualified, path, "attestation_claim"))
+                elif path.startswith("notes/"):
+                    note = parse_note(raw, path=path)
+                    for target in note.about:
+                        if target.kind == "Subject":
+                            rows.append((f"subjects/{target.name}.json", path, "note_about"))
+                elif path.startswith("documents/"):
+                    doc = parse_document(raw, path=path)
+                    for link in doc.links:
+                        if (
+                            link.indexed
+                            and link.relation == "about"
+                            and link.target_identity.startswith("Subject:")
+                        ):
+                            subj_ref = link.target_identity.removeprefix("Subject:")
+                            rows.append((f"subjects/{subj_ref}.json", path, "doc_about"))
+            return tuple(rows)
+
+        with self._accepted_history_index.read(
+            recovered, envelopes, at=at, load_links=links
+        ) as reader:
             yield reader
 
     def _generation_for_oid(self, oid: str) -> RecoveredGeneration | None:
@@ -3249,6 +3317,11 @@ class PlaybillInstance:
         last holder closed cleanly is handed out again instead of rebinding.
         """
 
+        from cruxible_core.runtime.direct_ledger import active_direct_ledger_handle
+
+        direct = active_direct_ledger_handle(self, coordinate)
+        if direct is not None:
+            return direct
         pool = _PROJECTION_POOL.get()
         if pool is None:
             return self._bind_accepted_projection(coordinate)
@@ -3353,6 +3426,15 @@ class PlaybillInstance:
 
         directory = self._validated_paths(self.root, self.descriptor.storage)["projections"]
         return self.historical_projections.clear(publication_directory=directory)
+
+    def has_retained_projection(self, coordinate: AcceptedProjectionCoordinate) -> bool:
+        """Whether ``coordinate`` is currently served or retained without rebuilding."""
+
+        if coordinate == self.accepted_coordinate():
+            return True
+        directory = self._validated_paths(self.root, self.descriptor.storage)["projections"]
+        manifest_path = directory / self._manifest_name_for_coordinate(coordinate, directory)
+        return manifest_path.exists()
 
     def bind_retained_accepted_projection(
         self,
@@ -3834,7 +3916,9 @@ class PlaybillInstance:
                     self, coordinate, predicates=predicates, subject_kinds=subject_kinds
                 )
             ),
-            tree_state_provider=derive_indexed_state,
+            tree_state_provider=lambda tree: derive_indexed_state(
+                tree, domains=merkle_domains_for_compiler(base.compiler)
+            ),
             accepted_tree_provider=self.immutable_tree_at,
             claim_law_provider=self.accepted_claim_law_evidence,
             attestation_principal_provider=self.accepted_principal,

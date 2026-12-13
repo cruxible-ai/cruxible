@@ -38,8 +38,8 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable
-from contextlib import AbstractContextManager, ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -160,6 +160,9 @@ class HistoricalProjectionBudget:
     cache_max_entries: int = 4
     #: Idle time-to-live in seconds before a cached ephemeral snapshot is reaped.
     cache_ttl_seconds: float = 15.0
+    #: When True, evicted historical reads skip ephemeral projection builds and
+    #: use the bounded direct-ledger path directly (zero temp piece files).
+    prefer_direct_ledger: bool = False
 
     def __post_init__(self) -> None:
         if self.max_active_builds < 1:
@@ -364,6 +367,9 @@ class HistoricalBuildStats:
     peak_retained_citation_bytes: int = 0
     peak_estimated_sqlite_memory_bytes: int = 0
     last_measured_process_rss_bytes: int | None = None
+    direct_ledger_reads: int = 0
+    direct_ledger_fallbacks: int = 0
+    direct_ledger_refusals: int = 0
 
 
 @dataclass
@@ -978,13 +984,16 @@ class HistoricalProjectionCoordinator:
         *,
         budget: HistoricalProjectionBudget | None = None,
         clock: Callable[[], float] = time.monotonic,
+        on_fallback_notice: Callable[[str], None] | None = None,
     ) -> None:
         self._budget = budget or HistoricalProjectionBudget()
         self._clock = clock
+        self._on_fallback_notice = on_fallback_notice
         self._use_real_timer = clock is time.monotonic
         self._lock = threading.Lock()
         self._slot_cond = threading.Condition(self._lock)
         self._inflight: dict[HistoricalSnapshotKey, _InFlightBuild] = {}
+        self._active_direct_builds = 0
         # OrderedDict preserves LRU order for idle cached entries (oldest at front).
         self._ready: OrderedDict[HistoricalSnapshotKey, _SnapshotEntry] = OrderedDict()
         # Every live unremoved entry (including invalidated ones still held by active
@@ -1023,6 +1032,9 @@ class HistoricalProjectionCoordinator:
         self._cache_evictions_ttl = 0
         self._cache_evictions_lru = 0
         self._cache_evictions_explicit = 0
+        self._direct_ledger_reads = 0
+        self._direct_ledger_fallbacks = 0
+        self._direct_ledger_refusals = 0
         self._recent_events: deque[HistoricalBuildEvent] = deque(maxlen=_MAX_RECENT_EVENTS)
 
     @property
@@ -1044,7 +1056,7 @@ class HistoricalProjectionCoordinator:
                 1 for e in self._entries.values() if e.refcount == 0 and e.pending_waiters == 0
             )
             result = HistoricalBuildStats(
-                active_builds=len(self._inflight),
+                active_builds=self._active_build_count_locked(),
                 peak_active_builds=self._peak_active_builds,
                 active_waiters=self._active_waiters,
                 peak_waiters=self._peak_waiters,
@@ -1078,6 +1090,9 @@ class HistoricalProjectionCoordinator:
                 cache_evictions_ttl=self._cache_evictions_ttl,
                 cache_evictions_lru=self._cache_evictions_lru,
                 cache_evictions_explicit=self._cache_evictions_explicit,
+                direct_ledger_reads=self._direct_ledger_reads,
+                direct_ledger_fallbacks=self._direct_ledger_fallbacks,
+                direct_ledger_refusals=self._direct_ledger_refusals,
                 recent_events=tuple(self._recent_events),
             )
         self._perform_cleanups(to_clean)
@@ -1088,6 +1103,165 @@ class HistoricalProjectionCoordinator:
 
         with self._lock:
             return path in self._live_dirs
+
+    def has_cached_snapshot(
+        self, directory: Path, coordinate: AcceptedProjectionCoordinate
+    ) -> bool:
+        """Whether a live or idle-cached ephemeral snapshot already exists for ``coordinate``."""
+
+        key = HistoricalSnapshotKey.for_coordinate(directory, coordinate)
+        with self._lock:
+            now = self._clock()
+            existing = self._ready.get(key)
+            if existing is None or existing.invalidated or existing.removed:
+                return False
+            if existing.refcount > 0 or existing.pending_waiters > 0:
+                return True
+            ttl = self._budget.cache_ttl_seconds
+            return ttl > 0 and (now - existing.last_used_monotonic) < ttl
+
+    def notify_direct_ledger_fallback(self, notice: str) -> None:
+        """Invoke the optional notice hook before starting slow direct-ledger work."""
+
+        callback = self._on_fallback_notice
+        if callback is not None:
+            callback(notice)
+
+    def _active_build_count_locked(self) -> int:
+        return len(self._inflight) + self._active_direct_builds
+
+    @contextmanager
+    def acquire_direct_ledger_slot(
+        self,
+        *,
+        directory: Path,
+        coordinate: AcceptedProjectionCoordinate,
+        reason: str,
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[None]:
+        """Acquire one shared concurrent-build admission slot for a direct-ledger read.
+
+        Direct-ledger in-memory indexes share ``max_active_builds``, ``max_waiters``,
+        and ``wait_timeout_seconds`` with ephemeral projection builds so concurrent
+        reads cannot multiply resident in-memory SQLite working sets past the cap.
+        """
+        key = HistoricalSnapshotKey.for_coordinate(directory, coordinate)
+        deadline = self._clock() + self._budget.wait_timeout_seconds
+        acquired = False
+        try:
+            with self._lock:
+                while self._active_build_count_locked() >= self._budget.max_active_builds:
+                    now = self._clock()
+                    remaining = deadline - now
+                    if remaining <= 0:
+                        self._builds_refused_timeout += 1
+                        self._record_event_locked(
+                            reason=reason,
+                            key=key,
+                            outcome="refused_timeout",
+                            wall_ms=0.0,
+                            tree_bytes=0,
+                            estimated_memory_bytes=0,
+                            staging_peak_bytes=0,
+                            piece_bytes=0,
+                            detail="timed out waiting for direct-ledger build slot",
+                        )
+                        raise _refusal_wait_timeout(
+                            timeout_seconds=self._budget.wait_timeout_seconds,
+                            active_builds=self._active_build_count_locked(),
+                            stage="a historical build slot",
+                        )
+                    if self._active_waiters >= self._budget.max_waiters:
+                        self._builds_refused_busy += 1
+                        self._record_event_locked(
+                            reason=reason,
+                            key=key,
+                            outcome="refused_busy",
+                            wall_ms=0.0,
+                            tree_bytes=0,
+                            estimated_memory_bytes=0,
+                            staging_peak_bytes=0,
+                            piece_bytes=0,
+                            detail="waiter queue saturated waiting for direct-ledger build slot",
+                        )
+                        raise _refusal_busy(
+                            active_builds=self._active_build_count_locked(),
+                            waiters=self._active_waiters,
+                            max_waiters=self._budget.max_waiters,
+                        )
+                    self._active_waiters += 1
+                    self._peak_waiters = max(self._peak_waiters, self._active_waiters)
+                    try:
+                        wait_slice = min(remaining, 0.05) if cancel_event is not None else remaining
+                        self._slot_cond.wait(timeout=wait_slice)
+                    finally:
+                        self._active_waiters -= 1
+                    if cancel_event is not None and cancel_event.is_set():
+                        self._builds_refused_timeout += 1
+                        raise _refusal_wait_timeout(
+                            timeout_seconds=self._budget.wait_timeout_seconds,
+                            active_builds=self._active_build_count_locked(),
+                            stage="a historical build slot (cancelled)",
+                        )
+                self._active_direct_builds += 1
+                self._peak_active_builds = max(
+                    self._peak_active_builds, self._active_build_count_locked()
+                )
+                acquired = True
+            yield
+        finally:
+            if acquired:
+                with self._lock:
+                    self._active_direct_builds -= 1
+                    self._slot_cond.notify_all()
+
+    def record_direct_ledger_event(
+        self,
+        *,
+        directory: Path,
+        coordinate: AcceptedProjectionCoordinate,
+        reason: str,
+        outcome: str,
+        wall_ms: float = 0.0,
+        scanned_bytes: int = 0,
+        estimated_memory_bytes: int = 0,
+        retained_citation_bytes: int = 0,
+        estimated_sqlite_memory_bytes: int = 0,
+        detail: str | None = None,
+    ) -> None:
+        """Record observability counters and event for one direct-ledger historical read."""
+
+        key = HistoricalSnapshotKey.for_coordinate(directory, coordinate)
+        with self._lock:
+            if outcome == "direct_ledger":
+                self._direct_ledger_reads += 1
+            elif outcome == "direct_ledger_fallback":
+                self._direct_ledger_reads += 1
+                self._direct_ledger_fallbacks += 1
+            elif outcome == "direct_ledger_refused":
+                self._direct_ledger_refusals += 1
+            self._peak_estimated_memory_bytes = max(
+                self._peak_estimated_memory_bytes, estimated_memory_bytes
+            )
+            self._peak_retained_citation_bytes = max(
+                self._peak_retained_citation_bytes, retained_citation_bytes
+            )
+            self._peak_estimated_sqlite_memory_bytes = max(
+                self._peak_estimated_sqlite_memory_bytes, estimated_sqlite_memory_bytes
+            )
+            self._record_event_locked(
+                reason=reason,
+                key=key,
+                outcome=outcome,
+                wall_ms=wall_ms,
+                tree_bytes=scanned_bytes,
+                estimated_memory_bytes=estimated_memory_bytes,
+                staging_peak_bytes=0,
+                piece_bytes=0,
+                detail=detail,
+                retained_citation_bytes=retained_citation_bytes,
+                estimated_sqlite_memory_bytes=estimated_sqlite_memory_bytes,
+            )
 
     def sweep_expired(self) -> int:
         """Evict any idle cached ephemeral snapshots whose TTL has elapsed."""
@@ -1370,7 +1544,7 @@ class HistoricalProjectionCoordinator:
                                 detail="waiter queue saturated joining in-flight build",
                             )
                             raise_exc = _refusal_busy(
-                                active_builds=len(self._inflight),
+                                active_builds=self._active_build_count_locked(),
                                 waiters=self._active_waiters,
                                 max_waiters=self._budget.max_waiters,
                             )
@@ -1380,7 +1554,7 @@ class HistoricalProjectionCoordinator:
                             self._peak_waiters = max(self._peak_waiters, self._active_waiters)
                             inflight_to_join = inflight
                     # 3. Active distinct builds cap: wait for a build slot (bounded).
-                    elif len(self._inflight) >= self._budget.max_active_builds:
+                    elif self._active_build_count_locked() >= self._budget.max_active_builds:
                         remaining = deadline - now
                         if remaining <= 0:
                             self._builds_refused_timeout += 1
@@ -1397,7 +1571,7 @@ class HistoricalProjectionCoordinator:
                             )
                             raise_exc = _refusal_wait_timeout(
                                 timeout_seconds=self._budget.wait_timeout_seconds,
-                                active_builds=len(self._inflight),
+                                active_builds=self._active_build_count_locked(),
                                 stage="a historical build slot",
                             )
                         elif self._active_waiters >= self._budget.max_waiters:
@@ -1414,7 +1588,7 @@ class HistoricalProjectionCoordinator:
                                 detail="waiter queue saturated waiting for build slot",
                             )
                             raise_exc = _refusal_busy(
-                                active_builds=len(self._inflight),
+                                active_builds=self._active_build_count_locked(),
                                 waiters=self._active_waiters,
                                 max_waiters=self._budget.max_waiters,
                             )
@@ -1434,7 +1608,7 @@ class HistoricalProjectionCoordinator:
                                 self._builds_refused_timeout += 1
                                 raise_exc = _refusal_wait_timeout(
                                     timeout_seconds=self._budget.wait_timeout_seconds,
-                                    active_builds=len(self._inflight),
+                                    active_builds=self._active_build_count_locked(),
                                     stage="a historical build slot (cancelled)",
                                 )
                     else:
@@ -1537,7 +1711,8 @@ class HistoricalProjectionCoordinator:
                                     self._live_dirs.add(ephemeral_dir)
                                     self._builds_started += 1
                                     self._peak_active_builds = max(
-                                        self._peak_active_builds, len(self._inflight)
+                                        self._peak_active_builds,
+                                        self._active_build_count_locked(),
                                     )
                                     self._update_peaks_locked()
 
@@ -1654,7 +1829,7 @@ class HistoricalProjectionCoordinator:
                     )
                     raise _refusal_wait_timeout(
                         timeout_seconds=self._budget.wait_timeout_seconds,
-                        active_builds=len(self._inflight),
+                        active_builds=self._active_build_count_locked(),
                         stage="an in-flight historical projection build",
                     )
 
@@ -2366,7 +2541,7 @@ class HistoricalProjectionCoordinator:
                 estimated_memory_bytes=estimated_memory_bytes,
                 staging_peak_bytes=staging_peak_bytes,
                 piece_bytes=piece_bytes,
-                active_builds=len(self._inflight),
+                active_builds=self._active_build_count_locked(),
                 cached_bytes=cached,
                 detail=detail,
                 promotion_output_bytes=promotion_output_bytes,

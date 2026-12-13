@@ -115,8 +115,19 @@ CREATE INDEX revision_counts_by_path ON member_revision_counts(path,sequence);
 CREATE INDEX members_by_path_digest
  ON accepted_member_locations(member_path,artifact_digest,sequence);
 """
+_LINKS_SCHEMA = """
+CREATE TABLE artifact_links (
+ sequence INTEGER NOT NULL REFERENCES accepted_generations(sequence),
+ target_key TEXT NOT NULL,
+ source_path TEXT NOT NULL,
+ link_kind TEXT NOT NULL,
+ PRIMARY KEY(sequence,target_key,source_path,link_kind)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX links_by_target
+ ON artifact_links(target_key,link_kind,sequence,source_path);
+"""
 _BASE_SCHEMA = _HISTORY_SCHEMA + _MEMBER_SCHEMA + _GENERATION_ROOT_INDEX
-_SCHEMA = _BASE_SCHEMA + _REVISION_SCHEMA
+_SCHEMA = _BASE_SCHEMA + _REVISION_SCHEMA + _LINKS_SCHEMA
 
 
 def _index_revision_counts(
@@ -238,6 +249,7 @@ def _expected_schema(schema: str) -> list[tuple[object, ...]]:
 
 
 _EXPECTED_SCHEMA = _expected_schema(_SCHEMA)
+_PRE_LINKS_SCHEMA = _expected_schema(_BASE_SCHEMA + _REVISION_SCHEMA)
 _PRE_REVISION_SCHEMA = _expected_schema(_BASE_SCHEMA)
 _PRE_MEMBER_SCHEMA = _expected_schema(_HISTORY_SCHEMA)
 _PRE_ROOT_INDEX_SCHEMA = _expected_schema(_HISTORY_SCHEMA + _MEMBER_SCHEMA)
@@ -1131,6 +1143,21 @@ class HistoryReader:
         ).fetchall()
         return tuple(row[0] for row in rows)
 
+    def revision_of(self, path: str, artifact_digest: str) -> int:
+        """Return the projected revision count of ``(path, artifact_digest)`` at this cutoff."""
+        row = self._connection.execute(
+            "SELECT member_count FROM member_revision_counts "
+            "WHERE path=? AND sequence<=? ORDER BY sequence DESC LIMIT 1",
+            (path, self.sequence),
+        ).fetchone()
+        count = int(row[0]) if row is not None else 0
+        found = self._connection.execute(
+            "SELECT 1 FROM accepted_member_locations "
+            "WHERE member_path=? AND artifact_digest=? AND sequence<=? LIMIT 1",
+            (path, artifact_digest, self.sequence),
+        ).fetchone()
+        return count if found else count + 1
+
     def artifact(
         self, artifact_digest: str, *, identity: str | None = None
     ) -> ArtifactVersionLocation | None:
@@ -1220,8 +1247,41 @@ class HistoryReader:
             )
         )
 
+    def linked_paths(
+        self,
+        *,
+        target_keys: Iterable[str],
+        link_kinds: Sequence[str],
+    ) -> tuple[str, ...]:
+        """Return distinct source paths linked to ``target_keys`` at ``sequence <= self.sequence``.
 
+        Returns a coordinate-bounded candidate superset using the indexed
+        ``links_by_target`` lookup. Callers verify presence against the
+        authenticated ledger tree at the target coordinate.
+        """
+        keys = tuple(dict.fromkeys(str(k) for k in target_keys if k))
+        kinds = tuple(dict.fromkeys(str(k) for k in link_kinds if k))
+        if not keys or not kinds:
+            return ()
+        kind_placeholders = ",".join("?" for _ in kinds)
+        found: set[str] = set()
+        for start in range(0, len(keys), 400):
+            chunk = keys[start : start + 400]
+            key_placeholders = ",".join("?" for _ in chunk)
+            for (source_path,) in self._connection.execute(
+                "SELECT DISTINCT source_path FROM artifact_links "
+                f"WHERE target_key IN ({key_placeholders}) "
+                f"AND link_kind IN ({kind_placeholders}) "
+                "AND sequence<=?",
+                (*chunk, *kinds, self.sequence),
+            ):
+                found.add(str(source_path))
+        return tuple(sorted(found))
+
+
+ArtifactLinkRow = tuple[str, str, str]
 EnvelopeLoader = Callable[[int, Callable[[str, str], int]], Sequence[ArtifactEnvelopeRow]]
+LinkLoader = Callable[[int], Sequence[ArtifactLinkRow]]
 
 
 _HISTORY_CHAIN_SEED = "sha256:" + "0" * 64
@@ -1237,6 +1297,7 @@ def _generation_rows_digest(connection: sqlite3.Connection, previous: str, seque
         "SELECT * FROM artifact_versions WHERE occurrence_sequence=? "
         "ORDER BY identity,artifact_digest",
         "SELECT * FROM accepted_member_locations WHERE sequence=? ORDER BY member_ordinal",
+        "SELECT * FROM artifact_links WHERE sequence=? ORDER BY target_key,source_path,link_kind",
     ):
         for row in connection.execute(sql, (sequence,)):
             digest.update(json.dumps(list(row), separators=(",", ":")).encode() + b"\n")
@@ -1686,13 +1747,19 @@ class AcceptedHistoryIndex:
                 connection.executescript(_MEMBER_SCHEMA)
                 connection.executescript(_GENERATION_ROOT_INDEX)
                 connection.executescript(_REVISION_SCHEMA)
+                connection.executescript(_LINKS_SCHEMA)
                 self.invalidate()
             elif schema == _PRE_ROOT_INDEX_SCHEMA:
                 connection.executescript(_GENERATION_ROOT_INDEX)
                 connection.executescript(_REVISION_SCHEMA)
+                connection.executescript(_LINKS_SCHEMA)
                 self.invalidate()
             elif schema == _PRE_REVISION_SCHEMA:
                 connection.executescript(_REVISION_SCHEMA)
+                connection.executescript(_LINKS_SCHEMA)
+                self.invalidate()
+            elif schema == _PRE_LINKS_SCHEMA:
+                connection.executescript(_LINKS_SCHEMA)
                 self.invalidate()
             stamp = self._file_stamp()
             self._writer_identity = None if stamp is None else stamp[:2]
@@ -1749,6 +1816,7 @@ class AcceptedHistoryIndex:
         load_envelopes: EnvelopeLoader,
         *,
         at: AcceptedCoordinate | None = None,
+        load_links: LinkLoader | None = None,
     ) -> Iterator[HistoryReader]:
         try:
             clean = self._clean_snapshot(recovered)
@@ -1788,7 +1856,9 @@ class AcceptedHistoryIndex:
             return
         if _DETACHED_READS.get():
             try:
-                with self._detached_read(recovered, load_envelopes, at=at) as reader:
+                with self._detached_read(
+                    recovered, load_envelopes, at=at, load_links=load_links
+                ) as reader:
                     yield reader
             except sqlite3.DatabaseError as exc:
                 raise ProjectionIntegrityError(
@@ -1817,7 +1887,7 @@ class AcceptedHistoryIndex:
                         ready = self._verified_through(writer, recovered)
                     elif ready is None and self._chain is not None:
                         ready = self._reverified_after_drift(writer)
-                    self._sync(writer, recovered, load_envelopes, ready)
+                    self._sync(writer, recovered, load_envelopes, ready, load_links=load_links)
                     published_stamp = commit_working_write(
                         writer, self._file_stamp, before_commit, snapshots=self._snapshots
                     )
@@ -1905,6 +1975,7 @@ class AcceptedHistoryIndex:
         load_envelopes: EnvelopeLoader,
         *,
         at: AcceptedCoordinate | None,
+        load_links: LinkLoader | None = None,
     ) -> Iterator[HistoryReader]:
         """Serve one read from a private in-memory copy, leaving the working file as it is.
 
@@ -1930,7 +2001,7 @@ class AcceptedHistoryIndex:
                     ready = None if recorded is None else recorded[0]
                     if recorded is not None and before is not None:
                         self._adopt_verified_file(recovered, before, *recorded)
-            self._sync(connection, recovered, load_envelopes, ready)
+            self._sync(connection, recovered, load_envelopes, ready, load_links=load_links)
             reader = HistoryReader(connection, recovered.head.sequence, self._canonical_records)
             reader.resolve(
                 AcceptedCoordinate(
@@ -2014,11 +2085,16 @@ class AcceptedHistoryIndex:
             memory.executescript(_MEMBER_SCHEMA)
             memory.executescript(_GENERATION_ROOT_INDEX)
             memory.executescript(_REVISION_SCHEMA)
+            memory.executescript(_LINKS_SCHEMA)
         elif schema == _PRE_ROOT_INDEX_SCHEMA:
             memory.executescript(_GENERATION_ROOT_INDEX)
             memory.executescript(_REVISION_SCHEMA)
+            memory.executescript(_LINKS_SCHEMA)
         elif schema == _PRE_REVISION_SCHEMA:
             memory.executescript(_REVISION_SCHEMA)
+            memory.executescript(_LINKS_SCHEMA)
+        elif schema == _PRE_LINKS_SCHEMA:
+            memory.executescript(_LINKS_SCHEMA)
         else:
             raise ProjectionIntegrityError("history index schema differs; rebuild required")
         return False
@@ -2029,6 +2105,8 @@ class AcceptedHistoryIndex:
         recovered: RecoveredInstanceState,
         load_envelopes: EnvelopeLoader,
         ready: tuple[int, str, str, str, int] | None,
+        *,
+        load_links: LinkLoader | None = None,
     ) -> None:
         history = recovered.history
         start = 0
@@ -2049,6 +2127,9 @@ class AcceptedHistoryIndex:
         )
         connection.execute(
             "DELETE FROM member_revision_counts WHERE sequence>?", (recovered.head.sequence,)
+        )
+        connection.execute(
+            "DELETE FROM artifact_links WHERE sequence>?", (recovered.head.sequence,)
         )
         connection.execute(
             "DELETE FROM accepted_member_locations WHERE sequence>?", (recovered.head.sequence,)
@@ -2162,6 +2243,21 @@ class AcceptedHistoryIndex:
                     "DELETE FROM accepted_member_locations WHERE sequence=?", (position,)
                 )
                 insert_rows(connection, "accepted_member_locations", members)
+            raw_links = load_links(position) if load_links is not None else ()
+            links = sorted(
+                {
+                    (position, str(target_key), str(source_path), str(link_kind))
+                    for target_key, source_path, link_kind in raw_links
+                }
+            )
+            actual_links = connection.execute(
+                "SELECT * FROM artifact_links WHERE sequence=? "
+                "ORDER BY target_key,source_path,link_kind",
+                (position,),
+            ).fetchall()
+            if actual_links != links:
+                connection.execute("DELETE FROM artifact_links WHERE sequence=?", (position,))
+                insert_rows(connection, "artifact_links", links)
         from cruxible_core.indexes.proposals.proposal_index import refresh_acceptance
 
         # The proposal component's acceptance marker is derived from the

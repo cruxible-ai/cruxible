@@ -44,6 +44,7 @@ from cruxible_client.contracts.types import (
     GitObjectFormat,
 )
 from cruxible_core.compiler.assembler import ProjectionAssembler
+from cruxible_core.compiler.compiler import merkle_domains_for_generation
 from cruxible_core.compiler.upgrades import compiler_after_record
 from cruxible_core.derived.derived_state import row_values
 from cruxible_core.indexes.mvcc import remove_legacy_v1_pieces
@@ -867,7 +868,13 @@ def _clean_unaccepted_generations(
                 window=_GenerationWindow(
                     generation=parent,
                     tree=parent_tree,
-                    state=build_tree_state(parent_tree, by_name=True),
+                    state=build_tree_state(
+                        parent_tree,
+                        by_name=True,
+                        domains=merkle_domains_for_generation(
+                            parent.compiler, sequence=parent.sequence
+                        ),
+                    ),
                 ),
                 repository_path=repository_path,
                 object_format=object_format,
@@ -1101,10 +1108,16 @@ def recover_instance(
         # predecessor's tree, so replay memory stays flat in the history length.
         # Genesis is the one cold manifest of the walk; every later generation
         # carries its predecessor's digests forward for byte-identical members.
+        # Generation 0 (genesis) is pinned to Merkle v1 across compiler
+        # revisions; gen 1+ under compiler revision 78 transitions once to v2.
         window = _GenerationWindow(
             generation=genesis_generation,
             tree=genesis.tree,
-            state=build_tree_state(genesis.tree, by_name=True),
+            state=build_tree_state(
+                genesis.tree,
+                by_name=True,
+                domains=merkle_domains_for_generation(genesis_generation.compiler, sequence=0),
+            ),
         )
     else:
         history = [

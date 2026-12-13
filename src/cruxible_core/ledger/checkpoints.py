@@ -111,6 +111,7 @@ from cruxible_client.contracts.types import (
     GitObjectFormat,
 )
 from cruxible_core.claims.closure import build_dependency_index
+from cruxible_core.compiler.compiler import merkle_domains_for_generation
 from cruxible_core.compiler.upgrades import compiler_after_record
 from cruxible_core.indexes.claims.claim_subject_index import build_claim_subject_index
 from cruxible_core.ledger.bootstrap import VerifiedGenesis, generation_root
@@ -396,6 +397,25 @@ def checkpoint_body(
         raise ValueError("a supplied member trie needs the member manifest it was built from")
     resolved = members if members is not None else members_for_tree(tree)
     principals = principal_registry_from_tree(tree, semantic_root=semantic_root)
+    if merkle is not None:
+        merkle_root_tagged = merkle.root.tagged
+    else:
+        record_compiler = compiler
+        if sequence >= 1:
+            record_path = f"changesets/cs-{sequence:020d}.json"
+            record_raw = tree.get(record_path)
+            if record_raw is not None:
+                record_compiler = CompilerCoordinate(
+                    rule_digest=parse_change_set_record(
+                        record_raw, path=record_path
+                    ).compiler_digest
+                )
+        merkle_domains = merkle_domains_for_generation(record_compiler, sequence=sequence)
+        merkle_root_tagged = (
+            build_merkle_manifest(resolved)
+            if merkle_domains == MANIFEST_MERKLE_DOMAINS
+            else build_merkle_manifest(resolved, domains=merkle_domains)
+        ).root.tagged
     return ReplayCheckpointBodyV3(
         instance_id=instance_id,
         git_object_format=object_format,
@@ -406,7 +426,7 @@ def checkpoint_body(
         semantic_root=semantic_root,
         generation_root=generation_root,
         parent_generation_root=parent_generation_root,
-        merkle_root=(merkle if merkle is not None else build_merkle_manifest(resolved)).root.tagged,
+        merkle_root=merkle_root_tagged,
         members=dict(resolved),
         principals=principals,
     )
@@ -807,8 +827,12 @@ def verify_checkpoint(
                 raise ReplayCheckpointError(
                     "checkpoint member manifest differs from its coordinate tree"
                 )
+            record_domains = merkle_domains_for_generation(
+                CompilerCoordinate(rule_digest=records[-1].compiler_digest),
+                sequence=body.sequence,
+            )
             merkle = verify_merkle_tree(
-                members, claimed_root=body.merkle_root, domains=MANIFEST_MERKLE_DOMAINS
+                members, claimed_root=body.merkle_root, domains=record_domains
             )
             if merkle.root.tagged != records[-1].candidate.candidate_manifest_root:
                 raise ReplayCheckpointError(
@@ -831,11 +855,15 @@ def verify_checkpoint(
     # The trie is rebuilt from the re-derived members and its root is required to
     # reproduce, so the warm cache the suffix updates in place is proven at the
     # cold start rather than trusted from the file.
+    record_domains = merkle_domains_for_generation(
+        CompilerCoordinate(rule_digest=records[-1].compiler_digest),
+        sequence=body.sequence,
+    )
     try:
         merkle = verify_merkle_tree(
             members,
             claimed_root=body.merkle_root,
-            domains=MANIFEST_MERKLE_DOMAINS,
+            domains=record_domains,
         )
     except CruxibleError as exc:
         raise ReplayCheckpointError(

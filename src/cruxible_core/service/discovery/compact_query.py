@@ -2700,7 +2700,12 @@ def _bare_kind_names_query(instance: PlaybillInstance, request: QueryRequest) ->
         or request.status != _LIVE_ONLY
     ):
         return False
+    from cruxible_core.runtime.direct_ledger import needs_historical_rebuild
+
     coordinate = resolve_read_coordinate(instance, request.at)
+    if needs_historical_rebuild(instance, coordinate):
+        if instance.blob_at(coordinate.git_oid, query_definition_path(kind)) is None:
+            return False
     with instance.bind_accepted_projection(coordinate) as projection:
         if projection.typed.envelope(f"QueryDefinition:{kind}") is None:
             return False
@@ -2721,6 +2726,11 @@ def service_playbill_query(
     ``served_claims`` receives the path of every Claim the page's rows served
     (whether or not the answer names Claims), for consumption receipts.
     """
+
+    from cruxible_core.runtime.direct_ledger import (
+        run_with_direct_ledger_fallback,
+        scope_for_query,
+    )
 
     mode = _mode(request)
     if mode == "inline" and _bare_kind_names_query(instance, request):
@@ -2771,6 +2781,43 @@ def service_playbill_query(
             field_path="evaluation_time",
         )
     coordinate = resolve_read_coordinate(instance, at)
+    eval_time = evaluation_time
+
+    def _run_query() -> QueryResultRecord:
+        return _execute_playbill_query_at_coordinate(
+            instance,
+            coordinate=coordinate,
+            mode=mode,
+            request=request,
+            selection=selection,
+            continuation=continuation,
+            evaluation_time=eval_time,
+            served_claims=served_claims,
+        )
+
+    result, notices = run_with_direct_ledger_fallback(
+        instance,
+        coordinate,
+        scope_factory=lambda: scope_for_query(request),
+        operation=_run_query,
+    )
+    if notices:
+        merged_notes = tuple(dict.fromkeys((*result.notes, *notices)))
+        result = result.model_copy(update={"notes": merged_notes})
+    return result
+
+
+def _execute_playbill_query_at_coordinate(
+    instance: PlaybillInstance,
+    *,
+    coordinate: AcceptedProjectionCoordinate,
+    mode: QueryMode,
+    request: QueryRequest,
+    selection: str,
+    continuation: _QueryCursor | None,
+    evaluation_time: datetime,
+    served_claims: set[str] | None,
+) -> QueryResultRecord:
     vocabulary = load_query_vocabulary(instance, coordinate)
     if mode == "named":
         answer = _named_answer(instance, coordinate, vocabulary, request, evaluation_time)

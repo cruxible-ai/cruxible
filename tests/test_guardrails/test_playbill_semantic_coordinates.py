@@ -366,21 +366,28 @@ def test_playbill_acceptance_law_coordinates_are_exact() -> None:
 
 
 def test_playbill_compiler_coordinate_is_exact() -> None:
-    expected = "sha256:3da9edb39c9f5c1b18ed9230dac27ace21396932ece9b3eade955a59113cd9cc"
+    expected = "sha256:9bcb37e65741310af018466b79072b69d98279e73daa0d6cef62e8bfdbec0af3"
     computed = "sha256:" + canonical_digest(
         "playbill-compiler-v1",
         {
             "implementation": "python-reference",
             "schema_version": 1,
             "projection_content": "claims-procedures-runtime-v1",
-            "semantic_revision": 77,
+            "semantic_revision": 78,
             "candidate_card_renderer_digest": CARD_RENDERER_DIGEST,
-            "revision_name": "grouped-claims-terminal",
+            "revision_name": "merkle-node-v2",
         },
     )
     assert computed == expected
     assert CURRENT_COMPILER.rule_digest == expected
     assert current_compiler_coordinate() == CURRENT_COMPILER
+
+    expected_77 = "sha256:3da9edb39c9f5c1b18ed9230dac27ace21396932ece9b3eade955a59113cd9cc"
+    assert compiler_module.COMPILER_REVISION_77.rule_digest == expected_77
+    assert compiler_revision_label(compiler_module.COMPILER_REVISION_77) == (
+        "grouped-claims-terminal"
+    )
+    require_installed_compiler(compiler_module.COMPILER_REVISION_77)
 
     expected_76 = "sha256:1cd91e24eb7a5822da7bde9f3425e67ac03972722c2cf3c9543594eef2b9fcce"
     assert compiler_module.COMPILER_REVISION_76.rule_digest == expected_76
@@ -463,8 +470,8 @@ def test_the_release_installs_the_current_compiler_and_its_upgrade_source() -> N
     An earlier build's coordinate is refused, not replayed (no 0.3.2 porting).
     """
 
-    assert CURRENT_COMPILER_REVISION == "grouped-claims-terminal"
-    assert compiler_revision_label(CURRENT_COMPILER) == "grouped-claims-terminal"
+    assert CURRENT_COMPILER_REVISION == "merkle-node-v2"
+    assert compiler_revision_label(CURRENT_COMPILER) == "merkle-node-v2"
     for earlier_digest in (
         # Revision 72: before a retiring query's traversal skipped the kinds it walks.
         "sha256:f537406e1e88e7a0d5ebd1950156c03723dff0569fe29a1a7fa41585c8823680",
@@ -541,5 +548,6 @@ def test_the_release_installs_the_current_compiler_and_its_upgrade_source() -> N
         "COMPILER_REVISION_74",
         "COMPILER_REVISION_75",
         "COMPILER_REVISION_76",
+        "COMPILER_REVISION_77",
         "CURRENT_COMPILER",
     }

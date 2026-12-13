@@ -98,6 +98,7 @@ TOOL_PERMISSIONS: dict[str, PermissionMode] = {
     "cruxible_backlinks": PermissionMode.READ_ONLY,
     "cruxible_query": PermissionMode.READ_ONLY,
     "cruxible_query_spec": PermissionMode.READ_ONLY,
+    "cruxible_sql": PermissionMode.READ_ONLY,
     "cruxible_procedure_run": PermissionMode.READ_ONLY,
     "cruxible_procedure_readings": PermissionMode.READ_ONLY,
     "cruxible_line_enable": PermissionMode.GOVERNED_WRITE,

@@ -32,6 +32,11 @@ ALLOWED: dict[tuple[str, str], str] = {
         "TracedConnection composes this callback with counting and keeps counting on removal. "
         "The sqlite3 base-class setter remains forbidden."
     ),
+    ("src/cruxible_core/service/discovery/sql_read.py", "calls set_authorizer"): (
+        "Bounded read-only SQL (cx.sql / cruxible_sql) enforces its CTE-safe allowlist "
+        "authorizer on the bound read connection and clears it in finally:. The scale guard's "
+        "trace/progress counting stays untouched."
+    ),
 }
 
 

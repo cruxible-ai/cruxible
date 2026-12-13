@@ -26,7 +26,7 @@ from cruxible_client.contracts.canonical import (
     typed_digest,
 )
 from cruxible_client.contracts.errors import BootstrapError, GitError, SigningKeyError
-from cruxible_client.contracts.merkle import merkle_manifest_root
+from cruxible_client.contracts.merkle import MANIFEST_MERKLE_DOMAINS, merkle_manifest_root
 from cruxible_client.contracts.principal_rendering import render_principal
 from cruxible_client.contracts.procedure_runtime_policy import (
     PROCEDURE_RUNTIME_POLICY_PATH,
@@ -104,15 +104,20 @@ def genesis_semantic_root(
 ) -> tuple[ChangeSetDigest, SemanticRoot]:
     """Name generation zero with the one semantic-root derivation.
 
-    Its manifest root is the Merkle root of the tree's semantic projection,
-    exactly as every later generation's is; it has no approvals; and its parent
-    is the bootstrap anchor, which enters typed as `bootstrap` rather than as a
-    semantic root.
+    Generation zero's manifest root is explicitly pinned to Merkle v1
+    (``playbill-merkle-node-v1``, ``MANIFEST_MERKLE_DOMAINS``) across all
+    compiler revisions so bootstrap coordinates never drift on compiler upgrades;
+    generations 1+ under compiler revision 78+ transition to Merkle v2. Genesis
+    has no approvals, and its parent is the bootstrap anchor, which enters typed
+    as `bootstrap` rather than as a semantic root.
     """
 
     changeset = bootstrap_changeset_digest(parent)
     root = compute_semantic_root(
-        manifest_root=merkle_manifest_root(semantic_projection(tree)).tagged,
+        manifest_root=merkle_manifest_root(
+            semantic_projection(tree),
+            domains=MANIFEST_MERKLE_DOMAINS,
+        ).tagged,
         changeset_digest=changeset.tagged,
         approval_digests=(),
         parent=parent,

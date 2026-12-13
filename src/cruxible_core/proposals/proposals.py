@@ -137,6 +137,8 @@ from cruxible_client.contracts.laws import (
     InstalledAcceptanceLaw,
 )
 from cruxible_client.contracts.merkle import (
+    MANIFEST_MERKLE_DOMAINS,
+    MerkleDomainFamily,
     MerkleManifest,
     build_merkle_manifest,
     update_merkle_manifest,
@@ -1636,14 +1638,19 @@ class EvaluatedTreeState:
 TreeStateProvider = Callable[[Mapping[str, bytes]], EvaluatedTreeState]
 
 
-def build_tree_state(tree: Mapping[str, bytes], *, by_name: bool = False) -> EvaluatedTreeState:
+def build_tree_state(
+    tree: Mapping[str, bytes],
+    *,
+    by_name: bool = False,
+    domains: MerkleDomainFamily[Any] = MANIFEST_MERKLE_DOMAINS,
+) -> EvaluatedTreeState:
     """Derive one tree's whole state by hashing and parsing every member."""
 
     projected = semantic_projection(tree)
     members = PersistentMap(manifest_for_tree(projected))
     return EvaluatedTreeState(
         members=members,
-        merkle=build_merkle_manifest(members),
+        merkle=build_merkle_manifest(members, domains=domains),
         dependencies=build_dependency_index(projected, by_name=by_name),
         claim_subjects=build_claim_subject_index(projected),
     )
@@ -6163,15 +6170,35 @@ def evaluate_proposal_tree(
         coordinate=current.git_oid,
     )
 
+    from cruxible_core.compiler.compiler import merkle_domains_for_compiler
+
+    merkle_domains = merkle_domains_for_compiler(current.compiler)
     parent = (
         parent_state
         if parent_state is not None
         else (
             tree_state_provider(current_tree)
             if tree_state_provider is not None
-            else build_tree_state(current_tree, by_name=True)
+            else build_tree_state(current_tree, by_name=True, domains=merkle_domains)
         )
     )
+    if parent.merkle.domains != merkle_domains:
+        # Generation 0 is pinned to Merkle v1 across compiler revisions, and a
+        # rev 77 -> rev 78 compiler adoption likewise switches interior hashing
+        # once at that boundary; ordinary generations carry the trie forward.
+        with getattr(parent, "scope", nullcontext)():
+            rebuilt_merkle = build_merkle_manifest(parent.members, domains=merkle_domains)
+        if hasattr(parent, "selection"):
+            from cruxible_core.indexes.evaluated_state import indexed_state
+
+            parent = indexed_state(parent.selection, rebuilt_merkle, parent.dependencies.edge_tree)
+        else:
+            parent = EvaluatedTreeState(
+                parent.members,
+                rebuilt_merkle,
+                parent.dependencies,
+                parent.claim_subjects,
+            )
     if not parent.dependencies.by_name:
         # A compiler adoption changes dependency interpretation once. Rebuild
         # only this derived index at that boundary; ordinary generations carry it.

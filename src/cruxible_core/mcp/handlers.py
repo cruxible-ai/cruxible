@@ -1872,6 +1872,29 @@ def handle_playbill_query_spec(
     )
 
 
+def handle_playbill_sql(
+    instance_id: str,
+    *,
+    sql: str,
+    params: Sequence[contracts.SqlParam] | None = None,
+    limit: int = contracts.SQL_DEFAULT_LIMIT,
+    at: str | None = None,
+    timeout_ms: int = contracts.SQL_DEFAULT_TIMEOUT_MS,
+) -> contracts.SqlReadResponse:
+    """Run one bounded, CTE-safe read-only SQL query against an accepted coordinate."""
+    request = contracts.SqlReadRequest(
+        sql=sql,
+        params=tuple(params or ()),
+        limit=limit,
+        at=at,
+        timeout_ms=timeout_ms,
+    )
+    return _daemon_call(
+        lambda client: client.sql(instance_id, request=request),
+        operation_name="cruxible_sql",
+    )
+
+
 def handle_playbill_procedure_run(
     instance_id: str,
     name: str,
