@@ -51,11 +51,15 @@ def remove_independent_evidence_counts(
 
     keys = sorted(set(claim_identities))
     if keys:
-        execute_in(
-            connection,
-            "DELETE FROM claim_independent_evidence_counts WHERE claim_identity IN ({})",
-            keys,
-        )
+        try:
+            execute_in(
+                connection,
+                "DELETE FROM claim_independent_evidence_counts WHERE claim_identity IN ({})",
+                keys,
+            )
+        except sqlite3.OperationalError as exc:
+            if "no such table: claim_independent_evidence_counts" not in str(exc):
+                raise
 
 
 def replace_independent_evidence_counts(
@@ -68,15 +72,20 @@ def replace_independent_evidence_counts(
     keys = sorted(set(claim_identities))
     if not keys:
         return
-    held = {
-        str(claim_id): int(amount)
-        for claim_id, amount in select_in(
-            connection,
-            "SELECT claim_identity, amount FROM claim_independent_evidence_counts "
-            "WHERE claim_identity IN ({})",
-            keys,
-        )
-    }
+    try:
+        held = {
+            str(claim_id): int(amount)
+            for claim_id, amount in select_in(
+                connection,
+                "SELECT claim_identity, amount FROM claim_independent_evidence_counts "
+                "WHERE claim_identity IN ({})",
+                keys,
+            )
+        }
+    except sqlite3.OperationalError as exc:
+        if "no such table: claim_independent_evidence_counts" in str(exc):
+            return
+        raise
     to_delete: list[str] = []
     to_insert: list[tuple[str, int]] = []
     for claim_id in keys:
@@ -106,15 +115,20 @@ def apply_independent_evidence_deltas(
     moved = sorted(claim_id for claim_id, delta in deltas.items() if delta != 0)
     if not moved:
         return
-    held = {
-        str(claim_id): int(amount)
-        for claim_id, amount in select_in(
-            connection,
-            "SELECT claim_identity, amount FROM claim_independent_evidence_counts "
-            "WHERE claim_identity IN ({})",
-            moved,
-        )
-    }
+    try:
+        held = {
+            str(claim_id): int(amount)
+            for claim_id, amount in select_in(
+                connection,
+                "SELECT claim_identity, amount FROM claim_independent_evidence_counts "
+                "WHERE claim_identity IN ({})",
+                moved,
+            )
+        }
+    except sqlite3.OperationalError as exc:
+        if "no such table: claim_independent_evidence_counts" in str(exc):
+            return
+        raise
     to_delete: list[str] = []
     to_insert: list[tuple[str, int]] = []
     for claim_id in moved:

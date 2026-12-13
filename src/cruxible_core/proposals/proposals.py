@@ -4245,26 +4245,17 @@ def _claim_evidence_member(context: _MemberContext) -> _MemberVerdict:
         and target_claim.claim.lifecycle.state == "live"
     ):
         from cruxible_client.contracts.claim_types import effective_revision_evidence
-        from cruxible_client.contracts.claims import (
-            _statement_with_claim_type_digest,
-            claim_polarity,
-        )
+        from cruxible_client.contracts.claims import claim_replaces_attachments
 
         target_type_entry = context.resolved.claim_types.get(
             target_claim.claim.statement.claim_type.qualified
         )
         if target_type_entry is not None:
             rev_ev = effective_revision_evidence(target_type_entry.claim_type)
-            carry = target_claim.claim.backing == parent_claim.backing
-            polarity_changed = claim_polarity(target_claim.claim.statement) != claim_polarity(
-                parent_claim.statement
-            )
-            flipping = polarity_changed and not carry
-            statement_changed = target_claim.claim.statement != _statement_with_claim_type_digest(
-                parent_claim.statement, target_claim.claim.statement.claim_type_digest
-            )
-            claim_replacing = bool(
-                (rev_ev == "replace" or flipping) and not carry and statement_changed
+            claim_replacing = claim_replaces_attachments(
+                statement=target_claim.claim.statement,
+                predecessor_statement=parent_claim.statement,
+                revision_evidence=rev_ev,
             )
 
     def _surviving_citations() -> tuple[tuple[ClaimCitation, ...], tuple[ClaimCitation, ...]]:

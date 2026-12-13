@@ -640,6 +640,7 @@ def test_batch_replacement_keeps_shared_captures_until_all_new_uses_are_publishe
     )
     for table in (
         "citation_uses",
+        "claim_inline_citations",
         "citation_group_members",
         "captures",
         "claim_cited_captures",

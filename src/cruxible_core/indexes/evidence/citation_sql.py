@@ -122,6 +122,10 @@ CREATE TABLE citation_uses (
         (owner_kind='attestation' AND origin IS NULL AND role IS NULL AND use_key=capture_digest))
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX citations_by_capture ON citation_uses(capture_digest,owner_kind,owner_key,use_key);
+CREATE TABLE claim_inline_citations (
+ claim_identity TEXT NOT NULL, citation_id TEXT NOT NULL,
+ PRIMARY KEY(claim_identity,citation_id)
+) STRICT, WITHOUT ROWID;
 CREATE TABLE citation_group_members (
  group_kind TEXT NOT NULL CHECK(group_kind IN ('capture','exact_external','same_version_span')),
  group_key TEXT NOT NULL, claim_identity TEXT NOT NULL, citation_id TEXT NOT NULL,
@@ -320,6 +324,11 @@ def remove_owner_citations(
         _prune_claim_cited_captures(connection, claim_captures)
         execute_in(
             connection,
+            "DELETE FROM claim_inline_citations WHERE claim_identity IN ({})",
+            selected["Claim"],
+        )
+        execute_in(
+            connection,
             "DELETE FROM citation_group_members WHERE claim_identity IN ({})",
             selected["Claim"],
         )
@@ -338,15 +347,20 @@ def _active_claim_evidence_citations(
 
     if not claim_identities:
         return {}
-    rows = select_in(
-        connection,
-        "SELECT ce.claim_identity, u.citation_id, u.capture_digest, u.origin, u.role "
-        "FROM claim_evidence ce "
-        "JOIN claim_evidence_uses u ON u.evidence_identity = ce.identity "
-        "WHERE ce.lifecycle = 'live' AND ce.claim_identity IN ({}) "
-        "ORDER BY ce.claim_identity, u.citation_id",
-        sorted(set(claim_identities)),
-    )
+    try:
+        rows = select_in(
+            connection,
+            "SELECT ce.claim_identity, u.citation_id, u.capture_digest, u.origin, u.role "
+            "FROM claim_evidence ce "
+            "JOIN claim_evidence_uses u ON u.evidence_identity = ce.identity "
+            "WHERE ce.lifecycle = 'live' AND ce.claim_identity IN ({}) "
+            "ORDER BY ce.claim_identity, u.citation_id",
+            sorted(set(claim_identities)),
+        )
+    except sqlite3.OperationalError as exc:
+        if "no such table: claim_evidence" in str(exc):
+            return {}
+        raise
     grouped: dict[str, list[tuple[str, str, str, str]]] = {}
     for claim_identity, citation_id, cap_digest, origin, role in rows:
         grouped.setdefault(str(claim_identity), []).append(
@@ -479,12 +493,14 @@ def populate_citations(
         owned_set = set(owned)
         active_attached = _active_claim_evidence_citations(connection, owned)
         uses: list[tuple[object, ...]] = []
+        inline_rows: list[tuple[object, ...]] = []
         members: list[tuple[object, ...]] = []
         added_claim_captures: dict[str, tuple[str | None, str, str]] = {}
         for identity, claim in claims:
             seen_citation_ids: set[str] = set()
             for reference in claim_citation_references(claim):
                 seen_citation_ids.add(reference.citation_id)
+                inline_rows.append((identity, reference.citation_id))
                 digest = reference.capture_digest
                 logical_source_id, commitment_digest, digest_kind, groups = insert_capture(digest)
                 if digest not in added_claim_captures:
@@ -531,6 +547,14 @@ def populate_citations(
             owners=owned,
             key_columns=("owner_kind", "owner_key", "use_key"),
             predicate="owner_kind='Claim'",
+        )
+        replace_owned_rows(
+            connection,
+            "claim_inline_citations",
+            inline_rows,
+            owner_column="claim_identity",
+            owners=owned,
+            key_columns=("claim_identity", "citation_id"),
         )
         owned_independent_counts: dict[str, int] = {}
         for _owner_kind, owner_key, _use_key, _digest, row_origin, row_role in uses:
@@ -640,6 +664,13 @@ def populate_citations(
 
         if retired_candidates:
             for claim_id, citation_id, digest in retired_candidates:
+                still_inline = connection.execute(
+                    "SELECT 1 FROM claim_inline_citations "
+                    "WHERE claim_identity = ? AND citation_id = ? LIMIT 1",
+                    (claim_id, citation_id),
+                ).fetchone()
+                if still_inline is not None:
+                    continue
                 still_live = connection.execute(
                     "SELECT 1 FROM claim_evidence_uses u "
                     "JOIN claim_evidence ce ON ce.identity = u.evidence_identity "

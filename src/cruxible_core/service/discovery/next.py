@@ -2972,6 +2972,8 @@ def claim_citation_commitments(
     effective_captures_override: set[str] | None = None,
     read_context: Any = None,
     history_reader: Any = None,
+    include_accepted_inline: bool | None = None,
+    staged_live_attachments: Sequence[Any] | None = None,
 ) -> tuple[tuple[_CitationCommitment, ...], tuple[_UnavailableCitation, ...]]:
     """One live Claim's citation commitments: what each effective citation committed to.
 
@@ -3034,7 +3036,12 @@ def claim_citation_commitments(
             ):
                 effective_captures.difference_update(predecessor.backing.capture_digests)
     citation_rows: list[tuple[str, str, str | None]]
-    if isinstance(instance, PlaybillInstance):
+    use_accepted_inline = (
+        effective_captures_override is None
+        if include_accepted_inline is None
+        else include_accepted_inline
+    )
+    if use_accepted_inline and isinstance(instance, PlaybillInstance):
         with instance.bind_accepted_projection(coordinate) as projection:
             citation_rows = [
                 (str(use_key), str(cap_digest), None if role is None else str(role))
@@ -3055,6 +3062,29 @@ def claim_citation_commitments(
             (ref.citation_id, ref.capture_digest, getattr(ref, "role", None))
             for ref in claim_citation_references(claim)
         ]
+        seen_ids = {row[0] for row in citation_rows}
+        if staged_live_attachments is not None:
+            for att in staged_live_attachments:
+                for cit in att.backing.citations:
+                    if cit.citation_id not in seen_ids:
+                        seen_ids.add(cit.citation_id)
+                        citation_rows.append((cit.citation_id, cit.capture_digest, cit.role))
+        elif isinstance(instance, PlaybillInstance):
+            with instance.bind_accepted_projection(coordinate) as projection:
+                for use_key, cap_digest, role in projection.typed.connection.execute(
+                    "SELECT u.citation_id, u.capture_digest, u.role "
+                    "FROM claim_evidence_uses u "
+                    "JOIN claim_evidence ce ON ce.identity = u.evidence_identity "
+                    "WHERE ce.lifecycle = 'live' AND ce.claim_identity = ? "
+                    "ORDER BY u.citation_id",
+                    (claim.identity.qualified,),
+                ):
+                    use_id = str(use_key)
+                    if use_id not in seen_ids:
+                        seen_ids.add(use_id)
+                        citation_rows.append(
+                            (use_id, str(cap_digest), None if role is None else str(role))
+                        )
     commitments: list[_CitationCommitment] = []
     unavailable: list[_UnavailableCitation] = []
     for citation_id, cap_digest, citation_role in citation_rows:

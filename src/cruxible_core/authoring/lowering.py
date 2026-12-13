@@ -152,8 +152,8 @@ from cruxible_client.contracts.claims import (
     build_claim_citation,
     claim_artifact_digest,
     claim_path,
-    claim_polarity,
     claim_referent_context_digest,
+    claim_replaces_attachments,
     claim_statement_address,
     claim_statement_digest,
     evaluate_capture_evidence_admissions,
@@ -1974,6 +1974,7 @@ def _lower_inherited_backing_claim(
         final = sealed_claim_member(claim_bytes, path=path).claim
     except ClaimFormatError:
         pass
+    from cruxible_core.derived.derived_state import edited_paths
     from cruxible_core.service.authoring.repin import validate_inherited_backing_lowering
 
     safety_refusal = validate_inherited_backing_lowering(
@@ -1983,6 +1984,7 @@ def _lower_inherited_backing_claim(
         predecessor=predecessor,
         successor=final,
         expected_upstream_pins=payload.source.expected_upstream_pins,
+        staged_changed_paths=edited_paths(base_tree, candidate_base_tree),
     )
     if safety_refusal is not None:
         code, element, message, repair_kind, repair_description = safety_refusal
@@ -2798,14 +2800,10 @@ def _lower_claim(
     # carries exactly the evidence it cites now and retires any live attachments;
     # one that states the same thing again, and every revision under `accumulate`
     # of the same polarity, keeps everything its predecessors cited.
-    replacing_evidence = bool(
-        predecessor is not None
-        and (
-            effective_revision_evidence(claim_type) == "replace"
-            or claim_polarity(statement) != claim_polarity(predecessor.statement)
-        )
-        and statement
-        != _statement_with_claim_type_digest(predecessor.statement, statement.claim_type_digest)
+    replacing_evidence = predecessor is not None and claim_replaces_attachments(
+        statement=statement,
+        predecessor_statement=predecessor.statement,
+        revision_evidence=effective_revision_evidence(claim_type),
     )
     inherited = None if replacing_evidence else predecessor
     from cruxible_client.contracts.claim_evidence_attachments import (

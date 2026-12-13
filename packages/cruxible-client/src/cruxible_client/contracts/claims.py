@@ -84,6 +84,7 @@ from cruxible_client.contracts.claim_types import (
     ClaimInverseObjectKeyPart,
     ClaimType,
     EvidenceRequirement,
+    RevisionEvidence,
     claim_type_accepts_subject,
     effective_evidence_requirement,
     effective_revision_evidence,
@@ -1803,6 +1804,26 @@ def _statement_with_claim_type_digest(statement: ClaimStatement, digest: str) ->
     )
 
 
+def claim_replaces_attachments(
+    *,
+    statement: ClaimStatement,
+    predecessor_statement: ClaimStatement,
+    revision_evidence: RevisionEvidence,
+) -> bool:
+    """Whether revising ``predecessor_statement`` to ``statement`` retires prior live attachments.
+
+    Depends only on statement change, revision evidence policy, and polarity flip,
+    never on whether the Claim's own inline backing happened to stay equal.
+    """
+    if statement == _statement_with_claim_type_digest(
+        predecessor_statement, statement.claim_type_digest
+    ):
+        return False
+    return revision_evidence == "replace" or claim_polarity(statement) != claim_polarity(
+        predecessor_statement
+    )
+
+
 def _is_attributed_retirement(
     claim: ClaimArtifact,
     *,
@@ -2654,7 +2675,12 @@ def evaluate_claim_law(
             predecessor.claim.statement, claim.statement.claim_type_digest
         )
     )
-    if replacing and unretired_live_attachments is not None:
+    replacing_attachments = predecessor is not None and claim_replaces_attachments(
+        statement=claim.statement,
+        predecessor_statement=predecessor.claim.statement,
+        revision_evidence=revision_evidence,
+    )
+    if replacing_attachments and unretired_live_attachments is not None:
         unretired = unretired_live_attachments()
         if unretired:
             return _diagnostic(
@@ -3844,6 +3870,7 @@ __all__ = [
     "LiteralClaimObject",
     "NoneClaimObject",
     "claim_polarity",
+    "claim_replaces_attachments",
     "claim_unit_key",
     "SubjectClaimObject",
     "claim_artifact_digest",

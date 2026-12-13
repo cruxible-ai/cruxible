@@ -665,6 +665,7 @@ _SYNTHETIC_STAT1: tuple[tuple[str, str, str], ...] = (
     ("_mvcc_source_references", "_mvcc_source_references_by_external_content", "1000 2 1"),
     ("_mvcc_citation_uses", "_mvcc_citation_uses", "10000 9900 2 1 1"),
     ("_mvcc_citation_uses", "_mvcc_citations_by_capture", "10000 3 3 1 1"),
+    ("_mvcc_claim_inline_citations", "_mvcc_claim_inline_citations", "10000 2 1"),
     ("_mvcc_citation_group_members", "_mvcc_citation_group_members", "20000 10000 3 1 1 1"),
     ("_mvcc_citation_group_members", "_mvcc_citation_groups_by_use", "20000 2 2 1 1"),
     ("_mvcc_backlinks", "_mvcc_backlinks_live", "2000 10 5 1 1"),
