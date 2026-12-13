@@ -14,6 +14,7 @@ divergence fails here even though no expected string is written down twice.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Sequence
 from pathlib import Path
@@ -123,18 +124,34 @@ def _floor_config(**overrides: object) -> CoverageWorkspaceConfigV2:
 def _write_floor_manifest(workspace: Path) -> None:
     floor = workspace / ".cruxible/floor"
     floor.mkdir(parents=True, exist_ok=True)
+    floor_digest = typed_digest(
+        Sha256Value,
+        "playbill-floor-export-v7",
+        {"files": []},
+    ).tagged
+    checksums_bytes = json.dumps(
+        {
+            "tag": "playbill-floor-checksums-v1",
+            "format": "playbill-floor-export-v7",
+            "floor_digest": floor_digest,
+            "files": [],
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    checksums_digest = "sha256:" + hashlib.sha256(checksums_bytes).hexdigest()
+    (floor / "checksums.json").write_bytes(checksums_bytes)
     (floor / "manifest.json").write_text(
         json.dumps(
             {
-                "tag": "playbill-floor-manifest-v2",
-                "format": "playbill-floor-export-v2",
+                "tag": "playbill-floor-manifest-v7",
+                "format": "playbill-floor-export-v7",
+                "renderer": "sha256:" + "1" * 64,
                 "coordinate": coordinate().model_dump(mode="json"),
-                "files": [],
-                "floor_digest": typed_digest(
-                    Sha256Value,
-                    "playbill-floor-export-v2",
-                    {"files": []},
-                ).tagged,
+                "generation": 2,
+                "notes_digest": "sha256:" + "2" * 64,
+                "file_count": 0,
+                "checksums_digest": checksums_digest,
+                "floor_digest": floor_digest,
             }
         ),
         encoding="utf-8",
@@ -580,7 +597,7 @@ def test_a_degraded_delivery_carries_no_cards_at_all(workspace: Path) -> None:
     assert "candidate" not in delivery.appended_coverage_text
 
 
-def test_floor_freshness_manifest_validates_v7_and_rejects_mixed_shapes() -> None:
+def test_floor_freshness_manifest_validates_v7_and_rejects_legacy_and_mixed_shapes() -> None:
     from cruxible_core.coverage.middleware import FloorFreshnessManifestV2
 
     valid_v7 = {
@@ -597,14 +614,24 @@ def test_floor_freshness_manifest_validates_v7_and_rejects_mixed_shapes() -> Non
     parsed = FloorFreshnessManifestV2.model_validate(valid_v7)
     assert parsed.format == "playbill-floor-export-v7"
     assert parsed.file_count == 12
-    assert parsed.files is None
 
-    with pytest.raises(ValueError, match="fields differ"):
+    with pytest.raises(ValueError):
         FloorFreshnessManifestV2.model_validate({**valid_v7, "files": []})
-    with pytest.raises(ValueError, match="fields differ"):
+    with pytest.raises(ValueError):
         FloorFreshnessManifestV2.model_validate(
             {k: v for k, v in valid_v7.items() if k != "checksums_digest"}
         )
+    for legacy in ("v2", "v5", "v6"):
+        with pytest.raises(ValueError):
+            FloorFreshnessManifestV2.model_validate(
+                {
+                    **valid_v7,
+                    "tag": f"playbill-floor-manifest-{legacy}",
+                    "format": f"playbill-floor-export-{legacy}",
+                }
+            )
+        with pytest.raises(ValueError):
+            FloorOutputV1(format=f"playbill-floor-export-{legacy}")  # type: ignore[arg-type]
 
 
 def test_middleware_rejects_deleted_or_corrupted_v7_checksums(workspace: Path) -> None:

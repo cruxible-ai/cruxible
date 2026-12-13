@@ -71,7 +71,6 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from cruxible_client.contracts.canonical import Sha256Value, typed_digest
 from cruxible_client.contracts.workspace_layout import FLOOR_PATH, ensure_workspace_directory
 from cruxible_core.coverage.adapter import (
     WorkingPathBindingsV1,
@@ -187,12 +186,7 @@ class FloorOutputV1(_StrictMiddlewareModel):
     """A client-owned floor destination; the daemon never sees this path."""
 
     tag: Literal["playbill-floor-output-v1"] = "playbill-floor-output-v1"
-    format: Literal[
-        "playbill-floor-export-v2",
-        "playbill-floor-export-v5",
-        "playbill-floor-export-v6",
-        "playbill-floor-export-v7",
-    ] = "playbill-floor-export-v2"
+    format: Literal["playbill-floor-export-v7"] = "playbill-floor-export-v7"
     # Opt-in parts a refresh exports; "discovery" adds the discovery cards.
     include: tuple[Literal["discovery"], ...] = ()
 
@@ -277,108 +271,25 @@ class CoverageWorkspaceConfigV2(_StrictMiddlewareModel):
 CoverageWorkspaceConfig = CoverageWorkspaceConfigV2
 
 
-class FloorManifestFileV1(_StrictMiddlewareModel):
-    """The inventory subset required to validate a local floor manifest."""
-
-    path: str
-    content_digest: str
-    byte_length: int = Field(ge=0)
-    # v5 stamps each file with the generation it last changed.
-    changed_at: int | None = Field(default=None, ge=0)
-
-    @field_validator("path")
-    @classmethod
-    def _safe_path(cls, value: str) -> str:
-        path = PurePosixPath(value)
-        if not value or path.is_absolute() or path.as_posix() != value or ".." in path.parts:
-            raise ValueError("floor manifest file path must stay under the floor root")
-        return value
-
-    @field_validator("content_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        if _SHA256_RE.fullmatch(value) is None:
-            raise ValueError("floor manifest content digest must be tagged SHA-256")
-        return value
-
-
 class FloorFreshnessManifestV2(_StrictMiddlewareModel):
-    """The manifest shape needed by the presentation-only freshness check (v2, v5, v6, v7)."""
+    """The manifest shape needed by the presentation-only freshness check (v7)."""
 
-    tag: Literal[
-        "playbill-floor-manifest-v2",
-        "playbill-floor-manifest-v5",
-        "playbill-floor-manifest-v6",
-        "playbill-floor-manifest-v7",
-    ] = "playbill-floor-manifest-v2"
-    format: Literal[
-        "playbill-floor-export-v2",
-        "playbill-floor-export-v5",
-        "playbill-floor-export-v6",
-        "playbill-floor-export-v7",
-    ] = "playbill-floor-export-v2"
-    # v5+ names its rendering rule, the coordinate's generation and its notes.
-    renderer: str | None = None
+    tag: Literal["playbill-floor-manifest-v7"] = "playbill-floor-manifest-v7"
+    format: Literal["playbill-floor-export-v7"] = "playbill-floor-export-v7"
+    renderer: str
     coordinate: AcceptedCoordinate
-    generation: int | None = Field(default=None, ge=0)
-    notes_digest: str | None = None
-    # v7 splits per-file entries into checksums.json, binding them by count and digest.
-    file_count: int | None = Field(default=None, ge=0)
-    checksums_digest: str | None = None
-    files: tuple[FloorManifestFileV1, ...] | None = None
+    generation: int = Field(ge=0)
+    notes_digest: str
+    file_count: int = Field(ge=0)
+    checksums_digest: str
     floor_digest: str
 
-    @field_validator("floor_digest")
+    @field_validator("renderer", "notes_digest", "checksums_digest", "floor_digest")
     @classmethod
-    def _floor_digest(cls, value: str) -> str:
+    def _sha256(cls, value: str) -> str:
         if _SHA256_RE.fullmatch(value) is None:
-            raise ValueError("floor digest must be tagged SHA-256")
+            raise ValueError("floor manifest digest must be tagged SHA-256")
         return value
-
-    @field_validator("checksums_digest")
-    @classmethod
-    def _checksums_digest(cls, value: str | None) -> str | None:
-        if value is not None and _SHA256_RE.fullmatch(value) is None:
-            raise ValueError("floor checksums digest must be tagged SHA-256")
-        return value
-
-    @model_validator(mode="after")
-    def _inventory_is_canonical(self) -> "FloorFreshnessManifestV2":
-        if self.tag != self.format.replace("export", "manifest"):
-            raise ValueError("floor manifest tag differs from its format")
-        if self.format == "playbill-floor-export-v7":
-            if (
-                self.renderer is None
-                or self.generation is None
-                or self.notes_digest is None
-                or self.file_count is None
-                or self.checksums_digest is None
-                or self.files is not None
-            ):
-                raise ValueError("floor manifest fields differ from its format")
-            return self
-        if self.files is None or self.file_count is not None or self.checksums_digest is not None:
-            raise ValueError("floor manifest fields differ from its format")
-        paths = [item.path for item in self.files]
-        if paths != sorted(paths, key=lambda item: item.encode("utf-8")):
-            raise ValueError("floor manifest inventory must be byte-sorted")
-        if len(paths) != len(set(paths)) or "manifest.json" in paths:
-            raise ValueError("floor manifest inventory paths must be unique and exclude itself")
-        expected_digest = typed_digest(
-            Sha256Value,
-            self.format,
-            {"files": [item.model_dump(mode="json", exclude_none=True) for item in self.files]},
-        ).tagged
-        v5 = self.format in ("playbill-floor-export-v5", "playbill-floor-export-v6")
-        if v5 != (
-            self.renderer is not None
-            and self.generation is not None
-            and self.notes_digest is not None
-        ) or any((item.changed_at is not None) != v5 for item in self.files):
-            raise ValueError("floor manifest fields differ from its format")
-        if self.floor_digest != expected_digest:
-            raise ValueError("floor manifest root digest differs from its inventory")
-        return self
 
 
 class FloorGenerationPairV1(_StrictMiddlewareModel):
@@ -698,23 +609,22 @@ class CoverageMiddlewareV1:
             manifest = FloorFreshnessManifestV2.model_validate(payload)
         except ValueError as exc:
             raise CoverageError("floor manifest is invalid") from exc
-        if manifest.tag == "playbill-floor-manifest-v7":
-            checksums_path = floor_root / FLOOR_CHECKSUMS_PATH
-            try:
-                checksums_bytes = _read_regular_file(checksums_path)
-            except (OSError, _SafeFileReadError) as exc:
-                raise CoverageError("floor checksums are unavailable") from exc
-            actual_digest = "sha256:" + hashlib.sha256(checksums_bytes).hexdigest()
-            if actual_digest != manifest.checksums_digest:
-                raise CoverageError("floor checksums digest differs from manifest")
-            try:
-                checksums = FloorChecksums.model_validate(json.loads(checksums_bytes))
-            except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
-                raise CoverageError("floor checksums are invalid") from exc
-            if checksums.floor_digest != manifest.floor_digest or (
-                manifest.file_count is not None and len(checksums.files) != manifest.file_count
-            ):
-                raise CoverageError("floor checksums do not match manifest")
+        checksums_path = floor_root / FLOOR_CHECKSUMS_PATH
+        try:
+            checksums_bytes = _read_regular_file(checksums_path)
+        except (OSError, _SafeFileReadError) as exc:
+            raise CoverageError("floor checksums are unavailable") from exc
+        actual_digest = "sha256:" + hashlib.sha256(checksums_bytes).hexdigest()
+        if actual_digest != manifest.checksums_digest:
+            raise CoverageError("floor checksums digest differs from manifest")
+        try:
+            checksums = FloorChecksums.model_validate(json.loads(checksums_bytes))
+        except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+            raise CoverageError("floor checksums are invalid") from exc
+        if checksums.floor_digest != manifest.floor_digest or (
+            len(checksums.files) != manifest.file_count
+        ):
+            raise CoverageError("floor checksums do not match manifest")
         return manifest
 
     # -- event -> observations ----------------------------------------------

@@ -296,7 +296,6 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     ("FloorDeltaFile", "changed_at"): "SETTLEMENT ORDER",
     ("FloorDelta", "base_generation"): "SETTLEMENT ORDER",
     ("FloorApplyResult", "generation"): "SETTLEMENT ORDER",
-    ("FloorManifestFileV1", "changed_at"): "SETTLEMENT ORDER",
     ("FloorFreshnessManifestV2", "generation"): "SETTLEMENT ORDER",
     ("FloorInputs", "generation"): "SETTLEMENT ORDER",
     ("_SubjectRender", "changed_at"): "SETTLEMENT ORDER",

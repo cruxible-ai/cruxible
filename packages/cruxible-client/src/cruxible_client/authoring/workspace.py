@@ -231,14 +231,7 @@ _EXCLUDE_RULES = (
 _WORKSPACE_IGNORE_CONTENT = b"floor/\ninspect/\n"
 _FLOOR_INDEX_CACHE_PATH = ".cruxible/floor-index.cache.json"
 _FLOOR_DOMAIN = FLOOR_FORMAT
-# A workspace's floor_output profile names a format; live workspaces still hold
-# profiles written as v2, v5 or v6, which refresh to the current floor unchanged.
-_FLOOR_PROFILE_FORMATS = {
-    "playbill-floor-export-v2",
-    "playbill-floor-export-v5",
-    "playbill-floor-export-v6",
-    _FLOOR_DOMAIN,
-}
+_FLOOR_PROFILE_FORMATS = {_FLOOR_DOMAIN}
 _WORKSPACE_CONFIG_TAG = "playbill-coverage-workspace-config-v2"
 _FLOOR_OUTPUT = {
     "tag": "playbill-floor-output-v1",

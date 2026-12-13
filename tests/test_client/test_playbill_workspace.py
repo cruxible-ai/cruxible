@@ -99,7 +99,7 @@ def _workspace(tmp_path: Path) -> Path:
                 "tag": "playbill-coverage-workspace-config-v2",
                 "floor_output": {
                     "tag": "playbill-floor-output-v1",
-                    "format": "playbill-floor-export-v2",
+                    "format": "playbill-floor-export-v7",
                 },
             }
         ),
@@ -420,16 +420,15 @@ def test_floor_refresh_reuses_verified_files_and_repairs_local_edits(tmp_path: P
 
 
 @pytest.mark.parametrize(
-    "held_format",
+    "legacy_format",
     [
         "playbill-floor-export-v2",
         "playbill-floor-export-v5",
         "playbill-floor-export-v6",
-        "playbill-floor-export-v7",
     ],
 )
-def test_a_held_floor_profile_from_any_shipped_format_still_reads(
-    tmp_path: Path, held_format: str
+def test_legacy_floor_profiles_are_refused_with_rewrite_repair(
+    tmp_path: Path, legacy_format: str
 ) -> None:
     from cruxible_client.authoring.workspace import configured_floor_output
 
@@ -441,7 +440,30 @@ def test_a_held_floor_profile_from_any_shipped_format_still_reads(
             {
                 "tag": "playbill-coverage-workspace-config-v2",
                 "instance_id": "inst_floor",
-                "floor_output": {"tag": "playbill-floor-output-v1", "format": held_format},
+                "floor_output": {"tag": "playbill-floor-output-v1", "format": legacy_format},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(WorkspaceError, match="floor export --force"):
+        configured_floor_output(workspace)
+
+
+def test_current_v7_floor_profile_reads(tmp_path: Path) -> None:
+    from cruxible_client.authoring.workspace import configured_floor_output
+
+    workspace = tmp_path / "workspace"
+    config_path = workspace / ".cruxible" / "coverage.json"
+    config_path.parent.mkdir(parents=True)
+    config_path.write_text(
+        json.dumps(
+            {
+                "tag": "playbill-coverage-workspace-config-v2",
+                "instance_id": "inst_floor",
+                "floor_output": {
+                    "tag": "playbill-floor-output-v1",
+                    "format": "playbill-floor-export-v7",
+                },
             }
         ),
         encoding="utf-8",
