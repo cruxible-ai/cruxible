@@ -2757,15 +2757,17 @@ class GitLedger:
                         return listing
         return None
 
-    def list_tree_with_sizes(self, oid: str) -> tuple[GitTreeEntry, ...]:
-        """List an exact commit recursively, with the size Git reports per entry.
+    def list_tree_with_sizes(
+        self, oid: str, *, paths: Sequence[str] | None = None
+    ) -> tuple[GitTreeEntry, ...]:
+        """List an exact commit recursively (optionally restricted to paths), with sizes.
 
         Reserved for callers that gate on declared sizes before reading blobs.
         The per-entry size lookup dominates listing cost on a loose-object
         ledger, so callers that ignore `size` must use `list_tree` instead.
         """
 
-        return self._list_tree(oid, with_sizes=True)
+        return self._list_tree(oid, with_sizes=True, paths=paths)
 
     def _list_tree(
         self,

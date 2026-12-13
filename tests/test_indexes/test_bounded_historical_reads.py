@@ -594,9 +594,8 @@ def test_single_oversized_build_refused_for_disk_and_memory_with_full_cleanup(
     )
     instance.set_historical_projection_coordinator(tiny_disk_mgr)
     with pytest.raises(ReadRefusalError) as disk_exc:
-        service_playbill_get(
-            instance, request=GetRequest(ref=WI1, at=evicted_1.git_oid), access=access
-        )
+        with instance.bind_accepted_projection(evicted_1):
+            pass
     assert disk_exc.value.error_code == "cruxible.read.historical_build_temp_budget_exceeded"
     assert disk_exc.value.http_status == 503
     assert disk_exc.value.context.get("single_build") is True
@@ -833,9 +832,8 @@ def test_aggregate_temp_byte_budget_protects_active_reader_and_refuses_second_bu
         assert tight_mgr.stats().active_snapshot_bytes == one_size
         # 2nd distinct coordinate cannot fit alongside active_handle -> typed refusal, never head!
         with pytest.raises(ReadRefusalError) as exc:
-            service_playbill_get(
-                instance, request=GetRequest(ref=WI1, at=evicted_2.git_oid), access=access
-            )
+            with instance.bind_accepted_projection(evicted_2):
+                pass
         assert exc.value.error_code == "cruxible.read.historical_build_temp_budget_exceeded"
         assert exc.value.http_status == 503
         assert exc.value.context.get("retryable") is True
@@ -1104,11 +1102,8 @@ def test_concurrent_distinct_builds_cannot_double_spend_temp_byte_budget(
         assert mgr.stats().reserved_staging_bytes == cap
         # While Build 1 holds the atomic reservation, Build 2 cannot double-spend the budget.
         with pytest.raises(ReadRefusalError) as exc:
-            service_playbill_get(
-                instance,
-                request=GetRequest(ref=WI1, at=evicted_2.git_oid),
-                access=access,
-            )
+            with instance.bind_accepted_projection(evicted_2):
+                pass
         assert exc.value.error_code == "cruxible.read.historical_build_temp_budget_exceeded"
         assert exc.value.context.get("single_build") is False
         assert exc.value.context.get("retryable") is True
@@ -1128,7 +1123,6 @@ def test_sub_page_budget_rejected_before_sqlite_and_publication_overhead_bounded
         tmp_path, subject_count=3, post_generations=21
     )
     proj_dir = _projections(instance)
-    access = BodyAccessContext(principal_id="reader", can_read_body=True)
 
     for tiny in (1024, 4096, 32 * 1024):
         mgr = HistoricalProjectionCoordinator(
@@ -1139,9 +1133,8 @@ def test_sub_page_budget_rejected_before_sqlite_and_publication_overhead_bounded
         )
         instance.set_historical_projection_coordinator(mgr)
         with pytest.raises(ReadRefusalError) as exc:
-            service_playbill_get(
-                instance, request=GetRequest(ref=WI1, at=evicted_1.git_oid), access=access
-            )
+            with instance.bind_accepted_projection(evicted_1):
+                pass
         assert exc.value.error_code == "cruxible.read.historical_build_temp_budget_exceeded"
         assert exc.value.context.get("single_build") is True
         assert mgr.stats().builds_started == 0

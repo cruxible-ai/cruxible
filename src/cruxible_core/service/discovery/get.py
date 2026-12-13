@@ -4618,6 +4618,62 @@ def service_playbill_get_with_path(
         if request.detail == "pairs" and continuation is not None
         else request.evaluation_time or utc_now()
     )
+    from cruxible_core.runtime.direct_ledger import (
+        run_with_direct_ledger_fallback,
+        scope_for_get,
+        try_narrow_direct_ledger_get,
+    )
+
+    narrow = try_narrow_direct_ledger_get(
+        instance,
+        coordinate,
+        request=request,
+        evaluation_time=evaluation_time,
+        access=access,
+        extended=extended,
+    )
+    if narrow is not None:
+        return narrow
+
+    def _execute_get() -> tuple[GetResult, str | None]:
+        return _execute_playbill_get_at_coordinate(
+            instance,
+            coordinate=coordinate,
+            request=request,
+            evaluation_time=evaluation_time,
+            continuation=continuation,
+            access=access,
+            viewer=viewer,
+            subject_suggestions=subject_suggestions,
+            extended=extended,
+        )
+
+    (result, consumed_path), notices = run_with_direct_ledger_fallback(
+        instance,
+        coordinate,
+        scope_factory=lambda: scope_for_get(request),
+        operation=_execute_get,
+    )
+    if notices:
+        merged_notices = tuple(dict.fromkeys((*result.notices, *notices)))
+        result = result.model_copy(update={"notices": merged_notices})
+    return result, consumed_path
+
+
+def _execute_playbill_get_at_coordinate(
+    instance: PlaybillInstance,
+    *,
+    coordinate: AcceptedProjectionCoordinate,
+    request: GetRequest,
+    evaluation_time: datetime,
+    continuation: Any,
+    access: BodyAccessContext,
+    viewer: OperationalViewer | None,
+    subject_suggestions: bool,
+    extended: bool,
+) -> tuple[GetResult, str | None]:
+    from cruxible_core.service.claims.shorten_payloads import shorten_get_result
+
     resolved = resolve_get_ref(
         instance,
         coordinate,

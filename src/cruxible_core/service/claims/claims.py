@@ -376,6 +376,35 @@ def service_get_playbill_claim(
 ) -> ClaimViewRecord:
     expected = "Claim:CLM-<32 lowercase hex> or CLM-<32 lowercase hex>"
     coordinate = accepted_coordinate_at(instance, at)
+    from cruxible_core.runtime.direct_ledger import (
+        run_with_direct_ledger_fallback,
+        scope_for_claim_reads,
+    )
+
+    bare_hint = identity.removeprefix("Claim:")
+    result, _notices = run_with_direct_ledger_fallback(
+        instance,
+        coordinate,
+        scope_factory=lambda: scope_for_claim_reads(claim_ids=(bare_hint,)),
+        operation=lambda: _execute_get_playbill_claim(
+            instance,
+            identity=identity,
+            coordinate=coordinate,
+            evaluation_time=evaluation_time,
+            expected=expected,
+        ),
+    )
+    return result
+
+
+def _execute_get_playbill_claim(
+    instance: PlaybillInstance,
+    *,
+    identity: str,
+    coordinate: AcceptedProjectionCoordinate,
+    evaluation_time: datetime | None,
+    expected: str,
+) -> ClaimViewRecord:
     bare = _resolved_claim_id(instance, identity, coordinate=coordinate)
     try:
         path = claim_path(bare)
@@ -1003,6 +1032,37 @@ def service_explain_playbill_claim(
     named in ``withheld`` instead. ``None`` reads as no restricted access.
     """
 
+    coordinate = accepted_coordinate_at(instance, at)
+    evaluated_at = evaluation_time or datetime.now(UTC)
+    from cruxible_core.runtime.direct_ledger import (
+        run_with_direct_ledger_fallback,
+        scope_for_claim_reads,
+    )
+
+    bare_hint = identity.removeprefix("Claim:")
+    result, _notices = run_with_direct_ledger_fallback(
+        instance,
+        coordinate,
+        scope_factory=lambda: scope_for_claim_reads(claim_ids=(bare_hint,)),
+        operation=lambda: _execute_explain_playbill_claim(
+            instance,
+            identity=identity,
+            coordinate=coordinate,
+            evaluated_at=evaluated_at,
+            access=access,
+        ),
+    )
+    return result
+
+
+def _execute_explain_playbill_claim(
+    instance: PlaybillInstance,
+    *,
+    identity: str,
+    coordinate: AcceptedProjectionCoordinate,
+    evaluated_at: datetime,
+    access: BodyAccessContext | None,
+) -> PlaybillClaimExplanation:
     from cruxible_core.indexes.sql_batch import select_in
     from cruxible_core.service.evidence.body_access import (
         NO_RESTRICTED_ACCESS,
@@ -1014,8 +1074,6 @@ def service_explain_playbill_claim(
         service_evaluate_playbill_claim_verdict,
     )
 
-    coordinate = accepted_coordinate_at(instance, at)
-    evaluated_at = evaluation_time or datetime.now(UTC)
     read = service_get_playbill_claim(
         instance,
         identity=identity,

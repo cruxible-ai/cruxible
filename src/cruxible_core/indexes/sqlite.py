@@ -754,6 +754,7 @@ class ProjectionHandle:
         self._connection = connection
         self.accepted = accepted
         self._closed = False
+        self._direct_ledger = False
         self._verification_identity: tuple[object, ...] | None = None
         # Set while the handle belongs to a request's ProjectionPool: closing it
         # then returns it to the pool instead of closing the connection.
@@ -823,7 +824,13 @@ class ProjectionHandle:
         Git/typed-row parity check once. Live citation envelopes remain outside
         this static boundary.
         """
-        if self._closed or self._verification_identity is None:
+        if self._closed:
+            raise ProjectionIntegrityError(
+                "source authentication requires a bound typed projection"
+            )
+        if self._direct_ledger:
+            return
+        if self._verification_identity is None:
             raise ProjectionIntegrityError(
                 "source authentication requires a bound typed projection"
             )

@@ -3249,6 +3249,11 @@ class PlaybillInstance:
         last holder closed cleanly is handed out again instead of rebinding.
         """
 
+        from cruxible_core.runtime.direct_ledger import active_direct_ledger_handle
+
+        direct = active_direct_ledger_handle(self, coordinate)
+        if direct is not None:
+            return direct
         pool = _PROJECTION_POOL.get()
         if pool is None:
             return self._bind_accepted_projection(coordinate)
@@ -3353,6 +3358,15 @@ class PlaybillInstance:
 
         directory = self._validated_paths(self.root, self.descriptor.storage)["projections"]
         return self.historical_projections.clear(publication_directory=directory)
+
+    def has_retained_projection(self, coordinate: AcceptedProjectionCoordinate) -> bool:
+        """Whether ``coordinate`` is currently served or retained without rebuilding."""
+
+        if coordinate == self.accepted_coordinate():
+            return True
+        directory = self._validated_paths(self.root, self.descriptor.storage)["projections"]
+        manifest_path = directory / self._manifest_name_for_coordinate(coordinate, directory)
+        return manifest_path.exists()
 
     def bind_retained_accepted_projection(
         self,

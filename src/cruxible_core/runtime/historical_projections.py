@@ -160,6 +160,9 @@ class HistoricalProjectionBudget:
     cache_max_entries: int = 4
     #: Idle time-to-live in seconds before a cached ephemeral snapshot is reaped.
     cache_ttl_seconds: float = 15.0
+    #: When True, evicted historical reads skip ephemeral projection builds and
+    #: use the bounded direct-ledger path directly (zero temp piece files).
+    prefer_direct_ledger: bool = False
 
     def __post_init__(self) -> None:
         if self.max_active_builds < 1:
@@ -364,6 +367,9 @@ class HistoricalBuildStats:
     peak_retained_citation_bytes: int = 0
     peak_estimated_sqlite_memory_bytes: int = 0
     last_measured_process_rss_bytes: int | None = None
+    direct_ledger_reads: int = 0
+    direct_ledger_fallbacks: int = 0
+    direct_ledger_refusals: int = 0
 
 
 @dataclass
@@ -978,9 +984,11 @@ class HistoricalProjectionCoordinator:
         *,
         budget: HistoricalProjectionBudget | None = None,
         clock: Callable[[], float] = time.monotonic,
+        on_fallback_notice: Callable[[str], None] | None = None,
     ) -> None:
         self._budget = budget or HistoricalProjectionBudget()
         self._clock = clock
+        self._on_fallback_notice = on_fallback_notice
         self._use_real_timer = clock is time.monotonic
         self._lock = threading.Lock()
         self._slot_cond = threading.Condition(self._lock)
@@ -1023,6 +1031,9 @@ class HistoricalProjectionCoordinator:
         self._cache_evictions_ttl = 0
         self._cache_evictions_lru = 0
         self._cache_evictions_explicit = 0
+        self._direct_ledger_reads = 0
+        self._direct_ledger_fallbacks = 0
+        self._direct_ledger_refusals = 0
         self._recent_events: deque[HistoricalBuildEvent] = deque(maxlen=_MAX_RECENT_EVENTS)
 
     @property
@@ -1078,6 +1089,9 @@ class HistoricalProjectionCoordinator:
                 cache_evictions_ttl=self._cache_evictions_ttl,
                 cache_evictions_lru=self._cache_evictions_lru,
                 cache_evictions_explicit=self._cache_evictions_explicit,
+                direct_ledger_reads=self._direct_ledger_reads,
+                direct_ledger_fallbacks=self._direct_ledger_fallbacks,
+                direct_ledger_refusals=self._direct_ledger_refusals,
                 recent_events=tuple(self._recent_events),
             )
         self._perform_cleanups(to_clean)
@@ -1088,6 +1102,72 @@ class HistoricalProjectionCoordinator:
 
         with self._lock:
             return path in self._live_dirs
+
+    def has_cached_snapshot(
+        self, directory: Path, coordinate: AcceptedProjectionCoordinate
+    ) -> bool:
+        """Whether a live or idle-cached ephemeral snapshot already exists for ``coordinate``."""
+
+        key = HistoricalSnapshotKey.for_coordinate(directory, coordinate)
+        with self._lock:
+            now = self._clock()
+            existing = self._ready.get(key)
+            if existing is None or existing.invalidated or existing.removed:
+                return False
+            if existing.refcount > 0 or existing.pending_waiters > 0:
+                return True
+            ttl = self._budget.cache_ttl_seconds
+            return ttl > 0 and (now - existing.last_used_monotonic) < ttl
+
+    def notify_direct_ledger_fallback(self, notice: str) -> None:
+        """Invoke the optional notice hook before starting slow direct-ledger work."""
+
+        callback = self._on_fallback_notice
+        if callback is not None:
+            callback(notice)
+
+    def record_direct_ledger_event(
+        self,
+        *,
+        directory: Path,
+        coordinate: AcceptedProjectionCoordinate,
+        reason: str,
+        outcome: str,
+        wall_ms: float = 0.0,
+        scanned_bytes: int = 0,
+        estimated_memory_bytes: int = 0,
+        retained_citation_bytes: int = 0,
+        detail: str | None = None,
+    ) -> None:
+        """Record observability counters and event for one direct-ledger historical read."""
+
+        key = HistoricalSnapshotKey.for_coordinate(directory, coordinate)
+        with self._lock:
+            if outcome == "direct_ledger":
+                self._direct_ledger_reads += 1
+            elif outcome == "direct_ledger_fallback":
+                self._direct_ledger_reads += 1
+                self._direct_ledger_fallbacks += 1
+            elif outcome == "direct_ledger_refused":
+                self._direct_ledger_refusals += 1
+            self._peak_estimated_memory_bytes = max(
+                self._peak_estimated_memory_bytes, estimated_memory_bytes
+            )
+            self._peak_retained_citation_bytes = max(
+                self._peak_retained_citation_bytes, retained_citation_bytes
+            )
+            self._record_event_locked(
+                reason=reason,
+                key=key,
+                outcome=outcome,
+                wall_ms=wall_ms,
+                tree_bytes=scanned_bytes,
+                estimated_memory_bytes=estimated_memory_bytes,
+                staging_peak_bytes=0,
+                piece_bytes=0,
+                detail=detail,
+                retained_citation_bytes=retained_citation_bytes,
+            )
 
     def sweep_expired(self) -> int:
         """Evict any idle cached ephemeral snapshots whose TTL has elapsed."""

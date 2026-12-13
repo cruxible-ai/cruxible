@@ -1131,6 +1131,21 @@ class HistoryReader:
         ).fetchall()
         return tuple(row[0] for row in rows)
 
+    def revision_of(self, path: str, artifact_digest: str) -> int:
+        """Return the projected revision count of ``(path, artifact_digest)`` at this cutoff."""
+        row = self._connection.execute(
+            "SELECT member_count FROM member_revision_counts "
+            "WHERE path=? AND sequence<=? ORDER BY sequence DESC LIMIT 1",
+            (path, self.sequence),
+        ).fetchone()
+        count = int(row[0]) if row is not None else 0
+        found = self._connection.execute(
+            "SELECT 1 FROM accepted_member_locations "
+            "WHERE member_path=? AND artifact_digest=? AND sequence<=? LIMIT 1",
+            (path, artifact_digest, self.sequence),
+        ).fetchone()
+        return count if found else count + 1
+
     def artifact(
         self, artifact_digest: str, *, identity: str | None = None
     ) -> ArtifactVersionLocation | None:
