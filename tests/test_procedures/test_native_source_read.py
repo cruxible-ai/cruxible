@@ -956,3 +956,44 @@ def test_native_workspace_source_declared_in_runbook_preview_and_next_with_inval
         instance, name="sec.ws_preview.runbook", workspace_file_reader=reader
     )
     assert preview_retired.steps[0].inputs == ()
+
+
+def test_native_read_source_acquisition_origin_distinguished_from_line_rule() -> None:
+    """W2B R2 #2: Procedure-native ReadNode acquisition rules report declared_by='procedure_source'
+    and produce a distinct policy digest from an explicit Line acquisition declaration."""
+
+    from cruxible_client.contracts.procedures.acquisition_rules import (
+        LineAcquisitionRule,
+        acquisition_rules_digest,
+    )
+    from cruxible_client.contracts.procedures.artifacts import (
+        AcceptedProcedure,
+        procedure_artifact_digest,
+        procedure_path,
+    )
+    from cruxible_core.service.procedures.procedure_runs import procedure_acquisition_rules
+
+    seq = Sequence("sec.origin_proc", output={"snap": "capture<sec.raw_feed>"})
+    snap_step = seq.read_source(
+        "snap",
+        source_id="snap-origin",
+        source_class="snapshot",
+        capture_contract="sec.raw_feed",
+        acquisition={"max_age": "PT60S"},
+    )
+    seq.returns(ReturnFields(fields={"snap": snap_step["capture"]}))
+    artifact = _artifact_from_spec(seq)
+    accepted_proc = AcceptedProcedure(
+        path=procedure_path(artifact.identity.name),
+        procedure=artifact,
+        artifact_digest=procedure_artifact_digest(artifact).tagged,
+    )
+
+    native_rules = procedure_acquisition_rules(accepted_proc, None)
+    line_rules = procedure_acquisition_rules(
+        accepted_proc, {"snap.capture": LineAcquisitionRule(max_age="PT60S")}
+    )
+    assert native_rules["snap.capture"].declared_by == "procedure_source"
+    assert line_rules["snap.capture"].declared_by == "line"
+    assert native_rules["snap.capture"].max_age == line_rules["snap.capture"].max_age
+    assert acquisition_rules_digest(native_rules) != acquisition_rules_digest(line_rules)

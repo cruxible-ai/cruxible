@@ -835,7 +835,7 @@ def _effective_binding_rule(
             if raw_on_oversized in {"refuse", "omit"}:
                 updates["on_oversized"] = raw_on_oversized
             if updates:
-                updates["declared_by"] = "line"
+                updates["declared_by"] = "procedure_source"
         return existing.model_copy(update=updates) if updates else existing
     decl_kwargs: dict[str, Any] = {}
     if isinstance(raw_max_age, str):
@@ -850,10 +850,19 @@ def _effective_binding_rule(
         decl_kwargs["on_unavailable"] = raw_on_unavailable
     if raw_on_oversized in {"refuse", "omit"}:
         decl_kwargs["on_oversized"] = raw_on_oversized
-    line_rules = (
-        {output_key: LineAcquisitionRule.model_validate(decl_kwargs)} if decl_kwargs else {}
+    if not decl_kwargs:
+        return resolve_acquisition_rules((output_key,), line_rules={})[output_key]
+    declared = LineAcquisitionRule.model_validate(decl_kwargs)
+    return AcquisitionRule(
+        input_name=output_key,
+        declared_by="procedure_source",
+        max_age=declared.max_age,
+        on_unavailable=declared.on_unavailable,
+        on_stale=declared.on_stale,
+        on_oversized=declared.on_oversized,
+        permitted_replayability=declared.permitted_replayability,
+        origins=declared.origins,
     )
-    return resolve_acquisition_rules((output_key,), line_rules=line_rules)[output_key]
 
 
 def _require_supported_binding_rule(output_key: str, rule: AcquisitionRule) -> None:
