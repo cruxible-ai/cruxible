@@ -9,6 +9,10 @@ from dataclasses import dataclass
 from functools import cached_property, lru_cache
 from pathlib import Path
 from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from cruxible_client.contracts.write import FileEvidence, SectionEvidence
 
 import yaml
 from pydantic import ValidationError
@@ -127,25 +131,156 @@ class EvidenceSelection:
     start_byte: int
     end_byte: int
     section_path: tuple[str, ...] | None = None
+    start_line: int | None = None
+    end_line: int | None = None
+    content_digest: str | None = None
+    track_file_drift: bool = False
+    selection_kind: Literal["anchor", "lines", "section", "bytes"] = "anchor"
+    workspace: Path | None = None
+    citation_validated: bool = True
+
+    @property
+    def file_digest(self) -> str:
+        """Exact SHA-256 digest of the file bytes recorded at selection time."""
+        return self.content_digest or _digest(self.content)
+
+    @property
+    def selected_bytes(self) -> bytes:
+        """Exact selected byte slice recorded at selection time."""
+        return self.content[self.start_byte : self.end_byte]
+
+    def verify_fresh(self) -> None:
+        """Refuse if the underlying file changed or disappeared since selection time."""
+        if not self.track_file_drift:
+            return
+        expected = self.file_digest
+        shown = self._display_path()
+        try:
+            current = read_regular_file(self.path)
+        except OSError as exc:
+            raise StaleFileSelectionError(
+                path=shown,
+                expected_digest=expected,
+                current_digest=None,
+                reason=f"could not be read ({exc})",
+            ) from exc
+        actual = _digest(current)
+        if actual != expected:
+            raise StaleFileSelectionError(
+                path=shown,
+                expected_digest=expected,
+                current_digest=actual,
+            )
+
+    def _display_path(self) -> str:
+        if self.workspace is not None:
+            ws = self.workspace.expanduser().resolve()
+            if self.path.is_relative_to(ws):
+                return self.path.relative_to(ws).as_posix()
+        return str(self.path)
+
+    def coverage_window(self) -> tuple[int, int]:
+        """Verify freshness and return the exact ``(start_byte, end_byte)`` coverage window."""
+        self.verify_fresh()
+        return self.start_byte, self.end_byte
+
+    def validate_for_citation(self) -> tuple[str, int, int]:
+        """Verify freshness and run deferred citation-only checks (nonblank, size, uniqueness)."""
+        from cruxible_client.contracts.write import (
+            FILE_EVIDENCE_MAX_BYTES,
+            FILE_EVIDENCE_MAX_LINES,
+        )
+
+        self.verify_fresh()
+        if self.citation_validated:
+            return self.anchor_text, self.start_byte, self.end_byte
+
+        span = self.content[self.start_byte : self.end_byte]
+        if self.selection_kind == "lines":
+            assert self.start_line is not None and self.end_line is not None
+            start, end = self.start_line, self.end_line
+            if end - start + 1 > FILE_EVIDENCE_MAX_LINES:
+                raise SourceSelectionError(
+                    f"lines {start}-{end}: a line citation takes at most "
+                    f"{FILE_EVIDENCE_MAX_LINES} lines; cite its section, or propose the file "
+                    "as a governed Document"
+                )
+            try:
+                text = span.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise SourceSelectionError(
+                    f"lines {start}-{end} are not UTF-8 text; repair: cite a text passage"
+                ) from exc
+            if not text.strip():
+                raise SourceSelectionError(
+                    f"lines {start}-{end} are blank; repair: cite lines that hold text"
+                )
+            anchor = working_anchor(text)
+            encoded = anchor.encode("utf-8")
+            size = len(encoded)
+            if size > FILE_EVIDENCE_MAX_BYTES:
+                raise SourceSelectionError(
+                    f"lines {start}-{end} hold {size} bytes; a line citation takes at most "
+                    f"{FILE_EVIDENCE_MAX_BYTES}: cite the section, or propose the file as a "
+                    "governed Document"
+                )
+            found = _offsets(self.content, encoded)
+            if len(found) > 1:
+                total = _line_count(self.content)
+                wider = f"{max(1, start - 1)}-{min(total, end + 1)}"
+                raise SourceAnchorNotUnique(
+                    f"lines {start}-{end} occur {len(found)} times in the file; repair: widen "
+                    f"the range (for example {wider}) until the lines occur once"
+                )
+            offset = found[0]
+            return anchor, offset, offset + size
+
+        # selection_kind == "bytes"
+        try:
+            text = span.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SourceSelectionError(
+                f"bytes {self.start_byte}-{self.end_byte} are not UTF-8 text; "
+                "repair: cite a text passage"
+            ) from exc
+        if not text.strip():
+            raise SourceSelectionError(
+                f"bytes {self.start_byte}-{self.end_byte} are blank; "
+                "repair: cite bytes that hold text"
+            )
+        anchor = working_anchor(text)
+        encoded = anchor.encode("utf-8")
+        size = len(encoded)
+        if size > FILE_EVIDENCE_MAX_BYTES:
+            raise SourceSelectionError(
+                f"bytes {self.start_byte}-{self.end_byte} hold {size} bytes; a file citation "
+                f"takes at most {FILE_EVIDENCE_MAX_BYTES}: cite the section, or propose the file "
+                "as a governed Document"
+            )
+        found = _offsets(self.content, encoded)
+        if len(found) > 1:
+            raise SourceAnchorNotUnique(
+                f"bytes {self.start_byte}-{self.end_byte} occur {len(found)} times in the file; "
+                "repair: widen the selection until the passage occurs once"
+            )
+        offset = found[0]
+        return anchor, offset, offset + size
 
     def observation(self) -> WorkingSelectionObservation:
-        selected = self.content[self.start_byte : self.end_byte]
+        anchor_text, start_byte, end_byte = self.validate_for_citation()
+        selected = self.content[start_byte:end_byte]
         selector = WorkingAnchorWindow(
-            anchor=self.anchor_text,
-            start_byte=self.start_byte,
-            end_byte=self.end_byte,
+            anchor=anchor_text,
+            start_byte=start_byte,
+            end_byte=end_byte,
             observed_occurrence_count=1,
         )
         if self.section_path is not None:
             from cruxible_client.contracts.authoring.models import SectionSelector
 
-            offsets = _offsets(self.content, self.anchor_text.encode("utf-8"))
+            offsets = _offsets(self.content, anchor_text.encode("utf-8"))
             chosen = next(
-                (
-                    i + 1
-                    for i, offset in enumerate(offsets)
-                    if self.start_byte <= offset < self.end_byte
-                ),
+                (i + 1 for i, offset in enumerate(offsets) if start_byte <= offset < end_byte),
                 None,
             )
             selector = selector.model_copy(
@@ -158,7 +293,7 @@ class EvidenceSelection:
         return WorkingSelectionObservation(
             source_id=self.source_id,
             coordinate=WorkingDigestCoordinate(
-                source_content_digest=_digest(self.content),
+                source_content_digest=self.file_digest,
                 source_byte_length=len(self.content),
             ),
             source_content_base64=source_content_for_observation(self.content),
@@ -167,17 +302,175 @@ class EvidenceSelection:
             selector=selector,
         )
 
+    def to_evidence(self, *, workspace: Path | None = None) -> FileEvidence | SectionEvidence:
+        """Convert this validated selection into wire ``FileEvidence`` or ``SectionEvidence``."""
+        from cruxible_client.contracts.write import FileEvidence, SectionEvidence
+
+        anchor_text, _start_byte, _end_byte = self.validate_for_citation()
+        obs = self.observation()
+        ws = workspace or self.workspace
+        if ws is not None:
+            ws_resolved = ws.expanduser().resolve()
+            file_label = (
+                self.path.relative_to(ws_resolved).as_posix()
+                if self.path.is_relative_to(ws_resolved)
+                else str(self.path)
+            )
+        else:
+            file_label = str(self.path)
+
+        if self.section_path is not None:
+            return SectionEvidence(
+                file=file_label,
+                section=self.section_path,
+                observation=obs,
+            )
+        if (
+            self.selection_kind == "lines"
+            and self.start_line is not None
+            and self.end_line is not None
+        ):
+            return FileEvidence(
+                file=file_label,
+                lines=(self.start_line, self.end_line),
+                observation=obs,
+            )
+        if self.selection_kind == "bytes" and "\n" in anchor_text:
+            line_bounds = _byte_range_to_line_range(self.content, self.start_byte, self.end_byte)
+            if line_bounds is not None:
+                s_line, e_line = line_bounds
+                try:
+                    probe = FileSelector(self.path, self.source_id, self.content).lines(
+                        s_line, e_line
+                    )
+                except SourceSelectionError:
+                    probe = None
+                if probe is not None and probe.anchor_text == anchor_text:
+                    return FileEvidence(
+                        file=file_label,
+                        lines=(s_line, e_line),
+                        observation=obs,
+                    )
+            raise SourceSelectionError(
+                f"bytes {self.start_byte}-{self.end_byte} span multiple lines mid-line; "
+                "repair: cite whole lines with .lines(start, end) or a section with .section(...)"
+            )
+        return FileEvidence(
+            file=file_label,
+            anchor=anchor_text,
+            observation=obs,
+        )
+
+
+class StaleFileSelectionError(SourceSelectionError):
+    """A previously created file selection no longer matches the file's bytes on disk."""
+
+    code = "cruxible.sdk.stale_file_selection"
+    error_code = "cruxible.sdk.stale_file_selection"
+
+    def __init__(
+        self,
+        *,
+        path: str,
+        expected_digest: str,
+        current_digest: str | None,
+        reason: str | None = None,
+    ) -> None:
+        self.path = path
+        self.expected_digest = expected_digest
+        self.current_digest = current_digest
+        self.repair = (
+            f"Reselect the current file with cx.file({path!r}) before running "
+            "cx.coverage(...) or citing it."
+        )
+        detail = (
+            reason
+            if reason is not None
+            else (
+                f"changed on disk (selected {expected_digest[:19]}..., "
+                f"current {(current_digest or 'missing')[:19]}...)"
+            )
+        )
+        super().__init__(
+            f"{self.code}: file selection for {path!r} is stale because the file {detail}. "
+            f"Repair: {self.repair}"
+        )
+
+
+def _line_count(content: bytes) -> int:
+    if not content:
+        return 0
+    return content.count(b"\n") + (0 if content.endswith(b"\n") else 1)
+
+
+def _line_starts(content: bytes, *, up_to_line: int | None = None) -> list[int]:
+    starts = [0]
+    cursor = content.find(b"\n")
+    while cursor >= 0 and (up_to_line is None or len(starts) <= up_to_line):
+        starts.append(cursor + 1)
+        cursor = content.find(b"\n", cursor + 1)
+    return starts
+
+
+def _byte_range_to_line_range(
+    content: bytes, start_byte: int, end_byte: int
+) -> tuple[int, int] | None:
+    if not content or start_byte < 0 or end_byte <= start_byte or end_byte > len(content):
+        return None
+    start_line = content.count(b"\n", 0, start_byte) + 1
+    end_line = content.count(b"\n", 0, end_byte - 1) + 1
+    return start_line, end_line
+
 
 @dataclass(frozen=True)
 class FileSelector:
     path: Path
     source_id: str
     content: bytes
+    _workspace: Path | None = None
+    _defer_citation_checks: bool = False
+    _track_file_drift: bool = False
+
+    @property
+    def content_digest(self) -> str:
+        """Exact SHA-256 digest of the file bytes read when this selector was opened."""
+        return _digest(self.content)
+
+    def _display_path(self) -> str:
+        if self._workspace is not None:
+            ws = self._workspace.expanduser().resolve()
+            if self.path.is_relative_to(ws):
+                return self.path.relative_to(ws).as_posix()
+        return str(self.path)
+
+    def verify_fresh(self) -> None:
+        """Refuse if the underlying file changed or disappeared since ``cx.file(...)`` opened it."""
+        if not self._track_file_drift:
+            return
+        expected = self.content_digest
+        shown = self._display_path()
+        try:
+            current = read_regular_file(self.path)
+        except OSError as exc:
+            raise StaleFileSelectionError(
+                path=shown,
+                expected_digest=expected,
+                current_digest=None,
+                reason=f"could not be read ({exc})",
+            ) from exc
+        actual = _digest(current)
+        if actual != expected:
+            raise StaleFileSelectionError(
+                path=shown,
+                expected_digest=expected,
+                current_digest=actual,
+            )
 
     def section(self, *path: str) -> EvidenceSelection:
-        """Select a heading and its own body. Next: supported_by= on a Claim."""
+        """Select a heading and its own body. Next: ``cite=`` or ``cx.coverage(...)``."""
         from cruxible_client.contracts.doc_sections import parse_sections
 
+        self.verify_fresh()
         document = parse_sections(self.content, file=str(self.path))
         selected = document.section(path)
         body = document.own_body(path)
@@ -194,16 +487,53 @@ class FileSelector:
             selected.start,
             selected.own_end,
             path,
+            content_digest=self.content_digest,
+            track_file_drift=self._track_file_drift,
+            selection_kind="section",
+            workspace=self._workspace,
+            citation_validated=True,
+        )
+
+    def bytes(self, start: int, end: int) -> EvidenceSelection:
+        """Select exact byte window ``[start, end)`` validated at selection time.
+
+        Usable immediately with ``cx.coverage(...)`` for any valid range; citation-only
+        checks (UTF-8, nonblank, size limit, uniqueness) are deferred to ``cite=``.
+        """
+        self.verify_fresh()
+        if (
+            isinstance(start, bool)
+            or isinstance(end, bool)
+            or not isinstance(start, int)
+            or not isinstance(end, int)
+        ):
+            raise SourceSelectionError("byte range start and end must be integers")
+        if start < 0 or end <= start or end > len(self.content):
+            raise SourceSelectionError(
+                f"bytes {start}-{end}: valid range requires 0 <= start < end <= {len(self.content)}"
+            )
+        return EvidenceSelection(
+            path=self.path,
+            source_id=self.source_id,
+            content=self.content,
+            anchor_text="",
+            start_byte=start,
+            end_byte=end,
+            content_digest=self.content_digest,
+            track_file_drift=self._track_file_drift,
+            selection_kind="bytes",
+            workspace=self._workspace,
+            citation_validated=False,
         )
 
     def lines(self, start: int, end: int) -> EvidenceSelection:
         """Select lines START..END (1-indexed, inclusive) by their content.
 
-        The lines' text (leading blank lines and trailing whitespace dropped, as
-        a quoted anchor drops them) must occur exactly once in the file: the
-        citation is anchored on those bytes, so an edit elsewhere never drifts
-        it and an edit inside it does. Past ``FILE_EVIDENCE_MAX_BYTES`` the
-        passage refuses: cite its section, or propose the file as a Document.
+        When opened through ``cx.file(...)``, validates file existence and line range
+        immediately and records the file's exact byte digest so the same selection works
+        directly with ``cx.coverage(passage)`` (including repeated or oversized ranges).
+        Citation-only checks (nonblank, uniqueness, line/byte size limits) run when the
+        selection is used as evidence (``cite=passage`` or ``.observation()``).
         """
 
         from cruxible_client.contracts.write import (
@@ -211,24 +541,52 @@ class FileSelector:
             FILE_EVIDENCE_MAX_LINES,
         )
 
-        if start < 1 or end < start or end - start + 1 > FILE_EVIDENCE_MAX_LINES:
+        self.verify_fresh()
+        if (
+            isinstance(start, bool)
+            or isinstance(end, bool)
+            or not isinstance(start, int)
+            or not isinstance(end, int)
+            or start < 1
+            or end < start
+        ):
+            raise SourceSelectionError(
+                f"lines {start}-{end}: lines count from 1 and END must be at least START"
+            )
+        if not self._defer_citation_checks and end - start + 1 > FILE_EVIDENCE_MAX_LINES:
             raise SourceSelectionError(
                 f"lines {start}-{end}: lines count from 1, END is at least START, and a "
                 f"line citation takes at most {FILE_EVIDENCE_MAX_LINES} lines"
             )
-        starts = [0]
-        cursor = self.content.find(b"\n")
-        while cursor >= 0 and len(starts) <= end:
-            starts.append(cursor + 1)
-            cursor = self.content.find(b"\n", cursor + 1)
-        total = self.content.count(b"\n") + (0 if self.content.endswith(b"\n") else 1)
+        starts = _line_starts(self.content, up_to_line=end)
+        total = _line_count(self.content)
         if not self.content or end > total:
             raise SourceSelectionError(
-                f"lines {start}-{end}: the file has {total if self.content else 0} lines; "
-                "repair: cite lines that exist"
+                f"lines {start}-{end}: the file has {total} lines; repair: cite lines that exist"
             )
+        start_byte = starts[start - 1]
         stop = starts[end] if end < len(starts) else len(self.content)
-        span = self.content[starts[start - 1] : stop]
+        if stop <= start_byte:
+            raise SourceSelectionError(
+                f"lines {start}-{end}: selection covers no bytes; repair: select existing lines"
+            )
+        if self._defer_citation_checks:
+            return EvidenceSelection(
+                path=self.path,
+                source_id=self.source_id,
+                content=self.content,
+                anchor_text="",
+                start_byte=start_byte,
+                end_byte=stop,
+                start_line=start,
+                end_line=end,
+                content_digest=self.content_digest,
+                track_file_drift=self._track_file_drift,
+                selection_kind="lines",
+                workspace=self._workspace,
+                citation_validated=False,
+            )
+        span = self.content[start_byte:stop]
         try:
             text = span.decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -262,11 +620,19 @@ class FileSelector:
             anchor_text=anchor,
             start_byte=offset,
             end_byte=offset + len(anchor.encode("utf-8")),
+            start_line=start,
+            end_line=end,
+            content_digest=self.content_digest,
+            track_file_drift=self._track_file_drift,
+            selection_kind="lines",
+            workspace=self._workspace,
+            citation_validated=True,
         )
 
     def anchor(self, text: str) -> EvidenceSelection:
         """Select the one occurrence of ``text``; leading indentation is matched as given."""
 
+        self.verify_fresh()
         anchor = working_anchor(text)
         start, end = _unique_window(self.content, anchor)
         return EvidenceSelection(
@@ -276,6 +642,11 @@ class FileSelector:
             anchor_text=anchor,
             start_byte=start,
             end_byte=end,
+            content_digest=self.content_digest,
+            track_file_drift=self._track_file_drift,
+            selection_kind="anchor",
+            workspace=self._workspace,
+            citation_validated=True,
         )
 
 
@@ -641,10 +1012,79 @@ def catalog_file_paths(workspace: Path | None) -> Mapping[str, str]:
     return MappingProxyType(paths)
 
 
+def verify_request_selection_observations(
+    request: Any,
+    *,
+    workspace: Path,
+    client: Any = None,
+    instance_id: str | None = None,
+) -> None:
+    """Verify pre-attached selection observations still match disk bytes before write commit.
+
+    Catches file drift occurring between staging ``tx.put(..., cite=passage)`` /
+    ``tx.update(..., cite=passage)`` and ``tx.commit()`` without silently retargeting.
+    """
+    from cruxible_client.contracts.write import FileEvidence, SectionEvidence
+
+    root = workspace.expanduser().resolve()
+    resolved_sources: Mapping[str, tuple[str, Path]] | None = None
+
+    def _locate(cited: str, source_id: str) -> Path:
+        nonlocal resolved_sources
+        mapped = catalogued_path(root, cited)
+        candidate = Path(mapped).expanduser()
+        located = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+        if located.is_file():
+            return located
+        if resolved_sources is None:
+            from cruxible_client.authoring.source_file import resolve_workspace_sources
+
+            resolved_sources = resolve_workspace_sources(
+                root, client=client, instance_id=instance_id
+            )
+        if source_id in resolved_sources:
+            return resolved_sources[source_id][1]
+        return located
+
+    for change in getattr(request, "changes", ()):
+        ev_field = getattr(change, "evidence", None)
+        if ev_field is None:
+            continue
+        items = ev_field if isinstance(ev_field, tuple) else (ev_field,)
+        for ev in items:
+            if not isinstance(ev, (FileEvidence, SectionEvidence)):
+                continue
+            obs = ev.observation
+            if obs is None or not isinstance(obs.coordinate, WorkingDigestCoordinate):
+                continue
+            cited = ev.file if isinstance(ev, SectionEvidence) else ev.path
+            expected_digest = obs.coordinate.source_content_digest
+            located = _locate(cited, obs.source_id)
+            shown = located.relative_to(root).as_posix() if located.is_relative_to(root) else cited
+            try:
+                current = read_regular_file(located)
+            except OSError as exc:
+                raise StaleFileSelectionError(
+                    path=shown,
+                    expected_digest=expected_digest,
+                    current_digest=None,
+                    reason=f"could not be read ({exc})",
+                ) from exc
+            actual_digest = _digest(current)
+            if actual_digest != expected_digest:
+                raise StaleFileSelectionError(
+                    path=shown,
+                    expected_digest=expected_digest,
+                    current_digest=actual_digest,
+                )
+
+
 __all__ = [
     "EvidenceSelection",
     "FileSelector",
+    "StaleFileSelectionError",
     "WorkspaceFiles",
     "catalog_file_paths",
     "catalogued_path",
+    "verify_request_selection_observations",
 ]

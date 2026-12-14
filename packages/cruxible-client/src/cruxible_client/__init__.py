@@ -20,6 +20,18 @@ if TYPE_CHECKING:
     from cruxible_client.authoring.approval import ReviewedProposalPage
     from cruxible_client.authoring.cite import CitationSpec, cite
     from cruxible_client.authoring.claim_type_migrations import AffectedClaimDisposition
+    from cruxible_client.authoring.coverage_sdk import (
+        CoverageCitedPassage,
+        CoverageClaim,
+        CoverageCompleteness,
+        CoverageReport,
+        CoverageSdkError,
+        CoverageSpan,
+        CoverageSummary,
+        FileBundleAlignment,
+        FileBundleCheckReport,
+        FileBundleProposalResult,
+    )
     from cruxible_client.authoring.resolved_output import (
         PolicyAuthorityDelta,
         ResolvedAuthoringDefinition,
@@ -40,6 +52,7 @@ if TYPE_CHECKING:
     )
     from cruxible_client.authoring.sdk import Cruxible, NextDeltaUnavailableError, NextPage
     from cruxible_client.authoring.sdk_types import RunSourceCapture
+    from cruxible_client.authoring.selectors import StaleFileSelectionError
     from cruxible_client.authoring.tx import Tx, TxReceipt, TxRefusalError, TxStatus
     from cruxible_client.contracts.gate_outcome import GateOutcome
     from cruxible_client.contracts.write import SnapshotEvidence
@@ -54,9 +67,34 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
     "CitationSpec": ("cruxible_client.authoring.cite", "CitationSpec"),
     "ClaimPolicy": ("cruxible_client.authoring.schema", "ClaimPolicy"),
     "ContendedClaimError": ("cruxible_client.authoring.schema", "ContendedClaimError"),
+    "CoverageCitedPassage": (
+        "cruxible_client.authoring.coverage_sdk",
+        "CoverageCitedPassage",
+    ),
+    "CoverageClaim": ("cruxible_client.authoring.coverage_sdk", "CoverageClaim"),
+    "CoverageCompleteness": (
+        "cruxible_client.authoring.coverage_sdk",
+        "CoverageCompleteness",
+    ),
+    "CoverageReport": ("cruxible_client.authoring.coverage_sdk", "CoverageReport"),
+    "CoverageSdkError": ("cruxible_client.authoring.coverage_sdk", "CoverageSdkError"),
+    "CoverageSpan": ("cruxible_client.authoring.coverage_sdk", "CoverageSpan"),
+    "CoverageSummary": ("cruxible_client.authoring.coverage_sdk", "CoverageSummary"),
     "Cruxible": ("cruxible_client.authoring.sdk", "Cruxible"),
     "CruxibleClient": ("cruxible_client.transport.http", "CruxibleClient"),
     "Field": ("cruxible_client.authoring.schema", "Field"),
+    "FileBundleAlignment": (
+        "cruxible_client.authoring.coverage_sdk",
+        "FileBundleAlignment",
+    ),
+    "FileBundleCheckReport": (
+        "cruxible_client.authoring.coverage_sdk",
+        "FileBundleCheckReport",
+    ),
+    "FileBundleProposalResult": (
+        "cruxible_client.authoring.coverage_sdk",
+        "FileBundleProposalResult",
+    ),
     "GateOutcome": ("cruxible_client.contracts.gate_outcome", "GateOutcome"),
     "NextDeltaUnavailableError": ("cruxible_client.authoring.sdk", "NextDeltaUnavailableError"),
     "NextPage": ("cruxible_client.authoring.sdk", "NextPage"),
@@ -77,6 +115,10 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
     "RunSourceCapture": ("cruxible_client.authoring.sdk_types", "RunSourceCapture"),
     "SchemaDefinitionError": ("cruxible_client.authoring.schema", "SchemaDefinitionError"),
     "SnapshotEvidence": ("cruxible_client.contracts.write", "SnapshotEvidence"),
+    "StaleFileSelectionError": (
+        "cruxible_client.authoring.selectors",
+        "StaleFileSelectionError",
+    ),
     "Subject": ("cruxible_client.authoring.schema", "Subject"),
     "Tx": ("cruxible_client.authoring.tx", "Tx"),
     "TxReceipt": ("cruxible_client.authoring.tx", "TxReceipt"),
@@ -94,9 +136,19 @@ __all__ = [
     "CitationSpec",
     "ClaimPolicy",
     "ContendedClaimError",
+    "CoverageCitedPassage",
+    "CoverageClaim",
+    "CoverageCompleteness",
+    "CoverageReport",
+    "CoverageSdkError",
+    "CoverageSpan",
+    "CoverageSummary",
     "Cruxible",
     "CruxibleClient",
     "Field",
+    "FileBundleAlignment",
+    "FileBundleCheckReport",
+    "FileBundleProposalResult",
     "GateOutcome",
     "NextDeltaUnavailableError",
     "NextPage",
@@ -111,6 +163,7 @@ __all__ = [
     "RunSourceCapture",
     "SchemaDefinitionError",
     "SnapshotEvidence",
+    "StaleFileSelectionError",
     "Subject",
     "Tx",
     "TxReceipt",

@@ -761,11 +761,28 @@ files.add(name: str | Path | None = None, path: str | Path | None = None, *, doc
           media_type=None, governance_scope=(), required_tier=None, public_uri=None,
           replace=False) -> FileCatalogEdit
 files.remove(name: str) -> FileCatalogEdit
+files.compile(*, portable_catalog=None, local_catalog=None, root_aliases=None, repository_root=None, documents=None, output=None) -> FileCompilationBundle
+files.check(*, bundle=None, portable_catalog=None, local_catalog=None, root_aliases=None, repository_root=None) -> FileBundleCheckReport
+files.propose(file: str | Path, *, proposal_name: str, bundle=None, accept="if_allowed", dry_run=None, at=None, portable_catalog=None, local_catalog=None, root_aliases=None, repository_root=None) -> FileBundleProposalResult
 ```
 
-Catalogues a workspace file under a source name in `.cruxible/files.yaml`, or removes its entry: the same edits as `cruxible files add` and `cruxible files remove`, through the same code. The name is a stable handle the catalog maps to the file's current path; `files.add(path)` alone derives it from the path, as a write citing the file would. A write that cites an uncatalogued workspace file by path catalogues it on its own (`WriteOutcome.catalogued`), so `files.add` is for choosing the name or declaring a Document.
+Catalogues a workspace file under a source name in `.cruxible/files.yaml`, removes its entry, or compiles, checks, and proposes catalogued Document bundles: the same workflows as `cruxible files add|remove|compile|check|propose`, through the same resolution code. The name is a stable handle the catalog maps to the file's current path; `files.add(path)` alone derives it from the path, as a write citing the file would. A write that cites an uncatalogued workspace file by path catalogues it on its own (`WriteOutcome.catalogued`), so `files.add` is for choosing the name or declaring a Document.
 
-**Conditions and effects:** Writes only the catalog file. A relative path is read from the workspace root. An existing name refuses (`entry_exists`) unless `replace=True`. The Document fields are all or none: give `document_id`, `document_kind`, `title`, `media_type` and `governance_scope` together to declare a Document, or none of them for an evidence-only entry; some but not all raises `FileCatalogEditError` (`cruxible.files.catalog_edit_refused`, `entry_invalid`). A duplicate Document target refuses.
+**Conditions and effects:** `add`/`remove` write only the catalog file; `compile` writes a frozen bundle JSON only when `output=` is passed; `check` reads alignment without writing state; `propose` proposes a live or frozen bundle target (by source name or workspace path). A relative path is read from the workspace root. An existing name refuses (`entry_exists`) unless `replace=True`. The Document fields are all or none: give `document_id`, `document_kind`, `title`, `media_type` and `governance_scope` together to declare a Document, or none of them for an evidence-only entry; some but not all raises `FileCatalogEditError` (`cruxible.files.catalog_edit_refused`, `entry_invalid`). A duplicate Document target refuses.
+
+<a id="api-cruxible-coverage"></a>
+
+### `Cruxible.coverage`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/coverage_sdk.py)
+
+```text
+coverage(*targets: str | Path | EvidenceSelection | FileSelector | Sequence[...], *, bindings=None, all_files=False, at=None) -> CoverageReport
+```
+
+Resolves which accepted Claims govern one or more workspace files, line/byte selections (`cx.file("docs/security.md").lines(20, 23)`), or batches, returning a typed `CoverageReport` with `affected_claims`, `cited_passages`, `completeness`, and `health`.
+
+**Conditions and effects:** Read-only against accepted state. Uses declared workspace source bindings (never inferring from filenames); stale file selections whose bytes changed on disk since selection time refuse with `StaleFileSelectionError`. Repeated or oversized ranges remain inspectable via `cx.coverage(passage)`, while citation-only checks run when used as `cite=passage`.
 
 <a id="api-cruxible-sources"></a>
 

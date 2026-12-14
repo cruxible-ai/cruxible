@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TypeAlias
 
 from cruxible_client.authoring.sdk_types import CaptureRef
+from cruxible_client.authoring.selectors import EvidenceSelection
 from cruxible_client.contracts.sources import SOURCE_ID_RE
 from cruxible_client.contracts.write import (
     CAPTURE_REF_PATTERN,
@@ -327,7 +328,7 @@ def cite(
     )
 
 
-CiteInput: TypeAlias = CitationSpec | Evidence | str | Path | CaptureRef
+CiteInput: TypeAlias = CitationSpec | Evidence | EvidenceSelection | str | Path | CaptureRef
 _EVIDENCE_TYPES = (
     SelfEvidence,
     CaptureEvidence,
@@ -348,6 +349,8 @@ def resolve_evidence_arg(
         return None
     if isinstance(value, _EVIDENCE_TYPES):
         return value
+    if isinstance(value, EvidenceSelection):
+        return value.to_evidence(workspace=workspace)
     if isinstance(value, CitationSpec):
         return value.resolve(workspace=workspace)
     if isinstance(value, (str, Path, CaptureRef)):

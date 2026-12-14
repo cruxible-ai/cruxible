@@ -90,6 +90,7 @@ from cruxible_client.authoring.sdk_types import (
 )
 from cruxible_client.authoring.section_evidence import AuthoredSection
 from cruxible_client.authoring.selectors import (
+    EvidenceSelection,
     FileSelector,
     WorkspaceFiles,
 )
@@ -219,6 +220,7 @@ from cruxible_client.contracts.write import (
 from cruxible_client.transport.http import CruxibleClient, configured_principal_id
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    from cruxible_client.authoring.coverage_sdk import CoverageReport, CoverageTarget
     from cruxible_client.authoring.files import WorkspaceCatalog
     from cruxible_client.authoring.links import GuidanceLinkOutcome
     from cruxible_client.authoring.source_file import Sources
@@ -961,18 +963,27 @@ def _repin_target(target: str | ClaimRef | SubjectRef | SlotRef) -> str:
     return target
 
 
-_WriteEvidence: TypeAlias = "Evidence | AuthoredSection | Sequence[Evidence | AuthoredSection]"
+_WriteEvidence: TypeAlias = (
+    Evidence
+    | AuthoredSection
+    | EvidenceSelection
+    | Sequence[Evidence | AuthoredSection | EvidenceSelection]
+)
 
 
 def _resolve_sdk_evidence(
     evidence: _WriteEvidence | None,
+    *,
+    workspace: Path | None = None,
 ) -> tuple[tuple[DocOp, ...], Evidence | tuple[Evidence, ...] | None]:
-    """Split SDK evidence (single or sequence, possibly with AuthoredSection) into docs + wire."""
+    """Split SDK evidence (single or sequence, with AuthoredSection or EvidenceSelection)."""
 
     if evidence is None:
         return (), None
     if isinstance(evidence, AuthoredSection):
         return (evidence.operation,), evidence.citation
+    if isinstance(evidence, EvidenceSelection):
+        return (), evidence.to_evidence(workspace=workspace)
     if isinstance(evidence, (set, frozenset)):
         raise ValueError("evidence sequence must be a list or tuple, not a set")
     if isinstance(evidence, Sequence) and not isinstance(evidence, (str, bytes)):
@@ -989,6 +1000,8 @@ def _resolve_sdk_evidence(
                     seen_docs.add(id(item))
                     docs.append(item.operation)
                 resolved.append(item.citation)
+            elif isinstance(item, EvidenceSelection):
+                resolved.append(item.to_evidence(workspace=workspace))
             else:
                 resolved.append(item)
         if len(resolved) == 1:
@@ -2141,24 +2154,24 @@ class Cruxible:
 
     @property
     def files(self) -> WorkspaceCatalog:
-        """The workspace's file catalog: ``cx.files.add(name, path)``, ``cx.files.remove(name)``.
+        """The workspace's file catalog and file bundle workflows: ``cx.files``.
 
-        The same edits as ``cruxible files add``/``remove``. Next: ``cx.file(path)``
-        selects text from a catalogued file.
+        Supports ``add``, ``remove``, ``compile``, ``check``, and ``propose`` matching
+        ``cruxible files``. Next: ``cx.file(path)`` selects passages from a registered file.
         """
 
         from cruxible_client.authoring.files import WorkspaceCatalog
 
-        return WorkspaceCatalog(self._workspace_root)
+        return WorkspaceCatalog(self._workspace_root, _cx=self)
 
     def file(self, path: str | Path) -> FileSelector:
-        """Select text from a registered workspace file, to cite as evidence.
+        """Select text or passages from a registered workspace file for coverage or evidence.
 
-        Checks governed workspace sources in the ledger (and local `.cruxible/files.yaml`
-        when present). A write citing a workspace file as ``FileEvidence(file="PATH#ANCHOR")``
-        registers it in the ledger automatically.
-        Next: ``cx.file(path).section("Heading", "Child")`` or ``.anchor("text found once")``;
-        pass the selection as ``supported_by=``.
+        Validates file existence and records the file's exact byte digest immediately.
+        Selections from ``cx.file(path).lines(start, end)`` / ``.bytes(start, end)`` work
+        directly with ``cx.coverage(passage)`` for any valid range, while citation-only
+        checks (nonblank, uniqueness, size limit) run when used as ``cite=passage``.
+        Stale selections are refused if the file changes on disk.
         """
 
         from cruxible_client._safe_files import read_regular_file
@@ -2175,9 +2188,24 @@ class Cruxible:
         resolved = resolve_workspace_sources(
             root, client=self._client, instance_id=self._instance_id, at=source_at
         )
+
+        def _open_selector(local_p: Path, sid: str) -> FileSelector:
+            try:
+                data = read_regular_file(local_p)
+            except OSError as exc:
+                raise SourceSelectionError(f"could not read {path!s}: {exc}") from exc
+            return FileSelector(
+                path=local_p,
+                source_id=sid,
+                content=data,
+                _workspace=root,
+                _defer_citation_checks=True,
+                _track_file_drift=True,
+            )
+
         if raw in resolved:
             _shown, local_p = resolved[raw]
-            return FileSelector(path=local_p, source_id=raw, content=read_regular_file(local_p))
+            return _open_selector(local_p, raw)
         candidate = Path(path).expanduser()
         target = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
         if target.is_relative_to(root) and any(
@@ -2192,7 +2220,7 @@ class Cruxible:
         ]
         if len(matches) == 1:
             sid, local_p = matches[0]
-            return FileSelector(path=local_p, source_id=sid, content=read_regular_file(local_p))
+            return _open_selector(local_p, sid)
         for catalog_path in (workspace_path(root, "files.yaml"), root / "files.yaml"):
             if catalog_path.is_file():
                 if self._pinned:
@@ -2202,11 +2230,46 @@ class Cruxible:
                         is_legacy = False
                     if not is_legacy:
                         break
-                return self._files.select(path)
+                selected = self._files.select(path)
+                return FileSelector(
+                    path=selected.path,
+                    source_id=selected.source_id,
+                    content=selected.content,
+                    _workspace=root,
+                    _defer_citation_checks=True,
+                    _track_file_drift=True,
+                )
         raise SourceSelectionError(
             f"{path!s} cannot be selected: it is not registered as a workspace source. "
             f"Repair: {catalog_step('sdk', 'add', str(path))} registers this file, then "
             f"cx.file({str(path)!r}) selects from it"
+        )
+
+    def coverage(
+        self,
+        *targets: CoverageTarget,
+        bindings: Mapping[str, str] | None = None,
+        all_files: bool = False,
+        at: AcceptedCoordinate | str | None = None,
+        only_observed_sources: bool = True,
+    ) -> CoverageReport:
+        """Resolve which accepted Claims govern workspace files or file selections.
+
+        Accepts workspace paths (including ``PATH:START-END``), ``cx.file(...).lines(...)`` /
+        ``.section(...)`` / ``.anchor(...)`` / ``.bytes(...)`` selections, ``FileSelector``
+        handles, batches/sequences of targets, or ``all_files=True``. Returns a typed
+        :class:`CoverageReport` exposing ``affected_claims``, ``cited_passages``,
+        ``completeness``, and ``health``.
+        """
+        from cruxible_client.authoring.coverage_sdk import resolve_sdk_coverage
+
+        return resolve_sdk_coverage(
+            self,
+            *targets,
+            bindings=bindings,
+            all_files=all_files,
+            at=at,
+            only_observed_sources=only_observed_sources,
         )
 
     def snapshot(
@@ -2680,6 +2743,14 @@ class Cruxible:
 
     def _write(self, request: WriteRequest) -> WriteOutcome:
         """Send one write and answer its outcome, or raise its refusal."""
+        from cruxible_client.authoring.selectors import verify_request_selection_observations
+
+        verify_request_selection_observations(
+            request,
+            workspace=self._workspace_root,
+            client=self._client,
+            instance_id=self._instance_id,
+        )
 
         def _submit(observed: WriteRequest) -> WriteOutcome:
             outcome = self._client.write(self._instance_id, request=observed)
@@ -3037,7 +3108,7 @@ class Cruxible:
         the value back with its verdict.
         """
 
-        docs, wire_evidence = _resolve_sdk_evidence(evidence)
+        docs, wire_evidence = _resolve_sdk_evidence(evidence, workspace=self._workspace)
         if docs:
             return self._write(
                 WriteRequest(
@@ -3114,7 +3185,7 @@ class Cruxible:
         the values back.
         """
 
-        docs, wire_evidence = _resolve_sdk_evidence(evidence)
+        docs, wire_evidence = _resolve_sdk_evidence(evidence, workspace=self._workspace)
         # The workspace write observes file and section evidence on this side.
         request = WriteRequest(
             because=because,
