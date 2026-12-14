@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Iterable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Literal
@@ -56,6 +57,8 @@ from cruxible_client.contracts.captures import (
     CaptureContractAny as CaptureContract,
 )
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
+from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
+from cruxible_client.contracts.claims import claim_citation_references, parse_claim
 from cruxible_client.contracts.errors import CruxibleError
 from cruxible_client.contracts.source_references import CasSourceReference
 from cruxible_client.contracts.temporal import format_datetime, parse_datetime
@@ -325,53 +328,164 @@ def _absence_permitted(
     return now >= observed_at + timedelta(microseconds=policy.minimum_retention.microseconds)
 
 
+def _versions_under(history: Any, sequence: int, prefixes: tuple[str, ...]) -> tuple[Any, ...]:
+    if hasattr(history, "versions_at_under"):
+        return tuple(history.versions_at_under(sequence, prefixes))
+    return tuple(v for v in history.versions_at(sequence) if v.path.startswith(prefixes))
+
+
+def _predecessor_claim_digests(
+    instance: Any, history: Any, identity: str, predecessor_digest: str
+) -> set[str] | None:
+    location = history.artifact(predecessor_digest, identity=identity)
+    if location is None:
+        return None
+    predecessor_oid = history.generation(location.occurrence_sequence).git_oid
+    raw = instance.blob_at(predecessor_oid, location.path)
+    if raw is None:
+        return None
+    claim = parse_claim(raw, path=location.path)
+    return {ref.capture_digest for ref in claim_citation_references(claim)}
+
+
+def _predecessor_attachment_digests(
+    instance: Any, history: Any, identity: str, predecessor_digest: str
+) -> set[str] | None:
+    location = history.artifact(predecessor_digest, identity=identity)
+    if location is None:
+        return None
+    predecessor_oid = history.generation(location.occurrence_sequence).git_oid
+    raw = instance.blob_at(predecessor_oid, location.path)
+    if raw is None:
+        return None
+    attachment = parse_claim_evidence(raw, path=location.path)
+    if attachment.lifecycle.state != "live":
+        return set()
+    return {citation.capture_digest for citation in attachment.backing.citations}
+
+
 class EvidencePart:
     def match(self, instance: Any, *, now: datetime, daemon_id: str) -> None:
         self._follow_erasures(instance)
         with instance.accepted_history_reader() as history:
             head = history.sequence
-            with _STATE.open(instance) as connection:
-                assert connection is not None
-                row = connection.execute("SELECT generation FROM progress").fetchone()
-                if row is None:
-                    # A new worker does not replay history: the first sweep covers it.
-                    connection.execute(
-                        "INSERT INTO progress(singleton,generation) VALUES (1,?)", (head,)
-                    )
-                    return
-                cursor = row[0]
+            with _STATE.open(instance, create=False) as ro:
+                row = (
+                    None if ro is None else ro.execute("SELECT generation FROM progress").fetchone()
+                )
+            if row is None:
+                with _STATE.open(instance) as connection:
+                    assert connection is not None
+                    row = connection.execute("SELECT generation FROM progress").fetchone()
+                    if row is None:
+                        # A new worker does not replay history: the first sweep covers it.
+                        connection.execute(
+                            "INSERT INTO progress(singleton,generation) VALUES (1,?)", (head,)
+                        )
+                        return
+                    cursor = int(row[0])
+            else:
+                cursor = int(row[0])
             if cursor >= head:
                 return
             through = min(head, cursor + GENERATION_BATCH)
-            claims = {
-                version.identity
-                for sequence in range(cursor + 1, through + 1)
-                for version in history.versions_at(sequence)
-                if version.path.startswith("claims/")
-            }
-        captures: set[str] = set()
-        if claims:
+            captures: set[str] = set()
+            touched_claims: set[str] = set()
+            claims_losing_citations: set[str] = set()
+            for sequence in range(cursor + 1, through + 1):
+                versions = _versions_under(history, sequence, ("claims/", "claim-evidence/"))
+                if not versions:
+                    continue
+                git_oid = history.generation(sequence).git_oid
+                for version in versions:
+                    raw = instance.blob_at(git_oid, version.path)
+                    if raw is None:
+                        continue
+                    if version.path.startswith("claims/"):
+                        claim = parse_claim(raw, path=version.path)
+                        touched_claims.add(version.identity)
+                        current_digests = {
+                            ref.capture_digest for ref in claim_citation_references(claim)
+                        }
+                        if version.predecessor_digest is None:
+                            captures.update(current_digests)
+                        else:
+                            old_digests = _predecessor_claim_digests(
+                                instance, history, version.identity, version.predecessor_digest
+                            )
+                            if old_digests is None:
+                                captures.update(current_digests)
+                            else:
+                                captures.update(current_digests - old_digests)
+                                if old_digests - current_digests:
+                                    claims_losing_citations.add(version.identity)
+                    elif version.path.startswith("claim-evidence/"):
+                        attachment = parse_claim_evidence(raw, path=version.path)
+                        claim_id = attachment.claim.qualified
+                        touched_claims.add(claim_id)
+                        att_digests = {c.capture_digest for c in attachment.backing.citations}
+                        if attachment.lifecycle.state == "live":
+                            if version.predecessor_digest is None:
+                                captures.update(att_digests)
+                            else:
+                                old_digests = _predecessor_attachment_digests(
+                                    instance,
+                                    history,
+                                    version.identity,
+                                    version.predecessor_digest,
+                                )
+                                if old_digests is None:
+                                    captures.update(att_digests)
+                                else:
+                                    captures.update(att_digests - old_digests)
+                                    if old_digests - att_digests:
+                                        claims_losing_citations.add(claim_id)
+                        elif att_digests:
+                            claims_losing_citations.add(claim_id)
+        erased_refresh: set[str] = set()
+        if touched_claims:
+            sorted_touched = sorted(touched_claims)
+            with _STATE.open(instance, create=False) as ro:
+                if ro is not None:
+                    for start in range(0, len(sorted_touched), 500):
+                        chunk = sorted_touched[start : start + 500]
+                        placeholders = ",".join("?" for _ in chunk)
+                        for (claim_identity,) in ro.execute(
+                            "SELECT DISTINCT claim_identity FROM erased_claims "
+                            f"WHERE claim_identity IN ({placeholders})",
+                            chunk,
+                        ):
+                            erased_refresh.add(str(claim_identity))
+            if claims_losing_citations and erasure_journal_present(instance):
+                erased_refresh.update(claims_losing_citations)
+        if erased_refresh:
             with instance.bind_accepted_projection(instance.accepted_coordinate()) as projection:
-                for identity in sorted(claims):
+                for identity in sorted(erased_refresh):
                     captures.update(
                         str(use["capture_digest"])
                         for use in projection.citations.owner_uses("Claim", identity)
                     )
-        evaluated_at = instance.accepted_evaluation_time(instance.accepted_coordinate().git_oid)
+        evaluated_at = (
+            instance.accepted_evaluation_time(instance.accepted_coordinate().git_oid)
+            if captures
+            else None
+        )
         with _STATE.open(instance) as connection:
             assert connection is not None
-            connection.executemany(
-                "INSERT INTO pending VALUES (?,?) ON CONFLICT(capture_digest) "
-                "DO UPDATE SET evaluation_time=excluded.evaluation_time",
-                ((digest, format_datetime(evaluated_at)) for digest in captures),
-            )
-            # A changed Claim answers again from the Captures it cites now: those
-            # still erased re-add its rows when they are checked (one indexed
-            # delete per changed Claim).
-            connection.executemany(
-                "DELETE FROM erased_claims WHERE claim_identity=?",
-                ((identity,) for identity in claims),
-            )
+            if captures and evaluated_at is not None:
+                connection.executemany(
+                    "INSERT INTO pending VALUES (?,?) ON CONFLICT(capture_digest) "
+                    "DO UPDATE SET evaluation_time=excluded.evaluation_time",
+                    ((digest, format_datetime(evaluated_at)) for digest in captures),
+                )
+            if erased_refresh:
+                # A changed Claim answers again from the Captures it cites now: those
+                # still erased re-add its rows when they are checked (one indexed
+                # delete per changed Claim).
+                connection.executemany(
+                    "DELETE FROM erased_claims WHERE claim_identity=?",
+                    ((identity,) for identity in erased_refresh),
+                )
             connection.execute("UPDATE progress SET generation=?", (through,))
 
     def _follow_erasures(self, instance: Any) -> None:
@@ -384,9 +498,12 @@ class EvidencePart:
 
         if not erasure_journal_present(instance):
             return
-        with _STATE.open(instance) as connection:
-            assert connection is not None
-            row = connection.execute("SELECT erasure_sequence FROM progress").fetchone()
+        with _STATE.open(instance, create=False) as connection:
+            row = (
+                None
+                if connection is None
+                else connection.execute("SELECT erasure_sequence FROM progress").fetchone()
+            )
         if row is None:
             return
         erasures = CaptureErasureStore(instance)
@@ -417,8 +534,9 @@ class EvidencePart:
             connection.execute("UPDATE progress SET erasure_sequence=?", (records[-1][0],))
 
     def due(self, instance: Any, *, now: datetime) -> Iterable[ConsumerWork]:
-        with _STATE.open(instance) as connection:
-            assert connection is not None
+        with _STATE.open(instance, create=False) as connection:
+            if connection is None:
+                return ()
             pending = connection.execute("SELECT 1 FROM pending LIMIT 1").fetchone()
             row = connection.execute("SELECT sweep_sequence FROM progress").fetchone()
         work = []
@@ -443,9 +561,19 @@ class EvidencePart:
                     (f"{type(exc).__name__}: {exc}", format_datetime(now)),
                 )
             raise
-        with _STATE.open(instance) as connection:
-            assert connection is not None
-            connection.execute("UPDATE progress SET last_error=NULL,last_error_at=NULL")
+        with _STATE.open(instance, create=False) as connection:
+            has_error = (
+                connection is not None
+                and connection.execute(
+                    "SELECT 1 FROM progress "
+                    "WHERE last_error IS NOT NULL OR last_error_at IS NOT NULL"
+                ).fetchone()
+                is not None
+            )
+        if has_error:
+            with _STATE.open(instance) as connection:
+                assert connection is not None
+                connection.execute("UPDATE progress SET last_error=NULL,last_error_at=NULL")
 
     def _check_pending(self, instance: Any, *, now: datetime) -> None:
         with _STATE.open(instance) as connection:
@@ -499,14 +627,22 @@ class EvidencePart:
         observed: list[tuple[str, str, str, str]] = []
         erased: list[tuple[str, str, str]] = []
         any_erasure = erasure_journal_present(instance)
-        with instance.bind_accepted_projection(coordinate) as projection:
+        with ExitStack() as stack:
+            projection: Any = None
+
+            def _projection() -> Any:
+                nonlocal projection
+                if projection is None:
+                    projection = stack.enter_context(instance.bind_accepted_projection(coordinate))
+                return projection
+
             for digest in digests:
-                envelope_state = store.availability(digest)
-                if envelope_state != "present":
+                envelope_state, raw_envelope = store.read_availability(digest, access=_READER)
+                if envelope_state != "present" or raw_envelope is None:
                     observed.append((digest, "envelope", digest, envelope_state))
                     continue
                 try:
-                    envelope = parse_capture_envelope(store.read(digest, access=_READER))
+                    envelope = parse_capture_envelope(raw_envelope)
                 except CruxibleError:
                     observed.append((digest, "envelope", digest, "corrupt"))
                     continue
@@ -536,7 +672,7 @@ class EvidencePart:
                 if records:
                     erased.extend(
                         (claim, cited, digest)
-                        for claim, cited in _left_without_evidence(instance, projection, digest)
+                        for claim, cited in _left_without_evidence(instance, _projection(), digest)
                     )
                 for body, body_state in states.items():
                     # Hashing it records a damaged (or repaired) body in the landing
@@ -550,7 +686,7 @@ class EvidencePart:
                             and not _absence_permitted(
                                 _retention(
                                     instance,
-                                    projection,
+                                    _projection(),
                                     git_oid=coordinate.git_oid,
                                     capture_digest=digest,
                                 ),

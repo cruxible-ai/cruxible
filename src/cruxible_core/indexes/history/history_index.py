@@ -1195,6 +1195,53 @@ class HistoryReader:
         ).fetchall()
         return tuple(ArtifactVersionLocation(*row) for row in rows)
 
+    def versions_at_under(
+        self, sequence: int, prefixes: Sequence[str]
+    ) -> tuple[ArtifactVersionLocation, ...]:
+        """Artifact versions introduced at ``sequence`` whose path starts with one of ``prefixes``.
+
+        For successor generations (``sequence > 0``), narrows on ``member_revision_counts``
+        using ``PRIMARY KEY(sequence, path)`` range seeks before joining ``artifact_versions``
+        through ``versions_by_path``, so bulk generations of unrelated artifacts cost O(matches).
+        """
+        if sequence < 0 or sequence > self.sequence:
+            raise FormatError("generation is outside requested accepted history")
+        if not prefixes:
+            return ()
+        unique = tuple(dict.fromkeys(prefixes))
+        if "" in unique:
+            return self.versions_at(sequence)
+        if sequence == 0:
+            return tuple(v for v in self.versions_at(0) if v.path.startswith(unique))
+        found: dict[tuple[str, str], ArtifactVersionLocation] = {}
+        for prefix in unique:
+            last_ord = ord(prefix[-1])
+            if last_ord < 0x10FFFF:
+                upper = prefix[:-1] + chr(last_ord + 1)
+                rows = self._connection.execute(
+                    "SELECT v.identity,v.artifact_digest,v.occurrence_sequence,"
+                    "v.path,v.predecessor_digest,v.artifact_revision "
+                    "FROM member_revision_counts m "
+                    "JOIN artifact_versions v INDEXED BY versions_by_path "
+                    "ON v.path=m.path AND v.occurrence_sequence=m.sequence "
+                    "WHERE m.sequence=? AND m.path>=? AND m.path<?",
+                    (sequence, prefix, upper),
+                ).fetchall()
+            else:
+                rows = self._connection.execute(
+                    "SELECT v.identity,v.artifact_digest,v.occurrence_sequence,"
+                    "v.path,v.predecessor_digest,v.artifact_revision "
+                    "FROM member_revision_counts m "
+                    "JOIN artifact_versions v INDEXED BY versions_by_path "
+                    "ON v.path=m.path AND v.occurrence_sequence=m.sequence "
+                    "WHERE m.sequence=? AND m.path>=?",
+                    (sequence, prefix),
+                ).fetchall()
+            for row in rows:
+                loc = ArtifactVersionLocation(*row)
+                found[(loc.identity, loc.artifact_digest)] = loc
+        return tuple(found[key] for key in sorted(found))
+
     def occurrences(self, identity: str) -> tuple[ArtifactVersionLocation, ...]:
         rows = self._connection.execute(
             "SELECT * FROM artifact_versions WHERE identity=? AND occurrence_sequence<=? "

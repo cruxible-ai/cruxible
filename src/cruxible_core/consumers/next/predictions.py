@@ -77,7 +77,8 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS progress (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
  generation INTEGER NOT NULL, backfill_after TEXT, index_generation TEXT,
- capture_head INTEGER NOT NULL DEFAULT 0, resolution_ordinal INTEGER NOT NULL DEFAULT 0,
+ capture_head INTEGER NOT NULL DEFAULT 0, capture_dispatched INTEGER NOT NULL DEFAULT 0,
+ resolution_ordinal INTEGER NOT NULL DEFAULT 0,
  trigger_sequence INTEGER NOT NULL DEFAULT 0,
  retry_completed_sequence INTEGER NOT NULL DEFAULT 0,
  last_error TEXT, last_error_at TEXT
@@ -86,14 +87,14 @@ CREATE TABLE IF NOT EXISTS pending (identity TEXT PRIMARY KEY, generation INTEGE
 CREATE TABLE IF NOT EXISTS contracts (
  identity TEXT PRIMARY KEY, artifact_digest TEXT NOT NULL, hypothesis TEXT NOT NULL,
  reference TEXT NOT NULL, contract TEXT NOT NULL, accepted_at TEXT NOT NULL,
- selector_digest TEXT, capture_generation TEXT, capture_ordinal INTEGER NOT NULL DEFAULT 0,
- scan_through INTEGER, scan_cursor TEXT
+ selector_digest TEXT, selector_identity TEXT,
+ capture_generation TEXT, capture_ordinal INTEGER NOT NULL DEFAULT 0,
+ scan_through INTEGER, scan_cursor TEXT, caught_up INTEGER NOT NULL DEFAULT 0
 ) STRICT;
-CREATE INDEX IF NOT EXISTS contracts_by_capture
- ON contracts(capture_ordinal) WHERE selector_digest IS NOT NULL;
-CREATE INDEX IF NOT EXISTS contracts_unscanned
- ON contracts(identity) WHERE selector_digest IS NOT NULL AND capture_generation IS NULL;
-CREATE INDEX IF NOT EXISTS contracts_scanning ON contracts(identity) WHERE scan_cursor IS NOT NULL;
+CREATE INDEX IF NOT EXISTS contracts_by_selector_identity
+ ON contracts(selector_identity) WHERE selector_identity IS NOT NULL AND caught_up=1;
+CREATE INDEX IF NOT EXISTS contracts_catching_up
+ ON contracts(identity) WHERE selector_digest IS NOT NULL AND caught_up=0;
 CREATE TABLE IF NOT EXISTS windows (
  contract_id TEXT PRIMARY KEY, identity TEXT NOT NULL, window TEXT NOT NULL,
  ends_at_us INTEGER NOT NULL,
@@ -448,31 +449,10 @@ def unbindable_anchors(instance: Any) -> tuple[UnbindableAnchor, ...]:
     )
 
 
-def _behind_on_captures(
-    connection: sqlite3.Connection, columns: str, *, head: int, limit: int
-) -> list[Any]:
-    """Event contracts whose capture scan is behind, each reason read by its own index.
-
-    One predicate joining the reasons with OR walks every contract when none is
-    behind; separate seeks cost the same whatever the contract population.
-    """
-
-    found: dict[Any, Any] = {}
-    for index, where, args in (
-        ("contracts_scanning", "scan_cursor IS NOT NULL", ()),
-        (
-            "contracts_unscanned",
-            "selector_digest IS NOT NULL AND capture_generation IS NULL",
-            (),
-        ),
-        ("contracts_by_capture", "selector_digest IS NOT NULL AND capture_ordinal<?", (head,)),
-    ):
-        for row in connection.execute(
-            f"SELECT {columns} FROM contracts INDEXED BY {index} WHERE {where} LIMIT ?",
-            (*args, limit),
-        ).fetchall():
-            found.setdefault(row[0], row)
-    return list(found.values())[:limit]
+def _versions_under(history: Any, sequence: int, prefixes: tuple[str, ...]) -> tuple[Any, ...]:
+    if hasattr(history, "versions_at_under"):
+        return tuple(history.versions_at_under(sequence, prefixes))
+    return tuple(v for v in history.versions_at(sequence) if v.path.startswith(prefixes))
 
 
 def _journals(instance: Any) -> tuple[Any, Any, Any]:
@@ -488,20 +468,22 @@ class PredictionPart:
     def match(self, instance: Any, *, now: datetime, daemon_id: str) -> None:
         with instance.accepted_history_reader() as history:
             head = history.sequence
-            with _STATE.open(instance) as connection:
-                assert connection is not None
-                row = connection.execute(
-                    "SELECT generation,index_generation,resolution_ordinal,capture_head,"
-                    "trigger_sequence,retry_completed_sequence FROM progress"
-                ).fetchone()
+            with _STATE.open(instance, create=False) as connection:
+                row = (
+                    None
+                    if connection is None
+                    else connection.execute(
+                        "SELECT generation,index_generation,resolution_ordinal,capture_head,"
+                        "trigger_sequence,retry_completed_sequence FROM progress"
+                    ).fetchone()
+                )
             cursor = head if row is None else row[0]
             through = min(head, cursor + GENERATION_BATCH)
             contracts = (
                 {
                     version.identity
                     for sequence in range(cursor + 1, through + 1)
-                    for version in history.versions_at(sequence)
-                    if version.path.startswith("resolution-contracts/")
+                    for version in _versions_under(history, sequence, ("resolution-contracts/",))
                 }
                 if through > cursor
                 else set()
@@ -517,8 +499,15 @@ class PredictionPart:
                 # none has a window yet, so no settlement before now needs reading.
                 connection.execute(
                     "INSERT INTO progress(singleton,generation,backfill_after,index_generation,"
-                    "capture_head,resolution_ordinal) VALUES (1,?,'',?,?,?)",
-                    (head, generation, captures["ordinal"], resolutions["ordinal"]),
+                    "capture_head,capture_dispatched,resolution_ordinal) "
+                    "VALUES (1,?,'',?,?,?,?)",
+                    (
+                        head,
+                        generation,
+                        captures["ordinal"],
+                        captures["ordinal"],
+                        resolutions["ordinal"],
+                    ),
                 )
                 return
         (_cursor, known, ordinal, capture_head, trigger_sequence, retry_completed_sequence) = row
@@ -584,7 +573,11 @@ class PredictionPart:
                 # Positions from the old index mean nothing in the new one.
                 connection.execute(
                     "UPDATE contracts SET capture_generation=NULL,capture_ordinal=0,"
-                    "scan_through=NULL,scan_cursor=NULL WHERE selector_digest IS NOT NULL"
+                    "scan_through=NULL,scan_cursor=NULL,caught_up=0 "
+                    "WHERE selector_digest IS NOT NULL"
+                )
+                connection.execute(
+                    "UPDATE progress SET capture_dispatched=?", (captures["ordinal"],)
                 )
             # The anchor-retry Trigger requeues every unbindable anchor. A new
             # landing requeues only the anchors whose missing payload body it
@@ -623,19 +616,27 @@ class PredictionPart:
             )
 
     def due(self, instance: Any, *, now: datetime) -> Iterable[ConsumerWork]:
-        with _STATE.open(instance) as connection:
-            assert connection is not None
+        with _STATE.open(instance, create=False) as connection:
+            if connection is None:
+                return ()
             progress = connection.execute(
-                "SELECT backfill_after,capture_head FROM progress"
+                "SELECT backfill_after,capture_head,capture_dispatched FROM progress"
             ).fetchone()
             if progress is None:
                 return ()
-            backfill_after, capture_head = progress
+            backfill_after, capture_head, capture_dispatched = progress
             contracts = (
                 backfill_after is not None
                 or connection.execute("SELECT 1 FROM pending LIMIT 1").fetchone()
             )
-            captures = _behind_on_captures(connection, "identity", head=capture_head, limit=1)
+            captures = (
+                capture_dispatched < capture_head
+                or connection.execute(
+                    "SELECT 1 FROM contracts INDEXED BY contracts_catching_up "
+                    "WHERE selector_digest IS NOT NULL AND caught_up=0 LIMIT 1"
+                ).fetchone()
+                is not None
+            )
             windows = (
                 connection.execute(
                     "SELECT 1 FROM windows WHERE dirty IS NOT NULL LIMIT 1"
@@ -665,9 +666,19 @@ class PredictionPart:
                     (f"{type(exc).__name__}: {exc}", format_datetime(now)),
                 )
             raise
-        with _STATE.open(instance) as connection:
-            assert connection is not None
-            connection.execute("UPDATE progress SET last_error=NULL,last_error_at=NULL")
+        with _STATE.open(instance, create=False) as connection:
+            has_error = (
+                connection is not None
+                and connection.execute(
+                    "SELECT 1 FROM progress "
+                    "WHERE last_error IS NOT NULL OR last_error_at IS NOT NULL"
+                ).fetchone()
+                is not None
+            )
+        if has_error:
+            with _STATE.open(instance) as connection:
+                assert connection is not None
+                connection.execute("UPDATE progress SET last_error=NULL,last_error_at=NULL")
 
     def _contracts(self, instance: Any, *, now: datetime) -> None:
         """Follow accepted contracts: load a new version, drop a retired or revised one."""
@@ -735,7 +746,8 @@ class PredictionPart:
                 window = contract.contract.window
                 connection.execute(
                     "INSERT INTO contracts(identity,artifact_digest,hypothesis,reference,contract,"
-                    "accepted_at,selector_digest) VALUES (?,?,?,?,?,?,?)",
+                    "accepted_at,selector_digest,selector_identity,caught_up) "
+                    "VALUES (?,?,?,?,?,?,?,?,0)",
                     (
                         contract.identity,
                         contract.reference.artifact_digest,
@@ -744,6 +756,9 @@ class PredictionPart:
                         contract.contract.model_dump_json(),
                         format_datetime(contract.accepted_at),
                         window.event.capture_contract_digest
+                        if isinstance(window, CaptureEventWindow)
+                        else None,
+                        window.event.capture_contract_identity.qualified
                         if isinstance(window, CaptureEventWindow)
                         else None,
                     ),
@@ -793,41 +808,190 @@ class PredictionPart:
         return contract, [] if row is None else [row]
 
     def _captures(self, instance: Any, *, now: datetime) -> None:
-        """Bind one window per landed Capture an event contract's selector matches."""
+        """Bind one window per landed Capture an event contract's selector matches.
+
+        Caught-up event contracts advance from a single delta read of newly landed
+        ``produced_capture`` records dispatched by ``contract_identity``; only
+        newly added or reset contracts run per-contract catch-up scans. Each phase
+        commits its batch in one transaction.
+        """
+
+        journal, stream, _resolutions = _journals(instance)
+        self._dispatch_landed_captures(instance, journal, stream, now=now)
+        self._catch_up_event_contracts(instance, journal, stream, now=now)
+
+    def _dispatch_landed_captures(
+        self, instance: Any, journal: Any, stream: Any, *, now: datetime
+    ) -> None:
+        with _STATE.open(instance, create=False) as connection:
+            if connection is None:
+                return
+            row = connection.execute(
+                "SELECT index_generation,capture_head,capture_dispatched FROM progress"
+            ).fetchone()
+        if row is None:
+            return
+        generation, head, dispatched = row
+        if dispatched >= head:
+            return
+        items, reached, complete = journal.index.landed_captures(
+            stream,
+            bodies=instance.body_store(),
+            resolve_contract=lambda digest: capture_contract_name(instance, digest),
+            after={"generation": generation, "ordinal": dispatched},
+            through={"generation": generation, "ordinal": head},
+            limit=CAPTURE_PAGE,
+        )
+        if not complete:
+            return  # the index is still projecting new landings
+
+        identities = tuple(
+            dict.fromkeys(
+                contract_identity
+                for _record_id, contract_identity, _digest, _stored in items
+                if contract_identity is not None
+            )
+        )
+        by_identity: dict[str, list[_Contract]] = {}
+        if identities:
+            with _STATE.open(instance, create=False) as connection:
+                if connection is None:
+                    return
+                for start in range(0, len(identities), 500):
+                    chunk = identities[start : start + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    matched = connection.execute(
+                        "SELECT identity,reference,contract,accepted_at,selector_identity "
+                        "FROM contracts INDEXED BY contracts_by_selector_identity "
+                        f"WHERE selector_identity IN ({placeholders}) AND caught_up=1",
+                        chunk,
+                    ).fetchall()
+                    for match_row in matched:
+                        by_identity.setdefault(str(match_row[4]), []).append(
+                            _contract_row(match_row[:4])
+                        )
+
+        per_contract: dict[
+            str,
+            tuple[
+                str,
+                list[tuple[Any, ...]],
+                list[tuple[str, TriggerEventReference, _Unbound]],
+                list[str],
+            ],
+        ] = {}
+        committed_through = reached
+        last_completed = int(dispatched)
+        for record_id, contract_identity, _digest, stored in items:
+            if contract_identity is None or contract_identity not in by_identity:
+                last_completed = record_id
+                continue
+            event = TriggerEventReference(
+                run_id=stored.record.run_id or "",
+                partition_id=stored.record.partition_id,
+                sequence=stored.record.sequence,
+                record_digest=stored.record_digest,
+            )
+            retry = False
+            for contract in by_identity[contract_identity]:
+                window = _bind(instance, contract, event)
+                if window is None:
+                    retry = True
+                    break
+                entry = per_contract.setdefault(
+                    contract.identity, (contract.reference.artifact_digest, [], [], [])
+                )
+                if isinstance(window, _Unbound):
+                    entry[2].append((stored.record_digest, event, window))
+                    continue
+                entry[3].append(stored.record_digest)
+                if (item := _window_row(contract, window)) is not None:
+                    entry[1].append(item)
+            if retry:
+                committed_through = last_completed
+                break
+            last_completed = record_id
 
         with _STATE.open(instance) as connection:
             assert connection is not None
-            generation, head = connection.execute(
-                "SELECT index_generation,capture_head FROM progress"
+            current_gen, current_dispatched = connection.execute(
+                "SELECT index_generation,capture_dispatched FROM progress"
             ).fetchone()
-            rows = _behind_on_captures(
-                connection,
-                "identity,reference,contract,accepted_at,selector_digest,"
-                "capture_generation,capture_ordinal,scan_through,scan_cursor",
-                head=head,
-                limit=CONTRACT_BATCH,
-            )
-        journal, stream, _resolutions = _journals(instance)
+            if current_gen != generation or current_dispatched != dispatched:
+                # The index was rebuilt or another pass moved the cursor while
+                # this batch bound: nothing read here may land.
+                return
+            for identity, (artifact_digest, windows, unbound, bound) in per_contract.items():
+                self._record_bindings(
+                    connection,
+                    identity,
+                    windows,
+                    unbound,
+                    bound,
+                    now=now,
+                    artifact_digest=artifact_digest,
+                )
+            if committed_through > dispatched:
+                connection.execute("UPDATE progress SET capture_dispatched=?", (committed_through,))
+
+    def _catch_up_event_contracts(
+        self, instance: Any, journal: Any, stream: Any, *, now: datetime
+    ) -> None:
+        with _STATE.open(instance, create=False) as connection:
+            if connection is None:
+                return
+            row = connection.execute(
+                "SELECT index_generation,capture_dispatched FROM progress"
+            ).fetchone()
+            if row is None:
+                return
+            generation, dispatched = row
+            rows = connection.execute(
+                "SELECT identity,reference,contract,accepted_at,selector_digest,"
+                "capture_generation,capture_ordinal,scan_through,scan_cursor "
+                "FROM contracts INDEXED BY contracts_catching_up "
+                "WHERE selector_digest IS NOT NULL AND caught_up=0 LIMIT ?",
+                (CONTRACT_BATCH,),
+            ).fetchall()
+        if not rows:
+            return
+        updates: list[
+            tuple[
+                _Contract,
+                list[tuple[Any, ...]],
+                list[tuple[str, TriggerEventReference, _Unbound]],
+                list[str],
+                bool,
+                int,
+                int | None,
+                str | None,
+            ]
+        ] = []
         for row in rows:
             contract = _contract_row(row[:4])
-            selector, scanned_in, ordinal, scan_through, scan_cursor = row[4:]
+            _selector, scanned_in, ordinal, scan_through, scan_cursor = row[4:]
             if scanned_in != generation:
                 ordinal, scan_through, scan_cursor = 0, None, None
-            through = head if scan_through is None else scan_through
+            through = int(dispatched) if scan_through is None else int(scan_through)
             event_window = contract.contract.window
             assert isinstance(event_window, CaptureEventWindow)
-            records, cursor, complete = journal.index.captures(
-                stream,
-                bodies=instance.body_store(),
-                contract_identity=event_window.event.capture_contract_identity.qualified,
-                resolve_contract=lambda digest: capture_contract_name(instance, digest),
-                since=None,
-                until=datetime.max.replace(tzinfo=UTC),
-                limit=CAPTURE_PAGE,
-                cursor=None if scan_cursor is None else tuple(json.loads(scan_cursor)),
-                after={"generation": generation, "ordinal": ordinal},
-                through={"generation": generation, "ordinal": through},
-            )
+            if ordinal == 0 and through == 0 and scan_cursor is None:
+                records: tuple[Any, ...] = ()
+                cursor: tuple[str, str, int] | None = None
+                complete = True
+            else:
+                records, cursor, complete = journal.index.captures(
+                    stream,
+                    bodies=instance.body_store(),
+                    contract_identity=event_window.event.capture_contract_identity.qualified,
+                    resolve_contract=lambda digest: capture_contract_name(instance, digest),
+                    since=None,
+                    until=datetime.max.replace(tzinfo=UTC),
+                    limit=CAPTURE_PAGE,
+                    cursor=None if scan_cursor is None else tuple(json.loads(scan_cursor)),
+                    after={"generation": generation, "ordinal": ordinal},
+                    through={"generation": generation, "ordinal": through},
+                )
             if not complete:
                 continue  # the index is still projecting new landings
             windows: list[tuple[Any, ...]] = []
@@ -851,27 +1015,63 @@ class PredictionPart:
                 bound.append(stored.record_digest)
                 if (item := _window_row(contract, window)) is not None:
                     windows.append(item)
-            with _STATE.open(instance) as connection:
-                assert connection is not None
-                (current,) = connection.execute("SELECT index_generation FROM progress").fetchone()
-                if current != generation:
-                    # The index was rebuilt while this pass read it, and matching
-                    # already reset every scan: nothing read here may land, not
-                    # even the cursor that would undo that reset.
-                    return
+            updates.append(
+                (
+                    contract,
+                    windows,
+                    unbound,
+                    bound,
+                    retry,
+                    ordinal if cursor is not None else through,
+                    through if cursor is not None else None,
+                    None if cursor is None else json.dumps(list(cursor)),
+                )
+            )
+        if not updates:
+            return
+        with _STATE.open(instance) as connection:
+            assert connection is not None
+            current_gen, current_dispatched = connection.execute(
+                "SELECT index_generation,capture_dispatched FROM progress"
+            ).fetchone()
+            if current_gen != generation:
+                # The index was rebuilt while this pass read it, and matching
+                # already reset every scan: nothing read here may land, not
+                # even the cursor that would undo that reset.
+                return
+            for (
+                contract,
+                windows,
+                unbound,
+                bound,
+                retry,
+                next_ordinal,
+                next_through,
+                next_cursor,
+            ) in updates:
                 self._record_bindings(
-                    connection, contract.identity, windows, unbound, bound, now=now
+                    connection,
+                    contract.identity,
+                    windows,
+                    unbound,
+                    bound,
+                    now=now,
+                    artifact_digest=contract.reference.artifact_digest,
                 )
                 if retry:
                     continue
+                is_caught_up = (
+                    1 if (next_cursor is None and next_ordinal >= int(current_dispatched)) else 0
+                )
                 connection.execute(
                     "UPDATE contracts SET capture_generation=?,capture_ordinal=?,scan_through=?,"
-                    "scan_cursor=? WHERE identity=? AND artifact_digest=?",
+                    "scan_cursor=?,caught_up=? WHERE identity=? AND artifact_digest=?",
                     (
                         generation,
-                        ordinal if cursor is not None else through,
-                        through if cursor is not None else None,
-                        None if cursor is None else json.dumps(list(cursor)),
+                        next_ordinal,
+                        next_through,
+                        next_cursor,
+                        is_caught_up,
                         contract.identity,
                         contract.reference.artifact_digest,
                     ),
@@ -886,11 +1086,20 @@ class PredictionPart:
         bound: list[str],
         *,
         now: datetime,
+        artifact_digest: str | None = None,
     ) -> None:
         # The contract may have been revised or retired while its anchors bound.
-        if not connection.execute(
-            "SELECT 1 FROM contracts WHERE identity=?", (identity,)
-        ).fetchone():
+        exists = (
+            connection.execute(
+                "SELECT 1 FROM contracts WHERE identity=? AND artifact_digest=?",
+                (identity, artifact_digest),
+            ).fetchone()
+            if artifact_digest is not None
+            else connection.execute(
+                "SELECT 1 FROM contracts WHERE identity=?", (identity,)
+            ).fetchone()
+        )
+        if not exists:
             return
         connection.executemany(
             "INSERT OR IGNORE INTO windows(contract_id,identity,window,ends_at_us,status,dirty) "

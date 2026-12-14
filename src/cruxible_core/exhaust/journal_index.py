@@ -2443,3 +2443,60 @@ class JournalIndex:
                 row = rows[limit - 1]
                 next_cursor = (row["recorded_at"], row["partition_id"], row["sequence"])
             return selected, next_cursor, True
+
+    def landed_captures(
+        self,
+        stream: JournalStreamIdentityV1,
+        *,
+        bodies: Any,
+        resolve_contract: Callable[[str], str | None],
+        after: dict[str, Any],
+        through: dict[str, Any],
+        limit: int,
+    ) -> tuple[tuple[tuple[int, str | None, str, StoredProcedureJournalRecordV1], ...], int, bool]:
+        """Projected ``produced_capture`` records in ``(after, through]`` in append order.
+
+        Reads the landing index once over the delta range via
+        ``capture_selectors_stream_record`` so callers can dispatch newly landed
+        Captures by ``contract_identity`` in O(new landings) instead of scanning
+        every watching contract.
+        """
+        with self.connection() as conn:
+            if not self._project_landings(conn, stream, bodies):
+                return (), int(after["ordinal"]), False
+            if not self._project_capture_contract_names(conn, stream, resolve_contract):
+                return (), int(after["ordinal"]), False
+            generation = conn.execute(
+                "SELECT identity FROM index_identity WHERE singleton=1"
+            ).fetchone()[0]
+            if after["generation"] != generation or through["generation"] != generation:
+                raise JournalIntegrityError(
+                    "live event reader position was invalidated by an index rebuild"
+                )
+            stream_id = _lookup_stream(conn, _key(stream))
+            if stream_id is None:
+                return (), int(through["ordinal"]), True
+            rows = conn.execute(
+                "SELECT c.record_id, c.contract_identity, c.contract_digest, "
+                "r.*, s.stream AS stream, pn.partition_id AS partition_id "
+                "FROM capture_selectors c INDEXED BY capture_selectors_stream_record "
+                "JOIN records r ON r.id=c.record_id "
+                "JOIN streams s ON s.id=r.stream_id "
+                "JOIN partition_names pn ON pn.id=r.part_id "
+                "WHERE c.stream_id=? AND c.record_id>? AND c.record_id<=? "
+                "ORDER BY c.record_id ASC LIMIT ?",
+                (stream_id, after["ordinal"], through["ordinal"], limit + 1),
+            ).fetchall()
+            selected = tuple(
+                (
+                    int(row["record_id"]),
+                    None if row["contract_identity"] is None else str(row["contract_identity"]),
+                    str(row["contract_digest"]),
+                    self.read_row(row),
+                )
+                for row in rows[:limit]
+            )
+            reached = (
+                int(rows[limit - 1]["record_id"]) if len(rows) > limit else int(through["ordinal"])
+            )
+            return selected, reached, True

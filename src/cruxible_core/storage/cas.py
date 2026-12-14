@@ -68,12 +68,13 @@ def _file_identity(metadata: os.stat_result) -> tuple[int, int, int, int, int]:
 
 
 def _read_descriptor(
-    name: str, *, dir_fd: int
+    name: str, *, dir_fd: int, nonblock: bool = False
 ) -> tuple[os.stat_result, bytes, os.stat_result] | None:
     """Read one regular file through a single descriptor, with its identity around the read."""
 
+    flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_NONBLOCK if nonblock else 0)
     try:
-        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        descriptor = os.open(name, flags, dir_fd=dir_fd)
     except OSError:
         return None
     try:
@@ -660,27 +661,41 @@ class ContentAddressedBodyStore:
             known = _VERIFIED.get(self._memo_key(digest))
         return known == _file_identity(status)
 
-    def _verified_bytes(self, digest: str) -> bytes:
+    def _verified_bytes(
+        self, digest: str, *, rehash: bool = False, nonblock: bool = False
+    ) -> bytes:
         # Bytes are only ever returned from one open descriptor whose identity
         # is checked before and after the read, so what is returned is exactly
         # the file that was hashed (or is hashed here), unwritten in between.
         shard, name = self._names(digest)
+        key = self._memo_key(digest)
+
+        def _note_unavailable(state: BodyState) -> None:
+            with _VERIFIED_LOCK:
+                _VERIFIED.pop(key, None)
+            if rehash:
+                self._durable.discard(digest)
+                self.landings.note(digest, state, recheck=lambda: self._hashed_state(digest))
+            else:
+                self._damaged(digest, state)
+
         directory = self._shard(shard)
         if directory is None:
-            self._damaged(digest, "missing")
+            _note_unavailable("missing")
             raise CasError("CAS object is missing")
         try:
-            key = self._memo_key(digest)
-            with _VERIFIED_LOCK:
-                known = _VERIFIED.get(key)
-            read = _read_descriptor(name, dir_fd=directory)
+            known: tuple[int, int, int, int, int] | None = None
+            if not rehash:
+                with _VERIFIED_LOCK:
+                    known = _VERIFIED.get(key)
+            read = _read_descriptor(name, dir_fd=directory, nonblock=nonblock)
             if read is None:
                 try:
                     status = os.stat(name, dir_fd=directory, follow_symlinks=False)
                 except FileNotFoundError as exc:
-                    self._damaged(digest, "missing")
+                    _note_unavailable("missing")
                     raise CasError("CAS object is missing") from exc
-                self._damaged(digest, "corrupt")
+                _note_unavailable("corrupt")
                 if not stat.S_ISREG(status.st_mode):
                     raise CasError("CAS object must be a regular file")
                 raise CasError("CAS object cannot be read")
@@ -691,7 +706,7 @@ class ContentAddressedBodyStore:
             self._whole(digest)
             return content
         if self.digest_bytes(content).tagged != digest:
-            self._damaged(digest, "corrupt")
+            _note_unavailable("corrupt")
             raise CasError("CAS object bytes do not match their content address")
         if _file_identity(before) == _file_identity(after):
             with _VERIFIED_LOCK:
@@ -699,7 +714,10 @@ class ContentAddressedBodyStore:
                 _VERIFIED.move_to_end(key)
                 while len(_VERIFIED) > _VERIFIED_CAPACITY:
                     _VERIFIED.popitem(last=False)
-        self._whole(digest)
+        if rehash:
+            self.landings.note(digest, "present", recheck=lambda: self._hashed_state(digest))
+        else:
+            self._whole(digest)
         return content
 
     def _verified_bytes_without_damage(self, digest: str) -> bytes | None:
@@ -773,6 +791,24 @@ class ContentAddressedBodyStore:
         state = self._hashed_state(digest)
         self.landings.note(digest, state, recheck=lambda: self._hashed_state(digest))
         return state
+
+    def read_availability(
+        self, digest: str, *, access: BodyAccessContext
+    ) -> tuple[BodyState, bytes | None]:
+        """Re-hash one stored object from disk and return ``(state, bytes)`` in one read.
+
+        Equivalent to ``availability(digest)`` followed by ``read(digest, access=access)``,
+        without opening, reading, or hashing the file twice.
+        """
+
+        if not access.can_read_body:
+            raise CasError("body access is denied")
+        try:
+            content = self._verified_bytes(digest, rehash=True, nonblock=True)
+        except CasError as exc:
+            state: BodyState = "missing" if str(exc) == "CAS object is missing" else "corrupt"
+            return state, None
+        return "present", content
 
     def _hashed_state(self, digest: str) -> BodyState:
         """What one stored object is now, re-hashed from disk."""
@@ -1044,6 +1080,16 @@ class DryRunBodyStore:
 
     def availability(self, digest: str) -> Literal["present", "missing", "corrupt"]:
         return "present" if digest in self._held else self._base.availability(digest)
+
+    def read_availability(
+        self, digest: str, *, access: BodyAccessContext
+    ) -> tuple[BodyState, bytes | None]:
+        if not access.can_read_body:
+            raise CasError("body access is denied")
+        held = self._held.get(digest)
+        if held is not None:
+            return "present", held
+        return self._base.read_availability(digest, access=access)
 
     def read(self, digest: str, *, access: BodyAccessContext) -> bytes:
         held = self._held.get(digest)
