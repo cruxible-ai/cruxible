@@ -298,7 +298,8 @@ class RowContext:
                 return next_facts._summary_to_verdict(parsed, evaluation_time=self.at)
 
         fresh_rows = self.connection.execute(
-            "SELECT cd.digest,cf.observed_at_us,cf.expires_at_us,rd.digest,cf.reobserved_at_us "
+            "SELECT cd.digest,cf.observed_at_us,cf.expires_at_us,rd.digest,cf.reobserved_at_us,"
+            "cf.observed_tz_offset_s,cf.reobserved_tz_offset_s "
             "FROM claim_freshness cf "
             "JOIN intern_digests cd ON cd.id=cf.capture_id "
             "LEFT JOIN intern_digests rd ON rd.id=cf.reobserved_by_id "
@@ -310,13 +311,26 @@ class RowContext:
                 (
                     EvidenceFreshnessExpiration(
                         capture_digest=next_facts._unpack_digest(f_row[0]),
-                        observed_at=next_facts._us_to_datetime(int(f_row[1])),
-                        expires_at=next_facts._us_to_datetime(int(f_row[2])),
+                        observed_at=next_facts._us_to_datetime(
+                            int(f_row[1]), None if f_row[5] is None else int(f_row[5])
+                        ),
+                        expires_at=next_facts._us_to_datetime(
+                            int(f_row[2]),
+                            (
+                                (None if f_row[5] is None else int(f_row[5]))
+                                if f_row[4] is None
+                                else (None if f_row[6] is None else int(f_row[6]))
+                            ),
+                        ),
                         reobserved_by=(
                             None if f_row[3] is None else next_facts._unpack_digest(f_row[3])
                         ),
                         reobserved_at=(
-                            None if f_row[4] is None else next_facts._us_to_datetime(int(f_row[4]))
+                            None
+                            if f_row[4] is None
+                            else next_facts._us_to_datetime(
+                                int(f_row[4]), None if f_row[6] is None else int(f_row[6])
+                            )
                         ),
                     )
                     for f_row in fresh_rows

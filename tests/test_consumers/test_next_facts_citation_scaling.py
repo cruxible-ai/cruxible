@@ -21,7 +21,7 @@ import sqlite3
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -38,6 +38,7 @@ from cruxible_client.contracts.captures import (
     capture_contract_path,
     parse_capture_envelope,
     render_capture_contract,
+    render_capture_envelope,
     snapshot_source_capture_contract,
 )
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
@@ -57,6 +58,7 @@ from cruxible_client.contracts.claim_types import (
 )
 from cruxible_client.contracts.claims import (
     ClaimBacking,
+    build_claim_citation,
     claim_artifact_digest,
     claim_path,
     claim_statement_digest,
@@ -106,9 +108,9 @@ _READ = BodyAccessContext(principal_id="citation-scaling-test", can_read_body=Tr
 _WI1 = f"{KIND}/wi-1"
 
 
-def _caller() -> WriteCaller:
+def _caller(actor_id: str = "operator") -> WriteCaller:
     return WriteCaller(
-        actor=AuthenticatedActor(actor_id="operator"),
+        actor=AuthenticatedActor(actor_id=actor_id),
         may_approve=True,
         may_activate=True,
     )
@@ -147,15 +149,19 @@ def _init_world(
     stale_after_seconds: int | None = None,
     include_replace: bool = False,
     include_snap: bool = False,
+    extra_principals: tuple[str, ...] = (),
 ) -> tuple[PlaybillInstance, Path]:
     reg = get_registry().create_governed_instance_with_id(inst_id)
-    owner = generate_client_principal_key(
-        tmp_path / f"custody-{inst_id}",
-        principal_id="operator",
-        kind="ordinary",
-        forbidden_roots=(Path(reg.record.location),),
-    )
-    playbill_api.playbill_init(inst_id, principals=(owner.principal,))
+    principals = [
+        generate_client_principal_key(
+            tmp_path / f"custody-{inst_id}-{pid}",
+            principal_id=pid,
+            kind="ordinary",
+            forbidden_roots=(Path(reg.record.location),),
+        ).principal
+        for pid in ("operator", *extra_principals)
+    ]
+    playbill_api.playbill_init(inst_id, principals=tuple(principals))
     instance = get_playbill_manager().get(inst_id)
     seed_write_vocabulary(instance, actor_id="operator")
 
@@ -304,6 +310,7 @@ def _write_file_evidence(
     line_text: str,
     because: str,
     full_ids: bool = True,
+    actor_id: str = "operator",
 ) -> Any:
     (ws / "reports.md").write_text(f"# Reports\n\n{line_text}\n", encoding="utf-8")
     ev = observe_evidence(FileEvidence.parse(f"reports.md#{line_text}"), workspace=ws)
@@ -325,7 +332,7 @@ def _write_file_evidence(
             "full_ids": full_ids,
         }
     )
-    out = service_playbill_write(instance, request=req, caller=_caller())
+    out = service_playbill_write(instance, request=req, caller=_caller(actor_id))
     assert out.status == "accepted", out
     return out
 
@@ -953,8 +960,10 @@ def test_incremental_attachment_add_is_o1_across_4_40_400_citations(tmp_path: Pa
             assert len(claim_rows) == 1
             summary_after = json.loads(str(claim_rows[0][vi]))
             assert summary_after["fmt"] == facts._VERDICT_SUMMARY_FORMAT
-            assert summary_after["cn"] == n + 2
-            assert summary_after["sn"] == n + 2
+            dc_after = summary_after["dc"]
+            assert summary_after["sc"] == 1
+            assert sum(pair[1] for pair in dc_after.values()) == n + 2
+            assert sum(pair[0] for pair in dc_after.values()) == n + 2
             assert (
                 len(
                     [r for r in stored_after["citation_commitments"] if r[0] == f"Claim:{claim_id}"]
@@ -2001,3 +2010,518 @@ def test_shared_content_reobservation_after_lead_start_before_older_attachment_a
         ]
         served_t34 = _assert_facts_and_oracle_parity(instance, at=t34)
         assert not any(item.reason == "evidence_expiring" for item in served_t34.items)
+
+
+def test_moving_clock_with_unrelated_shared_reobservation_is_o1_across_4_40_400(
+    tmp_path: Path,
+) -> None:
+    """R2 Finding #1: moving clock (t=10 -> t=11) + unrelated shared re-obs stays O(1)."""
+
+    metrics: dict[int, dict[str, int]] = {}
+    t_seed = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
+    t5 = t_seed + timedelta(seconds=5)
+    t10 = t_seed + timedelta(seconds=10)
+    t11 = t_seed + timedelta(seconds=11)
+    for n in (4, 40, 400):
+        with _isolated_state(tmp_path / f"clk_{n}") as state:
+            inst_id = f"inst_clk_{n}"
+            instance, ws = _init_world(
+                tmp_path / f"clk_{n}", inst_id=inst_id, stale_after_seconds=3600
+            )
+            with patch("cruxible_core.service.authoring.write_verbs.utc_now", return_value=t_seed):
+                claim_id = _seed_many_distinct_attachments(instance, ws, target_citations=n)
+                # Seed an unrelated Claim + shared content re-observation so
+                # ReobservationReader.content_observed() is True across the instance.
+                unrelated_out = _write_file_evidence(
+                    instance,
+                    ws,
+                    subject=f"{KIND}/wi-2",
+                    field="accum_metric",
+                    value="other",
+                    line_text="unrelated shared reobs content",
+                    because="Seed unrelated Claim for shared re-observation",
+                )
+            unrelated_cid = unrelated_out.changes[0].claim
+            assert unrelated_cid is not None
+            unrelated_claim = parse_claim(
+                instance.blob_at(instance.accepted_coordinate().git_oid, claim_path(unrelated_cid))
+                or b"",
+                path=claim_path(unrelated_cid),
+            )
+            unrelated_cap = unrelated_claim.backing.capture_digests[0]
+            (unrelated_key,) = cited_content_keys(
+                instance,
+                coordinate=instance.accepted_coordinate(),
+                capture_digests=(unrelated_cap,),
+            )
+            assert unrelated_key.observed_content_digest is not None
+            instance.recording_clock = lambda: t5
+            seq = ClaimReobservationStore(instance).observe(
+                [
+                    ObservedContent(
+                        unrelated_key.contract_digest,
+                        unrelated_key.observed_content_digest,
+                        unrelated_cap,
+                    )
+                ],
+                earliest=t5,
+                latest=t5,
+                run_id=f"RUN-unrelated-{n}",
+                node_id="fetch",
+                actor_id="operator",
+            )
+            assert seq is not None
+
+            # Initial full catch-up at t=10s writes claim_reobs_sync=(seq, t10).
+            _drain_next_queue(instance, inst_id=inst_id, now=t10)
+
+            # Attach ONE new citation and advance the evaluation clock from t=10 to t=11.
+            with patch("cruxible_core.service.authoring.write_verbs.utc_now", return_value=t11):
+                _write_file_evidence(
+                    instance,
+                    ws,
+                    subject=_WI1,
+                    field="accum_metric",
+                    value="steady",
+                    line_text=f"moving clock citation {n:04d}",
+                    because=f"Measured +1 moving-clock citation at N={n}",
+                )
+            metrics[n] = _measure_full_queue_drain(
+                instance,
+                state=state,
+                inst_id=inst_id,
+                claim_id=claim_id,
+                now=t11,
+                cold_capture_cache=True,
+            )
+            _assert_facts_and_oracle_parity(instance, at=t11)
+
+    for n in (4, 40, 400):
+        m = metrics[n]
+        assert m["cas_body_reads"] == 1, (n, m)
+        assert m["mvcc_ce_scans"] == 0, (n, m)
+        assert m["cit_inserts"] == 7, (n, m)
+        assert m["cb_inserts"] == 8, (n, m)
+        assert m["verdict_json_bytes"] <= 340, (n, m)
+    for big in (40, 400):
+        assert metrics[big]["sql_statements"] <= metrics[4]["sql_statements"] + 15, metrics
+        assert metrics[big]["sql_vm_steps"] <= int(metrics[4]["sql_vm_steps"] * 1.15) + 600, metrics
+        assert metrics[big]["file_opens"] <= metrics[4]["file_opens"] + 4, metrics
+        assert metrics[big]["python_calls"] <= int(metrics[4]["python_calls"] * 1.15) + 500, metrics
+        assert metrics[big]["canonical_encodes"] <= metrics[4]["canonical_encodes"] + 4, metrics
+        assert metrics[big]["canonical_digests"] <= metrics[4]["canonical_digests"] + 4, metrics
+        assert metrics[big]["verdict_json_bytes"] <= metrics[4]["verdict_json_bytes"] + 4, metrics
+
+
+def test_mixed_independent_control_domains_attachment_add_is_o1_across_4_40_400(
+    tmp_path: Path,
+) -> None:
+    """R2 Finding #2: Claim backed by 2 independent domains stays O(1) on +1 add."""
+
+    metrics: dict[int, dict[str, int]] = {}
+    now = datetime.now(UTC) + timedelta(minutes=1)
+    for n in (4, 40, 400):
+        with _isolated_state(tmp_path / f"mixed_{n}") as state:
+            inst_id = f"inst_mixed_{n}"
+            instance, ws = _init_world(
+                tmp_path / f"mixed_{n}", inst_id=inst_id, extra_principals=("auditor",)
+            )
+            claim_id = _seed_many_distinct_attachments(instance, ws, target_citations=n - 1)
+            # Attach one independent-domain citation from principal "auditor" so the
+            # Claim has 2 independent control domains in its fmt=2 summary.
+            _write_file_evidence(
+                instance,
+                ws,
+                subject=_WI1,
+                field="accum_metric",
+                value="steady",
+                line_text=f"auditor independent domain seed {n:04d}",
+                because="Seed second independent control domain",
+                actor_id="auditor",
+            )
+            _drain_next_queue(instance, inst_id=inst_id, now=now)
+
+            stored_before = facts.stored_tables(instance)
+            assert stored_before is not None
+            vi = facts._FACT_COLUMNS.index("verdict_json")
+            (before_row,) = [r for r in stored_before["claim_facts"] if r[0] == f"Claim:{claim_id}"]
+            summary_before = json.loads(str(before_row[vi]))
+            assert summary_before["sc"] == 2
+            assert summary_before["dc"] == {
+                "principal.auditor": [1, 1],
+                "principal.operator": [n - 1, n - 1],
+            }
+
+            # Attach ONE new citation from "operator" (and verify cold cache + O(1) work).
+            _write_file_evidence(
+                instance,
+                ws,
+                subject=_WI1,
+                field="accum_metric",
+                value="steady",
+                line_text=f"mixed domain measured add {n:04d}",
+                because=f"Measured +1 mixed-domain citation at N={n}",
+                actor_id="operator",
+            )
+            metrics[n] = _measure_full_queue_drain(
+                instance,
+                state=state,
+                inst_id=inst_id,
+                claim_id=claim_id,
+                now=now,
+                cold_capture_cache=True,
+            )
+            _assert_facts_and_oracle_parity(instance, at=now)
+
+            stored_after = facts.stored_tables(instance)
+            assert stored_after is not None
+            (after_row,) = [r for r in stored_after["claim_facts"] if r[0] == f"Claim:{claim_id}"]
+            summary_after = json.loads(str(after_row[vi]))
+            assert summary_after["sc"] == 2
+            assert summary_after["dc"] == {
+                "principal.auditor": [1, 1],
+                "principal.operator": [n, n],
+            }
+
+    for n in (4, 40, 400):
+        m = metrics[n]
+        assert m["cas_body_reads"] == 1, (n, m)
+        assert m["mvcc_ce_scans"] == 0, (n, m)
+        assert m["cit_inserts"] == 7, (n, m)
+        assert m["cb_inserts"] == 8, (n, m)
+        assert m["verdict_json_bytes"] <= 360, (n, m)
+    for big in (40, 400):
+        assert metrics[big]["sql_statements"] <= metrics[4]["sql_statements"] + 15, metrics
+        assert metrics[big]["sql_vm_steps"] <= int(metrics[4]["sql_vm_steps"] * 1.15) + 600, metrics
+        assert metrics[big]["file_opens"] <= metrics[4]["file_opens"] + 4, metrics
+        assert metrics[big]["python_calls"] <= int(metrics[4]["python_calls"] * 1.15) + 500, metrics
+        assert metrics[big]["canonical_encodes"] <= metrics[4]["canonical_encodes"] + 4, metrics
+        assert metrics[big]["canonical_digests"] <= metrics[4]["canonical_digests"] + 4, metrics
+        assert metrics[big]["verdict_json_bytes"] <= metrics[4]["verdict_json_bytes"] + 4, metrics
+
+
+def test_non_utc_expiration_hydration_preserves_byte_parity_and_digest(tmp_path: Path) -> None:
+    """R2 Finding #3: non-UTC (-05:00) observation hydrates byte-identically vs oracle."""
+
+    with _isolated_state(tmp_path):
+        inst_id = "inst_non_utc"
+        instance, ws = _init_world(tmp_path, inst_id=inst_id, stale_after_seconds=40)
+        t_minus5 = datetime(2026, 12, 10, 7, 0, 0, tzinfo=timezone(timedelta(hours=-5)))
+        t_utc = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
+
+        # Seed a base Claim via the write verb, then replace its inline Capture with an
+        # identical CaptureEnvelope carrying observed_at=07:00:00-05:00 (still valid and
+        # direct-admitted) so evidence_expiring serializes non-UTC timestamps.
+        with patch("cruxible_core.service.authoring.write_verbs.utc_now", return_value=t_utc):
+            base_out = _write_file_evidence(
+                instance,
+                ws,
+                subject=_WI1,
+                field="accum_metric",
+                value="steady",
+                line_text="non-utc capture payload",
+                because="Seed base Claim for non-UTC hydration test",
+            )
+        claim_id = base_out.changes[0].claim
+        assert claim_id is not None
+        head = instance.accepted_coordinate()
+        store = instance.body_store()
+        base_claim = parse_claim(
+            instance.blob_at(head.git_oid, claim_path(claim_id)) or b"", path=claim_path(claim_id)
+        )
+        orig_cap = base_claim.backing.capture_digests[0]
+        orig_env = parse_capture_envelope(store.read(orig_cap, access=_READ))
+        non_utc_env = orig_env.model_copy(update={"observed_at": t_minus5})
+        non_utc_cap = store.store(render_capture_envelope(non_utc_env)).digest
+
+        # Drain before attaching att_m5 so the -05:00 Capture lands via Path 1 incremental
+        # maintenance (not just cold rebuild), then verify byte-identical hydration against
+        # _oracle_only() and rebuilt_tables.
+        t_eval = t_utc + timedelta(seconds=35)
+        _drain_next_queue(instance, inst_id=inst_id, now=t_eval)
+        _assert_facts_and_oracle_parity(instance, at=t_eval)
+
+        # Attach the -05:00 Capture via a live ClaimEvidenceAttachment with matching source
+        # mapping (direct-admitted) and also test incremental hydration on evidence_expiring.
+        cit_m5 = build_claim_citation(
+            base_claim.identity,
+            capture_digest=non_utc_cap,
+            role="evidence",
+            origin="independent",
+        )
+        base_art_d = claim_artifact_digest(base_claim).tagged
+        base_stmt_d = claim_statement_digest(base_claim.statement).tagged
+        ev_id = claim_evidence_id(
+            base_claim.identity,
+            claim_artifact_digest=base_art_d,
+            claim_statement_digest=base_stmt_d,
+            citations=(cit_m5,),
+        )
+        att_m5 = ClaimEvidenceAttachment(
+            identity=ArtifactIdentity(kind="ClaimEvidence", name=ev_id),
+            claim=base_claim.identity,
+            claim_artifact_digest=base_art_d,
+            claim_statement_digest=base_stmt_d,
+            backing=ClaimBacking(
+                referent_context=base_claim.backing.referent_context,
+                capture_digests=(non_utc_cap,),
+                citations=(cit_m5,),
+                source_mappings=base_claim.backing.source_mappings,
+            ),
+            pins=tuple(p for p in base_claim.pins if p.role == "capture-contract"),
+        )
+        tree = dict(instance.tree_at(head.git_oid))
+        tree[claim_evidence_path(ev_id)] = render_claim_evidence(att_m5)
+        evaluated = evaluate_proposal_tree(
+            base_tree=instance.tree_at(head.git_oid),
+            current_tree=instance.tree_at(head.git_oid),
+            proposed_tree=tree,
+            current=head,
+            bodies=store,
+            producer_receipt_resolver=instance.capture_verification_context(),
+            timestamp="2026-12-10T12:00:01.000000Z",
+            rebased=False,
+            actor_id="operator",
+        )
+        assert evaluated.candidate is not None, evaluated.diagnostics
+        instance.settle_and_activate(
+            base=head,
+            candidate_tree=evaluated.tree,
+            candidate=evaluated.candidate,
+            approvals=(),
+            actor_binding=ChangeActorBinding(actor_id="operator"),
+            proposal_actor_id="operator",
+        )
+
+        # Evaluate at t=12:00:35Z (within 10s expiring lead for both captures):
+        # Path 1 incrementally inserts the -05:00 freshness row (no full verdict fallback)
+        # and served evidence_expiring JSON + result_digest MUST match _oracle_only() byte-for-byte!
+        with patch(
+            "cruxible_core.service.evidence.evidence.service_evaluate_playbill_claim_verdict",
+            side_effect=AssertionError("unexpected full verdict fallback"),
+        ):
+            _drain_next_queue(instance, inst_id=inst_id, now=t_eval)
+        served = _assert_facts_and_oracle_parity(instance, at=t_eval)
+        expiring_items = [item for item in served.items if item.reason == "evidence_expiring"]
+        assert len(expiring_items) == 1
+        dumped_exp = expiring_items[0].model_dump_json()
+        assert "2026-12-10T07:00:00-05:00" in dumped_exp
+        assert "2026-12-10T07:00:40-05:00" in dumped_exp
+
+
+def test_horizon_free_added_capture_reobservation_preserves_lower_bound(tmp_path: Path) -> None:
+    """R2 Finding #4(a): horizon-free +1 capture re-observed at t=20 yields lower_us=20 at t=22."""
+
+    with _isolated_state(tmp_path):
+        inst_id = "inst_hf_reobs"
+        instance, ws = _init_world(tmp_path, inst_id=inst_id, stale_after_seconds=None)
+        t0 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
+        t5 = t0 + timedelta(seconds=5)
+        t20 = t0 + timedelta(seconds=20)
+        t21 = t0 + timedelta(seconds=21)
+        t22 = t0 + timedelta(seconds=22)
+
+        with patch("cruxible_core.service.authoring.write_verbs.utc_now", return_value=t0):
+            base_out = _write_file_evidence(
+                instance,
+                ws,
+                subject=_WI1,
+                field="accum_metric",
+                value="steady",
+                line_text="horizon free base line",
+                because="Seed base Claim at t=0",
+            )
+        claim_id = base_out.changes[0].claim
+        assert claim_id is not None
+
+        # Produce a shared-content Capture on _WI2 at t=5 and record a shared re-observation
+        # of that content at t=20 BEFORE catching up _WI1 at t=21 (so _WI1 stays on Path 1
+        # when that same content is attached to _WI1 at t=5 / evaluated at t=22).
+        with patch("cruxible_core.service.authoring.write_verbs.utc_now", return_value=t5):
+            other_out = _write_file_evidence(
+                instance,
+                ws,
+                subject=f"{KIND}/wi-2",
+                field="accum_metric",
+                value="other",
+                line_text="horizon free shared reobserved line",
+                because="Seed shared content at t=5",
+            )
+        other_cid = other_out.changes[0].claim
+        assert other_cid is not None
+        other_claim = parse_claim(
+            instance.blob_at(instance.accepted_coordinate().git_oid, claim_path(other_cid)) or b"",
+            path=claim_path(other_cid),
+        )
+        shared_cap = other_claim.backing.capture_digests[0]
+        (shared_key,) = cited_content_keys(
+            instance, coordinate=instance.accepted_coordinate(), capture_digests=(shared_cap,)
+        )
+        assert shared_key.observed_content_digest is not None
+        instance.recording_clock = lambda: t20
+        seq = ClaimReobservationStore(instance).observe(
+            [
+                ObservedContent(
+                    shared_key.contract_digest, shared_key.observed_content_digest, shared_cap
+                )
+            ],
+            earliest=t20,
+            latest=t20,
+            run_id="RUN-hf-reobs",
+            node_id="fetch",
+            actor_id="operator",
+        )
+        assert seq is not None
+
+        _drain_next_queue(instance, inst_id=inst_id, now=t21)
+
+        # Attach a new Capture of that same content observed at t=5 onto _WI1 and evaluate at t=22.
+        # Verify Path 1 (not full _claim_facts fallback) handles the attachment incrementally.
+        with patch("cruxible_core.service.authoring.write_verbs.utc_now", return_value=t5):
+            _write_file_evidence(
+                instance,
+                ws,
+                subject=_WI1,
+                field="accum_metric",
+                value="steady",
+                line_text="horizon free shared reobserved line",
+                because="Attach capture observed at t=5 with shared re-obs at t=20",
+            )
+        with patch(
+            "cruxible_core.service.evidence.evidence.service_evaluate_playbill_claim_verdict",
+            side_effect=AssertionError("unexpected full verdict fallback"),
+        ):
+            _drain_next_queue(instance, inst_id=inst_id, now=t22)
+
+        stored = facts.stored_tables(instance)
+        assert stored is not None
+        li = facts._FACT_COLUMNS.index("lower_us")
+        (claim_row,) = [r for r in stored["claim_facts"] if r[0] == f"Claim:{claim_id}"]
+        assert claim_row[li] == utc_microseconds(t20)
+        _assert_facts_and_oracle_parity(instance, at=t22)
+
+
+def test_retiring_origin_only_capture_relaxes_freshness_upper_bound(tmp_path: Path) -> None:
+    """R2 Finding #4(b): retiring origin_only capture at t=-9 relaxes upper_us from 31 to 40."""
+
+    with _isolated_state(tmp_path):
+        inst_id = "inst_origin_only_retire"
+        instance, ws = _init_world(
+            tmp_path, inst_id=inst_id, stale_after_seconds=40, include_replace=True
+        )
+        t0 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
+        t_minus9 = t0 - timedelta(seconds=9)
+        t30 = t0 + timedelta(seconds=30)
+
+        with patch("cruxible_core.service.authoring.write_verbs.utc_now", return_value=t0):
+            base_out = _write_file_evidence(
+                instance,
+                ws,
+                subject=_WI1,
+                field="accum_metric",
+                value="steady",
+                line_text="direct capture at t0",
+                because="Seed direct capture at t=0",
+            )
+        claim_id = base_out.changes[0].claim
+        assert claim_id is not None
+
+        # Produce a Capture observed at t=-9 on _WI2's horizon-free field (replace_metric) so
+        # only _WI1 governs next.expire, then attach that Capture to _WI1 WITHOUT source_mappings
+        # so its ClaimEvidenceLawEvidence has admission="origin_only" (not in claim_freshness,
+        # yet observed_at + 40s = t+31s constrains upper_us!).
+        with patch("cruxible_core.service.authoring.write_verbs.utc_now", return_value=t_minus9):
+            other_out = _write_file_evidence(
+                instance,
+                ws,
+                subject=f"{KIND}/wi-2",
+                field="replace_metric",
+                value="other",
+                line_text="origin only capture at t minus 9",
+                because="Create capture observed at t=-9",
+            )
+        other_cid = other_out.changes[0].claim
+        assert other_cid is not None
+        head = instance.accepted_coordinate()
+        base_claim = parse_claim(
+            instance.blob_at(head.git_oid, claim_path(claim_id)) or b"", path=claim_path(claim_id)
+        )
+        other_claim = parse_claim(
+            instance.blob_at(head.git_oid, claim_path(other_cid)) or b"",
+            path=claim_path(other_cid),
+        )
+        origin_cap = other_claim.backing.capture_digests[0]
+        origin_cit = build_claim_citation(
+            base_claim.identity,
+            capture_digest=origin_cap,
+            role="evidence",
+            origin="independent",
+        )
+        base_art_d = claim_artifact_digest(base_claim).tagged
+        base_stmt_d = claim_statement_digest(base_claim.statement).tagged
+        ev_id = claim_evidence_id(
+            base_claim.identity,
+            claim_artifact_digest=base_art_d,
+            claim_statement_digest=base_stmt_d,
+            citations=(origin_cit,),
+        )
+        origin_att = ClaimEvidenceAttachment(
+            identity=ArtifactIdentity(kind="ClaimEvidence", name=ev_id),
+            claim=base_claim.identity,
+            claim_artifact_digest=base_art_d,
+            claim_statement_digest=base_stmt_d,
+            backing=ClaimBacking(
+                referent_context=base_claim.backing.referent_context,
+                capture_digests=(origin_cap,),
+                citations=(origin_cit,),
+            ),
+            pins=tuple(p for p in base_claim.pins if p.role == "capture-contract"),
+        )
+        origin_path = claim_evidence_path(ev_id)
+        tree = dict(instance.tree_at(head.git_oid))
+        tree[origin_path] = render_claim_evidence(origin_att)
+        evaluated = evaluate_proposal_tree(
+            base_tree=instance.tree_at(head.git_oid),
+            current_tree=instance.tree_at(head.git_oid),
+            proposed_tree=tree,
+            current=head,
+            bodies=instance.body_store(),
+            producer_receipt_resolver=instance.capture_verification_context(),
+            timestamp=t0.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            rebased=False,
+            actor_id="operator",
+        )
+        assert evaluated.candidate is not None, evaluated.diagnostics
+        instance.settle_and_activate(
+            base=head,
+            candidate_tree=evaluated.tree,
+            candidate=evaluated.candidate,
+            approvals=(),
+            actor_binding=ChangeActorBinding(actor_id="operator"),
+            proposal_actor_id="operator",
+        )
+
+        # At t=30s: direct capture's lead (30s) has passed, so origin_only's horizon
+        # (t=-9 + 40s = t+31s) is the active upper_us!
+        _drain_next_queue(instance, inst_id=inst_id, now=t30)
+        stored_before = facts.stored_tables(instance)
+        assert stored_before is not None
+        ui = facts._FACT_COLUMNS.index("upper_us")
+        (row_before,) = [r for r in stored_before["claim_facts"] if r[0] == f"Claim:{claim_id}"]
+        assert row_before[ui] == utc_microseconds(t0 + timedelta(seconds=31))
+        assert _deadline(instance) == t0 + timedelta(seconds=31)
+        _assert_facts_and_oracle_parity(instance, at=t30)
+
+        # Retire the origin_only attachment at t=30s -> upper_us MUST relax from 31 back to 40!
+        _retire_attachments(
+            instance,
+            (origin_path,),
+            timestamp=t30.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        )
+        _drain_next_queue(instance, inst_id=inst_id, now=t30)
+        stored_after = facts.stored_tables(instance)
+        assert stored_after is not None
+        (row_after,) = [r for r in stored_after["claim_facts"] if r[0] == f"Claim:{claim_id}"]
+        assert row_after[ui] == utc_microseconds(t0 + timedelta(seconds=40))
+        assert _deadline(instance) == t0 + timedelta(seconds=40)
+        _assert_facts_and_oracle_parity(instance, at=t30)
