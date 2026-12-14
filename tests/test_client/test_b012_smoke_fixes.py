@@ -114,7 +114,8 @@ def test_nullable_model_emit_and_typeddict_optional_row_spellings(
             feed={},
         )
 
-    # TypedDict *Row inference honors NotRequired[...] and T | None independently of Model defaults.
+    # TypedDict *Row return annotations never infer targets when Emit is omitted;
+    # explicit output=Emit(...) governs target fields and model optionality.
     class _NullableAdvisoryRow(TypedDict):
         id: str
         status: Literal["affected", "not_imported", "version_safe"]
@@ -125,13 +126,21 @@ def test_nullable_model_emit_and_typeddict_optional_row_spellings(
         del feed
         return [{"id": "ADV-1", "status": "not_imported", "sla_due_date": None}]
 
-    inferred_pipe = cx.pipeline("smoke.inferred_opt", fn=infer_fn, inputs=[feed])
-    inferred_by_field = {f.row_field: f for f in inferred_pipe.outputs[0][1].fields}
-    assert inferred_by_field["status"].optional is False
-    assert inferred_by_field["affected_since_date"].optional is True
-    assert inferred_by_field["sla_due_date"].optional is True
-    _, inf_verdict = inferred_pipe.test(feed={})
-    assert inf_verdict.status == "settled"
+    with pytest.raises(PipelineError, match=r"explicit output=Emit"):
+        cx.pipeline("smoke.inferred_opt", fn=infer_fn, inputs=[feed])
+
+    explicit_pipe = cx.pipeline(
+        "smoke.explicit_opt",
+        fn=infer_fn,
+        inputs=[feed],
+        output=_NullableAdvisory.emit(cx),
+    )
+    explicit_by_field = {f.row_field: f for f in explicit_pipe.outputs[0][1].fields}
+    assert explicit_by_field["status"].optional is False
+    assert explicit_by_field["affected_since_date"].optional is True
+    assert explicit_by_field["sla_due_date"].optional is True
+    _, exp_verdict = explicit_pipe.test(feed={})
+    assert exp_verdict.status == "settled"
 
 
 def test_live_pipeline_nullable_fields_settle_without_absent_required(

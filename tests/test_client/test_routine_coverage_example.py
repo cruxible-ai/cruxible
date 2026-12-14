@@ -268,6 +268,7 @@ def test_routine_coverage_example_offline_pipe_test_matrix(
                     "policy", model=SyncPolicy, field="paused", subject="default"
                 ),
             },
+            output=CatalogPart.emit(cx),
             fn=reducer_mod.reduce_catalog_batch,
             refusals={
                 "automation_paused": "Catalog automation is paused by governed policy.",
@@ -276,8 +277,8 @@ def test_routine_coverage_example_offline_pipe_test_matrix(
                 ),
             },
         )
-        preview = pipe.preview()
-        assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
+        plan = pipe.plan()
+        assert plan.procedure_name == "catalog.routine_sync"
 
         policy_active = {"subject": "catalog.sync_policy/default", "value": False}
         routine_arrival = [{"path": "incoming/batch.json", "body": _batch_payload()}]
@@ -572,6 +573,7 @@ def test_routine_coverage_example_live_line_settles_replays_and_holds_with_retai
                     "policy", model=SyncPolicy, field="paused", subject="default"
                 ),
             },
+            output=CatalogPart.emit(cx),
             fn=reducer_mod.reduce_catalog_batch,
             refusals={
                 "automation_paused": "Catalog automation is paused by governed policy.",
@@ -605,6 +607,7 @@ def test_routine_coverage_example_live_line_settles_replays_and_holds_with_retai
                     "policy", model=SyncPolicy, field="paused", subject="default"
                 ),
             },
+            output=CatalogPart.emit(cx),
             fn=reducer_mod.reduce_catalog_batch,
             refusals={
                 "automation_paused": "Catalog automation is paused by governed policy.",

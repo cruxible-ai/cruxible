@@ -41,6 +41,7 @@ from cruxible_client.contracts._cas_python_ast import (
 )
 from cruxible_client.contracts._provider_shared import (
     PipelineCasBindingMeta,
+    PipelineCasStepBindingMeta,
     ProviderCasWheelDependencyPin,
 )
 from cruxible_client.contracts.authoring.inputs import ProviderCodeInput
@@ -105,6 +106,66 @@ def current_tx_pending_definitions() -> tuple[WriteDefinitionInput, ...]:
 
 
 @dataclass(frozen=True)
+class DeriveSpec:
+    """One pure Python reducer step inside a composable ``Pipeline(..., steps={...})``."""
+
+    fn: Callable[..., Any]
+    inputs: tuple[tuple[str, str], ...] | None = None
+    description: str | None = None
+
+
+def Derive(  # noqa: N802
+    fn: Callable[..., Any],
+    *,
+    inputs: Sequence[str] | Mapping[str, str] | None = None,
+    description: str | None = None,
+) -> DeriveSpec:
+    """Declare one composable pure Python reducer step for ``Pipeline(..., steps={...})``.
+
+    ``inputs`` accepts either a sequence of matching names (``["feed", "parse"]`` ->
+    ``{"feed": "feed", "parse": "parse"}``) or a ``{param_name: upstream_name}`` mapping
+    referencing declared pipeline inputs or earlier ``Derive`` steps. When ``inputs`` is
+    omitted, parameter names of ``fn`` bind directly to matching declared inputs or steps.
+
+    Next: pass ``steps={"step_name": Derive(fn, inputs=...)}`` to ``Pipeline(...)``
+    with explicit ``output=Emit(...)`` or ``outputs={...}``.
+    """
+    from cruxible_client.authoring.pipeline import PipelineError
+
+    if not callable(fn):
+        raise PipelineError(f"Derive() expects a callable function, got {type(fn).__name__}")
+    normalized_inputs: tuple[tuple[str, str], ...] | None
+    if inputs is None:
+        normalized_inputs = None
+    elif isinstance(inputs, Mapping):
+        pairs: list[tuple[str, str]] = []
+        for param_name, upstream_name in inputs.items():
+            if not isinstance(param_name, str) or not isinstance(upstream_name, str):
+                raise PipelineError("Derive(inputs={...}) keys and values must be strings.")
+            pairs.append((param_name, upstream_name))
+        normalized_inputs = tuple(pairs)
+    elif isinstance(inputs, (str, bytes, bytearray)):
+        raise PipelineError(
+            "Derive(inputs=...) expects a sequence of input/step names or a {param: upstream} "
+            f"mapping, got {type(inputs).__name__}"
+        )
+    else:
+        pairs = []
+        seen_names: set[str] = set()
+        for name in inputs:
+            if not isinstance(name, str):
+                raise PipelineError(
+                    f"Derive(inputs=[...]) entries must be strings, got {type(name).__name__}"
+                )
+            if name in seen_names:
+                raise PipelineError(f"Derive(inputs=[...]) lists duplicate name {name!r}.")
+            seen_names.add(name)
+            pairs.append((name, name))
+        normalized_inputs = tuple(pairs)
+    return DeriveSpec(fn=fn, inputs=normalized_inputs, description=description)
+
+
+@dataclass(frozen=True)
 class EmitSpec:
     """Client-free pipeline target specification resolved against accepted + staged schema."""
 
@@ -115,6 +176,7 @@ class EmitSpec:
     replaces: Sequence[Any] | None = None
     key: Mapping[str, str] | None = None
     records: str | None = None
+    from_step: str | None = None
 
 
 def Emit(  # noqa: N802
@@ -126,11 +188,15 @@ def Emit(  # noqa: N802
     replaces: Sequence[Any] | None = None,
     key: Mapping[str, str] | None = None,
     records: str | None = None,
+    from_step: str | None = None,
 ) -> EmitSpec:
-    """Declare a pipeline target without requiring a daemon connection.
+    """Declare an explicit pipeline target without requiring a daemon connection.
 
     Resolved atomically against accepted base + staged ``tx.schema(...)`` at
-    ``tx.stage(pipe, ...)`` or ``pipe.plan(cx, ...)``.
+    ``tx.stage(pipe, ...)`` or ``pipe.plan(cx, ...)``. Pass ``from_step=`` when a
+    multi-step ``steps=`` pipeline has more than one terminal step.
+
+    Next: pass ``output=Emit(...)`` or ``outputs={...}`` to ``Pipeline(...)``.
     """
     return EmitSpec(
         model_or_kind=model_or_kind,
@@ -140,6 +206,7 @@ def Emit(  # noqa: N802
         replaces=replaces,
         key=key,
         records=records,
+        from_step=from_step,
     )
 
 
@@ -1189,6 +1256,7 @@ class ResolvedPipelineCode:
     source_sha256: str | None = None
     wheel_source_bytes: bytes | None = None
     operation_name: str = "reduce"
+    step_functions: tuple[tuple[str, str], ...] = ()
 
 
 def _parse_wheel_name_version(filename: str) -> tuple[str, str]:
@@ -1293,6 +1361,13 @@ def resolve_pipeline_code(
 
     bound_snapshot: CallableSourceSnapshot | None = getattr(pipe, "_bound_fn_source", None)
     tested_snapshot: CallableSourceSnapshot | None = getattr(pipe, "_last_tested_source", None)
+    pipe_steps: Mapping[str, DeriveSpec] | None = getattr(pipe, "_steps", None)
+    bound_step_snapshots: Mapping[str, CallableSourceSnapshot | None] = (
+        getattr(pipe, "_bound_step_sources", None) or {}
+    )
+    tested_step_snapshots: Mapping[str, CallableSourceSnapshot | None] = (
+        getattr(pipe, "_last_tested_step_sources", None) or {}
+    )
 
     if code is not None:
         code_path = Path(code)
@@ -1303,6 +1378,64 @@ def resolve_pipeline_code(
         if suffix == ".py":
             raw = resolved_path.read_bytes()
             digest = sha256_bytes(raw)
+            if pipe_steps:
+                step_fn_pairs: list[tuple[str, str]] = []
+                for step_name, step_spec in pipe_steps.items():
+                    sfn = step_spec.fn
+                    s_tested = tested_step_snapshots.get(step_name)
+                    if s_tested is not None and s_tested.path == resolved_path:
+                        if not s_tested.matches_disk or s_tested.sha256 != digest:
+                            raise PipelineError(
+                                f"Reducer file {resolved_path.name!r} was modified on disk after "
+                                f"pipe.test() ran (step {step_name!r} tested digest differs from "
+                                "current file bytes); reload the module, rebind steps=, and re-run "
+                                "pipe.test() before staging so tested bytes match staged bytes."
+                            )
+                    s_bound = bound_step_snapshots.get(step_name)
+                    if s_bound is not None and s_bound.path == resolved_path:
+                        if not s_bound.matches_disk or s_bound.sha256 != digest:
+                            raise PipelineError(
+                                f"Reducer file {resolved_path.name!r} was modified on disk after "
+                                f"step {step_name!r} was bound; reload the module, rebind steps=, "
+                                "and re-run pipe.test() before staging."
+                            )
+                        if inspect.isfunction(sfn):
+                            matches, reason = _verify_callable_matches_disk_bytes(
+                                sfn, resolved_path, raw
+                            )
+                            if not matches:
+                                raise PipelineError(
+                                    f"Step {step_name!r} reducer {sfn.__name__!r} in "
+                                    f"{resolved_path.name!r} no longer matches the file on disk "
+                                    f"({reason}); reload the module, rebind steps=, and re-run "
+                                    "pipe.test() before staging."
+                                )
+                    if not inspect.isfunction(sfn) or sfn.__name__ == "<lambda>":
+                        raise PipelineError(
+                            f"Step {step_name!r} of pipeline {pipe.name!r} must bind a named "
+                            "top-level function to stage single-file '.py' code."
+                        )
+                    step_fn_pairs.append((step_name, sfn.__name__))
+                first_fn = step_fn_pairs[0][1]
+                validate_client_cas_python_source(
+                    raw,
+                    filename=resolved_path.name,
+                    function_name=first_fn,
+                    step_functions=tuple(fn_n for _s, fn_n in step_fn_pairs),
+                )
+                eff_provider = provider_name or default_pipeline_provider_name(pipe.name)
+                return ResolvedPipelineCode(
+                    artifact_kind="cas_python",
+                    provider_name=eff_provider,
+                    path=resolved_path,
+                    filename=resolved_path.name,
+                    content_bytes=raw,
+                    source_digest=digest,
+                    function_name=first_fn,
+                    inferred_from_fn=False,
+                    operation_name=step_fn_pairs[0][0],
+                    step_functions=tuple(step_fn_pairs),
+                )
             if tested_snapshot is not None and tested_snapshot.path == resolved_path:
                 if not tested_snapshot.matches_disk or tested_snapshot.sha256 != digest:
                     raise PipelineError(
@@ -1438,12 +1571,124 @@ def resolve_pipeline_code(
             "expected a single '.py' file or a '.whl' package."
         )
 
+    # Default safe inference from pipe._steps (multi-step composable reducers in one .py file).
+    if pipe_steps:
+        step_paths: dict[str, Path] = {}
+        step_fn_pairs = []
+        for step_name, step_spec in pipe_steps.items():
+            sfn = step_spec.fn
+            if not inspect.isfunction(sfn):
+                raise PipelineError(
+                    f"Cannot infer code= for pipeline {pipe.name!r} step {step_name!r} from "
+                    f"non-function callable {type(sfn).__name__!r}; pass explicit code=Path(...)."
+                )
+            if sfn.__name__ == "<lambda>":
+                raise PipelineError(
+                    f"Cannot infer code= for pipeline {pipe.name!r} step {step_name!r} from a "
+                    "lambda function; define named top-level reducer functions in a single '.py' "
+                    "file or pass explicit code=Path(...)."
+                )
+            if sfn.__closure__:
+                raise PipelineError(
+                    f"Cannot infer code= for pipeline {pipe.name!r} step {step_name!r} from "
+                    f"closure {sfn.__qualname__!r} (captures enclosing variables); define "
+                    "top-level functions in a single '.py' file or pass explicit code=Path(...)."
+                )
+            if "<locals>" in (sfn.__qualname__ or "") or sfn.__qualname__ != sfn.__name__:
+                raise PipelineError(
+                    f"Cannot infer code= for pipeline {pipe.name!r} step {step_name!r} from "
+                    f"non-top-level callable {sfn.__qualname__!r}; move it to module top level "
+                    "or pass explicit code=Path(...)."
+                )
+            try:
+                s_file = inspect.getsourcefile(sfn)
+            except (TypeError, OSError) as exc:
+                raise PipelineError(
+                    f"Cannot infer source file for step {step_name!r} reducer "
+                    f"{sfn.__qualname__!r}: {exc}; pass explicit code=Path(...)."
+                ) from exc
+            if not s_file or not Path(s_file).is_file():
+                raise PipelineError(
+                    f"Cannot infer source file on disk for step {step_name!r} reducer "
+                    f"{sfn.__qualname__!r}; save all step functions in one '.py' file or pass "
+                    "explicit code=Path(...)."
+                )
+            step_paths[step_name] = Path(s_file).resolve()
+            step_fn_pairs.append((step_name, sfn.__name__))
+        unique_paths = sorted(set(step_paths.values()), key=lambda p: str(p))
+        if len(unique_paths) != 1:
+            shown = ", ".join(p.name for p in unique_paths)
+            raise PipelineError(
+                f"Cannot infer single-file code= for pipeline {pipe.name!r} because step "
+                f"functions span multiple files ({shown}); move all step functions into one "
+                "'.py' file or package them as a wheel and pass code=Path('...whl')."
+            )
+        resolved_path = unique_paths[0]
+        raw = resolved_path.read_bytes()
+        digest = sha256_bytes(raw)
+        for step_name, step_spec in pipe_steps.items():
+            sfn = step_spec.fn
+            sfn_fp = _code_fingerprint(sfn.__code__)
+            s_tested = tested_step_snapshots.get(step_name)
+            if s_tested is not None:
+                if (
+                    not s_tested.matches_disk
+                    or s_tested.path != resolved_path
+                    or s_tested.sha256 != digest
+                    or s_tested.code_fingerprint != sfn_fp
+                ):
+                    raise PipelineError(
+                        f"Reducer file {resolved_path.name!r} was modified on disk after "
+                        f"pipe.test() ran (step {step_name!r} tested bytes differ from current "
+                        "file bytes); reload the module, rebind steps=, and re-run pipe.test() "
+                        "before staging so tested bytes match staged bytes."
+                    )
+            s_bound = bound_step_snapshots.get(step_name)
+            if s_bound is not None:
+                if (
+                    not s_bound.matches_disk
+                    or s_bound.path != resolved_path
+                    or s_bound.sha256 != digest
+                ):
+                    raise PipelineError(
+                        f"Reducer file {resolved_path.name!r} was modified on disk after step "
+                        f"{step_name!r} was bound; reload the module, rebind steps=, and re-run "
+                        "pipe.test() before staging."
+                    )
+            matches, reason = _verify_callable_matches_disk_bytes(sfn, resolved_path, raw)
+            if not matches:
+                raise PipelineError(
+                    f"Step {step_name!r} reducer {sfn.__name__!r} in {resolved_path.name!r} no "
+                    f"longer matches the file on disk ({reason}); reload the module, rebind "
+                    "steps=, and re-run pipe.test() before staging."
+                )
+        first_fn = step_fn_pairs[0][1]
+        validate_client_cas_python_source(
+            raw,
+            filename=resolved_path.name,
+            function_name=first_fn,
+            step_functions=tuple(fn_n for _s, fn_n in step_fn_pairs),
+        )
+        eff_provider = provider_name or default_pipeline_provider_name(pipe.name)
+        return ResolvedPipelineCode(
+            artifact_kind="cas_python",
+            provider_name=eff_provider,
+            path=resolved_path,
+            filename=resolved_path.name,
+            content_bytes=raw,
+            source_digest=digest,
+            function_name=first_fn,
+            inferred_from_fn=True,
+            operation_name=step_fn_pairs[0][0],
+            step_functions=tuple(step_fn_pairs),
+        )
+
     # Default safe inference from pipe._fn (gen 566 polish).
     fn = pipe._fn  # noqa: SLF001
     if fn is None:
         raise PipelineError(
-            f"Pipeline {pipe.name!r} has no bound fn=; pass code=Path(...) or provider= / "
-            "bindings= when staging a bound Line."
+            f"Pipeline {pipe.name!r} has no bound fn= or steps=; pass code=Path(...) or "
+            "provider= / bindings= when staging a bound Line."
         )
     if not inspect.isfunction(fn):
         raise PipelineError(
@@ -1553,6 +1798,69 @@ def build_provider_code_input(
     )
 
     if resolved.artifact_kind == "cas_python":
+        synth = pipe._last_synth or pipe._cached_synth  # noqa: SLF001
+        if resolved.step_functions and synth is not None and synth.step_specs:
+            step_fn_map = dict(resolved.step_functions)
+            refusal_map_all: dict[str, str] = {}
+            if synth.plan.refusal_contract is not None:
+                for r in pipe.refusals:
+                    refusal_map_all[r.code] = synth.plan.refusal_contract
+            step_bindings: list[PipelineCasStepBindingMeta] = []
+            for sinfo in synth.step_specs:
+                fn_n = step_fn_map[sinfo.step_name]
+                step_bindings.append(
+                    PipelineCasStepBindingMeta(
+                        step_name=sinfo.step_name,
+                        function_name=fn_n,
+                        operation_name=sinfo.step_name,
+                        serves=(sinfo.capability_name,),
+                        input_contract=sinfo.input_contract,
+                        output_contract=sinfo.output_contract,
+                        out_capture_field="reduced",
+                        record_sets=sinfo.record_sets,
+                        capture_inputs=sinfo.capture_inputs,
+                        step_capture_inputs=sinfo.step_capture_inputs,
+                        optional_files=sinfo.optional_files,
+                        observed_at_field=sinfo.observed_at_field,
+                        item_holds=sinfo.item_holds,
+                        is_intermediate=sinfo.is_intermediate,
+                        refusals=refusal_map_all,
+                        description=sinfo.description,
+                    )
+                )
+            first_step = step_bindings[0]
+            inline_b64: str | None = None
+            if dry_run:
+                inline_b64 = base64.b64encode(resolved.content_bytes).decode("ascii")
+            else:
+                cx._client.store_body(cx._instance_id, resolved.content_bytes)  # noqa: SLF001
+            return ProviderCodeInput(
+                kind="provider_code",
+                provider_name=resolved.provider_name,
+                artifact_kind="cas_python",
+                source_digest=resolved.source_digest,
+                filename=resolved.filename,
+                version=resolved.version,
+                pipeline_binding=PipelineCasBindingMeta(
+                    function_name=first_step.function_name,
+                    operation_name=first_step.operation_name,
+                    serves=first_step.serves,
+                    input_contract=first_step.input_contract,
+                    output_contract=first_step.output_contract,
+                    out_capture_field=first_step.out_capture_field,
+                    record_sets=first_step.record_sets,
+                    capture_inputs=first_step.capture_inputs,
+                    optional_files=first_step.optional_files,
+                    observed_at_field=first_step.observed_at_field,
+                    item_holds=first_step.item_holds,
+                    refusals=refusal_map_all,
+                    description=pipe.description,
+                    steps=resolved.step_functions,
+                    step_bindings=tuple(step_bindings),
+                ),
+                inline_content_base64=inline_b64,
+            )
+
         cap_name = f"{pipe.name}.reduce"
         in_contract = f"{pipe.name}.in@1"
         out_contract = f"{pipe.name}.out@1"
@@ -1585,7 +1893,6 @@ def build_provider_code_input(
                 if isinstance(inp, FilePipelineInput) and inp.optional
             )
         )
-        synth = pipe._last_synth or pipe._cached_synth  # noqa: SLF001
         if synth is not None:
             cap_name = synth.plan.capability_name
             in_contract = synth.plan.input_contract
@@ -1605,7 +1912,7 @@ def build_provider_code_input(
             for r in pipe.refusals:
                 refusal_map[r.code] = synth.plan.refusal_contract
 
-        inline_b64: str | None = None
+        inline_b64 = None
         if dry_run:
             inline_b64 = base64.b64encode(resolved.content_bytes).decode("ascii")
         else:
@@ -2101,6 +2408,8 @@ __all__ = [
     "CAS_PYTHON_MAX_BYTES",
     "CAS_WHEEL_MAX_BYTES",
     "CallableSourceSnapshot",
+    "Derive",
+    "DeriveSpec",
     "Emit",
     "EmitSpec",
     "LineGrantDelta",

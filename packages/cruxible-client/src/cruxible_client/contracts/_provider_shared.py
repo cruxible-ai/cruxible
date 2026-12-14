@@ -311,6 +311,32 @@ class ProviderLocalDistributionPin(_StrictProviderModel):
         return ProviderDistributionPin._filename(value)
 
 
+class PipelineCasStepBindingMeta(_StrictProviderModel):
+    """Per-step operation binding for a composable multi-step CAS Python pipeline."""
+
+    step_name: str = Field(min_length=1, max_length=256)
+    function_name: str = Field(min_length=1, max_length=256)
+    operation_name: str = Field(min_length=1, max_length=256)
+    serves: tuple[str, ...] = Field(min_length=1)
+    input_contract: str = Field(min_length=1, max_length=256)
+    output_contract: str = Field(min_length=1, max_length=256)
+    out_capture_field: str | None = "reduced"
+    record_sets: tuple[str, ...] = ()
+    capture_inputs: tuple[str, ...] = ()
+    #: Mapping of ``(param_name, unwrap_key)`` for upstream step derived-Capture inputs.
+    #: ``unwrap_key`` is ``"value"`` for purely intermediate steps, the sole record-set name
+    #: for a single-target emitting step, or ``None`` to pass the decoded dict as-is.
+    step_capture_inputs: tuple[tuple[str, str | None], ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+    optional_files: tuple[str, ...] = ()
+    observed_at_field: str | None = None
+    item_holds: bool = False
+    is_intermediate: bool = False
+    refusals: dict[str, str] = Field(default_factory=dict)
+    description: str = ""
+
+
 class PipelineCasBindingMeta(_StrictProviderModel):
     """Deterministic pipeline-to-reducer binding metadata pinned by a CAS Python Provider."""
 
@@ -328,6 +354,9 @@ class PipelineCasBindingMeta(_StrictProviderModel):
     refusals: dict[str, str] = Field(default_factory=dict)
     description: str = ""
     steps: tuple[tuple[str, str], ...] = Field(default=(), exclude_if=lambda value: not value)
+    step_bindings: tuple[PipelineCasStepBindingMeta, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
 
 
 class ProviderCasSourcePin(_StrictProviderModel):
@@ -1071,6 +1100,7 @@ __all__ = [
     "CAS_WHEEL_ENVIRONMENT_PIN_KEY",
     "PROVIDER_IMPLEMENTATION_DOMAIN",
     "PipelineCasBindingMeta",
+    "PipelineCasStepBindingMeta",
     "ProviderCasSourcePin",
     "ProviderCasWheelDependencyPin",
     "ProviderCasWheelPin",

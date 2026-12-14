@@ -2202,6 +2202,15 @@ def resolved_from_pipeline_staging(
                 continue
             prev_line_spec = LineSpec.model_validate(prev_line_raw)
             red = prev_line_spec.bindings.get("reduce")
+            if red is None:
+                red = next(
+                    (
+                        binding
+                        for slot_name, binding in sorted(prev_line_spec.bindings.items())
+                        if slot_name.startswith("derive_")
+                    ),
+                    None,
+                )
             if red is not None:
                 prov_ref = red.build.target.qualified
                 prov_probe_refs.append(prov_ref)

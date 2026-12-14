@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     )
     from cruxible_client.authoring.pipeline import Pipeline
     from cruxible_client.authoring.pipeline_staging import (
+        Derive,
         Emit,
         LineGrantDelta,
         LineGrantPreview,
@@ -105,6 +106,7 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
     "CoverageSummary": ("cruxible_client.authoring.coverage_sdk", "CoverageSummary"),
     "Cruxible": ("cruxible_client.authoring.sdk", "Cruxible"),
     "CruxibleClient": ("cruxible_client.transport.http", "CruxibleClient"),
+    "Derive": ("cruxible_client.authoring.pipeline_staging", "Derive"),
     "Emit": ("cruxible_client.authoring.pipeline_staging", "Emit"),
     "Field": ("cruxible_client.authoring.schema", "Field"),
     "FileBundleAlignment": (
@@ -198,6 +200,7 @@ __all__ = [
     "CoverageSummary",
     "Cruxible",
     "CruxibleClient",
+    "Derive",
     "Emit",
     "Field",
     "FileBundleAlignment",

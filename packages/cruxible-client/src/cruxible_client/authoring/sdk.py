@@ -225,7 +225,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.coverage_sdk import CoverageReport, CoverageTarget
     from cruxible_client.authoring.files import WorkspaceCatalog
     from cruxible_client.authoring.links import GuidanceLinkOutcome
-    from cruxible_client.authoring.pipeline_staging import EmitSpec
+    from cruxible_client.authoring.pipeline_staging import DeriveSpec, EmitSpec
     from cruxible_client.authoring.source_file import Sources
     from cruxible_client.authoring.vocabulary_file import Vocabulary
     from cruxible_client.contracts.procedures.authored import ProcedureLimits
@@ -2783,6 +2783,7 @@ class Cruxible:
         | None = None,
         output: PipelineTarget | EmitSpec | None = None,
         fn: Callable[..., Any] | None = None,
+        steps: Mapping[str, DeriveSpec] | None = None,
         refusals: Sequence[str | PipelineRefusalSpec] | Mapping[str, str | Mapping[str, Any]] = (),
         description: str | None = None,
         rationale: str | None = None,
@@ -2791,14 +2792,14 @@ class Cruxible:
         hard_caps: ProcedureLimits | None = None,
         decoding_limits: Mapping[str, int] | None = None,
     ) -> Pipeline:
-        """Build a declarative pipeline anchored on typed ``Subject`` targets and inputs.
+        """Build a declarative pipeline anchored on explicit ``Emit(...)`` targets and inputs.
 
-        Deterministically synthesizes row Contracts, derived CaptureContract,
-        wrapper Contracts, pure Capability, optional refusal Contract, additive
+        Deterministically synthesizes row Contracts, derived CaptureContract(s),
+        wrapper Contracts, pure Capability(s), optional refusal Contract, additive
         ClaimType evidence admission rules, and Procedure graph at one accepted
-        coordinate. Pass ``fn=`` to validate reducer parameter names against
-        ``inputs=``, infer ``outputs=`` from its return annotation when omitted,
-        and bind it for ``pipe.test(**inputs)``.
+        coordinate. Pass ``fn=`` for a single Python reducer or ``steps={name: Derive(...)}``
+        for composable multi-step reducers, along with explicit ``output=Emit(...)`` or
+        ``outputs={...}``.
 
         Next: ``pipe.test(**inputs)``, ``pipe.plan(cx, line_name=..., expires=...)``,
         or ``with cx.tx(because=...) as tx: tx.stage(pipe, line_name=..., expires=...)``.
@@ -2811,6 +2812,7 @@ class Cruxible:
             outputs=outputs,
             output=output,
             fn=fn,
+            steps=steps,
             refusals=refusals,
             description=description,
             rationale=rationale,
