@@ -89,7 +89,7 @@ def verify_provisional_tree(
 
 # The typed projection's SQLite storage format. Any schema change moves it, so
 # an existing projection of another version rebuilds from authority once.
-PROJECTION_STORAGE_SCHEMA_VERSION: Final = 51
+PROJECTION_STORAGE_SCHEMA_VERSION: Final = 52
 
 
 class AssemblerRequest(_StrictProjectionModel):
@@ -97,7 +97,7 @@ class AssemblerRequest(_StrictProjectionModel):
 
     tag: Literal["playbill-assembler-request-v3"] = "playbill-assembler-request-v3"
     contract_version: Literal[1] = 1
-    storage_schema_version: Literal[51] = PROJECTION_STORAGE_SCHEMA_VERSION
+    storage_schema_version: Literal[52] = PROJECTION_STORAGE_SCHEMA_VERSION
     instance_id: str = Field(min_length=1, max_length=256)
     repository_path: str
     git_object_format: GitObjectFormat
@@ -170,7 +170,7 @@ class ProjectionManifest(_StrictProjectionModel):
 
     tag: Literal["playbill-projection-manifest-v3"] = "playbill-projection-manifest-v3"
     manifest_version: Literal[1] = 1
-    storage_schema_version: Literal[51] = PROJECTION_STORAGE_SCHEMA_VERSION
+    storage_schema_version: Literal[52] = PROJECTION_STORAGE_SCHEMA_VERSION
     instance_id: str
     git_object_format: GitObjectFormat
     git_oid: str

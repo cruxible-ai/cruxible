@@ -281,3 +281,233 @@ def test_collection_member_validation_errors(
             tx.remove_member(pending_w, "labels", "x")
         with pytest.raises(ValueError, match="pending uncommitted"):
             tx.remove_member(waiver, "reviewers", pending_m)
+
+
+def _install_race_hook(
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    trigger: Any,
+) -> list[bool]:
+    """Install a one-shot concurrent writer hook at one of the 4 write-verb stages."""
+    from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
+    from cruxible_core.proposals.proposals import ProposalService
+    from cruxible_core.service.authoring import documents, write_verbs
+
+    landed: list[bool] = []
+    if stage == "before_create":
+        real = write_verbs._coordinator  # noqa: SLF001
+
+        def _hook_coord(target: Any, claim_ids: Any, **kwargs: Any) -> Any:
+            if not landed:
+                landed.append(True)
+                trigger()
+            return real(target, claim_ids, **kwargs)
+
+        monkeypatch.setattr(write_verbs, "_coordinator", _hook_coord)
+    elif stage == "before_submit":
+        real_submit = AuthoringIntentCoordinator.submit
+
+        def _hook_submit(self: Any, *args: Any, **kwargs: Any) -> Any:
+            if not landed:
+                landed.append(True)
+                trigger()
+            return real_submit(self, *args, **kwargs)
+
+        monkeypatch.setattr(AuthoringIntentCoordinator, "submit", _hook_submit)
+    elif stage == "between_preflight_and_admission":
+        real_psubmit = ProposalService.submit
+
+        def _hook_psubmit(self: Any, **kwargs: Any) -> Any:
+            if not landed and str(kwargs["request"].target_ref).split("/")[-1].startswith(
+                "intent-"
+            ):
+                landed.append(True)
+                trigger()
+            return real_psubmit(self, **kwargs)
+
+        monkeypatch.setattr(ProposalService, "submit", _hook_psubmit)
+    elif stage == "after_admission":
+        real_activate = documents.service_activate_playbill_proposal
+
+        def _hook_activate(target: Any, **kwargs: Any) -> Any:
+            if not landed:
+                landed.append(True)
+                trigger()
+            return real_activate(target, **kwargs)
+
+        monkeypatch.setattr(documents, "service_activate_playbill_proposal", _hook_activate)
+    else:
+        raise ValueError(f"unknown stage: {stage}")
+    return landed
+
+
+@pytest.mark.parametrize(
+    "stage",
+    ["before_create", "before_submit", "between_preflight_and_admission", "after_admission"],
+)
+@pytest.mark.parametrize("race_kind", ["revise_target", "duplicate_role", "retire_target"])
+def test_remove_member_concurrent_target_mutation_refuses_slot_changed(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    race_kind: str,
+) -> None:
+    """Two-writer concurrency: target mutation, duplication, or retire refuses slot_changed."""
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+    with cx.tx(because="Define schema for concurrency test") as tx:
+        tx.schema(Maintainer, Advisory, Waiver)
+    with cx.tx(because="Seed waiver with labels") as tx:
+        w = tx.put(Waiver(id="adv-race", status="active"))
+        tx.add_member(w, "labels", "alpha", role="normative")
+        tx.add_member(w, "labels", "beta", role="normative")
+
+    def _concurrent_writer() -> None:
+        if race_kind == "revise_target":
+            with cx.tx(because="Writer B attaches fresh evidence to alpha") as tx_b:
+                tx_b.add_member(Ref(Waiver, "adv-race"), "labels", "alpha", role="normative")
+            assert tx_b.receipt is not None and tx_b.receipt.status == "accepted"
+        elif race_kind == "duplicate_role":
+            with cx.tx(because="Writer B adds competing observation alpha") as tx_b:
+                tx_b.add_member(Ref(Waiver, "adv-race"), "labels", "alpha", role="observation")
+            assert tx_b.receipt is not None and tx_b.receipt.status == "accepted"
+        else:
+            with cx.tx(because="Writer B retires alpha first") as tx_b:
+                tx_b.remove_member(Ref(Waiver, "adv-race"), "labels", "alpha", reason="superseded")
+            assert tx_b.receipt is not None and tx_b.receipt.status == "accepted"
+
+    landed = _install_race_hook(monkeypatch, stage, _concurrent_writer)
+    with pytest.raises(TxRefusalError) as exc:
+        with cx.tx(because="Writer A retires alpha concurrently") as tx_a:
+            tx_a.remove_member(Ref(Waiver, "adv-race"), "labels", "alpha", reason="superseded")
+    assert landed
+    assert exc.value.code == "cruxible.write.slot_changed"
+    got = cx.get(Waiver, "adv-race")
+    assert "beta" in got.labels
+    if race_kind in {"revise_target", "duplicate_role"}:
+        assert "alpha" in got.labels
+    else:
+        assert "alpha" not in got.labels
+
+
+@pytest.mark.parametrize(
+    "stage",
+    ["before_create", "before_submit", "between_preflight_and_admission", "after_admission"],
+)
+def test_add_member_concurrent_same_value_refuses_while_unrelated_sibling_coexists(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+) -> None:
+    """Two-writer concurrency: same-value add refuses while unrelated sibling coexists."""
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+    with cx.tx(because="Define schema for add_member concurrency test") as tx:
+        tx.schema(Maintainer, Advisory, Waiver)
+    with cx.tx(because="Seed waiver with labels") as tx:
+        w = tx.put(Waiver(id="adv-add-race", status="active"))
+        tx.add_member(w, "labels", "alpha", role="normative")
+
+    # 1. Concurrent writer adds the SAME value "gamma" -> Writer A (expect_absent=True) refuses.
+    def _writer_b_same() -> None:
+        with cx.tx(because="Writer B adds gamma first") as tx_b:
+            tx_b.add_member(Ref(Waiver, "adv-add-race"), "labels", "gamma", role="normative")
+        assert tx_b.receipt is not None and tx_b.receipt.status == "accepted"
+
+    landed = _install_race_hook(monkeypatch, stage, _writer_b_same)
+    with pytest.raises(TxRefusalError) as exc:
+        with cx.tx(because="Writer A adds gamma with expect_absent") as tx_a:
+            tx_a.add_member(
+                Ref(Waiver, "adv-add-race"),
+                "labels",
+                "gamma",
+                role="normative",
+                expect_absent=True,
+            )
+    assert landed
+    assert exc.value.code == "cruxible.write.slot_changed"
+    # Only one live Claim for "gamma" exists (zero duplicates).
+    gamma_claims = [
+        c for c in cx.get(Waiver, "adv-add-race").claims("labels") if c.value == "gamma"
+    ]
+    assert len(gamma_claims) == 1
+
+    # 2. Concurrent writer adds an UNRELATED sibling "delta" -> Writer A adding "epsilon" succeeds!
+    def _writer_b_unrelated() -> None:
+        with cx.tx(because="Writer B adds unrelated delta") as tx_b:
+            tx_b.add_member(Ref(Waiver, "adv-add-race"), "labels", "delta", role="normative")
+        assert tx_b.receipt is not None and tx_b.receipt.status == "accepted"
+
+    landed2 = _install_race_hook(monkeypatch, stage, _writer_b_unrelated)
+    with cx.tx(because="Writer A adds epsilon concurrently") as tx_a2:
+        tx_a2.add_member(
+            Ref(Waiver, "adv-add-race"),
+            "labels",
+            "epsilon",
+            role="normative",
+            expect_absent=True,
+        )
+    assert landed2
+    assert tx_a2.receipt is not None and tx_a2.receipt.status == "accepted"
+    assert set(cx.get(Waiver, "adv-add-race").labels) == {"alpha", "gamma", "delta", "epsilon"}
+
+
+@pytest.mark.parametrize("stage", ["before_submit", "between_preflight_and_admission"])
+def test_single_valued_value_targeted_retire_preserves_full_slot_pin(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+) -> None:
+    """Single-valued slot value-targeted retire keeps full slot pin against contenders."""
+    from cruxible_client.contracts.write import RetireChange, SetChange, SlotRef, WriteRequest
+    from cruxible_core.runtime import playbill_api
+
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+    with cx.tx(because="Define schema for single-valued slot pin test") as tx:
+        tx.schema(Maintainer, Advisory, Waiver)
+    with cx.tx(because="Seed single-valued status") as tx:
+        tx.put(Waiver(id="adv-single", status="active"))
+
+    def _contend_status() -> None:
+        res = playbill_api.playbill_write(
+            instance_id,
+            request=WriteRequest(
+                because="Writer B contends single-valued status",
+                changes=(
+                    SetChange(
+                        subject="w3a_cm.waiver/adv-single",
+                        field="status",
+                        value="revoked",
+                        contend=True,
+                    ),
+                ),
+                surface="sdk",
+            ),
+        )
+        assert res.status == "accepted", res
+
+    landed = _install_race_hook(monkeypatch, stage, _contend_status)
+    outcome = playbill_api.playbill_write(
+        instance_id,
+        request=WriteRequest(
+            because="Writer A retires status=active by value",
+            changes=(
+                RetireChange(
+                    target=SlotRef(
+                        subject="w3a_cm.waiver/adv-single",
+                        field="status",
+                        value="active",
+                    ),
+                ),
+            ),
+            surface="sdk",
+        ),
+    )
+    assert landed
+    assert outcome.status == "refused", outcome
+    assert outcome.refusal is not None
+    assert outcome.refusal.code == "cruxible.write.slot_changed"

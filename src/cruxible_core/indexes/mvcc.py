@@ -12,7 +12,7 @@ Storage compaction (D1a inside MVCC v2):
   SQLite omits unused joins and pushes equality/range filters into
   ``_str_dict(val)`` followed by indexed seeks on ``_mvcc_<table>``.
 - Unique non-indexed ``sha256:`` digests (``file_digest``, ``statement_digest``,
-  ``predecessor_digest``, ``literal_digest``, etc.) are stored as 32-byte raw
+  ``predecessor_digest``, etc.) are stored as 32-byte raw
   ``BLOB``s and decoded via ``'sha256:' || lower(hex(...))``.
 - ``artifact_digest`` stays ``TEXT`` so ``ORDER BY artifact_digest, identity
   LIMIT 1`` remains an ``O(1)`` one-row index seek with no temp B-tree sort.
@@ -185,7 +185,7 @@ _DICT_INTERNED_COLUMNS: Mapping[str, frozenset[str]] = {
 # Unique non-indexed sha256:<64hex> columns stored directly as 32-byte BLOBs.
 _BLOB_SHA256_COLUMNS: Mapping[str, frozenset[str]] = {
     "members": frozenset({"file_digest"}),
-    "claims": frozenset({"statement_digest", "predecessor_digest", "literal_digest"}),
+    "claims": frozenset({"statement_digest", "predecessor_digest"}),
     "claim_evidence": frozenset({"predecessor_digest"}),
     "attestations": frozenset({"statement_digest"}),
     "resolution_contracts": frozenset({"predecessor_digest"}),
@@ -635,6 +635,10 @@ _SYNTHETIC_STAT1: tuple[tuple[str, str, str], ...] = (
     ("_mvcc_claims", "_mvcc_claims_by_predicate", "10000 500 500 1"),
     ("_mvcc_claims", "_mvcc_claims_by_lifecycle", "10000 5000 1"),
     ("_mvcc_claims", "_mvcc_claims_by_object_subject", "2000 4 1"),
+    ("_mvcc_claims", "_mvcc_claims_by_live_slot_identity", "8000 10 5 5 1"),
+    ("_mvcc_claims", "_mvcc_claims_by_live_slot_object", "2000 4 2 1 1 1"),
+    ("_mvcc_claims", "_mvcc_claims_by_live_slot_literal_digest", "500 5 2 2 1 1 1"),
+    ("_mvcc_claims", "_mvcc_claims_by_live_slot_none", "200 2 1 1 1"),
     ("_mvcc_claims", "_mvcc_claims_by_literal_text", "8000 400 400 2 2 1"),
     ("_mvcc_claims", "_mvcc_claims_by_literal_integer", "1000 200 200 2 2 1"),
     ("_mvcc_claims", "_mvcc_claims_by_literal_boolean", "1000 200 200 100 100 1"),

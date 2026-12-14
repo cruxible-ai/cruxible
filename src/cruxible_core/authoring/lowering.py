@@ -6,7 +6,9 @@ import base64
 import heapq
 import json
 import sqlite3
-from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Literal, NoReturn, TypeAlias, TypeVar, cast
@@ -1184,6 +1186,27 @@ class AuthoringDuplicateStatement(FormatError):
     error_code = "cruxible.authoring.duplicate_statement"
 
 
+_COEXISTING_MANY_MEMBERS: ContextVar[frozenset[tuple[str, str]]] = ContextVar(
+    "_COEXISTING_MANY_MEMBERS", default=frozenset()
+)
+
+
+@contextmanager
+def coexisting_many_claims_ctx(intent_id: str, member_identities: Iterable[str]) -> Iterator[None]:
+    """Scope O(1) coexisting-siblings lowering for ``cardinality='many'`` write-verb adds."""
+
+    scoped = frozenset((intent_id, identity) for identity in member_identities)
+    if not scoped:
+        yield
+        return
+    current = _COEXISTING_MANY_MEMBERS.get()
+    token = _COEXISTING_MANY_MEMBERS.set(current | scoped)
+    try:
+        yield
+    finally:
+        _COEXISTING_MANY_MEMBERS.reset(token)
+
+
 class _ClaimPredicateIndex:
     """Compatibility cursor over live contenders in one exact staged tree.
 
@@ -2013,6 +2036,7 @@ def _lower_inherited_backing_claim(
         if idempotent
         else claim_artifact_digest(final).tagged
     )
+    existing_by_id = {claim.identity.name: claim for claim in existing}
     first_citation = predecessor.backing.citations[0] if predecessor.backing.citations else None
     resolved_authoring: dict[str, object] = {
         "artifact_digest": resolved_artifact_digest,
@@ -2021,7 +2045,7 @@ def _lower_inherited_backing_claim(
             {
                 **item.model_dump(mode="json"),
                 "statement_digest": claim_statement_digest(
-                    next(c.statement for c in existing if c.identity.name == item.claim_id)
+                    existing_by_id[item.claim_id].statement
                 ).tagged,
             }
             for item in payload.existing_claim_dispositions
@@ -2056,6 +2080,7 @@ def _lower_claim(
     subject_creation_key: bool = False,
     key_paths: Mapping[tuple[str, str], str] | None = None,
     staged_claim_attachments: dict[str, list[tuple[str, Any]]] | None = None,
+    coexisting_many: bool = False,
 ) -> LoweredAuthoring:
     """Lower one authored Claim against the tree it is being written onto.
 
@@ -2251,63 +2276,115 @@ def _lower_claim(
     # Demanded: the claims contending for this exact slot. Accepted-if-offered:
     # every live claim on the same (subject, predicate), so an author may still
     # take a position on a sibling in another qualifier's slot voluntarily.
-    if claim_index is None:
-        claim_index = _ClaimPredicateIndex(candidate_base_tree)
-    existing = claim_index.claims_for(statement)
-    slot_claims = tuple(
-        claim for claim in existing if claim.statement.qualifier == statement.qualifier
-    )
-    expected = {item.identity.name for item in slot_claims}
-    dispositionable = {item.identity.name for item in existing}
-    supplied = {item.claim_id for item in payload.existing_claim_dispositions}
-    inferred = {payload.revises} if payload.revises in expected else set()
-    required_ids = expected - inferred
-    if not required_ids.issubset(supplied) or not supplied.issubset(dispositionable):
-        required = tuple(sorted(slot_claims, key=lambda item: item.identity.name.encode("ascii")))
-        subject_shown = _subject_shown(statement.subject)
-        missing_ids = sorted(
-            (required_ids - supplied), key=lambda identity: identity.encode("ascii")
-        )
-        unexpected_ids = sorted(
-            supplied - dispositionable, key=lambda identity: identity.encode("ascii")
-        )
-        slot_shown = f"{subject_shown} {statement.predicate}" + (
-            "" if statement.qualifier is None else f" (qualifier {statement.qualifier!r})"
-        )
-        named = "; ".join(
-            part
-            for part in (
-                f"not dispositioned: {_few(missing_ids)}" if missing_ids else "",
-                f"not in this slot: {_few(unexpected_ids)}" if unexpected_ids else "",
+    if coexisting_many and claim_type.cardinality == "many":
+        # Write-verb targeted ``AddChange`` on a ``many`` slot: untouched
+        # siblings remain coexisting, so only explicitly supplied dispositions
+        # (such as earlier members added in the same transaction) are loaded by
+        # path in O(len(supplied)) without scanning the slot's existing Claims.
+        supplied_claims: list[ClaimArtifact] = []
+        unexpected_many: list[str] = []
+        for item in payload.existing_claim_dispositions:
+            disp_path = claim_path(item.claim_id)
+            raw_disp = candidate_base_tree.get(disp_path)
+            if raw_disp is None:
+                unexpected_many.append(item.claim_id)
+                continue
+            parsed_disp = parse_claim(raw_disp, path=disp_path)
+            if (
+                parsed_disp.lifecycle.state != "live"
+                or parsed_disp.statement.subject != statement.subject
+                or parsed_disp.statement.predicate != statement.predicate
+            ):
+                unexpected_many.append(item.claim_id)
+                continue
+            supplied_claims.append(parsed_disp)
+        if unexpected_many:
+            unexpected_sorted = sorted(
+                set(unexpected_many), key=lambda identity: identity.encode("ascii")
             )
-            if part
+            subject_shown = _subject_shown(statement.subject)
+            slot_shown = f"{subject_shown} {statement.predicate}" + (
+                "" if statement.qualifier is None else f" (qualifier {statement.qualifier!r})"
+            )
+            _refuse(
+                "cruxible.authoring.existing_claim_dispositions_incomplete",
+                "existing_claim_dispositions",
+                f"Every live Claim in the slot {slot_shown} must receive an explicit "
+                f"disposition (not in this slot: {_few(unexpected_sorted)}).",
+                repair_kind="replace_dispositions",
+                repair_description="Disposition exactly the listed existing Claim IDs.",
+                replacement={
+                    "subject": subject_shown,
+                    "predicate": statement.predicate,
+                    "qualifier": statement.qualifier,
+                    "required_claims": [],
+                    "missing_claims": [],
+                    "unexpected_claim_ids": unexpected_sorted,
+                },
+            )
+        existing = tuple(supplied_claims)
+    else:
+        if claim_index is None:
+            claim_index = _ClaimPredicateIndex(candidate_base_tree)
+        existing = claim_index.claims_for(statement)
+        slot_claims = tuple(
+            claim for claim in existing if claim.statement.qualifier == statement.qualifier
         )
-        _refuse(
-            "cruxible.authoring.existing_claim_dispositions_incomplete",
-            "existing_claim_dispositions",
-            f"Every live Claim in the slot {slot_shown} must receive an explicit "
-            f"disposition ({named}).",
-            repair_kind="replace_dispositions",
-            repair_description="Disposition exactly the listed existing Claim IDs.",
-            replacement={
-                "subject": subject_shown,
-                "predicate": statement.predicate,
-                "qualifier": statement.qualifier,
-                "required_claims": [
-                    {"claim_id": claim.identity.name, "status": claim.lifecycle.state}
-                    for claim in required
-                ],
-                "missing_claims": [
-                    {"claim_id": claim.identity.name, "status": claim.lifecycle.state}
-                    for claim in required
-                    if claim.identity.name in required_ids and claim.identity.name not in supplied
-                ],
-                "unexpected_claim_ids": sorted(
-                    supplied - dispositionable,
-                    key=lambda identity: identity.encode("ascii"),
-                ),
-            },
-        )
+        expected = {item.identity.name for item in slot_claims}
+        dispositionable = {item.identity.name for item in existing}
+        supplied = {item.claim_id for item in payload.existing_claim_dispositions}
+        inferred = {payload.revises} if payload.revises in expected else set()
+        required_ids = expected - inferred
+        if not required_ids.issubset(supplied) or not supplied.issubset(dispositionable):
+            required = tuple(
+                sorted(slot_claims, key=lambda item: item.identity.name.encode("ascii"))
+            )
+            subject_shown = _subject_shown(statement.subject)
+            missing_ids = sorted(
+                (required_ids - supplied), key=lambda identity: identity.encode("ascii")
+            )
+            unexpected_ids = sorted(
+                supplied - dispositionable, key=lambda identity: identity.encode("ascii")
+            )
+            slot_shown = f"{subject_shown} {statement.predicate}" + (
+                "" if statement.qualifier is None else f" (qualifier {statement.qualifier!r})"
+            )
+            named = "; ".join(
+                part
+                for part in (
+                    f"not dispositioned: {_few(missing_ids)}" if missing_ids else "",
+                    f"not in this slot: {_few(unexpected_ids)}" if unexpected_ids else "",
+                )
+                if part
+            )
+            _refuse(
+                "cruxible.authoring.existing_claim_dispositions_incomplete",
+                "existing_claim_dispositions",
+                f"Every live Claim in the slot {slot_shown} must receive an explicit "
+                f"disposition ({named}).",
+                repair_kind="replace_dispositions",
+                repair_description="Disposition exactly the listed existing Claim IDs.",
+                replacement={
+                    "subject": subject_shown,
+                    "predicate": statement.predicate,
+                    "qualifier": statement.qualifier,
+                    "required_claims": [
+                        {"claim_id": claim.identity.name, "status": claim.lifecycle.state}
+                        for claim in required
+                    ],
+                    "missing_claims": [
+                        {"claim_id": claim.identity.name, "status": claim.lifecycle.state}
+                        for claim in required
+                        if claim.identity.name in required_ids
+                        and claim.identity.name not in supplied
+                    ],
+                    "unexpected_claim_ids": sorted(
+                        supplied - dispositionable,
+                        key=lambda identity: identity.encode("ascii"),
+                    ),
+                },
+            )
+    existing_by_id = {claim.identity.name: claim for claim in existing}
 
     path = claim_path(claim_id)
     predecessor: ClaimArtifact | None = None
@@ -3111,11 +3188,7 @@ def _lower_claim(
             {
                 **item.model_dump(mode="json"),
                 "statement_digest": claim_statement_digest(
-                    next(
-                        existing_claim.statement
-                        for existing_claim in existing
-                        if existing_claim.identity.name == item.claim_id
-                    )
+                    existing_by_id[item.claim_id].statement
                 ).tagged,
             }
             for item in payload.existing_claim_dispositions
@@ -4054,11 +4127,7 @@ def _lower_claim(
                 {
                     **item.model_dump(mode="json"),
                     "statement_digest": claim_statement_digest(
-                        next(
-                            claim.statement
-                            for claim in existing
-                            if claim.identity.name == item.claim_id
-                        )
+                        existing_by_id[item.claim_id].statement
                     ).tagged,
                 }
                 for item in payload.existing_claim_dispositions
@@ -8191,7 +8260,8 @@ def _stage_change_set_member(
             captures=captures,
         )
     if isinstance(member, ClaimAuthoringPayload):
-        claim_id = claim_identities[authoring_member_identity(member)]
+        member_id = authoring_member_identity(member)
+        claim_id = claim_identities[member_id]
         lowered = _lower_claim(
             instance,
             intent=intent,
@@ -8205,6 +8275,7 @@ def _stage_change_set_member(
             captures=captures,
             key_paths=key_paths or {},
             staged_claim_attachments=staged_claim_attachments,
+            coexisting_many=(intent.intent_id, member_id) in _COEXISTING_MANY_MEMBERS.get(),
         )
         member_resolved = dict(lowered.resolved_authoring)
         member_resolved["claim_id"] = claim_id

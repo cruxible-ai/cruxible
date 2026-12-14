@@ -658,6 +658,14 @@ def schema_sql() -> str:
             # kind's Subjects and a scoped read must seek, not scan.
             "CREATE INDEX claims_by_predicate ON claims(predicate,lifecycle,path)",
             "CREATE INDEX claims_by_object_subject ON claims(object_path,identity) WHERE object_kind='subject'",
+            # Live-slot composite indexes for O(1) targeted member lookup,
+            # bounded refusal sampling (ordered by identity without temp B-tree),
+            # and none-claim conflict checks without scanning unrelated members
+            # or cross-subject incoming edges.
+            "CREATE INDEX claims_by_live_slot_identity ON claims(subject_path,predicate,qualifier,identity) WHERE lifecycle='live'",
+            "CREATE INDEX claims_by_live_slot_object ON claims(subject_path,predicate,object_path,qualifier,identity) WHERE lifecycle='live' AND object_kind='subject'",
+            "CREATE INDEX claims_by_live_slot_literal_digest ON claims(subject_path,predicate,literal_type,literal_digest,qualifier,identity) WHERE lifecycle='live' AND literal_digest IS NOT NULL",
+            "CREATE INDEX claims_by_live_slot_none ON claims(subject_path,predicate,qualifier,identity) WHERE lifecycle='live' AND object_kind='none'",
             # The builds of one provider name: newest-build resolution and the
             # build verbs read one name's rows, never every Provider.
             "CREATE INDEX providers_by_name ON providers(provider_name,identity)",
