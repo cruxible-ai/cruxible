@@ -93,7 +93,9 @@ if TYPE_CHECKING:
     from cruxible_client.authoring.sdk import Cruxible
     from cruxible_client.contracts._root import ProposalReview
     from cruxible_client.contracts.artifacts import ArtifactPin
+    from cruxible_client.contracts.authoring.inputs import LineInput, ProviderCodeInput
     from cruxible_client.contracts.canonical_forms import CanonicalTransform
+    from cruxible_client.contracts.procedures.authored import ProcedureSpec
     from cruxible_client.contracts.write import PipelinePreviewPins, WriteDefinitionInput
 
 ResolvedAuthoringAction = Literal["created", "revised", "unchanged", "retired"]
@@ -120,6 +122,17 @@ PolicyDeltaCategory = Literal[
 ]
 
 
+def _plain_value(value: Any) -> Any:
+    """Recursively convert read-only mappings into plain JSON-serializable structures."""
+    if isinstance(value, Mapping):
+        return {k: _plain_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_plain_value(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_plain_value(v) for v in value)
+    return value
+
+
 @dataclass(frozen=True)
 class PolicyAuthorityDelta:
     """One policy or authority change between a predecessor and candidate definition."""
@@ -136,8 +149,8 @@ class PolicyAuthorityDelta:
             "target": self.target,
             "field": self.field,
             "category": self.category,
-            "before": self.before,
-            "after": self.after,
+            "before": _plain_value(self.before),
+            "after": _plain_value(self.after),
             "summary": self.summary,
         }
 
@@ -710,10 +723,13 @@ def _summarize_mandate_scope(
         raise ValueError("Expected explicit pipeline scope entries")
     rows: list[dict[str, Any]] = []
     for item in mandate.scope:
+        claim_type = (
+            item.claim_type.removeprefix("ClaimType:")
+            if isinstance(item.claim_type, str)
+            else item.claim_type.target.name
+        )
         entry: dict[str, Any] = {
-            "claim_type": (
-                item.claim_type if isinstance(item.claim_type, str) else item.claim_type.target.name
-            ),
+            "claim_type": claim_type,
             "changes": item.changes.model_dump(mode="json"),
         }
         if item.binding_subject_role != "subject":
@@ -721,6 +737,7 @@ def _summarize_mandate_scope(
         if item.value is not None:
             entry["value"] = item.value.model_dump(mode="json")
         rows.append(entry)
+    rows.sort(key=lambda entry: entry["claim_type"].encode("utf-8"))
     return tuple(rows)
 
 
@@ -729,6 +746,8 @@ def _policy_changes(
 ) -> tuple[PolicyAuthorityDelta, ...]:
     changes = []
     for name, category, old, new in fields:
+        old = _plain_value(old)
+        new = _plain_value(new)
         if old == new:
             continue
         if isinstance(old, datetime) and isinstance(new, datetime):
@@ -854,7 +873,7 @@ def _line_deltas(
         ("max_authority", "authority", before.max_authority, authority),
         ("procedure", "procedure", before.procedure.artifact_digest, procedure),
         ("bindings", "bindings", PreviewLinePins.binding_refs(before), dict(bindings)),
-        ("parameters", "bindings", before.parameters, parameters),
+        ("parameters", "bindings", _plain_value(before.parameters), _plain_value(parameters)),
     )
 
 
@@ -886,14 +905,16 @@ def _mandate_deltas(
     target = before.identity.qualified
     if retired:
         return _policy_changes(target, ("grants", "authority", before.grants, "none"))
+    after_ns = tuple(sorted(set(after.namespace or ()), key=str.encode))
+    after_subject_creation = tuple(sorted(set(after.subject_creation or ()), key=str.encode))
     return _policy_changes(
         target,
         ("grants", "authority", before.grants, after.grants or "propose"),
         ("expires_at", "expiry", before.expires_at, expires_at),
         ("valid_from", "expiry", before.valid_from, valid_from),
         ("scope", "scope", _summarize_mandate_scope(before), scope),
-        ("namespace", "scope", before.namespace, after.namespace),
-        ("subject_creation", "subject_creation", before.subject_creation, after.subject_creation),
+        ("namespace", "scope", before.namespace, after_ns),
+        ("subject_creation", "subject_creation", before.subject_creation, after_subject_creation),
         ("suspended", "authority", before.suspended, after.suspended),
     )
 
@@ -1160,7 +1181,7 @@ class ResolvedLine:
             "action": self.action,
             "max_authority": self.max_authority,
             "bindings": dict(self.bindings),
-            "parameters": dict(self.parameters),
+            "parameters": _plain_value(self.parameters),
             "digest": self.digest,
             "coordinate": (
                 None if self.coordinate is None else self.coordinate.model_dump(mode="json")
@@ -1251,7 +1272,7 @@ class ResolvedProcedureMandate:
             "action": self.action,
             "grants": self.grants,
             "namespace": list(self.namespace),
-            "scope": list(self.scope),
+            "scope": _plain_value(list(self.scope)),
             "subject_creation": list(self.subject_creation),
             "valid_from": None if self.valid_from is None else self.valid_from.isoformat(),
             "expires": self.expires,
@@ -1484,39 +1505,154 @@ class ResolvedAuthoringMap(Mapping[str, Any]):
 
     def _with_preview_pins(self, preview: PipelinePreviewPins) -> ResolvedAuthoringMap:
         """Replace symbolic references without presenting a preview as accepted."""
+        updated_lines: dict[str, ResolvedLine] = {}
+        changed_slot_builds: dict[str, list[str]] = {}
+        all_preview_builds: dict[str, list[str]] = {}
+
+        def _record_build(target: dict[str, list[str]], ref_str: str) -> None:
+            prov_part = ref_str.partition("#")[0].removeprefix("Provider:")
+            prov_name, sep, build_key = prov_part.partition("/")
+            if sep and build_key:
+                bucket = target.setdefault(prov_name, [])
+                if build_key not in bucket:
+                    bucket.append(build_key)
+
+        for item in self._items:
+            if not isinstance(item, ResolvedLine):
+                continue
+            pins = preview.lines.get(item.name)
+            if pins is None:
+                if item.predecessor is not None:
+                    prior_bindings = PreviewLinePins.binding_refs(item.predecessor)
+                    deltas = _line_deltas(
+                        item.predecessor,
+                        authority=item.max_authority,
+                        procedure=item.predecessor.procedure.artifact_digest,
+                        bindings=prior_bindings,
+                        parameters=item.parameters,
+                    )
+                    updated_lines[item.name] = replace(
+                        item,
+                        action="unchanged" if not deltas else item.action,
+                        bindings=prior_bindings,
+                        policy_deltas=deltas,
+                    )
+                else:
+                    updated_lines[item.name] = item
+                continue
+            prior_bindings = (
+                PreviewLinePins.binding_refs(item.predecessor)
+                if item.predecessor is not None
+                else {}
+            )
+            for slot, ref_str in pins.bindings.items():
+                _record_build(all_preview_builds, ref_str)
+                if item.predecessor is None or prior_bindings.get(slot) != ref_str:
+                    _record_build(changed_slot_builds, ref_str)
+            deltas = _line_deltas(
+                item.predecessor,
+                authority=item.max_authority,
+                procedure=pins.procedure_digest,
+                bindings=pins.bindings,
+                parameters=item.parameters,
+            )
+            updated_lines[item.name] = replace(
+                item,
+                action="revised" if item.predecessor is not None else item.action,
+                bindings=pins.bindings,
+                policy_deltas=deltas,
+            )
+
         items: list[ResolvedAuthoringDefinition] = []
         for item in self._items:
             if isinstance(item, ResolvedLine):
-                pins = preview.lines.get(item.name)
-                if pins is None and item.predecessor is not None:
-                    pins = PreviewLinePins(
-                        procedure_digest=item.predecessor.procedure.artifact_digest,
-                        bindings=PreviewLinePins.binding_refs(item.predecessor),
-                    )
-                if pins is not None:
-                    item = replace(
-                        item,
-                        bindings=pins.bindings,
-                        policy_deltas=_line_deltas(
-                            item.predecessor,
-                            authority=item.max_authority,
-                            procedure=pins.procedure_digest,
-                            bindings=pins.bindings,
-                            parameters=item.parameters,
-                        ),
-                    )
+                items.append(updated_lines[item.name])
             elif isinstance(item, ResolvedProcedure) and item.activation_policy is not None:
-                item = replace(
-                    item,
-                    policy_deltas=_procedure_deltas(
+                compiled_digest = preview.definition_digests.get(item.name)
+                if compiled_digest is None and item.predecessor is not None:
+                    deltas = _procedure_deltas(
                         item.predecessor,
                         activation=item.activation_policy,
                         targets=item.targets,
                         predicates=item.predicates,
-                        definition_digest=preview.definition_digests.get(item.name),
-                    ),
+                        definition_digest=None,
+                    )
+                    items.append(
+                        replace(
+                            item,
+                            action="unchanged" if not deltas else "revised",
+                            policy_deltas=deltas,
+                        )
+                    )
+                else:
+                    deltas = _procedure_deltas(
+                        item.predecessor,
+                        activation=item.activation_policy,
+                        targets=item.targets,
+                        predicates=item.predicates,
+                        definition_digest=compiled_digest,
+                    )
+                    items.append(
+                        replace(
+                            item,
+                            action="revised" if item.predecessor is not None else item.action,
+                            policy_deltas=deltas,
+                        )
+                    )
+            elif isinstance(item, ResolvedProvider):
+                cand_keys = (
+                    changed_slot_builds.get(item.provider_name)
+                    or all_preview_builds.get(item.provider_name)
+                    or []
                 )
-            items.append(item)
+                if cand_keys:
+                    bk = cand_keys[0]
+                    is_same = (
+                        item.predecessor is not None
+                        and item.predecessor.build_key == bk
+                        and not item.policy_deltas
+                    )
+                    items.append(
+                        replace(
+                            item,
+                            build_key=bk,
+                            action=(
+                                "unchanged"
+                                if is_same
+                                else ("revised" if item.predecessor is not None else item.action)
+                            ),
+                        )
+                    )
+                elif item.predecessor is not None and not item.policy_deltas:
+                    items.append(
+                        replace(
+                            item,
+                            build_key=item.predecessor.build_key,
+                            action="unchanged",
+                        )
+                    )
+                else:
+                    items.append(item)
+            elif (
+                isinstance(item, ResolvedProcedureMandate)
+                and item.action != "retired"
+                and item.predecessor is not None
+            ):
+                line_item = updated_lines.get(item.line_name)
+                line_unchanged = line_item is not None and line_item.action == "unchanged"
+                mandate_unchanged = (
+                    not item.policy_deltas
+                    and item.predecessor.line.target.name == item.line_name
+                    and line_unchanged
+                )
+                items.append(
+                    replace(
+                        item,
+                        action="unchanged" if mandate_unchanged else "revised",
+                    )
+                )
+            else:
+                items.append(item)
         return ResolvedAuthoringMap(tuple(items), base_coordinate=self._base_coordinate)
 
     def merge(self, other: ResolvedAuthoringMap) -> ResolvedAuthoringMap:
@@ -1970,15 +2106,172 @@ def _fetch_proof_envelopes(
     return envelopes
 
 
-def _bound_provider_refs(lines: Iterable[LineSpec], names: set[str]) -> dict[str, str]:
-    refs: dict[str, str] = {}
+def _bound_provider_refs(
+    lines: Iterable[LineSpec],
+    names: set[str],
+) -> dict[str, tuple[str, ...]]:
+    refs: dict[str, list[str]] = {}
     for line in lines:
         for binding in line.bindings.values():
             target = binding.build.target
             name = target.name.partition("/")[0]
             if name in names:
-                refs[name] = target.qualified
-    return refs
+                bucket = refs.setdefault(name, [])
+                if target.qualified not in bucket:
+                    bucket.append(target.qualified)
+    return {name: tuple(vals) for name, vals in refs.items()}
+
+
+def _prior_provider_refs(
+    line_inps: Sequence[LineInput],
+    prev_lines: Mapping[str, LineSpec],
+    staged_names: set[str],
+    explicit_line_name: str | None,
+) -> dict[str, str]:
+    """Select the prior bound build ref per staged provider, preferring targeted Lines."""
+    if not staged_names or not prev_lines:
+        return {}
+    all_refs = _bound_provider_refs(prev_lines.values(), staged_names)
+    prior: dict[str, str] = {}
+    for prov_name in staged_names:
+        targeted_prev = [
+            prev_lines[line_inp.name]
+            for line_inp in line_inps
+            if line_inp.name in prev_lines
+            and (
+                (explicit_line_name is not None and line_inp.name == explicit_line_name)
+                or any(
+                    str(val).removeprefix("Provider:").partition("#")[0] == prov_name
+                    for val in (line_inp.bindings or {}).values()
+                )
+            )
+        ]
+        targeted_refs = _bound_provider_refs(targeted_prev, {prov_name}).get(prov_name, ())
+        candidates = targeted_refs or all_refs.get(prov_name, ())
+        if candidates:
+            prior[prov_name] = candidates[0]
+    return prior
+
+
+def _provider_matches_prior(
+    prov_inp: ProviderCodeInput,
+    prior_prov: NamedProviderBuild | None,
+    prov_deltas: tuple[PolicyAuthorityDelta, ...],
+) -> bool:
+    """Return True when staged provider code matches ``prior_prov`` without rebuilding."""
+    if prior_prov is None or prov_deltas:
+        return False
+    dist = prior_prov.runtime_artifact.distribution
+    if prov_inp.artifact_kind == "cas_python":
+        return (
+            isinstance(dist, ProviderCasSourcePin)
+            and dist.sha256 == prov_inp.source_digest
+            and dist.filename == prov_inp.filename
+            and dist.version == prov_inp.version
+            and dist.binding == prov_inp.pipeline_binding
+        )
+    if prov_inp.artifact_kind == "cas_wheel":
+        return (
+            isinstance(dist, ProviderCasWheelPin)
+            and dist.sha256 == prov_inp.source_digest
+            and dist.filename == prov_inp.filename
+            and dist.version == prov_inp.version
+            and dist.lock_sha256 == prov_inp.lock_digest
+            and dist.dependency_wheels == prov_inp.dependency_wheels
+            and dist.offline == prov_inp.offline
+            and dist.extras == prov_inp.extras
+            and dist.source_sha256 == prov_inp.source_sha256
+        )
+    return False
+
+
+def _normalize_procedure_definition_for_compare(
+    definition_dict: Mapping[str, Any],
+    *,
+    generated_roles: frozenset[str],
+) -> dict[str, Any]:
+    from cruxible_client.contracts.procedures.models import ProcedureDefinition
+
+    data = ProcedureDefinition.model_validate(definition_dict).model_dump(mode="json")
+    for slot in (data.get("slots") or {}).values():
+        if isinstance(slot, dict) and isinstance(slot.get("capability"), dict):
+            slot["capability"].pop("digest", None)
+    for node in data.get("nodes") or ():
+        if isinstance(node, dict) and node.get("kind") == "post_inbox":
+            contract = node.get("contract")
+            if isinstance(contract, dict):
+                contract.pop("digest", None)
+    role_fields = {
+        "input": "contract_in",
+        "output": "contract_out",
+        "params": "parameter_contract",
+    }
+    for role in generated_roles:
+        field_name = role_fields.get(role)
+        if field_name and isinstance(data.get(field_name), dict):
+            target = data[field_name].get("target")
+            if isinstance(target, dict) and isinstance(target.get("name"), str):
+                target["name"] = target["name"].partition("/v")[0]
+    return data
+
+
+def _procedure_definition_matches_prior(
+    spec: ProcedureSpec,
+    prev_proc: ProcedureArtifact,
+) -> bool:
+    """Compare non-pin compiled structure of ``spec`` against ``prev_proc`` locally."""
+    from cruxible_client.contracts.procedures.authored import lower_procedure_spec
+    from cruxible_client.contracts.procedures.decompile import decompile_procedure
+
+    try:
+        lowered_cur = lower_procedure_spec(spec)
+        gen_roles = frozenset(lowered_cur.generated)
+        lowered_prev = lower_procedure_spec(decompile_procedure(prev_proc))
+        norm_cur = _normalize_procedure_definition_for_compare(
+            lowered_cur.definition,
+            generated_roles=gen_roles,
+        )
+        norm_prev = _normalize_procedure_definition_for_compare(
+            lowered_prev.definition,
+            generated_roles=gen_roles,
+        )
+    except (ValueError, KeyError):
+        return False
+    return norm_cur == norm_prev
+
+
+def _select_hydrated_provider_build(
+    item: ResolvedProvider,
+    candidate_refs: Sequence[str],
+    envelopes: Mapping[str, Mapping[str, Any]],
+    *,
+    changed_slot_refs: set[str],
+) -> NamedProviderBuild | None:
+    """Select the accepted provider build matching ``item`` across multi-Line refs."""
+    candidates: list[tuple[str, NamedProviderBuild]] = []
+    for pref in candidate_refs:
+        env = envelopes.get(pref)
+        if env is not None:
+            candidates.append((pref, NamedProviderBuild.model_validate(env)))
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0][1]
+
+    def _matches_digests(build: NamedProviderBuild) -> bool:
+        _, _, _, _, b_wheel, b_source = _provider_metadata_from_build(build)
+        return b_wheel == item.wheel_digest and b_source == item.source_digest
+
+    for pref, build in candidates:
+        if pref in changed_slot_refs and _matches_digests(build):
+            return build
+    for _pref, build in candidates:
+        if _matches_digests(build):
+            return build
+    for pref, build in candidates:
+        if pref in changed_slot_refs:
+            return build
+    return candidates[0][1]
 
 
 def resolved_from_pipeline_staging(
@@ -2031,7 +2324,6 @@ def resolved_from_pipeline_staging(
     prev_proc = (
         ProcedureArtifact.model_validate(prev_proc_raw) if prev_proc_raw is not None else None
     )
-    proc_action: ResolvedAuthoringAction = "revised" if prev_proc is not None else "created"
     input_names = tuple(inp.name for inp in pipe.inputs)
     target_kinds = tuple(sorted({target.subject_kind for _, target in pipe.outputs}))
     target_preds = tuple(sorted({f.predicate for _, target in pipe.outputs for f in target.fields}))
@@ -2049,8 +2341,21 @@ def resolved_from_pipeline_staging(
     if spec is None:
         raise PipelineError(f"Missing synthesized Procedure for {pipe.name!r}")
     activation = spec.activation
+    proc_def_matches = prev_proc is not None and _procedure_definition_matches_prior(
+        spec, prev_proc
+    )
     proc_deltas = _procedure_deltas(
-        prev_proc, activation=activation, targets=target_kinds, predicates=target_preds
+        prev_proc,
+        activation=activation,
+        targets=target_kinds,
+        predicates=target_preds,
+        definition_digest=(
+            None if prev_proc is None or proc_def_matches else f"Procedure:{pipe.name}"
+        ),
+    )
+    proc_unchanged = prev_proc is not None and proc_def_matches and not proc_deltas
+    proc_action: ResolvedAuthoringAction = (
+        "unchanged" if proc_unchanged else ("revised" if prev_proc is not None else "created")
     )
     raw_desc_origin: ValueOrigin = getattr(pipe, "_description_origin", "defaulted")
     eff_desc_origin: ValueOrigin = (
@@ -2065,7 +2370,11 @@ def resolved_from_pipeline_staging(
     raw_outputs_origin: ValueOrigin = getattr(pipe, "_outputs_origin", "explicit")
     proc_attr: dict[str, ValueOrigin] = {
         "name": "inherited" if prev_proc is not None else "explicit",
-        "activation_policy": "inherited" if prev_proc is not None else "defaulted",
+        "activation_policy": (
+            "inherited"
+            if (prev_proc is not None and prev_proc.activation_policy == activation)
+            else ("explicit" if prev_proc is not None else "defaulted")
+        ),
         "inputs": "explicit",
         "targets": (
             "inherited"
@@ -2105,10 +2414,11 @@ def resolved_from_pipeline_staging(
         if f"Line:{line.name}" in existing_envelopes
     }
     # Slot names are user-defined for composed pipelines. Resolve each affected
-    # provider once by its pinned identity, irrespective of the slot order.
+    # provider once by its pinned identity, preferring targeted Lines when multi-Line.
     staged_names = {item.provider_name for item in prov_inps}
-    prior_refs = _bound_provider_refs(prev_lines.values(), staged_names)
+    prior_refs = _prior_provider_refs(line_inps, prev_lines, staged_names, explicit_line_name)
     prov_envs = _fetch_proof_envelopes(cx, list(prior_refs.values()), at=eff_base)
+    unchanged_providers: dict[str, NamedProviderBuild] = {}
     for prov_inp in prov_inps:
         ref = prior_refs.get(prov_inp.provider_name)
         prior_prov = (
@@ -2117,7 +2427,6 @@ def resolved_from_pipeline_staging(
             else None
         )
         is_prov_rev = prior_prov is not None
-        prov_action: ResolvedAuthoringAction = "revised" if is_prov_rev else "created"
         inferred_code = bool(resolved_code is not None and resolved_code.inferred_from_fn)
         is_wheel = prov_inp.artifact_kind == "cas_wheel"
         eff_wheel_digest = prov_inp.source_digest if is_wheel else None
@@ -2147,10 +2456,18 @@ def resolved_from_pipeline_staging(
             source=eff_source_digest,
             wheel=eff_wheel_digest,
         )
+        prov_unchanged = _provider_matches_prior(prov_inp, prior_prov, prov_deltas)
+        if prov_unchanged and prior_prov is not None:
+            unchanged_providers[prov_inp.provider_name] = prior_prov
+        prov_action: ResolvedAuthoringAction = (
+            "unchanged" if prov_unchanged else ("revised" if is_prov_rev else "created")
+        )
         entries.append(
             ResolvedProvider(
                 provider_name=prov_inp.provider_name,
-                build_key=None,
+                build_key=(
+                    prior_prov.build_key if (prov_unchanged and prior_prov is not None) else None
+                ),
                 action=prov_action,
                 attribution=prov_attr,
                 artifact=None,
@@ -2173,38 +2490,78 @@ def resolved_from_pipeline_staging(
         )
 
     # 3. ResolvedLine
+    line_actions_by_name: dict[str, ResolvedAuthoringAction] = {}
     for line_inp in line_inps:
         prev_line = prev_lines.get(line_inp.name)
         is_line_rev = prev_line is not None
-        line_action: ResolvedAuthoringAction = "revised" if is_line_rev else "created"
+        is_target_line = explicit_line_name is None or line_inp.name == explicit_line_name
         eff_max_auth: Literal["observe", "propose", "settle"] = line_inp.max_authority or "propose"
         line_bindings = {str(k): str(v) for k, v in (line_inp.bindings or {}).items()}
-        line_params = dict(line_inp.parameters or {})
+        if prev_line is not None and unchanged_providers:
+            prior_binding_refs = PreviewLinePins.binding_refs(prev_line)
+            for slot, ref_str in list(line_bindings.items()):
+                prov_part, sep, op_part = ref_str.partition("#")
+                if not sep or "/" in prov_part:
+                    continue
+                clean_prov = prov_part.removeprefix("Provider:")
+                matched_prior = unchanged_providers.get(clean_prov)
+                if matched_prior is None:
+                    continue
+                expected_pinned = f"{matched_prior.identity.name}#{op_part}"
+                if prior_binding_refs.get(slot) == expected_pinned:
+                    line_bindings[slot] = expected_pinned
+        line_params = _plain_value(dict(line_inp.parameters or {}))
+        bindings_unchanged = (
+            prev_line is not None and PreviewLinePins.binding_refs(prev_line) == line_bindings
+        )
         line_attr: dict[str, ValueOrigin] = {
             "name": (
                 "inherited"
                 if is_line_rev
                 else ("explicit" if explicit_line_name is not None else "inferred")
             ),
-            "procedure_name": "inherited" if is_line_rev else "explicit",
+            "procedure_name": (
+                "inherited"
+                if (
+                    prev_line is not None
+                    and prev_line.procedure.target.name == (line_inp.procedure_name or pipe.name)
+                )
+                else "explicit"
+            ),
             "max_authority": (
                 "explicit"
-                if explicit_mandate is not None
-                else ("inherited" if is_line_rev else "defaulted")
+                if (is_target_line and explicit_mandate is not None)
+                else (
+                    "inherited"
+                    if (prev_line is not None and prev_line.max_authority == eff_max_auth)
+                    else "defaulted"
+                )
             ),
             "bindings": (
-                "explicit"
-                if (explicit_bindings or explicit_provider is not None)
+                "inherited"
+                if (not is_target_line and bindings_unchanged)
                 else (
-                    "inferred"
-                    if resolved_code is not None
-                    else ("inherited" if is_line_rev else "inferred")
+                    "explicit"
+                    if (is_target_line and (explicit_bindings or explicit_provider is not None))
+                    else (
+                        "inherited"
+                        if bindings_unchanged
+                        else (
+                            "inferred"
+                            if (is_target_line and resolved_code is not None)
+                            else ("inherited" if is_line_rev else "inferred")
+                        )
+                    )
                 )
             ),
             "parameters": (
                 "explicit"
-                if explicit_parameters is not None
-                else ("inherited" if is_line_rev else "defaulted")
+                if (is_target_line and explicit_parameters is not None)
+                else (
+                    "inherited"
+                    if (prev_line is not None and _plain_value(prev_line.parameters) == line_params)
+                    else "defaulted"
+                )
             ),
         }
         # A local plan knows the procedure identity but has no compiler pins.
@@ -2213,9 +2570,7 @@ def resolved_from_pipeline_staging(
         if (
             prev_line is not None
             and prev_line.procedure.target.name == line_inp.procedure_name
-            and prev_proc is not None
-            and not proc_deltas
-            and prev_proc.definition.description == pipe.description
+            and proc_unchanged
         ):
             procedure = prev_line.procedure.artifact_digest
         line_deltas = _line_deltas(
@@ -2225,6 +2580,13 @@ def resolved_from_pipeline_staging(
             bindings=line_bindings,
             parameters=line_params,
         )
+        line_unchanged = (
+            prev_line is not None and not line_deltas and line_inp.findings == prev_line.findings
+        )
+        line_action: ResolvedAuthoringAction = (
+            "unchanged" if line_unchanged else ("revised" if is_line_rev else "created")
+        )
+        line_actions_by_name[line_inp.name] = line_action
         entries.append(
             ResolvedLine(
                 name=line_inp.name,
@@ -2292,7 +2654,8 @@ def resolved_from_pipeline_staging(
             continue
 
         is_m_rev = prev_m is not None
-        m_action = "revised" if is_m_rev else "created"
+        m_line_name = m_inp.line_name or pipe.name
+        is_target_mandate = explicit_line_name is None or m_line_name == explicit_line_name
         eff_grants: Literal["propose", "settle"] = m_inp.grants or "propose"
         eff_exp_str = None if m_inp.expires is None else normalize_expires_shorthand(m_inp.expires)
         try:
@@ -2310,48 +2673,67 @@ def resolved_from_pipeline_staging(
                 f"valid_from {eff_valid_from.isoformat()}."
             )
         scope_dicts = _summarize_mandate_scope(m_inp)
-        ns = tuple(m_inp.namespace or ())
-        subj_create = tuple(m_inp.subject_creation or ())
+        prev_scope = _summarize_mandate_scope(prev_m) if prev_m is not None else None
+        ns = tuple(sorted(set(m_inp.namespace or ()), key=str.encode))
+        subj_create = tuple(sorted(set(m_inp.subject_creation or ()), key=str.encode))
         m_attr = {
             "grants": (
                 "explicit"
-                if explicit_mandate is not None
-                else ("inherited" if is_m_rev else "defaulted")
+                if (is_target_mandate and explicit_mandate is not None)
+                else (
+                    "inherited"
+                    if (prev_m is not None and prev_m.grants == eff_grants)
+                    else "defaulted"
+                )
             ),
             "valid_from": (
                 "explicit"
-                if explicit_valid_from is not None
+                if (is_target_mandate and explicit_valid_from is not None)
                 else (
                     "inherited"
-                    if (is_m_rev and prev_m is not None and prev_m.valid_from == eff_valid_from)
+                    if (prev_m is not None and prev_m.valid_from == eff_valid_from)
                     else "defaulted"
                 )
             ),
             "expires_at": (
                 "explicit"
-                if explicit_expires is not None
-                else ("inherited" if is_m_rev else "defaulted")
+                if (is_target_mandate and explicit_expires is not None)
+                else (
+                    "inherited"
+                    if (prev_m is not None and prev_m.expires_at == eff_exp_at)
+                    else "defaulted"
+                )
             ),
             "namespace": (
                 "explicit"
-                if explicit_allow_create is not None
+                if (is_target_mandate and explicit_allow_create is not None)
                 else (
-                    "inherited"
-                    if (is_m_rev and prev_m is not None and prev_m.namespace == ns)
-                    else "inferred"
+                    "inherited" if (prev_m is not None and prev_m.namespace == ns) else "inferred"
                 )
             ),
             "scope": (
                 "explicit"
-                if explicit_scope is not None
-                else ("inherited" if is_m_rev else "inferred")
+                if (is_target_mandate and explicit_scope is not None)
+                else (
+                    "inherited"
+                    if (prev_m is not None and prev_scope == scope_dicts)
+                    else "inferred"
+                )
             ),
             "subject_creation": (
                 "explicit"
-                if explicit_allow_create is not None
-                else ("inherited" if is_m_rev else "inferred")
+                if (is_target_mandate and explicit_allow_create is not None)
+                else (
+                    "inherited"
+                    if (prev_m is not None and prev_m.subject_creation == subj_create)
+                    else "inferred"
+                )
             ),
-            "suspended": "inherited" if is_m_rev else "defaulted",
+            "suspended": (
+                "inherited"
+                if (prev_m is not None and prev_m.suspended == bool(m_inp.suspended))
+                else ("explicit" if (prev_m is not None or m_inp.suspended) else "defaulted")
+            ),
         }
         if grant_preview is not None and grant_preview.mandate_name == m_inp.name:
             for k, v in grant_preview.attribution.items():
@@ -2360,10 +2742,17 @@ def resolved_from_pipeline_staging(
         mandate_deltas = _mandate_deltas(
             prev_m, m_inp, valid_from=eff_valid_from, expires_at=eff_exp_at, scope=scope_dicts
         )
+        mandate_unchanged = (
+            prev_m is not None
+            and not mandate_deltas
+            and prev_m.line.target.name == m_line_name
+            and line_actions_by_name.get(m_line_name) == "unchanged"
+        )
+        m_action = "unchanged" if mandate_unchanged else ("revised" if is_m_rev else "created")
         entries.append(
             ResolvedProcedureMandate(
                 name=m_inp.name,
-                line_name=m_inp.line_name or pipe.name,
+                line_name=m_line_name,
                 action=m_action,
                 attribution=m_attr,
                 artifact=None,
@@ -2392,8 +2781,12 @@ def hydrate_accepted_pipeline_resolved(
     *,
     accepted_coordinate: AcceptedCoordinate,
     base_coordinate: AcceptedCoordinate | None = None,
+    unchanged: bool = False,
+    pin_coordinate: bool = True,
 ) -> ResolvedAuthoringMap:
     """Hydrate accepted Procedure/Provider/Line/Mandate envelopes at ``accepted_coordinate``."""
+    target_coord = accepted_coordinate if pin_coordinate else None
+    eff_base = base_coordinate if base_coordinate is not None else resolved.base_coordinate
     has_pipeline_items = any(
         isinstance(
             item,
@@ -2402,7 +2795,99 @@ def hydrate_accepted_pipeline_resolved(
         for item in resolved._items  # noqa: SLF001
     )
     if not has_pipeline_items:
-        return resolved.with_coordinate(accepted_coordinate, base_coordinate=base_coordinate)
+        return resolved.with_coordinate(target_coord, base_coordinate=eff_base)
+
+    def _effective_action(
+        item: ResolvedAuthoringDefinition,
+        hydrated_artifact: object,
+        predecessor: object | None,
+    ) -> ResolvedAuthoringAction:
+        if unchanged:
+            return "unchanged"
+        if item.action == "retired":
+            return "retired"
+        if predecessor is None:
+            return "created"
+        if hydrated_artifact == predecessor:
+            return "unchanged"
+        return "revised"
+
+    # Fast path for unchanged writes at the exact staging base: reuse predecessors
+    # already fetched at base_coordinate without any extra HTTP calls.
+    if (
+        unchanged
+        and resolved.base_coordinate is not None
+        and accepted_coordinate.git_oid == resolved.base_coordinate.git_oid
+        and all(
+            item.predecessor is not None
+            for item in resolved._items  # noqa: SLF001
+            if isinstance(
+                item,
+                (ResolvedProcedure, ResolvedProvider, ResolvedLine, ResolvedProcedureMandate),
+            )
+        )
+    ):
+        reused: list[ResolvedAuthoringDefinition] = []
+        for item in resolved._items:  # noqa: SLF001
+            if isinstance(item, ResolvedProcedure) and item.predecessor is not None:
+                reused.append(
+                    _resolved_procedure_from_artifact(
+                        item.predecessor,
+                        action="unchanged",
+                        attribution=item.attribution,
+                        coordinate=target_coord,
+                        base_coordinate=eff_base,
+                        predecessor=item.predecessor,
+                        inputs=item.inputs,
+                    )
+                )
+            elif isinstance(item, ResolvedLine) and item.predecessor is not None:
+                reused.append(
+                    _resolved_line_from_spec(
+                        item.predecessor,
+                        action="unchanged",
+                        attribution=item.attribution,
+                        coordinate=target_coord,
+                        base_coordinate=eff_base,
+                        predecessor=item.predecessor,
+                    )
+                )
+            elif isinstance(item, ResolvedProcedureMandate) and item.predecessor is not None:
+                reused.append(
+                    _resolved_mandate_from_artifact(
+                        item.predecessor,
+                        action="unchanged",
+                        attribution=item.attribution,
+                        coordinate=target_coord,
+                        base_coordinate=eff_base,
+                        predecessor=item.predecessor,
+                        expires=item.expires,
+                    )
+                )
+            elif isinstance(item, ResolvedProvider) and item.predecessor is not None:
+                reused.append(
+                    _resolved_provider_from_build(
+                        item.predecessor,
+                        action="unchanged",
+                        attribution=item.attribution,
+                        coordinate=target_coord,
+                        base_coordinate=eff_base,
+                        predecessor=item.predecessor,
+                    )
+                )
+            elif isinstance(item, ResolvedClaimType):
+                reused.append(
+                    replace(item, action="unchanged", policy_deltas=()).with_coordinate(
+                        target_coord, base_coordinate=eff_base
+                    )
+                )
+            else:
+                reused.append(item.with_coordinate(target_coord, base_coordinate=eff_base))
+        return ResolvedAuthoringMap(
+            tuple(reused),
+            coordinate=target_coord,
+            base_coordinate=eff_base,
+        )
 
     refs: list[str] = []
     for item in resolved._items:  # noqa: SLF001
@@ -2412,95 +2897,114 @@ def hydrate_accepted_pipeline_resolved(
             refs.append(item.identity)
     envelopes = _fetch_proof_envelopes(cx, refs, at=accepted_coordinate)
 
-    # Discover exact accepted Provider build keys from hydrated Lines' bindings.
+    # Discover all distinct accepted Provider build keys from hydrated Lines' bindings.
+    hydrated_lines: dict[str, LineSpec] = {
+        item.name: LineSpec.model_validate(envelopes[item.identity])
+        for item in resolved.lines.values()
+        if item.identity in envelopes
+    }
+    changed_slot_refs: set[str] = set()
+    for line_item in resolved.lines.values():
+        hydrated_spec = hydrated_lines.get(line_item.name)
+        if hydrated_spec is None:
+            continue
+        for slot, binding in hydrated_spec.bindings.items():
+            if line_item.predecessor is None or line_item.predecessor.bindings.get(slot) != binding:
+                changed_slot_refs.add(binding.build.target.qualified)
+
     provider_refs_by_name = _bound_provider_refs(
-        (
-            LineSpec.model_validate(envelopes[item.identity])
-            for item in resolved.lines.values()
-            if item.identity in envelopes
-        ),
+        hydrated_lines.values(),
         {item.provider_name for item in resolved.providers.values()},
     )
     missing_prov_refs: list[str] = []
     for item in resolved._items:  # noqa: SLF001
         if isinstance(item, ResolvedProvider):
-            pref = provider_refs_by_name.get(item.provider_name)
-            if pref is not None and pref not in envelopes:
-                missing_prov_refs.append(pref)
+            for pref in provider_refs_by_name.get(item.provider_name, ()):
+                if pref not in envelopes:
+                    missing_prov_refs.append(pref)
     if missing_prov_refs:
         envelopes.update(_fetch_proof_envelopes(cx, missing_prov_refs, at=accepted_coordinate))
 
-    eff_base = base_coordinate if base_coordinate is not None else resolved.base_coordinate
     hydrated: list[ResolvedAuthoringDefinition] = []
     for item in resolved._items:  # noqa: SLF001
         if isinstance(item, ResolvedProcedure):
             env = envelopes.get(item.identity)
             if env is not None:
                 art = ProcedureArtifact.model_validate(env)
-                hydrated.append(
-                    _resolved_procedure_from_artifact(
-                        art,
-                        action=item.action,
-                        attribution=item.attribution,
-                        coordinate=accepted_coordinate,
-                        base_coordinate=eff_base,
-                        predecessor=item.predecessor,
-                        inputs=item.inputs,
-                    )
+                res_proc = _resolved_procedure_from_artifact(
+                    art,
+                    action=_effective_action(item, art, item.predecessor),
+                    attribution=item.attribution,
+                    coordinate=target_coord,
+                    base_coordinate=eff_base,
+                    predecessor=item.predecessor,
+                    inputs=item.inputs,
                 )
+                hydrated.append(replace(res_proc, policy_deltas=()) if unchanged else res_proc)
                 continue
         elif isinstance(item, ResolvedLine):
-            env = envelopes.get(item.identity)
-            if env is not None:
-                spec = LineSpec.model_validate(env)
-                hydrated.append(
-                    _resolved_line_from_spec(
-                        spec,
-                        action=item.action,
-                        attribution=item.attribution,
-                        coordinate=accepted_coordinate,
-                        base_coordinate=eff_base,
-                        predecessor=item.predecessor,
-                    )
+            spec = hydrated_lines.get(item.name)
+            if spec is not None:
+                res_line = _resolved_line_from_spec(
+                    spec,
+                    action=_effective_action(item, spec, item.predecessor),
+                    attribution=item.attribution,
+                    coordinate=target_coord,
+                    base_coordinate=eff_base,
+                    predecessor=item.predecessor,
                 )
+                hydrated.append(replace(res_line, policy_deltas=()) if unchanged else res_line)
                 continue
         elif isinstance(item, ResolvedProcedureMandate):
             env = envelopes.get(item.identity)
             if env is not None:
                 mandate = ProcedureMandate.model_validate(env)
+                res_mandate = _resolved_mandate_from_artifact(
+                    mandate,
+                    action=_effective_action(item, mandate, item.predecessor),
+                    attribution=item.attribution,
+                    coordinate=target_coord,
+                    base_coordinate=eff_base,
+                    predecessor=item.predecessor,
+                    expires=item.expires,
+                )
                 hydrated.append(
-                    _resolved_mandate_from_artifact(
-                        mandate,
-                        action=item.action,
-                        attribution=item.attribution,
-                        coordinate=accepted_coordinate,
-                        base_coordinate=eff_base,
-                        predecessor=item.predecessor,
-                        expires=item.expires,
-                    )
+                    replace(res_mandate, policy_deltas=()) if unchanged else res_mandate
                 )
                 continue
         elif isinstance(item, ResolvedProvider):
-            pref = provider_refs_by_name.get(item.provider_name) or item.identity
-            env = envelopes.get(pref)
-            if env is not None:
-                build = NamedProviderBuild.model_validate(env)
-                hydrated.append(
-                    _resolved_provider_from_build(
-                        build,
-                        action=item.action,
-                        attribution=item.attribution,
-                        coordinate=accepted_coordinate,
-                        base_coordinate=eff_base,
-                        predecessor=item.predecessor,
-                    )
+            candidate_refs = list(provider_refs_by_name.get(item.provider_name, ()))
+            if item.build_key and item.identity not in candidate_refs:
+                candidate_refs.append(item.identity)
+            build = _select_hydrated_provider_build(
+                item,
+                candidate_refs,
+                envelopes,
+                changed_slot_refs=changed_slot_refs,
+            )
+            if build is not None:
+                res_prov = _resolved_provider_from_build(
+                    build,
+                    action=_effective_action(item, build, item.predecessor),
+                    attribution=item.attribution,
+                    coordinate=target_coord,
+                    base_coordinate=eff_base,
+                    predecessor=item.predecessor,
                 )
+                hydrated.append(replace(res_prov, policy_deltas=()) if unchanged else res_prov)
                 continue
-        hydrated.append(item.with_coordinate(accepted_coordinate, base_coordinate=eff_base))
+        elif unchanged and isinstance(item, ResolvedClaimType):
+            hydrated.append(
+                replace(item, action="unchanged", policy_deltas=()).with_coordinate(
+                    target_coord, base_coordinate=eff_base
+                )
+            )
+            continue
+        hydrated.append(item.with_coordinate(target_coord, base_coordinate=eff_base))
 
     return ResolvedAuthoringMap(
         tuple(hydrated),
-        coordinate=accepted_coordinate,
+        coordinate=target_coord,
         base_coordinate=eff_base,
     )
 

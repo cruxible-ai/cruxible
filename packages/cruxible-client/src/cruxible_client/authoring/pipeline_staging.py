@@ -2927,17 +2927,29 @@ def build_line_grant_preview(
     from cruxible_client.authoring.resolved_output import _mandate_deltas, _summarize_mandate_scope
 
     scope_dicts = _summarize_mandate_scope(active_mandate)
-    ns = tuple(active_mandate.namespace or ())
-    subj_create = tuple(active_mandate.subject_creation or ())
+    ns = tuple(sorted(set(active_mandate.namespace or ()), key=str.encode))
+    subj_create = tuple(sorted(set(active_mandate.subject_creation or ()), key=str.encode))
+    eff_grants: Literal["propose", "settle"] = active_mandate.grants or "propose"
 
     is_revision = prior_mandate is not None and prior_mandate.identity.name == active_mandate.name
+    prior_scope = (
+        _summarize_mandate_scope(prior_mandate)
+        if (is_revision and prior_mandate is not None)
+        else None
+    )
     grant_action: Literal["created", "revised"] = "revised" if is_revision else "created"
 
     attribution: dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]] = {
         "grants": (
             "explicit"
             if explicit_mandate is not None
-            else ("inherited" if is_revision else "defaulted")
+            else (
+                "inherited"
+                if (
+                    is_revision and prior_mandate is not None and prior_mandate.grants == eff_grants
+                )
+                else "defaulted"
+            )
         ),
         "max_authority": (
             "explicit"
@@ -2960,22 +2972,42 @@ def build_line_grant_preview(
         "expires": (
             "explicit"
             if explicit_expires is not None
-            else ("inherited" if is_revision else "defaulted")
+            else (
+                "inherited"
+                if (
+                    is_revision
+                    and prior_mandate is not None
+                    and prior_mandate.expires_at == eff_expires_at
+                )
+                else "defaulted"
+            )
         ),
         "scope": (
             "explicit"
             if explicit_scope is not None
-            else ("inherited" if is_revision else "inferred")
+            else ("inherited" if (is_revision and prior_scope == scope_dicts) else "inferred")
         ),
         "subject_creation": (
             "explicit"
             if explicit_allow_create is not None
-            else ("inherited" if is_revision else "inferred")
+            else (
+                "inherited"
+                if (
+                    is_revision
+                    and prior_mandate is not None
+                    and prior_mandate.subject_creation == subj_create
+                )
+                else "inferred"
+            )
         ),
         "namespace": (
             "explicit"
             if explicit_allow_create is not None
-            else ("inherited" if is_revision else "inferred")
+            else (
+                "inherited"
+                if (is_revision and prior_mandate is not None and prior_mandate.namespace == ns)
+                else "inferred"
+            )
         ),
     }
     if resolved_code is not None:
@@ -2999,7 +3031,6 @@ def build_line_grant_preview(
                     LineGrantDelta(field="scope_predicates", before=old_preds, after=new_preds)
                 )
 
-    eff_grants: Literal["propose", "settle"] = active_mandate.grants or "propose"
     return LineGrantPreview(
         line_name=eff_line,
         mandate_name=active_mandate.name,

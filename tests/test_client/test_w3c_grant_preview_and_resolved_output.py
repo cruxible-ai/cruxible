@@ -23,11 +23,13 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import sys
 import zipfile
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import Annotated, Any, ClassVar, Literal
 
 import pytest
@@ -580,6 +582,8 @@ def test_resolved_authoring_output_creation_review_accept_readback_and_revision_
         assert isinstance(coord2, AcceptedCoordinate)
         assert coord2.git_oid != coord1.git_oid
         _assert_pipeline_readback_matches(cx, coord2, rev_accept_tx.receipt.resolved)
+        # Historical readback pinned to coord1 remains byte-identical after coord2 lands.
+        _assert_pipeline_readback_matches(cx, coord1, create_tx.receipt.resolved)
 
         preview = dry_revision.receipt.resolved
         assert preview.coordinate is None
@@ -1192,5 +1196,830 @@ def test_grant_preview_and_resolved_output_share_single_clock_read(
         assert mandate_tx is not None
         assert tx.receipt.grants[0].valid_from == mandate_tx.valid_from
         assert tx.receipt.grants[0].expires_at == mandate_tx.expires_at
+    finally:
+        gen.close()
+
+
+def test_b1_multi_line_targeted_code_revision_and_inherited_origins(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B1 + M1 + M4: multi-Line v1 -> v2 -> v3 targeting one Line keeps provider/origins exact."""
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer = next(gen)
+    try:
+        cx = _make_sdk(test_client, instance_id, tmp_path / "ws")
+        with cx.tx(because="Seed Ticket schema and feed contract for multi-Line B1") as seed:
+            seed.add_definitions(
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="w3c.feed",
+                        shape="http_response",
+                        grade="observed",
+                    ),
+                )
+            )
+            seed.schema(Ticket)
+
+        code_file = tmp_path / "ml_reducer.py"
+        code_file.write_text(
+            "def classify(feed) -> list[dict[str, str]]:\n"
+            '    return [{"id": "t1", "status": "open"}]\n',
+            encoding="utf-8",
+        )
+        fn_v1 = _load_fn(code_file, "classify", "_w3c_b1_ml_v1")
+        pipe_v1 = Pipeline(
+            "w3c.ml",
+            inputs={
+                "feed": cx.file_input(
+                    "feed",
+                    capture_contract="w3c.feed",
+                    logical_source="w3c.feed",
+                )
+            },
+            output=Emit(Ticket, fields=("status",), role="observation"),
+            fn=fn_v1,
+            description="Shared multi-Line pipeline.",
+        )
+
+        # Install two sibling Lines (w3c.ml_a and w3c.ml_b) sharing the same Procedure & Provider.
+        with cx.tx(because="Install ml_a and ml_b on v1") as init_tx:
+            init_tx.stage(
+                pipe_v1,
+                line_name="w3c.ml_a",
+                parameters={"path": "a.json"},
+                expires="30d",
+            )
+            init_tx.stage(
+                pipe_v1,
+                line_name="w3c.ml_b",
+                parameters={"path": "b.json"},
+                expires="30d",
+            )
+        assert init_tx.receipt is not None and init_tx.receipt.status == "accepted"
+        coord_v1 = init_tx.receipt.accepted_coordinate
+        assert coord_v1 is not None
+        _assert_pipeline_readback_matches(cx, coord_v1, init_tx.receipt.resolved)
+        v1_prov = init_tx.receipt.resolved.providers["w3c.ml.provider"]
+        assert v1_prov.artifact is not None and v1_prov.build_key is not None
+        v1_build = v1_prov.artifact
+        v1_key = v1_prov.build_key
+
+        def _revise_ml_a(
+            *,
+            tag: str,
+            status_value: str,
+            expected_prev_build: NamedProviderBuild,
+        ) -> tuple[AcceptedCoordinate, ResolvedAuthoringMap, NamedProviderBuild]:
+            code_file.write_text(
+                "def classify(feed) -> list[dict[str, str]]:\n"
+                f"    # revision {tag}\n"
+                f'    return [{{"id": "t1", "status": "{status_value}"}}]\n',
+                encoding="utf-8",
+            )
+            fn_next = _load_fn(code_file, "classify", f"_w3c_b1_ml_{tag}")
+            pipe_next = Pipeline(
+                "w3c.ml",
+                inputs={
+                    "feed": cx.file_input(
+                        "feed",
+                        capture_contract="w3c.feed",
+                        logical_source="w3c.feed",
+                    )
+                },
+                output=Emit(Ticket, fields=("status",), role="observation"),
+                fn=fn_next,
+                description="Shared multi-Line pipeline.",
+            )
+
+            # 1. Local plan()
+            plan = pipe_next.plan(cx, line_name="w3c.ml_a")
+            assert plan.resolved is not None
+            plan_prov = plan.resolved.providers["w3c.ml.provider"]
+            assert plan_prov.build_key is None
+            assert plan_prov.action == "revised"
+            assert plan_prov.predecessor == expected_prev_build
+            assert {d.field for d in plan_prov.policy_deltas} == {"source_digest"}
+            assert plan_prov.policy_deltas[0].before == expected_prev_build.source_digest
+
+            # 2. Dry run (compiled pins) + bounded client RPC check during commit()
+            get_batch_calls: list[object] = []
+            orig_get_batch = cx._client.get_batch  # noqa: SLF001
+
+            def _spy_get_batch(inst: str, *, request: object) -> object:
+                get_batch_calls.append(request)
+                return orig_get_batch(inst, request=request)  # type: ignore[arg-type]
+
+            dry_tx = cx.tx(because=f"Dry run ml_a {tag}", dry_run=True)
+            dry_tx.stage(pipe_next, line_name="w3c.ml_a")
+            cx._client.get_batch = _spy_get_batch  # type: ignore[method-assign]  # noqa: SLF001
+            try:
+                dry_tx.commit()
+            finally:
+                cx._client.get_batch = orig_get_batch  # type: ignore[method-assign]  # noqa: SLF001
+            assert not get_batch_calls, "dry_run commit must not issue extra get_batch calls"
+            assert dry_tx.receipt is not None
+            assert dry_tx.receipt.status == "would_accept"
+            assert dry_tx.receipt.resolved.coordinate is None
+            dry_res = dry_tx.receipt.resolved
+            dry_prov = dry_res.providers["w3c.ml.provider"]
+            assert dry_prov.build_key is not None
+            assert dry_prov.build_key != expected_prev_build.build_key
+            assert dry_prov.predecessor == expected_prev_build
+            assert dry_prov.policy_deltas == plan_prov.policy_deltas
+            assert json.dumps(dry_res.to_dict())
+
+            # 3. Proposal review (accept="never")
+            with cx.tx(because=f"Propose ml_a {tag}", accept="never") as prop_tx:
+                prop_tx.stage(pipe_next, line_name="w3c.ml_a")
+            assert prop_tx.receipt is not None and prop_tx.receipt.proposal_id is not None
+            review = cx.proposal(prop_tx.receipt.proposal_id).review()
+            rev_prov = review.resolved.providers["w3c.ml.provider"]
+            assert rev_prov.build_key == dry_prov.build_key
+            assert rev_prov.policy_deltas == plan_prov.policy_deltas
+            assert dry_res.lines["w3c.ml_a"].bindings == review.resolved.lines["w3c.ml_a"].bindings
+            assert (
+                dry_res.lines["w3c.ml_a"].policy_deltas
+                == review.resolved.lines["w3c.ml_a"].policy_deltas
+            )
+
+            # 4. Accept + bounded hydration RPC check (at most 2 get_batch calls)
+            accept_tx = cx.tx(because=f"Accept ml_a {tag}")
+            accept_tx.stage(pipe_next, line_name="w3c.ml_a")
+            get_batch_calls.clear()
+            cx._client.get_batch = _spy_get_batch  # type: ignore[method-assign]  # noqa: SLF001
+            try:
+                accept_tx.commit()
+            finally:
+                cx._client.get_batch = orig_get_batch  # type: ignore[method-assign]  # noqa: SLF001
+            assert len(get_batch_calls) <= 2, (
+                f"expected <=2 get_batch calls, got {len(get_batch_calls)}"
+            )
+            assert accept_tx.receipt is not None and accept_tx.receipt.status == "accepted"
+            coord = accept_tx.receipt.accepted_coordinate
+            assert coord is not None
+            acc_res = accept_tx.receipt.resolved
+            acc_prov = acc_res.providers["w3c.ml.provider"]
+            assert acc_prov.artifact is not None
+            assert acc_prov.build_key == dry_prov.build_key == rev_prov.build_key
+            assert acc_prov.predecessor == expected_prev_build
+            assert acc_prov.policy_deltas == plan_prov.policy_deltas == rev_prov.policy_deltas
+            assert acc_res.lines["w3c.ml_a"].bindings == dry_res.lines["w3c.ml_a"].bindings
+            assert (
+                acc_res.lines["w3c.ml_a"].policy_deltas
+                == dry_res.lines["w3c.ml_a"].policy_deltas
+                == review.resolved.lines["w3c.ml_a"].policy_deltas
+            )
+
+            # Untargeted carried Line:w3c.ml_b and its Mandate stay on v1 with inherited origins.
+            for view in (plan.resolved, dry_res, acc_res):
+                line_b = view.lines["w3c.ml_b"]
+                assert line_b.action == "unchanged"
+                assert line_b.policy_deltas == ()
+                assert line_b.bindings["reduce"] == f"w3c.ml.provider/{v1_key}#reduce"
+                for attr_key in (
+                    "name",
+                    "procedure_name",
+                    "max_authority",
+                    "bindings",
+                    "parameters",
+                ):
+                    assert line_b.attribution[attr_key] == "inherited"
+                mandate_b = view.mandates["w3c.ml_b.mandate"]
+                assert mandate_b.action == "unchanged"
+                assert mandate_b.policy_deltas == ()
+                for attr_key in (
+                    "grants",
+                    "valid_from",
+                    "expires_at",
+                    "namespace",
+                    "scope",
+                    "subject_creation",
+                    "suspended",
+                ):
+                    assert mandate_b.attribution[attr_key] == "inherited"
+                assert view.procedures["w3c.ml"].action == "unchanged"
+                assert view.procedures["w3c.ml"].policy_deltas == ()
+
+            # 5. Pinned readback matches accepted receipt byte-for-byte.
+            _assert_pipeline_readback_matches(cx, coord, acc_res)
+            return coord, acc_res, acc_prov.artifact
+
+        coord_v2, acc_v2, v2_build = _revise_ml_a(
+            tag="v2",
+            status_value="closed",
+            expected_prev_build=v1_build,
+        )
+        coord_v3, acc_v3, v3_build = _revise_ml_a(
+            tag="v3",
+            status_value="open",
+            expected_prev_build=v2_build,
+        )
+        assert v3_build.build_key != v2_build.build_key != v1_build.build_key
+        assert coord_v3.git_oid != coord_v2.git_oid != coord_v1.git_oid
+
+        # Historical readback pinned to coord_v1 and coord_v2 still holds after coord_v3 lands.
+        _assert_pipeline_readback_matches(cx, coord_v1, init_tx.receipt.resolved)
+        _assert_pipeline_readback_matches(cx, coord_v2, acc_v2)
+        _assert_pipeline_readback_matches(cx, coord_v3, acc_v3)
+    finally:
+        gen.close()
+
+
+def test_b2_b3_b4_m1_m2_m4_resolved_policy_parity_and_roundtrip_matrix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end B2, B3, B4, M1, M2, M4 parity, JSON safety, roundtrip, and bounded preflight."""
+    from cruxible_client.authoring.automation import _mandate_scope_to_authoring
+    from cruxible_client.authoring.resolved_output import (
+        _line_deltas,
+        resolved_from_pipeline_staging,
+    )
+    from cruxible_client.contracts.authoring.inputs import ProcedureInput
+    from cruxible_client.contracts.mandate_scope import MandateValueCondition
+    from cruxible_core.service.authoring import write_verbs
+
+    class TriageTicket(Subject):
+        kind: ClassVar[str] = "w3c.triage"
+        status: Annotated[
+            Literal["open", "closed"],
+            Field(role="observation", permitted_roles=("observation",), evidence="self"),
+        ] = "open"
+        severity: Annotated[
+            Literal["low", "high"],
+            Field(role="observation", permitted_roles=("observation",), evidence="self"),
+        ] = "low"
+
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer = next(gen)
+    try:
+        cx = _make_sdk(test_client, instance_id, tmp_path / "ws")
+        with cx.tx(because="Seed TriageTicket schema and feed contract") as seed:
+            seed.add_definitions(
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="w3c.feed",
+                        shape="http_response",
+                        grade="observed",
+                    ),
+                )
+            )
+            seed.schema(TriageTicket)
+
+        # ---- Part A: B3 + M1 (reversed multi-predicate scope, same-predicate edit, demotion) ----
+        triage_file = tmp_path / "triage_reducer.py"
+        triage_file.write_text(
+            "def triage(feed) -> list[dict[str, str]]:\n"
+            '    return [{"id": "t1", "status": "open", "severity": "high"}]\n',
+            encoding="utf-8",
+        )
+        triage_fn = _load_fn(triage_file, "triage", "_w3c_matrix_triage")
+        triage_pipe = Pipeline(
+            "w3c.triage_pipe",
+            inputs={
+                "feed": Read.file(
+                    "feed.json",
+                    name="feed",
+                    capture_contract="w3c.feed",
+                    logical_source="w3c.feed",
+                )
+            },
+            output=Emit(
+                TriageTicket,
+                fields=("status", "severity"),
+                role="observation",
+                create="if_absent",
+            ),
+            fn=triage_fn,
+            description="Triage multi-predicate pipeline.",
+        )
+
+        with cx.tx(because="Install settle triage pipeline") as create_triage:
+            create_triage.stage(
+                triage_pipe,
+                line_name="w3c.triage_pipe",
+                mandate="settle",
+                expires="30d",
+            )
+        assert create_triage.receipt is not None and create_triage.receipt.status == "accepted"
+        triage_coord1 = create_triage.receipt.accepted_coordinate
+        assert triage_coord1 is not None
+        _assert_pipeline_readback_matches(cx, triage_coord1, create_triage.receipt.resolved)
+        prior_triage_m = create_triage.receipt.resolved.mandates["w3c.triage_pipe.mandate"].artifact
+        assert prior_triage_m is not None and len(prior_triage_m.scope) == 2
+
+        # A1 (B3): Renew with identical reversed scope= -> ZERO scope delta across all 5 surfaces!
+        reversed_scope = list(reversed(_mandate_scope_to_authoring(prior_triage_m.scope)))
+        assert (
+            reversed_scope[0].claim_type
+            != _mandate_scope_to_authoring(prior_triage_m.scope)[0].claim_type
+        )
+        anchor_valid_from = prior_triage_m.valid_from
+        plan_rev_scope = triage_pipe.plan(
+            cx,
+            line_name="w3c.triage_pipe",
+            renew_mandate=True,
+            scope=reversed_scope,
+            valid_from=anchor_valid_from,
+            expires="45d",
+        )
+        assert plan_rev_scope.grant is not None
+        assert all(
+            d.field not in ("scope", "scope_predicates") for d in plan_rev_scope.grant.deltas
+        )
+        assert all(
+            d.field != "scope"
+            for d in plan_rev_scope.resolved.mandates["w3c.triage_pipe.mandate"].policy_deltas
+        )
+        assert plan_rev_scope.grant.attribution["scope"] == "explicit"
+
+        with cx.tx(because="Dry run reversed scope renewal", dry_run=True) as dry_rev_scope:
+            dry_rev_scope.stage(
+                triage_pipe,
+                line_name="w3c.triage_pipe",
+                renew_mandate=True,
+                scope=reversed_scope,
+                valid_from=anchor_valid_from,
+                expires="45d",
+            )
+        assert dry_rev_scope.receipt is not None
+        with cx.tx(because="Propose reversed scope renewal", accept="never") as prop_rev_scope:
+            prop_rev_scope.stage(
+                triage_pipe,
+                line_name="w3c.triage_pipe",
+                renew_mandate=True,
+                scope=reversed_scope,
+                valid_from=anchor_valid_from,
+                expires="45d",
+            )
+        assert prop_rev_scope.receipt is not None and prop_rev_scope.receipt.proposal_id is not None
+        review_rev_scope = cx.proposal(prop_rev_scope.receipt.proposal_id).review()
+        with cx.tx(because="Accept reversed scope renewal") as acc_rev_scope:
+            acc_rev_scope.stage(
+                triage_pipe,
+                line_name="w3c.triage_pipe",
+                renew_mandate=True,
+                scope=reversed_scope,
+                valid_from=anchor_valid_from,
+                expires="45d",
+            )
+        assert (
+            acc_rev_scope.receipt is not None
+            and acc_rev_scope.receipt.accepted_coordinate is not None
+        )
+        expected_rev_deltas = review_rev_scope.resolved.mandates[
+            "w3c.triage_pipe.mandate"
+        ].policy_deltas
+        assert {d.field for d in expected_rev_deltas} == {"expires_at"}
+        for view in (
+            plan_rev_scope.resolved,
+            dry_rev_scope.receipt.resolved,
+            prop_rev_scope.receipt.resolved,
+            review_rev_scope.resolved,
+            acc_rev_scope.receipt.resolved,
+        ):
+            assert view.mandates["w3c.triage_pipe.mandate"].policy_deltas == expected_rev_deltas
+            assert json.dumps(view.to_dict())
+        # Mandate-only renewal with unchanged code produces NO false bindings delta (B4) and
+        # marks unchanged Procedure/Provider/Line as action="unchanged" (M4).
+        for view in (
+            plan_rev_scope.resolved,
+            dry_rev_scope.receipt.resolved,
+            prop_rev_scope.receipt.resolved,
+            acc_rev_scope.receipt.resolved,
+        ):
+            assert view.procedures["w3c.triage_pipe"].action == "unchanged"
+            assert view.procedures["w3c.triage_pipe"].policy_deltas == ()
+            assert view.providers["w3c.triage_pipe.provider"].action == "unchanged"
+            assert view.providers["w3c.triage_pipe.provider"].policy_deltas == ()
+            assert view.lines["w3c.triage_pipe"].action == "unchanged"
+            assert view.lines["w3c.triage_pipe"].policy_deltas == ()
+        _assert_pipeline_readback_matches(
+            cx, acc_rev_scope.receipt.accepted_coordinate, acc_rev_scope.receipt.resolved
+        )
+
+        # A2 (B3): Same-predicate scope value edit IS reported identically across all 5 surfaces!
+        narrowed_scope = [
+            item.model_copy(update={"value": MandateValueCondition(to=("closed",))})
+            if item.claim_type == "w3c.triage.status"
+            else item
+            for item in reversed_scope
+        ]
+        plan_narrow = triage_pipe.plan(
+            cx,
+            line_name="w3c.triage_pipe",
+            renew_mandate=True,
+            scope=narrowed_scope,
+            valid_from=anchor_valid_from,
+            expires="45d",
+        )
+        assert plan_narrow.grant is not None
+        assert any(d.field == "scope" for d in plan_narrow.grant.deltas)
+        assert all(d.field != "scope_predicates" for d in plan_narrow.grant.deltas)
+        with cx.tx(because="Dry run narrowed scope", dry_run=True) as dry_narrow:
+            dry_narrow.stage(
+                triage_pipe,
+                line_name="w3c.triage_pipe",
+                renew_mandate=True,
+                scope=narrowed_scope,
+                valid_from=anchor_valid_from,
+                expires="45d",
+            )
+        with cx.tx(because="Propose narrowed scope", accept="never") as prop_narrow:
+            prop_narrow.stage(
+                triage_pipe,
+                line_name="w3c.triage_pipe",
+                renew_mandate=True,
+                scope=narrowed_scope,
+                valid_from=anchor_valid_from,
+                expires="45d",
+            )
+        assert prop_narrow.receipt is not None and prop_narrow.receipt.proposal_id is not None
+        review_narrow = cx.proposal(prop_narrow.receipt.proposal_id).review()
+        with cx.tx(because="Accept narrowed scope") as acc_narrow:
+            acc_narrow.stage(
+                triage_pipe,
+                line_name="w3c.triage_pipe",
+                renew_mandate=True,
+                scope=narrowed_scope,
+                valid_from=anchor_valid_from,
+                expires="45d",
+            )
+        assert acc_narrow.receipt is not None and acc_narrow.receipt.accepted_coordinate is not None
+        narrow_deltas = review_narrow.resolved.mandates["w3c.triage_pipe.mandate"].policy_deltas
+        assert {d.field for d in narrow_deltas} == {"scope"}
+        for view in (
+            plan_narrow.resolved,
+            dry_narrow.receipt.resolved,
+            prop_narrow.receipt.resolved,
+            review_narrow.resolved,
+            acc_narrow.receipt.resolved,
+        ):
+            assert view.mandates["w3c.triage_pipe.mandate"].policy_deltas == narrow_deltas
+        _assert_pipeline_readback_matches(
+            cx, acc_narrow.receipt.accepted_coordinate, acc_narrow.receipt.resolved
+        )
+
+        # Reversed/duplicate subject_creation order also produces zero delta in _mandate_deltas.
+        from cruxible_client.authoring.resolved_output import (
+            _mandate_deltas,
+            _summarize_mandate_scope,
+        )
+
+        multi_create_before = prior_triage_m.model_copy(
+            update={"subject_creation": ("w3c.alpha", "w3c.triage")}
+        )
+        multi_create_input = ProcedureMandateInput(
+            kind="procedure_mandate",
+            name=multi_create_before.identity.name,
+            line_name=multi_create_before.line.target.name,
+            grants=multi_create_before.grants,
+            namespace=multi_create_before.namespace,
+            subject_creation=("w3c.triage", "w3c.alpha", "w3c.triage"),
+            scope=reversed_scope,
+            valid_from=multi_create_before.valid_from,
+            expires_at=multi_create_before.expires_at,
+        )
+        assert (
+            _mandate_deltas(
+                multi_create_before,
+                multi_create_input,
+                valid_from=multi_create_before.valid_from,
+                expires_at=multi_create_before.expires_at,
+                scope=_summarize_mandate_scope(multi_create_input),
+            )
+            == ()
+        )
+
+        # A3 (M1): Demotion settle -> propose with create="if_absent" reports "inferred" origins!
+        plan_demote = triage_pipe.plan(
+            cx,
+            line_name="w3c.triage_pipe",
+            mandate="propose",
+            expires="14d",
+        )
+        assert plan_demote.grant is not None
+        assert plan_demote.grant.attribution["grants"] == "explicit"
+        assert plan_demote.grant.attribution["scope"] == "inferred"
+        assert plan_demote.grant.attribution["subject_creation"] == "inferred"
+        assert plan_demote.grant.attribution["namespace"] == "inferred"
+        with cx.tx(because="Dry run demote attribution", dry_run=True) as dry_demote:
+            dry_demote.stage(
+                triage_pipe, line_name="w3c.triage_pipe", mandate="propose", expires="14d"
+            )
+        with cx.tx(because="Propose demote attribution", accept="never") as prop_demote:
+            prop_demote.stage(
+                triage_pipe, line_name="w3c.triage_pipe", mandate="propose", expires="14d"
+            )
+        assert prop_demote.receipt is not None and prop_demote.receipt.proposal_id is not None
+        review_demote = cx.proposal(prop_demote.receipt.proposal_id).review()
+        with cx.tx(because="Accept demote attribution") as acc_demote:
+            acc_demote.stage(
+                triage_pipe, line_name="w3c.triage_pipe", mandate="propose", expires="14d"
+            )
+        assert acc_demote.receipt is not None and acc_demote.receipt.accepted_coordinate is not None
+        for view in (
+            plan_demote.resolved,
+            dry_demote.receipt.resolved,
+            review_demote.resolved,
+            acc_demote.receipt.resolved,
+        ):
+            m_attr = view.mandates["w3c.triage_pipe.mandate"].attribution
+            assert m_attr["grants"] == "explicit"
+            assert m_attr["scope"] == "inferred"
+            assert m_attr["subject_creation"] == "inferred"
+            assert m_attr["namespace"] == "inferred"
+            assert m_attr["suspended"] == "inherited"
+
+        # A4 (M1): Direct staging verification for suspended=True and activation_policy change.
+        accepted_triage_m = acc_demote.receipt.resolved.mandates["w3c.triage_pipe.mandate"].artifact
+        assert accepted_triage_m is not None
+        bound_triage = triage_pipe._resolve_for_staging(cx)  # noqa: SLF001
+        synth_triage = bound_triage._synthesize(strict_drift=True)  # noqa: SLF001
+        changed_spec = synth_triage.procedure_sequence.spec().model_copy(
+            update={"activation": "drain"}
+        )
+        susp_res = resolved_from_pipeline_staging(
+            cx,
+            pipe=bound_triage,
+            compiled_defs=(
+                ProcedureInput(kind="procedure", spec=changed_spec),
+                ProcedureMandateInput(
+                    kind="procedure_mandate",
+                    name=accepted_triage_m.identity.name,
+                    line_name=accepted_triage_m.line.target.name,
+                    grants=accepted_triage_m.grants,
+                    namespace=accepted_triage_m.namespace,
+                    valid_from=accepted_triage_m.valid_from,
+                    expires_at=accepted_triage_m.expires_at,
+                    suspended=True,
+                ),
+            ),
+            grant_preview=None,
+            resolved_code=None,
+            base_coordinate=acc_demote.receipt.accepted_coordinate,
+        )
+        assert susp_res.procedures["w3c.triage_pipe"].attribution["activation_policy"] == "explicit"
+        assert susp_res.mandates["w3c.triage_pipe.mandate"].attribution["suspended"] == "explicit"
+        assert {d.field for d in susp_res.mandates["w3c.triage_pipe.mandate"].policy_deltas} == {
+            "suspended"
+        }
+
+        # ---- Part B: B4 (unchanged re-stage on dry_run=True and live tx) ----
+        unchanged_calls: list[object] = []
+        orig_get_batch = cx._client.get_batch  # noqa: SLF001
+
+        def _count_batch(inst: str, *, request: object) -> object:
+            unchanged_calls.append(request)
+            return orig_get_batch(inst, request=request)  # type: ignore[arg-type]
+
+        # Re-stage the exact current demoted propose pipeline (status == "unchanged").
+        dry_unchanged = cx.tx(because="Dry run unchanged pipeline", dry_run=True)
+        dry_unchanged.stage(triage_pipe, line_name="w3c.triage_pipe")
+        cx._client.get_batch = _count_batch  # type: ignore[method-assign]  # noqa: SLF001
+        try:
+            dry_unchanged.commit()
+        finally:
+            cx._client.get_batch = orig_get_batch  # type: ignore[method-assign]  # noqa: SLF001
+        assert not unchanged_calls, (
+            "unchanged dry_run commit at base needs zero extra get_batch calls"
+        )
+        assert dry_unchanged.receipt is not None
+        assert dry_unchanged.receipt.status == "unchanged"
+        assert dry_unchanged.receipt.resolved.coordinate is None
+        dry_u_res = dry_unchanged.receipt.resolved
+        assert json.dumps(dry_u_res.to_dict())
+
+        live_unchanged = cx.tx(because="Live unchanged pipeline")
+        live_unchanged.stage(triage_pipe, line_name="w3c.triage_pipe")
+        unchanged_calls.clear()
+        cx._client.get_batch = _count_batch  # type: ignore[method-assign]  # noqa: SLF001
+        try:
+            live_unchanged.commit()
+        finally:
+            cx._client.get_batch = orig_get_batch  # type: ignore[method-assign]  # noqa: SLF001
+        assert not unchanged_calls, "unchanged live commit at base needs zero extra get_batch calls"
+        assert live_unchanged.receipt is not None
+        assert live_unchanged.receipt.status == "unchanged"
+        assert live_unchanged.receipt.resolved.coordinate == acc_demote.receipt.accepted_coordinate
+        live_u_res = live_unchanged.receipt.resolved
+        assert json.dumps(live_u_res.to_dict())
+
+        expected_binding = acc_demote.receipt.resolved.lines["w3c.triage_pipe"].bindings["reduce"]
+        assert "/" in expected_binding and "#" in expected_binding
+        for u_res in (dry_u_res, live_u_res):
+            assert u_res.procedures["w3c.triage_pipe"].action == "unchanged"
+            assert u_res.providers["w3c.triage_pipe.provider"].action == "unchanged"
+            assert u_res.lines["w3c.triage_pipe"].action == "unchanged"
+            assert u_res.mandates["w3c.triage_pipe.mandate"].action == "unchanged"
+            assert u_res.policy_deltas == ()
+            assert u_res.lines["w3c.triage_pipe"].bindings["reduce"] == expected_binding
+        _assert_pipeline_readback_matches(cx, acc_demote.receipt.accepted_coordinate, live_u_res)
+
+        # ---- Part C: M2 (Procedure input edit with unchanged description & same code) ----
+        triage_pipe_v2 = Pipeline(
+            "w3c.triage_pipe",
+            inputs={
+                "feed": Read.file(
+                    "feed_v2.json",
+                    name="feed",
+                    capture_contract="w3c.feed",
+                    logical_source="w3c.feed",
+                )
+            },
+            output=Emit(
+                TriageTicket,
+                fields=("status", "severity"),
+                role="observation",
+                create="if_absent",
+            ),
+            fn=triage_fn,
+            description="Triage multi-predicate pipeline.",
+        )
+        plan_input_edit = triage_pipe_v2.plan(cx, line_name="w3c.triage_pipe")
+        assert plan_input_edit.resolved is not None
+        with cx.tx(because="Dry run Procedure input edit", dry_run=True) as dry_input_edit:
+            dry_input_edit.stage(triage_pipe_v2, line_name="w3c.triage_pipe")
+        with cx.tx(because="Propose Procedure input edit", accept="never") as prop_input_edit:
+            prop_input_edit.stage(triage_pipe_v2, line_name="w3c.triage_pipe")
+        assert (
+            prop_input_edit.receipt is not None and prop_input_edit.receipt.proposal_id is not None
+        )
+        review_input_edit = cx.proposal(prop_input_edit.receipt.proposal_id).review()
+        with cx.tx(because="Accept Procedure input edit") as acc_input_edit:
+            acc_input_edit.stage(triage_pipe_v2, line_name="w3c.triage_pipe")
+        assert (
+            acc_input_edit.receipt is not None
+            and acc_input_edit.receipt.accepted_coordinate is not None
+        )
+
+        for view in (
+            plan_input_edit.resolved,
+            dry_input_edit.receipt.resolved,
+            prop_input_edit.receipt.resolved,
+            review_input_edit.resolved,
+            acc_input_edit.receipt.resolved,
+        ):
+            assert view.procedures["w3c.triage_pipe"].action == "revised"
+            assert {d.field for d in view.procedures["w3c.triage_pipe"].policy_deltas} == {
+                "definition_digest"
+            }
+            assert view.lines["w3c.triage_pipe"].action == "revised"
+            assert {d.field for d in view.lines["w3c.triage_pipe"].policy_deltas} == {"procedure"}
+        for view in (
+            plan_input_edit.resolved,
+            dry_input_edit.receipt.resolved,
+            prop_input_edit.receipt.resolved,
+            acc_input_edit.receipt.resolved,
+        ):
+            assert view.providers["w3c.triage_pipe.provider"].action == "unchanged"
+            assert view.providers["w3c.triage_pipe.provider"].policy_deltas == ()
+        for compiled in (review_input_edit.resolved, acc_input_edit.receipt.resolved):
+            assert (
+                dry_input_edit.receipt.resolved.procedures["w3c.triage_pipe"].policy_deltas
+                == compiled.procedures["w3c.triage_pipe"].policy_deltas
+            )
+            assert (
+                dry_input_edit.receipt.resolved.lines["w3c.triage_pipe"].policy_deltas
+                == compiled.lines["w3c.triage_pipe"].policy_deltas
+            )
+        _assert_pipeline_readback_matches(
+            cx, acc_input_edit.receipt.accepted_coordinate, acc_input_edit.receipt.resolved
+        )
+        # Historical readback at triage_coord1 still matches after multiple revisions!
+        _assert_pipeline_readback_matches(cx, triage_coord1, create_triage.receipt.resolved)
+
+        # ---- Part D: B2 (Line parameters revision + MappingProxyType + bounded preflight) ----
+        param_pipe = Pipeline(
+            "w3c.param_pipe",
+            inputs={
+                "feed": cx.file_input(
+                    "feed",
+                    capture_contract="w3c.feed",
+                    logical_source="w3c.feed",
+                )
+            },
+            output=Emit(TriageTicket, fields=("status",), role="observation"),
+            fn=triage_fn,
+            description="Parameterized pipeline.",
+        )
+        with cx.tx(because="Install parameterized pipeline") as init_param:
+            init_param.stage(
+                param_pipe,
+                line_name="w3c.param_pipe",
+                parameters={"path": "v1.json"},
+                expires="30d",
+            )
+        assert init_param.receipt is not None and init_param.receipt.accepted_coordinate is not None
+        param_coord1 = init_param.receipt.accepted_coordinate
+        _assert_pipeline_readback_matches(cx, param_coord1, init_param.receipt.resolved)
+
+        plan_param = param_pipe.plan(
+            cx,
+            line_name="w3c.param_pipe",
+            parameters={"path": "v2.json"},
+        )
+        assert plan_param.resolved is not None
+
+        # Spy _pipeline_preview_pins to verify zero ledger/Git/SQL reads inside preview pin build.
+        inst = get_playbill_manager().get(instance_id)
+        orig_preview_pins = write_verbs._pipeline_preview_pins  # noqa: SLF001
+        preview_pin_stats = {"calls": 0, "blob_reads": 0, "history_reads": 0}
+
+        def _guarded_preview_pins(plan: Any, changed: Mapping[str, bytes]) -> Any:
+            preview_pin_stats["calls"] += 1
+            orig_blob = inst.blob_at
+            orig_hist = inst.accepted_history_reader
+
+            def _no_blob(*args: Any, **kwargs: Any) -> Any:
+                preview_pin_stats["blob_reads"] += 1
+                return orig_blob(*args, **kwargs)
+
+            def _no_hist(*args: Any, **kwargs: Any) -> Any:
+                preview_pin_stats["history_reads"] += 1
+                return orig_hist(*args, **kwargs)
+
+            monkeypatch.setattr(inst, "blob_at", _no_blob)
+            monkeypatch.setattr(inst, "accepted_history_reader", _no_hist)
+            try:
+                return orig_preview_pins(plan, changed)
+            finally:
+                monkeypatch.setattr(inst, "blob_at", orig_blob)
+                monkeypatch.setattr(inst, "accepted_history_reader", orig_hist)
+
+        monkeypatch.setattr(write_verbs, "_pipeline_preview_pins", _guarded_preview_pins)
+        with cx.tx(because="Dry run Line parameters revision", dry_run=True) as dry_param:
+            dry_param.stage(
+                param_pipe,
+                line_name="w3c.param_pipe",
+                parameters={"path": "v2.json"},
+            )
+        assert preview_pin_stats == {"calls": 1, "blob_reads": 0, "history_reads": 0}
+
+        with cx.tx(because="Propose Line parameters revision", accept="never") as prop_param:
+            prop_param.stage(
+                param_pipe,
+                line_name="w3c.param_pipe",
+                parameters={"path": "v2.json"},
+            )
+        assert prop_param.receipt is not None and prop_param.receipt.proposal_id is not None
+        review_param = cx.proposal(prop_param.receipt.proposal_id).review()
+        with cx.tx(because="Accept Line parameters revision") as acc_param:
+            acc_param.stage(
+                param_pipe,
+                line_name="w3c.param_pipe",
+                parameters={"path": "v2.json"},
+            )
+        assert acc_param.receipt is not None and acc_param.receipt.accepted_coordinate is not None
+
+        assert dry_param.receipt is not None
+        expected_param_deltas = review_param.resolved.lines["w3c.param_pipe"].policy_deltas
+        assert {d.field for d in expected_param_deltas} == {"parameters"}
+        for view in (
+            plan_param.resolved,
+            dry_param.receipt.resolved,
+            prop_param.receipt.resolved,
+            review_param.resolved,
+            acc_param.receipt.resolved,
+        ):
+            line_deltas = view.lines["w3c.param_pipe"].policy_deltas
+            assert line_deltas == expected_param_deltas
+            assert type(line_deltas[0].before) is dict
+            assert type(line_deltas[0].after) is dict
+            assert "mappingproxy" not in line_deltas[0].summary
+            assert json.dumps(view.to_dict())
+        _assert_pipeline_readback_matches(
+            cx, acc_param.receipt.accepted_coordinate, acc_param.receipt.resolved
+        )
+        _assert_pipeline_readback_matches(cx, param_coord1, init_param.receipt.resolved)
+
+        # Nested MappingProxyType inside parameters is also normalized and JSON-serializable.
+        line_spec_before = init_param.receipt.resolved.lines["w3c.param_pipe"].artifact
+        assert line_spec_before is not None
+        nested_proxy = MappingProxyType({"cfg": MappingProxyType({"threshold": 2})})
+        nested_deltas = _line_deltas(
+            line_spec_before,
+            authority=line_spec_before.max_authority,
+            procedure=line_spec_before.procedure.artifact_digest,
+            bindings=init_param.receipt.resolved.lines["w3c.param_pipe"].bindings,
+            parameters=nested_proxy,
+        )
+        assert len(nested_deltas) == 1
+        assert type(nested_deltas[0].after) is dict
+        assert type(nested_deltas[0].after["cfg"]) is dict
+        assert "mappingproxy" not in nested_deltas[0].summary
+        assert json.dumps(nested_deltas[0].to_dict())
+        nested_line = ResolvedLine(
+            name="w3c.param_pipe",
+            procedure_name="w3c.param_pipe",
+            action="revised",
+            attribution={"parameters": "explicit"},
+            parameters=nested_proxy,
+            policy_deltas=nested_deltas,
+        )
+        assert json.dumps(nested_line.to_dict())
     finally:
         gen.close()

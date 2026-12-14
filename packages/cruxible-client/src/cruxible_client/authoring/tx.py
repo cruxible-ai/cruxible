@@ -3455,7 +3455,7 @@ class Tx:
         if not self._definitions and not self._changes and not self._docs and not self._sources:
             resolved_unchanged = (
                 self._resolved.with_coordinate(
-                    self._schema_base_coordinate,
+                    None if self._dry_run else self._schema_base_coordinate,
                     base_coordinate=self._schema_base_coordinate,
                 )
                 if len(self._resolved) > 0
@@ -3608,10 +3608,21 @@ class Tx:
                     base_coordinate=eff_base_coord,
                 )
         elif status == "unchanged":
-            resolved_pinned = self._resolved.with_coordinate(
-                outcome.accepted_coordinate or eff_base_coord,
-                base_coordinate=eff_base_coord,
-            )
+            unchanged_coord = outcome.accepted_coordinate or eff_base_coord
+            if unchanged_coord is not None:
+                resolved_pinned = hydrate_accepted_pipeline_resolved(
+                    self._cx,
+                    self._resolved,
+                    accepted_coordinate=unchanged_coord,
+                    base_coordinate=eff_base_coord,
+                    unchanged=True,
+                    pin_coordinate=not self._dry_run,
+                )
+            else:
+                resolved_pinned = self._resolved.with_coordinate(
+                    None,
+                    base_coordinate=eff_base_coord,
+                )
         else:
             resolved_pinned = self._resolved.with_coordinate(
                 None,

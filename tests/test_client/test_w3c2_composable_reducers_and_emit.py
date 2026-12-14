@@ -420,6 +420,14 @@ def test_multi_step_linear_and_branching_end_to_end_plan_test_stage_and_live_run
         rows_v2, _ = pipe_v2.test(events=sample_payload)
         assert rows_v2 is not None and rows_v2["tickets"][0]["score"] == 800
         # Every step has a named slot, with no slot literally called "reduce".
+        coord1 = tx.receipt.accepted_coordinate
+        assert coord1 is not None
+        from tests.test_client.test_w3c_grant_preview_and_resolved_output import (
+            _assert_pipeline_readback_matches,
+        )
+
+        _assert_pipeline_readback_matches(cx, coord1, tx.receipt.resolved)
+
         preview = pipe_v2.plan(cx, renew_mandate=True, expires="P30D")
         assert preview.resolved is not None
         prior = next(iter(tx.receipt.resolved.providers.values()))
@@ -427,13 +435,47 @@ def test_multi_step_linear_and_branching_end_to_end_plan_test_stage_and_live_run
         assert provider.action == "revised"
         assert provider.predecessor == prior.artifact
         assert {d.field for d in provider.policy_deltas} == {"source_digest"}
+
+        with cx.tx(because="Dry run multi-step revision", dry_run=True) as dry_rev_tx:
+            dry_rev_tx.stage(pipe_v2, renew_mandate=True, expires="P30D")
+        assert dry_rev_tx.receipt is not None
+        assert dry_rev_tx.receipt.resolved.coordinate is None
+        assert json.dumps(dry_rev_tx.receipt.resolved.to_dict())
+
+        with cx.tx(because="Propose multi-step revision", accept="never") as prop_rev_tx:
+            prop_rev_tx.stage(pipe_v2, renew_mandate=True, expires="P30D")
+        assert prop_rev_tx.receipt is not None and prop_rev_tx.receipt.proposal_id is not None
+        rev_review = cx.proposal(prop_rev_tx.receipt.proposal_id).review()
+
         with cx.tx(because="Revise multi-step pipeline with updated multiplier") as rev_tx:
             rev_tx.stage(pipe_v2, renew_mandate=True, expires="P30D")
         assert rev_tx.receipt is not None and rev_tx.receipt.status == "accepted"
-        assert (
-            rev_tx.receipt.resolved.providers[prior.provider_name].policy_deltas
-            == provider.policy_deltas
-        )
+        coord2 = rev_tx.receipt.accepted_coordinate
+        assert coord2 is not None and coord2.git_oid != coord1.git_oid
+
+        dry_res = dry_rev_tx.receipt.resolved
+        acc_res = rev_tx.receipt.resolved
+        for compiled in (rev_review.resolved, acc_res):
+            assert (
+                dry_res.providers[prior.provider_name].build_key
+                == compiled.providers[prior.provider_name].build_key
+            )
+            assert (
+                compiled.providers[prior.provider_name].policy_deltas
+                == dry_res.providers[prior.provider_name].policy_deltas
+                == provider.policy_deltas
+            )
+            assert (
+                dry_res.lines["w3c2a.branch_triage"].bindings
+                == compiled.lines["w3c2a.branch_triage"].bindings
+            )
+            assert (
+                dry_res.lines["w3c2a.branch_triage"].policy_deltas
+                == compiled.lines["w3c2a.branch_triage"].policy_deltas
+            )
+        _assert_pipeline_readback_matches(cx, coord2, acc_res)
+        # Historical readback pinned to coord1 remains byte-identical after coord2 lands.
+        _assert_pipeline_readback_matches(cx, coord1, tx.receipt.resolved)
         cx.refresh()
         run_v2 = cx.line("w3c2a.branch_triage").run()
         assert run_v2.receipt is not None
