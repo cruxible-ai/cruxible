@@ -3927,8 +3927,17 @@ class Pipeline:
                 if wheelhouse is not None and not Path(wheelhouse).is_dir():
                     raise PipelineError(f"--wheelhouse {wheelhouse} is not a directory")
                 if at is not None:
-                    selected = self._pinned_reader()._get(
-                        f"Procedure:{self.name}", "proof", None, None, at_text=at
+                    from cruxible_client.contracts.get_reads import GetRequest
+
+                    selected = self._cx._client.get(
+                        self._cx._instance_id,
+                        request=GetRequest(
+                            ref=f"Procedure:{self.name}",
+                            detail="proof",
+                            at=at,
+                            surface="sdk",
+                            full_coordinate=True,
+                        ),
                     )
                     if (
                         selected.accepted_coordinate is None

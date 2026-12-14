@@ -174,7 +174,10 @@ def test_tx_round_trip_bare_refs_composite_key_and_note(
     rows = cx.query(KIND, where=[{"field": "governs", "eq": raw_path}], select=["title"]).rows
     assert {r["subject"] for r in rows} == {f"{KIND}/wi-2", f"{KIND}/wi-3"}
 
-    # Stale pinned coordinate refuses foreign SubjectRef.
+    # Pinned session refuses foreign SubjectRef with clear pinned-session repair.
     new_ref = SubjectRef(f"{KIND}/wi-1", cx.coordinate)
-    with pytest.raises(ValueError, match="has moved"):
+    with pytest.raises(
+        ValueError,
+        match=rf"pinned to {old_coord.git_oid}.*{cx.coordinate.git_oid}.*cx\.at\(",
+    ):
         cx.at(old_coord).get(new_ref)

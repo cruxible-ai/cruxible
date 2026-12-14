@@ -1302,6 +1302,10 @@ class Cruxible:
             raise ValueError("Cruxible has not installed an orientation coordinate")
         return self._coordinate
 
+    _OID_PREFIX_RE = re.compile(r"^[0-9a-f]{12,64}$")
+    _GEN_NUMBER_RE = re.compile(r"^[0-9]{1,11}$")
+    _QUERY_CURSOR_OID_RE = re.compile(r"^[0-9a-f]{16}$")
+
     def at(self, coordinate: AcceptedCoordinate | api.AcceptedCoordinate) -> Cruxible:
         """Borrow an explicitly pinned reading/authoring context, without I/O.
 
@@ -1309,9 +1313,14 @@ class Cruxible:
         Writes still undergo current daemon admission and may reject stale input.
         The owning connection must remain open; closing this borrowed context
         does not close its parent's transport. Operational queues remain live.
+        Calling ``at(...)`` with a different coordinate on an already-pinned
+        session refuses; call ``cx.at(...)`` on the unpinned client instead.
 
         Next: any read on the returned context, e.g. ``cx.at(coordinate).get(ref)``.
         """
+        target = AcceptedCoordinate.model_validate(coordinate.model_dump(mode="json"))
+        if self._pinned:
+            self._assert_coordinate(target, source="repin")
         result = Cruxible(
             client=self._client,
             instance_id=self._instance_id,
@@ -1319,7 +1328,7 @@ class Cruxible:
             access_profile=self._access_profile,
             clock=self._clock,
         )
-        result._coordinate = AcceptedCoordinate.model_validate(coordinate.model_dump(mode="json"))
+        result._coordinate = target
         result._pinned = True
         result._owns_client = False
         # The pinned context is the same connection: the same remembered context.
@@ -1327,12 +1336,209 @@ class Cruxible:
         result._environ = self._environ
         return result
 
+    @staticmethod
+    def _is_full_coordinate(value: object) -> bool:
+        return isinstance(value, AcceptedCoordinate) or (
+            isinstance(getattr(value, "git_oid", None), str)
+            and isinstance(getattr(value, "semantic_root", None), str)
+            and isinstance(getattr(value, "generation_root", None), str)
+            and isinstance(getattr(value, "compiler_digest", None), str)
+        )
+
+    def _pinned_conflict_error(
+        self,
+        requested: str,
+        *,
+        source: Literal["request", "reference", "cursor", "repin"] = "request",
+    ) -> ValueError:
+        pinned_oid = self.coordinate.git_oid
+        if source == "cursor":
+            return ValueError(
+                f"this session is pinned to {pinned_oid}; cannot continue a cursor from "
+                f"conflicting coordinate {requested}. Repair: continue on the unpinned client "
+                f"or use cx.at({requested}) on the unpinned client"
+            )
+        if source == "reference":
+            return ValueError(
+                f"this session is pinned to {pinned_oid}; cannot use a reference from "
+                f"conflicting coordinate {requested}. Repair: use cx.at({requested}) "
+                f"on the unpinned client"
+            )
+        if source == "repin":
+            return ValueError(
+                f"this session is pinned to {pinned_oid}; cannot re-pin to conflicting "
+                f"coordinate {requested}. Repair: call cx.at({requested}) on the unpinned client"
+            )
+        return ValueError(
+            f"this session is pinned to {pinned_oid}; cannot read at conflicting coordinate "
+            f"{requested}. Repair: omit at= to read at the pinned coordinate, or use "
+            f"cx.at({requested}) on the unpinned client"
+        )
+
+    def _resolve_read_selector(
+        self,
+        at: AcceptedCoordinate | api.AcceptedCoordinate | GetCoordinate | str | None = None,
+        *,
+        ref_coordinate: AcceptedCoordinate | None = None,
+        source: Literal["request", "reference"] = "request",
+    ) -> tuple[api.AcceptedCoordinate | None, str | None]:
+        """Resolve an optional ``at=`` selector (and optional typed-ref coordinate).
+
+        Returns ``(expected_coordinate, at_text)`` where at most one is set. On a
+        pinned session, enforces ``self.coordinate`` across every selector form
+        (full coordinates, ``GetCoordinate``, full/prefix git OIDs, generation
+        numbers, and typed references) and refuses conflicting selectors before
+        issuing any read.
+        """
+        if self._pinned:
+            pin = self.coordinate
+            pin_api = _api_coordinate(pin)
+            if ref_coordinate is not None:
+                self._assert_coordinate(ref_coordinate, source="reference")
+            if at is None:
+                return pin_api, None
+            if self._is_full_coordinate(at):
+                cand = _coordinate(cast(api.AcceptedCoordinate, at))
+                self._assert_coordinate(cand, source=source)
+                return pin_api, None
+            if isinstance(at, GetCoordinate):
+                oid = at.git_oid
+                if self._OID_PREFIX_RE.fullmatch(oid) and pin.git_oid.startswith(oid):
+                    return pin_api, None
+                raise self._pinned_conflict_error(oid, source=source)
+            if isinstance(at, str):
+                if at == pin.git_oid:
+                    return pin_api, None
+                if self._OID_PREFIX_RE.fullmatch(at):
+                    if pin.git_oid.startswith(at):
+                        return pin_api, None
+                    raise self._pinned_conflict_error(at, source=source)
+                if self._GEN_NUMBER_RE.fullmatch(at):
+                    head = self._client.head(self._instance_id, at=at)
+                    resolved = _coordinate(head.coordinate)
+                    if resolved == pin:
+                        return pin_api, None
+                    raise self._pinned_conflict_error(f"{at} ({resolved.git_oid})", source=source)
+                raise self._pinned_conflict_error(at, source=source)
+            raise TypeError(f"unsupported at= coordinate selector: {type(at).__name__}")
+
+        if at is None:
+            if ref_coordinate is not None:
+                return _api_coordinate(ref_coordinate), None
+            return None, None
+        if self._is_full_coordinate(at):
+            return _api_coordinate(_coordinate(cast(api.AcceptedCoordinate, at))), None
+        if isinstance(at, GetCoordinate):
+            return None, at.git_oid
+        if isinstance(at, str):
+            return None, at
+        raise TypeError(f"unsupported at= coordinate selector: {type(at).__name__}")
+
+    def _resolve_source_at(
+        self,
+        at: AcceptedCoordinate | api.AcceptedCoordinate | GetCoordinate | str | None = None,
+    ) -> str | None:
+        expected, at_text = self._resolve_read_selector(at)
+        if expected is not None:
+            return expected.git_oid
+        return at_text
+
+    def _assert_pinned_cursor(
+        self,
+        cursor: object,
+        *,
+        kind: Literal["query", "list", "since", "audit", "readings"],
+    ) -> None:
+        """Refuse any continuation cursor bound to a different coordinate when pinned."""
+        if not self._pinned or cursor is None:
+            return
+        if kind == "query":
+            if isinstance(cursor, str):
+                parts = cursor.split(".")
+                if (
+                    len(parts) == 6
+                    and parts[0] == "q2"
+                    and self._QUERY_CURSOR_OID_RE.fullmatch(parts[1])
+                    and not self.coordinate.git_oid.startswith(parts[1])
+                ):
+                    raise self._pinned_conflict_error(parts[1], source="cursor")
+            return
+        if kind == "since":
+            head_coord = (
+                cursor.head_coordinate
+                if isinstance(cursor, api.SinceCursor)
+                else cursor.get("head_coordinate")
+                if isinstance(cursor, Mapping)
+                else None
+            )
+            if head_coord is not None and (
+                isinstance(head_coord, Mapping) or self._is_full_coordinate(head_coord)
+            ):
+                try:
+                    cand = _coordinate(cast(Any, head_coord))
+                except Exception:  # noqa: BLE001
+                    return
+                self._assert_coordinate(cand, source="cursor")
+            return
+        if kind == "audit":
+            audit_coord = (
+                cursor.coordinate
+                if isinstance(cursor, api.AuditCursor)
+                else cursor.get("coordinate")
+                if isinstance(cursor, Mapping)
+                else None
+            )
+            if audit_coord is not None and (
+                isinstance(audit_coord, Mapping) or self._is_full_coordinate(audit_coord)
+            ):
+                try:
+                    cand = _coordinate(cast(Any, audit_coord))
+                except Exception:  # noqa: BLE001
+                    return
+                self._assert_coordinate(cand, source="cursor")
+            return
+        if not isinstance(cursor, str):
+            return
+        import base64
+        import binascii
+
+        try:
+            padded = cursor + "=" * (-len(cursor) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+        except (UnicodeError, ValueError, binascii.Error):
+            return
+        if not isinstance(payload, dict):
+            return
+        if kind == "readings":
+            raw_at = payload.get("at")
+            if isinstance(raw_at, Mapping):
+                try:
+                    cand = _coordinate(raw_at)
+                except Exception:  # noqa: BLE001
+                    return
+                self._assert_coordinate(cand, source="cursor")
+            return
+        raw_coord = payload.get("coordinate")
+        if not isinstance(raw_coord, Mapping):
+            return
+        git_oid = raw_coord.get("git_oid")
+        if not isinstance(git_oid, str):
+            return
+        if git_oid != self.coordinate.git_oid:
+            raise self._pinned_conflict_error(git_oid, source="cursor")
+        for field_name in ("semantic_root", "generation_root", "compiler_digest"):
+            val = raw_coord.get(field_name)
+            if isinstance(val, str) and val != getattr(self.coordinate, field_name):
+                raise self._pinned_conflict_error(
+                    f"{git_oid} (different coordinate digest)", source="cursor"
+                )
+
     def _read_at(
         self, coordinate: AcceptedCoordinate | None = None
     ) -> api.AcceptedCoordinate | None:
         if coordinate is not None:
             if self._pinned:
-                self._assert_coordinate(coordinate)
+                self._assert_coordinate(coordinate, source="reference")
             return _api_coordinate(coordinate)
         return _api_coordinate(self.coordinate) if self._pinned else None
 
@@ -1368,9 +1574,7 @@ class Cruxible:
         ``plan()`` / ``apply()``.
         """
 
-        from cruxible_client.authoring.source_file import Sources
-
-        return Sources(self)
+        return _make_cruxible_sources(self)
 
     @property
     def block(self) -> ProjectionBlocks:
@@ -1595,11 +1799,7 @@ class Cruxible:
         Next: grep ``.cruxible/floor/current/`` for what it wrote.
         """
 
-        coordinate = (
-            None
-            if at is None
-            else api.AcceptedCoordinate.model_validate(at.model_dump(mode="json"))
-        )
+        coordinate, _ = self._resolve_read_selector(at)
         return refresh_workspace_floor(
             self._client, self._instance_id, workspace=self._workspace_root, at=coordinate
         )
@@ -2485,12 +2685,19 @@ class Cruxible:
         from cruxible_client.authoring.backlink_sections import observe_drift, section_source
 
         text: str | None
+        ref_coord: AcceptedCoordinate | None = None
         if ref is None or isinstance(ref, str):
             text = ref
         elif isinstance(ref, SubjectRef):
             text = ref.address
+            ref_coord = ref.coordinate
         else:
             text = f"ClaimType:{ref.address}"
+            ref_coord = ref.coordinate
+        if self._pinned:
+            if ref_coord is not None:
+                self._assert_coordinate(ref_coord, source="reference")
+            self._assert_pinned_cursor(cursor, kind="list")
         at_coord = None if self._coordinate is None else _api_coordinate(self.coordinate)
         request = BacklinksRequest(
             ref=text,
@@ -2513,8 +2720,11 @@ class Cruxible:
             at=at_coord,
             surface="sdk",
         )
+        raw = self._client.backlinks(self._instance_id, request=request)
+        if self._pinned and not self.coordinate.git_oid.startswith(raw.coordinate.git_oid):
+            raise ValueError("accepted read returned a different requested coordinate")
         return observe_drift(
-            self._client.backlinks(self._instance_id, request=request),
+            raw,
             self._workspace_root,
             client=self._client,
             instance_id=self._instance_id,
@@ -2880,12 +3090,13 @@ class Cruxible:
         ``pins``, ``sources``, ``capture_contracts``, ``citations`` (restricted
         locators redacted unless caller holds ``cruxible_body_read_restricted``),
         and per-kind views ``v_<kind>`` (and non-colliding ``<kind_with_underscores>``).
+
+        Next: inspect ``result.rows`` or ``cx.get(ref)`` on a returned Subject or Claim ID.
         """
-        at_ref = at.git_oid if isinstance(at, GetCoordinate) else at
-        expected = None if isinstance(at_ref, str) else self._read_at(at_ref)
+        expected, at_text = self._resolve_read_selector(at)
         prepared_at: AcceptedCoordinate | str | None = (
-            at_ref
-            if isinstance(at_ref, str)
+            at_text
+            if at_text is not None
             else None
             if expected is None
             else AcceptedCoordinate.model_validate(expected.model_dump(mode="json"))
@@ -2986,7 +3197,8 @@ class Cruxible:
         )
         return self._run_query_request(
             request,
-            at=at.git_oid if isinstance(at, GetCoordinate) else at,
+            at=at,
+            ref_coordinate=name.coordinate if isinstance(name, QueryRef) else None,
             evaluation_time=evaluation_time,
         )
 
@@ -2994,10 +3206,12 @@ class Cruxible:
         self,
         request: api.QueryRequest,
         *,
-        at: AcceptedCoordinate | str | None = None,
+        at: AcceptedCoordinate | GetCoordinate | str | None = None,
+        ref_coordinate: AcceptedCoordinate | None = None,
         evaluation_time: datetime | str | None = None,
     ) -> QueryResult:
-        expected = None if isinstance(at, str) else self._read_at(at)
+        expected, at_text = self._resolve_read_selector(at, ref_coordinate=ref_coordinate)
+        self._assert_pinned_cursor(request.cursor, kind="query")
         # A continuation keeps the instant its first page pinned; only a new
         # query takes the connection clock.
         when = (
@@ -3008,8 +3222,8 @@ class Cruxible:
         prepared = request.model_copy(
             update={
                 "at": (
-                    at
-                    if isinstance(at, str)
+                    at_text
+                    if at_text is not None
                     else None
                     if expected is None
                     else AcceptedCoordinate.model_validate(expected.model_dump(mode="json"))
@@ -3194,13 +3408,17 @@ class Cruxible:
                     *where,
                     *({"field": key, "eq": val} for key, val in filters.items()),
                 ]
+        expected, at_text = self._resolve_read_selector(at)
+        effective_at: AcceptedCoordinate | str | None = (
+            _coordinate(expected) if expected is not None else at_text
+        )
         if isinstance(model, str):
             return list_kind_rows(
                 self,
                 model,
                 where=merged_where,
                 limit=limit,
-                at=at,
+                at=effective_at,
                 include_retired=include_retired,
             )
         return list_subjects(
@@ -3208,7 +3426,7 @@ class Cruxible:
             model,
             where=merged_where,
             limit=limit,
-            at=at,
+            at=effective_at,
             include_retired=include_retired,
         )
 
@@ -3322,25 +3540,39 @@ class Cruxible:
         if isinstance(ref, type) and issubclass(ref, _SubjectBase):
             if subject_id is None:
                 raise TypeError(f"cx.get({ref.__name__}, id) requires a subject id or Ref")
+            typed_ref_coord: AcceptedCoordinate | None = None
+            resolved_subject_id: Any = subject_id
+            if isinstance(cast(object, subject_id), TypedRef):
+                typed_subject = cast(TypedRef, subject_id)
+                if typed_subject.kind is not RefKind.SUBJECT:
+                    raise ReferenceKindError(
+                        f"expected subject reference, received {typed_subject.kind.value}"
+                    )
+                typed_ref_coord = typed_subject.coordinate
+                resolved_subject_id = typed_subject.address
+            expected, at_text = self._resolve_read_selector(at, ref_coordinate=typed_ref_coord)
+            effective_at: AcceptedCoordinate | str | None = (
+                _coordinate(expected) if expected is not None else at_text
+            )
             from cruxible_client.authoring.tx import read_subject
 
-            return read_subject(self, ref, subject_id, at=at)
+            return read_subject(self, ref, resolved_subject_id, at=effective_at)
         if subject_id is not None:
             raise TypeError(
                 "cx.get(ref) only takes a second positional subject_id when ref is a Subject class"
             )
         if isinstance(ref, SourceRef):
-            return self._source_card(ref)
-        coordinate: AcceptedCoordinate | None = None
-        at_text: str | None = None
-        if isinstance(at, GetCoordinate):
-            at_text = at.git_oid
-        elif isinstance(at, str):
-            at_text = at
+            expected, at_text = self._resolve_read_selector(at, ref_coordinate=ref.coordinate)
+            return self._source_card(
+                ref,
+                coordinate=None if expected is None else _coordinate(expected),
+                at_text=at_text,
+            )
+        ref_coordinate: AcceptedCoordinate | None = None
         if isinstance(ref, str):
             text = ref
         else:
-            coordinate = ref.coordinate
+            ref_coordinate = ref.coordinate
             prefixes = {
                 RefKind.SUBJECT: "",
                 RefKind.CLAIM: "",
@@ -3351,8 +3583,8 @@ class Cruxible:
             if ref.kind not in prefixes:
                 raise ReferenceKindError(f"get does not read {ref.kind.value} references")
             text = prefixes[ref.kind] + ref.address
-        if isinstance(at, AcceptedCoordinate):
-            coordinate = at
+        expected, at_text = self._resolve_read_selector(at, ref_coordinate=ref_coordinate)
+        coordinate = None if expected is None else _coordinate(expected)
         window: ByteRange | None = None
         if isinstance(range, str):
             window = ByteRange.parse(range)
@@ -3474,10 +3706,14 @@ class Cruxible:
                 "this preview names no exact whole read; query with claims=True and pass "
                 "a Claim cell's preview"
             )
+        if self._pinned:
+            self._resolve_read_selector(read.at, source="reference")
         result = self._client.get(
             self._instance_id,
             request=GetRequest(ref=read.ref, detail=read.detail, at=read.at, surface="sdk"),
         )
+        if self._pinned and not self.coordinate.git_oid.startswith(result.coordinate.git_oid):
+            raise ValueError("accepted read returned a different requested coordinate")
         from cruxible_client.contracts.get_reads import GetEvidence
 
         if not isinstance(
@@ -3572,6 +3808,9 @@ class Cruxible:
                     f"and {read.at[:12]}); read each with read_whole"
                 )
             groups.setdefault(read.at, {})[read.ref] = preview
+        if self._pinned:
+            for at in groups:
+                self._resolve_read_selector(at, source="reference")
         values: dict[str, object] = {}
         for at, group in groups.items():
             batch: list[tuple[str, TruncatedText]] = []
@@ -3650,13 +3889,15 @@ class Cruxible:
     ) -> GetResult:
         # A git oid (or its prefix) is resolved by the daemon, as a query's is;
         # an accepted coordinate is checked against the answer.
-        requested = None if at_text is not None else self._read_at(coordinate)
+        requested, resolved_text = self._resolve_read_selector(
+            at_text if at_text is not None else coordinate
+        )
         request = GetRequest(
             ref=ref,
             detail=detail,
             range=window,
             field=field,
-            at=at_text if at_text is not None else requested,
+            at=resolved_text if resolved_text is not None else requested,
             evaluation_time=datetime.fromisoformat(self._evaluation_time()),
             surface="sdk",
             # The SDK pins every read, so it asks for the full coordinate
@@ -3680,6 +3921,8 @@ class Cruxible:
                     self._instance_id,
                     request=request.model_copy(update={"at": None, "cursor": page.next_cursor}),
                 )
+                if self._pinned:
+                    self._observe_read(_get_coordinate(page), expected=requested)
                 assert page.history is not None
                 items.extend(
                     page.history.events
@@ -3703,6 +3946,8 @@ class Cruxible:
                     self._instance_id,
                     request=request.model_copy(update={"at": None, "cursor": page.next_cursor}),
                 )
+                if self._pinned:
+                    self._observe_read(_get_coordinate(page), expected=requested)
                 assert page.runs is not None
                 runs.extend(page.runs.runs)
             result = result.model_copy(
@@ -3721,6 +3966,8 @@ class Cruxible:
                     self._instance_id,
                     request=request.model_copy(update={"at": None, "cursor": page.next_cursor}),
                 )
+                if self._pinned:
+                    self._observe_read(_get_coordinate(page), expected=requested)
                 assert page.incoming is not None
                 pointing.extend(page.incoming.claims)
             result = result.model_copy(
@@ -3740,6 +3987,8 @@ class Cruxible:
                     self._instance_id,
                     request=request.model_copy(update={"at": None, "cursor": page.next_cursor}),
                 )
+                if self._pinned:
+                    self._observe_read(_get_coordinate(page), expected=requested)
                 assert page.pairs is not None
                 for group in page.pairs.groups:
                     last = groups[-1] if groups else None
@@ -3768,6 +4017,8 @@ class Cruxible:
                     self._instance_id,
                     request=request.model_copy(update={"at": None, "cursor": page.next_cursor}),
                 )
+                if self._pinned:
+                    self._observe_read(_get_coordinate(page), expected=requested)
                 assert page.backlinks is not None
                 links.extend(page.backlinks.links)
             from cruxible_client.authoring.backlink_sections import observe_get_drift
@@ -3797,6 +4048,8 @@ class Cruxible:
                     self._instance_id,
                     request=request.model_copy(update={"at": None, "cursor": page.next_cursor}),
                 )
+                if self._pinned:
+                    self._observe_read(_get_coordinate(page), expected=requested)
                 assert page.notes is not None
                 notes.extend(page.notes.notes)
                 nexts.extend(page.notes.next)
@@ -3828,11 +4081,18 @@ class Cruxible:
             )
         return result
 
-    def _source_card(self, ref: SourceRef) -> KnowledgeCard:
+    def _source_card(
+        self,
+        ref: SourceRef,
+        *,
+        coordinate: AcceptedCoordinate | None = None,
+        at_text: str | None = None,
+    ) -> KnowledgeCard:
         """A registered Source (from the governed ledger) or legacy catalog file."""
 
         from cruxible_client.contracts.workspace_layout import workspace_path
 
+        resolved_coord = coordinate if coordinate is not None else ref.coordinate
         entry = None
         is_legacy_catalog = False
         if self._workspace is not None:
@@ -3849,7 +4109,13 @@ class Cruxible:
                         entry = None
                     break
         if entry is not None and entry.document_id is not None:
-            result = self._get(f"Document:{entry.document_id}", "summary", None, ref.coordinate)
+            result = self._get(
+                f"Document:{entry.document_id}",
+                "summary",
+                None,
+                resolved_coord,
+                at_text=at_text,
+            )
             return KnowledgeCard(
                 RefKind.SOURCE,
                 ref.address,
@@ -3859,10 +4125,16 @@ class Cruxible:
             )
         if entry is not None and is_legacy_catalog:
             return KnowledgeCard(
-                RefKind.SOURCE, ref.address, ref.coordinate, entry.model_dump(mode="json")
+                RefKind.SOURCE, ref.address, resolved_coord, entry.model_dump(mode="json")
             )
         try:
-            result = self._get(f"Source:{ref.address}", "summary", None, ref.coordinate)
+            result = self._get(
+                f"Source:{ref.address}",
+                "summary",
+                None,
+                resolved_coord,
+                at_text=at_text,
+            )
             return KnowledgeCard(
                 RefKind.SOURCE,
                 ref.address,
@@ -3873,7 +4145,7 @@ class Cruxible:
         except Exception:  # noqa: BLE001 - fall back to local files.yaml entry when absent
             if entry is not None:
                 return KnowledgeCard(
-                    RefKind.SOURCE, ref.address, ref.coordinate, entry.model_dump(mode="json")
+                    RefKind.SOURCE, ref.address, resolved_coord, entry.model_dump(mode="json")
                 )
             raise
 
@@ -3919,6 +4191,7 @@ class Cruxible:
         """
 
         requested = self._read_at()
+        self._assert_pinned_cursor(cursor, kind="list")
         result = self._client.orient(
             self._instance_id,
             kind=kind,
@@ -3934,7 +4207,7 @@ class Cruxible:
         )
         self._observe_read(
             result.coordinate,
-            expected=requested if cursor is None else None,
+            expected=requested,
         )
         if self._workspace is None:
             # No workspace, no floor to compare: the floor is unknown, not stale.
@@ -4091,16 +4364,18 @@ class Cruxible:
         ``cx.get(ref)`` on a changed artifact.
         """
 
+        self._assert_pinned_cursor(cursor, kind="since")
+        requested = self._read_at()
         result = self._client.since(
             self._instance_id,
             generation=generation,
             access_profile=self._access_profile.model_dump(),
-            at=self._read_at(),
+            at=requested,
             max_rows=max_rows,
             max_bytes=max_bytes,
             cursor=cursor,
         )
-        self._observe_read(_coordinate(result.coordinate), expected=self._read_at())
+        self._observe_read(_coordinate(result.coordinate), expected=requested)
         return result
 
     def duplicates(
@@ -4119,7 +4394,11 @@ class Cruxible:
         ``canonical_form``.
         """
 
-        return self._client.duplicates(self._instance_id, kind=kind, limit=limit, cursor=cursor)
+        self._assert_pinned_cursor(cursor, kind="list")
+        result = self._client.duplicates(self._instance_id, kind=kind, limit=limit, cursor=cursor)
+        if self._pinned and result.git_oid != self.coordinate.git_oid:
+            raise self._pinned_conflict_error(result.git_oid, source="request")
+        return result
 
     def audit(
         self,
@@ -4136,22 +4415,36 @@ class Cruxible:
         examined.
         """
 
+        self._assert_pinned_cursor(cursor, kind="audit")
+        requested = self._read_at()
         result = self._client.audit(
             self._instance_id,
             evaluation_time=self._evaluation_time(),
             access_profile=self._access_profile.model_dump(),
-            at=self._read_at(),
+            at=requested,
             claim_type_identities=claim_type_identities,
             subject_kinds=subject_kinds,
             max_rows=max_rows,
             max_bytes=max_bytes,
             cursor=cursor,
         )
-        self._observe_read(_coordinate(result.coordinate), expected=self._read_at())
+        self._observe_read(_coordinate(result.coordinate), expected=requested)
         return result
 
-    def _assert_coordinate(self, coordinate: AcceptedCoordinate) -> None:
+    def _assert_coordinate(
+        self,
+        coordinate: AcceptedCoordinate,
+        *,
+        source: Literal["request", "reference", "cursor", "repin"] = "reference",
+    ) -> None:
         if coordinate != self.coordinate:
+            if self._pinned:
+                requested = (
+                    f"{coordinate.git_oid} (different coordinate digest)"
+                    if coordinate.git_oid == self.coordinate.git_oid
+                    else coordinate.git_oid
+                )
+                raise self._pinned_conflict_error(requested, source=source)
             raise ValueError(
                 f"this reference was read at {coordinate.git_oid[:12]}, but accepted state "
                 f"has moved to {self.coordinate.git_oid[:12]} (a write accepted since); "
@@ -4160,6 +4453,98 @@ class Cruxible:
 
     def _evaluation_time(self) -> str:
         return cast(str, format_datetime(self._clock()))
+
+
+def _make_cruxible_sources(cx: Cruxible) -> Sources:
+    """Build a ``Sources`` handle that enforces ``cx``'s pinned coordinate on reads."""
+
+    from cruxible_client.authoring.source_file import (
+        SourceExportResult,
+        SourcePlan,
+        Sources,
+        source_export_for,
+        source_plan_for,
+    )
+    from cruxible_client.contracts.sources import SourceClass, SourceListResponse
+
+    class _CruxibleSources(Sources):
+        def list(
+            self,
+            *,
+            source_class: SourceClass | None = None,
+            include_retired: bool = False,
+            root: str | None = None,
+            path: str | None = None,
+            limit: int = 200,
+            cursor: str | None = None,
+            at: AcceptedCoordinate | api.AcceptedCoordinate | GetCoordinate | str | None = None,
+        ) -> SourceListResponse:
+            pinned = self._cx._resolve_source_at(at)
+            response: SourceListResponse = self._cx._client.list_sources(
+                self._cx._instance_id,
+                source_class=source_class,
+                include_retired=include_retired,
+                root=root,
+                path=path,
+                after=cursor,
+                limit=limit,
+                at=pinned,
+            )
+            if self._cx._pinned and response.git_oid != self._cx.coordinate.git_oid:
+                raise ValueError("accepted read returned a different requested coordinate")
+            return response
+
+        def get(
+            self,
+            source_id: str,
+            *,
+            detail: Literal["summary", "history", "proof"] = "summary",
+            at: AcceptedCoordinate | api.AcceptedCoordinate | GetCoordinate | str | None = None,
+        ) -> Any:
+            ref = source_id if source_id.startswith("Source:") else f"Source:{source_id}"
+            return self._cx.get(ref, detail=detail, at=at)
+
+        def export(
+            self,
+            path: str | Path | None = None,
+            *,
+            force: bool = False,
+            at: AcceptedCoordinate | api.AcceptedCoordinate | GetCoordinate | str | None = None,
+        ) -> SourceExportResult:
+            pinned = self._cx._resolve_source_at(at)
+            result = source_export_for(
+                self._cx._client,
+                self._cx._instance_id,
+                workspace=self._cx._workspace_root,
+                path=None if path is None else Path(path),
+                force=force,
+                at=pinned,
+                surface="sdk",
+            )
+            if self._cx._pinned and result.coordinate != self._cx.coordinate:
+                raise ValueError("accepted read returned a different requested coordinate")
+            return result
+
+        def plan(
+            self,
+            path: str | Path | None = None,
+            *,
+            at: AcceptedCoordinate | api.AcceptedCoordinate | GetCoordinate | str | None = None,
+        ) -> SourcePlan:
+            pinned = self._cx._resolve_source_at(at)
+            result = source_plan_for(
+                self._cx._client,
+                self._cx._instance_id,
+                workspace=self._cx._workspace_root,
+                path=None if path is None else Path(path),
+                at=pinned,
+                surface="sdk",
+            )
+            if self._cx._pinned and result.coordinate != self._cx.coordinate:
+                raise ValueError("accepted read returned a different requested coordinate")
+            return result
+
+    return _CruxibleSources(cx)
 
 
 class ProjectionBlocks:
@@ -4725,10 +5110,18 @@ class Procedure:
         ``cx.get(f"ProcedureRun:{run.run_id}")``.
         """
 
-        if at is not None and self._coordinate is not None and at != self._coordinate:
-            raise ValueError("run coordinate differs from the pinned Procedure")
-        if at is not None:
-            self._coordinate = at
+        if self._playbill._pinned:
+            requested, _ = self._playbill._resolve_read_selector(
+                at, ref_coordinate=self._coordinate
+            )
+            assert requested is not None
+            self._coordinate = _coordinate(requested)
+        else:
+            if at is not None and self._coordinate is not None and at != self._coordinate:
+                raise ValueError("run coordinate differs from the pinned Procedure")
+            if at is not None:
+                self._coordinate = at
+            requested = self._playbill._read_at(at or self._coordinate)
         if input is not None and not isinstance(input, Record):
             raise TypeError("Procedure.run requires a record made by procedure.input")
         if parameters is not None and not isinstance(parameters, Record):
@@ -4745,7 +5138,7 @@ class Procedure:
             self._playbill._instance_id,
             self._name,
             evaluation_time=self._playbill._evaluation_time(),
-            at=self._playbill._read_at(at or self._coordinate),
+            at=requested,
             input=normalize_canonical(normalized),
             parameters=supplied,
             bindings=bindings or None,
@@ -4775,9 +5168,14 @@ class Procedure:
         Next: ``batch[name]`` for one measurement.
         """
 
-        if at is not None and self._coordinate is not None and at != self._coordinate:
-            raise ValueError("measurement coordinate differs from the pinned Procedure")
-        requested = self._playbill._read_at(at or self._coordinate)
+        if self._playbill._pinned:
+            requested, _ = self._playbill._resolve_read_selector(
+                at, ref_coordinate=self._coordinate
+            )
+        else:
+            if at is not None and self._coordinate is not None and at != self._coordinate:
+                raise ValueError("measurement coordinate differs from the pinned Procedure")
+            requested = self._playbill._read_at(at or self._coordinate)
         run_id = run.run_id if isinstance(run, ProcedureRun) else run
         if isinstance(run, ProcedureRun) and run_id is None:
             raise ValueError(
@@ -4840,9 +5238,15 @@ class Procedure:
         Next: ``procedure.measure(run=...)`` to credit a run.
         """
 
-        if at is not None and self._coordinate is not None and at != self._coordinate:
-            raise ValueError("readings coordinate differs from the pinned Procedure")
-        requested = self._playbill._read_at(at or self._coordinate)
+        if self._playbill._pinned:
+            self._playbill._assert_pinned_cursor(cursor, kind="readings")
+            requested, _ = self._playbill._resolve_read_selector(
+                at, ref_coordinate=self._coordinate
+            )
+        else:
+            if at is not None and self._coordinate is not None and at != self._coordinate:
+                raise ValueError("readings coordinate differs from the pinned Procedure")
+            requested = self._playbill._read_at(at or self._coordinate)
         run_id = run.run_id if isinstance(run, ProcedureRun) else run
         result = self._playbill._client.list_procedure_readings(
             self._playbill._instance_id,

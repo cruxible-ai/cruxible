@@ -107,7 +107,13 @@ def test_explicit_refs_pin_live_reads_and_refuse_a_foreign_coordinate(connection
     client.coordinate = _MOVED_COORDINATE
     pb.get(ClaimRef("CLM-old", old))
     assert client.gets[-1].at == _COORDINATE
-    with pytest.raises(ValueError, match=r"has moved to .*; re-read at the current head"):
+    with pytest.raises(
+        ValueError,
+        match=(
+            rf"pinned to {old.git_oid}.*{new.git_oid}"
+            rf".*cx\.at\({new.git_oid}\) on the unpinned client"
+        ),
+    ):
         pb.at(old).get(ClaimRef("CLM-new", new))
     assert len(client.gets) == 1
 

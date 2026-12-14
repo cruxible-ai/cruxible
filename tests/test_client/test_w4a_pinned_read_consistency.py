@@ -1,0 +1,693 @@
+"""Real two-generation regression suite for W4A sdk-pinned-read-consistency (+ gen-566 wording).
+
+Verifies that a pinned SDK session (``snap = cx.at(coord_a)``) enforces ``coord_a``
+across every accepted-state read path (``get``, ``list``, ``query``, ``sources.list`` /
+``sources.get`` / ``sources.export`` / ``sources.plan``, ``sql``, ``orient``,
+``backlinks``, ``since``, ``audit``, ``read_whole`` / ``read_whole_many``, ``at``, and
+pagination continuations) for all three selector cases:
+
+1. Omitted ``at=`` -> reads strictly at ``coord_a`` (never live head ``coord_b``).
+2. Matching ``at=`` -> accepts ``AcceptedCoordinate``, ``GetCoordinate``, full git OID,
+   12+ hex prefix, generation number string, typed refs, and cursors bound to ``coord_a``.
+3. Conflicting ``at=`` / ref / cursor -> refuses immediately with gen-566 wording naming
+   ``coord_a.git_oid``, the conflicting target, and ``cx.at(...)`` on the unpinned client
+   (never misleadingly claiming that accepted state moved forward).
+
+Also verifies that unpinned historical reads on ``cx`` continue working cleanly.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, ClassVar, Literal
+
+import pytest
+from fastapi.testclient import TestClient
+
+from cruxible_client import Cruxible, Field, Ref, Subject, ref
+from cruxible_client.authoring.sdk_types import ClaimRef, QueryRef, SourceRef, SubjectRef
+from cruxible_client.contracts.get_reads import GetCoordinate
+from cruxible_client.contracts.projection import AcceptedCoordinate
+from cruxible_client.contracts.read_values import TruncatedText, WholeValueRead
+from cruxible_client.transport.http import CruxibleClient
+from tests.test_server.conftest import _fresh_playbill_http
+
+AdvisoryStatus = Literal["affected", "clear", "contested"]
+WaiverStatus = Literal["active", "revoked"]
+
+
+class Maintainer(Subject):
+    kind: ClassVar[str] = "w4a.maintainer"
+    handle: Annotated[str, Field(key=True)]
+
+
+class Advisory(Subject):
+    kind: ClassVar[str] = "w4a.advisory"
+    status: AdvisoryStatus | None = None
+    summary: str | None = None
+    tags: list[str] = []
+
+
+class Waiver(Subject):
+    kind: ClassVar[str] = "w4a.waiver"
+    status: WaiverStatus | None = None
+    reviewers: list[Ref[Maintainer]] = []
+
+
+@dataclass(frozen=True)
+class _TwoGenWorld:
+    cx: Cruxible
+    workspace: Path
+    coord_a: AcceptedCoordinate
+    coord_b: AcceptedCoordinate
+    gen_a: int
+    gen_b: int
+    waiver_ref_a: SubjectRef
+    waiver_ref_b: SubjectRef
+    claim_ref_a: ClaimRef
+    claim_ref_b: ClaimRef
+    source_id_a: str
+    source_id_b: str
+    source_ref_a: SourceRef
+    source_ref_b: SourceRef
+    query_cursor_a: str
+    query_cursor_b: str
+    orient_cursor_a: str
+    orient_cursor_b: str
+    backlinks_cursor_a: str
+    backlinks_cursor_b: str
+    since_cursor_b: object
+    audit_cursor_b: object
+    long_claim_a: str
+    long_claim_b: str
+    long_text_a: str
+    long_text_b: str
+
+
+def _assert_pinned_conflict(
+    exc: ValueError,
+    *,
+    pinned: AcceptedCoordinate,
+    target_token: str,
+) -> None:
+    msg = str(exc)
+    assert pinned.git_oid in msg, f"expected pinned git_oid in error: {msg!r}"
+    assert target_token in msg, f"expected conflicting target {target_token!r} in error: {msg!r}"
+    assert "cx.at(" in msg, f"expected cx.at(...) repair guidance in error: {msg!r}"
+    assert "unpinned client" in msg, f"expected unpinned client guidance in error: {msg!r}"
+    assert "has moved" not in msg.lower(), (
+        f"pinned-session conflict must not claim accepted state moved forward: {msg!r}"
+    )
+
+
+@pytest.fixture(scope="module")
+def two_gen_world(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_TwoGenWorld]:
+    root = tmp_path_factory.mktemp("w4a_pinned_reads")
+    workspace = root / "workspace"
+    workspace.mkdir()
+    (workspace / "docs").mkdir()
+    (workspace / "docs" / "alpha.md").write_text("# Alpha\n\nAlpha guidance.\n", encoding="utf-8")
+    (workspace / "docs" / "beta.md").write_text("# Beta\n\nBeta guidance.\n", encoding="utf-8")
+    (workspace / "docs" / "gamma.md").write_text("# Gamma\n\nGamma guidance.\n", encoding="utf-8")
+    (workspace / "notes.md").write_text("# Notes\n\nSeed notes.\n", encoding="utf-8")
+
+    with pytest.MonkeyPatch.context() as mp:
+        gen = _fresh_playbill_http(root / "server", mp, require_independent_approval=False)
+        test_client: TestClient
+        test_client, instance_id, _reviewer_key = next(gen)
+        try:
+            http_client = CruxibleClient(base_url="http://testserver")
+            http_client._client._client = test_client  # type: ignore[attr-defined]  # noqa: SLF001
+            cx = Cruxible._from_client(
+                http_client,
+                instance_id=instance_id,
+                workspace=workspace,
+                clock=lambda: datetime(2026, 12, 13, 12, 0, tzinfo=UTC),
+            )
+
+            # Register schema + initial sources + generation A subjects, claims, and notes.
+            with cx.tx(because="Define W4A pinned read test vocabulary") as tx:
+                tx.schema(Maintainer, Advisory, Waiver)
+
+            add_alpha = cx.sources.add("docs/alpha.md", because="Register alpha source at gen A")
+            add_beta = cx.sources.add("docs/beta.md", because="Register beta source at gen A")
+            assert add_alpha.status == "landed" and add_beta.status == "landed"
+            source_id_a = add_alpha.source_id
+
+            long_text_a = "generation-a-long-summary " + ("a" * 620)
+            with cx.tx(because="Seed generation A state") as tx:
+                tx.put(Maintainer(handle="maint-a"))
+                tx.put(Maintainer(handle="maint-b"))
+                tx.put(
+                    Advisory(
+                        id="adv-1",
+                        status="affected",
+                        summary=long_text_a,
+                        tags=["auth", "edge"],
+                    )
+                )
+                tx.put(Advisory(id="adv-2", status="affected", summary="short-a2", tags=["io"]))
+                tx.put(Advisory(id="adv-3", status="clear", summary="short-a3", tags=["ui"]))
+                tx.put(
+                    Waiver(
+                        id="adv-1",
+                        status="active",
+                        reviewers=[ref(Maintainer, "maint-a"), ref(Maintainer, "maint-b")],
+                    )
+                )
+                tx.note(
+                    "notes.md",
+                    heading="Gen A Note One",
+                    text="First note at generation A.",
+                    about=[ref(Waiver, "adv-1")],
+                )
+                tx.note(
+                    "notes.md",
+                    heading="Gen A Note Two",
+                    text="Second note at generation A.",
+                    about=[ref(Waiver, "adv-1")],
+                )
+
+            coord_a = cx.coordinate
+            orient_a = cx.orient()
+            gen_a = orient_a.generation
+            waiver_card_a = cx.get("w4a.waiver/adv-1")
+            waiver_ref_a = waiver_card_a.ref
+            assert isinstance(waiver_ref_a, SubjectRef)
+            waiver_status_claims_a = waiver_card_a.claims("status")
+            assert len(waiver_status_claims_a) == 1
+            claim_ref_a = ClaimRef(waiver_status_claims_a[0].claim, coord_a)
+            adv1_summary_claims_a = cx.get("w4a.advisory/adv-1").claims("summary")
+            assert len(adv1_summary_claims_a) == 1
+            long_claim_a = adv1_summary_claims_a[0].claim
+            source_ref_a = SourceRef(source_id_a, coord_a)
+
+            snap_a_init = cx.at(coord_a)
+            q_page1_a = snap_a_init.query("w4a.advisory", limit=1)
+            assert q_page1_a.truncated and q_page1_a.next_cursor is not None
+            query_cursor_a = q_page1_a.next_cursor
+
+            o_page1_a = snap_a_init.orient(section="generations", limit=1)
+            assert o_page1_a.truncated and o_page1_a.next_cursor is not None
+            orient_cursor_a = o_page1_a.next_cursor
+
+            b_page1_a = snap_a_init.backlinks("w4a.waiver/adv-1", limit=1)
+            assert b_page1_a.truncated and b_page1_a.next_cursor is not None
+            backlinks_cursor_a = b_page1_a.next_cursor
+
+            # Advance accepted state to generation B with distinct values, subjects, source & note.
+            add_gamma = cx.sources.add("docs/gamma.md", because="Register gamma source at gen B")
+            assert add_gamma.status == "landed"
+            source_id_b = add_gamma.source_id
+
+            long_text_b = "generation-b-long-summary " + ("b" * 620)
+            with cx.tx(because="Advance state to generation B") as tx:
+                tx.update(
+                    Waiver,
+                    "adv-1",
+                    status="revoked",
+                    reviewers=[ref(Maintainer, "maint-a")],
+                )
+                tx.update(
+                    Advisory,
+                    "adv-1",
+                    status="clear",
+                    summary=long_text_b,
+                )
+                tx.put(
+                    Advisory(
+                        id="adv-4",
+                        status="contested",
+                        summary="added-at-b",
+                        tags=["gen-b"],
+                    )
+                )
+                tx.note(
+                    "notes.md",
+                    heading="Gen B Note Three",
+                    text="Third note added at generation B.",
+                    about=[ref(Waiver, "adv-1")],
+                )
+
+            coord_b = cx.coordinate
+            assert coord_b != coord_a
+            orient_b = cx.orient()
+            gen_b = orient_b.generation
+            assert gen_b > gen_a
+
+            waiver_card_b = cx.get("w4a.waiver/adv-1")
+            waiver_ref_b = waiver_card_b.ref
+            assert isinstance(waiver_ref_b, SubjectRef)
+            waiver_status_claims_b = waiver_card_b.claims("status")
+            assert len(waiver_status_claims_b) == 1
+            claim_ref_b = ClaimRef(waiver_status_claims_b[0].claim, coord_b)
+            adv1_summary_claims_b = cx.get("w4a.advisory/adv-1").claims("summary")
+            assert len(adv1_summary_claims_b) == 1
+            long_claim_b = adv1_summary_claims_b[0].claim
+            source_ref_b = SourceRef(source_id_b, coord_b)
+
+            q_page1_b = cx.query("w4a.advisory", limit=1)
+            assert q_page1_b.truncated and q_page1_b.next_cursor is not None
+            query_cursor_b = q_page1_b.next_cursor
+
+            o_page1_b = cx.orient(section="generations", limit=1)
+            assert o_page1_b.truncated and o_page1_b.next_cursor is not None
+            orient_cursor_b = o_page1_b.next_cursor
+
+            b_page1_b = cx.backlinks("w4a.waiver/adv-1", limit=1)
+            assert b_page1_b.truncated and b_page1_b.next_cursor is not None
+            backlinks_cursor_b = b_page1_b.next_cursor
+
+            since_page1_b = cx.since(0, max_rows=1)
+            assert since_page1_b.next_cursor is not None
+            since_cursor_b = since_page1_b.next_cursor
+
+            audit_page1_b = cx.audit(max_rows=1)
+            assert audit_page1_b.next_cursor is not None
+            audit_cursor_b = audit_page1_b.next_cursor
+
+            yield _TwoGenWorld(
+                cx=cx,
+                workspace=workspace,
+                coord_a=coord_a,
+                coord_b=coord_b,
+                gen_a=gen_a,
+                gen_b=gen_b,
+                waiver_ref_a=waiver_ref_a,
+                waiver_ref_b=waiver_ref_b,
+                claim_ref_a=claim_ref_a,
+                claim_ref_b=claim_ref_b,
+                source_id_a=source_id_a,
+                source_id_b=source_id_b,
+                source_ref_a=source_ref_a,
+                source_ref_b=source_ref_b,
+                query_cursor_a=query_cursor_a,
+                query_cursor_b=query_cursor_b,
+                orient_cursor_a=orient_cursor_a,
+                orient_cursor_b=orient_cursor_b,
+                backlinks_cursor_a=backlinks_cursor_a,
+                backlinks_cursor_b=backlinks_cursor_b,
+                since_cursor_b=since_cursor_b,
+                audit_cursor_b=audit_cursor_b,
+                long_claim_a=long_claim_a,
+                long_claim_b=long_claim_b,
+                long_text_a=long_text_a,
+                long_text_b=long_text_b,
+            )
+        finally:
+            for _ in gen:
+                pass
+
+
+def _matching_selectors(w: _TwoGenWorld) -> list[tuple[str, object]]:
+    return [
+        ("accepted_coordinate", w.coord_a),
+        ("full_git_oid", w.coord_a.git_oid),
+        ("prefix_12", w.coord_a.git_oid[:12]),
+        (
+            "get_coordinate",
+            GetCoordinate(git_oid=w.coord_a.git_oid[:12], generation=w.gen_a),
+        ),
+        ("generation_str", str(w.gen_a)),
+    ]
+
+
+def _conflicting_selectors(w: _TwoGenWorld) -> list[tuple[str, object, str]]:
+    return [
+        ("accepted_coordinate", w.coord_b, w.coord_b.git_oid),
+        ("full_git_oid", w.coord_b.git_oid, w.coord_b.git_oid),
+        ("prefix_12", w.coord_b.git_oid[:12], w.coord_b.git_oid[:12]),
+        (
+            "get_coordinate",
+            GetCoordinate(git_oid=w.coord_b.git_oid[:12], generation=w.gen_b),
+            w.coord_b.git_oid[:12],
+        ),
+        ("generation_str", str(w.gen_b), w.coord_b.git_oid),
+        ("head_literal", "head", "head"),
+    ]
+
+
+def test_pinned_get_typed_subject_and_cards(two_gen_world: _TwoGenWorld) -> None:
+    w = two_gen_world
+    snap = w.cx.at(w.coord_a)
+
+    # 1. Omitted at= reads strictly at coord_a (never live head coord_b).
+    waiver = snap.get(Waiver, "adv-1")
+    assert waiver.status == "active"
+    assert sorted(r.id for r in waiver.reviewers) == ["maint-a", "maint-b"]
+
+    card = snap.get("w4a.waiver/adv-1")
+    assert card.coordinate == w.coord_a
+    assert [c.value for c in card.claims("status")] == ["active"]
+
+    hist = snap.get("w4a.waiver/adv-1", detail="history")
+    assert hist.coordinate == w.coord_a
+    assert "revoked" not in str(hist)
+
+    # 2. Matching selectors in every form succeed at coord_a.
+    for _label, selector in _matching_selectors(w):
+        got_model = snap.get(Waiver, "adv-1", at=selector)  # type: ignore[arg-type]
+        assert got_model.status == "active"
+        got_card = snap.get("w4a.waiver/adv-1", at=selector)  # type: ignore[arg-type]
+        assert got_card.coordinate == w.coord_a
+
+    assert snap.get(Waiver, w.waiver_ref_a).status == "active"  # type: ignore[arg-type]
+    assert snap.get(w.waiver_ref_a).coordinate == w.coord_a
+    assert snap.get(w.claim_ref_a).coordinate == w.coord_a
+    assert snap.get(w.source_ref_a).coordinate == w.coord_a
+
+    # 3. Conflicting selectors (all forms + typed refs + mixed ref/at) refuse with gen-566 wording.
+    for _label, selector, token in _conflicting_selectors(w):
+        with pytest.raises(ValueError) as exc_model:
+            snap.get(Waiver, "adv-1", at=selector)  # type: ignore[arg-type]
+        _assert_pinned_conflict(exc_model.value, pinned=w.coord_a, target_token=token)
+
+        with pytest.raises(ValueError) as exc_card:
+            snap.get("w4a.waiver/adv-1", at=selector)  # type: ignore[arg-type]
+        _assert_pinned_conflict(exc_card.value, pinned=w.coord_a, target_token=token)
+
+    for foreign_ref in (w.waiver_ref_b, w.claim_ref_b, w.source_ref_b):
+        with pytest.raises(ValueError) as exc_ref:
+            snap.get(foreign_ref)
+        _assert_pinned_conflict(exc_ref.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)
+
+    with pytest.raises(ValueError) as exc_typed_ref:
+        snap.get(Waiver, w.waiver_ref_b)  # type: ignore[arg-type]
+    _assert_pinned_conflict(exc_typed_ref.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)
+
+    # Foreign ref combined with matching at= MUST still refuse; matching ref with foreign at= too.
+    with pytest.raises(ValueError) as exc_mixed_1:
+        snap.get(w.waiver_ref_b, at=w.coord_a)
+    _assert_pinned_conflict(exc_mixed_1.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)
+
+    with pytest.raises(ValueError) as exc_mixed_2:
+        snap.get(w.waiver_ref_a, at=w.coord_b.git_oid)
+    _assert_pinned_conflict(exc_mixed_2.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)
+
+    with pytest.raises(ValueError) as exc_src_mixed:
+        snap.get(w.source_ref_a, at=w.coord_b.git_oid)
+    _assert_pinned_conflict(exc_src_mixed.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)
+
+
+def test_pinned_list_typed_and_kind_rows(two_gen_world: _TwoGenWorld) -> None:
+    w = two_gen_world
+    snap = w.cx.at(w.coord_a)
+
+    # 1. Omitted at= sees only generation A advisories (no adv-4, adv-1 still "affected").
+    typed_a = snap.list(Advisory)
+    assert {item.id: item.status for item in typed_a} == {
+        "adv-1": "affected",
+        "adv-2": "affected",
+        "adv-3": "clear",
+    }
+    raw_a = snap.list("w4a.advisory")
+    assert {row["subject_id"]: row["status"] for row in raw_a} == {
+        "adv-1": "affected",
+        "adv-2": "affected",
+        "adv-3": "clear",
+    }
+
+    # 2. Matching selectors in every form succeed at coord_a.
+    for _label, selector in _matching_selectors(w):
+        items = snap.list(Advisory, at=selector)  # type: ignore[arg-type]
+        assert {item.id for item in items} == {"adv-1", "adv-2", "adv-3"}
+        rows = snap.list("w4a.advisory", at=selector)  # type: ignore[arg-type]
+        assert {row["subject_id"] for row in rows} == {"adv-1", "adv-2", "adv-3"}
+
+    # 3. Conflicting selectors refuse immediately with gen-566 wording.
+    for _label, selector, token in _conflicting_selectors(w):
+        with pytest.raises(ValueError) as exc_typed:
+            snap.list(Advisory, at=selector)  # type: ignore[arg-type]
+        _assert_pinned_conflict(exc_typed.value, pinned=w.coord_a, target_token=token)
+
+        with pytest.raises(ValueError) as exc_raw:
+            snap.list("w4a.advisory", at=selector)  # type: ignore[arg-type]
+        _assert_pinned_conflict(exc_raw.value, pinned=w.coord_a, target_token=token)
+
+
+def test_pinned_query_and_pagination_continuations(two_gen_world: _TwoGenWorld) -> None:
+    w = two_gen_world
+    snap = w.cx.at(w.coord_a)
+
+    # 1. Omitted at= and multi-page continuation stay strictly at coord_a.
+    first = snap.query("w4a.advisory", limit=1)
+    assert first.receipt.coordinate == w.coord_a
+    all_rows = [row for page in first.pages() for row in page.rows]
+    assert {row["subject_id"]: row["status"] for row in all_rows} == {
+        "adv-1": "affected",
+        "adv-2": "affected",
+        "adv-3": "clear",
+    }
+
+    # 2. Matching selectors and matching continuation cursor succeed at coord_a.
+    for _label, selector in _matching_selectors(w):
+        res = snap.query("w4a.advisory", at=selector)  # type: ignore[arg-type]
+        assert res.receipt.coordinate == w.coord_a
+        assert {row["subject_id"] for row in res.rows} == {"adv-1", "adv-2", "adv-3"}
+
+    page2_a = snap.query("w4a.advisory", limit=1, cursor=w.query_cursor_a)
+    assert page2_a.receipt.coordinate == w.coord_a
+    assert len(page2_a.rows) == 1
+
+    # 3. Conflicting selectors, foreign QueryRef, and foreign continuation cursor refuse.
+    for _label, selector, token in _conflicting_selectors(w):
+        with pytest.raises(ValueError) as exc_at:
+            snap.query("w4a.advisory", at=selector)  # type: ignore[arg-type]
+        _assert_pinned_conflict(exc_at.value, pinned=w.coord_a, target_token=token)
+
+    with pytest.raises(ValueError) as exc_cursor:
+        snap.query("w4a.advisory", limit=1, cursor=w.query_cursor_b)
+    _assert_pinned_conflict(
+        exc_cursor.value,
+        pinned=w.coord_a,
+        target_token=w.coord_b.git_oid[:16],
+    )
+
+    with pytest.raises(ValueError) as exc_qref:
+        snap.query(name=QueryRef("some.query", w.coord_b))
+    _assert_pinned_conflict(exc_qref.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)
+
+
+def test_pinned_sql_across_all_selector_forms(two_gen_world: _TwoGenWorld) -> None:
+    w = two_gen_world
+    snap = w.cx.at(w.coord_a)
+    sql_waiver = (
+        "SELECT subject_id, value FROM v_w4a_waiver "
+        "WHERE predicate = 'w4a.waiver.status' ORDER BY subject_id"
+    )
+    sql_adv = (
+        "SELECT subject_id, value FROM v_w4a_advisory "
+        "WHERE predicate = 'w4a.advisory.status' ORDER BY subject_id"
+    )
+
+    # 1. Omitted at= reads strictly at coord_a.
+    res_w = snap.sql(sql_waiver)
+    assert res_w.coordinate == w.coord_a
+    assert res_w.rows == ({"subject_id": "adv-1", "value": "active"},)
+
+    res_a = snap.sql(sql_adv)
+    assert res_a.coordinate == w.coord_a
+    assert [row["subject_id"] for row in res_a.rows] == ["adv-1", "adv-2", "adv-3"]
+    assert res_a.rows[0]["value"] == "affected"
+
+    # 2. Matching selectors in every form succeed at coord_a.
+    for _label, selector in _matching_selectors(w):
+        got = snap.sql(sql_waiver, at=selector)  # type: ignore[arg-type]
+        assert got.coordinate == w.coord_a
+        assert got.rows == ({"subject_id": "adv-1", "value": "active"},)
+
+    # 3. Conflicting selectors (including string git_oid!) refuse immediately with gen-566 wording.
+    for _label, selector, token in _conflicting_selectors(w):
+        with pytest.raises(ValueError) as exc_sql:
+            snap.sql(sql_waiver, at=selector)  # type: ignore[arg-type]
+        _assert_pinned_conflict(exc_sql.value, pinned=w.coord_a, target_token=token)
+
+
+def test_pinned_sources_list_get_export_plan(two_gen_world: _TwoGenWorld, tmp_path: Path) -> None:
+    w = two_gen_world
+    snap = w.cx.at(w.coord_a)
+
+    # 1. Omitted at= sees only generation A sources (alpha & beta, never gamma).
+    listed = snap.sources.list()
+    assert listed.git_oid == w.coord_a.git_oid
+    listed_ids = {item.source.source_id for item in listed.items}
+    assert w.source_id_a in listed_ids
+    assert w.source_id_b not in listed_ids
+
+    # Keyset continuation stays pinned at coord_a.
+    p1 = snap.sources.list(limit=1)
+    assert p1.git_oid == w.coord_a.git_oid
+    assert p1.next_cursor is not None
+    p2 = snap.sources.list(limit=1, cursor=p1.next_cursor)
+    assert p2.git_oid == w.coord_a.git_oid
+    paged_ids = {item.source.source_id for item in (*p1.items, *p2.items)}
+    assert w.source_id_b not in paged_ids
+
+    # 2. Matching selectors succeed across list/get/export/plan.
+    for _label, selector in _matching_selectors(w):
+        got = snap.sources.list(at=selector)  # type: ignore[arg-type]
+        assert got.git_oid == w.coord_a.git_oid
+        assert w.source_id_b not in {item.source.source_id for item in got.items}
+
+    got_src = snap.sources.get(w.source_id_a, at=w.coord_a.git_oid)
+    assert got_src.coordinate == w.coord_a
+
+    export_path = tmp_path / "sources-a.yaml"
+    exported = snap.sources.export(export_path, force=True, at=w.coord_a.git_oid)
+    assert exported.coordinate == w.coord_a
+    planned = snap.sources.plan(export_path, at=w.coord_a.git_oid)
+    assert planned.coordinate == w.coord_a
+    assert planned.actionable == ()
+
+    # 3. Conflicting selectors refuse across list, get, export, and plan.
+    for _label, selector, token in _conflicting_selectors(w):
+        with pytest.raises(ValueError) as exc_list:
+            snap.sources.list(at=selector)  # type: ignore[arg-type]
+        _assert_pinned_conflict(exc_list.value, pinned=w.coord_a, target_token=token)
+
+    with pytest.raises(ValueError) as exc_get:
+        snap.sources.get(w.source_id_a, at=w.coord_b.git_oid)
+    _assert_pinned_conflict(exc_get.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)
+
+    with pytest.raises(ValueError) as exc_export:
+        snap.sources.export(export_path, force=True, at=w.coord_b.git_oid)
+    _assert_pinned_conflict(exc_export.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)
+
+    with pytest.raises(ValueError) as exc_plan:
+        snap.sources.plan(export_path, at=w.coord_b.git_oid)
+    _assert_pinned_conflict(exc_plan.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)
+
+
+def test_pinned_orient_backlinks_since_audit_read_whole_and_repin(
+    two_gen_world: _TwoGenWorld,
+) -> None:
+    w = two_gen_world
+    snap = w.cx.at(w.coord_a)
+
+    # orient: stays at coord_a, accepts coord_a cursor, refuses coord_b cursor.
+    orient_res = snap.orient()
+    assert orient_res.coordinate == w.coord_a
+    assert orient_res.generation == w.gen_a
+    adv_kind = next(k for k in orient_res.kinds if k.kind == "w4a.advisory")
+    assert adv_kind.subjects == 3
+
+    orient_page2 = snap.orient(section="generations", limit=1, cursor=w.orient_cursor_a)
+    assert orient_page2.coordinate == w.coord_a
+
+    with pytest.raises(ValueError) as exc_orient_cur:
+        snap.orient(section="generations", limit=1, cursor=w.orient_cursor_b)
+    _assert_pinned_conflict(exc_orient_cur.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)
+
+    # backlinks: stays at coord_a (2 notes, not 3), refuses foreign ref & foreign cursor.
+    bl = snap.backlinks("w4a.waiver/adv-1")
+    assert w.coord_a.git_oid.startswith(bl.coordinate.git_oid)
+    assert len(bl.links) == 2
+
+    bl_page2 = snap.backlinks("w4a.waiver/adv-1", limit=1, cursor=w.backlinks_cursor_a)
+    assert w.coord_a.git_oid.startswith(bl_page2.coordinate.git_oid)
+
+    with pytest.raises(ValueError) as exc_bl_ref:
+        snap.backlinks(w.waiver_ref_b)
+    _assert_pinned_conflict(exc_bl_ref.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)
+
+    with pytest.raises(ValueError) as exc_bl_cur:
+        snap.backlinks("w4a.waiver/adv-1", limit=1, cursor=w.backlinks_cursor_b)
+    _assert_pinned_conflict(exc_bl_cur.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)
+
+    # since: stays at coord_a, refuses coord_b cursor.
+    since_a = snap.since(0, max_rows=5)
+    assert since_a.coordinate == w.coord_a
+    with pytest.raises(ValueError) as exc_since_cur:
+        snap.since(0, max_rows=1, cursor=w.since_cursor_b)  # type: ignore[arg-type]
+    _assert_pinned_conflict(exc_since_cur.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)
+
+    # audit: stays at coord_a, refuses coord_b cursor.
+    audit_a = snap.audit(max_rows=5)
+    assert audit_a.coordinate == w.coord_a
+    with pytest.raises(ValueError) as exc_audit_cur:
+        snap.audit(max_rows=1, cursor=w.audit_cursor_b)  # type: ignore[arg-type]
+    _assert_pinned_conflict(exc_audit_cur.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)
+
+    # read_whole & read_whole_many: accept preview from coord_a, refuse preview from coord_b.
+    preview_a = TruncatedText(
+        truncated=True,
+        preview=w.long_text_a[:120],
+        length=len(w.long_text_a),
+        read_whole=WholeValueRead(ref=w.long_claim_a, at=w.coord_a.git_oid),
+    )
+    preview_b = TruncatedText(
+        truncated=True,
+        preview=w.long_text_b[:120],
+        length=len(w.long_text_b),
+        read_whole=WholeValueRead(ref=w.long_claim_b, at=w.coord_b.git_oid),
+    )
+    assert snap.read_whole(preview_a) == w.long_text_a
+    assert snap.read_whole_many([preview_a]) == {w.long_claim_a: w.long_text_a}
+
+    with pytest.raises(ValueError) as exc_rw:
+        snap.read_whole(preview_b)
+    _assert_pinned_conflict(exc_rw.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)
+
+    with pytest.raises(ValueError) as exc_rwm:
+        snap.read_whole_many([preview_b])
+    _assert_pinned_conflict(exc_rwm.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)
+
+    # snap.at(coord_a) is idempotent; snap.at(coord_b) refuses with gen-566 wording.
+    same_snap = snap.at(w.coord_a)
+    assert same_snap.coordinate == w.coord_a
+    assert same_snap.get(Waiver, "adv-1").status == "active"
+
+    with pytest.raises(ValueError) as exc_repin:
+        snap.at(w.coord_b)
+    _assert_pinned_conflict(exc_repin.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)
+
+
+def test_unpinned_historical_reads_continue_working(two_gen_world: _TwoGenWorld) -> None:
+    w = two_gen_world
+    cx = w.cx
+
+    # Unpinned live reads see coord_b.
+    assert cx.get(Waiver, "adv-1").status == "revoked"
+    assert {item.id for item in cx.list(Advisory)} == {"adv-1", "adv-2", "adv-3", "adv-4"}
+    assert w.source_id_b in {item.source.source_id for item in cx.sources.list().items}
+
+    # Unpinned historical reads with typed coordinates and string OIDs return coord_a cleanly.
+    assert cx.get(Waiver, "adv-1", at=w.coord_a).status == "active"
+    assert cx.get(Waiver, "adv-1", at=w.coord_a.git_oid).status == "active"
+    assert cx.get(Waiver, "adv-1", at=w.coord_a.git_oid[:12]).status == "active"
+    assert cx.get("w4a.waiver/adv-1", at=w.coord_a).coordinate == w.coord_a
+    assert cx.get("w4a.waiver/adv-1", at=w.coord_a.git_oid).coordinate == w.coord_a
+
+    assert {item.id for item in cx.list(Advisory, at=w.coord_a)} == {"adv-1", "adv-2", "adv-3"}
+    assert {row["subject_id"] for row in cx.list("w4a.advisory", at=w.coord_a.git_oid)} == {
+        "adv-1",
+        "adv-2",
+        "adv-3",
+    }
+
+    q_hist = cx.query("w4a.advisory", at=w.coord_a)
+    assert q_hist.receipt.coordinate == w.coord_a
+    assert {row["subject_id"] for row in q_hist.rows} == {"adv-1", "adv-2", "adv-3"}
+
+    sql_hist = cx.sql(
+        "SELECT subject_id, value FROM v_w4a_waiver "
+        "WHERE predicate = 'w4a.waiver.status' ORDER BY subject_id",
+        at=w.coord_a.git_oid,
+    )
+    assert sql_hist.coordinate == w.coord_a
+    assert sql_hist.rows == ({"subject_id": "adv-1", "value": "active"},)
+
+    src_hist_typed = cx.sources.list(at=w.coord_a)
+    assert src_hist_typed.git_oid == w.coord_a.git_oid
+    assert w.source_id_b not in {item.source.source_id for item in src_hist_typed.items}
+
+    src_hist_oid = cx.sources.list(at=w.coord_a.git_oid)
+    assert src_hist_oid.git_oid == w.coord_a.git_oid
+    assert w.source_id_b not in {item.source.source_id for item in src_hist_oid.items}
+
+    # Unpinned cx can open independent pinned sessions at both coord_a and coord_b.
+    assert cx.at(w.coord_a).get(Waiver, "adv-1").status == "active"
+    assert cx.at(w.coord_b).get(Waiver, "adv-1").status == "revoked"

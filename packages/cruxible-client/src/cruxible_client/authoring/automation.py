@@ -633,12 +633,15 @@ def _find_demoted_settle_predecessor(
     later = current
     for rev in history.revisions[1:9]:
         try:
-            rev_res = reader._get(
-                f"ProcedureMandate:{mandate_name}",
-                "proof",
-                None,
-                None,
-                at_text=rev.git_oid,
+            rev_res = reader._client.get(
+                reader._instance_id,
+                request=GetRequest(
+                    ref=f"ProcedureMandate:{mandate_name}",
+                    detail="proof",
+                    at=rev.git_oid,
+                    surface="sdk",
+                    full_coordinate=True,
+                ),
             )
             rev_proof = rev_res.proof if isinstance(rev_res.proof, Mapping) else None
         except Exception:
