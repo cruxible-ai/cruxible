@@ -986,7 +986,9 @@ def test_incremental_attachment_add_is_o1_across_4_40_400_citations(tmp_path: Pa
             assert m["fr_deletes"] == 0, (label, n, m)
             assert m["mvcc_ce_scans"] == 0, (label, n, m)
             assert m["verdict_json_bytes"] <= 320, (label, n, m)
-            expected_cas = 0 if label == "warm" else 1
+            # Full NEXT_QUEUE drain: EvidencePart checks the 1 newly attached Capture's
+            # envelope + CAS body (2 O(1) reads) plus FactsPart reads 0 (warm) or 1 (cold).
+            expected_cas = 2 if label == "warm" else 3
             assert m["cas_body_reads"] == expected_cas, (label, n, m)
 
         # Bounded O(1) SQL, blob, CAS, file-open, Python, canonical, and serialized-byte
@@ -1066,10 +1068,12 @@ def test_freshness_incremental_attachment_add_is_o1_across_4_40_400_citations(
                 == n + 1
             )
 
+    for n in (4, 40, 400):
+        # 2 EvidencePart checks (envelope + CAS body for the 1 new Capture) + 1 cold FactsPart read.
+        assert metrics[n]["cas_body_reads"] == 3, (n, metrics)
     for big in (40, 400):
         assert metrics[big]["sql_statements"] <= metrics[4]["sql_statements"] + 15, metrics
         assert metrics[big]["sql_vm_steps"] <= int(metrics[4]["sql_vm_steps"] * 1.15) + 600, metrics
-        assert metrics[big]["cas_body_reads"] == 1, metrics
         assert metrics[big]["file_opens"] <= metrics[4]["file_opens"] + 4, metrics
         assert metrics[big]["python_calls"] <= int(metrics[4]["python_calls"] * 1.15) + 500, metrics
         assert metrics[big]["canonical_encodes"] <= metrics[4]["canonical_encodes"] + 4, metrics
@@ -1181,7 +1185,8 @@ def test_shared_unchanged_snapshot_source_attachment_is_o1_across_4_40_400(
 
     for n in (4, 40, 400):
         assert metrics[n]["snap_source_scans"] == 0, (n, metrics[n])
-        assert metrics[n]["cas_body_reads"] == 1, (n, metrics[n])
+        # 2 EvidencePart checks (envelope + CAS body for the 1 new Capture) + 1 cold FactsPart read.
+        assert metrics[n]["cas_body_reads"] == 3, (n, metrics[n])
         assert metrics[n]["mvcc_ce_scans"] == 0, (n, metrics[n])
         assert metrics[n]["verdict_json_bytes"] <= 320, (n, metrics[n])
 
@@ -2098,7 +2103,8 @@ def test_moving_clock_with_unrelated_shared_reobservation_is_o1_across_4_40_400(
 
     for n in (4, 40, 400):
         m = metrics[n]
-        assert m["cas_body_reads"] == 1, (n, m)
+        # 2 EvidencePart checks (envelope + CAS body for the 1 new Capture) + 1 cold FactsPart read.
+        assert m["cas_body_reads"] == 3, (n, m)
         assert m["mvcc_ce_scans"] == 0, (n, m)
         assert m["cit_inserts"] == 7, (n, m)
         assert m["cb_inserts"] == 8, (n, m)
@@ -2185,7 +2191,8 @@ def test_mixed_independent_control_domains_attachment_add_is_o1_across_4_40_400(
 
     for n in (4, 40, 400):
         m = metrics[n]
-        assert m["cas_body_reads"] == 1, (n, m)
+        # 2 EvidencePart checks (envelope + CAS body for the 1 new Capture) + 1 cold FactsPart read.
+        assert m["cas_body_reads"] == 3, (n, m)
         assert m["mvcc_ce_scans"] == 0, (n, m)
         assert m["cit_inserts"] == 7, (n, m)
         assert m["cb_inserts"] == 8, (n, m)
