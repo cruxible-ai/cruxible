@@ -12,6 +12,8 @@ Covers bounded page-by-page SDK proposal review and ``dev.law/per-change-cost-in
 
 from __future__ import annotations
 
+import json
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -30,9 +32,10 @@ from cruxible_client import (
 from cruxible_client.authoring.approval import ApprovalReviewMismatch
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
 from cruxible_client.contracts.errors import ReviewedCandidateChanged
-from cruxible_client.contracts.write import SetChange, WriteRequest
+from cruxible_client.contracts.write import SelfEvidence, SetChange, WriteRequest
 from cruxible_client.transport.http import CruxibleClient
 from cruxible_core.runtime.playbill_api import get_playbill_manager
+from cruxible_core.service.proposals import summary as summary_mod
 from cruxible_core.service.proposals.summary import service_review_summary
 from tests.test_scale._counters import (
     HttpPayloadCounter,
@@ -387,6 +390,34 @@ def test_bounded_proposal_review_cost_stays_o_page_across_two_proposal_sizes(
             access = BodyAccessContext(principal_id="reviewer", can_read_body=True)
             metrics: dict[tuple[str, int], dict[str, int]] = {}
 
+            class _SummaryJsonSpy:
+                """Count exact UTF-8 bytes passed to ``json.loads`` inside ``summary.py``."""
+
+                def __init__(self, wrapped: Any) -> None:
+                    self._wrapped = wrapped
+                    self.total_decode_bytes = 0
+                    self.metadata_decode_bytes = 0
+                    self.cold_keys_decoded: set[str] = set()
+
+                def loads(self, raw: str | bytes | bytearray, *args: Any, **kwargs: Any) -> Any:
+                    size = len(raw.encode("utf-8")) if isinstance(raw, str) else len(bytes(raw))
+                    self.total_decode_bytes += size
+                    parsed = self._wrapped.loads(raw, *args, **kwargs)
+                    if isinstance(parsed, dict):
+                        if "change_count" in parsed or "required_tier" in parsed:
+                            self.metadata_decode_bytes += size
+                        for cold_key in (
+                            "cited_captures",
+                            "blast_radius_targets",
+                            "blast_radius_resolved",
+                        ):
+                            if cold_key in parsed:
+                                self.cold_keys_decoded.add(cold_key)
+                    return parsed
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(self._wrapped, name)
+
             for kind_label in ("create", "update"):
                 for size in (20, 200):
                     if kind_label == "create":
@@ -395,6 +426,9 @@ def test_bounded_proposal_review_cost_stays_o_page_across_two_proposal_sizes(
                                 subject=f"w4b.rec/new-{size}-{i:04d}",
                                 field="status",
                                 value="open",
+                                evidence=SelfEvidence(
+                                    self=f"Distinct citation for create {size}-{i:04d}"
+                                ),
                             )
                             for i in range(size)
                         )
@@ -424,17 +458,43 @@ def test_bounded_proposal_review_cost_stays_o_page_across_two_proposal_sizes(
                     assert page1.next_cursor is not None
                     assert len(page1.changes) == 10
 
-                    # 1. Measure warm daemon work on the measuring thread for page 2 (limit=10).
-                    with counting(inst.root, count_python_calls=True) as daemon_win:
-                        service_review_summary(
-                            inst,
-                            proposal_id=pid,
-                            groups=False,
-                            changes_from=10,
-                            changes_limit=10,
-                            include_blast_radius=False,
-                            access=access,
-                        )
+                    # Confirm cold review_builds.metadata genuinely scales with proposal size
+                    # (distinct citations for CREATE; blast-radius targets for UPDATE).
+                    cache_key = f"{page1.candidate_digest};{pid}"
+                    with sqlite3.connect(inst.proposal_review_projection_path()) as conn:
+                        cold_row = conn.execute(
+                            "SELECT metadata FROM review_builds WHERE candidate=?",
+                            (cache_key,),
+                        ).fetchone()
+                    assert cold_row is not None
+                    cold_meta_bytes = len(str(cold_row[0]).encode("utf-8"))
+                    cold_meta = json.loads(cold_row[0])
+                    if kind_label == "create":
+                        assert len(cold_meta["cited_captures"]) >= size
+                    else:
+                        assert len(cold_meta["blast_radius_targets"]) >= size
+
+                    # 1. Measure warm daemon work & decoded JSON bytes on page 2 (limit=10).
+                    json_spy = _SummaryJsonSpy(json)
+                    monkeypatch.setattr(summary_mod, "json", json_spy)
+                    try:
+                        with counting(inst.root, count_python_calls=True) as daemon_win:
+                            service_review_summary(
+                                inst,
+                                proposal_id=pid,
+                                groups=False,
+                                changes_from=10,
+                                changes_limit=10,
+                                include_blast_radius=False,
+                                access=access,
+                            )
+                    finally:
+                        monkeypatch.setattr(summary_mod, "json", json)
+
+                    assert json_spy.cold_keys_decoded == set(), (
+                        f"Warm page 2 decoded cold metadata keys: {json_spy.cold_keys_decoded}"
+                    )
+                    assert json_spy.metadata_decode_bytes > 0
 
                     # 2. Measure end-to-end SDK + HTTP payload_bytes and python_calls for page 2.
                     payload_counter.reset()
@@ -450,6 +510,9 @@ def test_bounded_proposal_review_cost_stays_o_page_across_two_proposal_sizes(
 
                     metrics[(kind_label, size)] = {
                         "total_changes": page1.change_count,
+                        "cold_meta_bytes": cold_meta_bytes,
+                        "decoded_meta_bytes": json_spy.metadata_decode_bytes,
+                        "total_json_decode_bytes": json_spy.total_decode_bytes,
                         "sql_statements": daemon_win.counts["sql_statements"],
                         "sql_vm_steps": daemon_win.counts["sql_vm_steps"],
                         "git_blob_reads": daemon_win.counts["git_blob_reads"],
@@ -461,6 +524,24 @@ def test_bounded_proposal_review_cost_stays_o_page_across_two_proposal_sizes(
             for kind_label in ("create", "update"):
                 small = metrics[(kind_label, 20)]
                 large = metrics[(kind_label, 200)]
+                # Cold metadata genuinely grows ~5-10x, yet warm page 2 decodes flat O(1) metadata!
+                assert large["cold_meta_bytes"] >= small["cold_meta_bytes"] * 4, (
+                    kind_label,
+                    small,
+                    large,
+                )
+                assert large["decoded_meta_bytes"] <= small["decoded_meta_bytes"] * 1.15 + 64, (
+                    kind_label,
+                    small,
+                    large,
+                )
+                assert (
+                    large["total_json_decode_bytes"] <= small["total_json_decode_bytes"] * 1.15 + 64
+                ), (
+                    kind_label,
+                    small,
+                    large,
+                )
                 # 10x total changes must NOT grow work on a fixed 10-change warm page!
                 assert large["total_changes"] == 10 * small["total_changes"]
                 assert small["git_blob_reads"] == 0 and large["git_blob_reads"] == 0

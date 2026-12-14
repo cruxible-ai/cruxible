@@ -102,7 +102,68 @@ CREATE TABLE IF NOT EXISTS review_definitions (
  candidate TEXT NOT NULL, position INTEGER NOT NULL, data TEXT NOT NULL,
  PRIMARY KEY(candidate,position)
 );
+CREATE TABLE IF NOT EXISTS review_warm_meta (
+ candidate TEXT PRIMARY KEY, metadata TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS review_warm_meta_prune
+ AFTER DELETE ON review_builds
+BEGIN
+ DELETE FROM review_warm_meta WHERE candidate = OLD.candidate;
+END;
+CREATE TRIGGER IF NOT EXISTS review_warm_meta_invalidate
+ AFTER UPDATE OF metadata ON review_builds
+BEGIN
+ DELETE FROM review_warm_meta WHERE candidate = OLD.candidate;
+END;
 """
+
+_COLD_ONLY_META_KEYS = frozenset(
+    {
+        "cited_captures",
+        "blast_radius_targets",
+        "blast_radius_resolved_at",
+        "blast_radius_resolved",
+        "blast_radius_slots_truncated",
+    }
+)
+
+_WARM_INTERNAL_META_KEYS = frozenset(
+    {
+        "cited_captures_present",
+        "cited_captures_empty",
+        "cited_access_at",
+        "cited_access_withheld",
+        "change_count",
+        "definition_count",
+        "guided_definitions",
+        "blast_radius_version",
+        "blast_radius_ready",
+        "blast_radius_empty",
+        "blast_radius_summary_at",
+        "blast_radius_summary",
+    }
+)
+
+
+def _build_warm_meta(cold_meta: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract only O(1) warm-review metadata, omitting O(proposal) cold lists."""
+
+    warm: dict[str, Any] = {
+        key: value for key, value in cold_meta.items() if key not in _COLD_ONLY_META_KEYS
+    }
+    cited_captures = cold_meta.get("cited_captures")
+    warm["cited_captures_present"] = isinstance(cited_captures, list)
+    warm["cited_captures_empty"] = isinstance(cited_captures, list) and len(cited_captures) == 0
+    blast_version = cold_meta.get("blast_radius_version")
+    blast_targets = cold_meta.get("blast_radius_targets")
+    resolved_targets = cold_meta.get("blast_radius_resolved")
+    warm["blast_radius_ready"] = (
+        blast_version == _BLAST_RADIUS_CACHE_VERSION
+        and blast_targets is not None
+        and resolved_targets is not None
+    )
+    warm["blast_radius_empty"] = isinstance(blast_targets, list) and len(blast_targets) == 0
+    return warm
 
 
 def _json(value: Any) -> str:
@@ -524,11 +585,13 @@ def _build(
         resolve_proposal_slot_targets_at_head(instance, blast_radius_targets)
     )
     cited_sorted = sorted(cited)
+    build_head_oid: str | None = None
     cited_access_meta: dict[str, Any] = {}
     if hasattr(instance, "accepted_coordinate"):
         build_head = instance.accepted_coordinate()
+        build_head_oid = build_head.git_oid
         if not cited_sorted:
-            cited_access_meta["cited_access_at"] = build_head.git_oid
+            cited_access_meta["cited_access_at"] = build_head_oid
             cited_access_meta["cited_access_withheld"] = None
         elif hasattr(instance, "body_store"):
             from cruxible_core.service.evidence.body_access import (
@@ -540,35 +603,36 @@ def _build(
                 instance, coordinate=build_head
             ).withheld(cited_sorted, NO_RESTRICTED_ACCESS)
             if build_notice is None or not build_notice.provenance_unavailable:
-                cited_access_meta["cited_access_at"] = build_head.git_oid
+                cited_access_meta["cited_access_at"] = build_head_oid
                 cited_access_meta["cited_access_withheld"] = (
                     None if build_notice is None else build_notice.model_dump(mode="json")
                 )
+    cold_meta: dict[str, Any] = {
+        **(metadata or {}),
+        "subject_kind_count": len(kinds),
+        "prior_refusal_member_count": prior_refusal_member_count,
+        "cited_captures": cited_sorted,
+        "guided_definitions": sorted(definitions),
+        "blast_radius_version": _BLAST_RADIUS_CACHE_VERSION,
+        "blast_radius_targets": blast_radius_targets,
+        "blast_radius_resolved_at": resolved_at_oid,
+        "blast_radius_resolved": resolved_blast_targets,
+        "blast_radius_slots_truncated": slots_truncated,
+        "change_count": len(change_rows),
+        "definition_count": len(definition_rows),
+    }
+    warm_meta = _build_warm_meta(cold_meta)
+    warm_meta.update(cited_access_meta)
+    if not blast_radius_targets and build_head_oid is not None:
+        warm_meta["blast_radius_summary_at"] = build_head_oid
+        warm_meta["blast_radius_summary"] = None
     connection.execute(
         "INSERT INTO review_builds VALUES (?,?,?,?,?)",
-        (
-            digest,
-            _json(counts),
-            len(groups),
-            finding_count,
-            _json(
-                {
-                    **(metadata or {}),
-                    "subject_kind_count": len(kinds),
-                    "prior_refusal_member_count": prior_refusal_member_count,
-                    "cited_captures": cited_sorted,
-                    **cited_access_meta,
-                    "guided_definitions": sorted(definitions),
-                    "blast_radius_version": _BLAST_RADIUS_CACHE_VERSION,
-                    "blast_radius_targets": blast_radius_targets,
-                    "blast_radius_resolved_at": resolved_at_oid,
-                    "blast_radius_resolved": resolved_blast_targets,
-                    "blast_radius_slots_truncated": slots_truncated,
-                    "change_count": len(change_rows),
-                    "definition_count": len(definition_rows),
-                }
-            ),
-        ),
+        (digest, _json(counts), len(groups), finding_count, _json(cold_meta)),
+    )
+    connection.execute(
+        "INSERT OR REPLACE INTO review_warm_meta VALUES (?,?)",
+        (digest, _json(warm_meta)),
     )
 
 
@@ -735,7 +799,9 @@ def service_review_summary(
     with closing(sqlite3.connect(path, timeout=60)) as connection:
         initialize_review_projection(connection, _SCHEMA)
         built = connection.execute(
-            "SELECT counts,group_count,finding_count,metadata FROM review_builds WHERE candidate=?",
+            "SELECT b.counts,b.group_count,b.finding_count,w.metadata "
+            "FROM review_builds b LEFT JOIN review_warm_meta w ON w.candidate=b.candidate "
+            "WHERE b.candidate=?",
             (cache_key,),
         ).fetchone()
         if built is None:
@@ -743,8 +809,9 @@ def service_review_summary(
                 # Serialize only cold builders; warm pages take no write lock.
                 connection.execute("BEGIN IMMEDIATE")
                 built = connection.execute(
-                    "SELECT counts,group_count,finding_count,metadata FROM review_builds "
-                    "WHERE candidate=?",
+                    "SELECT b.counts,b.group_count,b.finding_count,w.metadata "
+                    "FROM review_builds b LEFT JOIN review_warm_meta w ON w.candidate=b.candidate "
+                    "WHERE b.candidate=?",
                     (cache_key,),
                 ).fetchone()
                 if built is None:
@@ -789,8 +856,9 @@ def service_review_summary(
                             ),
                         )
                     built = connection.execute(
-                        "SELECT counts,group_count,finding_count,metadata FROM review_builds "
-                        "WHERE candidate=?",
+                        "SELECT b.counts,b.group_count,b.finding_count,w.metadata "
+                        "FROM review_builds b LEFT JOIN review_warm_meta w "
+                        "ON w.candidate=b.candidate WHERE b.candidate=?",
                         (cache_key,),
                     ).fetchone()
         assert built is not None
@@ -836,13 +904,244 @@ def service_review_summary(
                 (cache_key, MAX_SUBJECT_KINDS),
             )
         }
-        metadata = json.loads(built[3])
-        cited_captures = metadata.pop("cited_captures", None)
-        cited_access_at = metadata.pop("cited_access_at", None)
-        has_cited_access = "cited_access_withheld" in metadata
-        cited_access_cached = metadata.pop("cited_access_withheld", None)
-        change_count = int(metadata.pop("change_count", 0))
-        definition_count = int(metadata.pop("definition_count", 0))
+        from cruxible_core.service.discovery.blast_radius import (
+            proposal_blast_radius,
+            proposal_blast_radius_with_slot_snapshot,
+        )
+        from cruxible_core.service.evidence.body_access import (
+            NO_RESTRICTED_ACCESS,
+            capture_access_resolver,
+        )
+
+        current_head = (
+            instance.accepted_coordinate() if hasattr(instance, "accepted_coordinate") else None
+        )
+        current_head_oid = None if current_head is None else current_head.git_oid
+        reader = access or NO_RESTRICTED_ACCESS
+
+        warm_raw = built[3]
+        warm_meta: dict[str, Any] | None = json.loads(warm_raw) if warm_raw is not None else None
+
+        blast_warm_hit = False
+        access_warm_hit = False
+        blast_radius: BlastRadius | None = None
+        precomputed_notice: BodyRestricted | None = None
+        use_precomputed_notice = False
+        cited_captures: object = None
+
+        if warm_meta is not None:
+            blast_ready = bool(warm_meta.get("blast_radius_ready", False))
+            blast_empty = bool(warm_meta.get("blast_radius_empty", False))
+            if blast_ready and blast_empty:
+                blast_radius = None
+                blast_warm_hit = True
+            elif (
+                not include_blast_radius
+                and current_head_oid is not None
+                and blast_ready
+                and "blast_radius_summary" in warm_meta
+                and warm_meta.get("blast_radius_summary_at") == current_head_oid
+            ):
+                cached_summary = warm_meta.get("blast_radius_summary")
+                blast_radius = (
+                    None if cached_summary is None else BlastRadius.model_validate(cached_summary)
+                )
+                blast_warm_hit = True
+
+            cited_present = bool(warm_meta.get("cited_captures_present", False))
+            cited_empty = bool(warm_meta.get("cited_captures_empty", False))
+            if reader.can_read_restricted:
+                access_warm_hit = True
+            elif not cited_present:
+                precomputed_notice = BodyRestricted(provenance_unavailable=True)
+                use_precomputed_notice = True
+                access_warm_hit = True
+            elif cited_empty:
+                precomputed_notice = None
+                use_precomputed_notice = True
+                access_warm_hit = True
+            elif (
+                current_head_oid is not None
+                and "cited_access_withheld" in warm_meta
+                and warm_meta.get("cited_access_at") == current_head_oid
+            ):
+                cached_notice = warm_meta.get("cited_access_withheld")
+                precomputed_notice = (
+                    None if cached_notice is None else BodyRestricted.model_validate(cached_notice)
+                )
+                use_precomputed_notice = True
+                access_warm_hit = True
+
+        if warm_meta is not None and blast_warm_hit and access_warm_hit:
+            # Pure O(1) warm hit: never fetch or JSON-decode review_builds.metadata.
+            change_count = int(warm_meta.get("change_count", 0))
+            definition_count = int(warm_meta.get("definition_count", 0))
+            guided_defs = warm_meta.get("guided_definitions", ())
+            metadata = {
+                key: value
+                for key, value in warm_meta.items()
+                if key not in _WARM_INTERNAL_META_KEYS
+            }
+        else:
+            cold_row = connection.execute(
+                "SELECT metadata FROM review_builds WHERE candidate=?",
+                (cache_key,),
+            ).fetchone()
+            assert cold_row is not None
+            cold_meta: dict[str, Any] = json.loads(cold_row[0])
+            cold_updates: dict[str, Any] = {}
+            warm_updates: dict[str, Any] = {}
+
+            change_count = int(cold_meta.get("change_count", 0))
+            definition_count = int(cold_meta.get("definition_count", 0))
+            guided_defs = cold_meta.get("guided_definitions", ())
+            cited_captures = cold_meta.get("cited_captures")
+
+            if not blast_warm_hit:
+                blast_version = cold_meta.get("blast_radius_version")
+                blast_targets = cold_meta.get("blast_radius_targets")
+                resolved_at = cold_meta.get("blast_radius_resolved_at")
+                resolved_targets = cold_meta.get("blast_radius_resolved")
+                slots_truncated = bool(cold_meta.get("blast_radius_slots_truncated", False))
+                if (
+                    blast_version != _BLAST_RADIUS_CACHE_VERSION
+                    or blast_targets is None
+                    or resolved_targets is None
+                ):
+                    if hasattr(evidence, "read_candidate"):
+                        raw_targets = _fallback_blast_radius_targets(
+                            instance,
+                            evidence.read_candidate(digest),
+                            evaluation.evaluated_base_oid,
+                            evaluation.evaluated_tree_oid,
+                            admission.proposal_id,
+                        )
+                        blast_radius, new_at, new_resolved, new_truncated = (
+                            proposal_blast_radius_with_slot_snapshot(
+                                instance, raw_targets, head=current_head
+                            )
+                        )
+                        cold_updates.update(
+                            {
+                                "blast_radius_version": _BLAST_RADIUS_CACHE_VERSION,
+                                "blast_radius_targets": raw_targets,
+                                "blast_radius_resolved_at": new_at,
+                                "blast_radius_resolved": new_resolved,
+                                "blast_radius_slots_truncated": new_truncated,
+                            }
+                        )
+                        if current_head_oid is not None:
+                            warm_updates["blast_radius_summary_at"] = current_head_oid
+                            warm_updates["blast_radius_summary"] = _blast_radius_summary_dict(
+                                blast_radius
+                            )
+                    elif blast_targets:
+                        blast_radius = proposal_blast_radius(
+                            instance, blast_targets, head=current_head
+                        )
+                elif blast_targets:
+                    has_slots = any(
+                        isinstance(item, Mapping) and item.get("kind") == "slot"
+                        for item in blast_targets
+                    )
+                    if has_slots:
+                        if (
+                            current_head_oid is not None
+                            and resolved_at == current_head_oid
+                            and resolved_targets is not None
+                        ):
+                            blast_radius = proposal_blast_radius(
+                                instance,
+                                resolved_targets,
+                                head=current_head,
+                                pre_truncated=slots_truncated,
+                            )
+                        else:
+                            blast_radius, new_at, new_resolved, new_truncated = (
+                                proposal_blast_radius_with_slot_snapshot(
+                                    instance, blast_targets, head=current_head
+                                )
+                            )
+                            cold_updates.update(
+                                {
+                                    "blast_radius_resolved_at": new_at,
+                                    "blast_radius_resolved": new_resolved,
+                                    "blast_radius_slots_truncated": new_truncated,
+                                }
+                            )
+                    else:
+                        blast_radius = proposal_blast_radius(
+                            instance, blast_targets, head=current_head
+                        )
+                    if current_head_oid is not None:
+                        warm_updates["blast_radius_summary_at"] = current_head_oid
+                        warm_updates["blast_radius_summary"] = _blast_radius_summary_dict(
+                            blast_radius
+                        )
+                elif current_head_oid is not None:
+                    warm_updates["blast_radius_summary_at"] = current_head_oid
+                    warm_updates["blast_radius_summary"] = None
+
+            if not access_warm_hit and not reader.can_read_restricted:
+                if isinstance(cited_captures, list):
+                    if not cited_captures:
+                        precomputed_notice = None
+                        use_precomputed_notice = True
+                    else:
+                        _items, computed_notice = capture_access_resolver(
+                            instance, coordinate=current_head
+                        ).withheld([str(item) for item in cited_captures], reader)
+                        precomputed_notice = computed_notice
+                        use_precomputed_notice = True
+                        if current_head_oid is not None and (
+                            computed_notice is None or not computed_notice.provenance_unavailable
+                        ):
+                            warm_updates["cited_access_at"] = current_head_oid
+                            warm_updates["cited_access_withheld"] = (
+                                None
+                                if computed_notice is None
+                                else computed_notice.model_dump(mode="json")
+                            )
+                else:
+                    precomputed_notice = BodyRestricted(provenance_unavailable=True)
+                    use_precomputed_notice = True
+
+            if cold_updates:
+                cold_meta.update(cold_updates)
+
+            if warm_meta is None or cold_updates or warm_updates:
+                persisted_warm = _build_warm_meta(cold_meta)
+                if warm_meta is not None and current_head_oid is not None:
+                    if (
+                        "cited_access_withheld" in warm_meta
+                        and warm_meta.get("cited_access_at") == current_head_oid
+                    ):
+                        persisted_warm["cited_access_at"] = current_head_oid
+                        persisted_warm["cited_access_withheld"] = warm_meta["cited_access_withheld"]
+                    if (
+                        "blast_radius_summary" in warm_meta
+                        and warm_meta.get("blast_radius_summary_at") == current_head_oid
+                    ):
+                        persisted_warm["blast_radius_summary_at"] = current_head_oid
+                        persisted_warm["blast_radius_summary"] = warm_meta["blast_radius_summary"]
+                persisted_warm.update(warm_updates)
+                with connection:
+                    if cold_updates:
+                        connection.execute(
+                            "UPDATE review_builds SET metadata=? WHERE candidate=?",
+                            (_json(cold_meta), cache_key),
+                        )
+                    connection.execute(
+                        "INSERT OR REPLACE INTO review_warm_meta VALUES (?,?)",
+                        (cache_key, _json(persisted_warm)),
+                    )
+
+            metadata = {
+                key: value
+                for key, value in cold_meta.items()
+                if key not in _COLD_ONLY_META_KEYS and key not in _WARM_INTERNAL_META_KEYS
+            }
+
         if changes_from < 0 or definitions_from < 0:
             raise ProposalIntegrityError(
                 "changes_from and definitions_from are positions: 0 or a page's *_next"
@@ -869,167 +1168,11 @@ def service_review_summary(
         ).fetchall()
         guidance = review_guidance(
             instance,
-            metadata.pop("guided_definitions", ()),
+            guided_defs,
             line=None
             if admission.originating_line is None
             else admission.originating_line.identity.qualified,
         )
-        blast_version = metadata.pop("blast_radius_version", None)
-        blast_targets = metadata.pop("blast_radius_targets", None)
-        resolved_at = metadata.pop("blast_radius_resolved_at", None)
-        resolved_targets = metadata.pop("blast_radius_resolved", None)
-        slots_truncated = bool(metadata.pop("blast_radius_slots_truncated", False))
-        blast_summary_at = metadata.pop("blast_radius_summary_at", None)
-        has_blast_summary = "blast_radius_summary" in metadata
-        blast_summary_cached = metadata.pop("blast_radius_summary", None)
-        from cruxible_core.service.discovery.blast_radius import (
-            proposal_blast_radius,
-            proposal_blast_radius_with_slot_snapshot,
-        )
-
-        current_head = (
-            instance.accepted_coordinate() if hasattr(instance, "accepted_coordinate") else None
-        )
-        current_head_oid = None if current_head is None else current_head.git_oid
-        persisted_updates: dict[str, Any] = {}
-        blast_radius: BlastRadius | None = None
-        if (
-            not include_blast_radius
-            and current_head_oid is not None
-            and blast_version == _BLAST_RADIUS_CACHE_VERSION
-            and blast_targets is not None
-            and resolved_targets is not None
-            and has_blast_summary
-            and blast_summary_at == current_head_oid
-        ):
-            blast_radius = (
-                None
-                if blast_summary_cached is None
-                else BlastRadius.model_validate(blast_summary_cached)
-            )
-        elif (
-            blast_version != _BLAST_RADIUS_CACHE_VERSION
-            or blast_targets is None
-            or resolved_targets is None
-        ):
-            if hasattr(evidence, "read_candidate"):
-                raw_targets = _fallback_blast_radius_targets(
-                    instance,
-                    evidence.read_candidate(digest),
-                    evaluation.evaluated_base_oid,
-                    evaluation.evaluated_tree_oid,
-                    admission.proposal_id,
-                )
-                blast_radius, new_at, new_resolved, new_truncated = (
-                    proposal_blast_radius_with_slot_snapshot(
-                        instance, raw_targets, head=current_head
-                    )
-                )
-                persisted_updates.update(
-                    {
-                        "blast_radius_version": _BLAST_RADIUS_CACHE_VERSION,
-                        "blast_radius_targets": raw_targets,
-                        "blast_radius_resolved_at": new_at,
-                        "blast_radius_resolved": new_resolved,
-                        "blast_radius_slots_truncated": new_truncated,
-                    }
-                )
-                if current_head_oid is not None:
-                    persisted_updates["blast_radius_summary_at"] = current_head_oid
-                    persisted_updates["blast_radius_summary"] = _blast_radius_summary_dict(
-                        blast_radius
-                    )
-            elif blast_targets:
-                blast_radius = proposal_blast_radius(instance, blast_targets, head=current_head)
-        elif blast_targets:
-            has_slots = any(
-                isinstance(item, Mapping) and item.get("kind") == "slot" for item in blast_targets
-            )
-            if has_slots:
-                if (
-                    current_head_oid is not None
-                    and resolved_at == current_head_oid
-                    and resolved_targets is not None
-                ):
-                    blast_radius = proposal_blast_radius(
-                        instance,
-                        resolved_targets,
-                        head=current_head,
-                        pre_truncated=slots_truncated,
-                    )
-                else:
-                    blast_radius, new_at, new_resolved, new_truncated = (
-                        proposal_blast_radius_with_slot_snapshot(
-                            instance, blast_targets, head=current_head
-                        )
-                    )
-                    persisted_updates.update(
-                        {
-                            "blast_radius_resolved_at": new_at,
-                            "blast_radius_resolved": new_resolved,
-                            "blast_radius_slots_truncated": new_truncated,
-                        }
-                    )
-            else:
-                blast_radius = proposal_blast_radius(instance, blast_targets, head=current_head)
-            if current_head_oid is not None:
-                persisted_updates["blast_radius_summary_at"] = current_head_oid
-                persisted_updates["blast_radius_summary"] = _blast_radius_summary_dict(blast_radius)
-        elif current_head_oid is not None:
-            persisted_updates["blast_radius_summary_at"] = current_head_oid
-            persisted_updates["blast_radius_summary"] = None
-
-        from cruxible_core.service.evidence.body_access import (
-            NO_RESTRICTED_ACCESS,
-            capture_access_resolver,
-        )
-
-        reader = access or NO_RESTRICTED_ACCESS
-        precomputed_notice: BodyRestricted | None = None
-        use_precomputed_notice = False
-        if not reader.can_read_restricted:
-            if isinstance(cited_captures, list):
-                if not cited_captures:
-                    precomputed_notice = None
-                    use_precomputed_notice = True
-                elif (
-                    current_head_oid is not None
-                    and has_cited_access
-                    and cited_access_at == current_head_oid
-                ):
-                    precomputed_notice = (
-                        None
-                        if cited_access_cached is None
-                        else BodyRestricted.model_validate(cited_access_cached)
-                    )
-                    use_precomputed_notice = True
-                else:
-                    _items, computed_notice = capture_access_resolver(
-                        instance, coordinate=current_head
-                    ).withheld([str(item) for item in cited_captures], reader)
-                    precomputed_notice = computed_notice
-                    use_precomputed_notice = True
-                    if current_head_oid is not None and (
-                        computed_notice is None or not computed_notice.provenance_unavailable
-                    ):
-                        persisted_updates["cited_access_at"] = current_head_oid
-                        persisted_updates["cited_access_withheld"] = (
-                            None
-                            if computed_notice is None
-                            else computed_notice.model_dump(mode="json")
-                        )
-            else:
-                precomputed_notice = BodyRestricted(provenance_unavailable=True)
-                use_precomputed_notice = True
-
-        if persisted_updates:
-            persisted = json.loads(built[3])
-            persisted.update(persisted_updates)
-            with connection:
-                connection.execute(
-                    "UPDATE review_builds SET metadata=? WHERE candidate=?",
-                    (_json(persisted), cache_key),
-                )
         findings_key = _after(findings_after, cache_key, "findings", -1)
         if not isinstance(findings_key, int):
             raise ProposalIntegrityError("Invalid findings cursor; use findings_next_cursor")
