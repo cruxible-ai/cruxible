@@ -451,6 +451,8 @@ class ProviderRuntimeOperator:
         self._secret_resolvers = self._build_secret_resolver_registry_locked()
         self.driver = LocalProviderExecutionDriver()
         self.deployments: dict[str, LocalProviderDeploymentV1] = {}
+        self._active_staging_claims: dict[str, int] = {}
+        self._committed_deployments: set[str] = set()
 
     def _build_secret_resolver_registry_locked(self) -> ProviderSecretResolverRegistry:
         registered, generation = provider_secret_resolver_snapshot()
@@ -558,10 +560,12 @@ class ProviderRuntimeOperator:
                 self._clear_construction_failure("secret store")
         if "deployment" in selected:
             try:
-                self.deployments = {
+                loaded_deployments = {
                     item.deployment_digest: self._deployment(item)
                     for item in self.config.deployments
                 }
+                self.deployments = loaded_deployments
+                self._committed_deployments.update(loaded_deployments)
             except (OSError, ProviderLocalRuntimeRefused) as exc:
                 self._mark_construction_failure("deployment", exc)
             else:
@@ -1057,22 +1061,16 @@ class ProviderRuntimeOperator:
                 "provider_process_lease_invalid", "Provider runtime config is malformed"
             ) from exc
 
-    def register_deployment(
+    def _register_deployment_locked(
         self,
         deployment: ProviderDeploymentConfigV1,
         *,
         provider: PackageRuntimeProvider | None = None,
+        staged: bool = False,
     ) -> bool:
-        """Publish prepared custody without replacing any older admitted deployment.
-
-        Returns ``True`` when ``deployment.deployment_digest`` was newly inserted into
-        ``provider-runtime.json`` (so a caller may roll it back if atomic activation
-        fails), and ``False`` if it was already registered.
-        """
-        refuse_write_while_previewing("provider runtime configuration")
         path = self.state_root / PROVIDER_RUNTIME_CONFIG_PATH
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with self._lock, (path.parent / "provider-runtime.lock").open("a+b") as lock:
+        with (path.parent / "provider-runtime.lock").open("a+b") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
                 current = self._load_config()
@@ -1136,21 +1134,97 @@ class ProviderRuntimeOperator:
                         os.unlink(temporary)
                 self.config = updated
                 self.deployments[deployment.deployment_digest] = self._deployment(deployment)
+                digest = deployment.deployment_digest
+                if staged:
+                    if not was_new and digest not in self._active_staging_claims:
+                        self._committed_deployments.add(digest)
+                    self._active_staging_claims[digest] = (
+                        self._active_staging_claims.get(digest, 0) + 1
+                    )
+                else:
+                    self._committed_deployments.add(digest)
                 return was_new
             finally:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
-    def unregister_deployments(
-        self, deployment_digests: Sequence[str] | set[str]
+    def register_deployment(
+        self,
+        deployment: ProviderDeploymentConfigV1,
+        *,
+        provider: PackageRuntimeProvider | None = None,
+    ) -> bool:
+        """Publish prepared custody without replacing any older admitted deployment.
+
+        Returns ``True`` when ``deployment.deployment_digest`` was newly inserted into
+        ``provider-runtime.json`` and ``False`` if it was already registered.
+        """
+        refuse_write_while_previewing("provider runtime configuration")
+        with self._lock:
+            return self._register_deployment_locked(deployment, provider=provider, staged=False)
+
+    def stage_deployment(
+        self,
+        deployment: ProviderDeploymentConfigV1,
+        *,
+        provider: PackageRuntimeProvider | None = None,
+    ) -> bool:
+        """Register or claim a deployment for an in-flight atomic activation.
+
+        Must be paired with :meth:`commit_staged_deployments` (on acceptance) or
+        :meth:`release_staged_deployments` (on rollback). Concurrent activations sharing
+        the same deployment refcount their claims so one rollback cannot delete a
+        deployment still claimed or committed by another activation.
+        """
+        refuse_write_while_previewing("provider runtime configuration")
+        with self._lock:
+            return self._register_deployment_locked(deployment, provider=provider, staged=True)
+
+    def commit_staged_deployments(self, deployment_digests: Sequence[str]) -> None:
+        """Promote staged deployments to durably committed and release staging claims."""
+        if not deployment_digests:
+            return
+        with self._lock:
+            for digest in deployment_digests:
+                self._committed_deployments.add(digest)
+                remaining = self._active_staging_claims.get(digest, 0) - 1
+                if remaining > 0:
+                    self._active_staging_claims[digest] = remaining
+                else:
+                    self._active_staging_claims.pop(digest, None)
+
+    def release_staged_deployments(
+        self,
+        deployment_digests: Sequence[str],
+        *,
+        keep_digests: set[str] | frozenset[str] = frozenset(),
     ) -> tuple[str, ...]:
-        """Atomically remove newly registered deployments during failed activation rollback."""
-        targets = frozenset(deployment_digests)
-        if not targets:
+        """Release staging claims on rollback; unregister ONLY uncommitted, unreferenced entries."""
+        if not deployment_digests:
             return ()
         refuse_write_while_previewing("provider runtime configuration")
+        with self._lock:
+            to_remove: list[str] = []
+            for digest in deployment_digests:
+                remaining = self._active_staging_claims.get(digest, 0) - 1
+                if remaining > 0:
+                    self._active_staging_claims[digest] = remaining
+                else:
+                    self._active_staging_claims.pop(digest, None)
+                if digest in keep_digests:
+                    self._committed_deployments.add(digest)
+                if (
+                    digest not in self._committed_deployments
+                    and self._active_staging_claims.get(digest, 0) == 0
+                ):
+                    to_remove.append(digest)
+            if not to_remove:
+                return ()
+            return self._unregister_deployments_locked(frozenset(to_remove))
+
+    def _unregister_deployments_locked(self, targets: frozenset[str]) -> tuple[str, ...]:
         path = self.state_root / PROVIDER_RUNTIME_CONFIG_PATH
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with self._lock, (path.parent / "provider-runtime.lock").open("a+b") as lock:
+        with (path.parent / "provider-runtime.lock").open("a+b") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
                 current = self._load_config()
@@ -1161,6 +1235,7 @@ class ProviderRuntimeOperator:
                         del deployments[digest]
                         removed.append(digest)
                     self.deployments.pop(digest, None)
+                    self._committed_deployments.discard(digest)
                 if not removed:
                     return ()
                 updated = current.model_copy(
@@ -1185,6 +1260,17 @@ class ProviderRuntimeOperator:
                 return tuple(removed)
             finally:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def unregister_deployments(
+        self, deployment_digests: Sequence[str] | set[str]
+    ) -> tuple[str, ...]:
+        """Atomically remove registered deployments from ``provider-runtime.json``."""
+        targets = frozenset(deployment_digests)
+        if not targets:
+            return ()
+        refuse_write_while_previewing("provider runtime configuration")
+        with self._lock:
+            return self._unregister_deployments_locked(targets)
 
     def _deployment(self, item: ProviderDeploymentConfigV1) -> LocalProviderDeploymentV1:
         def resolve(value: str) -> Path:

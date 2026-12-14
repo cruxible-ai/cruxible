@@ -374,13 +374,41 @@ CAS_PYTHON_ENVIRONMENT_PIN_KEY = "cas-python-v1"
 CAS_WHEEL_ENVIRONMENT_PIN_KEY = "cas-wheel-v1"
 
 
+def cas_wheel_effective_extras(
+    dist: ProviderCasWheelPin,
+    *,
+    required_extras: tuple[str, ...] = (),
+) -> tuple[str, ...]:
+    """Canonical sorted union of authored wheel extras and implementation-required extras."""
+
+    return tuple(
+        sorted(
+            set(dist.extras) | set(required_extras),
+            key=lambda item: item.encode("utf-8"),
+        )
+    )
+
+
 def cas_wheel_environment_pin_key(
     extras: tuple[str, ...] = (),
     *,
     sha256: str | None = None,
+    dist: ProviderCasWheelPin | None = None,
 ) -> str:
-    """Deterministic environment pin key for a CAS-staged wheel build."""
+    """Deterministic environment pin key for a CAS-staged wheel build.
 
+    When ``dist`` is supplied, commits to the full accepted wheel dependency closure
+    (wheel SHA-256, lockfile SHA-256, dependency wheels, offline flag, and effective extras)
+    so builds differing in any dependency wheel or extra never share one deployment pin.
+    """
+
+    if dist is not None:
+        cleaned = cas_wheel_effective_extras(dist, required_extras=extras)
+        closure = cas_wheel_materialization_pin_digest(dist, extras=cleaned)
+        base = f"cas-wheel-{closure.removeprefix('sha256:')[:24]}"
+        if not cleaned:
+            return base
+        return f"{base}+" + "+".join(cleaned)
     base = (
         f"cas-wheel-{sha256.removeprefix('sha256:')[:16]}"
         if sha256 is not None
@@ -399,8 +427,15 @@ def cas_wheel_materialization_pin_digest(
 ) -> str:
     """Deterministic commitment digest for a CAS-staged wheel before activation materialization."""
 
-    effective_extras = tuple(
-        sorted(set(extras or dist.extras), key=lambda item: item.encode("utf-8"))
+    effective_extras = cas_wheel_effective_extras(dist, required_extras=extras)
+    dep_wheels = sorted(
+        (item.model_dump(mode="json") for item in dist.dependency_wheels),
+        key=lambda item: (
+            str(item["name"]),
+            str(item["version"]),
+            str(item["filename"]),
+            str(item["sha256"]),
+        ),
     )
     return typed_digest(
         Sha256Value,
@@ -408,7 +443,7 @@ def cas_wheel_materialization_pin_digest(
         {
             "sha256": dist.sha256,
             "lock_sha256": dist.lock_sha256,
-            "dependency_wheels": [item.model_dump(mode="json") for item in dist.dependency_wheels],
+            "dependency_wheels": dep_wheels,
             "offline": dist.offline,
             "extras": list(effective_extras),
         },
@@ -691,15 +726,19 @@ def provider_expected_implementation_records(
             and isinstance(payload.distribution, ProviderCasWheelPin)
             and payload.local_env is None
         ):
+            eff_extras = cas_wheel_effective_extras(
+                payload.distribution,
+                required_extras=manifest.requires_extras,
+            )
             references.append(
                 ProviderLocalMaterializationReference(
                     environment_pin_key=cas_wheel_environment_pin_key(
-                        manifest.requires_extras,
-                        sha256=payload.distribution.sha256,
+                        eff_extras,
+                        dist=payload.distribution,
                     ),
                     materialization_digest=cas_wheel_materialization_pin_digest(
                         payload.distribution,
-                        extras=manifest.requires_extras,
+                        extras=eff_extras,
                     ),
                 )
             )
@@ -1035,6 +1074,7 @@ __all__ = [
     "ProviderCasSourcePin",
     "ProviderCasWheelDependencyPin",
     "ProviderCasWheelPin",
+    "cas_wheel_effective_extras",
     "cas_wheel_environment_pin_key",
     "cas_wheel_materialization_pin_digest",
     "ProviderContainerBackendPin",

@@ -1885,11 +1885,11 @@ def _record_provider_refs(
             if distribution.lock_sha256 is not None:
                 refs.lock_hashes.add(distribution.lock_sha256.removeprefix("sha256:"))
             expected_pin_keys = {
-                cas_wheel_environment_pin_key(distribution.extras, sha256=distribution.sha256)
+                cas_wheel_environment_pin_key(distribution.extras, dist=distribution)
             }
             for impl in runtime.manifest.implementations:
                 expected_pin_keys.add(
-                    cas_wheel_environment_pin_key(impl.requires_extras, sha256=distribution.sha256)
+                    cas_wheel_environment_pin_key(impl.requires_extras, dist=distribution)
                 )
             for dep in deployments:
                 if dep.environment_pin_key not in expected_pin_keys:

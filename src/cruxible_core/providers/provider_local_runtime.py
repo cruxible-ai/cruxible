@@ -33,6 +33,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from cruxible_client.contracts._provider_shared import (
     ProviderCasSourcePin,
     ProviderCasWheelPin,
+    cas_wheel_environment_pin_key,
+    cas_wheel_materialization_pin_digest,
 )
 from cruxible_client.contracts.canonical import (
     Sha256Value,
@@ -736,6 +738,16 @@ def verify_provider_installation(
     )
     if is_cas_wheel:
         assert isinstance(dist, ProviderCasWheelPin)
+        expected_cas_pin_keys = {
+            cas_wheel_environment_pin_key(impl.requires_extras, dist=dist)
+            for impl in payload.manifest.implementations
+            if "local_env" in impl.backends
+        }
+        if deployment.environment_pin_key not in expected_cas_pin_keys:
+            raise ProviderLocalRuntimeRefused(
+                "environment_divergence",
+                "CAS wheel deployment pin key does not match the accepted dependency closure",
+            )
         if dist.lock_sha256 is not None:
             LocalProviderExecutionDriver._verify_file(
                 deployment.lock_path, dist.lock_sha256, "lock_bytes_mismatch"
@@ -3380,8 +3392,24 @@ class LocalProviderExecutionDriver:
                 identity = _deployment_identity(deployment)
             if is_cas_wheel:
                 assert isinstance(dist, ProviderCasWheelPin)
-                lock_ok = dist.lock_sha256 is None or verification.lock_digest == dist.lock_sha256
-                mat_ok = True
+                expected_pin_key = cas_wheel_environment_pin_key(
+                    manifest.requires_extras,
+                    dist=dist,
+                )
+                expected_pin_digest = cas_wheel_materialization_pin_digest(
+                    dist,
+                    extras=manifest.requires_extras,
+                )
+                lock_ok = (
+                    verification.lock_digest == dist.lock_sha256
+                    if dist.lock_sha256 is not None
+                    else (bool(verification.lock_digest) and deployment.lock_path.is_file())
+                )
+                mat_ok = (
+                    deployment.environment_pin_key == expected_pin_key
+                    and local_ref.materialization_digest == expected_pin_digest
+                    and bool(verification.materialization_digest)
+                )
             else:
                 assert provider.runtime_artifact.local_env is not None
                 lock_ok = (

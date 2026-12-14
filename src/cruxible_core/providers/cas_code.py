@@ -53,6 +53,7 @@ from cruxible_client.contracts._provider_shared import (
     ProviderCasSourcePin,
     ProviderCasWheelDependencyPin,
     ProviderCasWheelPin,
+    cas_wheel_effective_extras,
     cas_wheel_environment_pin_key,
 )
 from cruxible_client.contracts.artifacts import ArtifactIdentity
@@ -1136,6 +1137,7 @@ def _generate_cas_wheel_lock(
     dist: ProviderCasWheelPin,
     dep_wheel_paths: Sequence[Path],
     index_urls: tuple[str, ...],
+    effective_extras: tuple[str, ...] | None = None,
 ) -> Path:
     """Generate a deterministic ``uv.lock`` for a wheel staged without an explicit lockfile."""
 
@@ -1153,9 +1155,10 @@ def _generate_cas_wheel_lock(
     # cleanly (using local find-links when offline or dependency wheels are provided).
     project_dir = staging_dir / "lock-project"
     project_dir.mkdir(parents=True, exist_ok=True)
+    eff_extras = dist.extras if effective_extras is None else effective_extras
     dep_spec = f"{dist.name}=={dist.version}"
-    if dist.extras:
-        dep_spec = f"{dist.name}[{','.join(dist.extras)}]=={dist.version}"
+    if eff_extras:
+        dep_spec = f"{dist.name}[{','.join(eff_extras)}]=={dist.version}"
     pyproject = (
         "[project]\n"
         'name = "cruxible-cas-wheel-lock"\n'
@@ -1206,12 +1209,26 @@ def _generate_cas_wheel_lock(
     return out_lock
 
 
+def _cas_wheel_extra_sets(provider: NamedProviderBuild) -> tuple[tuple[str, ...], ...]:
+    dist = provider.runtime_artifact.distribution
+    assert isinstance(dist, ProviderCasWheelPin)
+    seen: dict[tuple[str, ...], None] = {}
+    for impl in provider.runtime_artifact.manifest.implementations:
+        if "local_env" not in impl.backends:
+            continue
+        seen[cas_wheel_effective_extras(dist, required_extras=impl.requires_extras)] = None
+    if not seen:
+        seen[cas_wheel_effective_extras(dist)] = None
+    return tuple(seen)
+
+
 def prepare_cas_wheel_deployment(
     instance: PlaybillInstance,
     *,
     operator: ProviderRuntimeOperator,
     provider: NamedProviderBuild,
     env_pins: ExitStack,
+    effective_extras: tuple[str, ...] | None = None,
 ) -> tuple[Any, LocalProviderDeploymentV1]:
     """Prepare and verify a ``cas_wheel`` deployment without registering it yet.
 
@@ -1224,6 +1241,9 @@ def prepare_cas_wheel_deployment(
     enforce_customer_code_execution_supported()
     dist = provider.runtime_artifact.distribution
     assert isinstance(dist, ProviderCasWheelPin)
+    eff_extras = (
+        _cas_wheel_extra_sets(provider)[0] if effective_extras is None else effective_extras
+    )
     bodies = instance.body_store()
     wheel_bytes = _read_cas_bytes(bodies, dist.sha256, label=dist.filename)
     lock_bytes = (
@@ -1275,13 +1295,14 @@ def prepare_cas_wheel_deployment(
                 dist=dist,
                 dep_wheel_paths=dep_paths,
                 index_urls=cfg.provider_index_urls,
+                effective_extras=eff_extras,
             )
             shutil.copy2(generated, lock_path)
 
     cache_root = operator.state_root / "provider-environments"
     cache_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     shared_runtime_dir = cache_root / "runtimes" if sys.platform == "darwin" else None
-    pin_key = cas_wheel_environment_pin_key(dist.extras, sha256=dist.sha256)
+    pin_key = cas_wheel_environment_pin_key(eff_extras, dist=dist)
 
     with package_preparation_errors():
         prepared = prepare_provider_package(
@@ -1289,18 +1310,31 @@ def prepare_cas_wheel_deployment(
             lock_path=lock_path,
             dependency_wheels=tuple(dep_paths),
             cache_root=cache_root,
-            extras=dist.extras,
+            extras=eff_extras,
             control_domain=provider.control_domain,
             index_urls=cfg.provider_index_urls,
             offline=dist.offline,
             env_pins=env_pins,
         )
+    dep_closure = sorted(
+        (item.model_dump(mode="json") for item in dist.dependency_wheels),
+        key=lambda item: (
+            str(item["name"]),
+            str(item["version"]),
+            str(item["filename"]),
+            str(item["sha256"]),
+        ),
+    )
     deployment_digest = "sha256:" + canonical_digest(
         "cruxible-cas-wheel-deployment-v1",
         {
             "provider_name": provider.identity.name,
+            "build_key": build_key,
             "wheel_sha256": dist.sha256,
             "lock_sha256": _sha256_bytes(lock_path.read_bytes()),
+            "dependency_wheels": dep_closure,
+            "extras": list(eff_extras),
+            "offline": dist.offline,
             "environment_pin_key": pin_key,
             "base_deployment_digest": prepared.deployment.deployment_digest,
         },
@@ -1445,11 +1479,11 @@ def staged_provider_activation(
         return
     enforce_customer_code_execution_supported()
     resolved_operator: ProviderRuntimeOperator | None = None
-    prepared_wheels: list[tuple[ProviderRuntimeOperator, Any, NamedProviderBuild]] = []
+    prepared_wheels: list[tuple[ProviderRuntimeOperator, Any, NamedProviderBuild, str, bytes]] = []
 
     with ExitStack() as env_pins:
         # Phase 1: validate and prepare EVERY executable provider member first.
-        for _path, provider in changed:
+        for path, provider in changed:
             dist = provider.runtime_artifact.distribution
             if isinstance(dist, ProviderCasSourcePin):
                 raw = _read_cas_bytes(instance.body_store(), dist.sha256, label=dist.filename)
@@ -1470,44 +1504,72 @@ def staged_provider_activation(
                         "Activating a CAS wheel Provider requires the daemon Provider runtime "
                         "operator.",
                     )
-                config_entry, _verified = prepare_cas_wheel_deployment(
-                    instance,
-                    operator=resolved_operator,
-                    provider=provider,
-                    env_pins=env_pins,
-                )
-                prepared_wheels.append((resolved_operator, config_entry, provider))
+                prov_raw = candidate_tree[path]
+                for eff_extras in _cas_wheel_extra_sets(provider):
+                    config_entry, _verified = prepare_cas_wheel_deployment(
+                        instance,
+                        operator=resolved_operator,
+                        provider=provider,
+                        env_pins=env_pins,
+                        effective_extras=eff_extras,
+                    )
+                    prepared_wheels.append(
+                        (resolved_operator, config_entry, provider, path, prov_raw)
+                    )
 
-        # Phase 2: register prepared wheel deployments and track ONLY newly added digests.
-        newly_registered: list[tuple[ProviderRuntimeOperator, str]] = []
+        # Phase 2: stage/claim prepared wheel deployments with operator refcounting so
+        # rollback cannot remove a deployment concurrently claimed/committed by another
+        # activation OR already durably accepted on main before a post-CAS exception.
+        staged_entries: list[tuple[ProviderRuntimeOperator, str, str, bytes]] = []
+        newly_registered: list[str] = []
 
-        def _rollback() -> None:
+        def _group_by_operator(
+            entries: Sequence[tuple[ProviderRuntimeOperator, str, str, bytes]],
+        ) -> list[tuple[ProviderRuntimeOperator, list[str]]]:
             by_op: dict[int, tuple[ProviderRuntimeOperator, list[str]]] = {}
-            for op, digest in newly_registered:
-                entry = by_op.get(id(op))
-                if entry is None:
+            for op, digest, _path, _raw in entries:
+                bucket = by_op.get(id(op))
+                if bucket is None:
                     by_op[id(op)] = (op, [digest])
                 else:
-                    entry[1].append(digest)
-            for op, digests in by_op.values():
-                op.unregister_deployments(digests)
+                    bucket[1].append(digest)
+            return list(by_op.values())
+
+        def _rollback(*, check_main: bool) -> None:
+            keep_digests: set[str] = set()
+            if check_main and staged_entries:
+                try:
+                    head_oid = instance.accepted_coordinate().git_oid
+                    for _op, digest, prov_path, prov_raw in staged_entries:
+                        if instance.blob_at(head_oid, prov_path) == prov_raw:
+                            keep_digests.add(digest)
+                except Exception:
+                    # Fail safe when authority cannot be read after a post-CAS error:
+                    # keep deployments so an already-accepted generation stays runnable.
+                    keep_digests.update(digest for _op, digest, _pp, _pr in staged_entries)
+            for op, digests in _group_by_operator(staged_entries):
+                op.release_staged_deployments(digests, keep_digests=keep_digests)
 
         try:
-            for op, config_entry, provider in prepared_wheels:
-                if op.register_deployment(config_entry, provider=provider):
-                    newly_registered.append((op, config_entry.deployment_digest))
+            for op, config_entry, provider, path, prov_raw in prepared_wheels:
+                was_new = op.stage_deployment(config_entry, provider=provider)
+                staged_entries.append((op, config_entry.deployment_digest, path, prov_raw))
+                if was_new:
+                    newly_registered.append(config_entry.deployment_digest)
         except Exception:
-            _rollback()
+            _rollback(check_main=False)
             raise
 
-        handle = StagedProviderActivation(
-            registered_digests=tuple(digest for _op, digest in newly_registered)
-        )
+        handle = StagedProviderActivation(registered_digests=tuple(newly_registered))
         try:
             yield handle
         finally:
-            if not handle.accepted and newly_registered:
-                _rollback()
+            if staged_entries:
+                if handle.accepted:
+                    for op, digests in _group_by_operator(staged_entries):
+                        op.commit_staged_deployments(digests)
+                else:
+                    _rollback(check_main=True)
 
 
 def prepare_candidate_providers_for_activation(

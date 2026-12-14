@@ -823,3 +823,305 @@ def test_configured_symlinked_venv_interpreter_path_is_preserved_for_launch(
     assert resolved_path.is_symlink()
     assert resolved_path != real_target
     assert probed_argv0 == [str(expected_preserved)]
+
+
+def test_cas_wheel_deployment_matching_isolates_dependency_wheel_shas_and_selected_extras(
+    tmp_path: Path,
+) -> None:
+    """R2 High #3: distinct dep-wheel SHAs or extras get distinct pins and cannot cross-bind."""
+    import json
+
+    from cruxible_client.contracts._provider_shared import (
+        ProviderCasWheelDependencyPin,
+        ProviderCasWheelPin,
+        ProviderDistributionRef,
+        ProviderImplementationManifest,
+        ProviderRuntimeArtifactPayload,
+        ProviderRuntimeManifest,
+        cas_wheel_environment_pin_key,
+        provider_build_key,
+        provider_expected_implementation_records,
+        provider_manifest_digest,
+    )
+    from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactLifecycle
+    from cruxible_client.contracts.canonical import canonical_bytes
+    from cruxible_client.contracts.provider_registration import (
+        DeclaredOperation,
+        OperationSource,
+        ProviderDeclares,
+    )
+    from cruxible_client.contracts.providers import (
+        AcceptedProvider,
+        NamedProviderBuild,
+        provider_digest,
+        provider_path,
+    )
+    from cruxible_client.contracts.shapes import (
+        Contract,
+        ContractField,
+        ContractRef,
+        StringType,
+        contract_digest,
+    )
+    from cruxible_core.providers.provider_local_runtime import (
+        LocalProviderDeploymentV1,
+        LocalProviderExecutionDriver,
+        ProviderLocalRuntimeRefused,
+        ProviderMaterializationSealFileV2,
+        ProviderMaterializationSealV3,
+        verify_provider_installation,
+    )
+
+    wheel_bytes = b"shared-wheel-archive-bytes"
+    wheel_sha = _sha256(wheel_bytes)
+    lock_bytes = b"version = 1\n"
+    lock_sha = _sha256(lock_bytes)
+
+    manifest = ProviderRuntimeManifest(
+        schema_version=2,
+        provider_id="demo.wheel_closure",
+        distribution=ProviderDistributionRef(name="demo-wheel-closure", version="0.1.0"),
+        supported_protocol_majors=(1,),
+        implementations=(
+            ProviderImplementationManifest(
+                entrypoint="demo_wheel_closure.provider:reduce",
+                backends=("local_env",),
+                deterministic=True,
+            ),
+        ),
+    )
+    m_digest = provider_manifest_digest(manifest)
+    dep_a = ProviderCasWheelDependencyPin(
+        name="helper-dep",
+        version="1.0.0",
+        filename="helper_dep-1.0.0-py3-none-any.whl",
+        sha256=_sha256(b"dep-v1-bytes"),
+    )
+    dep_b = ProviderCasWheelDependencyPin(
+        name="helper-dep",
+        version="1.0.0",
+        filename="helper_dep-1.0.0-py3-none-any.whl",
+        sha256=_sha256(b"dep-v2-bytes"),
+    )
+
+    in_c = Contract(name="demo.in", version=1, fields={"x": ContractField(type=StringType())})
+    out_c = Contract(name="demo.out", version=1, fields={"y": ContractField(type=StringType())})
+    declares = ProviderDeclares(contracts=(in_c, out_c))
+
+    def _make_build(
+        *,
+        deps: tuple[ProviderCasWheelDependencyPin, ...],
+        extras: tuple[str, ...] = (),
+    ) -> NamedProviderBuild:
+        # No authored lock (lock_sha256=None) — reproduces the exact Astra R2 High #3 scenario!
+        dist = ProviderCasWheelPin(
+            name="demo-wheel-closure",
+            version="0.1.0",
+            filename="demo_wheel_closure-0.1.0-py3-none-any.whl",
+            sha256=wheel_sha,
+            lock_sha256=None,
+            dependency_wheels=deps,
+            extras=extras,
+            offline=True,
+        )
+        rt = ProviderRuntimeArtifactPayload(
+            provider_id="demo.wheel_closure",
+            status="accepted",
+            manifest=manifest,
+            manifest_digest=m_digest,
+            distribution=dist,
+        )
+        bkey = provider_build_key(rt).value
+        return NamedProviderBuild(
+            artifact_format="cruxible-provider-v8",
+            identity=ArtifactIdentity(kind="Provider", name=f"demo.wheel_closure/{bkey}"),
+            lifecycle=ArtifactLifecycle(state="live"),
+            control_domain="customer",
+            operations=(
+                DeclaredOperation.model_validate(
+                    {
+                        "name": "reduce",
+                        "description": "Reduce feed.",
+                        "source": OperationSource(path="pkg/provider.py").model_dump(mode="json"),
+                        "serves": ["demo.cap"],
+                        "in": ContractRef(
+                            name="demo.in", version=1, digest=contract_digest(in_c).tagged
+                        ).model_dump(mode="json"),
+                        "out": ContractRef(
+                            name="demo.out", version=1, digest=contract_digest(out_c).tagged
+                        ).model_dump(mode="json"),
+                        "effect": "pure",
+                        "entrypoint": "demo_wheel_closure.provider:reduce",
+                    }
+                ),
+            ),
+            declares=declares,
+            signing_keys=(),
+            implementations=provider_expected_implementation_records(rt),
+            runtime_artifact=rt,
+            source_digest=wheel_sha,
+        )
+
+    build_a = _make_build(deps=(dep_a,), extras=())
+    build_b = _make_build(deps=(dep_b,), extras=())
+    build_c = _make_build(deps=(dep_a,), extras=("fast",))
+
+    assert len({build_a.build_key, build_b.build_key, build_c.build_key}) == 3
+
+    rec_a = provider_expected_implementation_records(build_a.runtime_artifact)[0]
+    rec_b = provider_expected_implementation_records(build_b.runtime_artifact)[0]
+    rec_c = provider_expected_implementation_records(build_c.runtime_artifact)[0]
+    pin_a = rec_a.materialization_references[0].environment_pin_key
+    pin_b = rec_b.materialization_references[0].environment_pin_key
+    pin_c = rec_c.materialization_references[0].environment_pin_key
+    assert len({pin_a, pin_b, pin_c}) == 3
+    assert pin_c.endswith("+fast")
+    assert pin_a == cas_wheel_environment_pin_key((), dist=build_a.runtime_artifact.distribution)
+    assert pin_c == cas_wheel_environment_pin_key(
+        ("fast",), dist=build_c.runtime_artifact.distribution
+    )
+
+    # Materialize a minimal verified deployment strictly for build_a.
+    env_dir = tmp_path / "env_a"
+    interp_path = env_dir / "bin" / "python"
+    interp_path.parent.mkdir(parents=True)
+    interp_bytes = b"#!/usr/bin/env python3\n"
+    interp_path.write_bytes(interp_bytes)
+    dist_rel = "dist/demo_wheel_closure-0.1.0-py3-none-any.whl"
+    lock_rel = "dist/uv.lock"
+    dist_path = env_dir / dist_rel
+    lock_path = env_dir / lock_rel
+    dist_path.parent.mkdir(parents=True, exist_ok=True)
+    dist_path.write_bytes(wheel_bytes)
+    lock_path.write_bytes(lock_bytes)
+    entry_rel = "lib/site-packages/demo_wheel_closure/provider.py"
+    runtime_rel = "lib/site-packages/cruxible_provider_runtime/child.py"
+    for rel, content in (
+        (entry_rel, b"def reduce(): pass\n"),
+        (runtime_rel, b"def main(): pass\n"),
+    ):
+        p = env_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(content)
+    seal_files = tuple(
+        sorted(
+            (
+                ProviderMaterializationSealFileV2(path="bin/python", sha256=_sha256(interp_bytes)),
+                ProviderMaterializationSealFileV2(path=dist_rel, sha256=wheel_sha),
+                ProviderMaterializationSealFileV2(path=lock_rel, sha256=lock_sha),
+                ProviderMaterializationSealFileV2(
+                    path=entry_rel, sha256=_sha256(b"def reduce(): pass\n")
+                ),
+                ProviderMaterializationSealFileV2(
+                    path=runtime_rel, sha256=_sha256(b"def main(): pass\n")
+                ),
+            ),
+            key=lambda item: item.path.encode("utf-8"),
+        )
+    )
+    seal = ProviderMaterializationSealV3(
+        tag="cruxible.provider.seal.v3",
+        materialization_digest=_sha256(b"seal-mat-a"),
+        lock_sha256=lock_sha,
+        installed_distributions={
+            "cruxible-provider-runtime": "0.7.0",
+            "demo-wheel-closure": "0.1.0",
+            "helper-dep": "1.0.0",
+        },
+        files=seal_files,
+        links=(),
+    )
+    seal_path = env_dir / "seal.json"
+    seal_path.write_bytes(canonical_bytes(json.loads(seal.model_dump_json())))
+
+    unverified_a = LocalProviderDeploymentV1(
+        deployment_digest=_sha256(b"dep-a"),
+        distribution_path=dist_path,
+        lock_path=lock_path,
+        environment_path=env_dir,
+        environment_manifest_path=seal_path,
+        environment_pin_key=pin_a,
+        interpreter_path=interp_path,
+        provider_runtime_version="0.7.0",
+    )
+    proof_a = verify_provider_installation(build_a, unverified_a)
+    verified_a = LocalProviderDeploymentV1(
+        deployment_digest=unverified_a.deployment_digest,
+        distribution_path=dist_path,
+        lock_path=lock_path,
+        environment_path=env_dir,
+        environment_manifest_path=seal_path,
+        environment_pin_key=pin_a,
+        interpreter_path=interp_path,
+        provider_runtime_version="0.7.0",
+        installation_verification=proof_a,
+    )
+
+    # verify_provider_installation MUST refuse verifying build_b or build_c against pin_a!
+    with pytest.raises(ProviderLocalRuntimeRefused, match="environment_divergence"):
+        verify_provider_installation(build_b, unverified_a)
+    with pytest.raises(ProviderLocalRuntimeRefused, match="environment_divergence"):
+        verify_provider_installation(build_c, unverified_a)
+
+    # LocalProviderExecutionDriver.bind MUST succeed for build_a and refuse build_b & build_c!
+    driver = LocalProviderExecutionDriver()
+    bound_a = driver.bind(
+        AcceptedProvider(
+            path=provider_path(build_a.identity.name),
+            provider=build_a,
+            artifact_digest=provider_digest(build_a).tagged,
+        ),
+        build_a.operations[0],
+        rec_a.implementation_digest,
+        verified_a,
+    )
+    assert (
+        bound_a.binding.materialization_digest
+        == rec_a.materialization_references[0].materialization_digest
+    )
+
+    with pytest.raises(ProviderLocalRuntimeRefused, match="no_compatible_artifact"):
+        driver.bind(
+            AcceptedProvider(
+                path=provider_path(build_b.identity.name),
+                provider=build_b,
+                artifact_digest=provider_digest(build_b).tagged,
+            ),
+            build_b.operations[0],
+            rec_b.implementation_digest,
+            verified_a,
+        )
+    with pytest.raises(ProviderLocalRuntimeRefused, match="no_compatible_artifact"):
+        driver.bind(
+            AcceptedProvider(
+                path=provider_path(build_c.identity.name),
+                provider=build_c,
+                artifact_digest=provider_digest(build_c).tagged,
+            ),
+            build_c.operations[0],
+            rec_c.implementation_digest,
+            verified_a,
+        )
+    # Even if a deployment carries build_b's pin_key with proof_a (signed for pin_a), bind refuses!
+    forged_b = LocalProviderDeploymentV1(
+        deployment_digest=verified_a.deployment_digest,
+        distribution_path=dist_path,
+        lock_path=lock_path,
+        environment_path=env_dir,
+        environment_manifest_path=seal_path,
+        environment_pin_key=pin_b,
+        interpreter_path=interp_path,
+        provider_runtime_version="0.7.0",
+        installation_verification=proof_a,
+    )
+    with pytest.raises(ProviderLocalRuntimeRefused, match="environment_divergence"):
+        driver.bind(
+            AcceptedProvider(
+                path=provider_path(build_b.identity.name),
+                provider=build_b,
+                artifact_digest=provider_digest(build_b).tagged,
+            ),
+            build_b.operations[0],
+            rec_b.implementation_digest,
+            forged_b,
+        )

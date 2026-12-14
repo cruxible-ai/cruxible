@@ -1298,3 +1298,217 @@ def test_warm_review_cache_zero_candidate_reads_and_newline_preserving_source_di
             assert warm_redacted.code_diffs[0].diff is None
     finally:
         gen.close()
+
+
+def test_staged_activation_rollback_preserves_concurrent_reuse_and_post_main_advance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 High #1: rollback never unregisters concurrently claimed/committed or accepted deps."""
+    from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactLifecycle
+    from cruxible_client.contracts.provider_registration import (
+        DeclaredOperation,
+        OperationSource,
+        ProviderDeclares,
+    )
+    from cruxible_client.contracts.providers import (
+        NamedProviderBuild,
+        ProviderCasWheelPin,
+        ProviderDistributionRef,
+        ProviderImplementationManifest,
+        ProviderRuntimeArtifactPayload,
+        ProviderRuntimeManifest,
+        cas_wheel_environment_pin_key,
+        provider_build_key,
+        provider_expected_implementation_records,
+        provider_manifest_digest,
+        provider_path,
+        render_provider,
+    )
+    from cruxible_client.contracts.shapes import Contract, ContractField, StringType
+    from cruxible_core.providers import cas_code
+    from cruxible_core.providers.cas_code import staged_provider_activation
+    from cruxible_core.providers.provider_local_runtime import LocalProviderDeploymentV1
+    from cruxible_core.runtime.provider_runtime import (
+        ProviderDeploymentConfigV1,
+        ProviderRuntimeOperator,
+    )
+
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer = next(gen)
+    try:
+        instance = get_playbill_manager().get(instance_id)
+        operator = ProviderRuntimeOperator(tmp_path / "op_state")
+
+        wheel_bytes = b"synthetic-wheel-archive-for-rollback-concurrency-test"
+        wheel_sha = _sha256(wheel_bytes)
+        manifest = ProviderRuntimeManifest(
+            schema_version=2,
+            provider_id="w3c.r2.concurrent",
+            distribution=ProviderDistributionRef(name="w3c-r2-concurrent", version="0.1.0"),
+            supported_protocol_majors=(1,),
+            implementations=(
+                ProviderImplementationManifest(
+                    entrypoint="w3c_r2_concurrent.provider:reduce",
+                    backends=("local_env",),
+                    deterministic=True,
+                ),
+            ),
+        )
+        dist = ProviderCasWheelPin(
+            name="w3c-r2-concurrent",
+            version="0.1.0",
+            filename="w3c_r2_concurrent-0.1.0-py3-none-any.whl",
+            sha256=wheel_sha,
+        )
+        runtime_artifact = ProviderRuntimeArtifactPayload(
+            provider_id="w3c.r2.concurrent",
+            manifest=manifest,
+            manifest_digest=provider_manifest_digest(manifest),
+            distribution=dist,
+        )
+        bkey = provider_build_key(runtime_artifact).value
+        in_c = Contract(name="demo.in", version=1, fields={"x": ContractField(type=StringType())})
+        out_c = Contract(name="demo.out", version=1, fields={"y": ContractField(type=StringType())})
+        provider = NamedProviderBuild(
+            artifact_format="cruxible-provider-v8",
+            identity=ArtifactIdentity(kind="Provider", name=f"w3c.r2.concurrent/{bkey}"),
+            lifecycle=ArtifactLifecycle(state="live"),
+            control_domain="customer",
+            operations=(
+                DeclaredOperation.model_validate(
+                    {
+                        "name": "reduce",
+                        "description": "Reduce feed.",
+                        "source": OperationSource(path="pkg/provider.py").model_dump(mode="json"),
+                        "serves": ["demo.cap"],
+                        "in": "demo.in@1",
+                        "out": "demo.out@1",
+                        "effect": "pure",
+                        "entrypoint": "w3c_r2_concurrent.provider:reduce",
+                    }
+                ),
+            ),
+            declares=ProviderDeclares(contracts=(in_c, out_c)),
+            signing_keys=(),
+            implementations=provider_expected_implementation_records(runtime_artifact),
+            runtime_artifact=runtime_artifact,
+            source_digest=wheel_sha,
+        )
+        prov_path = provider_path(provider.identity.name)
+        prov_raw = render_provider(provider)
+        pin_key = cas_wheel_environment_pin_key((), dist=dist)
+        dep_digest = "sha256:" + "a" * 64
+
+        # Create dummy relative paths inside operator.state_root so _deployment() succeeds.
+        for rel in ("wheels/w.whl", "locks/uv.lock", "envs/e/manifest.json", "envs/e/bin/python"):
+            p = operator.state_root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"x")
+        cfg_entry = ProviderDeploymentConfigV1(
+            deployment_digest=dep_digest,
+            distribution_path="wheels/w.whl",
+            lock_path="locks/uv.lock",
+            environment_path="envs/e",
+            environment_manifest_path="envs/e/manifest.json",
+            environment_pin_key=pin_key,
+            interpreter_path="envs/e/bin/python",
+            provider_runtime_version="0.7.0",
+        )
+        verified_dep = LocalProviderDeploymentV1(
+            deployment_digest=dep_digest,
+            distribution_path=operator.state_root / "wheels/w.whl",
+            lock_path=operator.state_root / "locks/uv.lock",
+            environment_path=operator.state_root / "envs/e",
+            environment_manifest_path=operator.state_root / "envs/e/manifest.json",
+            environment_pin_key=pin_key,
+            interpreter_path=operator.state_root / "envs/e/bin/python",
+            provider_runtime_version="0.7.0",
+        )
+        monkeypatch.setattr(
+            cas_code,
+            "prepare_cas_wheel_deployment",
+            lambda *_a, **_k: (cfg_entry, verified_dep),
+        )
+
+        # (a1) A registers D -> B reuses D and commits -> A rolls back -> D MUST stay registered!
+        cm_a = staged_provider_activation(
+            instance,
+            operator=operator,
+            candidate_tree={prov_path: prov_raw},
+            parent_tree={},
+            member_paths=(prov_path,),
+        )
+        handle_a = cm_a.__enter__()
+        assert handle_a.registered_digests == (dep_digest,)
+        assert dep_digest in operator.deployments
+
+        with staged_provider_activation(
+            instance,
+            operator=operator,
+            candidate_tree={prov_path: prov_raw},
+            parent_tree={},
+            member_paths=(prov_path,),
+        ) as handle_b:
+            assert handle_b.registered_digests == ()
+            handle_b.mark_accepted()
+
+        # A loses settlement (no mark_accepted) and exits: D MUST stay registered!
+        cm_a.__exit__(None, None, None)
+        assert dep_digest in operator.deployments
+        assert any(d.deployment_digest == dep_digest for d in operator._load_config().deployments)  # noqa: SLF001
+
+        # Clean up D to test inverse interleaving and (b) post-main-advance exception.
+        operator.unregister_deployments((dep_digest,))
+        assert dep_digest not in operator.deployments
+
+        # (a2) A registers D -> B claims D -> A rolls back while B still active -> D stays ->
+        # B also rolls back -> NOW D is cleanly unregistered!
+        cm_a2 = staged_provider_activation(
+            instance,
+            operator=operator,
+            candidate_tree={prov_path: prov_raw},
+            parent_tree={},
+            member_paths=(prov_path,),
+        )
+        cm_a2.__enter__()
+        cm_b2 = staged_provider_activation(
+            instance,
+            operator=operator,
+            candidate_tree={prov_path: prov_raw},
+            parent_tree={},
+            member_paths=(prov_path,),
+        )
+        cm_b2.__enter__()
+        cm_a2.__exit__(None, None, None)
+        assert dep_digest in operator.deployments
+        cm_b2.__exit__(None, None, None)
+        assert dep_digest not in operator.deployments
+        assert not any(
+            d.deployment_digest == dep_digest
+            for d in operator._load_config().deployments  # noqa: SLF001
+        )
+
+        # (b) Post-main-advance exception: main already contains prov_path == prov_raw when an
+        # exception unwinds staged_provider_activation before mark_accepted() runs -> D MUST stay!
+        with monkeypatch.context() as main_patch:
+            main_patch.setattr(
+                instance,
+                "blob_at",
+                lambda _oid, p: prov_raw if p == prov_path else None,
+            )
+            with pytest.raises(RuntimeError, match="post-CAS publication failure"):
+                with staged_provider_activation(
+                    instance,
+                    operator=operator,
+                    candidate_tree={prov_path: prov_raw},
+                    parent_tree={},
+                    member_paths=(prov_path,),
+                ):
+                    # Simulates main already advancing before a post-CAS exception raises
+                    # (mark_accepted() is never reached!).
+                    raise RuntimeError("post-CAS publication failure")
+        assert dep_digest in operator.deployments
+        assert any(d.deployment_digest == dep_digest for d in operator._load_config().deployments)  # noqa: SLF001
+    finally:
+        gen.close()
