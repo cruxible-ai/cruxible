@@ -198,21 +198,27 @@ def test_full_profile_is_retired_and_refused(monkeypatch: pytest.MonkeyPatch) ->
         create_server()
 
 
-def test_standalone_launcher_exits_1_with_concise_stderr_on_retired_full_profile(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    from cruxible_core.mcp.server import main
+def test_standalone_launcher_exits_1_with_concise_stderr_on_retired_full_profile() -> None:
+    import os
+    import subprocess
+    import sys
 
-    monkeypatch.setenv("CRUXIBLE_MCP_PROFILE", "full")
-    with pytest.raises(SystemExit) as exited:
-        main([])
+    env = {
+        **{k: v for k, v in os.environ.items() if not k.startswith("CRUXIBLE_")},
+        "CRUXIBLE_MCP_PROFILE": "full",
+    }
+    proc = subprocess.run(
+        [sys.executable, "-m", "cruxible_core.mcp"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
-    assert exited.value.code == 1
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err.startswith("Error: CRUXIBLE_MCP_PROFILE='full' has been retired")
-    assert "Traceback" not in captured.err
+    assert proc.returncode == 1
+    assert proc.stdout == ""
+    assert proc.stderr.startswith("Error: CRUXIBLE_MCP_PROFILE='full' has been retired")
+    assert "Traceback" not in proc.stderr
 
 
 @pytest.mark.parametrize("profile", ["", "expert", "all", "state_authoring", "review"])
