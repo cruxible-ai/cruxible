@@ -50,6 +50,11 @@ if TYPE_CHECKING:
         OverlappingMandateInfo,
         Read,
     )
+    from cruxible_client.authoring.pipeline_types import (
+        PipelineTypeDriftDiff,
+        PipelineTypeDriftReport,
+        PipelineTypesResult,
+    )
     from cruxible_client.authoring.resolved_output import (
         PolicyAuthorityDelta,
         ResolvedAuthoringDefinition,
@@ -145,6 +150,18 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
     "Pipeline": ("cruxible_client.authoring.pipeline", "Pipeline"),
     "PipelineTestRefusal": ("cruxible_client.authoring.pipeline", "PipelineTestRefusal"),
     "PipelineTestResult": ("cruxible_client.authoring.pipeline", "PipelineTestResult"),
+    "PipelineTypeDriftDiff": (
+        "cruxible_client.authoring.pipeline_types",
+        "PipelineTypeDriftDiff",
+    ),
+    "PipelineTypeDriftReport": (
+        "cruxible_client.authoring.pipeline_types",
+        "PipelineTypeDriftReport",
+    ),
+    "PipelineTypesResult": (
+        "cruxible_client.authoring.pipeline_types",
+        "PipelineTypesResult",
+    ),
     "PolicyAuthorityDelta": ("cruxible_client.authoring.resolved_output", "PolicyAuthorityDelta"),
     "Read": ("cruxible_client.authoring.pipeline_staging", "Read"),
     "Ref": ("cruxible_client.authoring.schema", "Ref"),
@@ -223,6 +240,9 @@ __all__ = [
     "Pipeline",
     "PipelineTestRefusal",
     "PipelineTestResult",
+    "PipelineTypeDriftDiff",
+    "PipelineTypeDriftReport",
+    "PipelineTypesResult",
     "PolicyAuthorityDelta",
     "Read",
     "Ref",

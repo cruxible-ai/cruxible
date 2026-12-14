@@ -156,6 +156,10 @@ from cruxible_client.contracts.workspace_file import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    from cruxible_client.authoring.pipeline_types import (
+        PipelineTypeDriftReport,
+        PipelineTypesResult,
+    )
     from cruxible_client.authoring.schema import Subject
     from cruxible_client.authoring.sdk import Cruxible
     from cruxible_client.authoring.sdk_types import ClaimRole
@@ -1049,6 +1053,7 @@ class PipelinePlan:
     resolved: Any = None
     step_capabilities: tuple[str, ...] = ()
     step_capture_contracts: tuple[str, ...] = ()
+    type_drift: PipelineTypeDriftReport | None = None
 
     @property
     def capability_ref(self) -> str:
@@ -4907,8 +4912,18 @@ class Pipeline:
         mandate_name: str | None = None,
         findings: LineFindings | None = None,
         pending_definitions: Sequence[WriteDefinitionInput] | None = None,
+        cli_target: str | None = None,
     ) -> PipelinePlan:
-        """Compute the exact non-mutating synthesis plan and optional Line grant preview."""
+        """Compute the exact non-mutating synthesis plan, grant preview, and type drift report.
+
+        Never writes or modifies files on disk and remains available for diagnosis even when
+        referenced generated row types are stale or missing.
+
+        Next: Inspect ``plan.type_drift`` and ``plan.grant``, call ``pipe.write_types(cx)`` if
+        generated types drifted, then stage via ``with cx.tx(...) as tx: tx.stage(pipe)``.
+        """
+        from cruxible_client.authoring.pipeline_types import check_pipeline_types_drift
+
         eff_cx = cx if cx is not None else self._cx
         eff_pending = (
             current_tx_pending_definitions()
@@ -4939,13 +4954,20 @@ class Pipeline:
             or renew_mandate
         )
 
-        if not has_grant_opts and cx is None and not eff_pending:
-            return self._synthesize().plan
-
         if eff_cx is None:
             raise PipelineError(
                 f"pipeline {self.name!r}: pass a Cruxible client to pipe.plan(cx, ...)"
             )
+        if not has_grant_opts and cx is None and not eff_pending:
+            base_plan = self._synthesize().plan
+            drift = check_pipeline_types_drift(
+                eff_cx,
+                self,
+                pending_definitions=(),
+                code_path=code,
+                cli_target=cli_target,
+            )
+            return replace(base_plan, type_drift=drift)
         bound = self._resolve_for_staging(
             eff_cx,
             pending_definitions=eff_pending,
@@ -4963,7 +4985,14 @@ class Pipeline:
                 resolved_code=None,
                 base_coordinate=bound.coordinate,
             )
-            return replace(synth.plan, resolved=resolved_map)
+            drift = check_pipeline_types_drift(
+                eff_cx,
+                bound,
+                pending_definitions=eff_pending,
+                code_path=code,
+                cli_target=cli_target,
+            )
+            return replace(synth.plan, resolved=resolved_map, type_drift=drift)
 
         grant_out: list[LineGrantPreview] = []
         resolved_pipe_out: list[Pipeline] = []
@@ -4997,6 +5026,8 @@ class Pipeline:
             wheel_source=wheel_source,
             pending_definitions=eff_pending,
             dry_run=True,
+            _allow_type_drift=True,
+            _cli_target=cli_target,
             _grant_preview_out=grant_out,
             _resolved_pipe_out=resolved_pipe_out,
             _resolved_out=resolved_out,
@@ -5009,7 +5040,53 @@ class Pipeline:
         )
         grant = grant_out[-1] if grant_out else None
         plan_resolved: Any = resolved_out[-1] if resolved_out else None
-        return replace(base_plan, grant=grant, resolved=plan_resolved)
+        drift = check_pipeline_types_drift(
+            eff_cx,
+            final_pipe,
+            pending_definitions=eff_pending,
+            code_path=code,
+            cli_target=cli_target,
+        )
+        return replace(base_plan, grant=grant, resolved=plan_resolved, type_drift=drift)
+
+    def write_types(
+        self,
+        cx: Cruxible | None = None,
+        *,
+        out: str | Path | None = None,
+        code: str | Path | None = None,
+        pending_definitions: Sequence[WriteDefinitionInput] | None = None,
+        cli_target: str | None = None,
+    ) -> PipelineTypesResult:
+        """Explicitly generate optional ``TypedDict`` reducer row types for this pipeline.
+
+        Writes a deterministic ``# cruxible-pipeline-types-v1`` Python file reflecting only
+        this pipeline's resolved input and output bindings (including staged ``tx.schema(...)``
+        definitions). Plain ``plan`` and ``stage`` never rewrite author files.
+
+        Next: Import the generated row types under ``if TYPE_CHECKING:`` in your reducer module,
+        then verify with ``pipe.plan(cx)`` or stage with ``with cx.tx(...) as tx: tx.stage(pipe)``.
+        """
+        from cruxible_client.authoring.pipeline_types import write_pipeline_types
+
+        eff_cx = cx if cx is not None else self._cx
+        if eff_cx is None:
+            raise PipelineError(
+                f"pipeline {self.name!r}: pass a Cruxible client to pipe.write_types(cx, ...)"
+            )
+        eff_pending = (
+            current_tx_pending_definitions()
+            if pending_definitions is None
+            else tuple(pending_definitions)
+        )
+        return write_pipeline_types(
+            eff_cx,
+            self,
+            out=out,
+            pending_definitions=eff_pending,
+            code_path=code,
+            cli_target=cli_target,
+        )
 
     def _assert_coordinate_current(self) -> None:
         expected = self._coordinate
@@ -6090,6 +6167,8 @@ def compile_pipeline_definitions(
     wheel_source: str | Path | None = None,
     pending_definitions: Sequence[WriteDefinitionInput] = (),
     dry_run: bool = False,
+    _allow_type_drift: bool = False,
+    _cli_target: str | None = None,
     _grant_preview_out: list[LineGrantPreview] | None = None,
     _resolved_pipe_out: list[Pipeline] | None = None,
     _resolved_code_out: list[ResolvedPipelineCode] | None = None,
@@ -6156,6 +6235,21 @@ def compile_pipeline_definitions(
         pending_definitions=eff_pending,
         strict_drift=True,
     )
+    if not _allow_type_drift:
+        from cruxible_client.authoring.pipeline_types import (
+            check_pipeline_types_drift,
+            format_pipeline_type_drift_error,
+        )
+
+        drift_report = check_pipeline_types_drift(
+            cx,
+            pipe,
+            pending_definitions=eff_pending,
+            code_path=code,
+            cli_target=_cli_target,
+        )
+        if drift_report.drifted:
+            raise PipelineError(format_pipeline_type_drift_error(pipe.name, drift_report))
     if _resolved_pipe_out is not None:
         _resolved_pipe_out.append(pipe)
 
