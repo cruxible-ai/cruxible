@@ -77,8 +77,8 @@ def _world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *signers: str) -> di
         calls["bound"].append(reviewed_candidate_digest)
         return "receipt"
 
-    monkeypatch.setattr(handlers, "handle_playbill_prepare_approval", prepare)
-    monkeypatch.setattr(handlers, "handle_playbill_submit_approval", submit)
+    monkeypatch.setattr(handlers, "_prepare_approval", prepare)
+    monkeypatch.setattr(handlers, "_submit_approval", submit)
     return {"keys": keys, "workspace": workspace, "principals": principals, "calls": calls}
 
 
@@ -128,7 +128,7 @@ def test_approve_refuses_a_server_that_acts_as_no_principal(tmp_path, monkeypatc
     _no_identity(tmp_path, monkeypatch)
     monkeypatch.setattr(
         handlers,
-        "handle_playbill_prepare_approval",
+        "_prepare_approval",
         lambda *args, **kwargs: pytest.fail("an unconfigured approval reached the daemon"),
     )
 
@@ -288,7 +288,7 @@ def test_approve_signs_the_landed_candidate_next(tmp_path, monkeypatch) -> None:
         world["calls"]["submitted"].append((proposal_id, attestation))
         return next(answers)
 
-    monkeypatch.setattr(handlers, "handle_playbill_submit_approval", submit)
+    monkeypatch.setattr(handlers, "_submit_approval", submit)
 
     receipt = handlers.handle_playbill_approve(
         "inst_1", "PROP-1", signer_id=None, candidate_digest=None
@@ -307,9 +307,7 @@ def test_approve_leaves_changed_members_for_review(tmp_path, monkeypatch) -> Non
 
     world = _world(tmp_path, monkeypatch, "reviewer")
     landed = _landed(members_identical=False)
-    monkeypatch.setattr(
-        handlers, "handle_playbill_submit_approval", lambda *args, **options: landed
-    )
+    monkeypatch.setattr(handlers, "_submit_approval", lambda *args, **options: landed)
 
     assert (
         handlers.handle_playbill_approve("inst_1", "PROP-1", signer_id=None, candidate_digest=None)
@@ -347,7 +345,7 @@ def test_approve_with_a_reviewed_digest_never_signs_the_successor(tmp_path, monk
             members_identical=True,
         )
 
-    monkeypatch.setattr(handlers, "handle_playbill_submit_approval", refuse)
+    monkeypatch.setattr(handlers, "_submit_approval", refuse)
     with pytest.raises(ReviewedCandidateChanged) as refused:
         handlers.handle_playbill_approve(
             "inst_1", "PROP-1", signer_id=None, candidate_digest=CANDIDATE
@@ -369,7 +367,7 @@ def test_approve_with_a_reviewed_digest_never_signs_the_successor(tmp_path, monk
         answered.append(proposal_id)
         return _landed()
 
-    monkeypatch.setattr(handlers, "handle_playbill_submit_approval", answer)
+    monkeypatch.setattr(handlers, "_submit_approval", answer)
     result = handlers.handle_playbill_approve(
         "inst_1", "PROP-1", signer_id=None, candidate_digest=CANDIDATE
     )
@@ -394,7 +392,7 @@ def test_approve_signs_nothing_when_the_challenge_refuses_changed_members(
             members_identical=False,
         )
 
-    monkeypatch.setattr(handlers, "handle_playbill_prepare_approval", refuse)
+    monkeypatch.setattr(handlers, "_prepare_approval", refuse)
     signed: list[object] = []
     monkeypatch.setattr(
         handlers.LocalEd25519ApprovalSigner,
@@ -412,7 +410,7 @@ def test_approve_submits_to_the_proposal_the_challenge_landed(tmp_path, monkeypa
     signature is submitted for that proposal, not the stale id."""
 
     _world(tmp_path, monkeypatch, "late")
-    original = handlers.handle_playbill_prepare_approval
+    original = handlers._prepare_approval
     submitted_to: list[str] = []
 
     def landed_prepare(instance_id: str, proposal_id: str, **options: Any) -> Any:
@@ -423,8 +421,8 @@ def test_approve_submits_to_the_proposal_the_challenge_landed(tmp_path, monkeypa
         submitted_to.append(proposal_id)
         return "receipt"
 
-    monkeypatch.setattr(handlers, "handle_playbill_prepare_approval", landed_prepare)
-    monkeypatch.setattr(handlers, "handle_playbill_submit_approval", submit)
+    monkeypatch.setattr(handlers, "_prepare_approval", landed_prepare)
+    monkeypatch.setattr(handlers, "_submit_approval", submit)
 
     receipt = handlers.handle_playbill_approve(
         "inst_1", "PROP-1", signer_id="late", candidate_digest=None

@@ -83,40 +83,6 @@ def _object_properties(schema: dict[str, Any], defs: dict[str, Any]) -> list[dic
     ("tool", "required", "declared"),
     [
         (
-            "cruxible_set",
-            ["subject", "field", "value", "because"],
-            {
-                "instance_id",
-                "subject",
-                "field",
-                "value",
-                "because",
-                "evidence",
-                "role",
-                "contend",
-                "expect",
-                "based_on",
-                "dry_run",
-                "accept",
-                "at",
-            },
-        ),
-        (
-            "cruxible_retire",
-            ["target", "because"],
-            {
-                "instance_id",
-                "target",
-                "because",
-                "with_claims",
-                "reason",
-                "expect",
-                "dry_run",
-                "accept",
-                "at",
-            },
-        ),
-        (
             "cruxible_write",
             ["because"],
             {
@@ -133,7 +99,7 @@ def _object_properties(schema: dict[str, Any], defs: dict[str, Any]) -> list[dic
         ),
     ],
 )
-def test_write_tools_are_default_governed_write_tools_with_declared_parameters(
+def test_write_tool_is_governed_write_with_declared_parameters(
     monkeypatch: pytest.MonkeyPatch, tool: str, required: list[str], declared: set[str]
 ) -> None:
     monkeypatch.setenv("CRUXIBLE_MODE", "governed_write")
@@ -178,26 +144,22 @@ def test_handlers_build_typed_requests_for_the_mcp_surface(
 ) -> None:
     writes = _capture(monkeypatch, "write")
 
-    handlers.handle_playbill_set(
-        "inst_write",
-        subject="dev.item/a",
-        field="status",
-        value="done",
-        because="Shipped.",
-        dry_run=True,
-        at="0123456789ab",
-        expect="ready",
-        evidence={"kind": "capture", "capture": "CAP-0123456789ab"},
-    )
-    handlers.handle_playbill_retire(
-        "inst_write",
-        target={"subject": "dev.item/a", "field": "status"},
-        because="Gone.",
-        expect=["done", "ready"],
-    )
     handlers.handle_playbill_write(
         "inst_write",
         changes=[
+            {
+                "op": "set",
+                "subject": "dev.item/a",
+                "field": "status",
+                "value": "done",
+                "expect": "ready",
+                "evidence": {"kind": "capture", "capture": "CAP-0123456789ab"},
+            },
+            {
+                "op": "retire",
+                "target": {"subject": "dev.item/a", "field": "status"},
+                "expect": ["done", "ready"],
+            },
             {
                 "op": "add",
                 "subject": "dev.item/a",
@@ -214,23 +176,24 @@ def test_handlers_build_typed_requests_for_the_mcp_surface(
         ],
         because="Linked.",
         subject="dev.item/a",
+        dry_run=True,
+        at="0123456789ab",
     )
 
-    set_request, retire_request, write_request = writes
-    assert isinstance(set_request, WriteRequest)
-    assert set_request.surface == "mcp" and set_request.dry_run and set_request.at == "0123456789ab"
-    assert set_request.changes[0].op == "set"
-    assert set_request.changes[0].expect == "ready"  # type: ignore[union-attr]
-    assert set_request.changes[0].evidence.capture == "CAP-0123456789ab"  # type: ignore[union-attr]
-    assert isinstance(retire_request, WriteRequest) and retire_request.surface == "mcp"
-    assert retire_request.changes[0].op == "retire"
-    assert retire_request.changes[0].expect == ("done", "ready")  # type: ignore[union-attr]
+    (write_request,) = writes
     assert isinstance(write_request, WriteRequest)
-    assert write_request.changes[0].op == "add"
-    assert write_request.changes[0].expect_absent  # type: ignore[union-attr]
+    assert write_request.surface == "mcp" and write_request.dry_run
+    assert write_request.at == "0123456789ab"
+    assert write_request.changes[0].op == "set"
+    assert write_request.changes[0].expect == "ready"  # type: ignore[union-attr]
+    assert write_request.changes[0].evidence.capture == "CAP-0123456789ab"  # type: ignore[union-attr]
+    assert write_request.changes[1].op == "retire"
+    assert write_request.changes[1].expect == ("done", "ready")  # type: ignore[union-attr]
+    assert write_request.changes[2].op == "add"
+    assert write_request.changes[2].expect_absent  # type: ignore[union-attr]
     assert write_request.subject == "dev.item/a"
-    assert write_request.changes[1].subject is None  # type: ignore[union-attr]
-    assert write_request.changes[1].evidence.contract == "repo.reports"  # type: ignore[union-attr]
+    assert write_request.changes[3].subject is None  # type: ignore[union-attr]
+    assert write_request.changes[3].evidence.contract == "repo.reports"  # type: ignore[union-attr]
 
 
 def test_a_malformed_write_names_the_json_path_and_an_example(
@@ -271,7 +234,6 @@ entries:
         encoding="utf-8",
     )
     monkeypatch.setenv("CRUXIBLE_MCP_WORKSPACE_ROOT", str(workspace))
-    # cruxible_set with file evidence goes through the workspace write too.
     # The workspace write reads the outcome it returns, so the stub answers a real one.
     accepted = WriteOutcome(
         status="accepted", coordinate=GetCoordinate(git_oid="a" * 12, generation=1)
@@ -279,14 +241,6 @@ entries:
     writes = _capture(monkeypatch, "write", result=accepted)
     evidence = {"kind": "file", "file": "notes.md#Status: done"}
 
-    handlers.handle_playbill_set(
-        "inst_write",
-        subject="dev.item/a",
-        field="status",
-        value="done",
-        because="The notes say so.",
-        evidence=evidence,
-    )
     handlers.handle_playbill_write(
         "inst_write",
         changes=[
@@ -301,12 +255,10 @@ entries:
         because="The notes say so.",
     )
 
-    observed = writes[0].changes[0].evidence
-    assert isinstance(observed, FileEvidence) and observed.observation is not None
-    assert observed.observation.source_id == "repo.notes"
-    change = writes[1].changes[0]
+    change = writes[0].changes[0]
     assert isinstance(change, SetChange) and isinstance(change.evidence, FileEvidence)
-    assert change.evidence.observation == observed.observation
+    assert change.evidence.observation is not None
+    assert change.evidence.observation.source_id == "repo.notes"
 
 
 def test_write_tool_outputs_declare_each_warning_variant(
@@ -314,21 +266,18 @@ def test_write_tool_outputs_declare_each_warning_variant(
 ) -> None:
     monkeypatch.setenv("CRUXIBLE_MODE", "governed_write")
     tools = {item.name: item for item in asyncio.run(create_server().list_tools())}
-    for name in ("cruxible_set", "cruxible_retire", "cruxible_write"):
-        schema = tools[name].outputSchema
-        assert schema is not None
-        defs = schema.get("$defs", {})
-        verdict = defs["VerdictNotSupportedWarning"]
-        newer = defs["NewerCaptureNotCitableWarning"]
-        retained = defs["CitationsRetainedWarning"]
-        assert verdict["properties"]["code"]["const"] == "cruxible.write.verdict_not_supported"
-        assert newer["properties"]["code"]["const"] == "cruxible.write.newer_capture_not_citable"
-        assert retained["properties"]["code"]["const"] == "cruxible.write.citations_retained"
-        assert "verdict" in verdict["required"] and "capture" not in verdict["properties"]
-        assert "capture" in newer["required"] and "verdict" not in newer["properties"]
-        assert (
-            "retained_citations" in retained["required"] and "verdict" not in retained["properties"]
-        )
+    schema = tools["cruxible_write"].outputSchema
+    assert schema is not None
+    defs = schema.get("$defs", {})
+    verdict = defs["VerdictNotSupportedWarning"]
+    newer = defs["NewerCaptureNotCitableWarning"]
+    retained = defs["CitationsRetainedWarning"]
+    assert verdict["properties"]["code"]["const"] == "cruxible.write.verdict_not_supported"
+    assert newer["properties"]["code"]["const"] == "cruxible.write.newer_capture_not_citable"
+    assert retained["properties"]["code"]["const"] == "cruxible.write.citations_retained"
+    assert "verdict" in verdict["required"] and "capture" not in verdict["properties"]
+    assert "capture" in newer["required"] and "verdict" not in newer["properties"]
+    assert "retained_citations" in retained["required"] and "verdict" not in retained["properties"]
 
 
 def test_docs_only_hint_in_mcp_structured_and_text_results(monkeypatch, tmp_path):
@@ -504,49 +453,21 @@ def test_mcp_write_cites_a_line_range_read_by_the_adapter(monkeypatch, tmp_path)
     observation = request.changes[0].evidence.observation
     assert observation.selected_content == b"def handler(request):\n    check(request)"
     assert "app/forms.py" not in observation.model_dump_json()
-    set_outcome = handlers.handle_playbill_set(
+    single_line = handlers.handle_playbill_write(
         "inst_write",
-        subject=f"{KIND}/wi-2",
-        field="status",
-        value="ready",
         because="Read the handler",
-        evidence={"kind": "file", "file": "app/forms.py", "lines": 2},
+        changes=[
+            {
+                "op": "set",
+                "subject": f"{KIND}/wi-2",
+                "field": "status",
+                "value": "ready",
+                "evidence": {"kind": "file", "file": "app/forms.py", "lines": 2},
+            }
+        ],
     )
-    assert set_outcome.status == "accepted", set_outcome
+    assert single_line.status == "accepted", single_line
     assert sent[-1].changes[0].evidence.observation.selected_content == b"    check(request)"
-
-
-def test_mcp_set_catalogues_the_workspace_file_it_cites(monkeypatch, tmp_path):
-    """cruxible_set with file evidence goes through the same workspace write."""
-
-    from cruxible_client.contracts.write import CataloguedFile
-    from cruxible_core.service.authoring.write_verbs import service_playbill_write
-    from tests.core_support._write_support import KIND, caller, seed_write_surface
-
-    (tmp_path / "state").mkdir()
-    instance, _ = seed_write_surface(tmp_path / "state")
-    workspace = tmp_path / "workspace"
-    (workspace / "app").mkdir(parents=True)
-    (workspace / "app" / "forms.py").write_text("def handler(request):\n    return None\n")
-    monkeypatch.setenv("CRUXIBLE_MCP_WORKSPACE_ROOT", str(workspace))
-
-    class Client:
-        def write(self, instance_id, *, request):
-            return service_playbill_write(instance, request=request, caller=caller())
-
-    monkeypatch.setattr(handlers, "_get_client", lambda: Client())
-    outcome = handlers.handle_playbill_set(
-        "inst_write",
-        subject=f"{KIND}/wi-1",
-        field="status",
-        value="ready",
-        because="Read the handler",
-        evidence={"kind": "file", "file": "app/forms.py#def handler"},
-    )
-    assert outcome.status == "accepted", outcome
-    assert outcome.catalogued == (
-        CataloguedFile(file="app/forms.py", name="doc-app-forms.py", written=True),
-    )
 
 
 @pytest.mark.parametrize(

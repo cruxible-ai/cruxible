@@ -89,9 +89,8 @@ Point, don't copy, unless a rule must notice change, a consumer needs prior
 state, a join needs it, or the source forgets. Use expect or at for shared
 edits; never self-approve: a reviewer subagent reviews the candidate and
 approves (cruxible_proposal_approve signer_id="reviewer" candidate_digest).
-New folder: cruxible_init(reviewer_id="reviewer",
-require_independent_approval=true); else CLI principal add. A person approves
-only if asked.
+New folder: CLI cruxible init --require-independent-approval; else CLI
+principal add. A person approves only if asked.
 
 A proposal is not accepted state; an approval is not activation. Transport
 tiers only control endpoint reachability; Cruxible principals and acceptance
@@ -114,8 +113,8 @@ def _build_instructions(
         target = instance_id or "pass instance_id"
         if len(target) > 40:
             target = "configured; call whoami"
-    profile = curation.profile + (" (allowlisted)" if curation.allowlist is not None else "")
-    section = f"\nInstance: {target}; tier: {mode.name}; profile: {profile}."
+    suffix = " (allowlisted)" if curation.allowlist is not None else ""
+    section = f"\nInstance: {target}; tier: {mode.name}{suffix}."
     if transport_error is not None:
         section += "\nTransport unavailable; call server_info for repair. Listing is static."
     return BASE_INSTRUCTIONS + section
@@ -137,8 +136,13 @@ def _uncurated_tool_message(
             f"Repair: set CRUXIBLE_MODE={needed} (or higher) in this MCP server's "
             "environment and restart it, or ask someone whose server serves it to run it."
         )
+    if curation.allowlist is not None:
+        return (
+            f"Tool '{name}' is excluded by CRUXIBLE_MCP_TOOLS allowlist. "
+            f"Advertised tools: {', '.join(sorted(advertised))}."
+        )
     return (
-        f"Tool '{name}' is excluded by MCP profile '{curation.profile}'. "
+        f"Tool '{name}' is not advertised by this MCP server. "
         f"Advertised tools: {', '.join(sorted(advertised))}."
     )
 
@@ -163,7 +167,7 @@ def _install_tool_curation(
             description=tool.description,
             inputSchema=(
                 compact_write_schema(hide_wire_tags(tool.parameters))
-                if tool.name in {"cruxible_write", "cruxible_set", "cruxible_retire"}
+                if tool.name == "cruxible_write"
                 else compact_review_schema(hide_wire_tags(tool.parameters))
                 if tool.name == "cruxible_proposal_review"
                 else hide_wire_tags(tool.parameters)

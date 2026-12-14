@@ -6,10 +6,10 @@ repeats coordinates, format tags, prose echoes, and healthy status telemetry on
 every call across both ``content[0].text`` (read by unstructured clients) and
 ``structuredContent`` (read directly by MCP 2025-06-18 structured clients such
 as Codex). This module compacts both surfaces together for ``cruxible_next``,
-``cruxible_write``/``set``/``retire``, ``cruxible_query``/``query_spec``,
-``cruxible_orient``, and ``cruxible_get`` while keeping ``structuredContent``
-strictly valid against each tool's advertised ``outputSchema`` and leaving
-HTTP/SDK wire contracts untouched.
+``cruxible_write``, ``cruxible_query``, ``cruxible_orient``, and
+``cruxible_get`` while keeping ``structuredContent`` strictly valid against
+each tool's advertised ``outputSchema`` and leaving HTTP/SDK wire contracts
+untouched.
 """
 
 from __future__ import annotations
@@ -38,12 +38,10 @@ _NEXT_STATUS_ATTENTION_STATES: dict[str, frozenset[str]] = {
 _NEXT_HEALTH_FACETS: tuple[str, ...] = tuple(_NEXT_STATUS_ATTENTION_STATES)
 
 #: Write tools returning ``WriteOutcome``.
-_WRITE_OUTCOME_TOOLS: frozenset[str] = frozenset(
-    {"cruxible_write", "cruxible_set", "cruxible_retire"}
-)
+_WRITE_OUTCOME_TOOLS: frozenset[str] = frozenset({"cruxible_write"})
 
 #: Query tools returning ``QueryResultRecord``.
-_QUERY_RESULT_TOOLS: frozenset[str] = frozenset({"cruxible_query", "cruxible_query_spec"})
+_QUERY_RESULT_TOOLS: frozenset[str] = frozenset({"cruxible_query"})
 
 #: Tools whose ``structuredContent`` is compacted alongside ``content[0].text``.
 _COMPACT_STRUCTURED_TOOLS: frozenset[str] = (

@@ -63,7 +63,7 @@ def test_mcp_orient_renders_for_mcp_and_forwards_its_inputs(monkeypatch) -> None
 
 
 def test_orient_tool_declares_every_parameter(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("CRUXIBLE_MCP_PROFILE", "default")
+    monkeypatch.delenv("CRUXIBLE_MCP_PROFILE", raising=False)
     tools = {tool.name: tool for tool in asyncio.run(create_server().list_tools())}
 
     schema = tools["cruxible_orient"].inputSchema
@@ -118,7 +118,7 @@ def test_orient_tool_declares_every_parameter(monkeypatch: pytest.MonkeyPatch) -
     }
 
 
-@pytest.mark.parametrize("tools", [(), ("cruxible_orient", "cruxible_prediction_settle")])
+@pytest.mark.parametrize("tools", [(), ("cruxible_orient", "cruxible_sql")])
 def test_mcp_orient_forwards_the_advertised_tools(
     monkeypatch: pytest.MonkeyPatch, tools: tuple[str, ...]
 ) -> None:

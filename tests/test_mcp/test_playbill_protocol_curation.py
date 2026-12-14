@@ -22,7 +22,7 @@ def _run(coro: Any) -> Any:
     return asyncio.run(coro)
 
 
-def test_protocol_list_hides_tools_outside_playbill_profile(
+def test_protocol_list_serves_exact_16_tool_surface(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("CRUXIBLE_MCP_PROFILE", raising=False)
@@ -35,17 +35,41 @@ def test_protocol_list_hides_tools_outside_playbill_profile(
             return {tool.name for tool in listed.tools}
 
     names = _run(exercise())
-    assert {"cruxible_orient", "cruxible_query", "cruxible_get"} <= names
-    assert "cruxible_query_spec" not in names
-    assert "cruxible_set" in names
-    assert "cruxible_authoring_compile" not in names
-    assert "cruxible_proposal_activate" in names
-    assert "cruxible_document_propose" not in names
-    assert "cruxible_block_repin" not in names
-    assert "cruxible_curation_list" not in names
+    assert len(names) == 16
+    assert {
+        "cruxible_orient",
+        "cruxible_query",
+        "cruxible_sql",
+        "cruxible_get",
+        "cruxible_backlinks",
+        "cruxible_next",
+        "cruxible_write",
+        "cruxible_proposal_list",
+        "cruxible_proposal_review",
+        "cruxible_proposal_approve",
+        "cruxible_proposal_withdraw",
+        "cruxible_proposal_activate",
+        "cruxible_inbox_ack",
+        "cruxible_inbox_dismiss",
+        "cruxible_whoami",
+        "cruxible_server_info",
+    } == names
+    for removed in (
+        "cruxible_query_spec",
+        "cruxible_set",
+        "cruxible_retire",
+        "cruxible_authoring_compile",
+        "cruxible_document_propose",
+        "cruxible_block_repin",
+        "cruxible_kit_add",
+        "cruxible_init",
+        "cruxible_console",
+        "cruxible_curation_list",
+    ):
+        assert removed not in names
 
 
-def test_protocol_call_refuses_hidden_playbill_tool(
+def test_protocol_call_refuses_removed_mcp_tool(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("CRUXIBLE_MCP_PROFILE", raising=False)
@@ -64,7 +88,6 @@ def test_protocol_call_refuses_hidden_playbill_tool(
     is_error, message = _run(exercise())
     assert is_error
     assert "cruxible_block_repin" in message
-    assert "profile 'default'" in message
 
 
 def test_protocol_call_allows_advertised_tool(
@@ -88,7 +111,6 @@ def test_protocol_call_allows_advertised_tool(
 def test_protocol_explicit_allowlist_is_enforced_on_list_and_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("CRUXIBLE_MCP_PROFILE", "full")
     monkeypatch.setenv(
         "CRUXIBLE_MCP_TOOLS",
         "cruxible_server_info,cruxible_get",
@@ -107,6 +129,7 @@ def test_protocol_explicit_allowlist_is_enforced_on_list_and_call(
     assert names == {"cruxible_server_info", "cruxible_get"}
     assert is_error
     assert "cruxible_orient" in message
+    assert "CRUXIBLE_MCP_TOOLS" in message
 
 
 def test_protocol_permission_tier_hides_and_refuses_write(
@@ -120,14 +143,14 @@ def test_protocol_permission_tier_hides_and_refuses_write(
             await session.initialize()
             listed = await session.list_tools()
             result = await session.call_tool(
-                "cruxible_body_store",
-                {"instance_id": "inst_missing", "content_base64": ""},
+                "cruxible_write",
+                {"instance_id": "inst_missing", "because": "test", "changes": []},
             )
             text = " ".join(block.text for block in result.content if hasattr(block, "text"))
             return {tool.name for tool in listed.tools}, bool(result.isError), text
 
     names, is_error, message = _run(exercise())
-    assert "cruxible_body_store" not in names
+    assert "cruxible_write" not in names
     assert is_error
     assert message.startswith("cruxible.mcp.mode_insufficient:")
     assert "needs the governed_write tier" in message
@@ -183,10 +206,10 @@ def test_unwrapped_curation_seams_fail_startup() -> None:
         validate_runtime_tools(server)
 
 
-def test_default_input_schema_catalog_stays_within_agent_budget(
+def test_input_schema_catalog_stays_within_agent_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The default profile's model-visible catalog stays within the approved budget.
+    """The 16-tool model-visible catalog stays within the approved budget.
 
     The metric is what MCP hosts send the model: every tool's input schema
     plus its description, estimated as JSON text length over four. Output
@@ -195,7 +218,7 @@ def test_default_input_schema_catalog_stays_within_agent_budget(
 
     Any change to MCP parameter text -- a shared ``Annotated`` description
     (``ReadAt``, ``InstanceId``, ``DryRun``...) or a contract field or model
-    docstring a default-profile tool exposes -- must run this test: one shared
+    docstring an MCP tool exposes -- must run this test: one shared
     description is repeated in every tool that takes it.
     """
     from tests.core_support._mcp_budget import (
@@ -205,11 +228,11 @@ def test_default_input_schema_catalog_stays_within_agent_budget(
 
     monkeypatch.delenv("CRUXIBLE_MCP_PROFILE", raising=False)
     tools = _run(create_server().list_tools())
-    # Simplifying full-only settlement does not claim a default-profile saving.
+    assert len(tools) == 16
     assert "cruxible_prediction_settle" not in {tool.name for tool in tools}
     estimate = catalog_model_visible_tokens(tools)
     assert estimate <= DEFAULT_PROFILE_MODEL_VISIBLE_TOKENS, (
-        f"default input schemas plus descriptions cost about {estimate:.0f} tokens"
+        f"16-tool input schemas plus descriptions cost about {estimate:.0f} tokens"
     )
 
 
@@ -226,11 +249,12 @@ def test_injected_instructions_are_small_and_do_not_enumerate_the_catalog(
     for mode in PermissionMode:
         instructions = _build_instructions(
             mode,
-            curation=ToolCuration("full", frozenset({"cruxible_get"})),
+            curation=ToolCuration(frozenset({"cruxible_get"})),
             transport_error="unreachable " * 100,
         )
         assert len(instructions) / 4 < 300
         assert "never self-approve" in " ".join(instructions.split())
+        assert "cruxible_init" not in instructions
         assert "Listing is static" in instructions
         assert "Hidden by curation" not in instructions
         assert "Available tools:" not in instructions

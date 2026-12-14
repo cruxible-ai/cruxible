@@ -131,7 +131,7 @@ def test_an_unexpected_cli_failure_is_one_line_unless_debugging(
 
 @pytest.fixture
 def mcp_tools(monkeypatch: pytest.MonkeyPatch) -> object:
-    monkeypatch.setenv("CRUXIBLE_MCP_PROFILE", "full")
+    monkeypatch.delenv("CRUXIBLE_MCP_PROFILE", raising=False)
     monkeypatch.delenv("CRUXIBLE_SERVER_URL", raising=False)
     monkeypatch.delenv("CRUXIBLE_SERVER_SOCKET", raising=False)
     reset_permissions()
@@ -142,9 +142,9 @@ def mcp_tools(monkeypatch: pytest.MonkeyPatch) -> object:
 @pytest.mark.parametrize(
     ("tool", "arguments"),
     [
-        ("cruxible_retire", {"instance_id": "inst_x", "target": 7, "because": 3}),
-        ("cruxible_set", {"instance_id": "inst_x", "subject": [], "field": {}}),
-        ("cruxible_kit_remove", {"instance_id": "inst_x", "request": {"kit_id": 1}}),
+        ("cruxible_write", {"instance_id": "inst_x", "subject": [], "because": 3}),
+        ("cruxible_get", {"instance_id": "inst_x", "ref": [], "detail": "unknown"}),
+        ("cruxible_sql", {"instance_id": "inst_x", "sql": 123, "limit": -5}),
         ("cruxible_proposal_withdraw", {"instance_id": "inst_x", "reason": "x" * 1001}),
     ],
 )
