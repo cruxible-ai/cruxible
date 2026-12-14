@@ -243,15 +243,46 @@ def test_succession_renewal_and_replacement_preserve_grant_governance_and_approv
             description="v2 succession checking grant preservation.",
         )
 
-        # 1. Plain carry (omitted mandate, renew_mandate=False) demotes existing settle -> propose.
+        # 1. Plain carry (omitted mandate, renew_mandate=False) demotes settle -> propose
+        #    while keeping Line.max_authority="settle" for later governed tx.renew_mandate.
         _, defs_carry = compile_pipeline_definitions(
             cx,
             pipe_v2,
             bindings={"reduce": "triage_prov/2.0.0#reduce"},
         )
+        line_carry = next(d for d in defs_carry if isinstance(d, LineInput))
         m_carry = next(d for d in defs_carry if isinstance(d, ProcedureMandateInput))
+        assert line_carry.max_authority == "settle"
         assert m_carry.name == "sec.ingest.mandate"
         assert m_carry.grants == "propose"
+
+        # 1b. Explicit demotion (propose or none) lowers Line.max_authority to propose (M4).
+        _, defs_explicit_demote = compile_pipeline_definitions(
+            cx,
+            pipe_v2,
+            bindings={"reduce": "triage_prov/2.0.0#reduce"},
+            mandate="propose",
+            expires="P30D",
+        )
+        line_explicit_demote = next(d for d in defs_explicit_demote if isinstance(d, LineInput))
+        m_explicit_demote = next(
+            d for d in defs_explicit_demote if isinstance(d, ProcedureMandateInput)
+        )
+        assert line_explicit_demote.max_authority == "propose"
+        assert m_explicit_demote.grants == "propose"
+
+        _, defs_retire_mandate = compile_pipeline_definitions(
+            cx,
+            pipe_v2,
+            bindings={"reduce": "triage_prov/2.0.0#reduce"},
+            mandate="none",
+        )
+        line_retire_mandate = next(d for d in defs_retire_mandate if isinstance(d, LineInput))
+        m_retire_mandate = next(
+            d for d in defs_retire_mandate if isinstance(d, ProcedureMandateInput)
+        )
+        assert line_retire_mandate.max_authority == "propose"
+        assert m_retire_mandate.retire is True
 
         # 2. Same-identity renew_mandate=True with omitted mandate= preserves existing settle grant.
         _, defs_renew_default = compile_pipeline_definitions(
@@ -261,7 +292,9 @@ def test_succession_renewal_and_replacement_preserve_grant_governance_and_approv
             renew_mandate=True,
             expires="P30D",
         )
+        line_renew = next(d for d in defs_renew_default if isinstance(d, LineInput))
         m_renew = next(d for d in defs_renew_default if isinstance(d, ProcedureMandateInput))
+        assert line_renew.max_authority == "settle"
         assert m_renew.name == "sec.ingest.mandate"
         assert m_renew.grants == "settle"
         assert m_renew.scope is not None
@@ -269,7 +302,7 @@ def test_succession_renewal_and_replacement_preserve_grant_governance_and_approv
         assert m_renew.subject_creation == ("sec.advisory",)
         assert m_renew.expires == "P30D"
 
-        # 3. Same-identity renew_mandate=True with explicit mandate="propose" demotes to propose.
+        # 3. renew_mandate=True with explicit mandate="propose" demotes Line & Mandate (M4).
         _, defs_demote = compile_pipeline_definitions(
             cx,
             pipe_v2,
@@ -278,22 +311,33 @@ def test_succession_renewal_and_replacement_preserve_grant_governance_and_approv
             mandate="propose",
             expires="P30D",
         )
+        line_demote = next(d for d in defs_demote if isinstance(d, LineInput))
         m_demote = next(d for d in defs_demote if isinstance(d, ProcedureMandateInput))
+        assert line_demote.max_authority == "propose"
         assert m_demote.grants == "propose"
 
-        # 4. Fresh replacement Mandate with omitted mandate= defaults to propose (never settle).
-        _, defs_replace_default = compile_pipeline_definitions(
-            cx,
-            pipe_v2,
-            bindings={"reduce": "triage_prov/2.0.0#reduce"},
-            replace_mandate="sec.ingest.mandate",
-            mandate_name="sec.ingest.mandate_v2",
-            expires="P30D",
-        )
-        replace_mandates = [d for d in defs_replace_default if isinstance(d, ProcedureMandateInput)]
-        assert [m.name for m in replace_mandates] == ["sec.ingest.mandate", "sec.ingest.mandate_v2"]
-        assert replace_mandates[0].retire is True
-        assert replace_mandates[1].grants == "propose"
+        # 4. Fresh replacement with omitted or explicit propose lowers Line ceiling (M4).
+        for rep_mandate in (None, "propose"):
+            _, defs_replace_default = compile_pipeline_definitions(
+                cx,
+                pipe_v2,
+                bindings={"reduce": "triage_prov/2.0.0#reduce"},
+                replace_mandate="sec.ingest.mandate",
+                mandate=rep_mandate,  # type: ignore[arg-type]
+                mandate_name="sec.ingest.mandate_v2",
+                expires="P30D",
+            )
+            line_replace_default = next(d for d in defs_replace_default if isinstance(d, LineInput))
+            replace_mandates = [
+                d for d in defs_replace_default if isinstance(d, ProcedureMandateInput)
+            ]
+            assert line_replace_default.max_authority == "propose"
+            assert [m.name for m in replace_mandates] == [
+                "sec.ingest.mandate",
+                "sec.ingest.mandate_v2",
+            ]
+            assert replace_mandates[0].retire is True
+            assert replace_mandates[1].grants == "propose"
 
         # Passing scope= on fresh replacement without explicit mandate="settle" refuses eagerly.
         with pytest.raises(PipelineError, match="mandate='settle'"):
@@ -604,3 +648,189 @@ def test_bound_line_default_propose_vs_explicit_settle_and_renewal_e2e(
     m2_card = cx.get("ProcedureMandate:w4a.gate_auto.m2").value
     assert isinstance(m2_card, GetMandateCard)
     assert m2_card.grants == "propose"
+    m2_line = cx.get("Line:w4a.gate_auto").value
+    assert isinstance(m2_line, GetLineCard)
+    assert m2_line.authority == "propose"
+
+
+def test_invalid_mandate_spellings_and_carried_line_mandate_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B1 + M5: reject unrecognized mandate spellings and unsupported carried-Line transitions."""
+    from tests.test_server.test_automation_succession_f53 import (
+        _approve_and_activate,
+        _bootstrap_independent_instance,
+        _seed_automation_world,
+    )
+
+    gen, _client, _instance_id, reviewer_key, cx = _bootstrap_independent_instance(
+        tmp_path, monkeypatch
+    )
+    try:
+        _seed_automation_world(cx, reviewer_key)
+
+        class SeededAdvisory(Subject):
+            kind: ClassVar[str] = "sec.advisory"
+            key: ClassVar[tuple[str, ...]] = ("slug",)
+            slug: str
+            status: Literal["affected", "not_affected"]
+
+        feed_in = cx.file_input(
+            "feed",
+            capture_contract="sec.raw_source",
+            logical_source="feed.b1m5",
+            path="feeds/b1m5.json",
+        )
+        fresh_pipe = cx.pipeline(
+            "sec.fresh_b1",
+            inputs=[feed_in],
+            outputs=SeededAdvisory.emit(cx),
+            description="Fresh pipeline verifying B1 invalid mandate spelling refusal.",
+        )
+        carried_pipe = cx.pipeline(
+            "sec.ingest",
+            inputs=[feed_in],
+            outputs=SeededAdvisory.emit(cx),
+            description="Carried pipeline verifying B1 and M5 guards.",
+        )
+
+        # B1: Invalid mandate spellings must refuse eagerly on new Lines and replacements,
+        # never falling into an open settle branch.
+        for bad_spelling in ("propose ", " settle", "observe", "AUTO", "", 123):
+            with pytest.raises(PipelineError, match="Invalid mandate="):
+                compile_pipeline_definitions(
+                    cx,
+                    fresh_pipe,
+                    provider="triage_prov/2.0.0",
+                    operation="reduce",
+                    mandate=bad_spelling,  # type: ignore[arg-type]
+                    expires="P14D",
+                )
+            with pytest.raises(PipelineError, match="Invalid mandate="):
+                compile_pipeline_definitions(
+                    cx,
+                    carried_pipe,
+                    bindings={"reduce": "triage_prov/2.0.0#reduce"},
+                    replace_mandate="sec.ingest.mandate",
+                    mandate_name="sec.ingest.mandate_bad",
+                    mandate=bad_spelling,  # type: ignore[arg-type]
+                    expires="P14D",
+                )
+
+        # M5a: Carried Line with existing settle Mandate refuses explicit mandate="settle"
+        # without renew_mandate=True / replace_mandate=, and refuses bare scope=.
+        with pytest.raises(PipelineError, match="renew_mandate=True"):
+            compile_pipeline_definitions(
+                cx,
+                carried_pipe,
+                bindings={"reduce": "triage_prov/2.0.0#reduce"},
+                mandate="settle",
+                expires="P14D",
+            )
+        with pytest.raises(PipelineError, match="renew_mandate=True"):
+            compile_pipeline_definitions(
+                cx,
+                carried_pipe,
+                bindings={"reduce": "triage_prov/2.0.0#reduce"},
+                scope="from_pipeline",
+            )
+
+        # M5b: Carried Line whose only active Mandate was already retired in the tx refuses
+        # scope/mandate options when no fresh mandate_name= is provided (never silently dropped).
+        with pytest.raises(PipelineError, match="no active Mandate"):
+            compile_pipeline_definitions(
+                cx,
+                carried_pipe,
+                bindings={"reduce": "triage_prov/2.0.0#reduce"},
+                scope="from_pipeline",
+                prior_retired_mandates=frozenset({"sec.ingest.mandate"}),
+            )
+        with pytest.raises(PipelineError, match="no active Mandate"):
+            compile_pipeline_definitions(
+                cx,
+                carried_pipe,
+                bindings={"reduce": "triage_prov/2.0.0#reduce"},
+                mandate="settle",
+                prior_retired_mandates=frozenset({"sec.ingest.mandate"}),
+            )
+
+        # Demote sec.ingest.mandate to active propose to test M5c on a live propose Mandate.
+        with cx.tx(because="Demote sec.ingest.mandate to propose for M5c test") as demote_tx:
+            demote_tx.renew_mandate(
+                "sec.ingest.mandate",
+                line_name="sec.ingest.line",
+                grants="propose",
+                expires="P14D",
+            )
+        assert demote_tx.receipt is not None and demote_tx.receipt.proposal_id is not None
+        _approve_and_activate(cx, reviewer_key, demote_tx.receipt.proposal_id)
+        cx.refresh()
+
+        propose_mandate = cx.get("ProcedureMandate:sec.ingest.mandate").value
+        assert isinstance(propose_mandate, GetMandateCard)
+        assert propose_mandate.grants == "propose"
+
+        carried_pipe_v3 = cx.pipeline(
+            "sec.ingest",
+            inputs=[feed_in],
+            outputs=SeededAdvisory.emit(cx),
+            description="v3 carried pipeline verifying M5c on an existing propose Mandate.",
+        )
+
+        # M5c: Existing propose Mandate refuses explicit mandate="settle" (with or without
+        # renew_mandate=True and scope=), naming replace_mandate= instead of silently staying
+        # propose or emitting a misleading "requires mandate='settle'" error.
+        with pytest.raises(PipelineError, match="replace_mandate='sec.ingest.mandate'"):
+            compile_pipeline_definitions(
+                cx,
+                carried_pipe_v3,
+                bindings={"reduce": "triage_prov/2.0.0#reduce"},
+                mandate="settle",
+                expires="P30D",
+            )
+        with pytest.raises(PipelineError, match="replace_mandate='sec.ingest.mandate'"):
+            compile_pipeline_definitions(
+                cx,
+                carried_pipe_v3,
+                bindings={"reduce": "triage_prov/2.0.0#reduce"},
+                mandate="settle",
+                scope="from_pipeline",
+                expires="P30D",
+            )
+        with pytest.raises(PipelineError, match="replace_mandate='sec.ingest.mandate'"):
+            compile_pipeline_definitions(
+                cx,
+                carried_pipe_v3,
+                bindings={"reduce": "triage_prov/2.0.0#reduce"},
+                renew_mandate=True,
+                mandate="settle",
+                scope="from_pipeline",
+                expires="P30D",
+            )
+
+        # Retire sec.ingest.mandate completely so sec.ingest.line has ZERO active Mandates.
+        with cx.tx(because="Retire sec.ingest.mandate for M5 no-mandate test") as ret_tx:
+            ret_tx.retire_mandate("sec.ingest.mandate")
+        assert ret_tx.receipt is not None
+        if ret_tx.receipt.status == "proposed":
+            assert ret_tx.receipt.proposal_id is not None
+            _approve_and_activate(cx, reviewer_key, ret_tx.receipt.proposal_id)
+        cx.refresh()
+
+        carried_pipe_v4 = cx.pipeline(
+            "sec.ingest",
+            inputs=[feed_in],
+            outputs=SeededAdvisory.emit(cx),
+            description="v4 carried pipeline with zero active Mandates.",
+        )
+        with pytest.raises(PipelineError, match="no active Mandate"):
+            compile_pipeline_definitions(
+                cx,
+                carried_pipe_v4,
+                bindings={"reduce": "triage_prov/2.0.0#reduce"},
+                scope="from_pipeline",
+            )
+    finally:
+        for _ in gen:
+            pass

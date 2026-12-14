@@ -111,7 +111,7 @@ def test_explicit_refs_pin_live_reads_and_refuse_a_foreign_coordinate(connection
         ValueError,
         match=(
             rf"pinned to {old.git_oid}.*{new.git_oid}"
-            rf".*cx\.at\({new.git_oid}\) on the unpinned client"
+            r".*cx\.at\(target_coordinate\) on the unpinned client"
         ),
     ):
         pb.at(old).get(ClaimRef("CLM-new", new))

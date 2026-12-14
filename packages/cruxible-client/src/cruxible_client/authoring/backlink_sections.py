@@ -85,10 +85,11 @@ def observe_drift(
     *,
     client: Any = None,
     instance_id: str | None = None,
+    at: Any = None,
 ) -> BacklinksResult:
     """Each section row's drift against the workspace file as it is now."""
 
-    links = _observed(result.links, workspace, client=client, instance_id=instance_id)
+    links = _observed(result.links, workspace, client=client, instance_id=instance_id, at=at)
     return result if links is None else result.model_copy(update={"links": links})
 
 
@@ -98,6 +99,7 @@ def observe_get_drift(
     *,
     client: Any = None,
     instance_id: str | None = None,
+    at: Any = None,
 ) -> GetResult:
     """``get``: the same drift the backlinks read shows, so one note reads one status
     whichever read asked -- ``detail="backlinks"`` rows, ``detail="notes"`` and the
@@ -108,17 +110,17 @@ def observe_get_drift(
     update: dict[str, object] = {}
     page = result.backlinks
     if page is not None:
-        links = _observed(page.links, workspace, client=client, instance_id=instance_id)
+        links = _observed(page.links, workspace, client=client, instance_id=instance_id, at=at)
         if links is not None:
             update["backlinks"] = page.model_copy(update={"links": links})
     notes = result.notes
     if notes is not None:
-        observed = _observed(notes.notes, workspace, client=client, instance_id=instance_id)
+        observed = _observed(notes.notes, workspace, client=client, instance_id=instance_id, at=at)
         if observed is not None:
             update["notes"] = notes.model_copy(update={"notes": observed})
     card = result.card
     if isinstance(card, GetSubjectCard) and card.notes:
-        pointers = _observed(card.notes, workspace, client=client, instance_id=instance_id)
+        pointers = _observed(card.notes, workspace, client=client, instance_id=instance_id, at=at)
         if pointers is not None:
             update["card"] = card.model_copy(update={"notes": pointers})
     return result.model_copy(update=update) if update else result
@@ -133,6 +135,7 @@ def _observed(
     *,
     client: Any = None,
     instance_id: str | None = None,
+    at: Any = None,
 ) -> tuple[_Link, ...] | None:
     """The rows with each section row's drift now; None when none can be checked here."""
 
@@ -147,13 +150,30 @@ def _observed(
         return None
     root = workspace.expanduser().resolve()
     resolved = resolve_workspace_sources_for_ids(
-        root, page_files, client=client, instance_id=instance_id
+        root, page_files, client=client, instance_id=instance_id, at=at
     )
     catalog = None
     if not resolved:
-        try:
-            catalog = workspace_files(root)
-        except ValueError:
+        allow_catalog = True
+        if at is not None:
+            from cruxible_client.authoring.source_file import (
+                _default_sources_file_path,
+                load_source_file,
+            )
+
+            files_yaml = _default_sources_file_path(root)
+            if files_yaml.is_file():
+                try:
+                    _entries, is_legacy = load_source_file(files_yaml)
+                except Exception:  # noqa: BLE001
+                    is_legacy = False
+                allow_catalog = is_legacy
+        if allow_catalog:
+            try:
+                catalog = workspace_files(root)
+            except ValueError:
+                return None
+        else:
             return None
     documents: dict[str, SectionDocument | None] = {}
     observed: list[_Link] = []

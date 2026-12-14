@@ -884,6 +884,7 @@ def sync_projection_blocks(
     detach_paths: Sequence[str | Path] = (),
     observe_preimages: Callable[[Mapping[Path, bytes]], None] | None = None,
     converge_at: datetime | None = None,
+    at: AcceptedCoordinate | None = None,
 ) -> BlockSyncResult:
     """Check all dependencies without authoring prose. Only ``detach_paths`` edits files.
 
@@ -1068,10 +1069,14 @@ def sync_projection_blocks(
         block.stamp for _, _, _, blocks in prepared for block in blocks if block.stamp is not None
     )
     checked = (
-        client.check_projection_blocks(instance_id, request=ProjectionCheckRequest(stamps=stamps))
+        client.check_projection_blocks(
+            instance_id, request=ProjectionCheckRequest(stamps=stamps, at=at)
+        )
         if stamps
         else None
     )
+    if at is not None and checked is not None and checked.coordinate != at:
+        raise ValueError("accepted read returned a different requested coordinate")
     if checked is not None and len(checked.results) != len(stamps):
         raise ProjectionSyncError("projection check returned an incomplete batch")
     results = iter(() if checked is None else checked.results)

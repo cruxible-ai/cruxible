@@ -186,6 +186,7 @@ def _coerce_provider_ref(provider: object) -> str | None:
 
 ClaimRoleName: TypeAlias = Literal["normative", "observation", "derivation"]
 PipelineMandateMode: TypeAlias = Literal["settle", "propose", "none"]
+_VALID_MANDATE_MODES: frozenset[str] = frozenset({"settle", "propose", "none"})
 
 
 _PIPELINE_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$")
@@ -2433,6 +2434,8 @@ class Pipeline:
                 "World coordinate"
             )
         self._coordinate: AcceptedCoordinate = next(iter(coords))
+        if cx._pinned:
+            cx._assert_coordinate(self._coordinate, source="reference")
         self._cached_synth: _SynthesizedMembers | None = None
 
     @property
@@ -3912,6 +3915,12 @@ class Pipeline:
         reducer_path = Path(file)
         _validate_pipeline_reducer_source(reducer_path, fn=effective_fn)
 
+        # Resolve caller's selector against a pinned session BEFORE branching on
+        # additive definitions, keeping internal post-acceptance receipt coordinates
+        # strictly separate from caller-supplied selectors.
+        caller_at: str | None = self._cx._resolve_source_at(at) if self._cx._pinned else at
+        publish_at: str | None = caller_at
+
         synth = self._synthesize()
         plan = synth.plan
         # An initial pipeline is registered before its first publish. For a successor,
@@ -3926,7 +3935,12 @@ class Pipeline:
                 self._assert_coordinate_current()
                 if wheelhouse is not None and not Path(wheelhouse).is_dir():
                     raise PipelineError(f"--wheelhouse {wheelhouse} is not a directory")
-                if at is not None:
+                if self._cx._pinned:
+                    if self.coordinate != self._cx.coordinate:
+                        raise PipelineError(
+                            "Staging reducer definitions requires the pipeline publish coordinate."
+                        )
+                elif caller_at is not None:
                     from cruxible_client.contracts.get_reads import GetRequest
 
                     selected = self._cx._client.get(
@@ -3934,7 +3948,7 @@ class Pipeline:
                         request=GetRequest(
                             ref=f"Procedure:{self.name}",
                             detail="proof",
-                            at=at,
+                            at=caller_at,
                             surface="sdk",
                             full_coordinate=True,
                         ),
@@ -3957,7 +3971,7 @@ class Pipeline:
                 if dry_run or receipt.status not in ("accepted", "unchanged"):
                     return receipt
                 if receipt.coordinate is not None:
-                    at = receipt.coordinate.git_oid
+                    publish_at = receipt.coordinate.git_oid
                     if not self._cx._pinned:
                         self._coordinate = AcceptedCoordinate.model_validate(
                             receipt.coordinate.model_dump(mode="json")
@@ -3980,7 +3994,7 @@ class Pipeline:
             declares=None if declares is None else Path(declares),
             offline=offline,
             dry_run=dry_run,
-            at=at,
+            at=publish_at,
             pipeline=self.name,
             capability=plan.capability_ref,
             pipeline_meta=synth.reducer_metadata,
@@ -4738,6 +4752,12 @@ def compile_pipeline_definitions(
     _assert_pipeline_belongs_to(cx, pipe)
     pipe._assert_coordinate_current()
 
+    if mandate is not None and (
+        not isinstance(mandate, str) or mandate not in _VALID_MANDATE_MODES
+    ):
+        raise PipelineError(
+            f"Invalid mandate={mandate!r}; expected 'propose', 'settle', 'none', or None."
+        )
     if operation is not None and provider is None:
         raise PipelineError("operation= requires provider= when staging a pipeline.")
     if trigger_name is not None and schedule is None:
@@ -4929,6 +4949,68 @@ def compile_pipeline_definitions(
                             "tx.retire_mandate(<existing>) before tx.stage(...)."
                         )
 
+            has_mandate_options = (
+                mandate is not None
+                or scope is not None
+                or renew_mandate
+                or resolved_allow_create is not None
+                or explicit_expires is not None
+                or parsed_valid_from is not None
+            )
+            if effective_replace_mandate is None:
+                targeted_mandates = [
+                    m_summary
+                    for m_summary in closure.affected_mandates
+                    if m_summary.line in override_lines
+                    and m_summary.name not in prior_retired_mandates
+                    and (clean_mandate_name is None or m_summary.name == clean_mandate_name)
+                ]
+                if has_mandate_options and not targeted_mandates:
+                    raise PipelineError(
+                        f"Targeted carried line(s) ({', '.join(sorted(override_lines))}) have no "
+                        "active Mandate to update; omit mandate/scope/expiry options, or pass a "
+                        "fresh mandate_name= with expires= when replacing a retired Mandate."
+                    )
+                for m_summary in targeted_mandates:
+                    m_spec = closure.mandate_specs[m_summary.name]
+                    if mandate == "settle" and not renew_mandate:
+                        if m_spec.grants == "settle" and m_spec.scope:
+                            raise PipelineError(
+                                f"Mandate {m_summary.name!r} cannot keep mandate='settle' on an "
+                                "ordinary carried Line move; pass renew_mandate=True with "
+                                "expires= for same-identity renewal, or pass "
+                                f"replace_mandate={m_summary.name!r}, mandate_name=<fresh_name>, "
+                                "mandate='settle', expires=... for a fresh settle Mandate."
+                            )
+                        raise PipelineError(
+                            f"Mandate {m_summary.name!r} currently grants {m_spec.grants!r} and "
+                            "cannot be granted mandate='settle' in place during succession; pass "
+                            f"replace_mandate={m_summary.name!r}, mandate_name=<fresh_name>, "
+                            "mandate='settle', expires=... to mint a fresh scoped settle Mandate."
+                        )
+                    if renew_settle and (m_spec.grants != "settle" or not m_spec.scope):
+                        raise PipelineError(
+                            f"Mandate {m_summary.name!r} currently grants {m_spec.grants!r} (no "
+                            "active settle scope to renew); pass "
+                            f"replace_mandate={m_summary.name!r}, mandate_name=<fresh_name>, "
+                            "mandate='settle', expires=... to replace it with a scoped settle "
+                            "Mandate."
+                        )
+                    if scope is not None and not renew_settle:
+                        if mandate == "propose":
+                            raise PipelineError(
+                                "scope= cannot be combined with mandate='propose'; omit scope= or "
+                                f"pass replace_mandate={m_summary.name!r}, "
+                                "mandate_name=<fresh_name>, mandate='settle', expires=... for a "
+                                "scoped settle Mandate."
+                            )
+                        raise PipelineError(
+                            f"scope= on carried Mandate {m_summary.name!r} requires "
+                            "renew_mandate=True (for an active settle Mandate) or "
+                            f"replace_mandate={m_summary.name!r}, mandate_name=<fresh_name>, "
+                            "mandate='settle', expires=... for a fresh settle Mandate."
+                        )
+
             for line_summary in closure.affected_lines:
                 spec = closure.line_specs[line_summary.name]
                 is_target = line_summary.name in override_lines
@@ -4950,15 +5032,13 @@ def compile_pipeline_definitions(
                     if is_target and parameters is not None
                     else dict(cast(Mapping[str, Any], spec.parameters))
                 )
-                line_max_authority = (
-                    "settle"
-                    if (
-                        is_target
-                        and effective_replace_mandate is not None
-                        and eff_mandate == "settle"
-                    )
-                    else spec.max_authority
-                )
+                line_max_authority: Literal["observe", "propose", "settle"]
+                if is_target and effective_replace_mandate is not None:
+                    line_max_authority = "settle" if eff_mandate == "settle" else "propose"
+                elif is_target and mandate in ("propose", "none"):
+                    line_max_authority = "propose"
+                else:
+                    line_max_authority = spec.max_authority
                 members.append(
                     LineInput(
                         kind="line",
@@ -5027,7 +5107,7 @@ def compile_pipeline_definitions(
                                 expires_at=expires_dt,
                             )
                         )
-                    else:
+                    elif eff_mandate == "settle":
                         preserved_scope = _mandate_scope_to_authoring(m_spec.scope)
                         eff_scope_mode, scope_items = _resolve_scope_option(
                             pipe,
@@ -5073,6 +5153,11 @@ def compile_pipeline_definitions(
                                 ),
                                 subject_creation=create_kinds,
                             )
+                        )
+                    else:
+                        raise PipelineError(
+                            f"Unsupported mandate={eff_mandate!r} when replacing Mandate "
+                            f"{m_summary.name!r}."
                         )
                     continue
                 if m_summary.name in prior_retired_mandates:
@@ -5235,7 +5320,7 @@ def compile_pipeline_definitions(
                         expires_at=expires_dt,
                     )
                 )
-            else:
+            elif eff_mandate == "settle":
                 _eff_scope_mode, scope_items = _resolve_scope_option(
                     pipe,
                     scope,
@@ -5255,6 +5340,11 @@ def compile_pipeline_definitions(
                         scope=scope_items,
                         subject_creation=create_kinds,
                     )
+                )
+            else:
+                raise PipelineError(
+                    f"Unsupported mandate={eff_mandate!r} when staging bound Line "
+                    f"{eff_line_name!r}."
                 )
         if schedule is not None:
             members.append(

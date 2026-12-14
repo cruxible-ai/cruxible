@@ -71,6 +71,7 @@ from cruxible_client.contracts.write import (
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.sdk import Cruxible
+    from cruxible_client.contracts.get_reads import GetCoordinate
     from cruxible_client.transport.http import CruxibleClient
 
 SOURCES_FILE_FORMAT = "cruxible-sources-v1"
@@ -507,25 +508,36 @@ def read_governed_sources(
     return coordinate, sources
 
 
-def load_local_workspace_sources(workspace: Path) -> dict[str, tuple[str, Path]]:
+def load_local_workspace_sources(
+    workspace: Path,
+    *,
+    legacy_only: bool = False,
+) -> dict[str, tuple[str, Path]]:
     """Map `source_id -> (display_path, local_path)` from local workspace files (no daemon calls).
 
     Reads (in priority order):
     1. `.cruxible/floor/sources/LEDGER` (`workspace:<root>:<path>` + `files.local.yaml`)
     2. `.cruxible/files.yaml` (both `cruxible-sources-v1` and legacy `catalog_kind: portable`)
+
+    When ``legacy_only=True``, skips floor ledger mirrors and modern ``cruxible-sources-v1``
+    exports so historical/pinned daemon reads never leak later-registered governed sources.
     """
 
     from cruxible_client.authoring._floor_ledger import read_floor_ledger_workspace_sources
 
     root = workspace.expanduser().resolve()
     aliases = load_local_root_aliases(root)
-    resolved: dict[str, tuple[str, Path]] = read_floor_ledger_workspace_sources(root, aliases)
+    resolved: dict[str, tuple[str, Path]] = (
+        {} if legacy_only else read_floor_ledger_workspace_sources(root, aliases)
+    )
 
     files_yaml = _default_sources_file_path(root)
     if files_yaml.is_file():
         try:
-            entries, _legacy = load_source_file(files_yaml)
+            entries, is_legacy = load_source_file(files_yaml)
         except SourceFileError:
+            entries, is_legacy = {}, False
+        if legacy_only and not is_legacy:
             entries = {}
         for sid, entry in entries.items():
             if sid in resolved or entry.retired or not isinstance(entry.spec, WorkspaceSourceSpec):
@@ -549,19 +561,24 @@ def resolve_workspace_sources_with_known(
     *,
     client: Any = None,
     instance_id: str | None = None,
+    at: Any = None,
 ) -> tuple[dict[str, tuple[str, Path]], frozenset[str]]:
     """Map `source_id -> (display_path, local_path)` plus all ledger-known source_ids.
 
     When ``client`` and ``instance_id`` are supplied (and expose ``list_sources``),
     accepted ledger sources (live and retired across all classes) are authoritative:
     retired or replaced source_ids never fall back to stale local `.cruxible/files.yaml`
-    or floor mirrors. Local files only supply entries not yet in the ledger.
+    or floor mirrors. Local files only supply entries not yet in the ledger. When
+    ``at`` is specified, only genuine legacy catalogs may fill in local entries so
+    live-head exports never leak into historical reads.
     """
 
     root = workspace.expanduser().resolve()
     aliases = load_local_root_aliases(root)
     result: dict[str, tuple[str, Path]] = {}
     ledger_known: set[str] = set()
+    at_arg = _at_oid_text(at)
+    daemon_answered = False
     if client is not None and instance_id is not None and hasattr(client, "list_sources"):
         try:
             _coord, governed = read_governed_sources(
@@ -569,8 +586,10 @@ def resolve_workspace_sources_with_known(
                 instance_id,
                 source_class=None,
                 include_retired=True,
+                at=at_arg,
                 need_coordinate=False,
             )
+            daemon_answered = True
         except Exception:  # noqa: BLE001 - fall back to local metadata when daemon unreachable
             governed = {}
         ledger_known.update(governed)
@@ -587,7 +606,10 @@ def resolve_workspace_sources_with_known(
                     else str(local_p)
                 )
                 result[sid] = (display, local_p)
-    for sid, item in load_local_workspace_sources(root).items():
+    local_map = load_local_workspace_sources(
+        root, legacy_only=(at_arg is not None and daemon_answered)
+    )
+    for sid, item in local_map.items():
         if sid not in ledger_known:
             result.setdefault(sid, item)
     return result, frozenset(ledger_known)
@@ -625,6 +647,7 @@ def resolve_workspace_sources_for_ids(
     result: dict[str, tuple[str, Path]] = {}
     ledger_known: set[str] = set()
     at_arg = _at_oid_text(at)
+    daemon_answered = False
     if client is not None and instance_id is not None and hasattr(client, "list_sources"):
         for sid in ids:
             try:
@@ -636,6 +659,7 @@ def resolve_workspace_sources_for_ids(
                 if at_arg is not None:
                     kwargs["at"] = at_arg
                 page = client.list_sources(instance_id, **kwargs)
+                daemon_answered = True
             except Exception:  # noqa: BLE001 - fall back to local metadata when daemon unreachable
                 continue
             if not page.items:
@@ -656,7 +680,9 @@ def resolve_workspace_sources_for_ids(
                 result[sid] = (display, local_p)
     missing = [sid for sid in ids if sid not in ledger_known]
     if missing:
-        local_map = load_local_workspace_sources(root)
+        local_map = load_local_workspace_sources(
+            root, legacy_only=(at_arg is not None and daemon_answered)
+        )
         for sid in missing:
             if sid in local_map:
                 result[sid] = local_map[sid]
@@ -743,7 +769,7 @@ def resolve_workspace_source_ref(
     else:
         default_rel = None
 
-    local_map = load_local_workspace_sources(root)
+    local_map = load_local_workspace_sources(root, legacy_only=(at_arg is not None and has_daemon))
     if file in local_map:
         return file
     raw_p = Path(file).expanduser()
@@ -751,6 +777,15 @@ def resolve_workspace_source_ref(
     local_matches = [sid for sid, (_shown, local_p) in local_map.items() if local_p == target]
     if len(local_matches) == 1:
         return local_matches[0]
+    if at_arg is not None and has_daemon:
+        files_yaml = _default_sources_file_path(root)
+        if files_yaml.is_file():
+            try:
+                _entries, is_legacy = load_source_file(files_yaml)
+            except SourceFileError:
+                is_legacy = False
+            if not is_legacy:
+                return default_rel if (allow_multiple and default_rel is not None) else file
     from cruxible_client.authoring.selectors import workspace_files
 
     try:
@@ -774,6 +809,7 @@ def resolve_workspace_sources(
     *,
     client: Any = None,
     instance_id: str | None = None,
+    at: Any = None,
 ) -> dict[str, tuple[str, Path]]:
     """Map `source_id -> (display_path, local_path)` from governed ledger sources and local files.
 
@@ -783,7 +819,7 @@ def resolve_workspace_sources(
     """
 
     resolved, _known = resolve_workspace_sources_with_known(
-        workspace, client=client, instance_id=instance_id
+        workspace, client=client, instance_id=instance_id, at=at
     )
     return resolved
 
@@ -2458,13 +2494,11 @@ class Sources:
         path: str | None = None,
         limit: int = 200,
         cursor: str | None = None,
-        at: str | None = None,
+        at: AcceptedCoordinate | GetCoordinate | str | None = None,
     ) -> SourceListResponse:
         """List governed SourceRegistrations at this context's coordinate (or ``at``)."""
 
-        pinned = at
-        if pinned is None and self._cx._pinned and self._cx._coordinate is not None:
-            pinned = self._cx._coordinate.git_oid
+        pinned = self._cx._resolve_source_at(at)
         response: SourceListResponse = self._cx._client.list_sources(
             self._cx._instance_id,
             source_class=source_class,
@@ -2475,6 +2509,8 @@ class Sources:
             limit=limit,
             at=pinned,
         )
+        if self._cx._pinned and response.git_oid != self._cx.coordinate.git_oid:
+            raise ValueError("accepted read returned a different requested coordinate")
         return response
 
     def get(
@@ -2482,25 +2518,24 @@ class Sources:
         source_id: str,
         *,
         detail: Literal["summary", "history", "proof"] = "summary",
+        at: AcceptedCoordinate | GetCoordinate | str | None = None,
     ) -> Any:
         """Read one governed SourceRegistration (`Source:<source_id>`)."""
 
         ref = source_id if source_id.startswith("Source:") else f"Source:{source_id}"
-        return self._cx.get(ref, detail=detail)
+        return self._cx.get(ref, detail=detail, at=at)
 
     def export(
         self,
         path: str | Path | None = None,
         *,
         force: bool = False,
-        at: str | None = None,
+        at: AcceptedCoordinate | GetCoordinate | str | None = None,
     ) -> SourceExportResult:
         """Export governed sources to ``.cruxible/files.yaml`` (or ``path``)."""
 
-        pinned = at
-        if pinned is None and self._cx._pinned and self._cx._coordinate is not None:
-            pinned = self._cx._coordinate.git_oid
-        return source_export_for(
+        pinned = self._cx._resolve_source_at(at)
+        result = source_export_for(
             self._cx._client,
             self._cx._instance_id,
             workspace=self._cx._workspace_root,
@@ -2509,14 +2544,20 @@ class Sources:
             at=pinned,
             surface="sdk",
         )
+        if self._cx._pinned and result.coordinate != self._cx.coordinate:
+            raise ValueError("accepted read returned a different requested coordinate")
+        return result
 
-    def plan(self, path: str | Path | None = None, *, at: str | None = None) -> SourcePlan:
+    def plan(
+        self,
+        path: str | Path | None = None,
+        *,
+        at: AcceptedCoordinate | GetCoordinate | str | None = None,
+    ) -> SourcePlan:
         """Preview what applying ``.cruxible/files.yaml`` (or ``path``) would change."""
 
-        pinned = at
-        if pinned is None and self._cx._pinned and self._cx._coordinate is not None:
-            pinned = self._cx._coordinate.git_oid
-        return source_plan_for(
+        pinned = self._cx._resolve_source_at(at)
+        result = source_plan_for(
             self._cx._client,
             self._cx._instance_id,
             workspace=self._cx._workspace_root,
@@ -2524,6 +2565,9 @@ class Sources:
             at=pinned,
             surface="sdk",
         )
+        if self._cx._pinned and result.coordinate != self._cx.coordinate:
+            raise ValueError("accepted read returned a different requested coordinate")
+        return result
 
     def apply(
         self,

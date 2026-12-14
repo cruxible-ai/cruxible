@@ -28,10 +28,18 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cruxible_client import Cruxible, Field, Ref, Subject, ref
-from cruxible_client.authoring.sdk_types import ClaimRef, QueryRef, SourceRef, SubjectRef
+from cruxible_client.authoring.sdk_types import (
+    ClaimRef,
+    ClaimTypeRef,
+    QueryRef,
+    SourceRef,
+    SubjectRef,
+)
+from cruxible_client.authoring.selectors import SourceSelectionError
 from cruxible_client.contracts.get_reads import GetCoordinate
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.read_values import TruncatedText, WholeValueRead
+from cruxible_client.errors import CoreError
 from cruxible_client.transport.http import CruxibleClient
 from tests.test_server.conftest import _fresh_playbill_http
 
@@ -96,7 +104,12 @@ def _assert_pinned_conflict(
     msg = str(exc)
     assert pinned.git_oid in msg, f"expected pinned git_oid in error: {msg!r}"
     assert target_token in msg, f"expected conflicting target {target_token!r} in error: {msg!r}"
-    assert "cx.at(" in msg, f"expected cx.at(...) repair guidance in error: {msg!r}"
+    assert "cx.at(target_coordinate)" in msg, (
+        f"expected runnable cx.at(target_coordinate) repair guidance in error: {msg!r}"
+    )
+    assert f"cx.at({target_token})" not in msg, (
+        f"repair guidance must not pass a raw string/selector to cx.at(...): {msg!r}"
+    )
     assert "unpinned client" in msg, f"expected unpinned client guidance in error: {msg!r}"
     assert "has moved" not in msg.lower(), (
         f"pinned-session conflict must not claim accepted state moved forward: {msg!r}"
@@ -691,3 +704,543 @@ def test_unpinned_historical_reads_continue_working(two_gen_world: _TwoGenWorld)
     # Unpinned cx can open independent pinned sessions at both coord_a and coord_b.
     assert cx.at(w.coord_a).get(Waiver, "adv-1").status == "active"
     assert cx.at(w.coord_b).get(Waiver, "adv-1").status == "revoked"
+
+
+def test_pinned_stub_and_vocabulary_export_plan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H1: snap.stub(), snap.vocabulary.export(), and snap.vocabulary.plan() stay at pin A."""
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer_key = next(gen)
+    try:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        http_client = CruxibleClient(base_url="http://testserver")
+        http_client._client._client = test_client  # noqa: SLF001
+        cx = Cruxible._from_client(
+            http_client,
+            instance_id=instance_id,
+            workspace=ws,
+            clock=lambda: datetime(2026, 12, 13, 12, 0, tzinfo=UTC),
+        )
+
+        class TicketA(Subject):
+            kind: ClassVar[str] = "h1.ticket"
+            status: Literal["open", "closed"] | None = None
+
+        class OnlyAtB(Subject):
+            kind: ClassVar[str] = "h1.only_at_b"
+            label: str | None = None
+
+        with cx.tx(because="Gen A schema and single open ticket") as tx_a:
+            tx_a.schema(TicketA)
+            tx_a.put(TicketA(id="t-1", status="open"))
+        coord_a = cx.refresh().coordinate
+
+        with cx.tx(because="Gen B adds OnlyAtB kind and second open ticket") as tx_b:
+            tx_b.schema(OnlyAtB)
+            tx_b.put(TicketA(id="t-2", status="open"))
+            tx_b.put(OnlyAtB(id="b-1", label="from-b"))
+        coord_b = cx.refresh().coordinate
+        assert coord_a != coord_b
+
+        snap = cx.at(coord_a)
+
+        # 1. snap.stub() renders vocabulary at A (no OnlyAtB), while live cx.stub() sees OnlyAtB.
+        stub_a = snap.stub()
+        stub_b = cx.stub()
+        assert "h1.ticket" in stub_a
+        assert "h1.only_at_b" not in stub_a
+        assert "OnlyAtB" not in stub_a
+        assert "h1.only_at_b" in stub_b
+
+        # 2. snap.vocabulary.export() writes A's vocabulary (no h1.only_at_b).
+        exported_a = snap.vocabulary.export(force=True)
+        assert exported_a.based_on.coordinate == coord_a
+        vocab_path = ws / ".cruxible" / "vocabulary.yaml"
+        raw_a = vocab_path.read_text(encoding="utf-8")
+        assert "h1.ticket:" in raw_a
+        assert "h1.only_at_b:" not in raw_a
+
+        # Edit A's exported vocabulary to rename "open" -> "active" (triggers claim scan).
+        import yaml
+
+        vocab_data = yaml.safe_load(raw_a)
+        vocab_data["kinds"]["h1.ticket"]["fields"]["status"]["enum"] = {
+            "active": None,
+            "closed": None,
+            "open": {"becomes": "active"},
+        }
+        vocab_path.write_text(yaml.safe_dump(vocab_data, sort_keys=False), encoding="utf-8")
+
+        # 3. snap.vocabulary.plan() reads Claims at A (only t-1, NOT t-2 from B) and does not
+        #    run live-head preflight against B.
+        plan_a = snap.vocabulary.plan()
+        assert {c.subject for c in plan_a.claims} == {"h1.ticket/t-1"}
+        assert plan_a.preflight.verdict == "not_run"
+        assert coord_a.git_oid[:12] in (plan_a.preflight.note or "")
+
+        # Unpinned live cx.vocabulary.plan() still reads live Claims at B (both t-1 and t-2).
+        plan_live = cx.vocabulary.plan()
+        assert {c.subject for c in plan_live.claims} == {"h1.ticket/t-1", "h1.ticket/t-2"}
+
+        # 4. A vocabulary.yaml exported at B refuses on snap = cx.at(coord_a) with gen-566 error.
+        exported_b = cx.vocabulary.export(force=True)
+        assert exported_b.based_on.coordinate == coord_b
+        with pytest.raises(ValueError) as exc_vocab_plan:
+            snap.vocabulary.plan()
+        _assert_pinned_conflict(exc_vocab_plan.value, pinned=coord_a, target_token=coord_b.git_oid)
+    finally:
+        for _ in gen:
+            pass
+
+
+def test_pinned_source_resolution_file_display_source_card_and_drift(
+    two_gen_world: _TwoGenWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H2: snap.file(), _display_file_paths, _source_card, and drift respect pin A."""
+    w = two_gen_world
+    cx = w.cx
+    snap = cx.at(w.coord_a)
+
+    # Export modern cruxible-sources-v1 files.yaml at live head B so only-at-B source_id_b
+    # exists on disk in .cruxible/files.yaml while remaining absent at gen A.
+    exported_live = cx.sources.export(force=True)
+    assert exported_live.coordinate == w.coord_b
+    files_yaml = w.workspace / ".cruxible" / "files.yaml"
+    assert w.source_id_b in files_yaml.read_text(encoding="utf-8")
+
+    # 1. snap.file() selects gen A source, refuses gen B source by ID and by path.
+    selected_a = snap.file(w.source_id_a)
+    assert selected_a.source_id == w.source_id_a
+
+    with pytest.raises(SourceSelectionError):
+        snap.file(w.source_id_b)
+    with pytest.raises(SourceSelectionError):
+        snap.file("docs/gamma.md")
+
+    # Live unpinned cx.file() still sees source_id_b.
+    assert cx.file(w.source_id_b).source_id == w.source_id_b
+
+    # 2. _display_file_paths() at pin A excludes source_id_b even though files.yaml at B has it.
+    display_a = snap._display_file_paths()  # noqa: SLF001
+    assert w.source_id_a in display_a
+    assert w.source_id_b not in display_a
+
+    # 3. _source_card refuses missing source at A (never falls back to modern files.yaml labeled A)
+    #    and never swallows coordinate conflicts.
+    with pytest.raises(CoreError):
+        snap.get(SourceRef(w.source_id_b, w.coord_a))
+
+    with pytest.raises(ValueError) as exc_src_conflict:
+        snap.get(SourceRef(w.source_id_a, w.coord_b))
+    _assert_pinned_conflict(
+        exc_src_conflict.value, pinned=w.coord_a, target_token=w.coord_b.git_oid
+    )
+
+    # 4. backlinks / get(detail="backlinks") drift observation passes at=coord_a.git_oid.
+    observed_at_args: list[str | None] = []
+    real_list_sources = cx._client.list_sources
+
+    def _spy_list_sources(*args: object, **kwargs: object) -> object:
+        observed_at_args.append(kwargs.get("at") if isinstance(kwargs.get("at"), str) else None)
+        return real_list_sources(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cx._client, "list_sources", _spy_list_sources)
+    bl = snap.backlinks("w4a.waiver/adv-1")
+    assert len(bl.links) == 2
+    get_bl = snap.get("w4a.waiver/adv-1", detail="backlinks")
+    assert get_bl.coordinate == w.coord_a
+    assert observed_at_args, "expected drift observation to call list_sources with pinned at="
+    assert all(arg == w.coord_a.git_oid for arg in observed_at_args), observed_at_args
+
+
+def test_pinned_projection_blocks_sync_and_detach_dry_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H3: snap.block.sync() and detach(dry_run=True) pass pin A and verify coordinate."""
+    from cruxible_core.runtime import host_api
+
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer_key = next(gen)
+    try:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        (ws / ".cruxible").mkdir()
+        (ws / ".cruxible" / "coverage.json").write_text(
+            "{"
+            '"tag":"playbill-coverage-workspace-config-v2",'
+            '"server_url":"http://testserver",'
+            f'"instance_id":"{instance_id}"'
+            "}",
+            encoding="utf-8",
+        )
+        host_api.attach_workspace(instance_id, str(ws))
+        http_client = CruxibleClient(base_url="http://testserver")
+        http_client._client._client = test_client  # noqa: SLF001
+        cx = Cruxible._from_client(
+            http_client,
+            instance_id=instance_id,
+            workspace=ws,
+            clock=lambda: datetime(2026, 12, 13, 12, 0, tzinfo=UTC),
+        )
+
+        with cx.tx(because="Seed H3 schema and live claim at gen A") as tx_a:
+            tx_a.schema(Waiver)
+            tx_a.put(Waiver(id="w-1", status="active"))
+        page = ws / "status.md"
+        page.write_text(
+            "# Status\n\n"
+            "<!-- cruxible:block:w1 -->\n"
+            "Waiver w-1 is active.\n"
+            "<!-- /cruxible:block:w1 -->\n",
+            encoding="utf-8",
+        )
+        added = cx.sources.add("status.md", because="Register status page")
+        assert added.status == "landed"
+        cx.sources.export(force=True)
+        cx.refresh()
+        claim_id_a = cx.get("w4a.waiver/w-1").claims("status")[0].claim
+        cx.block.repin(added.source_id, "w1", claims=[claim_id_a])
+        coord_a = cx.refresh().coordinate
+
+        # Gen B retires the backing Claim.
+        with cx.tx(because="Gen B retires w-1 status claim") as tx_b:
+            tx_b.retire(Waiver, "w-1", reason="superseded")
+        coord_b = cx.refresh().coordinate
+        assert coord_a != coord_b
+
+        snap = cx.at(coord_a)
+
+        # At pin A: backing claim is still current -> sync reports unchanged; detach refuses!
+        sync_a = snap.block.sync("status.md")
+        assert [item.outcome for item in sync_a.items] == ["unchanged"]
+        detach_a = snap.block.detach("status.md", dry_run=True)
+        assert [item.outcome for item in detach_a.items] == ["refused"]
+
+        # At live head B: backing claim is retired -> sync is stale, detach would_detach.
+        sync_b = cx.block.sync("status.md")
+        assert [item.outcome for item in sync_b.items] == ["stale"]
+        detach_b = cx.block.detach("status.md", dry_run=True)
+        assert [item.outcome for item in detach_b.items] == ["would_detach"]
+
+        # Coordinate mismatch before interpreting results or modifying pages raises ValueError.
+        real_check = cx._client.check_projection_blocks
+
+        def _skewed_check(inst: str, *, request: object) -> object:
+            res = real_check(inst, request=request)  # type: ignore[arg-type]
+            return res.model_copy(update={"coordinate": coord_b})
+
+        monkeypatch.setattr(cx._client, "check_projection_blocks", _skewed_check)
+        with pytest.raises(ValueError, match="different requested coordinate"):
+            snap.block.sync("status.md")
+    finally:
+        for _ in gen:
+            pass
+
+
+def test_pinned_accepted_definition_previews_refuse_historical_and_allow_live_head(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H4: runbook.preview, Line enable/disable/evaluate dry_run, and kits refuse stale pins."""
+    from cruxible_client.advanced import LineInput, ProcedureInput
+    from cruxible_client.contracts.authoring.inputs import RunbookInput
+    from cruxible_client.contracts.authoring.models import RunbookStepAuthoring
+    from cruxible_client.contracts.procedures.authored import ProcedureSpec
+
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer_key = next(gen)
+    try:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        http_client = CruxibleClient(base_url="http://testserver")
+        http_client._client._client = test_client  # noqa: SLF001
+        cx = Cruxible._from_client(
+            http_client,
+            instance_id=instance_id,
+            workspace=ws,
+            clock=lambda: datetime(2026, 12, 13, 12, 0, tzinfo=UTC),
+        )
+
+        with cx.tx(because="Seed H4 procedure, line, runbook, and schema") as tx_a:
+            tx_a.schema(Waiver)
+            tx_a.add_definitions(
+                ProcedureInput(
+                    kind="procedure",
+                    spec=ProcedureSpec.model_validate(
+                        {
+                            "procedure": "h4.proc",
+                            "steps": [
+                                {
+                                    "read": "w",
+                                    "claim_type": "w4a.waiver.status",
+                                    "subject": "w4a.waiver/w-a",
+                                },
+                            ],
+                            "returns": {
+                                "fields": {
+                                    "val": {"$ref": "step", "step": "w", "path": ["value"]},
+                                }
+                            },
+                            "output": {"val": "string?"},
+                        }
+                    ),
+                ),
+                LineInput(
+                    kind="line",
+                    name="h4.line",
+                    procedure_name="h4.proc",
+                    max_authority="observe",
+                ),
+                RunbookInput(
+                    kind="runbook",
+                    name="h4.rb",
+                    description="Runbook invoking h4.line",
+                    steps=(RunbookStepAuthoring(line="h4.line"),),
+                ),
+            )
+        coord_a = cx.refresh().coordinate
+
+        # Advance head to B.
+        with cx.tx(because="Advance head to B for H4 test") as tx_b:
+            tx_b.put(Waiver(id="w-b", status="active"))
+        coord_b = cx.refresh().coordinate
+        assert coord_a != coord_b
+
+        snap_a = cx.at(coord_a)
+
+        # On historical pin A (head is B), all live-only definition previews refuse cleanly.
+        for fn in (
+            lambda: snap_a.runbook("h4.rb").preview(),
+            lambda: snap_a.line("h4.line").enable(dry_run=True),
+            lambda: snap_a.line("h4.line").disable(dry_run=True),
+            lambda: snap_a.line("h4.line").evaluate(dry_run=True),
+            lambda: snap_a.kits(),
+        ):
+            with pytest.raises(ValueError) as exc_live_only:
+                fn()
+            _assert_pinned_conflict(
+                exc_live_only.value, pinned=coord_a, target_token=coord_b.git_oid
+            )
+
+        # Operational queues keep their live semantics on a pinned session.
+        assert snap_a.inbox().list().rows == ()
+        assert snap_a.proposals().entries is not None
+
+        # On a live-head pin (pin == coord_b), previews succeed and conflicting at= refuses.
+        snap_b = cx.at(coord_b)
+        assert snap_b.runbook("h4.rb").preview().generation_root == coord_b.generation_root
+        assert snap_b.line("h4.line").enable(dry_run=True).outcome == "would_enable"
+        assert snap_b.line("h4.line").evaluate(dry_run=True).coordinate == coord_b
+        assert snap_b.kits().kits == cx.kits().kits
+
+        with pytest.raises(ValueError) as exc_line_at:
+            snap_b.line("h4.line").enable(dry_run=True, at=coord_a.git_oid)
+        _assert_pinned_conflict(exc_line_at.value, pinned=coord_b, target_token=coord_a.git_oid)
+    finally:
+        for _ in gen:
+            pass
+
+
+def test_pinned_publish_provider_enforces_selector_before_branching(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H5: Pipeline.publish_provider resolves at= against pin A before branching."""
+    import importlib.metadata
+    from types import SimpleNamespace
+
+    from cruxible_client.advanced import CaptureContractInput, CaptureContractInputRecord
+
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer_key = next(gen)
+    try:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        http_client = CruxibleClient(base_url="http://testserver")
+        http_client._client._client = test_client  # noqa: SLF001
+        cx = Cruxible._from_client(
+            http_client,
+            instance_id=instance_id,
+            workspace=ws,
+            clock=lambda: datetime(2026, 12, 13, 12, 0, tzinfo=UTC),
+        )
+
+        with cx.tx(because="Seed H5 schema and capture contract") as tx_seed:
+            tx_seed.schema(Advisory)
+            tx_seed.add_definitions(
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="h5.feed", shape="http_response", grade="observed"
+                    ),
+                )
+            )
+        feed = cx.file_input("feed", capture_contract="h5.feed", logical_source="h5.feed", path="f")
+        pipe_v1 = cx.pipeline(
+            "h5.pipe",
+            inputs=[feed],
+            outputs=cx.target(Advisory, fields=("status",), role="normative"),
+        )
+        with cx.tx(because="Stage initial h5.pipe at gen A") as tx_a:
+            tx_a.stage(pipe_v1)
+        coord_a = cx.refresh().coordinate
+
+        with cx.tx(because="Advance head to B") as tx_b:
+            tx_b.put(Advisory(id="adv-h5", status="affected"))
+        coord_b = cx.refresh().coordinate
+
+        reducer = tmp_path / "h5_red.py"
+        reducer.write_text("def reduce(feed):\n    return []\n", encoding="utf-8")
+
+        captured_at: list[str | None] = []
+
+        def _fake_publish(*_args: object, **kwargs: object) -> object:
+            captured_at.append(kwargs.get("at") if isinstance(kwargs.get("at"), str) else None)
+            return SimpleNamespace(ok=True, at=kwargs.get("at"))
+
+        class _FakeEP:
+            name = "provider_file"
+
+            def load(self) -> object:
+                return _fake_publish
+
+        class _FakeEPs:
+            def select(self, *, name: str) -> list[_FakeEP]:
+                return [_FakeEP()] if name == "provider_file" else []
+
+        monkeypatch.setattr(importlib.metadata, "entry_points", lambda *, group: _FakeEPs())
+
+        # Branch 1 (no additive provider defs): omitted at= passes coord_a.git_oid (not None!),
+        # conflicting at=coord_b.git_oid refuses before calling publish_provider_file.
+        snap_a = cx.at(coord_a)
+        with pytest.raises(ValueError) as exc_foreign_target:
+            snap_a.pipeline(
+                "h5.pipe",
+                inputs=[feed],
+                outputs=cx.target(Advisory, fields=("status",), role="normative"),
+            )
+        _assert_pinned_conflict(
+            exc_foreign_target.value, pinned=coord_a, target_token=coord_b.git_oid
+        )
+
+        pipe_no_add = snap_a.pipeline(
+            "h5.pipe",
+            inputs=[feed],
+            outputs=snap_a.target(Advisory, fields=("status",), role="normative"),
+        )
+        pipe_no_add.publish_provider(reducer, fn="reduce", dry_run=True)
+        assert captured_at == [coord_a.git_oid]
+
+        with pytest.raises(ValueError) as exc_pub_no_add:
+            pipe_no_add.publish_provider(reducer, fn="reduce", dry_run=True, at=coord_b.git_oid)
+        _assert_pinned_conflict(exc_pub_no_add.value, pinned=coord_a, target_token=coord_b.git_oid)
+        assert len(captured_at) == 1
+
+        # Branch 2 (additive provider defs required): conflicting at=coord_b.git_oid refuses
+        # immediately with gen-566 pinned conflict BEFORE issuing any B proof read.
+        pipe_add = snap_a.pipeline(
+            "h5.pipe",
+            inputs=[feed],
+            outputs=snap_a.target(Advisory, fields=("status", "summary"), role="normative"),
+        )
+        get_calls: list[object] = []
+        real_get = cx._client.get
+
+        def _spy_get(inst: str, *, request: object) -> object:
+            get_calls.append(request)
+            return real_get(inst, request=request)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(cx._client, "get", _spy_get)
+        with pytest.raises(ValueError) as exc_pub_add:
+            pipe_add.publish_provider(reducer, fn="reduce", dry_run=True, at=coord_b.git_oid)
+        _assert_pinned_conflict(exc_pub_add.value, pinned=coord_a, target_token=coord_b.git_oid)
+        assert get_calls == [], f"expected no proof read before pin conflict refusal: {get_calls}"
+    finally:
+        for _ in gen:
+            pass
+
+
+def test_pinned_foreign_field_ref_compact_gen_prefix_digests_and_mixed_whole_reads(
+    two_gen_world: _TwoGenWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M1/M2/M3/L1: field ref coords, compact gen, prefix check, digest pins, mixed whole."""
+    w = two_gen_world
+    snap = w.cx.at(w.coord_a)
+
+    # M1: Foreign typed history field=ClaimTypeRef(..., coord_b) refuses; matching coord_a succeeds.
+    hist_ok = snap.get(
+        "w4a.waiver/adv-1",
+        detail="history",
+        field=ClaimTypeRef("w4a.waiver.status", w.coord_a),
+    )
+    assert hist_ok.coordinate == w.coord_a
+
+    with pytest.raises(ValueError) as exc_field_ref:
+        snap.get(
+            "w4a.waiver/adv-1",
+            detail="history",
+            field=ClaimTypeRef("w4a.waiver.status", w.coord_b),
+        )
+    _assert_pinned_conflict(exc_field_ref.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)
+
+    # M2a: Compact GetCoordinate with matching OID prefix but WRONG generation refuses.
+    wrong_gen = GetCoordinate(git_oid=w.coord_a.git_oid[:12], generation=w.gen_b)
+    with pytest.raises(ValueError) as exc_wrong_gen:
+        snap.get("w4a.waiver/adv-1", at=wrong_gen)
+    _assert_pinned_conflict(
+        exc_wrong_gen.value,
+        pinned=w.coord_a,
+        target_token=f"generation {w.gen_b}",
+    )
+
+    # M2b: Matching string prefix still passes through daemon prefix resolution (ambiguous refuses).
+    real_head = w.cx._client.head
+
+    def _ambiguous_head(inst: str, *, at: object = None) -> object:
+        if isinstance(at, str) and len(at) == 12:
+            raise CoreError(
+                f"cruxible.read.ambiguous_coordinate: prefix {at!r} matches multiple generations"
+            )
+        return real_head(inst, at=at)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(w.cx._client, "head", _ambiguous_head)
+    with pytest.raises(CoreError, match="ambiguous_coordinate"):
+        snap.get("w4a.waiver/adv-1", at=w.coord_a.git_oid[:12])
+    monkeypatch.setattr(w.cx._client, "head", real_head)
+
+    # M3: Pin carrying coord_a's OID but a tampered semantic_root refuses across read_whole,
+    # read_whole_many, sources.list, file, and stub.
+    bad_pin = w.coord_a.model_copy(update={"semantic_root": "sha256:" + "0" * 64})
+    bad_snap = w.cx.at(bad_pin)
+    preview_a = TruncatedText(
+        truncated=True,
+        preview=w.long_text_a[:120],
+        length=len(w.long_text_a),
+        read_whole=WholeValueRead(ref=w.long_claim_a, at=w.coord_a.git_oid),
+    )
+    with pytest.raises(CoreError):
+        bad_snap.read_whole(preview_a)
+    with pytest.raises(CoreError):
+        bad_snap.read_whole_many([preview_a])
+    with pytest.raises(CoreError):
+        bad_snap.sources.list()
+    with pytest.raises(CoreError):
+        bad_snap.stub()
+
+    # L1: Mixed previews for the SAME Claim across A and B validate pin BEFORE duplicate grouping,
+    # raising the gen-566 pinned-session conflict ValueError instead of WholeValueUnavailable.
+    same_claim_at_b = TruncatedText(
+        truncated=True,
+        preview=w.long_text_a[:120],
+        length=len(w.long_text_a),
+        read_whole=WholeValueRead(ref=w.long_claim_a, at=w.coord_b.git_oid),
+    )
+    with pytest.raises(ValueError) as exc_mixed:
+        snap.read_whole_many([preview_a, same_claim_at_b])
+    _assert_pinned_conflict(exc_mixed.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)

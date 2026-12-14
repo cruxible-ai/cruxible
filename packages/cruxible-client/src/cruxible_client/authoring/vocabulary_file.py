@@ -1396,6 +1396,7 @@ def _plan(
             "export this instance's vocabulary"
         )
     coordinate = file.based_on.coordinate
+    pinned = cx.at(coordinate)
     try:
         accepted = read_accepted_vocabulary(
             cx._client, cx._instance_id, at=coordinate, evaluation_time=cx._evaluation_time()
@@ -1410,13 +1411,16 @@ def _plan(
             f"{shown}: based_on.vocabulary_digest does not match the vocabulary at "
             f"{coordinate.git_oid[:12]}; the header was edited: re-export and merge your edits"
         )
-    pinned = cx.at(coordinate)
-    # Definitions pin the export's digests; Claims are data, read at the head,
-    # where the daemon's preflight will meet them.
-    head = AcceptedCoordinate.model_validate(
-        cx._client.whoami(cx._instance_id).coordinate.model_dump(mode="json")
-    )
-    planned = _plan_members(pinned, file, accepted, claims_at=head)
+    # Definitions pin the export's digests. On an unpinned client, Claims are read
+    # at the head where the daemon's preflight will meet them; on a pinned session,
+    # stay at the pinned coordinate so historical plans never leak live head state.
+    if cx._pinned:
+        claims_at = cx.coordinate
+    else:
+        claims_at = AcceptedCoordinate.model_validate(
+            cx._client.whoami(cx._instance_id).coordinate.model_dump(mode="json")
+        )
+    planned = _plan_members(pinned, file, accepted, claims_at=claims_at)
     change_set = (
         ChangeSetInput.model_validate(
             {
@@ -1433,23 +1437,40 @@ def _plan(
     elif not preview:
         preflight = VocabularyPreflight(verdict="not_run", note="apply runs its own preflight")
     else:
-        from cruxible_client.contracts.write import WriteRequest
-
-        request = WriteRequest(
-            because=change_set.rationale or "Apply the vocabulary file.",
-            definitions=change_set.members,
-            dry_run=True,
-            surface=surface,
-            full_coordinate=True,
+        live_head = (
+            AcceptedCoordinate.model_validate(
+                cx._client.head(cx._instance_id).coordinate.model_dump(mode="json")
+            )
+            if cx._pinned
+            else None
         )
-        try:
-            result = cx._client.write(cx._instance_id, request=request)
-        except PermissionDeniedError as exc:
+        if cx._pinned and live_head is not None and live_head != cx.coordinate:
             preflight = VocabularyPreflight(
-                verdict="not_run", note=f"the preflight needs governed write: {exc}"
+                verdict="not_run",
+                note=(
+                    f"preflight runs at the live head ({live_head.git_oid[:12]}); "
+                    f"session is pinned to {cx.coordinate.git_oid[:12]}"
+                ),
             )
         else:
-            preflight = _vocabulary_preflight_from_write(result)
+            from cruxible_client.contracts.write import WriteRequest
+
+            request = WriteRequest(
+                because=change_set.rationale or "Apply the vocabulary file.",
+                definitions=change_set.members,
+                dry_run=True,
+                at=cx.coordinate if cx._pinned else None,
+                surface=surface,
+                full_coordinate=True,
+            )
+            try:
+                result = cx._client.write(cx._instance_id, request=request)
+            except PermissionDeniedError as exc:
+                preflight = VocabularyPreflight(
+                    verdict="not_run", note=f"the preflight needs governed write: {exc}"
+                )
+            else:
+                preflight = _vocabulary_preflight_from_write(result)
     plan = VocabularyPlan(
         path=shown,
         based_on=file.based_on,

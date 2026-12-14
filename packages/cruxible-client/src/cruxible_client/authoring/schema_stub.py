@@ -841,10 +841,12 @@ def schema_vocabulary_digest(rendered: str) -> str | None:
 def _fetch_vocabulary(
     client: CruxibleClient,
     instance_id: str,
+    *,
+    at: AcceptedCoordinate | None = None,
 ) -> tuple[list[dict[str, Any]], list[OrientSubjectKind]]:
     from cruxible_client.contracts import ORIENT_MAX_LIMIT
 
-    head = client.head(instance_id).coordinate
+    head = at if at is not None else client.head(instance_id).coordinate
     predicates: list[str] = []
     cursor: str | None = None
     while True:
@@ -888,7 +890,7 @@ def _fetch_vocabulary(
             request=GetRequest(
                 ref=f"ClaimType:{predicate}",
                 detail="proof",
-                at=head.git_oid,
+                at=head,
                 surface="sdk",
             ),
         )
@@ -903,10 +905,11 @@ def render_schema_stub_for(
     instance_id: str,
     *,
     workspace: str | Path | None = None,
+    at: AcceptedCoordinate | None = None,
 ) -> RenderedSchemaStub:
     """Render ``schema.py`` (and companion ``schema_types.py``) over an open client."""
     del workspace
-    envelopes, subject_kinds = _fetch_vocabulary(client, instance_id)
+    envelopes, subject_kinds = _fetch_vocabulary(client, instance_id, at=at)
     return render_schema_stub(envelopes, subject_kinds=subject_kinds)
 
 
