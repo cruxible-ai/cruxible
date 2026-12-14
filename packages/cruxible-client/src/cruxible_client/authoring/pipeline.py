@@ -1054,6 +1054,7 @@ class PipelinePlan:
     step_capabilities: tuple[str, ...] = ()
     step_capture_contracts: tuple[str, ...] = ()
     type_drift: PipelineTypeDriftReport | None = None
+    operation_kind: Literal["create", "revise"] | None = None
 
     @property
     def capability_ref(self) -> str:
@@ -5042,7 +5043,12 @@ class Pipeline:
                 code_path=code,
                 cli_target=cli_target,
             )
-            return replace(base_plan, type_drift=drift)
+            op_kind: Literal["create", "revise"] = (
+                "revise"
+                if _procedure_exists(eff_cx, self.name, coordinate=self.coordinate)
+                else "create"
+            )
+            return replace(base_plan, type_drift=drift, operation_kind=op_kind)
         bound = self._resolve_for_staging(
             eff_cx,
             pending_definitions=eff_pending,
@@ -5067,7 +5073,17 @@ class Pipeline:
                 code_path=code,
                 cli_target=cli_target,
             )
-            return replace(synth.plan, resolved=resolved_map, type_drift=drift)
+            op_kind_bound: Literal["create", "revise"] = (
+                "revise"
+                if _procedure_exists(eff_cx, bound.name, coordinate=bound.coordinate)
+                else "create"
+            )
+            return replace(
+                synth.plan,
+                resolved=resolved_map,
+                type_drift=drift,
+                operation_kind=op_kind_bound,
+            )
 
         grant_out: list[LineGrantPreview] = []
         resolved_pipe_out: list[Pipeline] = []
@@ -5122,7 +5138,18 @@ class Pipeline:
             code_path=code,
             cli_target=cli_target,
         )
-        return replace(base_plan, grant=grant, resolved=plan_resolved, type_drift=drift)
+        op_kind_final: Literal["create", "revise"] = (
+            "revise"
+            if _procedure_exists(eff_cx, final_pipe.name, coordinate=final_pipe.coordinate)
+            else "create"
+        )
+        return replace(
+            base_plan,
+            grant=grant,
+            resolved=plan_resolved,
+            type_drift=drift,
+            operation_kind=op_kind_final,
+        )
 
     def write_types(
         self,
@@ -6242,6 +6269,8 @@ def compile_pipeline_definitions(
     wheel_source: str | Path | None = None,
     pending_definitions: Sequence[WriteDefinitionInput] = (),
     dry_run: bool = False,
+    expect_new: bool = False,
+    expect_existing: bool = False,
     _allow_type_drift: bool = False,
     _cli_target: str | None = None,
     _grant_preview_out: list[LineGrantPreview] | None = None,
@@ -6302,6 +6331,11 @@ def compile_pipeline_definitions(
         raise PipelineError(
             "Pass either replace_mandate= (to retire an old Mandate and mint a fresh replacement) "
             "or renew_mandate=True (same-identity renewal), not both."
+        )
+    if expect_new and expect_existing:
+        raise PipelineError(
+            "Pass at most one of expect_new=True (--expect-new) or "
+            "expect_existing=True (--expect-existing), not both."
         )
 
     eff_pending = tuple(pending_definitions)
@@ -6376,6 +6410,18 @@ def compile_pipeline_definitions(
         strict_drift=True,
     )
     exists = _procedure_exists(cx, pipe.name, coordinate=pipe.coordinate)
+    if expect_new and exists:
+        raise PipelineError(
+            f"pipeline {pipe.name!r}: expected a new pipeline (--expect-new), but "
+            f"Procedure:{pipe.name} already exists at {pipe.coordinate.git_oid}. "
+            "Repair: omit --expect-new or pass --expect-existing to revise the existing pipeline."
+        )
+    if expect_existing and not exists:
+        raise PipelineError(
+            f"pipeline {pipe.name!r}: expected an existing pipeline (--expect-existing), but "
+            f"Procedure:{pipe.name} does not exist at {pipe.coordinate.git_oid}. "
+            "Repair: omit --expect-existing or pass --expect-new to create the pipeline."
+        )
     resolved_code: ResolvedPipelineCode | None = None
 
     def _attach_code_member(code_obj: ResolvedPipelineCode) -> None:

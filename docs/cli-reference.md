@@ -2739,6 +2739,33 @@ or changed. Their backing proves currency, not that handwritten prose lists
 every result. Generate a complete list from an untruncated result and keep that
 separate from freeform prose; sync does not render Markdown or HTML.
 
+## pipeline
+
+~~~text
+cruxible pipeline plan TARGET [--write-types] [--types-out PATH] [--line-name NAME]
+  [--mandate propose|settle|none] [--expires SPAN] [--code PATH]
+  [--binding SLOT=PROVIDER#OP]... [--json]
+cruxible pipeline test TARGET [--isolated] [--inputs FILE] [--from-run RUN_ID]
+  [--evaluation-time ISO8601] [--json]
+cruxible pipeline stage TARGET [--expect-new | --expect-existing] [--because TEXT]
+  [--line-name NAME] [--mandate propose|settle|none] [--expires SPAN]
+  [--expires-at ISO8601] [--valid-from ISO8601] [--renew-mandate]
+  [--replace-mandate NAME] [--mandate-name NAME] [--code PATH]
+  [--binding SLOT=PROVIDER#OP]... [--dry-run] [--json]
+cruxible pipeline replay RUN_ID [--json]
+~~~
+
+`TARGET` uses `<module_or_path.py>:<attr>` syntax (for example `release_gate.py:gate`).
+`cruxible pipeline plan` inspects resolved bindings, grant previews, and generated row-type
+drift without mutating accepted state (and writes row types only with `--write-types`).
+`cruxible pipeline test` simulates locally (`--isolated` makes zero daemon or workspace reads;
+`--from-run` evaluates candidate code against historical run inputs without settling).
+`cruxible pipeline stage` submits a single governed proposal for creation or revision while
+keeping review, approval, activation, and Line enablement separate; `--expect-new` and
+`--expect-existing` are mutually exclusive and refuse mismatches with zero writes.
+`cruxible pipeline replay` re-executes the pinned original Provider code on the daemon against
+the recorded run's historical inputs, coordinate, and evaluation time without mutating state.
+
 ## procedure
 
 ~~~text

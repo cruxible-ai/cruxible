@@ -228,8 +228,6 @@ def _pipeline_hold_spec() -> _ExpectedTypedDictSpec:
         fields=(
             _ExpectedFieldSpec("target", "str", required=True),
             _ExpectedFieldSpec("reason", "str", required=True),
-            _ExpectedFieldSpec("code", "str", required=False),
-            _ExpectedFieldSpec("detail", "dict[str, Any]", required=False),
         ),
         doc="Hold entry returned under ``holds`` when a reducer declines one target row.",
     )
@@ -1038,7 +1036,6 @@ def check_pipeline_types_drift(
         pipe,
         pending_definitions=pending_definitions,
     )
-    expected_sym_names = set(expected_specs.keys())
 
     # Collect referenced generated type bindings across reducer source files.
     # Each entry: (original_symbol, module_name, resolved_path_or_None)
@@ -1063,12 +1060,9 @@ def check_pipeline_types_drift(
                     mod = stmt.module or ""
                     resolved = _resolve_import_module_path(_rfile, mod, stmt.level)
                     mod_leaf = mod.rsplit(".", 1)[-1] if mod else ""
-                    imported_names = [a.name for a in stmt.names if a.name != "*"]
                     is_gen_existing = resolved is not None and _is_generated_types_file(resolved)
                     is_gen_missing = resolved is None and (
-                        mod_leaf.endswith("_types")
-                        or mod_leaf == "schema_types"
-                        or any(n in expected_sym_names for n in imported_names)
+                        mod_leaf.endswith("_types") or mod_leaf == "schema_types"
                     )
                     if is_gen_existing or is_gen_missing:
                         for alias in stmt.names:

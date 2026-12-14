@@ -9,10 +9,10 @@ description: Author or adapt Cruxible pipelines, Procedures, Lines, Triggers, Ma
 
 Procedures and Lines keep accepted state aligned at zero LLM tokens, waking `cruxible next` only for review.
 
-## 1. Inspect automation cleanly
+## 1. Inspect automation
 
 - Read Lines, Procedures, Mandates from `.cruxible/floor/ontology/{lines,procedures,mandates}/<name>.yaml` instead of CLI JSON.
-- CLI `--json` is single-line. Heavy reads (`get --detail proof|full`, `inbox get`, `line run --full`, `capture read`) auto-export to `.cruxible/inspect/` (`rg`, `--inline`, or `capture read --metadata-only`).
+- CLI `--json` is single-line. Heavy reads (`get --detail proof|full`, `inbox get`, `line run --full`, `capture read`) auto-export to `.cruxible/inspect/` (`rg`, `--inline`, or `--metadata-only`).
 
 ## 2. Canonical pipeline (`cx.pipeline`, `pipe.test`, `tx.stage`)
 
@@ -65,13 +65,13 @@ with Cruxible.connect() as cx:
 
 ## 3. Positive routine coverage and structured holds
 
-- **Cruxible vs. Procedure:** Cruxible enforces contracts and authority; the Procedure decides routine coverage.
-- **Coverage != schema validity:** Valid shapes/open models allow unexpected keys, novel values, or empty required records; `cx.file_input(...)` misses unbound files.
+- **Cruxible vs. Procedure:** Cruxible enforces contracts/authority; the Procedure decides routine coverage.
+- **Coverage != schema validity:** Open models still allow unexpected keys, novel values, or empty batches; `cx.file_input(...)` misses unbound files.
 - **Observe the set, match positively:** If extra files matter, bind `cx.files_input("incoming", glob="incoming/**/*", max_files=...)` and check `view.coordinate["relative_path"]` before parsing. Allowlist keys, require non-empty records, match routine values positively.
-- **Structured hold, zero writes, retained evidence:** On uncertain coverage, `raise decline("coverage_uncertain", ..., repair=...)` (`refusals={...}`) -> `GateOutcome(status="review_required", cause="declared_domain_refusal", retryable=False, written_coordinate=None)` + retained Captures (`cx.run_source_captures(run_id)`). Example: [examples/routine-coverage.md](examples/routine-coverage.md).
+- **Structured hold, zero writes, retained evidence:** On uncertain coverage, `raise decline("coverage_uncertain", ..., repair=...)` (`refusals={...}`) -> `GateOutcome(status="review_required", cause="declared_domain_refusal", retryable=False, written_coordinate=None)` + retained Captures (`cx.run_source_captures(run_id)`). Examples: [routine-coverage.md](examples/routine-coverage.md), [routine-hold-transitions.md](examples/routine-hold-transitions.md).
 
 ## 4. Govern, enable, and dispatch
 
 - Never self-approve; commit `accept="never"`, trust `tx.receipt`, wait once on an independent `reviewer`, reconcile stale coordinates.
 - Enable Lines (`cruxible line enable NAME`) first. Admit captures via `cx.admit_source_capture(...)`, backfill via `cruxible line evaluate NAME --backfill`, drain via `cruxible line dispatch NAME` (`--resolve OCC_ID --because TEXT`).
-- **Zero-LLM hooks:** check `run["gate_outcome"]["status"]` (`settled`, `no_changes`, `proposed`, `review_required`) from `cruxible line run NAME --json` rather than snapshotting `cx.list(...)`.
+- **Zero-LLM hooks:** check `run["gate_outcome"]["status"]` (`settled`, `no_changes`, `proposed`, `review_required`) from `cruxible line run NAME --json` instead of `cx.list(...)`.

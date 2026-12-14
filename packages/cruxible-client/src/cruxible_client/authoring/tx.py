@@ -2956,6 +2956,9 @@ class Tx:
         offline: bool = False,
         extras: Sequence[str] = (),
         wheel_source: str | Path | None = None,
+        expect_new: bool = False,
+        expect_existing: bool = False,
+        _cli_target: str | None = None,
     ) -> Tx:
         """Stage a ``Pipeline`` for registration or single-tx succession inside this tx.
 
@@ -3020,6 +3023,9 @@ class Tx:
             wheel_source=wheel_source,
             pending_definitions=tuple(self._definitions),
             dry_run=self._dry_run,
+            expect_new=expect_new,
+            expect_existing=expect_existing,
+            _cli_target=_cli_target,
             _grant_preview_out=self._grant_previews,
             _resolved_pipe_out=resolved_pipes,
             _resolved_out=staged_resolved_out,

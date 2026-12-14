@@ -13337,4 +13337,231 @@ def resolve_coverage(
         click.echo(line)
 
 
+@playbill_group.group("pipeline")
+def pipeline_group() -> None:
+    """Plan, test, stage, and replay declarative Python Pipelines."""
+
+
+@pipeline_group.command("plan")
+@click.argument("target", metavar="TARGET")
+@click.option(
+    "--write-types",
+    is_flag=True,
+    default=False,
+    help="Explicitly regenerate optional TypedDict reducer row types for TARGET.",
+)
+@click.option(
+    "--types-out",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Custom output path when --write-types is set.",
+)
+@click.option("--line-name", default=None, help="Line name for grant preview.")
+@click.option(
+    "--mandate",
+    type=click.Choice(["propose", "settle", "none"]),
+    default=None,
+    help="Mandate mode for grant preview.",
+)
+@click.option("--expires", default=None, help="Mandate validity duration (e.g. P30D).")
+@click.option(
+    "--code",
+    type=click.Path(exists=True, path_type=Path),
+    default=None,
+    help="Override reducer code path (.py or .whl).",
+)
+@click.option(
+    "--binding",
+    "bindings",
+    multiple=True,
+    metavar="SLOT=PROVIDER#OP",
+    help="Explicit provider binding override.",
+)
+@click.option("--json", "output_json", is_flag=True, default=False, help="Output JSON.")
+@handle_errors
+def pipeline_plan_cmd(
+    target: str,
+    write_types: bool,
+    types_out: Path | None,
+    line_name: str | None,
+    mandate: str | None,
+    expires: str | None,
+    code: Path | None,
+    bindings: tuple[str, ...],
+    output_json: bool,
+) -> None:
+    """Diagnose resolved pipeline bindings, grant preview, and generated type drift."""
+    from cruxible_core.cli.pipeline_cli import run_pipeline_plan
+
+    run_pipeline_plan(
+        target=target,
+        write_types=write_types,
+        types_out=types_out,
+        line_name=line_name,
+        mandate=mandate,
+        expires=expires,
+        code=code,
+        bindings=bindings,
+        as_json=output_json,
+    )
+
+
+@pipeline_group.command("test")
+@click.argument("target", metavar="TARGET")
+@click.option(
+    "--isolated",
+    is_flag=True,
+    default=False,
+    help="Run purely locally with zero daemon or workspace reads.",
+)
+@click.option(
+    "--inputs",
+    "inputs_file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="JSON file mapping input names to local fixtures or overrides.",
+)
+@click.option(
+    "--from-run",
+    default=None,
+    metavar="RUN_ID",
+    help="Evaluate candidate TARGET against a historical run's pinned inputs.",
+)
+@click.option(
+    "--evaluation-time",
+    default=None,
+    metavar="ISO8601",
+    help="Evaluation timestamp for local simulation.",
+)
+@click.option("--json", "output_json", is_flag=True, default=False, help="Output JSON.")
+@handle_errors
+def pipeline_test_cmd(
+    target: str,
+    isolated: bool,
+    inputs_file: Path | None,
+    from_run: str | None,
+    evaluation_time: str | None,
+    output_json: bool,
+) -> None:
+    """Simulate a pipeline locally (daemon-backed, --isolated, or --from-run)."""
+    from cruxible_core.cli.pipeline_cli import run_pipeline_test
+
+    run_pipeline_test(
+        target=target,
+        isolated=isolated,
+        inputs_file=inputs_file,
+        from_run=from_run,
+        evaluation_time=evaluation_time,
+        as_json=output_json,
+    )
+
+
+@pipeline_group.command("stage")
+@click.argument("target", metavar="TARGET")
+@click.option(
+    "--expect-new",
+    is_flag=True,
+    default=False,
+    help="Refuse with zero writes if the pipeline already exists in accepted state.",
+)
+@click.option(
+    "--expect-existing",
+    is_flag=True,
+    default=False,
+    help="Refuse with zero writes if the pipeline does not yet exist in accepted state.",
+)
+@click.option("--because", default=None, help="Governance rationale for the staged proposal.")
+@click.option("--line-name", default=None, help="Line name to bind or carry.")
+@click.option(
+    "--mandate",
+    type=click.Choice(["propose", "settle", "none"]),
+    default=None,
+    help="Mandate mode for the staged Line.",
+)
+@click.option("--expires", default=None, help="Mandate validity duration (e.g. P30D).")
+@click.option("--expires-at", default=None, help="Mandate expiry timestamp (ISO-8601).")
+@click.option("--valid-from", default=None, help="Mandate valid-from timestamp (ISO-8601).")
+@click.option(
+    "--renew-mandate",
+    is_flag=True,
+    default=False,
+    help="Renew the existing Mandate on revision.",
+)
+@click.option(
+    "--replace-mandate",
+    default=None,
+    help="Retire named Mandate and mint a fresh replacement.",
+)
+@click.option("--mandate-name", default=None, help="Explicit Mandate name.")
+@click.option(
+    "--code",
+    type=click.Path(exists=True, path_type=Path),
+    default=None,
+    help="Override reducer code path (.py or .whl).",
+)
+@click.option(
+    "--binding",
+    "bindings",
+    multiple=True,
+    metavar="SLOT=PROVIDER#OP",
+    help="Explicit provider binding override.",
+)
+@click.option("--dry-run", is_flag=True, default=False, help="Preview without creating a proposal.")
+@click.option("--json", "output_json", is_flag=True, default=False, help="Output JSON.")
+@handle_errors
+def pipeline_stage_cmd(
+    target: str,
+    expect_new: bool,
+    expect_existing: bool,
+    because: str | None,
+    line_name: str | None,
+    mandate: str | None,
+    expires: str | None,
+    expires_at: str | None,
+    valid_from: str | None,
+    renew_mandate: bool,
+    replace_mandate: str | None,
+    mandate_name: str | None,
+    code: Path | None,
+    bindings: tuple[str, ...],
+    dry_run: bool,
+    output_json: bool,
+) -> None:
+    """Stage pipeline creation or revision as a governed proposal (approval stays separate)."""
+    from cruxible_core.cli.pipeline_cli import run_pipeline_stage
+
+    run_pipeline_stage(
+        target=target,
+        expect_new=expect_new,
+        expect_existing=expect_existing,
+        because=because,
+        line_name=line_name,
+        mandate=mandate,
+        expires=expires,
+        expires_at=expires_at,
+        valid_from=valid_from,
+        renew_mandate=renew_mandate,
+        replace_mandate=replace_mandate,
+        mandate_name=mandate_name,
+        code=code,
+        bindings=bindings,
+        dry_run=dry_run,
+        as_json=output_json,
+    )
+
+
+@pipeline_group.command("replay")
+@click.argument("run_id", metavar="RUN_ID")
+@click.option("--json", "output_json", is_flag=True, default=False, help="Output JSON.")
+@handle_errors
+def pipeline_replay_cmd(
+    run_id: str,
+    output_json: bool,
+) -> None:
+    """Re-execute a recorded run's pinned original Provider code (read-only)."""
+    from cruxible_core.cli.pipeline_cli import run_pipeline_replay
+
+    run_pipeline_replay(run_id=run_id, as_json=output_json)
+
+
 __all__ = ["playbill_group"]
