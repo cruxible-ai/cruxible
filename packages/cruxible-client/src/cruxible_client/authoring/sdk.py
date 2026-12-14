@@ -18,7 +18,13 @@ from pydantic import SecretStr, TypeAdapter
 
 import cruxible_client.compatibility as client_compatibility
 from cruxible_client import contracts as api
-from cruxible_client.authoring.approval import ReviewedProposal, approve_reviewed, review_proposal
+from cruxible_client.authoring.approval import (
+    ReviewedProposal,
+    ReviewedProposalPage,
+    approve_reviewed,
+    review_proposal,
+    review_proposal_page,
+)
 from cruxible_client.authoring.attestations import (
     ClaimAttestationSigner,
 )
@@ -1003,24 +1009,99 @@ class Proposal:
         self._playbill = cx
         self.proposal_id = proposal_id
 
-    def review(self) -> ResolvedReviewedProposal:
-        """Fetch an immutable full review; read it before approving.
+    @overload
+    def review(
+        self,
+        *,
+        limit: None = None,
+        cursor: None = None,
+        candidate_digest: str | None = None,
+        include_changes: Literal[True] = True,
+        include_blast_radius: None = None,
+    ) -> ResolvedReviewedProposal: ...
 
-        ``print(review)`` shows what ``cruxible proposal review`` prints: the value
-        changes with what each cites, and the definitions; ``review.details`` is
-        the full candidate review; ``review.resolved`` exposes resolved schema and
-        ClaimType definitions with per-value attribution, and ``review.policy_deltas``
-        highlights policy and authority changes before approval.
+    @overload
+    def review(
+        self,
+        *,
+        limit: int | None = None,
+        cursor: str | None = None,
+        candidate_digest: str | None = None,
+        include_changes: bool = True,
+        include_blast_radius: bool | None = None,
+    ) -> ReviewedProposalPage: ...
+
+    def review(
+        self,
+        *,
+        limit: int | None = None,
+        cursor: str | None = None,
+        candidate_digest: str | None = None,
+        include_changes: bool = True,
+        include_blast_radius: bool | None = None,
+    ) -> ResolvedReviewedProposal | ReviewedProposalPage:
+        """Fetch an immutable proposal review (full or bounded page-by-page).
+
+        With no pagination arguments, fetches the full immutable review with
+        ``review.details``, ``review.resolved``, and ``review.policy_deltas``.
+        With ``limit`` or ``cursor``, fetches one bounded :class:`ReviewedProposalPage`
+        whose ``next_cursor`` continues through large proposals in O(page) work::
+
+            page1 = proposal.review(limit=50)
+            if page1.next_cursor:
+                page2 = proposal.review(
+                    limit=50,
+                    cursor=page1.next_cursor,
+                    candidate_digest=page1.candidate_digest,
+                )
+
+        Passing ``candidate_digest`` locks the page to that exact candidate and refuses
+        mixed or moved candidates loudly.
         Next: ``proposal.approve(signer=cx.signer(), reviewed=review)``.
         """
+        paged = (
+            limit is not None
+            or cursor is not None
+            or not include_changes
+            or include_blast_radius is not None
+        )
+        if paged:
+            from cruxible_client.contracts.proposal_summary import REVIEW_CHANGES_PAGE
+
+            return review_proposal_page(
+                self._playbill,
+                self.proposal_id,
+                limit=REVIEW_CHANGES_PAGE if limit is None else limit,
+                cursor=cursor,
+                expected_candidate_digest=candidate_digest,
+                include_changes=include_changes,
+                include_blast_radius=(
+                    False if include_blast_radius is None else include_blast_radius
+                ),
+            )
         from cruxible_client.authoring.resolved_output import enrich_reviewed_proposal
 
-        return enrich_reviewed_proposal(review_proposal(self._playbill, self.proposal_id))
+        return enrich_reviewed_proposal(
+            review_proposal(
+                self._playbill,
+                self.proposal_id,
+                expected_candidate_digest=candidate_digest,
+            )
+        )
 
     def approve(
-        self, *, signer: ApprovalSigner, reviewed: ReviewedProposal, hold: bool = False
+        self,
+        *,
+        signer: ApprovalSigner,
+        reviewed: ReviewedProposal | ReviewedProposalPage | None = None,
+        candidate_digest: str | None = None,
+        hold: bool = False,
     ) -> api.ProposalApprovalResult:
         """Sign this exact review with caller-configured custody.
+
+        Accepts either ``reviewed`` (a full :class:`ReviewedProposal` or a bounded
+        :class:`ReviewedProposalPage`) or an explicit ``candidate_digest`` from a
+        reviewed page (or both, verifying they agree).
 
         The approval that completes the candidate activates it in the same call
         (``receipt.activation``) when the caller may activate; ``hold=True``
@@ -1037,7 +1118,12 @@ class Proposal:
         ``proposal.activate()`` for a held approval.
         """
         receipt = approve_reviewed(
-            self._playbill, self.proposal_id, signer=signer, reviewed=reviewed, hold=hold
+            self._playbill,
+            self.proposal_id,
+            signer=signer,
+            reviewed=reviewed,
+            candidate_digest=candidate_digest,
+            hold=hold,
         )
         if isinstance(receipt, api.ApprovalReceipt):
             self._playbill._observe_activation(receipt.activation)

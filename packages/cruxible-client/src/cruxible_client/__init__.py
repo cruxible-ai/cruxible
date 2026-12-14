@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from cruxible_client import advanced, contracts, errors
+    from cruxible_client.authoring.approval import ReviewedProposalPage
     from cruxible_client.authoring.cite import CitationSpec, cite
     from cruxible_client.authoring.resolved_output import (
         PolicyAuthorityDelta,
@@ -67,6 +68,7 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
         "ResolvedReviewedProposal",
     ),
     "ResolvedSubjectKind": ("cruxible_client.authoring.resolved_output", "ResolvedSubjectKind"),
+    "ReviewedProposalPage": ("cruxible_client.authoring.approval", "ReviewedProposalPage"),
     "RunSourceCapture": ("cruxible_client.authoring.sdk_types", "RunSourceCapture"),
     "SchemaDefinitionError": ("cruxible_client.authoring.schema", "SchemaDefinitionError"),
     "SnapshotEvidence": ("cruxible_client.contracts.write", "SnapshotEvidence"),
@@ -99,6 +101,7 @@ __all__ = [
     "ResolvedClaimType",
     "ResolvedReviewedProposal",
     "ResolvedSubjectKind",
+    "ReviewedProposalPage",
     "RunSourceCapture",
     "SchemaDefinitionError",
     "SnapshotEvidence",
