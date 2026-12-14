@@ -1276,6 +1276,7 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
     "cruxible.claim-type.migrate": RepairSpelling(
         cli="claim-type migrate",
         cli_args=("request_file",),
+        cli_flags={"dry_run": "--dry-run"},
         mcp="cruxible_claim_type_migrate",
         mcp_args={"request": "request"},
         required=("request_file", "request"),

@@ -800,8 +800,9 @@ def test_a_preview_and_a_commit_render_as_the_real_surface_spells_them(operation
     """(a) The real command, tool or method decides whether there is a preview."""
 
     spelling = REPAIR_SPELLINGS[operation]
-    required = {key: _value_for(spelling, key) for key in spelling.required}
     for surface in _SURFACES:
+        keys = _surface_keys(spelling, surface)
+        required = {key: _value_for(spelling, key) for key in spelling.required if key in keys}
         for dry_run in (True, False):
             arguments = {**required, "dry_run": dry_run}
             line = render_repair(
