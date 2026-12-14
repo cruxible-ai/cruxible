@@ -547,3 +547,532 @@ def test_single_valued_value_targeted_retire_preserves_full_slot_pin(
     assert outcome.status == "refused", outcome
     assert outcome.refusal is not None
     assert outcome.refusal.code == "cruxible.write.slot_changed"
+
+
+def test_unrelated_inverse_claim_keeps_o1_dispositions_and_enforces_stale_read_check(
+    tmp_path: Path,
+) -> None:
+    """An unrelated inverse Claim never forces whole-slot dispositions or skips at= checks."""
+    from cruxible_client.contracts.artifacts import ArtifactRef
+    from cruxible_client.contracts.authoring.models import (
+        ChangeSetAuthoringPayload,
+        ClaimAuthoringPayload,
+    )
+    from cruxible_client.contracts.claim_types import (
+        ClaimEvidenceFreshness,
+        ClaimFreshnessDuration,
+        ClaimInverse,
+        claim_type_path,
+        render_claim_type,
+    )
+    from cruxible_client.contracts.policies import (
+        CAPTURE_CONTRACT_REF_ROLE,
+        ClaimEvidenceAdmissionPolicy,
+        ClaimEvidenceAdmissionRule,
+    )
+    from cruxible_client.contracts.write import WriteRequest
+    from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
+    from cruxible_core.authoring.preflight import authoring_intent_id_for_proposal_ref
+    from cruxible_core.proposals.proposals import ProposalAdmissionRequest
+    from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from tests.core_support._write_support import (
+        KIND,
+        OWNER,
+        REPORTS,
+        caller,
+        report_evidence,
+        seed_write_surface,
+    )
+    from tests.support.claim_types import claim_type as build_claim_type
+
+    instance = seed_write_surface(tmp_path)[0]
+    base = instance.accepted_coordinate()
+    tree = instance.tree_at(base.git_oid)
+    tags_type = build_claim_type(
+        predicate=f"{KIND}.tags",
+        allowed_subject_kinds=(KIND,),
+        value_type={"type": "string"},
+        cardinality="many",
+        permitted_roles=("observation",),
+        evidence_admission_policy=ClaimEvidenceAdmissionPolicy(
+            rules=(
+                ClaimEvidenceAdmissionRule(
+                    rule_id="source",
+                    claim_roles=("observation",),
+                    capture_contracts=(
+                        ArtifactRef(role=CAPTURE_CONTRACT_REF_ROLE, target=REPORTS.identity),
+                    ),
+                    admission="direct",
+                    subject_binding="exact_claim_subject",
+                ),
+            )
+        ),
+        evidence_freshness=ClaimEvidenceFreshness(
+            stale_after=ClaimFreshnessDuration(microseconds=30 * 24 * 3_600_000_000)
+        ),
+        revision_evidence="replace",
+        inverse=ClaimInverse.model_validate(
+            {"key": {"kind": "object"}, "evidence_rules": ["source"]}
+        ),
+    )
+    tree[claim_type_path(tags_type.predicate)] = render_claim_type(tags_type)
+    proposed = instance.proposal_service().submit(
+        actor=OWNER,
+        request=ProposalAdmissionRequest(
+            target_ref="refs/proposals/owner/w3a-inv-o1",
+            proposed_base_oid=base.git_oid,
+        ),
+        candidate_tree=tree,
+        timestamp="2026-09-29T11:59:40.000000Z",
+    )
+    assert proposed.candidate is not None
+    assert (
+        service_activate_playbill_proposal(
+            instance, proposal_id=proposed.admission.proposal_id, activated_by="owner"
+        ).status
+        == "accepted"
+    )
+
+    def _seed_slot(subject_ref: str, count: int) -> None:
+        ev = report_evidence(tmp_path, f"seed-{subject_ref}")
+        changes: list[dict[str, Any]] = [
+            {
+                "op": "add",
+                "subject": subject_ref,
+                "field": "tags",
+                "value": f"sib-{i:04d}",
+                "evidence": ev,
+            }
+            for i in range(count)
+        ]
+        changes.append(
+            {
+                "op": "add",
+                "subject": subject_ref,
+                "field": "tags",
+                "value": {"none": "unrelated-absent-tag"},
+                "evidence": ev,
+            }
+        )
+        out = service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {"because": f"Seed {count} siblings + 1 unrelated inverse", "changes": changes}
+            ),
+            caller=caller(),
+        )
+        assert out.status == "accepted", (out, out.refusal)
+
+    _seed_slot(f"{KIND}/wi-1", 5)
+    _seed_slot(f"{KIND}/wi-2", 200)
+
+    def _add_and_count_dispositions(subject_ref: str, value: str) -> int:
+        ev = report_evidence(tmp_path, f"add-{subject_ref}-{value}")
+        out = service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {
+                    "because": f"Add {value} beside unrelated inverse",
+                    "accept": "never",
+                    "changes": [
+                        {
+                            "op": "add",
+                            "subject": subject_ref,
+                            "field": "tags",
+                            "value": value,
+                            "evidence": ev,
+                        }
+                    ],
+                }
+            ),
+            caller=caller(),
+        )
+        assert out.status == "awaiting_approval" and out.proposal is not None, (out, out.refusal)
+        admission = instance.proposal_evidence().read_admission(out.proposal.proposal_id)
+        intent_id = authoring_intent_id_for_proposal_ref(
+            admission.target_ref, actor_id=admission.actor_id
+        )
+        assert intent_id is not None
+        intent = AuthoringIntentCoordinator.for_instance(instance).store.get(
+            intent_id, actor_id=admission.actor_id
+        )
+        assert isinstance(intent.payload, ChangeSetAuthoringPayload)
+        claim_members = [m for m in intent.payload.members if isinstance(m, ClaimAuthoringPayload)]
+        assert len(claim_members) == 1
+        disp_count = len(claim_members[0].existing_claim_dispositions)
+        act = service_activate_playbill_proposal(
+            instance, proposal_id=out.proposal.proposal_id, activated_by="owner"
+        )
+        assert act.status == "accepted", act
+        return disp_count
+
+    small_disps = _add_and_count_dispositions(f"{KIND}/wi-1", "target-tag")
+    large_disps = _add_and_count_dispositions(f"{KIND}/wi-2", "target-tag")
+    assert small_disps == 0, (
+        f"expected 0 sibling dispositions for 5-sibling slot, got {small_disps}"
+    )
+    assert large_disps == 0, (
+        f"expected 0 sibling dispositions for 200-sibling slot, got {large_disps}"
+    )
+
+    # Now verify stale read coordinate check is NEVER bypassed when an unrelated inverse Claim
+    # sits in the slot: capture read_at while target-tag is live, retire target-tag, then try
+    # a stale add of target-tag at read_at -> MUST refuse cruxible.write.slot_changed!
+    read_at_oid = instance.accepted_coordinate().git_oid
+    retire_out = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Retire target-tag after read_at",
+                "changes": [
+                    {
+                        "op": "retire",
+                        "target": {
+                            "subject": f"{KIND}/wi-1",
+                            "field": "tags",
+                            "value": "target-tag",
+                        },
+                        "reason": "superseded",
+                    }
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert retire_out.status == "accepted", (retire_out, retire_out.refusal)
+
+    stale_add = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Stale add after target-tag retired",
+                "at": read_at_oid,
+                "changes": [
+                    {
+                        "op": "add",
+                        "subject": f"{KIND}/wi-1",
+                        "field": "tags",
+                        "value": "target-tag",
+                        "evidence": report_evidence(tmp_path, "stale-readd"),
+                    }
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert stale_add.status == "refused", stale_add
+    assert stale_add.refusal is not None
+    assert stale_add.refusal.code == "cruxible.write.slot_changed"
+
+
+def test_deferred_remove_member_recompile_refuses_target_mutation_and_allows_unrelated_sibling(
+    tmp_path: Path,
+) -> None:
+    """Deferred remove_member recompilation preserves targeted guards across head movement."""
+    from cruxible_client.contracts.errors import ProposalStale
+    from cruxible_client.contracts.write import WriteRequest
+    from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
+    from cruxible_core.proposals.proposals import AuthenticatedActor
+    from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.discovery.query_values import read_live_values
+    from cruxible_core.service.proposals.proposals import service_readmit_playbill_proposal
+    from tests.core_support._write_support import KIND, caller, report_evidence, seed_write_surface
+
+    instance = seed_write_surface(tmp_path)[0]
+    wi1 = f"{KIND}/wi-1"
+
+    def _w(
+        *changes: dict[str, Any], accept: str = "if_allowed", because: str = "Recompile guard test."
+    ) -> Any:
+        out = service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {"because": because, "accept": accept, "changes": list(changes)}
+            ),
+            caller=caller(),
+        )
+        return out
+
+    # Seed labels with three members (urgent, later, blocked).
+    seed = _w(
+        {"op": "add", "subject": wi1, "field": "labels", "value": "urgent"},
+        {"op": "add", "subject": wi1, "field": "labels", "value": "later"},
+        {"op": "add", "subject": wi1, "field": "labels", "value": "blocked"},
+    )
+    assert seed.status == "accepted", (seed, seed.refusal)
+
+    def _live_labels() -> set[str]:
+        vals = read_live_values(
+            instance,
+            instance.accepted_coordinate(),
+            subject_paths=(f"subjects/{wi1}.json",),
+            predicates=(f"{KIND}.labels",),
+        )
+        return {str(v.value) for v in vals}
+
+    # Case A: Deferred remove_member("blocked") succeeds when only an unrelated sibling changes.
+    deferred_ok = _w(
+        {
+            "op": "retire",
+            "target": {"subject": wi1, "field": "labels", "value": "blocked"},
+            "reason": "superseded",
+        },
+        accept="never",
+    )
+    assert deferred_ok.status == "awaiting_approval" and deferred_ok.proposal is not None
+    unrelated = _w(
+        {
+            "op": "retire",
+            "target": {"subject": wi1, "field": "labels", "value": "later"},
+            "reason": "superseded",
+        }
+    )
+    assert unrelated.status == "accepted", (unrelated, unrelated.refusal)
+    act_ok = service_activate_playbill_proposal(
+        instance, proposal_id=deferred_ok.proposal.proposal_id, activated_by="owner"
+    )
+    assert act_ok.status == "accepted", act_ok
+    assert _live_labels() == {"urgent"}
+
+    # Re-seed later + blocked for failure-mode checks.
+    reseed = _w(
+        {"op": "add", "subject": wi1, "field": "labels", "value": "later"},
+        {"op": "add", "subject": wi1, "field": "labels", "value": "blocked"},
+    )
+    assert reseed.status == "accepted"
+
+    # Case B: Concurrent retirement of the targeted member refuses recompilation/activation.
+    deferred_retired = _w(
+        {
+            "op": "retire",
+            "target": {"subject": wi1, "field": "labels", "value": "blocked"},
+            "reason": "superseded",
+        },
+        accept="never",
+    )
+    assert deferred_retired.status == "awaiting_approval" and deferred_retired.proposal is not None
+    assert (
+        _w(
+            {
+                "op": "retire",
+                "target": {"subject": wi1, "field": "labels", "value": "blocked"},
+                "reason": "was-rescinded",
+            },
+            because="Concurrent writer B retired blocked first.",
+        ).status
+        == "accepted"
+    )
+    with pytest.raises(ProposalStale) as exc_ret:
+        service_activate_playbill_proposal(
+            instance, proposal_id=deferred_retired.proposal.proposal_id, activated_by="owner"
+        )
+    assert exc_ret.value.reason == "changed_since_base"
+    with pytest.raises(ProposalStale) as exc_readmit:
+        service_readmit_playbill_proposal(
+            instance, proposal_id=deferred_retired.proposal.proposal_id, actor_id="owner"
+        )
+    assert exc_readmit.value.reason == "changed_since_base"
+
+    # Case C: Concurrent ClaimEvidenceAttachment on target refuses recompilation/activation.
+    deferred_att = _w(
+        {
+            "op": "retire",
+            "target": {"subject": wi1, "field": "labels", "value": "later"},
+            "reason": "superseded",
+        },
+        accept="never",
+    )
+    assert deferred_att.status == "awaiting_approval" and deferred_att.proposal is not None
+    # Attach additional evidence to the live "later" Claim (same value + new report capture).
+    attach_res = _w(
+        {
+            "op": "add",
+            "subject": wi1,
+            "field": "labels",
+            "value": "later",
+            "evidence": report_evidence(tmp_path, "extra-evidence-for-later"),
+        }
+    )
+    assert attach_res.status == "accepted", (attach_res, attach_res.refusal)
+    # Explicit recompilation (readmit) refuses immediately due to live evidence change.
+    with pytest.raises(ProposalStale) as exc_att_readmit:
+        service_readmit_playbill_proposal(
+            instance, proposal_id=deferred_att.proposal.proposal_id, actor_id="owner"
+        )
+    assert exc_att_readmit.value.reason == "changed_since_base"
+    # When a slot change also triggers activation recompilation, activation refuses too.
+    assert (
+        _w(
+            {"op": "add", "subject": wi1, "field": "labels", "value": "other-sibling"},
+            because="Move slot so activation enters recompilation.",
+        ).status
+        == "accepted"
+    )
+    with pytest.raises(ProposalStale) as exc_att:
+        service_activate_playbill_proposal(
+            instance, proposal_id=deferred_att.proposal.proposal_id, activated_by="owner"
+        )
+    assert exc_att.value.reason == "changed_since_base"
+
+    # Case D: Concurrent duplicate Claim with the same value refuses recompilation/activation.
+    deferred_dup = _w(
+        {
+            "op": "retire",
+            "target": {"subject": wi1, "field": "labels", "value": "urgent"},
+            "reason": "superseded",
+        },
+        accept="never",
+    )
+    assert deferred_dup.status == "awaiting_approval" and deferred_dup.proposal is not None
+    # Author a second live Claim with the identical value "urgent" in the same slot.
+    import base64
+
+    from cruxible_client.contracts.authoring.models import (
+        AuthoringClaimStatement,
+        AuthoringExistingClaimDisposition,
+        ChangeSetAuthoringPayload,
+        ClaimAuthoringPayload,
+        SelfSourceBody,
+    )
+    from cruxible_client.contracts.claims import LiteralClaimObject
+    from cruxible_client.contracts.semantic import SemanticAddress
+
+    existing_vals = read_live_values(
+        instance,
+        instance.accepted_coordinate(),
+        subject_paths=(f"subjects/{wi1}.json",),
+        predicates=(f"{KIND}.labels",),
+    )
+    disps = tuple(
+        AuthoringExistingClaimDisposition(
+            claim_id=v.identity.removeprefix("Claim:"),
+            disposition="not_tested",
+        )
+        for v in existing_vals
+    )
+    coord_auth = AuthoringIntentCoordinator.for_instance(instance)
+    actor = AuthenticatedActor(actor_id="owner")
+    dup_view = coord_auth.create(
+        actor=actor,
+        payload=ChangeSetAuthoringPayload(
+            rationale="Add competing duplicate Claim for same value",
+            members=(
+                ClaimAuthoringPayload(
+                    statement=AuthoringClaimStatement(
+                        subject=SemanticAddress.whole_artifact(f"subjects/{wi1}.json"),
+                        predicate=f"{KIND}.labels",
+                        object=LiteralClaimObject(value="urgent"),
+                        role="observation",
+                    ),
+                    rationale="Duplicate urgent label",
+                    source=SelfSourceBody(
+                        content_base64=base64.b64encode(b"duplicate urgent").decode("ascii")
+                    ),
+                    existing_claim_dispositions=disps,
+                ),
+            ),
+        ),
+        canonical_timestamp="2026-09-29T12:15:00.000000Z",
+    )
+    dup_sub = coord_auth.submit(dup_view.intent.intent_id, actor=actor)
+    assert dup_sub.status.proposal_id is not None
+    assert (
+        service_activate_playbill_proposal(
+            instance, proposal_id=dup_sub.status.proposal_id, activated_by="owner"
+        ).status
+        == "accepted"
+    )
+    with pytest.raises(ProposalStale) as exc_dup:
+        service_activate_playbill_proposal(
+            instance, proposal_id=deferred_dup.proposal.proposal_id, activated_by="owner"
+        )
+    assert exc_dup.value.reason == "changed_since_base"
+
+
+def test_deferred_add_member_recompile_refuses_same_value_and_allows_unrelated_sibling(
+    tmp_path: Path,
+) -> None:
+    """Deferred add_member recompilation allows unrelated siblings and refuses same-value races."""
+    from cruxible_client.contracts.errors import ProposalStale
+    from cruxible_client.contracts.write import WriteRequest
+    from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.discovery.query_values import read_live_values
+    from tests.core_support._write_support import KIND, caller, seed_write_surface
+
+    instance = seed_write_surface(tmp_path)[0]
+    wi1 = f"{KIND}/wi-1"
+
+    def _w(
+        *changes: dict[str, Any],
+        accept: str = "if_allowed",
+        because: str = "Deferred add test.",
+    ) -> Any:
+        return service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {"because": because, "accept": accept, "changes": list(changes)}
+            ),
+            caller=caller(),
+        )
+
+    assert _w({"op": "add", "subject": wi1, "field": "labels", "value": "urgent"}).status == (
+        "accepted"
+    )
+
+    # Case A: Deferred add("later") succeeds when unrelated sibling "blocked" is concurrently added.
+    deferred_ok = _w(
+        {"op": "add", "subject": wi1, "field": "labels", "value": "later"},
+        accept="never",
+    )
+    assert deferred_ok.status == "awaiting_approval" and deferred_ok.proposal is not None
+    assert _w({"op": "add", "subject": wi1, "field": "labels", "value": "blocked"}).status == (
+        "accepted"
+    )
+    act_ok = service_activate_playbill_proposal(
+        instance, proposal_id=deferred_ok.proposal.proposal_id, activated_by="owner"
+    )
+    assert act_ok.status == "accepted", act_ok
+    live = {
+        str(v.value)
+        for v in read_live_values(
+            instance,
+            instance.accepted_coordinate(),
+            subject_paths=(f"subjects/{wi1}.json",),
+            predicates=(f"{KIND}.labels",),
+        )
+    }
+    assert live == {"urgent", "later", "blocked"}
+
+    # Case B: Deferred add("later") after retiring "later" refuses when "later" is re-added first.
+    assert (
+        _w(
+            {
+                "op": "retire",
+                "target": {"subject": wi1, "field": "labels", "value": "later"},
+                "reason": "superseded",
+            }
+        ).status
+        == "accepted"
+    )
+    deferred_conflict = _w(
+        {"op": "add", "subject": wi1, "field": "labels", "value": "later"},
+        accept="never",
+    )
+    assert (
+        deferred_conflict.status == "awaiting_approval" and deferred_conflict.proposal is not None
+    )
+    assert (
+        _w(
+            {"op": "add", "subject": wi1, "field": "labels", "value": "later"},
+            because="Concurrent writer B added later first.",
+        ).status
+        == "accepted"
+    )
+    with pytest.raises(ProposalStale) as exc_same:
+        service_activate_playbill_proposal(
+            instance, proposal_id=deferred_conflict.proposal.proposal_id, activated_by="owner"
+        )
+    assert exc_same.value.reason == "changed_since_base"
