@@ -42,6 +42,7 @@ from typing import (
 from pydantic import TypeAdapter, ValidationError
 
 from cruxible_client.authoring.pipeline_staging import (
+    CallableSourceSnapshot,
     EmitSpec,
     LineGrantPreview,
     ResolvedPipelineCode,
@@ -50,8 +51,10 @@ from cruxible_client.authoring.pipeline_staging import (
     current_tx_pending_definitions,
     normalize_expires_shorthand,
     resolve_pipeline_code,
+    sha256_bytes,
     snapshot_callable_source,
     validate_model_vs_effective_schema_drift,
+    verify_callable_source_for_test,
 )
 from cruxible_client.authoring.procedures import Sequence as ProcedureSequence
 from cruxible_client.authoring.procedures import item
@@ -2590,7 +2593,10 @@ class Pipeline:
         if fn is not None:
             _validate_reducer_signature(fn, name=self.name, inputs=self.inputs)
         self._fn = fn
-        self._last_tested_source: tuple[Path, str] | None = None
+        self._bound_fn_source: CallableSourceSnapshot | None = (
+            snapshot_callable_source(fn) if fn is not None else None
+        )
+        self._last_tested_source: CallableSourceSnapshot | None = None
         self._raw_emit_outputs: Any = None
         self.refusals = _normalize_refusals(refusals)
         raw_doc = (getattr(fn, "__doc__", None) or "").strip() if fn else ""
@@ -2608,6 +2614,7 @@ class Pipeline:
         if decoding_limits is not None:
             self._decoding_limits.update({k: int(v) for k, v in decoding_limits.items()})
         self._cached_synth: _SynthesizedMembers | None = None
+        self._cached_synth_strict: bool = False
         self._last_synth: _SynthesizedMembers | None = None
 
         if cx is None:
@@ -2698,6 +2705,7 @@ class Pipeline:
                 hard_caps=self._hard_caps,
                 decoding_limits=self._decoding_limits,
             )
+            bound._bound_fn_source = self._bound_fn_source
             bound._last_tested_source = self._last_tested_source
             return bound
 
@@ -2746,6 +2754,7 @@ class Pipeline:
             hard_caps=self._hard_caps,
             decoding_limits=self._decoding_limits,
         )
+        bound._bound_fn_source = self._bound_fn_source
         bound._last_tested_source = self._last_tested_source
         return bound
 
@@ -2920,7 +2929,11 @@ class Pipeline:
         pending_definitions: Sequence[WriteDefinitionInput] = (),
         strict_drift: bool = False,
     ) -> _SynthesizedMembers:
-        if not pending_definitions and self._cached_synth is not None:
+        if (
+            not pending_definitions
+            and self._cached_synth is not None
+            and (not strict_drift or self._cached_synth_strict)
+        ):
             return self._cached_synth
 
         if self._cx is None or self._coordinate is None:
@@ -3312,10 +3325,11 @@ class Pipeline:
                     for fname in selected_names:
                         finfo = model_fields[fname]
                         ct = _effective_claim_type(reader, finfo.predicate)
-                        if ct is None:
+                        if ct is None or model_kind not in ct.allowed_subject_kinds:
                             raise PipelineError(
                                 f"pipeline {self.name!r}: state_input {inp.name!r} ClaimType "
-                                f"{finfo.predicate!r} is not accepted or staged at this coordinate "
+                                f"{finfo.predicate!r} is not accepted or staged for kind "
+                                f"{model_kind!r} at this coordinate "
                                 f"(stage tx.schema({model_cls.__name__}) in this transaction)"
                             )
                         state_row_fields[fname] = _query_row_field_spelling(ct)
@@ -3982,6 +3996,7 @@ class Pipeline:
         self._last_synth = synth
         if not pending_definitions:
             self._cached_synth = synth
+            self._cached_synth_strict = strict_drift
         return synth
 
     def test(
@@ -4068,6 +4083,10 @@ class Pipeline:
             )
         call_args = (
             dict(inputs) if has_var_kw else {k: v for k, v in inputs.items() if k in sig.parameters}
+        )
+        pre_test_snapshot = verify_callable_source_for_test(
+            reducer,
+            bound_snapshot=self._bound_fn_source if reducer is self._fn else None,
         )
         try:
             returned = reducer(**call_args)
@@ -4226,7 +4245,23 @@ class Pipeline:
             normalized[rs_name] = checked_rows
             total_rows += len(checked_rows)
 
-        self._last_tested_source = snapshot_callable_source(reducer)
+        if pre_test_snapshot is not None:
+            try:
+                post_digest = sha256_bytes(pre_test_snapshot.path.read_bytes())
+            except OSError as exc:
+                raise PipelineError(
+                    f"pipeline {self.name!r}: could not re-read reducer source "
+                    f"{pre_test_snapshot.path.name!r} after pipe.test(): {exc}"
+                ) from exc
+            if post_digest != pre_test_snapshot.sha256:
+                raise PipelineError(
+                    f"Reducer file {pre_test_snapshot.path.name!r} changed on disk while "
+                    "pipe.test() was running; reload the module, rebind fn=, and re-run "
+                    "pipe.test()."
+                )
+            self._last_tested_source = pre_test_snapshot
+        else:
+            self._last_tested_source = None
         if holds:
             normalized["holds"] = [hold.model_dump() for hold in holds]
             return normalized, GateOutcome(status="review_required", cause="attention_required")
@@ -4495,6 +4530,7 @@ class Pipeline:
                             receipt.coordinate.model_dump(mode="json")
                         )
                         self._cached_synth = None
+                        self._cached_synth_strict = False
 
         published = publish_provider_file(
             self._cx._client,
@@ -4528,6 +4564,7 @@ class Pipeline:
                 )
                 self._last_preview = None
                 self._cached_synth = None
+                self._cached_synth_strict = False
         return published
 
 
@@ -4623,7 +4660,7 @@ def _fetch_kind_and_types(
     sk_info: OrientSubjectKind | None = None
     sk_retired = False
     claim_types: dict[str, ClaimType] = {}
-    retired_preds: set[str] = set()
+    shadowed_preds: set[str] = set()
 
     for defn in pending_definitions:
         if isinstance(defn, SubjectKindInput) and defn.name == kind:
@@ -4639,20 +4676,18 @@ def _fetch_kind_and_types(
                 )
         elif isinstance(defn, ClaimTypeInput):
             ct = defn.claim_type
-            if ct.lifecycle.state != "live":
-                claim_types.pop(ct.predicate, None)
-                retired_preds.add(ct.predicate)
-            elif kind in ct.allowed_subject_kinds:
-                retired_preds.discard(ct.predicate)
+            shadowed_preds.add(ct.predicate)
+            if ct.lifecycle.state == "live" and kind in ct.allowed_subject_kinds:
                 claim_types[ct.predicate] = ct
+            else:
+                claim_types.pop(ct.predicate, None)
         elif isinstance(defn, ClaimTypeSuccessionInput):
             ct = defn.successor
-            if ct.lifecycle.state != "live":
-                claim_types.pop(ct.predicate, None)
-                retired_preds.add(ct.predicate)
-            elif kind in ct.allowed_subject_kinds:
-                retired_preds.discard(ct.predicate)
+            shadowed_preds.add(ct.predicate)
+            if ct.lifecycle.state == "live" and kind in ct.allowed_subject_kinds:
                 claim_types[ct.predicate] = ct
+            else:
+                claim_types.pop(ct.predicate, None)
 
     if sk_info is None and not sk_retired:
         cursor: str | None = None
@@ -4685,7 +4720,7 @@ def _fetch_kind_and_types(
             surface="sdk",
         )
         for ct_row in page.claim_types or ():
-            if ct_row.predicate in claim_types or ct_row.predicate in retired_preds:
+            if ct_row.predicate in claim_types or ct_row.predicate in shadowed_preds:
                 continue
             if ct_row.predicate.startswith(f"{kind}.") or (
                 sk_info is not None and ct_row.predicate in sk_info.keys
@@ -4897,7 +4932,7 @@ def build_subject_pipeline_target(
                 "Subject creation writes key ClaimTypes automatically from the record key"
             )
         ct = claim_types.get(pred)
-        if ct is None and "." in target_field:
+        if ct is None and "." in target_field and pred not in pending_predicates:
             try:
                 got = cx._client.get(
                     cx._instance_id,
@@ -4911,7 +4946,7 @@ def build_subject_pipeline_target(
                 proof = got.proof
                 if isinstance(proof, Mapping) and isinstance(proof.get("envelope"), Mapping):
                     loaded = ClaimType.model_validate(proof["envelope"])
-                    if kind in loaded.allowed_subject_kinds:
+                    if loaded.lifecycle.state == "live" and kind in loaded.allowed_subject_kinds:
                         ct = loaded
             except Exception:
                 ct = None

@@ -21,6 +21,9 @@ import hashlib
 import inspect
 import json
 import re
+import struct
+import sys
+import types
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar, Token
@@ -626,11 +629,258 @@ def validate_client_cas_python_source(
     return chosen_fn
 
 
-def snapshot_callable_source(fn: Callable[..., Any]) -> tuple[Path, str] | None:
-    """Record ``(resolved_path, sha256)`` for a clean top-level file-backed callable, or None."""
+@dataclass(frozen=True)
+class CallableSourceSnapshot:
+    """Binding between a loaded top-level Python callable and its verified on-disk source."""
+
+    path: Path
+    sha256: str
+    fn_name: str
+    code_fingerprint: str
+    matches_disk: bool = True
+    mismatch_reason: str | None = None
+
+
+def _const_fingerprint(value: Any) -> Any:
+    """Build a JSON-serializable, type-preserving fingerprint for a Python code constant."""
+    if isinstance(value, types.CodeType):
+        return ("code", _code_fingerprint(value))
+    if isinstance(value, tuple):
+        return ("tuple", [_const_fingerprint(item) for item in value])
+    if isinstance(value, frozenset):
+        return (
+            "frozenset",
+            sorted(
+                json.dumps(_const_fingerprint(item), sort_keys=True, separators=(",", ":"))
+                for item in value
+            ),
+        )
+    if isinstance(value, (bytes, bytearray)):
+        return ("bytes", bytes(value).hex())
+    if isinstance(value, float):
+        return ("float", struct.pack("!d", value).hex())
+    if isinstance(value, complex):
+        return (
+            "complex",
+            struct.pack("!d", value.real).hex(),
+            struct.pack("!d", value.imag).hex(),
+        )
+    if isinstance(value, bool):
+        return ("bool", value)
+    if value is None or isinstance(value, (int, str)):
+        return (type(value).__qualname__, value)
+    return (type(value).__qualname__, repr(value))
+
+
+def _code_fingerprint(code: types.CodeType) -> str:
+    """Deterministic digest of a compiled Python ``CodeType`` (including nested code objects)."""
+    payload = {
+        "name": code.co_name,
+        "qualname": getattr(code, "co_qualname", code.co_name),
+        "firstlineno": code.co_firstlineno,
+        "argcount": code.co_argcount,
+        "posonlyargcount": code.co_posonlyargcount,
+        "kwonlyargcount": code.co_kwonlyargcount,
+        "nlocals": code.co_nlocals,
+        "flags": code.co_flags,
+        "code": code.co_code.hex(),
+        "linetable": code.co_linetable.hex(),
+        "names": list(code.co_names),
+        "varnames": list(code.co_varnames),
+        "freevars": list(code.co_freevars),
+        "cellvars": list(code.co_cellvars),
+        "consts": [_const_fingerprint(c) for c in code.co_consts],
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return sha256_bytes(encoded)
+
+
+def _is_pytest_rewritten(code: types.CodeType) -> bool:
+    if "@pytest_ar" in code.co_names or "@py_builtins" in code.co_names:
+        return True
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType) and _is_pytest_rewritten(const):
+            return True
+    return False
+
+
+def _same_typed_value(a: Any, b: Any) -> bool:
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, float):
+        return struct.pack("!d", a) == struct.pack("!d", b)
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_same_typed_value(x, y) for x, y in zip(a, b, strict=True))
+    if isinstance(a, dict):
+        return len(a) == len(b) and all(k in b and _same_typed_value(v, b[k]) for k, v in a.items())
+    return bool(a == b)
+
+
+def _collect_all_code_names(code: types.CodeType) -> set[str]:
+    names = set(code.co_names)
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            names.update(_collect_all_code_names(const))
+    return names
+
+
+def _verify_callable_matches_disk_bytes(
+    fn: Callable[..., Any],
+    resolved_path: Path,
+    raw_bytes: bytes,
+) -> tuple[bool, str | None]:
+    """Statically verify that loaded ``fn`` matches ``raw_bytes`` on disk (zero execution)."""
+    try:
+        source_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return False, "source file is not valid UTF-8"
+
+    fn_code = fn.__code__
+    try:
+        compiled = compile(
+            source_text,
+            fn_code.co_filename,
+            "exec",
+            dont_inherit=True,
+            optimize=sys.flags.optimize,
+        )
+    except SyntaxError as exc:
+        return False, f"source file has a syntax error on disk: {exc.msg}"
+
+    disk_top_codes: dict[str, types.CodeType] = {}
+    for const in compiled.co_consts:
+        if isinstance(const, types.CodeType):
+            disk_top_codes[const.co_name] = const
+
+    disk_fn_code = disk_top_codes.get(fn_code.co_name)
+    if disk_fn_code is None:
+        return False, f"top-level function {fn_code.co_name!r} no longer exists on disk"
+
+    if not _is_pytest_rewritten(fn_code):
+        if _code_fingerprint(fn_code) != _code_fingerprint(disk_fn_code):
+            return (
+                False,
+                f"loaded function {fn.__name__!r} in memory differs from current source on disk",
+            )
+
+    try:
+        tree = ast.parse(source_text, filename=resolved_path.name)
+    except SyntaxError as exc:
+        return False, f"source file has a syntax error on disk: {exc.msg}"
+
+    top_defs: dict[str, ast.FunctionDef] = {}
+    literal_assigns: dict[str, tuple[bool, Any]] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.FunctionDef):
+            top_defs[stmt.name] = stmt
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    if target.id in literal_assigns:
+                        literal_assigns[target.id] = (False, None)
+                    else:
+                        try:
+                            literal_assigns[target.id] = (True, ast.literal_eval(stmt.value))
+                        except Exception:
+                            literal_assigns[target.id] = (False, None)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            if stmt.target.id in literal_assigns or stmt.value is None:
+                literal_assigns[stmt.target.id] = (False, None)
+            else:
+                try:
+                    literal_assigns[stmt.target.id] = (True, ast.literal_eval(stmt.value))
+                except Exception:
+                    literal_assigns[stmt.target.id] = (False, None)
+
+    fn_node = top_defs.get(fn_code.co_name)
+    if fn_node is None:
+        return False, f"top-level def {fn_code.co_name!r} no longer exists on disk"
+
+    # Check positional and keyword-only literal default values against runtime defaults.
+    runtime_defaults = fn.__defaults__ or ()
+    if len(fn_node.args.defaults) != len(runtime_defaults):
+        return False, f"default parameter list of {fn.__name__!r} changed on disk"
+    for default_node, runtime_val in zip(fn_node.args.defaults, runtime_defaults, strict=True):
+        try:
+            disk_val = ast.literal_eval(default_node)
+        except Exception:
+            continue
+        if not _same_typed_value(disk_val, runtime_val):
+            return False, f"default argument value of {fn.__name__!r} changed on disk"
+
+    runtime_kwdefaults = fn.__kwdefaults__ or {}
+    disk_kw_default_names = {
+        arg.arg
+        for arg, dflt in zip(fn_node.args.kwonlyargs, fn_node.args.kw_defaults, strict=True)
+        if dflt is not None
+    }
+    if disk_kw_default_names != set(runtime_kwdefaults):
+        return False, f"keyword-only default parameters of {fn.__name__!r} changed on disk"
+    for arg, dflt in zip(fn_node.args.kwonlyargs, fn_node.args.kw_defaults, strict=True):
+        if dflt is None:
+            continue
+        try:
+            disk_val = ast.literal_eval(dflt)
+        except Exception:
+            continue
+        if not _same_typed_value(disk_val, runtime_kwdefaults[arg.arg]):
+            return False, f"keyword-only default {arg.arg!r} of {fn.__name__!r} changed on disk"
+
+    fn_globals = fn.__globals__
+    referenced_names = _collect_all_code_names(fn_code)
+
+    # Check same-file top-level helper functions present in fn.__globals__.
+    for helper_name, helper_obj in fn_globals.items():
+        if helper_name == fn_code.co_name or not inspect.isfunction(helper_obj):
+            continue
+        if helper_obj.__qualname__ != helper_obj.__name__:
+            continue
+        try:
+            helper_file = inspect.getsourcefile(helper_obj)
+        except (TypeError, OSError):
+            continue
+        if not helper_file:
+            continue
+        try:
+            if Path(helper_file).resolve() != resolved_path:
+                continue
+        except OSError:
+            continue
+        disk_helper_code = disk_top_codes.get(helper_obj.__code__.co_name)
+        if disk_helper_code is None:
+            if helper_name in referenced_names:
+                return (
+                    False,
+                    f"referenced helper function {helper_name!r} was removed from disk",
+                )
+            continue
+        if not _is_pytest_rewritten(helper_obj.__code__):
+            if _code_fingerprint(helper_obj.__code__) != _code_fingerprint(disk_helper_code):
+                return (
+                    False,
+                    f"helper function {helper_name!r} in memory differs from source on disk",
+                )
+            referenced_names.update(_collect_all_code_names(helper_obj.__code__))
+
+    # Check referenced top-level literal constants on non-pytest modules.
+    if "@py_builtins" not in fn_globals:
+        for const_name, (is_lit, disk_lit) in literal_assigns.items():
+            if not is_lit or const_name not in referenced_names or const_name not in fn_globals:
+                continue
+            if not _same_typed_value(fn_globals[const_name], disk_lit):
+                return (
+                    False,
+                    f"module constant {const_name!r} in memory differs from current source on disk",
+                )
+
+    return True, None
+
+
+def _top_level_callable_file(fn: Callable[..., Any]) -> Path | None:
+    """Return resolved source ``Path`` for a clean top-level file-backed function, else ``None``."""
     if not inspect.isfunction(fn):
         return None
-    if fn.__name__ == "<lambda>" or fn.__closure__ or "<locals>" in (fn.__qualname__ or ""):
+    if fn.__name__ == "<lambda>" or fn.__closure__ or fn.__qualname__ != fn.__name__:
         return None
     try:
         src_file = inspect.getsourcefile(fn)
@@ -642,10 +892,70 @@ def snapshot_callable_source(fn: Callable[..., Any]) -> tuple[Path, str] | None:
     if not path.is_file():
         return None
     try:
-        resolved = path.resolve()
-        return resolved, sha256_bytes(resolved.read_bytes())
+        return path.resolve()
     except OSError:
         return None
+
+
+def snapshot_callable_source(fn: Callable[..., Any]) -> CallableSourceSnapshot | None:
+    """Bind a clean top-level file-backed callable to its verified on-disk source snapshot."""
+    resolved = _top_level_callable_file(fn)
+    if resolved is None:
+        return None
+    try:
+        raw = resolved.read_bytes()
+    except OSError:
+        return None
+    matches, reason = _verify_callable_matches_disk_bytes(fn, resolved, raw)
+    return CallableSourceSnapshot(
+        path=resolved,
+        sha256=sha256_bytes(raw) if matches else "",
+        fn_name=fn.__name__,
+        code_fingerprint=_code_fingerprint(fn.__code__),
+        matches_disk=matches,
+        mismatch_reason=reason,
+    )
+
+
+def verify_callable_source_for_test(
+    fn: Callable[..., Any],
+    *,
+    bound_snapshot: CallableSourceSnapshot | None = None,
+) -> CallableSourceSnapshot | None:
+    """Verify a top-level file-backed callable matches disk before ``pipe.test()`` certifies it."""
+    from cruxible_client.authoring.pipeline import PipelineError
+
+    resolved = _top_level_callable_file(fn)
+    if resolved is None:
+        return None
+    try:
+        raw = resolved.read_bytes()
+    except OSError as exc:
+        raise PipelineError(
+            f"Could not read reducer source file {resolved.name!r} for pipe.test(): {exc}"
+        ) from exc
+    digest = sha256_bytes(raw)
+    matches, reason = _verify_callable_matches_disk_bytes(fn, resolved, raw)
+    if not matches:
+        raise PipelineError(
+            f"Reducer {fn.__name__!r} in {resolved.name!r} no longer matches the file on disk "
+            f"({reason}); reload the module, rebind fn=, and re-run pipe.test() so the tested "
+            "callable matches the staged source."
+        )
+    if bound_snapshot is not None and bound_snapshot.path == resolved:
+        if not bound_snapshot.matches_disk or bound_snapshot.sha256 != digest:
+            raise PipelineError(
+                f"Reducer file {resolved.name!r} was modified on disk after fn= was bound "
+                "(bound bytes differ from current file bytes); reload the module, rebind fn=, "
+                "and re-run pipe.test()."
+            )
+    return CallableSourceSnapshot(
+        path=resolved,
+        sha256=digest,
+        fn_name=fn.__name__,
+        code_fingerprint=_code_fingerprint(fn.__code__),
+        matches_disk=True,
+    )
 
 
 def default_pipeline_provider_name(pipeline_name: str) -> str:
@@ -742,7 +1052,8 @@ def resolve_pipeline_code(
     """Resolve and statically validate ``code=`` (or safely infer single ``.py`` from ``fn=``)."""
     from cruxible_client.authoring.pipeline import PipelineError
 
-    tested_snapshot: tuple[Path, str] | None = getattr(pipe, "_last_tested_source", None)
+    bound_snapshot: CallableSourceSnapshot | None = getattr(pipe, "_bound_fn_source", None)
+    tested_snapshot: CallableSourceSnapshot | None = getattr(pipe, "_last_tested_source", None)
 
     if code is not None:
         code_path = Path(code)
@@ -753,13 +1064,33 @@ def resolve_pipeline_code(
         if suffix == ".py":
             raw = resolved_path.read_bytes()
             digest = sha256_bytes(raw)
-            if tested_snapshot is not None and tested_snapshot[0] == resolved_path:
-                if tested_snapshot[1] != digest:
+            if tested_snapshot is not None and tested_snapshot.path == resolved_path:
+                if not tested_snapshot.matches_disk or tested_snapshot.sha256 != digest:
                     raise PipelineError(
                         f"Reducer file {resolved_path.name!r} was modified on disk after "
                         "pipe.test() ran (tested digest differs from current file bytes); "
-                        "re-run pipe.test() before staging so tested bytes match staged bytes."
+                        "reload the module, rebind fn=, and re-run pipe.test() before staging "
+                        "so tested bytes match staged bytes."
                     )
+            if bound_snapshot is not None and bound_snapshot.path == resolved_path:
+                if not bound_snapshot.matches_disk or bound_snapshot.sha256 != digest:
+                    raise PipelineError(
+                        f"Reducer file {resolved_path.name!r} was modified on disk after fn= "
+                        "was bound; reload the module, rebind fn=, and re-run pipe.test() "
+                        "before staging."
+                    )
+                if pipe._fn is not None and inspect.isfunction(pipe._fn):  # noqa: SLF001
+                    matches, reason = _verify_callable_matches_disk_bytes(
+                        pipe._fn,  # noqa: SLF001
+                        resolved_path,
+                        raw,
+                    )
+                    if not matches:
+                        raise PipelineError(
+                            f"Reducer {pipe._fn.__name__!r} in {resolved_path.name!r} no longer "  # noqa: SLF001
+                            f"matches the file on disk ({reason}); reload the module, rebind fn=, "
+                            "and re-run pipe.test() before staging."
+                        )
             default_fn = fn_name
             if default_fn is None and pipe._fn is not None and inspect.isfunction(pipe._fn):  # noqa: SLF001
                 if pipe._fn.__name__ != "<lambda>":  # noqa: SLF001
@@ -897,6 +1228,11 @@ def resolve_pipeline_code(
             f"Cannot infer code= for pipeline {pipe.name!r} from nested local function "
             f"{fn.__qualname__!r}; move it to module top level or pass explicit code=Path(...)."
         )
+    if fn.__qualname__ != fn.__name__:
+        raise PipelineError(
+            f"Cannot infer code= for pipeline {pipe.name!r} from non-top-level callable "
+            f"{fn.__qualname__!r}; move it to module top level or pass explicit code=Path(...)."
+        )
     try:
         src_file = inspect.getsourcefile(fn)
     except (TypeError, OSError) as exc:
@@ -913,13 +1249,37 @@ def resolve_pipeline_code(
     resolved_path = Path(src_file).resolve()
     raw = resolved_path.read_bytes()
     digest = sha256_bytes(raw)
+    fn_fp = _code_fingerprint(fn.__code__)
     if tested_snapshot is not None:
-        if tested_snapshot[0] != resolved_path or tested_snapshot[1] != digest:
+        if (
+            not tested_snapshot.matches_disk
+            or tested_snapshot.path != resolved_path
+            or tested_snapshot.sha256 != digest
+            or tested_snapshot.code_fingerprint != fn_fp
+        ):
             raise PipelineError(
                 f"Reducer file {resolved_path.name!r} was modified on disk after pipe.test() ran "
-                "(tested bytes differ from current file bytes); re-run pipe.test() before "
-                "staging so tested bytes match staged bytes."
+                "(tested bytes differ from current file bytes); reload the module, rebind fn=, "
+                "and re-run pipe.test() before staging so tested bytes match staged bytes."
             )
+    if bound_snapshot is not None:
+        if (
+            not bound_snapshot.matches_disk
+            or bound_snapshot.path != resolved_path
+            or bound_snapshot.sha256 != digest
+        ):
+            raise PipelineError(
+                f"Reducer file {resolved_path.name!r} was modified on disk after fn= was bound "
+                "(bound bytes differ from current file bytes); reload the module, rebind fn=, "
+                "and re-run pipe.test() before staging."
+            )
+    matches, reason = _verify_callable_matches_disk_bytes(fn, resolved_path, raw)
+    if not matches:
+        raise PipelineError(
+            f"Reducer {fn.__name__!r} in {resolved_path.name!r} no longer matches the file on "
+            f"disk ({reason}); reload the module, rebind fn=, and re-run pipe.test() before "
+            "staging."
+        )
     resolved_fn = validate_client_cas_python_source(
         raw,
         filename=resolved_path.name,
@@ -1458,6 +1818,7 @@ __all__ = [
     "ALLOWED_CAS_PYTHON_ROOT_MODULES",
     "CAS_PYTHON_MAX_BYTES",
     "CAS_WHEEL_MAX_BYTES",
+    "CallableSourceSnapshot",
     "Emit",
     "EmitSpec",
     "LineGrantDelta",
@@ -1479,4 +1840,5 @@ __all__ = [
     "snapshot_callable_source",
     "validate_client_cas_python_source",
     "validate_model_vs_effective_schema_drift",
+    "verify_callable_source_for_test",
 ]

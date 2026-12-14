@@ -34,6 +34,8 @@ from cruxible_client.advanced import (
     CaptureContractInputRecord,
     PipelineError,
 )
+from cruxible_client.contracts.authoring.inputs import ClaimTypeSuccessionInput
+from cruxible_client.contracts.claim_types import ClaimType
 from cruxible_client.contracts.operational_reads import GetLineCard
 from cruxible_client.transport.http import CruxibleClient
 from cruxible_core.runtime import host_api
@@ -516,14 +518,14 @@ def test_safe_code_inference_refusals_and_enable_separation(
             "    return []\n",
             encoding="utf-8",
         )
-        with pytest.raises(PipelineError, match="disallowed runtime import"):
+        with pytest.raises(PipelineError, match="relative import"):
             _stage(clean_fn, name="refuse.relative", code=rel_file)
 
         # 6. Mutual exclusion: code= and provider= cannot both be passed
         with pytest.raises(PipelineError, match="not both"):
             _stage(clean_fn, name="refuse.both", code=clean_file, provider="some.provider")
 
-        # 7. Post-pipe.test() on-disk edit refused until re-tested!
+        # 7. Post-pipe.test() on-disk edit refused until module is reloaded, rebound, and re-tested!
         editable_file = tmp_path / "editable_reducer.py"
         editable_file.write_text(
             "import json\n\n"
@@ -538,8 +540,11 @@ def test_safe_code_inference_refusals_and_enable_separation(
             output=Emit(TicketV2, fields=("status",), role="observation"),
             fn=editable_fn,
         )
-        pipe_edit.test(feed=b"{}")
-        # Modify the file on disk AFTER pipe.test() ran.
+        rows_v1, outcome_v1 = pipe_edit.test(feed=b"{}")
+        assert outcome_v1.status == "settled"
+        assert rows_v1 is not None
+        assert next(iter(rows_v1.values()))[0]["status"] == "open"
+        # Modify the file on disk AFTER pipe.test() ran (without reloading editable_fn).
         editable_file.write_text(
             "import json\n\n"
             "def classify(feed: bytes) -> list[dict]:\n"
@@ -550,22 +555,167 @@ def test_safe_code_inference_refusals_and_enable_separation(
             with cx.tx(because="Stale tested bytes must refuse", dry_run=True) as tx:
                 tx.stage(pipe_edit, line_name="demo.editcheck", expires="7d")
 
-        # Re-running pipe.test() snapshots the updated bytes and allows staging cleanly.
-        pipe_edit.test(feed=b"{}")
-        with cx.tx(because="Re-tested bytes succeed", dry_run=True) as tx_ok:
-            tx_ok.stage(pipe_edit, line_name="demo.editcheck", expires="7d")
+        # Re-running pipe.test() with the OLD in-memory callable MUST refuse (cannot certify
+        # edited disk bytes returning "closed" by executing the stale callable returning "open"!).
+        with pytest.raises(PipelineError, match="no longer matches the file on disk"):
+            pipe_edit.test(feed=b"{}")
+        # Staging the stale Pipeline MUST still refuse.
+        with pytest.raises(PipelineError, match="modified on disk"):
+            with cx.tx(because="Unreloaded callable still refused", dry_run=True) as tx_stale:
+                tx_stale.stage(pipe_edit, line_name="demo.editcheck", expires="7d")
+
+        # Even constructing a brand-new Pipeline around the stale pre-edit callable MUST refuse
+        # both pipe.test() and staging (detects post-import edits prior to binding!).
+        pipe_stale_bound = Pipeline(
+            "demo.editcheck",
+            inputs={"feed": Read.file("feed.json")},
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+            fn=editable_fn,
+        )
+        with pytest.raises(PipelineError, match="no longer matches the file on disk"):
+            pipe_stale_bound.test(feed=b"{}")
+        with pytest.raises(PipelineError, match="modified on disk|no longer matches"):
+            with cx.tx(because="Pre-bind stale callable refused", dry_run=True) as tx_pre:
+                tx_pre.stage(pipe_stale_bound, line_name="demo.editcheck", expires="7d")
+
+        # Reloading the edited module, rebinding fn=, and re-running pipe.test() exercises the
+        # updated code ("closed") and certifies it cleanly!
+        reloaded_fn = _load_fn_from_file(editable_file, "classify", "_w3c_editable_reducer_v2")
+        pipe_edit_v2 = Pipeline(
+            "demo.editcheck",
+            inputs={"feed": Read.file("feed.json")},
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+            fn=reloaded_fn,
+        )
+        rows_v2, outcome_v2 = pipe_edit_v2.test(feed=b"{}")
+        assert outcome_v2.status == "settled"
+        assert rows_v2 is not None
+        assert next(iter(rows_v2.values()))[0]["status"] == "closed"
+        with cx.tx(because="Reloaded and re-tested bytes succeed", dry_run=True) as tx_ok:
+            tx_ok.stage(pipe_edit_v2, line_name="demo.editcheck", expires="7d")
         assert tx_ok.receipt is not None
         assert tx_ok.receipt.status == "would_accept"
 
         # 8. Operational separation: enable=True does NOT enable under accept="never"
         with cx.tx(because="Propose without activating", accept="never") as tx_prop:
-            tx_prop.stage(pipe_edit, line_name="demo.editcheck", expires="7d", enable=True)
+            tx_prop.stage(pipe_edit_v2, line_name="demo.editcheck", expires="7d", enable=True)
         assert tx_prop.receipt is not None
         assert tx_prop.receipt.status == "proposed"
         assert tx_prop.receipt.proposal_id is not None
         # Proposal is pending; Line does NOT exist in accepted state yet.
         with pytest.raises(Exception):
             cx.get("Line:demo.editcheck")
+    finally:
+        gen.close()
+
+
+def test_nonstrict_synthesis_cache_does_not_bypass_strict_drift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #8: cached non-strict synthesis never satisfies a strict_drift check."""
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer = next(gen)
+    try:
+        cx = _make_sdk(test_client, instance_id, tmp_path / "ws")
+        with cx.tx(because="Seed TicketV1 (enum open|closed|legacy)") as seed:
+            seed.schema(TicketV1)
+
+        reducer_file = tmp_path / "cached_drift_reducer.py"
+        reducer_file.write_text(
+            "def classify(existing: list[dict]) -> list[dict]:\n"
+            '    return [{"id": "t1", "status": "open"}]\n',
+            encoding="utf-8",
+        )
+        reducer_fn = _load_fn_from_file(reducer_file, "classify", "_w3c_cached_drift_reducer")
+
+        # TicketV2 narrows status to {open, closed} — drifted against accepted TicketV1.
+        pipe = cx.pipeline(
+            "demo.cached_drift",
+            inputs={"existing": Read(TicketV2, fields=("status",))},
+            outputs=TicketV1.emit(cx, fields=("status",), role="observation"),
+            fn=reducer_fn,
+        )
+        # Non-strict plan() populates _cached_synth with strict_drift=False.
+        plan = pipe.plan()
+        assert plan.procedure_name == "demo.cached_drift"
+        assert pipe._cached_synth is not None  # noqa: SLF001
+        assert pipe._cached_synth_strict is False  # noqa: SLF001
+
+        # Subsequent strict staging / strict synthesis MUST NOT reuse the non-strict cache
+        # and MUST refuse the drifted StatePipelineInput model!
+        with pytest.raises(PipelineError, match="schema drift"):
+            with cx.tx(because="Strict staging must catch drift", dry_run=True) as tx:
+                tx.stage(pipe, line_name="demo.cached_drift", expires="7d")
+    finally:
+        gen.close()
+
+
+def test_staged_claim_type_successor_excluding_target_kind_shadows_accepted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #8: a staged ClaimType successor dropping the target kind shadows accepted state."""
+
+    class OtherRecord(Subject):
+        kind: ClassVar[str] = "demo.other"
+        note: Annotated[str, Field(role="observation", evidence="self")]
+
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer = next(gen)
+    try:
+        cx = _make_sdk(test_client, instance_id, tmp_path / "ws")
+        with cx.tx(because="Seed TicketV2 and OtherRecord") as seed:
+            seed.schema(TicketV2, OtherRecord)
+
+        # Fetch the accepted demo.ticket.status ClaimType envelope so we can stage a live
+        # successor narrowing allowed_subject_kinds to ("demo.other",) (excluding demo.ticket).
+        got = cx.get("ClaimType:demo.ticket.status", detail="proof").value
+        assert isinstance(got, dict) and isinstance(got.get("envelope"), dict)
+        accepted_ct = ClaimType.model_validate(got["envelope"])
+        successor_ct = accepted_ct.model_copy(update={"allowed_subject_kinds": ("demo.other",)})
+        succession = ClaimTypeSuccessionInput(
+            kind="claim_type_succession",
+            successor=successor_ct,
+        )
+
+        reducer_file = tmp_path / "shadow_reducer.py"
+        reducer_file.write_text(
+            "def classify(feed: bytes) -> list[dict]:\n"
+            '    return [{"id": "t1", "status": "open"}]\n',
+            encoding="utf-8",
+        )
+        reducer_fn = _load_fn_from_file(reducer_file, "classify", "_w3c_shadow_reducer")
+
+        # Both unqualified field name and dotted predicate name — on BOTH model and kind-string
+        # targets — MUST see the shadowed removal (never resurrecting the accepted ClaimType).
+        for fields_spec in (("status",), ("demo.ticket.status",)):
+            pipe = Pipeline(
+                "demo.shadow_check",
+                inputs={"feed": Read.file("feed.json")},
+                output=Emit(TicketV2, fields=fields_spec, role="observation"),
+                fn=reducer_fn,
+            )
+            with pytest.raises(PipelineError, match="absent from accepted and staged schema"):
+                with cx.tx(
+                    because="Stage excluding successor + pipeline atomically",
+                    dry_run=True,
+                ) as tx:
+                    tx.add_definitions(succession)
+                    tx.stage(pipe, line_name="demo.shadow_check", expires="7d")
+            # Kind-string Emit target inside the same tx also sees the shadowed removal.
+            with pytest.raises(PipelineError, match="not accepted|not declared"):
+                with cx.tx(
+                    because="Stage excluding successor + kind-string Emit",
+                    dry_run=True,
+                ) as tx_kind:
+                    tx_kind.add_definitions(succession)
+                    cx.pipeline(
+                        "demo.shadow_check_kind",
+                        inputs={"feed": Read.file("feed.json")},
+                        outputs=Emit("demo.ticket", fields=fields_spec, role="observation"),
+                        fn=reducer_fn,
+                    )
     finally:
         gen.close()
 
