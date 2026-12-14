@@ -7,6 +7,23 @@ that lands it; entries move under a version heading when the release is
 tagged. Work items for these changes live on the active release line in
 the project's own state instance.
 
+## [0.7.4] - 2026-12-13
+
+### Fixed
+
+- **Self-healing derived-cache upgrades across `PROJECTION_STORAGE_SCHEMA_VERSION` bumps:**
+  startup recovery (`_repair_serving`) now recognizes a canonical prior-release
+  `ServingManifestV2` of the same instance (for example `0.7.0`–`0.7.2` at
+  schema `44` upgrading to `0.7.4` at schema `49`) as obsolete derived cache
+  and republishes the freshly rebuilt `serving.json` automatically without
+  manual `projections/` cleanup. Corrupt, non-canonical, symlinked,
+  foreign-instance, and future-version pointers continue to fail closed with
+  `ProjectionIntegrityError`, and read-only previews remain fenced.
+- **Stale `proposal-review.sqlite3` housekeeping guard:** `prune_review_projection`
+  and `cached_review_candidates` now skip databases whose `PRAGMA user_version`
+  does not match `REVIEW_PROJECTION_VERSION` so startup retention sweeps do not
+  log `OperationalError` before the next review rebuilds the cache.
+
 ## [0.7.2] - 2026-12-09
 
 ### Added
