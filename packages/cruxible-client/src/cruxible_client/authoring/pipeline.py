@@ -4880,8 +4880,83 @@ class Pipeline:
         fn_override: Callable[..., Any] | None = None,
     ) -> PipelineTestResult:
         """Evaluate this candidate pipeline locally against recorded inputs of ``from_run``."""
-        del cx, from_run, fn_override
-        raise NotImplementedError("from_run historical testing is wired in Commit 4.")
+        import base64
+
+        from cruxible_client.contracts.canonical import canonical_bytes, normalize_canonical
+
+        hist = cx._client.procedure_run_replay_inputs(cx._instance_id, from_run)
+
+        target_pipe = (
+            self._resolve_for_staging(cx, pending_definitions=(), strict_drift=False)
+            if self._has_deferred_string_targets
+            else self
+        )
+
+        historical_inputs: dict[str, Any] = {}
+        for inp_name, entry in hist.inputs.items():
+            if entry.kind == "file":
+                if entry.absent or entry.file is None:
+                    historical_inputs[inp_name] = None
+                else:
+                    historical_inputs[inp_name] = _LocalCaptureView(
+                        raw_bytes=base64.b64decode(entry.file.content_base64),
+                        coordinate=entry.file.coordinate,
+                        source_identity=entry.file.source_identity or "historical",
+                        observed_at=entry.file.observed_at,
+                    )
+            elif entry.kind == "files":
+                historical_inputs[inp_name] = [
+                    _LocalCaptureView(
+                        raw_bytes=base64.b64decode(f.content_base64),
+                        coordinate=f.coordinate,
+                        source_identity=f.source_identity or "historical",
+                        observed_at=f.observed_at,
+                    )
+                    for f in entry.files
+                ]
+            else:
+                historical_inputs[inp_name] = entry.value
+
+        # Run candidate strictly in isolated mode against ONLY the pinned historical inputs so
+        # current workspace files or current accepted state can NEVER be substituted silently.
+        candidate_result = target_pipe.test(
+            fn_override,
+            inputs=historical_inputs,
+            isolated=True,
+            evaluation_time=hist.evaluation_time,
+        )
+
+        recorded_view: dict[str, Any] | None = (
+            {
+                "writes": hist.recorded,
+                "holds": list(hist.recorded_holds),
+            }
+            if hist.recorded is not None
+            else None
+        )
+        simulated_view: dict[str, Any] | None = (
+            None
+            if candidate_result.status == "refused"
+            else {
+                "writes": candidate_result.writes,
+                "holds": list(candidate_result.holds),
+            }
+        )
+        rec_ref_code = hist.recorded_refusal.code if hist.recorded_refusal is not None else None
+        sim_ref_code = (
+            candidate_result.refusal.code if candidate_result.refusal is not None else None
+        )
+        matched = rec_ref_code == sim_ref_code and canonical_bytes(
+            normalize_canonical(recorded_view)
+        ) == canonical_bytes(normalize_canonical(simulated_view))
+        return replace(
+            candidate_result,
+            isolated=False,
+            from_run=from_run,
+            recorded=recorded_view,
+            simulated=simulated_view,
+            matched=matched,
+        )
 
     def plan(
         self,

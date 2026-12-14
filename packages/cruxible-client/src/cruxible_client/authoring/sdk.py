@@ -3749,6 +3749,20 @@ class Cruxible:
 
         return Line(self, name.removeprefix("Line:"))
 
+    def replay(self, run_id: str) -> api.ProcedureRunReplayResult:
+        """Re-execute a recorded run's pinned original Provider code on its historical inputs.
+
+        Strictly read-only: executes on the daemon against the run's bound coordinate,
+        historical evidence, and evaluation instant without proposing, settling, or mutating
+        accepted state. Refuses restricted, erased, or missing historical material without
+        substituting current data.
+
+        Next: Check ``result.matched`` and compare ``result.recorded`` vs ``result.replayed``,
+        or test candidate reducer code with ``pipe.test(cx, from_run=run_id)``.
+        """
+
+        return self._client.procedure_run_replay(self._instance_id, run_id)
+
     def runbook(self, name: str) -> Runbook:
         """A handle on one accepted Runbook by name: preview it, or run it now.
 

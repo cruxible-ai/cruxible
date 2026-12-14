@@ -1335,6 +1335,20 @@ Returns a handle on one accepted Line by name. Each handle call reaches the daem
 | `.ref` | `"Line:<name>"`, for `cx.get(line.ref)`. |
 | `.name` | The Line's name. |
 
+<a id="api-cruxible-replay"></a>
+
+### `Cruxible.replay`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
+
+```text
+replay(run_id: str) -> ProcedureRunReplayResult
+```
+
+Re-executes the pinned original Provider code for a recorded procedure run on the daemon against its original historical inputs, evidence, bound accepted coordinate, and evaluation instant. Returns `recorded`, `replayed`, `matched`, and `step_outputs`.
+
+**Conditions and effects:** Strictly read-only (needs read permission; never proposes, settles, or mutates accepted state). Honors evidence access restrictions and refuses unavailable, erased, or restricted required historical material without substituting current workspace files or current state.
+
 <a id="api-cruxible-runbook"></a>
 
 ### `Cruxible.runbook`

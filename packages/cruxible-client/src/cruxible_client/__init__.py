@@ -82,6 +82,10 @@ if TYPE_CHECKING:
     from cruxible_client.authoring.selectors import StaleFileSelectionError
     from cruxible_client.authoring.tx import Tx, TxReceipt, TxRefusalError, TxStatus
     from cruxible_client.contracts.gate_outcome import GateOutcome
+    from cruxible_client.contracts.procedure_replay import (
+        ProcedureRunReplayRefusal,
+        ProcedureRunReplayResult,
+    )
     from cruxible_client.contracts.proposal_summary import ReviewedProviderCodeDiff
     from cruxible_client.contracts.write import SnapshotEvidence
     from cruxible_client.transport.http import CruxibleClient
@@ -163,6 +167,14 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
         "PipelineTypesResult",
     ),
     "PolicyAuthorityDelta": ("cruxible_client.authoring.resolved_output", "PolicyAuthorityDelta"),
+    "ProcedureRunReplayRefusal": (
+        "cruxible_client.contracts.procedure_replay",
+        "ProcedureRunReplayRefusal",
+    ),
+    "ProcedureRunReplayResult": (
+        "cruxible_client.contracts.procedure_replay",
+        "ProcedureRunReplayResult",
+    ),
     "Read": ("cruxible_client.authoring.pipeline_staging", "Read"),
     "Ref": ("cruxible_client.authoring.schema", "Ref"),
     "ReviewedProviderCodeDiff": (
@@ -244,6 +256,8 @@ __all__ = [
     "PipelineTypeDriftReport",
     "PipelineTypesResult",
     "PolicyAuthorityDelta",
+    "ProcedureRunReplayRefusal",
+    "ProcedureRunReplayResult",
     "Read",
     "Ref",
     "ResolvedAuthoringDefinition",

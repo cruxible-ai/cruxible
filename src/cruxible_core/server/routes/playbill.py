@@ -1202,6 +1202,36 @@ def procedure_run_status(
 
 
 @router.post(
+    "/{instance_id}/procedure-runs/{run_id}/replay",
+    response_model=contracts.ProcedureRunReplayResult,
+)
+def procedure_run_replay(
+    instance_id: str,
+    run_id: str,
+    req: contracts.ProcedureRunReplayRequest | None = None,
+) -> contracts.ProcedureRunReplayResult:
+    del req
+    return playbill_api.playbill_procedure_run_replay(
+        resolve_server_instance_id(instance_id),
+        run_id,
+    )
+
+
+@router.get(
+    "/{instance_id}/procedure-runs/{run_id}/replay-inputs",
+    response_model=contracts.ProcedureRunReplayInputs,
+)
+def procedure_run_replay_inputs(
+    instance_id: str,
+    run_id: str,
+) -> contracts.ProcedureRunReplayInputs:
+    return playbill_api.playbill_procedure_run_replay_inputs(
+        resolve_server_instance_id(instance_id),
+        run_id,
+    )
+
+
+@router.post(
     "/{instance_id}/procedures/{name}/measurements",
     response_model=contracts.ProcedureMeasureResult,
 )
