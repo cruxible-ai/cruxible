@@ -2735,6 +2735,15 @@ class Cruxible:
 
         if isinstance(at, _Unset):
             return None if self._coordinate is None else _api_coordinate(self.coordinate)
+        if self._pinned:
+            if at is None or at == "head":
+                raise self._pinned_conflict_error(
+                    "head" if at == "head" else "None (live head)",
+                    source="request",
+                )
+            expected, _at_text = self._resolve_read_selector(at, source="request")
+            assert expected is not None
+            return expected
         if at is None or at == "head":
             return None
         if isinstance(at, str):

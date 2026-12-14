@@ -580,3 +580,320 @@ def test_cli_parity_for_claim_type_retire_and_migrate(
         assert sdk_successor.precedence == before_ct.precedence
     finally:
         _close_world(gen)
+
+
+def test_migrate_claim_type_explicit_carry_dispositions_accept_with_carry_unspecified_false(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 P1 #5a: explicit 'carry' emits successor dispositions so carry_unspecified=False lands."""
+    gen, _tc, cx, http_client, instance_id, _ws, _key = _make_world(
+        tmp_path, monkeypatch, require_independent_approval=False
+    )
+    try:
+        _seed_waivers(cx)
+        # Revise one Claim so an already-retired historical Claim also pins waiver.status.
+        with cx.tx(because="Revise w-4 status to create a retired historical Claim") as tx_rev:
+            tx_rev.update(Waiver, "w-4", status="active")
+
+        # 1. Pure-carry metadata migration with carry_unspecified=False (previously sent
+        #    dependents=(), carry_all=False and failed daemon closure validation at lowering.py!).
+        with cx.tx(because="Update description with explicit carry dispositions") as tx_meta:
+            tx_meta.migrate_claim_type(
+                "waiver.status",
+                description="Documented explicit carry migration",
+                dispositions={"active": "carry", "revoked": "carry"},
+                carry_unspecified=False,
+            )
+        assert tx_meta.receipt is not None and tx_meta.receipt.status == "accepted"
+        assert {item.disposition for item in tx_meta.receipt.affected_claims} == {"carry"}
+        assert len(tx_meta.receipt.affected_claims) == 4
+        assert _read_claim_type(http_client, instance_id, "waiver.status").description == (
+            "Documented explicit carry migration"
+        )
+
+        # 2. Mixed carry + re_author enum migration with carry_unspecified=False.
+        with cx.tx(because="Migrate revoked to expired while carrying active explicitly") as tx_mix:
+            tx_mix.migrate_claim_type(
+                "waiver.status",
+                members=("active", "expired"),
+                dispositions={"active": "carry", "revoked": "becomes:expired"},
+                carry_unspecified=False,
+            )
+        assert tx_mix.receipt is not None and tx_mix.receipt.status == "accepted"
+        by_sub = {item.subject: item for item in tx_mix.receipt.affected_claims}
+        assert by_sub["waiver/w-1"].disposition == "carry"
+        assert by_sub["waiver/w-4"].disposition == "carry"
+        assert by_sub["waiver/w-2"].disposition == "re_author"
+        assert by_sub["waiver/w-3"].disposition == "re_author"
+        assert cx.get(Waiver, "w-1").status == "active"
+        assert cx.get(Waiver, "w-2").status == "expired"
+        assert cx.get(Waiver, "w-3").status == "expired"
+        assert cx.get(Waiver, "w-4").status == "active"
+    finally:
+        _close_world(gen)
+
+
+def test_migrate_and_retire_claim_type_discover_and_disposition_inverse_claims(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 P1 #5b: live inverse Claims (NoneClaimObject) are discovered and dispositioned."""
+    from cruxible_client.contracts.authoring.inputs import ClaimTypeInput
+    from cruxible_client.contracts.claim_type_inputs import (
+        ClaimTypeInputRecord,
+        lower_claim_type_input,
+    )
+    from cruxible_client.contracts.write import NoneValue, SetChange, WriteRequest
+
+    class InvItem(Subject):
+        kind = "w4b.inv_item"
+        code: Annotated[str, Field(key=True)]
+
+    gen, _tc, cx, http_client, instance_id, _ws, _key = _make_world(
+        tmp_path, monkeypatch, require_independent_approval=False
+    )
+    try:
+        with cx.tx(because="Define InvItem SubjectKind") as tx_sk:
+            tx_sk.schema(InvItem)
+        # Seed an inverse-capable enum ClaimType via write definitions.
+        inv_ct = lower_claim_type_input(
+            ClaimTypeInputRecord.model_validate(
+                {
+                    "predicate": "w4b.inv_state",
+                    "value": {"kind": "enum", "members": ["open", "closed"]},
+                    "cardinality": "one",
+                    "allowed_subject_kinds": ["w4b.inv_item"],
+                    "permitted_roles": ["observation"],
+                    "evidence_requirement": "none",
+                    "inverse": {"key": {"kind": "slot"}, "evidence_rules": ["self"]},
+                }
+            ),
+            tree={},
+        )
+        seed_def = http_client.write(
+            instance_id,
+            request=WriteRequest(
+                because="Seed inverse-capable ClaimType",
+                definitions=(ClaimTypeInput(kind="claim_type", claim_type=inv_ct),),
+            ),
+        )
+        assert seed_def.status == "accepted", seed_def
+
+        # Write one positive Claim (inv-1=open) and one inverse-only Subject (inv-2=None).
+        seed_vals = http_client.write(
+            instance_id,
+            request=WriteRequest(
+                because="Seed positive and inverse Claims",
+                changes=(
+                    SetChange(subject="w4b.inv_item/inv-1", field="w4b.inv_state", value="open"),
+                    SetChange(
+                        subject="w4b.inv_item/inv-2",
+                        field="w4b.inv_state",
+                        value=NoneValue(none=None),
+                    ),
+                ),
+            ),
+        )
+        assert seed_vals.status == "accepted", seed_vals
+        cx.refresh()
+
+        # 1. Migrating with carry_unspecified=False and omitting None refuses because the live
+        #    inverse Claim on inv-2 is uncovered!
+        with pytest.raises(TxRefusalError) as missing_inv:
+            with cx.tx(because="Missing inverse disposition", dry_run=True) as tx_missing:
+                tx_missing.migrate_claim_type(
+                    "w4b.inv_state",
+                    members=("open", "done"),
+                    dispositions={"open": "carry"},
+                    carry_unspecified=False,
+                )
+        assert missing_inv.value.code == "cruxible.claim_type.migration_disposition_required"
+
+        # 2. Explicitly carrying the inverse Claim via None: "carry" succeeds on the live daemon!
+        with cx.tx(because="Migrate inverse ClaimType carrying both Claims") as tx_mig:
+            tx_mig.migrate_claim_type(
+                "w4b.inv_state",
+                members=("open", "done"),
+                dispositions={"open": "carry", None: "carry"},
+                carry_unspecified=False,
+            )
+        assert tx_mig.receipt is not None and tx_mig.receipt.status == "accepted"
+        migrated_subjects = {item.subject: item for item in tx_mig.receipt.affected_claims}
+        assert set(migrated_subjects) == {"w4b.inv_item/inv-1", "w4b.inv_item/inv-2"}
+        assert migrated_subjects["w4b.inv_item/inv-2"].current_value is None
+        assert migrated_subjects["w4b.inv_item/inv-2"].disposition == "carry"
+
+        # 3. Retiring with an explicit mapping that omits None refuses because inv-2 is live!
+        with pytest.raises(TxRefusalError) as retire_missing:
+            with cx.tx(because="Retire omitting inverse Claim", dry_run=True) as tx_ret_miss:
+                tx_ret_miss.retire_claim_type(
+                    "w4b.inv_state",
+                    dispositions={"open": "retire:superseded"},
+                )
+        assert retire_missing.value.code == "cruxible.claim_type.retirement_disposition_required"
+
+        # 4. Retiring with explicit dispositions covering BOTH positive and inverse Claims lands!
+        with cx.tx(because="Retire inverse ClaimType and all live Claims") as tx_ret:
+            tx_ret.retire_claim_type(
+                "w4b.inv_state",
+                dispositions={"open": "retire:superseded", None: "retire:was-rescinded"},
+            )
+        assert tx_ret.receipt is not None and tx_ret.receipt.status == "accepted"
+        retired_by_sub = {item.subject: item for item in tx_ret.receipt.affected_claims}
+        assert set(retired_by_sub) == {"w4b.inv_item/inv-1", "w4b.inv_item/inv-2"}
+        assert retired_by_sub["w4b.inv_item/inv-1"].reason == "superseded"
+        assert retired_by_sub["w4b.inv_item/inv-2"].reason == "was-rescinded"
+        assert _read_claim_type(http_client, instance_id, "w4b.inv_state").lifecycle.state == (
+            "retired"
+        )
+    finally:
+        _close_world(gen)
+
+
+def test_duplicate_claim_type_migration_retirement_in_same_tx_and_pinned_tx_conflict_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 P1 #6: (a) retire + no-op migrate in one Tx refused; (b) cx.at(A).tx(at=B) refused."""
+    gen, _tc, cx, _http_client, _instance_id, _ws, _key = _make_world(
+        tmp_path, monkeypatch, require_independent_approval=False
+    )
+    try:
+        _seed_waivers(cx)
+        coord_a = cx.coordinate
+
+        # Advance state to coord_b so A != B.
+        with cx.tx(because="Advance to coord_b") as tx_b:
+            tx_b.update(Waiver, "w-1", note="Updated at gen B")
+        coord_b = cx.coordinate
+        assert coord_b != coord_a
+
+        # (a1) Retire followed by a no-op migration of the same predicate MUST refuse
+        #      instead of overwriting receipt.resolved with 'unchanged' while keeping retirement!
+        with cx.tx(because="Retire then attempt no-op migrate", dry_run=True) as tx_dup:
+            tx_dup.retire_claim_type("waiver.status")
+            with pytest.raises(TxRefusalError) as dup_exc:
+                tx_dup.migrate_claim_type("waiver.status")
+            assert dup_exc.value.code == "cruxible.claim_type.duplicate_in_tx"
+            # Verify the original retirement remained intact in tx._resolved!
+            assert tx_dup._resolved["waiver.status"].action == "retired"  # noqa: SLF001
+
+        # (a2) Migrate followed by retire on the same predicate also refuses cleanly.
+        with cx.tx(because="Migrate then attempt retire", dry_run=True) as tx_dup2:
+            tx_dup2.migrate_claim_type("waiver.status", description="First edit")
+            with pytest.raises(TxRefusalError) as dup_exc2:
+                tx_dup2.retire_claim_type("waiver.status")
+            assert dup_exc2.value.code == "cruxible.claim_type.duplicate_in_tx"
+
+        # (b) Pinned session cx.at(coord_a).tx(at=coord_b) MUST refuse conflicting coordinates!
+        snap_a = cx.at(coord_a)
+        for bad_at in (coord_b, coord_b.git_oid, coord_b.git_oid[:12], "head", None):
+            with pytest.raises(ValueError) as pin_exc:
+                snap_a.tx(because="Conflicting pinned tx", dry_run=True, at=bad_at)
+            msg = str(pin_exc.value)
+            assert coord_a.git_oid in msg
+            assert "cx.at(target_coordinate)" in msg
+
+        # Matching coordinate on the pinned session succeeds cleanly!
+        with snap_a.tx(because="Matching pinned tx preview", dry_run=True, at=coord_a) as tx_ok:
+            tx_ok.migrate_claim_type("waiver.note", description="Preview at pinned coord_a")
+        assert tx_ok.receipt is not None
+        assert tx_ok.receipt.resolved["waiver.note"].base_coordinate == coord_a
+    finally:
+        _close_world(gen)
+
+
+def test_migrate_claim_type_accepts_field_type_inputs_and_batches_over_256_enum_members(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 P2 #1: value= coerces FieldType models/mappings/strings, and >256 enum drops batch."""
+    from cruxible_client.contracts.authoring.inputs import ClaimTypeInput
+    from cruxible_client.contracts.claim_type_inputs import (
+        ClaimTypeInputRecord,
+        lower_claim_type_input,
+    )
+    from cruxible_client.contracts.shapes import StringType
+    from cruxible_client.contracts.write import SetChange, WriteRequest
+
+    class BigEnumItem(Subject):
+        kind = "w4b.big_enum"
+        code: Annotated[str, Field(key=True)]
+
+    gen, _tc, cx, http_client, instance_id, _ws, _key = _make_world(
+        tmp_path, monkeypatch, require_independent_approval=False
+    )
+    try:
+        _seed_waivers(cx)
+
+        # 1. value= accepts FieldType model, string spelling, and mapping without TypeError!
+        for val_arg in (
+            StringType(min_len=1, max_len=200),
+            "string",
+            {"kind": "string", "min_len": 1},
+        ):
+            with cx.tx(because="Preview value= coercion", dry_run=True) as tx_val:
+                tx_val.migrate_claim_type(
+                    "waiver.note",
+                    value=val_arg,
+                    dispositions={"*": "carry"},
+                )
+            assert tx_val.receipt is not None
+            assert tx_val.receipt.resolved["waiver.note"].claim_type.value.kind == "string"
+
+        # 2. Enum ClaimType with 300 members (> 256 QueryFilterIn cap), dropping 270 members.
+        all_members = tuple(f"m{i:03d}" for i in range(300))
+        kept_members = all_members[:30]
+        big_ct = lower_claim_type_input(
+            ClaimTypeInputRecord.model_validate(
+                {
+                    "predicate": "w4b.big_code",
+                    "value": {"kind": "enum", "members": list(all_members)},
+                    "cardinality": "one",
+                    "allowed_subject_kinds": ["w4b.big_enum"],
+                    "permitted_roles": ["observation"],
+                    "evidence_requirement": "none",
+                }
+            ),
+            tree={},
+        )
+        with cx.tx(because="Define BigEnumItem SubjectKind") as tx_big_sk:
+            tx_big_sk.schema(BigEnumItem)
+        seed_big = http_client.write(
+            instance_id,
+            request=WriteRequest(
+                because="Seed 300-member enum ClaimType",
+                definitions=(ClaimTypeInput(kind="claim_type", claim_type=big_ct),),
+            ),
+        )
+        assert seed_big.status == "accepted", seed_big
+
+        seed_claims = http_client.write(
+            instance_id,
+            request=WriteRequest(
+                because="Seed Claims spanning >256 enum batch boundary",
+                changes=(
+                    SetChange(subject="w4b.big_enum/b-0", field="w4b.big_code", value="m000"),
+                    SetChange(subject="w4b.big_enum/b-260", field="w4b.big_code", value="m260"),
+                    SetChange(subject="w4b.big_enum/b-299", field="w4b.big_code", value="m299"),
+                ),
+            ),
+        )
+        assert seed_claims.status == "accepted", seed_claims
+        cx.refresh()
+
+        # Drop 270 members (> 256 QueryFilterIn cap) with explicit member keys (no wildcard)
+        # so _query_claim_ids(enum_values=...) chunks into 256 + 14 batches cleanly!
+        dropped_members = all_members[30:]
+        with cx.tx(because="Drop 270 enum members cleanly across batched queries") as tx_big:
+            tx_big.migrate_claim_type(
+                "w4b.big_code",
+                members=kept_members,
+                dispositions={member: "becomes:m000" for member in dropped_members},
+            )
+        assert tx_big.receipt is not None and tx_big.receipt.status == "accepted"
+        affected_subs = {item.subject for item in tx_big.receipt.affected_claims}
+        assert affected_subs == {"w4b.big_enum/b-260", "w4b.big_enum/b-299"}
+    finally:
+        _close_world(gen)

@@ -81,12 +81,14 @@ from cruxible_client.contracts.shapes import (
     coerce_field_type,
     value_members,
 )
+from cruxible_client.contracts.sql_read import SQL_MAX_LIMIT, SqlReadRequest
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.sdk import Cruxible
     from cruxible_client.authoring.tx import Tx
 
 _RETIRE_REASONS: frozenset[str] = frozenset({"superseded", "was-wrong", "was-rescinded"})
+_QUERY_IN_MAX_VALUES = 256
 
 
 @dataclass(frozen=True)
@@ -285,49 +287,148 @@ def _query_claim_ids(
     """Return sorted live Claim IDs for ``predicate`` via indexed compact query.
 
     When ``enum_values`` is provided, queries ONLY Claims matching those values
-    (O(affected Claims)). Otherwise uses ``QueryFilterExists`` so cost scales with
+    (O(affected Claims)), chunking beyond 256 values to stay within the wire
+    ``QueryFilterIn`` cap. Otherwise uses ``QueryFilterExists`` so cost scales with
     Claims carrying ``predicate`` rather than all Subjects of those kinds.
     """
     found: set[str] = set()
-    wanted_set = set(enum_values) if enum_values is not None else None
-    where_filter: QueryFilterIn | QueryFilterExists = (
-        QueryFilterIn.model_validate({"field": predicate, "in": list(enum_values)})
-        if enum_values is not None
-        else QueryFilterExists(field=predicate, exists=True)
-    )
-    for kind in subject_kinds:
-        cursor: str | None = None
-        while True:
-            page = cx._client.query(
-                cx._instance_id,
-                request=QueryRequest(
-                    kind=kind,
-                    where=(where_filter,),
-                    select=(predicate,),
-                    claims=True,
-                    status=("live", "overturned", "ineligible"),
-                    limit=QUERY_MAX_LIMIT,
-                    cursor=cursor,
-                    at=at,
-                ),
+    if enum_values is not None:
+        unique_vals = sorted(dict.fromkeys(enum_values))
+        filter_batches: list[QueryFilterIn | QueryFilterExists] = [
+            QueryFilterIn.model_validate(
+                {"field": predicate, "in": unique_vals[start : start + _QUERY_IN_MAX_VALUES]}
             )
-            for row in page.rows:
-                cells = row.get("claims")
-                if not isinstance(cells, Mapping):
-                    continue
-                for listed in cells.values():
-                    for item in cast(Iterable[Any], listed or ()):
-                        claim = item if isinstance(item, Mapping) else item.model_dump()
-                        cid_raw = claim.get("claim")
-                        if not isinstance(cid_raw, str):
+            for start in range(0, len(unique_vals), _QUERY_IN_MAX_VALUES)
+        ]
+        wanted_set: set[str] | None = set(unique_vals)
+    else:
+        filter_batches = [QueryFilterExists(field=predicate, exists=True)]
+        wanted_set = None
+
+    for where_filter in filter_batches:
+        for kind in subject_kinds:
+            cursor: str | None = None
+            while True:
+                page = cx._client.query(
+                    cx._instance_id,
+                    request=QueryRequest(
+                        kind=kind,
+                        where=(where_filter,),
+                        select=(predicate,),
+                        claims=True,
+                        status=("live", "overturned", "ineligible"),
+                        limit=QUERY_MAX_LIMIT,
+                        cursor=cursor,
+                        at=at,
+                    ),
+                )
+                for row in page.rows:
+                    for bucket_key in ("claims", "nones"):
+                        cells = row.get(bucket_key)
+                        if not isinstance(cells, Mapping):
                             continue
-                        if wanted_set is not None and claim.get("value") not in wanted_set:
-                            continue
-                        found.add(cid_raw.removeprefix("Claim:"))
-            if not page.truncated or page.next_cursor is None:
-                break
-            cursor = page.next_cursor
+                        for listed in cells.values():
+                            for item in cast(Iterable[Any], listed or ()):
+                                claim = item if isinstance(item, Mapping) else item.model_dump()
+                                cid_raw = claim.get("claim")
+                                if not isinstance(cid_raw, str):
+                                    continue
+                                if (
+                                    bucket_key == "claims"
+                                    and wanted_set is not None
+                                    and claim.get("value") not in wanted_set
+                                ):
+                                    continue
+                                found.add(cid_raw.removeprefix("Claim:"))
+                if not page.truncated or page.next_cursor is None:
+                    break
+                cursor = page.next_cursor
     return sorted(found, key=lambda item: item.encode("ascii"))
+
+
+def _query_inverse_claim_ids(
+    cx: Cruxible,
+    *,
+    at: AcceptedCoordinate,
+    predicate: str,
+) -> list[str]:
+    """Return sorted live inverse Claim IDs (``object_kind='none'``) for ``predicate``.
+
+    Uses keyset-paginated read-only SQL over the indexed ``claims`` view
+    (``claims_by_predicate``) at ``at`` so Subjects holding only inverse Claims
+    are never omitted from ClaimType migrations or retirements.
+    """
+    found: list[str] = []
+    after_identity = ""
+    while True:
+        resp = cx._client.sql(
+            cx._instance_id,
+            request=SqlReadRequest(
+                sql=(
+                    "SELECT identity FROM claims "
+                    "WHERE predicate = ? AND lifecycle = 'live' AND object_kind = 'none' "
+                    "AND identity > ? ORDER BY identity ASC"
+                ),
+                params=(predicate, after_identity),
+                limit=SQL_MAX_LIMIT,
+                at=at,
+            ),
+        )
+        if not resp.rows:
+            break
+        last_raw: str | None = None
+        for row in resp.rows:
+            raw_id = row.get("identity")
+            if isinstance(raw_id, str) and raw_id:
+                last_raw = raw_id
+                found.append(raw_id.removeprefix("Claim:"))
+        if not resp.truncated or last_raw is None or last_raw == after_identity:
+            break
+        after_identity = last_raw
+    return sorted(set(found), key=lambda item: item.encode("ascii"))
+
+
+def _query_retired_claim_ids(
+    cx: Cruxible,
+    *,
+    at: AcceptedCoordinate,
+    predicate: str,
+    current_digest: str,
+) -> list[str]:
+    """Return sorted non-live Claim IDs still pinning ``current_digest`` of ``predicate``.
+
+    When ``carry_unspecified=False``, live Claims must all be dispositioned explicitly,
+    while already-retired historical Claims can only be carried (``disposition="successor"``)
+    to satisfy the daemon's reverse-pin closure check.
+    """
+    found: list[str] = []
+    after_identity = ""
+    while True:
+        resp = cx._client.sql(
+            cx._instance_id,
+            request=SqlReadRequest(
+                sql=(
+                    "SELECT identity FROM claims "
+                    "WHERE predicate = ? AND lifecycle <> 'live' AND claim_type_digest = ? "
+                    "AND identity > ? ORDER BY identity ASC"
+                ),
+                params=(predicate, current_digest, after_identity),
+                limit=SQL_MAX_LIMIT,
+                at=at,
+            ),
+        )
+        if not resp.rows:
+            break
+        last_raw: str | None = None
+        for row in resp.rows:
+            raw_id = row.get("identity")
+            if isinstance(raw_id, str) and raw_id:
+                last_raw = raw_id
+                found.append(raw_id.removeprefix("Claim:"))
+        if not resp.truncated or last_raw is None or last_raw == after_identity:
+            break
+        after_identity = last_raw
+    return sorted(set(found), key=lambda item: item.encode("ascii"))
 
 
 def _read_claim_artifacts(
@@ -415,6 +516,25 @@ def _ensure_accepted_claim_type(
     return predicate, current, coord
 
 
+def _ensure_not_already_staged(tx: Tx, pred: str) -> None:
+    if (
+        ("claim_type", pred) in tx._explicit_def_keys
+        or ("claim_type", pred) in tx._schema_owned_def_keys
+        or pred in tx._staged_claim_types
+    ):
+        raise _refusal(
+            "cruxible.claim_type.duplicate_in_tx",
+            f"ClaimType:{pred} was already staged in this transaction; staging another "
+            "migration, retirement, or schema edit on the same ClaimType in one transaction "
+            "is refused so receipt and submitted definition never disagree.",
+            field_path="predicate",
+            repair_line=(
+                f"Combine all changes to ClaimType:{pred} into one migrate_claim_type() "
+                "or retire_claim_type() call, or use a separate transaction."
+            ),
+        )
+
+
 def _claim_compatible_with_successor(claim: ClaimArtifact, successor: ClaimType) -> bool:
     """Return True if ``claim`` stays structurally valid under ``successor``."""
     if _claim_subject_kind(claim) not in successor.allowed_subject_kinds:
@@ -423,6 +543,24 @@ def _claim_compatible_with_successor(claim: ClaimArtifact, successor: ClaimType)
         return False
     obj = claim.statement.object
     if isinstance(obj, NoneClaimObject):
+        if successor.inverse is None:
+            return False
+        if obj.of is None:
+            return True
+        if isinstance(obj.of, SubjectClaimObject):
+            if not isinstance(successor.value, SubjectType):
+                return False
+            target_kind = _subject_text_from_path(obj.of.address.artifact_path).partition("/")[0]
+            if successor.value.subject_kinds and target_kind not in successor.value.subject_kinds:
+                return False
+            return True
+        if isinstance(obj.of, LiteralClaimObject):
+            if isinstance(successor.value, SubjectType):
+                return False
+            result = check_value(
+                obj.of.value, successor.value, at="object.of.value", _problem_only=True
+            )
+            return not isinstance(result, FieldInvalid)
         return True
     if isinstance(obj, SubjectClaimObject):
         if not isinstance(successor.value, SubjectType):
@@ -560,7 +698,7 @@ def stage_claim_type_migration(
     *,
     members: Sequence[str] | None = None,
     ordered: bool | None = None,
-    value: FieldType | Mapping[str, Any] | None = None,
+    value: FieldType | str | Mapping[str, Any] | None = None,
     cardinality: Literal["one", "many"] | None = None,
     allowed_subject_kinds: Sequence[str] | None = None,
     permitted_roles: Sequence[ClaimRole] | None = None,
@@ -574,6 +712,7 @@ def stage_claim_type_migration(
     """Stage a ClaimType succession with dependent dispositions, preserving omitted siblings."""
     tx._ensure_open()
     pred, current, coord = _ensure_accepted_claim_type(tx, predicate)
+    _ensure_not_already_staged(tx, pred)
 
     if members is not None and value is not None:
         raise _refusal(
@@ -614,13 +753,13 @@ def stage_claim_type_migration(
         raw_input["value"] = next_value_obj.model_dump(mode="json")
     elif value is not None:
         try:
-            next_value_obj = value if isinstance(value, FieldType) else coerce_field_type(value)
-        except (FormatError, ValidationError, ValueError) as exc:
+            next_value_obj = coerce_field_type(value)
+        except (FormatError, ValidationError, ValueError, TypeError) as exc:
             raise _refusal(
                 "cruxible.claim_type.migration_invalid",
                 f"{pred}: invalid value type: {exc}",
                 field_path="value",
-                repair_line="Pass a valid FieldType model or type mapping.",
+                repair_line="Pass a valid FieldType model, type spelling, or type mapping.",
             ) from exc
         raw_input["value"] = next_value_obj.model_dump(mode="json")
     elif ordered is not None:
@@ -746,7 +885,11 @@ def stage_claim_type_migration(
             elif (cid_key := _extract_claim_id_key(raw_key)) is not None:
                 by_claim_id[cid_key] = parsed
             else:
-                if isinstance(current.value, EnumType) and raw_key not in old_members:
+                if (
+                    isinstance(current.value, EnumType)
+                    and raw_key not in old_members
+                    and not (raw_key is None and current.inverse is not None)
+                ):
                     raise _refusal(
                         "cruxible.claim_type.migration_invalid",
                         f"{pred}: {raw_key!r} is not a member of accepted enum "
@@ -765,6 +908,7 @@ def stage_claim_type_migration(
         set(successor.allowed_subject_kinds) < set(current.allowed_subject_kinds)
         or set(successor.permitted_roles) < set(current.permitted_roles)
         or (current.cardinality == "many" and successor.cardinality == "one")
+        or (current.inverse is not None and successor.inverse != current.inverse)
         or (
             not (isinstance(current.value, EnumType) and isinstance(successor.value, EnumType))
             and current.value != successor.value
@@ -789,7 +933,10 @@ def stage_claim_type_migration(
         )
     else:
         enum_targets = sorted(
-            {*(str(m) for m in dropped_enum_members), *(str(k) for k in by_value)}
+            {
+                *(str(m) for m in dropped_enum_members),
+                *(str(k) for k in by_value if k is not None),
+            }
         )
         if enum_targets:
             candidate_ids.update(
@@ -801,6 +948,8 @@ def stage_claim_type_migration(
                     enum_values=enum_targets,
                 )
             )
+    if current.inverse is not None:
+        candidate_ids.update(_query_inverse_claim_ids(tx._cx, at=coord, predicate=pred))
     candidate_ids.update(by_claim_id.keys())
 
     claims, missing_ids, resolved_refs = _read_claim_artifacts(
@@ -896,6 +1045,12 @@ def stage_claim_type_migration(
                     disposition="carry",
                 )
             )
+            dependents.append(
+                ClaimTypeSuccessionDependent(
+                    identity=ArtifactIdentity(kind="Claim", name=claim_id),
+                    disposition="successor",
+                )
+            )
             continue
 
         if spec.action == "retire":
@@ -972,6 +1127,20 @@ def stage_claim_type_migration(
             repair_line=f"Supply dispositions= for every affected value or Claim, e.g. {example}.",
         )
 
+    if not carry_unspecified:
+        named_ids = {item.identity.qualified for item in dependents}
+        for retired_cid in _query_retired_claim_ids(
+            tx._cx,
+            at=coord,
+            predicate=pred,
+            current_digest=claim_type_digest(current).tagged,
+        ):
+            ident = ArtifactIdentity(kind="Claim", name=retired_cid)
+            if ident.qualified not in named_ids:
+                dependents.append(
+                    ClaimTypeSuccessionDependent(identity=ident, disposition="successor")
+                )
+
     dependents.sort(key=lambda item: item.identity.qualified.encode("utf-8"))
 
     # Build attribution & ResolvedClaimType matching W4A's resolved authoring output.
@@ -981,7 +1150,8 @@ def stage_claim_type_migration(
     deltas = compute_claim_type_policy_deltas(current, successor)
 
     changed_ct = _claim_type_content_digest(successor) != _claim_type_content_digest(current)
-    if not changed_ct and not dependents:
+    has_non_carry_dependents = any(item.disposition != "successor" for item in dependents)
+    if not changed_ct and not has_non_carry_dependents:
         resolved_unchanged = ResolvedClaimType(
             claim_type=current,
             action="unchanged",
@@ -1031,6 +1201,7 @@ def stage_claim_type_retirement(
     """Stage explicit ClaimType retirement with accurate affected-claim preview & dispositions."""
     tx._ensure_open()
     pred, current, coord = _ensure_accepted_claim_type(tx, predicate)
+    _ensure_not_already_staged(tx, pred)
 
     if reason not in _RETIRE_REASONS:
         raise _refusal(
@@ -1042,12 +1213,17 @@ def stage_claim_type_retirement(
         )
 
     successor = retired_successor(current)
-    live_ids = _query_claim_ids(
-        tx._cx,
-        at=coord,
-        predicate=pred,
-        subject_kinds=current.allowed_subject_kinds,
+    live_id_set = set(
+        _query_claim_ids(
+            tx._cx,
+            at=coord,
+            predicate=pred,
+            subject_kinds=current.allowed_subject_kinds,
+        )
     )
+    if current.inverse is not None:
+        live_id_set.update(_query_inverse_claim_ids(tx._cx, at=coord, predicate=pred))
+    live_ids = sorted(live_id_set, key=lambda item: item.encode("ascii"))
     claims, _, _ = _read_claim_artifacts(tx._cx, at=coord, claim_ids=live_ids, allow_missing=True)
     live_claims = [
         c for c in claims if c.lifecycle.state == "live" and c.statement.predicate == pred

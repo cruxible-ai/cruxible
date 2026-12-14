@@ -815,6 +815,11 @@ class Tx:
     def _schema_read_at(self) -> AcceptedCoordinate | str | None:
         if self._schema_base_coordinate is not None:
             return self._schema_base_coordinate
+        if self._cx._pinned:
+            if self._at == "head":
+                raise self._cx._pinned_conflict_error("head", source="request")
+            expected, _ = self._cx._resolve_read_selector(self._at, source="request")
+            return expected
         if self._at is not None and self._at != "head":
             return _resolve_read_at(self._cx, self._at)
         if self._staged_pipelines:
@@ -2985,7 +2990,7 @@ class Tx:
         *,
         members: Sequence[str] | None = None,
         ordered: bool | None = None,
-        value: FieldType | Mapping[str, Any] | None = None,
+        value: FieldType | str | Mapping[str, Any] | None = None,
         cardinality: Literal["one", "many"] | None = None,
         allowed_subject_kinds: Sequence[str] | None = None,
         permitted_roles: Sequence[ClaimRole] | None = None,
