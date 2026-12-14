@@ -6705,23 +6705,32 @@ class ProcedureExecutor:
         pipeline = (
             annotations.get("cruxible_pipeline_v1") if isinstance(annotations, Mapping) else None
         )
-        reduced = state.outputs.get("reduce")
         if isinstance(pipeline, Mapping) and pipeline.get("item_holds") is True:
             from cruxible_client.contracts.claim_evidence import PIPELINE_HOLDS
 
-            if isinstance(reduced, dict) and "holds" in reduced:
-                try:
-                    holds = PIPELINE_HOLDS.validate_python(reduced["holds"], strict=True)
-                except ValueError as exc:
-                    raise _RunRefusal(
-                        "runtime_reference_unresolved",
-                        "The pipeline's holds output has an invalid item.",
-                        node_id=node.node_id,
-                    ) from exc
-                for hold in holds:
-                    expanded.diagnostics.add(
-                        ClaimsDiagnostic(kind="item_held", target=hold.target, problem=hold.reason)
-                    )
+            raw_hold_nodes = pipeline.get("hold_nodes")
+            hold_node_ids = (
+                tuple(str(nid) for nid in raw_hold_nodes)
+                if isinstance(raw_hold_nodes, (list, tuple)) and raw_hold_nodes
+                else ("reduce",)
+            )
+            for hold_nid in hold_node_ids:
+                reduced = state.outputs.get(hold_nid)
+                if isinstance(reduced, dict) and "holds" in reduced:
+                    try:
+                        holds = PIPELINE_HOLDS.validate_python(reduced["holds"], strict=True)
+                    except ValueError as exc:
+                        raise _RunRefusal(
+                            "runtime_reference_unresolved",
+                            "The pipeline's holds output has an invalid item.",
+                            node_id=node.node_id,
+                        ) from exc
+                    for hold in holds:
+                        expanded.diagnostics.add(
+                            ClaimsDiagnostic(
+                                kind="item_held", target=hold.target, problem=hold.reason
+                            )
+                        )
         policy = _node_policy_tokens(node, self.references)
         state.claims_items[node.node_id] = (
             expanded.values,
@@ -7729,26 +7738,43 @@ class ProcedureExecutor:
         access = BodyAccessContext(principal_id="procedure-derive", can_read_body=True)
         envelope = parse_capture_envelope(self.bodies.read(digest, access=access))
         source = envelope.source
-        if not isinstance(source, ExternalSourceReference):
+        if isinstance(source, ExternalSourceReference):
+            wire = ProviderResultToExternalCapture(
+                source_identity=source.source_identity,
+                coordinate_type=source.coordinate_type,
+                coordinate=source.coordinate,
+                selector_type=source.selector_type,
+                selector=source.selector,
+                replayability=source.replayability,
+                content_base64=base64.b64encode(body).decode("ascii"),
+                byte_length=len(body),
+                bytes_digest=envelope.commitment.digest,
+                observed_at=envelope.observed_at,
+                source_effective_time=envelope.source_effective_time,
+            )
+        elif isinstance(source, CasSourceReference) and digest in state.derivations:
+            # Derived Capture produced by an earlier Derive step in this same run.
+            wire = ProviderResultToExternalCapture(
+                source_identity="derived",
+                coordinate_type="derived-v1",
+                coordinate={},
+                selector_type="whole-document-v1",
+                selector={},
+                replayability="exact",
+                content_base64=base64.b64encode(body).decode("ascii"),
+                byte_length=len(body),
+                bytes_digest=envelope.commitment.digest,
+                observed_at=envelope.observed_at,
+                source_effective_time=envelope.source_effective_time,
+            )
+        else:
             raise _RunRefusal(
                 "contract_input_refused",
-                "A derive's Capture input must be an external observation.",
+                "A derive's Capture input must be an external observation or a derived Capture "
+                "produced earlier in this run.",
                 node_id=node_id,
                 details={"capture_digest": digest},
             )
-        wire = ProviderResultToExternalCapture(
-            source_identity=source.source_identity,
-            coordinate_type=source.coordinate_type,
-            coordinate=source.coordinate,
-            selector_type=source.selector_type,
-            selector=source.selector,
-            replayability=source.replayability,
-            content_base64=base64.b64encode(body).decode("ascii"),
-            byte_length=len(body),
-            bytes_digest=envelope.commitment.digest,
-            observed_at=envelope.observed_at,
-            source_effective_time=envelope.source_effective_time,
-        )
         return normalize_canonical(wire.model_dump(mode="json", exclude_none=True))
 
     def _invoke_provider_v4(

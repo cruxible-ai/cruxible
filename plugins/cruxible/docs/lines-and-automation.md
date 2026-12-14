@@ -78,8 +78,8 @@ in the same proposal; existing compatible `CaptureContract`s are reused intact.
 
 A pipeline reducer is a plain synchronous Python function (no `@derive`
 decorator). Each `CaptureView` parameter reads `.json()` / `.text` /
-`.raw_bytes`, each `state_input(model=..., field=...)` receives a Claim view
-dict containing `"subject"` and `"value"` (or a list of rows for `query=`), and
+`.raw_bytes`, each `Read(Model, ...)` / `Read.query(...)` receives a list of
+projected rows (or a Claim view dict for a single ClaimType predicate), and
 the return value is a list of plain wire dicts (single-target) or a dict keyed
 by the output `TypedDict` fields (multi-target). Keep `.cruxible/schema.py`
 imports under `if TYPE_CHECKING:` with `from __future__ import annotations` so
@@ -104,11 +104,12 @@ class SyncOutputs(TypedDict):
 
 def reduce(feed, policy) -> SyncOutputs:
     data = feed.json() if hasattr(feed, "json") else feed
-    if policy.get("value"):
+    frozen = next((row for row in policy if row.get("freeze")), None)
+    if frozen is not None:
         raise decline(
             "sync_frozen",
             "Catalog sync is frozen by governed policy.",
-            affected_identities=[policy["subject"]],
+            affected_identities=[f"catalog.sync_policy/{frozen['subject_id']}"],
             repair="Clear catalog.sync_policy/default#freeze before re-running.",
         )
     parts: list[PartRow] = [
@@ -118,102 +119,91 @@ def reduce(feed, policy) -> SyncOutputs:
     return {"parts": parts, "batches": batches}
 ~~~
 
-Validate locally with `pipe.test(...)` using the same input shapes the Line
-supplies at runtime, then register the pipeline atomically via `tx.stage(pipe)`
+Declare the reusable pipeline at module scope in `supplier_pipeline.py` (with
+explicit `Emit(...)` targets and zero network I/O on import), validate locally
+with `supplier_sync.test(...)`, and register atomically via `tx.stage(supplier_sync)`
 (with `accept="never"` so an independent reviewer approves the proposal):
 
 ~~~python
 from __future__ import annotations
 
-from cruxible_client import Cruxible
-from schema import SyncPolicy
+from cruxible_client import Cruxible, Emit, Pipeline, Read
+from cruxible_client.contracts.authoring.models import CaptureLandingByNameSchedule
+from schema import Batch, Part, SyncPolicy
 from supplier_reducer import reduce
 
-with Cruxible.connect() as cx:
-    pipe = cx.pipeline(
-        "catalog.supplier_sync",
-        inputs={
-            "feed": cx.source_input(
-                "feed",
-                source_id="acme-discontinued-feed",
-                capture_contract="catalog.acme_raw",
-            ),
-            "policy": cx.state_input(
-                "policy", model=SyncPolicy, field="freeze", subject="default"
-            ),
-        },
-        fn=reduce,
-        refusals={
-            "sync_frozen": "Catalog sync is frozen by governed policy.",
-        },
-        rationale="Sync supplier discontinuation feed under governed freeze policy.",
-    )
-    rows, verdict = pipe.test(
-        feed={"batch_id": "b1", "items": [{"part": "af-208"}]},
-        policy={"subject": "catalog.sync_policy/default", "value": False},
-    )
-    assert verdict.status == "settled"
-    with cx.tx(because="Register catalog.supplier_sync pipeline", accept="never") as tx:
-        tx.stage(pipe)
-    # Independent reviewer approves and activates tx.receipt.proposal_id.
+supplier_sync = Pipeline(
+    "catalog.supplier_sync",
+    inputs={
+        "feed": Read.source(
+            "feed",
+            source_id="acme-discontinued-feed",
+            capture_contract="catalog.acme_raw",
+        ),
+        "policy": Read(SyncPolicy, fields=("freeze",), subject="default"),
+    },
+    outputs={
+        "parts": Emit(Part),
+        "batches": Emit(Batch),
+    },
+    fn=reduce,
+    refusals={
+        "sync_frozen": "Catalog sync is frozen by governed policy.",
+    },
+    rationale="Sync supplier discontinuation feed under governed freeze policy.",
+)
+
+if __name__ == "__main__":
+    with Cruxible.connect() as cx:
+        result = supplier_sync.test(
+            cx,
+            inputs={
+                "feed": {"batch_id": "b1", "items": [{"part": "af-208"}]},
+                "policy": [{"subject_id": "default", "freeze": False}],
+            },
+        )
+        assert result.status == "would_write" and not result.settled
+        with cx.tx(
+            because="Register and bind catalog.supplier_sync pipeline",
+            accept="never",
+        ) as tx:
+            tx.stage(
+                supplier_sync,
+                line_name="catalog.supplier_sync",
+                mandate="settle",
+                expires="P30D",
+                trigger_name="catalog.on_acme_feed",
+                schedule=CaptureLandingByNameSchedule(
+                    kind="capture_landing",
+                    capture_contract="catalog.acme_raw",
+                ),
+            )
+        # Independent reviewer approves and activates tx.receipt.proposal_id.
 ~~~
 
-### 2. Publish the reducer with `--pipeline`
+### 2. Inspect, test, stage, and replay from the CLI
 
-Once the pipeline registration proposal is accepted, publish the reducer file
-against it (pass `--offline` with local wheel paths in offline environments, or
-call `pipe.publish_provider(file, offline=True, ...)` from Python):
+Declarative pipelines stage their Procedure, reducer code, Line, Trigger, and
+Mandate in one governed proposal — no separate provider build step is needed for
+plain Python reducers (pass `code=Path("pkg.whl")` or `--code pkg.whl` when
+distributing a packaged wheel):
 
 ~~~bash
-cruxible provider publish supplier_reducer.py --pipeline catalog.supplier_sync --yes --json
-cruxible provider publish supplier_reducer.py --pipeline catalog.supplier_sync \
-  --yes --json --offline --runtime-wheel wheels/cruxible_provider_runtime-*.whl
+cruxible pipeline plan supplier_pipeline.py:supplier_sync --json
+cruxible pipeline test supplier_pipeline.py:supplier_sync --isolated --inputs fixtures.json --json
+cruxible pipeline stage supplier_pipeline.py:supplier_sync --expect-new --yes --json
+cruxible pipeline replay RUN_ID --json
 ~~~
 
-### 3. Bind Line, Mandate, and Trigger, then enable and dispatch
+### 3. Enable and dispatch
 
-Once the provider registration proposal is approved and activated, bind the
-Line, Mandate, and optional Trigger in one reviewed `cx.tx` via `tx.stage(...)`
-(multiple `tx.stage(...)` calls in one transaction automatically deduplicate
-shared pipeline definitions for parameterized Lines):
+Once the single staging proposal is approved and activated, enable the Line and
+dispatch runs (multiple `tx.stage(...)` calls in one transaction automatically
+deduplicate shared pipeline definitions for parameterized Lines):
 
-~~~python
-from __future__ import annotations
-
-from cruxible_client import Cruxible
-from cruxible_client.contracts.authoring.models import CaptureLandingByNameSchedule
-from schema import SyncPolicy
-from supplier_reducer import reduce
-
-with Cruxible.connect() as cx:
-    pipe = cx.pipeline(
-        "catalog.supplier_sync",
-        inputs={
-            "feed": cx.source_input(
-                "feed",
-                source_id="acme-discontinued-feed",
-                capture_contract="catalog.acme_raw",
-            ),
-            "policy": cx.state_input(
-                "policy", model=SyncPolicy, field="freeze", subject="default"
-            ),
-        },
-        fn=reduce,
-        refusals={"sync_frozen": "Catalog sync is frozen by governed policy."},
-    )
-    with cx.tx(because="Bind supplier_sync Line and Mandate", accept="never") as tx:
-        tx.stage(
-            pipe,
-            line_name="catalog.supplier_sync",
-            provider="supplier-reducer/0.1.0",
-            mandate="settle",
-            expires="P30D",
-            trigger_name="catalog.on_acme_feed",
-            schedule=CaptureLandingByNameSchedule(
-                kind="capture_landing_by_name",
-                capture_contract="catalog.acme_raw",
-            ),
-        )
+~~~bash
+cruxible line enable catalog.supplier_sync
+cruxible line run catalog.supplier_sync --json
 ~~~
 
 Enable the Line before dispatching (manual dispatch refuses with

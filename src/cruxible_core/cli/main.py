@@ -73,6 +73,7 @@ MUTATING_COMMAND_TARGETS: dict[tuple[str, ...], str] = {
     ("procedure", "run"): "active",
     ("procedure", "measure"): "active",
     ("procedure", "dispose"): "active",
+    ("pipeline", "stage"): "active",
     ("line", "run"): "active",
     ("runbook", "run"): "active",
     ("line", "enable"): "active",
@@ -152,6 +153,7 @@ WORKSPACE_INDEPENDENT_COMMANDS: dict[tuple[str, ...], WorkspaceIndependence] = {
     ("document", "propose"): _with_option("template"),
     ("write",): _with_option("schema"),
     ("console",): _with_option("instance"),
+    ("pipeline", "test"): _with_option("isolated"),
 }
 
 
@@ -445,9 +447,11 @@ def handle_errors(f: Any) -> Any:
                 target_mode = MUTATING_COMMAND_TARGETS.get(command_path)
                 if command_path == ("write",) and kwargs.get("schema"):
                     target_mode = None
-                if command_path in {("line", "evaluate"), ("runbook", "run")} and kwargs.get(
-                    "dry_run"
-                ):
+                if command_path in {
+                    ("line", "evaluate"),
+                    ("runbook", "run"),
+                    ("pipeline", "stage"),
+                } and kwargs.get("dry_run"):
                     target_mode = None
                 if target_mode is not None and target_mode != "manual":
                     # Runtime import avoids the main <-> commands import cycle.
@@ -714,6 +718,7 @@ _ROOT_HELP_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "Automation & Vocabulary",
         (
+            "pipeline",
             "line",
             "procedure",
             "provider",
@@ -1155,6 +1160,33 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         "read_commands",
         "sql",
         "Run one bounded read-only SQL query over logical ledger views.",
+    ),
+    "pipeline": _group(
+        "Plan, test, stage, and replay declarative Python Pipelines.",
+        {
+            "plan": _command(
+                "playbill",
+                "pipeline_plan_cmd",
+                "Diagnose resolved pipeline bindings, grant preview, and generated type drift.",
+            ),
+            "test": _command(
+                "playbill",
+                "pipeline_test_cmd",
+                "Simulate a pipeline locally (daemon-backed, --isolated, or --from-run).",
+            ),
+            "stage": _command(
+                "playbill",
+                "pipeline_stage_cmd",
+                "Stage pipeline creation or revision as a governed proposal.",
+            ),
+            "replay": _command(
+                "playbill",
+                "pipeline_replay_cmd",
+                "Re-execute a recorded run's pinned original Provider code (read-only).",
+            ),
+        },
+        module="playbill",
+        attr="pipeline_group",
     ),
     "procedure": _group(
         "Run and measure accepted Procedures; read one with cruxible get Procedure:<name>.",

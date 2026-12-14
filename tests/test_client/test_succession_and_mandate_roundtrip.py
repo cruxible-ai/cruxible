@@ -1,4 +1,4 @@
-"""Commit 2 tests: succession mandate replacement, scope derivation, publish_provider ergonomics,
+"""Commit 2 tests: succession mandate replacement, scope derivation, single-proposal staging,
 factual-only MandateState, Line enable=True, consumer_stalled dedup, and
 dev.law/authored-card-write-roundtrip."""
 
@@ -300,8 +300,8 @@ def test_succession_mandate_replacement_publish_ergonomics_enable_and_outside_sc
 ) -> None:
     """Full live lifecycle covering:
     - ISO-8601 expires_at= string and enable=True on tx.stage() (skipped on awaiting_approval)
-    - publish_provider() defaulting fn=self._fn.__name__, AST-checking fn BEFORE committing
-      additive definitions, and refreshing pipe._coordinate on success
+    - Single-proposal tx.stage(pipe, code=...) defaulting fn=self._fn.__name__ and AST-checking
+      fn BEFORE committing anything
     - Same-identity renew_mandate=True failing fast client-side on missing ClaimTypes AND
       keeping carried_grant_must_propose untouched server-side
     - Trust-preserving replacement via explicit replace_mandate= AND auto-detected
@@ -337,7 +337,7 @@ def test_succession_mandate_replacement_publish_ergonomics_enable_and_outside_sc
     )
 
     # Reducer file intentionally has TWO public top-level functions: helper_norm + build_rows_v1.
-    # Binding fn=build_rows_v1 on PipelineDraft lets publish_provider() default fn="build_rows_v1"!
+    # Binding fn=build_rows_v1 on Pipeline lets tx.stage(pipe, code=...) default fn_name!
     reducer_v1 = tmp_path / "reducer_v1.py"
     reducer_v1.write_text(
         "def helper_norm(val):\n"
@@ -364,20 +364,12 @@ def test_succession_mandate_replacement_publish_ergonomics_enable_and_outside_sc
         outputs=SucItemV1.emit(cx, role="normative"),
         fn=build_rows_v1,
     )
-    with cx.tx(because="Stage initial pipeline procedure") as tx:
-        tx.stage(pipe_v1)
-    assert tx.receipt is not None and tx.receipt.status == "accepted"
-
-    # publish_provider defaults fn=build_rows_v1 (required here because of helper_norm!)
-    # AND refreshes pipe_v1._coordinate so tx.stage(pipe_v1, ...) works immediately!
-    pub1 = pipe_v1.publish_provider(reducer_v1, runtime_wheel=runtime)
-    assert pub1.install.status == "ready"
-
-    # Stage Line + settle Mandate m1 with ISO-8601 expires_at= and enable=True!
-    with cx.tx(because="Bind line and settle mandate m1 with ISO expires_at and enable=True") as tx:
+    # Stage initial pipeline + CAS reducer code (defaults fn="build_rows_v1" despite helper_norm!)
+    # + Line + settle Mandate m1 with ISO-8601 expires_at= and enable=True in ONE proposal!
+    with cx.tx(because="Stage pipeline, code, line and settle mandate m1 with enable=True") as tx:
         tx.stage(
             pipe_v1,
-            provider=pub1.install.build,
+            code=reducer_v1,
             mandate="settle",
             mandate_name="m1",
             expires_at="2028-06-01T00:00:00Z",
@@ -431,34 +423,28 @@ def test_succession_mandate_replacement_publish_ergonomics_enable_and_outside_sc
         fn=build_rows_v2,
     )
 
-    # 1. Invalid fn= fails BEFORE committing additive shape definitions (zero half-generation!).
+    # 1. Invalid fn= fails BEFORE touching daemon state (zero half-generation!).
     head_before_bad_fn = client.head(instance_id).coordinate
     assert head_before_bad_fn is not None
-    with pytest.raises(PipelineError, match="not found as a top-level function"):
-        pipe_v2.publish_provider(reducer_v2, fn="does_not_exist", runtime_wheel=runtime)
+    with pytest.raises(PipelineError, match="was not found"):
+        with cx.tx(because="Reject invalid fn before staging") as tx:
+            tx.stage(pipe_v2, code=reducer_v2, fn_name="does_not_exist", carry_lines=True)
     head_after_bad_fn = client.head(instance_id).coordinate
     assert head_after_bad_fn is not None
     assert head_after_bad_fn.git_oid == head_before_bad_fn.git_oid
 
-    # 2. Valid publish_provider defaults fn="build_rows_v2" and refreshes pipe_v2._coordinate!
-    pub2 = pipe_v2.publish_provider(reducer_v2, runtime_wheel=runtime)
-    assert pub2.install.status == "ready"
-    head_after_pub2 = client.head(instance_id).coordinate
-    assert head_after_pub2 is not None
-    assert pipe_v2.coordinate.git_oid == head_after_pub2.git_oid
-
-    # 3. Same-identity renewal with default scope="preserve" fails fast client-side naming
+    # 2. Same-identity renewal with default scope="preserve" fails fast client-side naming
     # the exact missing ClaimType `suc.item.severity`!
     with pytest.raises(PipelineError, match=r"suc\.item\.severity"):
         with cx.tx(because="Try same-identity renew with stale preserved scope") as tx:
             tx.stage(
                 pipe_v2,
-                provider=pub2.install.build,
+                code=reducer_v2,
                 renew_mandate=True,
                 expires="P30D",
             )
 
-    # 4. Same-identity silent carry (unchanged valid_from across a Line move) STILL hits the
+    # 3. Same-identity silent carry (unchanged valid_from across a Line move) STILL hits the
     # server's untouched carried_grant_must_propose law!
     m1_before = cx.get("ProcedureMandate:m1").value
     assert isinstance(m1_before, GetMandateCard)
@@ -466,7 +452,7 @@ def test_succession_mandate_replacement_publish_ergonomics_enable_and_outside_sc
         with cx.tx(because="Try silently carrying m1 with unchanged valid_from") as tx:
             tx.stage(
                 pipe_v2,
-                provider=pub2.install.build,
+                code=reducer_v2,
                 renew_mandate=True,
                 scope="from_pipeline",
                 valid_from=m1_before.valid_from,
@@ -474,14 +460,14 @@ def test_succession_mandate_replacement_publish_ergonomics_enable_and_outside_sc
             )
     assert "carried_grant_must_propose" in str(carried_err.value)
 
-    # 5. enable=True does NOT call enable_line() when accept="never" (status="proposed")!
+    # 4. enable=True does NOT call enable_line() when accept="never" (status="proposed")!
     with cx.tx(
         because="Propose replacement m1_pending without landing",
         accept="never",
     ) as tx_pending:
         tx_pending.stage(
             pipe_v2,
-            provider=pub2.install.build,
+            code=reducer_v2,
             replace_mandate="m1",
             mandate="settle",
             mandate_name="m1_pending",
@@ -492,11 +478,11 @@ def test_succession_mandate_replacement_publish_ergonomics_enable_and_outside_sc
     assert tx_pending.receipt.status == "proposed"
     assert tx_pending.receipt.proposal_id is not None
 
-    # 6. First test runtime outside_mandate_scope with an explicit narrower scope (only status)!
+    # 5. First test runtime outside_mandate_scope with an explicit narrower scope (only status)!
     with cx.tx(because="Replace m1 with narrow m1_narrow covering only status") as tx_narrow:
         tx_narrow.stage(
             pipe_v2,
-            provider=pub2.install.build,
+            code=reducer_v2,
             replace_mandate="m1",
             mandate="settle",
             mandate_name="m1_narrow",
@@ -526,7 +512,7 @@ def test_succession_mandate_replacement_publish_ergonomics_enable_and_outside_sc
     assert "ClaimType:suc.item.severity" in run_narrow.gate_outcome.affected_identities
     assert any("/CLM-" in ident for ident in run_narrow.gate_outcome.affected_identities)
 
-    # 7. Auto-detected tx.retire_mandate("m1_narrow") + tx.stage(..., mandate_name="m1b",
+    # 6. Auto-detected tx.retire_mandate("m1_narrow") + tx.stage(..., mandate_name="m1b",
     # default scope="from_pipeline", enable=True) in one governed proposal!
     pipe_v2_again = cx.pipeline(
         "suc.triage",
@@ -545,7 +531,7 @@ def test_succession_mandate_replacement_publish_ergonomics_enable_and_outside_sc
         tx_auto.retire_mandate("m1_narrow")
         tx_auto.stage(
             pipe_v2_again,
-            provider=pub2.install.build,
+            code=reducer_v2,
             mandate="settle",
             mandate_name="m1b",
             expires_at="2028-10-01T00:00:00Z",
@@ -639,9 +625,7 @@ def test_pipeline_publication_retry_after_interruption_auto_accept(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Successor adding a model input recovers cleanly across interruption and draft retries."""
-    from cruxible_core.cli import provider_publish as pp_mod
-
-    _http, client, instance_id, _reviewer, runtime = publisher
+    _http, client, instance_id, _reviewer, _runtime = publisher
     ws = tmp_path / "ws"
     ws.mkdir(parents=True, exist_ok=True)
     host_api.attach_workspace(instance_id, str(ws))
@@ -691,14 +675,10 @@ def test_pipeline_publication_retry_after_interruption_auto_accept(
         outputs=SucItemV1.emit(cx, role="normative"),
         fn=build_rows_v1,
     )
-    with cx.tx(because="Register initial V1 pipeline") as tx:
-        tx.stage(pipe_v1)
-    pub1 = pipe_v1.publish_provider(reducer_v1, runtime_wheel=runtime)
-    assert pub1.install.status == "ready"
-    with cx.tx(because="Bind V1 Line and settle Mandate m1") as tx:
+    with cx.tx(because="Stage initial V1 pipeline, code, Line and settle Mandate m1") as tx:
         tx.stage(
             pipe_v1,
-            provider=pub1.install.build,
+            code=reducer_v1,
             mandate="settle",
             mandate_name="m1",
             expires_at="2028-06-01T00:00:00Z",
@@ -750,81 +730,97 @@ def test_pipeline_publication_retry_after_interruption_auto_accept(
         )
 
     pipe_v2 = make_v2()
-    from cruxible_client import TxReceipt
 
-    # 1. Dry run before provider definitions land returns a preflight TxReceipt (no wheel build).
+    # 1. Dry run before staging returns a preflight TxReceipt without mutating state or proposals.
     head_before_dry = client.head(instance_id).coordinate
     proposals_before_dry = {p.proposal_id for p in client.list_proposals(instance_id).entries}
-    pre_defs_preview = pipe_v2.publish_provider(reducer_v2, runtime_wheel=runtime, dry_run=True)
-    assert isinstance(pre_defs_preview, TxReceipt)
-    assert pre_defs_preview.status in ("would_accept", "would_await_approval")
-    assert pre_defs_preview.proposal_id is None
+    with cx.tx(because="Preview V2 successor stage", dry_run=True) as dry_tx:
+        dry_tx.stage(
+            pipe_v2,
+            code=reducer_v2,
+            replace_mandate="m1",
+            mandate="settle",
+            mandate_name="m2",
+            expires_at="2028-09-01T00:00:00Z",
+            enable=True,
+        )
+    assert dry_tx.receipt is not None
+    assert dry_tx.receipt.status in ("would_accept", "would_await_approval")
+    assert dry_tx.receipt.proposal_id is None
     assert client.head(instance_id).coordinate == head_before_dry
     assert {
         p.proposal_id for p in client.list_proposals(instance_id).entries
     } == proposals_before_dry
 
-    # 2. Simulate interruption right AFTER definitions.submit() lands, before wheel install.
-    real_publish = pp_mod.publish_provider_file
+    # 2. Simulate interruption right AFTER CAS code blob upload succeeds, before POST /write lands!
+    real_store = client.store_body
+    real_write = client.write
+    uploaded_digests: list[str] = []
     fail_once = {"armed": True}
 
-    def _interrupt_once(*args: Any, **kwargs: Any) -> Any:
+    def _track_store(*args: Any, **kwargs: Any) -> Any:
+        res = real_store(*args, **kwargs)
+        uploaded_digests.append(getattr(res, "digest", str(res)))
+        return res
+
+    def _interrupt_write_once(*args: Any, **kwargs: Any) -> Any:
         if fail_once["armed"]:
             fail_once["armed"] = False
-            raise RuntimeError("simulated interruption between definitions and wheel install")
-        return real_publish(*args, **kwargs)
+            raise RuntimeError("simulated interruption between CAS upload and write commit")
+        return real_write(*args, **kwargs)
 
-    monkeypatch.setattr(pp_mod, "publish_provider_file", _interrupt_once)
+    monkeypatch.setattr(client, "store_body", _track_store)
+    monkeypatch.setattr(client, "write", _interrupt_write_once)
     with pytest.raises(RuntimeError, match="simulated interruption"):
-        pipe_v2.publish_provider(reducer_v2, runtime_wheel=runtime)
+        with cx.tx(because="Interrupted V2 successor stage") as tx_fail:
+            tx_fail.stage(
+                pipe_v2,
+                code=reducer_v2,
+                replace_mandate="m1",
+                mandate="settle",
+                mandate_name="m2",
+                expires_at="2028-09-01T00:00:00Z",
+                enable=True,
+            )
+    # CAS code bytes uploaded, but accepted state remained strictly unchanged (atomic!).
+    assert len(uploaded_digests) >= 1
+    assert client.head(instance_id).coordinate == head_before_dry
+    assert {
+        p.proposal_id for p in client.list_proposals(instance_id).entries
+    } == proposals_before_dry
 
-    # Same-draft retry after mid-publish interruption succeeds without stale-coordinate or
-    # empty-changeset ValueError.
-    pub2 = pipe_v2.publish_provider(reducer_v2, runtime_wheel=runtime)
-    assert pub2.install.status == "ready"
-    head_after_pub2 = client.head(instance_id).coordinate
-    assert head_after_pub2 is not None
-    assert pipe_v2.coordinate.git_oid == head_after_pub2.git_oid
-    assert pipe_v2.plan().created_artifacts == ("QueryDefinition:suc.triage.state.existing",)
-    assert "Procedure:suc.triage" in pipe_v2.plan().revised_artifacts
-
-    # 3. Simulate restart BEFORE tx.stage: fresh draft has ONLY QueryDefinition left to create.
+    # 3. Simulate restart after interruption: fresh draft AND original draft both dry-run cleanly,
+    # and retrying from a fresh draft lands QueryDefinition + Procedure + CAS code + carried Line
+    # + replaced Mandate cleanly in ONE proposal with zero duplicate authority!
     pipe_v2_fresh = make_v2()
-    assert pipe_v2_fresh.plan().created_artifacts == ("QueryDefinition:suc.triage.state.existing",)
-    assert "Procedure:suc.triage" in pipe_v2_fresh.plan().revised_artifacts
+    with cx.tx(because="Dry-run retry from same draft after interruption", dry_run=True) as d1:
+        d1.stage(
+            pipe_v2,
+            code=reducer_v2,
+            replace_mandate="m1",
+            mandate="settle",
+            mandate_name="m2",
+            expires_at="2028-09-01T00:00:00Z",
+            enable=True,
+        )
+    with cx.tx(because="Dry-run retry from fresh draft after interruption", dry_run=True) as d2:
+        d2.stage(
+            pipe_v2_fresh,
+            code=reducer_v2,
+            replace_mandate="m1",
+            mandate="settle",
+            mandate_name="m2",
+            expires_at="2028-09-01T00:00:00Z",
+            enable=True,
+        )
+    assert d1.receipt is not None and d1.receipt.proposal_id is None
+    assert d2.receipt is not None and d2.receipt.proposal_id is None
+    assert client.head(instance_id).coordinate == head_before_dry
 
-    proposals_after_pub2 = {p.proposal_id for p in client.list_proposals(instance_id).entries}
-
-    # Both fresh-draft and same-draft dry runs succeed without empty changeset ValueError or
-    # creating any proposal.
-    fresh_dry = pipe_v2_fresh.publish_provider(reducer_v2, runtime_wheel=runtime, dry_run=True)
-    same_dry = pipe_v2.publish_provider(reducer_v2, runtime_wheel=runtime, dry_run=True)
-    assert fresh_dry.install.build == pub2.install.build
-    assert same_dry.install.build == pub2.install.build
-    assert client.head(instance_id).coordinate == head_after_pub2
-    assert {
-        p.proposal_id for p in client.list_proposals(instance_id).entries
-    } == proposals_after_pub2
-
-    # Both fresh-draft and same-draft publish retries succeed idempotently with zero new
-    # proposals and zero throwaway builds.
-    pub2_fresh = pipe_v2_fresh.publish_provider(reducer_v2, runtime_wheel=runtime)
-    pub2_same = pipe_v2.publish_provider(reducer_v2, runtime_wheel=runtime)
-    assert pub2_fresh.install.status == "ready"
-    assert pub2_fresh.install.build == pub2.install.build
-    assert pub2_same.install.status == "ready"
-    assert pub2_same.install.build == pub2.install.build
-    assert client.head(instance_id).coordinate == head_after_pub2
-    assert {
-        p.proposal_id for p in client.list_proposals(instance_id).entries
-    } == proposals_after_pub2
-
-    # 4. Final stage from fresh draft lands QueryDefinition + Procedure + carried Line +
-    # replaced Mandate cleanly without duplicate authority, and live run uses `existing`.
-    with cx.tx(because="Stage V2 successor from fresh draft after retry") as tx:
+    with cx.tx(because="Stage V2 successor from fresh draft after interruption retry") as tx:
         tx.stage(
             pipe_v2_fresh,
-            provider=pub2_fresh.install.build,
+            code=reducer_v2,
             replace_mandate="m1",
             mandate="settle",
             mandate_name="m2",
@@ -918,31 +914,12 @@ def test_pipeline_publication_retry_after_interruption_review_required(
         outputs=SucItemV1.emit(cx, role="normative"),
         fn=build_rows_v1,
     )
-    with cx.tx(because="Register initial V1 pipeline", accept="never") as tx:
-        tx.stage(pipe_v1)
-    assert tx.receipt is not None
-    accept(tx.receipt.proposal_id)
-
-    pub1 = pipe_v1.publish_provider(reducer_v1, runtime_wheel=runtime)
-    assert pub1.install.status == "awaiting_approval"
-    accept(pub1.install.proposal_id)
-
-    with cx.tx(because="Bind V1 Line and settle Mandate m1", accept="never") as tx:
+    with cx.tx(
+        because="Stage initial V1 pipeline, code, Line and settle Mandate m1", accept="never"
+    ) as tx:
         tx.stage(
-            cx.pipeline(
-                "suc.triage",
-                inputs=[
-                    cx.file_input(
-                        "feed",
-                        path="feed.json",
-                        capture_contract="suc.feed_raw",
-                        logical_source="suc.feed",
-                    )
-                ],
-                outputs=SucItemV1.emit(cx, role="normative"),
-                fn=build_rows_v1,
-            ),
-            provider=pub1.install.build,
+            pipe_v1,
+            code=reducer_v1,
             mandate="settle",
             mandate_name="m1",
             expires_at="2028-06-01T00:00:00Z",
@@ -1000,20 +977,20 @@ def test_pipeline_publication_retry_after_interruption_review_required(
     assert isinstance(proc_before, dict)
     head_before_v2 = client.head(instance_id).coordinate
 
-    from cruxible_client import TxReceipt
-
-    # 1. Dry run submits nothing and builds no wheel.
+    # 1. Dry run submits nothing and leaves accepted state untouched.
     draft_v2 = make_v2()
-    dry1 = draft_v2.publish_provider(reducer_v2, runtime_wheel=runtime, dry_run=True)
-    assert isinstance(dry1, TxReceipt)
-    assert dry1.status in ("would_accept", "would_await_approval")
-    assert dry1.proposal_id is None
+    with cx.tx(because="Dry-run V2 successor under review policy", dry_run=True) as dry_tx:
+        dry_tx.stage(draft_v2, code=reducer_v2, carry_lines=True)
+    assert dry_tx.receipt is not None
+    assert dry_tx.receipt.status in ("would_accept", "would_await_approval")
+    assert dry_tx.receipt.proposal_id is None
     assert client.head(instance_id).coordinate == head_before_v2
 
-    # 2. Submit provider definitions -> awaiting approval (no wheel build, Procedure untouched).
-    defs1 = draft_v2.publish_provider(reducer_v2, runtime_wheel=runtime)
-    assert isinstance(defs1, TxReceipt)
-    assert defs1.status == "proposed" and defs1.proposal_id is not None
+    # 2. Submit single-proposal V2 successor -> awaiting approval (Procedure untouched).
+    with cx.tx(because="Propose V2 successor under review policy", accept="never") as prop1_tx:
+        prop1_tx.stage(draft_v2, code=reducer_v2, carry_lines=True)
+    assert prop1_tx.receipt is not None
+    assert prop1_tx.receipt.status == "proposed" and prop1_tx.receipt.proposal_id is not None
     assert (
         cx._get("Procedure:suc.triage", "proof", None, None).proof["artifact_digest"]
         == (  # noqa: SLF001
@@ -1021,54 +998,16 @@ def test_pipeline_publication_retry_after_interruption_review_required(
         )
     )
 
-    # 3. Withdraw defs1 and restart with fresh draft -> re-submits definitions cleanly.
-    client.withdraw_proposal(instance_id, defs1.proposal_id, reason="Retry definitions cleanly")
+    # 3. Withdraw proposal and restart with fresh draft -> re-submits cleanly in ONE proposal.
+    client.withdraw_proposal(
+        instance_id, prop1_tx.receipt.proposal_id, reason="Retry successor staging cleanly"
+    )
     assert client.head(instance_id).coordinate == head_before_v2
-    defs2 = make_v2().publish_provider(reducer_v2, runtime_wheel=runtime)
-    assert isinstance(defs2, TxReceipt)
-    assert defs2.status == "proposed" and defs2.proposal_id is not None
-    accept(defs2.proposal_id)
-
-    # 4. After definitions are approved, fresh draft has ONLY QueryDefinition left to create.
-    candidate = make_v2()
-    assert candidate.plan().created_artifacts == ("QueryDefinition:suc.triage.state.existing",)
-    assert "Procedure:suc.triage" in candidate.plan().revised_artifacts
-
-    proposals_before_wheel = {p.proposal_id for p in client.list_proposals(instance_id).entries}
-    # Dry run must NOT raise empty-changeset ValueError or create a proposal.
-    dry2 = candidate.publish_provider(reducer_v2, runtime_wheel=runtime, dry_run=True)
-    assert dry2.install.status == "would_install"
-    assert dry2.install.proposal_id is None
-    assert {
-        p.proposal_id for p in client.list_proposals(instance_id).entries
-    } == proposals_before_wheel
-
-    # Publish wheel submits exactly ONE install proposal (no empty definitions proposal).
-    pub2 = candidate.publish_provider(reducer_v2, runtime_wheel=runtime)
-    assert pub2.install.status == "awaiting_approval"
-    assert pub2.install.proposal_id is not None
-    proposals_after_wheel = {p.proposal_id for p in client.list_proposals(instance_id).entries}
-    assert proposals_after_wheel - proposals_before_wheel == {pub2.install.proposal_id}
-    accept(pub2.install.proposal_id)
-
-    # 5. Restart BEFORE tx.stage: retrying publish_provider on fresh draft is idempotent with
-    # zero new proposals and zero throwaway builds.
-    head_after_install = client.head(instance_id).coordinate
-    proposals_after_install = {p.proposal_id for p in client.list_proposals(instance_id).entries}
     after_restart = make_v2()
-    pub2_retry = after_restart.publish_provider(reducer_v2, runtime_wheel=runtime)
-    assert pub2_retry.install.status == "ready"
-    assert pub2_retry.install.build == pub2.install.build
-    assert client.head(instance_id).coordinate == head_after_install
-    assert {
-        p.proposal_id for p in client.list_proposals(instance_id).entries
-    } == proposals_after_install
-
-    # 6. Final stage carries Line, demotes Mandate safely to propose (no silent authority gain),
-    # then explicit renewal restores settle and live run consumes `existing`.
     with cx.tx(because="Stage V2 successor under review policy", accept="never") as tx:
-        tx.stage(after_restart, carry_lines=True, provider=pub2_retry.install.build)
+        tx.stage(after_restart, code=reducer_v2, carry_lines=True)
     assert tx.receipt is not None
+    assert tx.receipt.status == "proposed" and tx.receipt.proposal_id is not None
     accept(tx.receipt.proposal_id)
     mandate_after_stage = cx._get("ProcedureMandate:m1", "proof", None, None).proof["envelope"]  # noqa: SLF001
     assert mandate_after_stage["grants"] == "propose"

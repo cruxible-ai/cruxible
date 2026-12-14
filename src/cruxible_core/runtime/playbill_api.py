@@ -2495,6 +2495,44 @@ def playbill_procedure_run_status(
     )
 
 
+def playbill_procedure_run_replay(
+    instance_id: str,
+    run_id: str,
+) -> contracts.ProcedureRunReplayResult:
+    """Re-execute a recorded run's pinned original Provider code (read-only)."""
+
+    from cruxible_core.service.procedures.procedure_replay import (
+        service_replay_playbill_procedure_run,
+    )
+
+    check_permission("cruxible_get", instance_id=instance_id)
+    manager = get_playbill_manager()
+    return service_replay_playbill_procedure_run(
+        manager.get(instance_id),
+        run_id=run_id,
+        access=_access(instance_id, include_body=True),
+        operator=manager.provider_runtime_operator(),
+    )
+
+
+def playbill_procedure_run_replay_inputs(
+    instance_id: str,
+    run_id: str,
+) -> contracts.ProcedureRunReplayInputs:
+    """Return a recorded run's pinned historical inputs and recorded output (read-only)."""
+
+    from cruxible_core.service.procedures.procedure_replay import (
+        service_playbill_procedure_run_replay_inputs,
+    )
+
+    check_permission("cruxible_get", instance_id=instance_id)
+    return service_playbill_procedure_run_replay_inputs(
+        get_playbill_manager().get(instance_id),
+        run_id=run_id,
+        access=_access(instance_id, include_body=True),
+    )
+
+
 def playbill_procedure_measure(
     instance_id: str,
     name: str,

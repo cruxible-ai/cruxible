@@ -25,6 +25,7 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +35,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -46,6 +48,10 @@ from cruxible_client.contracts._cas_python_ast import (
     CAS_WHEEL_MAX_BYTES,
     inspect_cas_python_dependencies,
     wheel_staging_repair_hint,
+)
+from cruxible_client.contracts._file_model_schema import (
+    FILE_INPUT_VALIDATION_REFUSAL_CODE,
+    FILE_MODEL_VALIDATOR_RUNTIME_SOURCE,
 )
 from cruxible_client.contracts._provider_shared import (
     CAS_PYTHON_ENVIRONMENT_PIN_KEY,
@@ -568,6 +574,12 @@ def cas_python_entrypoint(source_digest: str) -> str:
     return f"{cas_python_module_name(source_digest)}:__cruxible_pipeline_op__"
 
 
+def cas_python_step_entrypoint(source_digest: str, operation_name: str) -> str:
+    """Deterministic entrypoint string for one step operation in a multi-step CAS Python build."""
+
+    return f"{cas_python_module_name(source_digest)}:__cruxible_step_op_{operation_name}__"
+
+
 def build_cas_python_provider(
     payload: ProviderCodeAuthoringPayload,
     *,
@@ -579,48 +591,121 @@ def build_cas_python_provider(
     assert payload.pipeline_binding is not None
     binding = payload.pipeline_binding
     source_bytes = _read_cas_bytes(bodies, payload.source_digest, label=payload.filename)
+    extra_step_fns = tuple(
+        dict.fromkeys(
+            (
+                *(fn for _step_id, fn in binding.steps),
+                *(step.function_name for step in binding.step_bindings),
+            )
+        )
+    )
     validate_cas_python_source(
         source_bytes,
         expected_digest=payload.source_digest,
         filename=payload.filename,
         function_name=binding.function_name,
-        step_functions=tuple(fn for _step_id, fn in binding.steps),
+        step_functions=extra_step_fns,
     )
 
-    refusal_contract_specs = tuple(binding.refusals.values())
-    declares, digests = collect_declares_from_tree(
-        tree,
-        contract_refs=(binding.input_contract, binding.output_contract, *refusal_contract_specs),
-    )
+    if binding.step_bindings:
+        all_contract_refs: list[str] = []
+        for step_b in binding.step_bindings:
+            all_contract_refs.append(step_b.input_contract)
+            all_contract_refs.append(step_b.output_contract)
+            all_contract_refs.extend(step_b.refusals.values())
+        declares, digests = collect_declares_from_tree(
+            tree,
+            contract_refs=tuple(dict.fromkeys(all_contract_refs)),
+        )
+    else:
+        refusal_contract_specs = tuple(binding.refusals.values())
+        declares, digests = collect_declares_from_tree(
+            tree,
+            contract_refs=(
+                binding.input_contract,
+                binding.output_contract,
+                *refusal_contract_specs,
+            ),
+        )
 
     def _pin(spec: str) -> ContractRef:
         parsed = parse_contract_ref(spec)
         return parsed.model_copy(update={"digest": digests[(parsed.name, parsed.version)]})
 
-    in_ref = _pin(binding.input_contract)
-    out_ref = _pin(binding.output_contract)
-    refusals = {
-        code: OperationRefusal(contract=_pin(spec))
-        for code, spec in sorted(binding.refusals.items())
-    }
-    entrypoint = cas_python_entrypoint(payload.source_digest)
     dist_name = normalized_distribution_name(payload.provider_name)
-    operation = DeclaredOperation.model_validate(
-        {
-            "name": binding.operation_name,
-            "description": (
-                binding.description.strip() or f"Pipeline reducer {binding.function_name}"
-            ),
-            "source": OperationSource(path=payload.filename),
-            "serves": tuple(sorted(set(binding.serves), key=str.encode)),
-            "in": in_ref,
-            "out": out_ref,
-            "effect": "pure",
-            "refusals": refusals,
-            "entrypoint": entrypoint,
+    operations_list: list[DeclaredOperation] = []
+    impls_list: list[ProviderImplementationManifest] = []
+
+    if binding.step_bindings:
+        for step_b in binding.step_bindings:
+            step_in_ref = _pin(step_b.input_contract)
+            step_out_ref = _pin(step_b.output_contract)
+            step_refusals = {
+                code: OperationRefusal(contract=_pin(spec))
+                for code, spec in sorted(step_b.refusals.items())
+            }
+            step_ep = cas_python_step_entrypoint(payload.source_digest, step_b.operation_name)
+            operations_list.append(
+                DeclaredOperation.model_validate(
+                    {
+                        "name": step_b.operation_name,
+                        "description": (
+                            step_b.description.strip() or f"Pipeline step {step_b.step_name}"
+                        ),
+                        "source": OperationSource(path=payload.filename),
+                        "serves": tuple(sorted(set(step_b.serves), key=str.encode)),
+                        "in": step_in_ref,
+                        "out": step_out_ref,
+                        "effect": "pure",
+                        "refusals": step_refusals,
+                        "entrypoint": step_ep,
+                    }
+                )
+            )
+            impls_list.append(
+                ProviderImplementationManifest(
+                    entrypoint=step_ep,
+                    deterministic=True,
+                    backends=("local_env",),
+                )
+            )
+        operations_list.sort(key=lambda op: op.name.encode("utf-8"))
+        impls_list.sort(key=lambda impl: impl.entrypoint.encode("utf-8"))
+    else:
+        in_ref = _pin(binding.input_contract)
+        out_ref = _pin(binding.output_contract)
+        refusals = {
+            code: OperationRefusal(contract=_pin(spec))
+            for code, spec in sorted(binding.refusals.items())
         }
-    )
-    problems = evaluate_declared_operations((operation,), declares)
+        entrypoint = cas_python_entrypoint(payload.source_digest)
+        operations_list.append(
+            DeclaredOperation.model_validate(
+                {
+                    "name": binding.operation_name,
+                    "description": (
+                        binding.description.strip() or f"Pipeline reducer {binding.function_name}"
+                    ),
+                    "source": OperationSource(path=payload.filename),
+                    "serves": tuple(sorted(set(binding.serves), key=str.encode)),
+                    "in": in_ref,
+                    "out": out_ref,
+                    "effect": "pure",
+                    "refusals": refusals,
+                    "entrypoint": entrypoint,
+                }
+            )
+        )
+        impls_list.append(
+            ProviderImplementationManifest(
+                entrypoint=entrypoint,
+                deterministic=True,
+                backends=("local_env",),
+            )
+        )
+
+    operations_tuple = tuple(operations_list)
+    problems = evaluate_declared_operations(operations_tuple, declares)
     if problems:
         first = problems[0]
         raise _refuse(
@@ -635,13 +720,7 @@ def build_cas_python_provider(
         provider_id=payload.provider_name,
         supported_protocol_majors=(2,),
         distribution=ProviderDistributionRef(name=dist_name, version=payload.version),
-        implementations=(
-            ProviderImplementationManifest(
-                entrypoint=entrypoint,
-                deterministic=True,
-                backends=("local_env",),
-            ),
-        ),
+        implementations=tuple(impls_list),
     )
     pin = ProviderCasSourcePin(
         name=dist_name,
@@ -668,7 +747,7 @@ def build_cas_python_provider(
         source_digest=payload.source_digest,
         runtime_artifact=runtime_artifact,
         implementations=provider_expected_implementation_records(runtime_artifact),
-        operations=(operation,),
+        operations=operations_tuple,
         declares=declares,
     )
 
@@ -809,49 +888,80 @@ def resolve_shared_cas_runtime_interpreter() -> tuple[Path, str]:
     return _preserve_venv_interpreter_path(sys.executable), version
 
 
-def render_cas_python_shim(
-    authored_source: bytes,
+def _render_cas_step_operation_block(
     *,
-    binding: PipelineCasBindingMeta,
-) -> bytes:
-    """Append the deterministic ``__CruxiblePipelineDeriveOperation__`` wrapper."""
-
-    base_bytes = authored_source if authored_source.endswith(b"\n") else authored_source + b"\n"
-    refusals_literal = repr(dict(binding.refusals)) if binding.refusals else "None"
-    footer = (
-        "\n\n# --- cruxible cas-python pipeline binding (generated) ---\n"
-        "import inspect as _cruxible_inspect\n"
-        "from collections.abc import Mapping as _cruxible_Mapping\n"
-        "from datetime import datetime as _cruxible_datetime, timezone as _cruxible_timezone\n"
-        "from cruxible_provider_runtime import (\n"
-        "    CaptureView as _cruxible_CaptureView,\n"
-        "    DeriveOperation as _cruxible_DeriveOperation,\n"
-        "    ProviderResult as _cruxible_ProviderResult,\n"
-        "    derived_capture as _cruxible_derived_capture,\n"
-        ")\n\n"
-        "def __cruxible_pipeline_collect_captures__(_value):\n"
-        "    if isinstance(_value, _cruxible_CaptureView):\n"
-        "        return [_value]\n"
-        "    if isinstance(_value, (list, tuple)):\n"
-        "        _out = []\n"
-        "        for _item in _value:\n"
-        "            _out.extend(__cruxible_pipeline_collect_captures__(_item))\n"
-        "        return _out\n"
-        "    return []\n\n"
-        "def __cruxible_pipeline_entry__(**kwargs):\n"
-        f"    _fn = {binding.function_name}\n"
-        f"    _obs_field = {binding.observed_at_field!r}\n"
+    entry_symbol: str,
+    op_symbol: str,
+    function_name: str,
+    operation_name: str,
+    serves: tuple[str, ...],
+    input_contract: str,
+    output_contract: str,
+    out_capture_field: str | None,
+    record_sets: tuple[str, ...],
+    capture_inputs: tuple[str, ...],
+    step_capture_inputs: tuple[tuple[str, str | None], ...],
+    optional_files: tuple[str, ...],
+    observed_at_field: str | None,
+    item_holds: bool,
+    is_intermediate: bool,
+    refusals: Mapping[str, str],
+    description: str,
+    file_input_schemas: Mapping[str, Any] | None = None,
+) -> str:
+    refusals_literal = repr(dict(refusals)) if refusals else "None"
+    safe_op = re.sub(r"[^a-zA-Z0-9_]", "_", operation_name)
+    op_cls_name = f"__CruxibleDeriveOpCls_{safe_op}__"
+    schema_check_code = ""
+    if file_input_schemas:
+        schema_dict = dict(file_input_schemas)
+        schema_check_code = (
+            f"    for _f_name, _f_sch in {schema_dict!r}.items():\n"
+            "        _f_val = _user_kwargs.get(_f_name)\n"
+            "        if _f_val is None:\n"
+            "            continue\n"
+            "        _f_views = _f_val if isinstance(_f_val, (list, tuple)) else [_f_val]\n"
+            "        for _f_view in _f_views:\n"
+            "            if _f_view is None:\n"
+            "                continue\n"
+            "            _f_err = __cruxible_validate_file_view__(_f_view, _f_sch, _f_name)\n"
+            "            if _f_err is not None:\n"
+            f"                raise _cruxible_decline(\n"
+            f"                    {FILE_INPUT_VALIDATION_REFUSAL_CODE!r},\n"
+            "                    _f_err[:1024],\n"
+            "                    repair=(\n"
+            "                        'Fix the input file to match the declared '\n"
+            "                        'Read.file(..., model=...) schema.'\n"
+            "                    ),\n"
+            "                )\n"
+        )
+    return (
+        f"def {entry_symbol}(**kwargs):\n"
+        f"    _fn = {function_name}\n"
+        f"    _obs_field = {observed_at_field!r}\n"
         "    _user_kwargs = (\n"
         "        {_k: _v for _k, _v in kwargs.items() if _k != _obs_field}\n"
         "        if _obs_field is not None\n"
         "        else kwargs\n"
         "    )\n"
         "    _user_kwargs = dict(_user_kwargs)\n"
-        f"    for _name in {binding.optional_files!r}:\n"
+        f"    for _name in {optional_files!r}:\n"
         "        _files = _user_kwargs[_name]\n"
         "        if len(_files) > 1:\n"
         "            raise ValueError(f'optional file {_name!r} has multiple matches')\n"
         "        _user_kwargs[_name] = _files[0] if _files else None\n"
+        f"{schema_check_code}"
+        f"    for _sname, _unwrap_key in {step_capture_inputs!r}:\n"
+        "        if _sname in _user_kwargs and _user_kwargs[_sname] is not None:\n"
+        "            _sdoc = _user_kwargs[_sname].json()\n"
+        "            if (\n"
+        "                _unwrap_key is not None\n"
+        "                and isinstance(_sdoc, _cruxible_Mapping)\n"
+        "                and set(_sdoc.keys()) == {_unwrap_key}\n"
+        "            ):\n"
+        "                _user_kwargs[_sname] = _sdoc[_unwrap_key]\n"
+        "            else:\n"
+        "                _user_kwargs[_sname] = _sdoc\n"
         "    _sig = _cruxible_inspect.signature(_fn)\n"
         "    _has_var_kw = any(\n"
         "        _p.kind is _cruxible_inspect.Parameter.VAR_KEYWORD\n"
@@ -865,8 +975,9 @@ def render_cas_python_shim(
         "    _returned = _fn(**_call_args)\n"
         "    if isinstance(_returned, _cruxible_ProviderResult):\n"
         "        return _returned\n"
-        f"    _out_field = {binding.out_capture_field!r}\n"
-        f"    _record_sets = {binding.record_sets!r}\n"
+        f"    _out_field = {out_capture_field!r}\n"
+        f"    _record_sets = {record_sets!r}\n"
+        f"    _is_intermediate = {is_intermediate!r}\n"
         "    if (\n"
         "        _out_field is not None\n"
         "        and isinstance(_returned, _cruxible_Mapping)\n"
@@ -877,19 +988,23 @@ def render_cas_python_shim(
         "        return dict(_returned)\n"
         "    if _out_field is None:\n"
         "        return _returned\n"
-        "    if isinstance(_returned, list) and len(_record_sets) == 1:\n"
-        "        _doc = {_record_sets[0]: _returned}\n"
-        "    elif isinstance(_returned, _cruxible_Mapping):\n"
-        "        _doc = dict(_returned)\n"
+        "    if _is_intermediate:\n"
+        "        _doc = {'value': _returned}\n"
+        "        _extra = {}\n"
         "    else:\n"
-        "        raise TypeError(\n"
-        "            f'pipeline reducer {_fn.__name__!r} must return a mapping '\n"
-        "            f'(or list of rows for a single-target pipeline), not '\n"
-        "            f'{type(_returned).__name__}'\n"
-        "        )\n"
-        f"    _extra = {{'holds': _doc.get('holds', [])}} if {binding.item_holds!r} else {{}}\n"
+        "        if isinstance(_returned, list) and len(_record_sets) == 1:\n"
+        "            _doc = {_record_sets[0]: _returned}\n"
+        "        elif isinstance(_returned, _cruxible_Mapping):\n"
+        "            _doc = dict(_returned)\n"
+        "        else:\n"
+        "            raise TypeError(\n"
+        "                f'pipeline reducer {_fn.__name__!r} must return a mapping '\n"
+        "                f'(or list of rows for a single-target pipeline), not '\n"
+        "                f'{type(_returned).__name__}'\n"
+        "            )\n"
+        f"        _extra = {{'holds': _doc.get('holds', [])}} if {item_holds!r} else {{}}\n"
         "    _sources = []\n"
-        f"    for _cap_name in {binding.capture_inputs!r}:\n"
+        f"    for _cap_name in {capture_inputs!r}:\n"
         "        if _cap_name in kwargs:\n"
         "            _sources.extend(__cruxible_pipeline_collect_captures__(kwargs[_cap_name]))\n"
         "    if _sources:\n"
@@ -908,10 +1023,10 @@ def render_cas_python_shim(
         "    _obs_dt = _obs_dt.astimezone(_cruxible_timezone.utc)\n"
         "    _capture = _cruxible_derived_capture(_doc, observed_at=_obs_dt)\n"
         "    return {**_extra, _out_field: _capture}\n\n"
-        "class __CruxiblePipelineDeriveOperation__(_cruxible_DeriveOperation):\n"
+        f"class {op_cls_name}(_cruxible_DeriveOperation):\n"
         "    def __call__(self, context):\n"
         "        _payload = dict(context.input)\n"
-        f"        _obs_field = {binding.observed_at_field!r}\n"
+        f"        _obs_field = {observed_at_field!r}\n"
         "        if _obs_field is not None and not _payload.get(_obs_field):\n"
         "            _coords = getattr(context, 'coordinates', None)\n"
         "            _eval_time = (\n"
@@ -922,18 +1037,102 @@ def render_cas_python_shim(
         "            if isinstance(_eval_time, str) and _eval_time:\n"
         "                _payload[_obs_field] = _eval_time\n"
         "        return self.run(_payload)\n\n"
-        "__cruxible_pipeline_op__ = __CruxiblePipelineDeriveOperation__(\n"
-        "    __cruxible_pipeline_entry__,\n"
-        f"    name={binding.operation_name!r},\n"
-        f"    serves={binding.serves!r},\n"
-        f"    input_contract={binding.input_contract!r},\n"
-        f"    output_contract={binding.output_contract!r},\n"
-        f"    description={(binding.description.strip() or binding.function_name)!r},\n"
+        f"{op_symbol} = {op_cls_name}(\n"
+        f"    {entry_symbol},\n"
+        f"    name={operation_name!r},\n"
+        f"    serves={serves!r},\n"
+        f"    input_contract={input_contract!r},\n"
+        f"    output_contract={output_contract!r},\n"
+        f"    description={(description.strip() or function_name)!r},\n"
         f"    refusals={refusals_literal},\n"
-        f"    capture_inputs={binding.capture_inputs!r},\n"
+        f"    capture_inputs={capture_inputs!r},\n"
         ")\n"
-    ).encode("utf-8")
-    return base_bytes + footer
+    )
+
+
+def render_cas_python_shim(
+    authored_source: bytes,
+    *,
+    binding: PipelineCasBindingMeta,
+) -> bytes:
+    """Append the deterministic ``__CruxiblePipelineDeriveOperation__`` wrapper(s)."""
+
+    base_bytes = authored_source if authored_source.endswith(b"\n") else authored_source + b"\n"
+    has_file_schemas = bool(binding.file_input_schemas) or any(
+        bool(step_b.file_input_schemas) for step_b in binding.step_bindings
+    )
+    decline_import = "    decline as _cruxible_decline,\n" if has_file_schemas else ""
+    validator_block = f"{FILE_MODEL_VALIDATOR_RUNTIME_SOURCE}\n" if has_file_schemas else ""
+    header = (
+        "\n\n# --- cruxible cas-python pipeline binding (generated) ---\n"
+        "import inspect as _cruxible_inspect\n"
+        "from collections.abc import Mapping as _cruxible_Mapping\n"
+        "from datetime import datetime as _cruxible_datetime, timezone as _cruxible_timezone\n"
+        "from cruxible_provider_runtime import (\n"
+        "    CaptureView as _cruxible_CaptureView,\n"
+        "    DeriveOperation as _cruxible_DeriveOperation,\n"
+        "    ProviderResult as _cruxible_ProviderResult,\n"
+        f"{decline_import}"
+        "    derived_capture as _cruxible_derived_capture,\n"
+        ")\n\n"
+        f"{validator_block}"
+        "def __cruxible_pipeline_collect_captures__(_value):\n"
+        "    if isinstance(_value, _cruxible_CaptureView):\n"
+        "        return [_value]\n"
+        "    if isinstance(_value, (list, tuple)):\n"
+        "        _out = []\n"
+        "        for _item in _value:\n"
+        "            _out.extend(__cruxible_pipeline_collect_captures__(_item))\n"
+        "        return _out\n"
+        "    return []\n\n"
+    )
+    if binding.step_bindings:
+        blocks = [
+            _render_cas_step_operation_block(
+                entry_symbol=f"__cruxible_step_entry_{step_b.operation_name}__",
+                op_symbol=f"__cruxible_step_op_{step_b.operation_name}__",
+                function_name=step_b.function_name,
+                operation_name=step_b.operation_name,
+                serves=step_b.serves,
+                input_contract=step_b.input_contract,
+                output_contract=step_b.output_contract,
+                out_capture_field=step_b.out_capture_field,
+                record_sets=step_b.record_sets,
+                capture_inputs=step_b.capture_inputs,
+                step_capture_inputs=step_b.step_capture_inputs,
+                optional_files=step_b.optional_files,
+                observed_at_field=step_b.observed_at_field,
+                item_holds=step_b.item_holds,
+                is_intermediate=step_b.is_intermediate,
+                refusals=step_b.refusals,
+                description=step_b.description,
+                file_input_schemas=step_b.file_input_schemas,
+            )
+            for step_b in binding.step_bindings
+        ]
+        return base_bytes + (header + "\n".join(blocks)).encode("utf-8")
+
+    body = _render_cas_step_operation_block(
+        entry_symbol="__cruxible_pipeline_entry__",
+        op_symbol="__cruxible_pipeline_op__",
+        function_name=binding.function_name,
+        operation_name=binding.operation_name,
+        serves=binding.serves,
+        input_contract=binding.input_contract,
+        output_contract=binding.output_contract,
+        out_capture_field=binding.out_capture_field,
+        record_sets=binding.record_sets,
+        capture_inputs=binding.capture_inputs,
+        step_capture_inputs=(),
+        optional_files=binding.optional_files,
+        observed_at_field=binding.observed_at_field,
+        item_holds=binding.item_holds,
+        is_intermediate=False,
+        refusals=binding.refusals,
+        description=binding.description,
+        file_input_schemas=binding.file_input_schemas,
+    )
+    return base_bytes + (header + body).encode("utf-8")
 
 
 def _cas_python_digests(
@@ -1030,6 +1229,41 @@ def cas_python_provider_binding(
     )
 
 
+_PREVIEW_CAS_SHIM_DIRS: ContextVar[list[Path] | None] = ContextVar(
+    "cruxible_preview_cas_shim_dirs", default=None
+)
+
+
+def cleanup_preview_cas_shim_dir(extra_pythonpath: Path | None) -> None:
+    """Best-effort cleanup of one ephemeral preview CAS shim directory under tempdir."""
+    if extra_pythonpath is None:
+        return
+    if not extra_pythonpath.name.startswith("cruxible-preview-cas-"):
+        return
+    try:
+        extra_pythonpath.resolve().relative_to(Path(tempfile.gettempdir()).resolve())
+    except ValueError:
+        return
+    try:
+        os.chmod(extra_pythonpath, 0o700)
+        shutil.rmtree(extra_pythonpath, ignore_errors=True)
+    except OSError:
+        pass
+
+
+@contextmanager
+def preview_cas_shim_scope() -> Iterator[None]:
+    """Track every preview CAS shim dir materialized in scope and remove all on exit."""
+    tracked: list[Path] = []
+    token = _PREVIEW_CAS_SHIM_DIRS.set(tracked)
+    try:
+        yield
+    finally:
+        _PREVIEW_CAS_SHIM_DIRS.reset(token)
+        for path in tracked:
+            cleanup_preview_cas_shim_dir(path)
+
+
 def bind_cas_python_provider(
     accepted_provider: AcceptedProvider,
     operation: DeclaredOperation,
@@ -1056,12 +1290,17 @@ def bind_cas_python_provider(
     dist = provider.runtime_artifact.distribution
     assert isinstance(dist, ProviderCasSourcePin)
 
+    from cruxible_core.storage.preview_fence import is_previewing
+
     if bodies is None:
         raise ProviderLocalRuntimeRefused(
             "environment_divergence", "CAS body store is unavailable for CAS Python execution"
         )
     try:
-        raw = bytes(bodies.read(dist.sha256, access=_CAS_CODE_ACCESS))
+        if is_previewing() and hasattr(bodies, "read_readonly"):
+            raw = bytes(bodies.read_readonly(dist.sha256, access=_CAS_CODE_ACCESS))
+        else:
+            raw = bytes(bodies.read(dist.sha256, access=_CAS_CODE_ACCESS))
     except Exception as exc:
         raise ProviderLocalRuntimeRefused(
             "artifact_hash_mismatch",
@@ -1073,7 +1312,14 @@ def bind_cas_python_provider(
             expected_digest=dist.sha256,
             filename=dist.filename,
             function_name=dist.binding.function_name,
-            step_functions=tuple(fn for _step_id, fn in dist.binding.steps),
+            step_functions=tuple(
+                dict.fromkeys(
+                    (
+                        *(fn for _step_id, fn in dist.binding.steps),
+                        *(step.function_name for step in dist.binding.step_bindings),
+                    )
+                )
+            ),
         )
     except RequestRefusedError as exc:
         raise ProviderLocalRuntimeRefused(
@@ -1086,7 +1332,6 @@ def bind_cas_python_provider(
     staged_hex = staged_digest.removeprefix("sha256:")
     module_name = cas_python_module_name(dist.sha256)
     cache_root = state_root / "daemon" / "cas-python-cache"
-    cache_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     target_dir = cache_root / staged_hex
     module_path = target_dir / f"{module_name}.py"
 
@@ -1095,7 +1340,47 @@ def bind_cas_python_provider(
             raise ProviderLocalRuntimeRefused(
                 "cache_integrity", "cached CAS Python shim digest does not reproduce"
             )
+    elif is_previewing():
+        preview_dir = (
+            Path(tempfile.gettempdir()) / f"cruxible-preview-cas-{os.getpid()}-{staged_hex}"
+        )
+        preview_module = preview_dir / f"{module_name}.py"
+        if preview_module.is_file():
+            if _sha256_bytes(preview_module.read_bytes()) != staged_digest:
+                raise ProviderLocalRuntimeRefused(
+                    "cache_integrity", "preview CAS Python shim digest does not reproduce"
+                )
+            target_dir = preview_dir
+        else:
+            tmp_dir = Path(tempfile.mkdtemp(prefix=f"cruxible-preview-cas-{staged_hex[:12]}-"))
+            try:
+                tmp_file = tmp_dir / f"{module_name}.py"
+                tmp_file.write_bytes(staged_bytes)
+                os.chmod(tmp_file, 0o400)
+                os.chmod(tmp_dir, 0o500)
+                try:
+                    os.replace(tmp_dir, preview_dir)
+                except OSError:
+                    os.chmod(tmp_dir, 0o700)
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    if (
+                        not preview_module.is_file()
+                        or _sha256_bytes(preview_module.read_bytes()) != staged_digest
+                    ):
+                        raise ProviderLocalRuntimeRefused(
+                            "cache_integrity", "failed to materialize preview CAS Python shim"
+                        ) from None
+                target_dir = preview_dir
+            except Exception:
+                if tmp_dir.exists():
+                    os.chmod(tmp_dir, 0o700)
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                raise
+        tracked_preview = _PREVIEW_CAS_SHIM_DIRS.get()
+        if tracked_preview is not None and target_dir not in tracked_preview:
+            tracked_preview.append(target_dir)
     else:
+        cache_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         tmp_dir = Path(tempfile.mkdtemp(prefix=f".cas-{staged_hex[:12]}-", dir=cache_root))
         try:
             tmp_file = tmp_dir / f"{module_name}.py"
@@ -1492,7 +1777,14 @@ def staged_provider_activation(
                     expected_digest=dist.sha256,
                     filename=dist.filename,
                     function_name=dist.binding.function_name,
-                    step_functions=tuple(fn for _step_id, fn in dist.binding.steps),
+                    step_functions=tuple(
+                        dict.fromkeys(
+                            (
+                                *(fn for _step_id, fn in dist.binding.steps),
+                                *(step.function_name for step in dist.binding.step_bindings),
+                            )
+                        )
+                    ),
                 )
                 resolve_shared_cas_runtime_interpreter()
             elif isinstance(dist, ProviderCasWheelPin):

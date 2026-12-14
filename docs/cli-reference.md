@@ -1237,7 +1237,6 @@ cruxible provider install NAME[==VERSION] | WHEEL [--lock FILE]
   [--dependency WHEEL]... [--extra NAME]... [--control-domain NAME] [--reverify]
   [--move [--only NAME]...] [--dry-run|--commit] [--at OID] [--json]
 cruxible provider publish FILE [--name NAME] [--version VERSION]
-  [--pipeline NAME [--capability NAME@N] [--fn FUNCTION]]
   [--move [--only NAME]...] [--control-domain NAME] [--runtime-wheel WHEEL]
   [--dependency WHEEL]... [--build-dependency WHEEL]... [--wheelhouse DIR] [--declares FILE] [--offline]
   [--dry-run|--commit] [--at OID] [--json]
@@ -1329,13 +1328,11 @@ pool. `--runtime-wheel` locks against that runtime wheel and transfers it;
 packager refuses (it fails to import, a `@derive` is invalid, or it defines no
 operation) is reported as that typed error before anything reaches the daemon.
 
-For a plain reducer, `--pipeline NAME` supplies the accepted Procedure’s wrapper metadata.
-Use `--capability NAME.reduce@N` to build against an accepted version of its pure reducer
-Capability before succeeding the Procedure. When changing wrapper metadata such as optional
-file inputs or refusal codes, `pipe.publish_provider(FILE)` takes that metadata from the
-successor draft. After the build is registered, stage the new Procedure and its Lines with
-`tx.stage(pipe, provider=build, carry_lines=True)`. Renew a demoted Mandate with
-`tx.renew_mandate(name, grants="settle", expires="P30D")` under the instance approval policy.
+For declarative pipelines, author `Pipeline(...)` with explicit `output=Emit(...)` or
+`outputs={...}` and stage the Procedure, reducer code, Line, and Mandate atomically with
+`cruxible pipeline stage TARGET` or `tx.stage(pipe, ...)` instead of `provider publish`.
+Renew a demoted Mandate with `tx.renew_mandate(name, grants="settle", expires="P30D")`
+under the instance approval policy.
 
 Retries reuse the prepared installation and an open registration proposal.
 Package updates create a new environment and preserve earlier deployments.
@@ -2738,6 +2735,33 @@ Query-backed blocks detect selected definitions being added, retired, removed,
 or changed. Their backing proves currency, not that handwritten prose lists
 every result. Generate a complete list from an untruncated result and keep that
 separate from freeform prose; sync does not render Markdown or HTML.
+
+## pipeline
+
+~~~text
+cruxible pipeline plan TARGET [--write-types] [--types-out PATH] [--line-name NAME]
+  [--mandate propose|settle|none] [--expires SPAN] [--code PATH]
+  [--binding SLOT=PROVIDER#OP]... [--json]
+cruxible pipeline test TARGET [--isolated] [--inputs FILE] [--from-run RUN_ID]
+  [--evaluation-time ISO8601] [--json]
+cruxible pipeline stage TARGET [--expect-new | --expect-existing] [--because TEXT]
+  [--line-name NAME] [--mandate propose|settle|none] [--expires SPAN]
+  [--expires-at ISO8601] [--valid-from ISO8601] [--renew-mandate]
+  [--replace-mandate NAME] [--mandate-name NAME] [--code PATH]
+  [--binding SLOT=PROVIDER#OP]... [--dry-run] [--json]
+cruxible pipeline replay RUN_ID [--json]
+~~~
+
+`TARGET` uses `<module_or_path.py>:<attr>` syntax (for example `release_gate.py:gate`).
+`cruxible pipeline plan` inspects resolved bindings, grant previews, and generated row-type
+drift without mutating accepted state (and writes row types only with `--write-types`).
+`cruxible pipeline test` simulates locally (`--isolated` makes zero daemon or workspace reads;
+`--from-run` evaluates candidate code against historical run inputs without settling).
+`cruxible pipeline stage` submits a single governed proposal for creation or revision while
+keeping review, approval, activation, and Line enablement separate; `--expect-new` and
+`--expect-existing` are mutually exclusive and refuse mismatches with zero writes.
+`cruxible pipeline replay` re-executes the pinned original Provider code on the daemon against
+the recorded run's historical inputs, coordinate, and evaluation time without mutating state.
 
 ## procedure
 

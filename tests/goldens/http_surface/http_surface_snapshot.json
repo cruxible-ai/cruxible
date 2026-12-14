@@ -177,6 +177,12 @@
   "/api/v1/{instance_id}/procedure-runs/{run_id}": {
     "GET": "ProcedureRunState"
   },
+  "/api/v1/{instance_id}/procedure-runs/{run_id}/replay": {
+    "POST": "ProcedureRunReplayResult"
+  },
+  "/api/v1/{instance_id}/procedure-runs/{run_id}/replay-inputs": {
+    "GET": "ProcedureRunReplayInputs"
+  },
   "/api/v1/{instance_id}/procedures/{name}/measurements": {
     "POST": "ProcedureMeasureResult"
   },

@@ -3144,7 +3144,11 @@ class ProviderLocalRuntimeInvoker:
                     "provider_unavailable",
                     "state root is unavailable for CAS Python provider execution",
                 )
-            from cruxible_core.providers.cas_code import bind_cas_python_provider
+            from cruxible_core.providers.cas_code import (
+                bind_cas_python_provider,
+                cleanup_preview_cas_shim_dir,
+            )
+            from cruxible_core.storage.preview_fence import is_previewing
 
             bound = bind_cas_python_provider(
                 accepted_provider,
@@ -3155,6 +3159,8 @@ class ProviderLocalRuntimeInvoker:
                 allowed_provider_builds=self._allowed_provider_builds,
             )
             if bound.binding != occurrence.local_execution:
+                if is_previewing():
+                    cleanup_preview_cas_shim_dir(bound.extra_pythonpath)
                 raise ProviderLocalRuntimeRefused(
                     "acceptance_divergence",
                     "spawn-time Provider binding differs from the admitted binding",
@@ -3196,6 +3202,11 @@ class ProviderLocalRuntimeInvoker:
         # filesystem sandbox guarantee; any later observed drift is a refusal.
         fresh = self.bind_provider(occurrence=occurrence)
         if fresh != bound:
+            from cruxible_core.providers.cas_code import cleanup_preview_cas_shim_dir
+            from cruxible_core.storage.preview_fence import is_previewing
+
+            if is_previewing():
+                cleanup_preview_cas_shim_dir(fresh.extra_pythonpath)
             raise ProviderLocalRuntimeRefused(
                 "environment_divergence",
                 "Provider binding changed after the durable invocation start",
@@ -4045,6 +4056,46 @@ def _run_child(
     """
 
     enforce_customer_code_execution_supported()
+    from cruxible_core.storage.preview_fence import is_previewing
+
+    if is_previewing() and not getattr(process_leases, "_ephemeral_preview", False):
+        with tempfile.TemporaryDirectory(prefix="cxp-") as preview_root:
+            os.chmod(preview_root, 0o700)
+            preview_leases = ProviderProcessLeaseStore(
+                Path(preview_root) / "l",
+                control_root=Path(preview_root) / "c",
+                diagnostic_sink=process_leases._diagnostic_sink,
+                acquisition_timeout_seconds=process_leases.acquisition_timeout_seconds,
+                recovery_timeout_seconds=process_leases.recovery_timeout_seconds,
+                recovery_aggregate_timeout_seconds=process_leases.recovery_aggregate_timeout_seconds,
+                secret_writer_join_timeout_seconds=process_leases.secret_writer_join_timeout_seconds,
+                stdin_writer_join_timeout_seconds=process_leases.stdin_writer_join_timeout_seconds,
+                descendant_tracker_join_timeout_seconds=(
+                    process_leases.descendant_tracker_join_timeout_seconds
+                ),
+                descendant_tracker_poll_interval_seconds=(
+                    process_leases.descendant_tracker_poll_interval_seconds
+                ),
+                process_group_termination_timeout_seconds=(
+                    process_leases.process_group_termination_timeout_seconds
+                ),
+                ephemeral_preview=True,
+            )
+            try:
+                return _run_child(
+                    interpreter,
+                    entrypoint=entrypoint,
+                    context=context,
+                    budgets=budgets,
+                    secret_fd=secret_fd,
+                    invocation_id=invocation_id,
+                    process_leases=preview_leases,
+                    deadline=deadline,
+                    extra_pythonpath=extra_pythonpath,
+                )
+            finally:
+                preview_leases.close()
+
     started = time.monotonic()
     environment = {
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",

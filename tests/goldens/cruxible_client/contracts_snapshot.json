@@ -11984,6 +11984,14 @@
                 "title": "Description",
                 "type": "string"
               },
+              "file_input_schemas": {
+                "additionalProperties": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "title": "File Input Schemas",
+                "type": "object"
+              },
               "function_name": {
                 "maxLength": 256,
                 "minLength": 1,
@@ -12068,6 +12076,14 @@
                 "title": "Serves",
                 "type": "array"
               },
+              "step_bindings": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/PipelineCasStepBindingMeta"
+                },
+                "title": "Step Bindings",
+                "type": "array"
+              },
               "steps": {
                 "default": [],
                 "items": {
@@ -12095,6 +12111,163 @@
               "output_contract"
             ],
             "title": "PipelineCasBindingMeta",
+            "type": "object"
+          },
+          "PipelineCasStepBindingMeta": {
+            "additionalProperties": false,
+            "description": "Per-step operation binding for a composable multi-step CAS Python pipeline.",
+            "properties": {
+              "capture_inputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Capture Inputs",
+                "type": "array"
+              },
+              "description": {
+                "default": "",
+                "title": "Description",
+                "type": "string"
+              },
+              "file_input_schemas": {
+                "additionalProperties": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "title": "File Input Schemas",
+                "type": "object"
+              },
+              "function_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Function Name",
+                "type": "string"
+              },
+              "input_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Input Contract",
+                "type": "string"
+              },
+              "is_intermediate": {
+                "default": false,
+                "title": "Is Intermediate",
+                "type": "boolean"
+              },
+              "item_holds": {
+                "default": false,
+                "title": "Item Holds",
+                "type": "boolean"
+              },
+              "observed_at_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At Field"
+              },
+              "operation_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Operation Name",
+                "type": "string"
+              },
+              "optional_files": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Optional Files",
+                "type": "array"
+              },
+              "out_capture_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": "reduced",
+                "title": "Out Capture Field"
+              },
+              "output_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Output Contract",
+                "type": "string"
+              },
+              "record_sets": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Record Sets",
+                "type": "array"
+              },
+              "refusals": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Refusals",
+                "type": "object"
+              },
+              "serves": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "title": "Serves",
+                "type": "array"
+              },
+              "step_capture_inputs": {
+                "default": [],
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  ],
+                  "type": "array"
+                },
+                "title": "Step Capture Inputs",
+                "type": "array"
+              },
+              "step_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Step Name",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step_name",
+              "function_name",
+              "operation_name",
+              "serves",
+              "input_contract",
+              "output_contract"
+            ],
+            "title": "PipelineCasStepBindingMeta",
             "type": "object"
           },
           "Presence": {
@@ -70424,6 +70597,1324 @@
         "type": "object"
       },
       "required_fields": []
+    },
+    "ProcedureRunReplayFileCapture": {
+      "fields": {
+        "byte_length": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "byte_length",
+          "required": true,
+          "schema": {
+            "title": "Byte Length",
+            "type": "integer"
+          }
+        },
+        "bytes_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "bytes_digest",
+          "required": true,
+          "schema": {
+            "title": "Bytes Digest",
+            "type": "string"
+          }
+        },
+        "capture_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "capture_digest",
+          "required": true,
+          "schema": {
+            "title": "Capture Digest",
+            "type": "string"
+          }
+        },
+        "content_base64": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "content_base64",
+          "required": true,
+          "schema": {
+            "title": "Content Base64",
+            "type": "string"
+          }
+        },
+        "coordinate": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "coordinate",
+          "required": false,
+          "schema": {
+            "additionalProperties": true,
+            "title": "Coordinate",
+            "type": "object"
+          }
+        },
+        "observed_at": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "observed_at",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Observed At"
+          }
+        },
+        "source_identity": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "source_identity",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Identity"
+          }
+        }
+      },
+      "json_schema": {
+        "additionalProperties": false,
+        "description": "One pinned historical file/source Capture reconstructed strictly from CAS.",
+        "properties": {
+          "byte_length": {
+            "title": "Byte Length",
+            "type": "integer"
+          },
+          "bytes_digest": {
+            "title": "Bytes Digest",
+            "type": "string"
+          },
+          "capture_digest": {
+            "title": "Capture Digest",
+            "type": "string"
+          },
+          "content_base64": {
+            "title": "Content Base64",
+            "type": "string"
+          },
+          "coordinate": {
+            "additionalProperties": true,
+            "title": "Coordinate",
+            "type": "object"
+          },
+          "observed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Observed At"
+          },
+          "source_identity": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Identity"
+          }
+        },
+        "required": [
+          "capture_digest",
+          "content_base64",
+          "byte_length",
+          "bytes_digest"
+        ],
+        "title": "ProcedureRunReplayFileCapture",
+        "type": "object"
+      },
+      "required_fields": [
+        "byte_length",
+        "bytes_digest",
+        "capture_digest",
+        "content_base64"
+      ]
+    },
+    "ProcedureRunReplayInputValue": {
+      "fields": {
+        "absent": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "absent",
+          "required": false,
+          "schema": {
+            "default": false,
+            "title": "Absent",
+            "type": "boolean"
+          }
+        },
+        "file": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "file",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProcedureRunReplayFileCapture"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "files": {
+          "default": [],
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "files",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/ProcedureRunReplayFileCapture"
+            },
+            "title": "Files",
+            "type": "array"
+          }
+        },
+        "kind": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "kind",
+          "required": true,
+          "schema": {
+            "enum": [
+              "file",
+              "files",
+              "state",
+              "value"
+            ],
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "value": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "value",
+          "required": false,
+          "schema": {
+            "default": null,
+            "title": "Value"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "ProcedureRunReplayFileCapture": {
+            "additionalProperties": false,
+            "description": "One pinned historical file/source Capture reconstructed strictly from CAS.",
+            "properties": {
+              "byte_length": {
+                "title": "Byte Length",
+                "type": "integer"
+              },
+              "bytes_digest": {
+                "title": "Bytes Digest",
+                "type": "string"
+              },
+              "capture_digest": {
+                "title": "Capture Digest",
+                "type": "string"
+              },
+              "content_base64": {
+                "title": "Content Base64",
+                "type": "string"
+              },
+              "coordinate": {
+                "additionalProperties": true,
+                "title": "Coordinate",
+                "type": "object"
+              },
+              "observed_at": {
+                "anyOf": [
+                  {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At"
+              },
+              "source_identity": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Identity"
+              }
+            },
+            "required": [
+              "capture_digest",
+              "content_base64",
+              "byte_length",
+              "bytes_digest"
+            ],
+            "title": "ProcedureRunReplayFileCapture",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "One historical pipeline input value extracted from a recorded run for candidate testing.",
+        "properties": {
+          "absent": {
+            "default": false,
+            "title": "Absent",
+            "type": "boolean"
+          },
+          "file": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProcedureRunReplayFileCapture"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "files": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/ProcedureRunReplayFileCapture"
+            },
+            "title": "Files",
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "file",
+              "files",
+              "state",
+              "value"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "value": {
+            "default": null,
+            "title": "Value"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "ProcedureRunReplayInputValue",
+        "type": "object"
+      },
+      "required_fields": [
+        "kind"
+      ]
+    },
+    "ProcedureRunReplayInputs": {
+      "fields": {
+        "bound_coordinate": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "bound_coordinate",
+          "required": true,
+          "schema": {
+            "$ref": "#/$defs/AcceptedCoordinate"
+          }
+        },
+        "evaluation_time": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "evaluation_time",
+          "required": true,
+          "schema": {
+            "format": "date-time",
+            "title": "Evaluation Time",
+            "type": "string"
+          }
+        },
+        "inputs": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "inputs",
+          "required": false,
+          "schema": {
+            "additionalProperties": {
+              "$ref": "#/$defs/ProcedureRunReplayInputValue"
+            },
+            "title": "Inputs",
+            "type": "object"
+          }
+        },
+        "procedure_name": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "procedure_name",
+          "required": true,
+          "schema": {
+            "title": "Procedure Name",
+            "type": "string"
+          }
+        },
+        "recorded": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "recorded",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Recorded"
+          }
+        },
+        "recorded_holds": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "recorded_holds",
+          "required": false,
+          "schema": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Recorded Holds",
+            "type": "array"
+          }
+        },
+        "recorded_refusal": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "recorded_refusal",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProcedureRunReplayRefusal"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "run_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "run_id",
+          "required": true,
+          "schema": {
+            "title": "Run Id",
+            "type": "string"
+          }
+        },
+        "step_outputs": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "step_outputs",
+          "required": false,
+          "schema": {
+            "additionalProperties": true,
+            "title": "Step Outputs",
+            "type": "object"
+          }
+        },
+        "tag": {
+          "default": "cruxible-procedure-run-replay-inputs-v1",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "tag",
+          "required": false,
+          "schema": {
+            "const": "cruxible-procedure-run-replay-inputs-v1",
+            "default": "cruxible-procedure-run-replay-inputs-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "AcceptedCoordinate": {
+            "additionalProperties": false,
+            "description": "Path-free public handle for one fully verified accepted generation.",
+            "properties": {
+              "compiler_digest": {
+                "title": "Compiler Digest",
+                "type": "string"
+              },
+              "generation_root": {
+                "title": "Generation Root",
+                "type": "string"
+              },
+              "git_oid": {
+                "title": "Git Oid",
+                "type": "string"
+              },
+              "semantic_root": {
+                "title": "Semantic Root",
+                "type": "string"
+              },
+              "tag": {
+                "const": "playbill-accepted-coordinate-v1",
+                "default": "playbill-accepted-coordinate-v1",
+                "title": "Tag",
+                "type": "string"
+              }
+            },
+            "required": [
+              "git_oid",
+              "semantic_root",
+              "generation_root",
+              "compiler_digest"
+            ],
+            "title": "AcceptedCoordinate",
+            "type": "object"
+          },
+          "ProcedureRunReplayFileCapture": {
+            "additionalProperties": false,
+            "description": "One pinned historical file/source Capture reconstructed strictly from CAS.",
+            "properties": {
+              "byte_length": {
+                "title": "Byte Length",
+                "type": "integer"
+              },
+              "bytes_digest": {
+                "title": "Bytes Digest",
+                "type": "string"
+              },
+              "capture_digest": {
+                "title": "Capture Digest",
+                "type": "string"
+              },
+              "content_base64": {
+                "title": "Content Base64",
+                "type": "string"
+              },
+              "coordinate": {
+                "additionalProperties": true,
+                "title": "Coordinate",
+                "type": "object"
+              },
+              "observed_at": {
+                "anyOf": [
+                  {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At"
+              },
+              "source_identity": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Identity"
+              }
+            },
+            "required": [
+              "capture_digest",
+              "content_base64",
+              "byte_length",
+              "bytes_digest"
+            ],
+            "title": "ProcedureRunReplayFileCapture",
+            "type": "object"
+          },
+          "ProcedureRunReplayInputValue": {
+            "additionalProperties": false,
+            "description": "One historical pipeline input value extracted from a recorded run for candidate testing.",
+            "properties": {
+              "absent": {
+                "default": false,
+                "title": "Absent",
+                "type": "boolean"
+              },
+              "file": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ProcedureRunReplayFileCapture"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "files": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/ProcedureRunReplayFileCapture"
+                },
+                "title": "Files",
+                "type": "array"
+              },
+              "kind": {
+                "enum": [
+                  "file",
+                  "files",
+                  "state",
+                  "value"
+                ],
+                "title": "Kind",
+                "type": "string"
+              },
+              "value": {
+                "default": null,
+                "title": "Value"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "title": "ProcedureRunReplayInputValue",
+            "type": "object"
+          },
+          "ProcedureRunReplayRefusal": {
+            "additionalProperties": false,
+            "description": "Typed refusal observed either in the recorded run or during pinned replay.\n\nNext: Inspect ``code``, ``detail_code``, ``details``, ``budget``, ``message``, and\n``node_id``; compare recorded vs replayed refusals or run\n``pipe.test(cx, from_run=run_id)`` against a candidate reducer.",
+            "properties": {
+              "budget": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Budget"
+              },
+              "code": {
+                "title": "Code",
+                "type": "string"
+              },
+              "detail_code": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Detail Code"
+              },
+              "details": {
+                "title": "Details"
+              },
+              "message": {
+                "title": "Message",
+                "type": "string"
+              },
+              "node_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Node Id"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "title": "ProcedureRunReplayRefusal",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "Read-only historical run inputs and recorded output for ``pipe.test(cx, from_run=...)``.",
+        "properties": {
+          "bound_coordinate": {
+            "$ref": "#/$defs/AcceptedCoordinate"
+          },
+          "evaluation_time": {
+            "format": "date-time",
+            "title": "Evaluation Time",
+            "type": "string"
+          },
+          "inputs": {
+            "additionalProperties": {
+              "$ref": "#/$defs/ProcedureRunReplayInputValue"
+            },
+            "title": "Inputs",
+            "type": "object"
+          },
+          "procedure_name": {
+            "title": "Procedure Name",
+            "type": "string"
+          },
+          "recorded": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Recorded"
+          },
+          "recorded_holds": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Recorded Holds",
+            "type": "array"
+          },
+          "recorded_refusal": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProcedureRunReplayRefusal"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "step_outputs": {
+            "additionalProperties": true,
+            "title": "Step Outputs",
+            "type": "object"
+          },
+          "tag": {
+            "const": "cruxible-procedure-run-replay-inputs-v1",
+            "default": "cruxible-procedure-run-replay-inputs-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "procedure_name",
+          "bound_coordinate",
+          "evaluation_time"
+        ],
+        "title": "ProcedureRunReplayInputs",
+        "type": "object"
+      },
+      "required_fields": [
+        "bound_coordinate",
+        "evaluation_time",
+        "procedure_name",
+        "run_id"
+      ]
+    },
+    "ProcedureRunReplayRefusal": {
+      "fields": {
+        "budget": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "budget",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Budget"
+          }
+        },
+        "code": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "code",
+          "required": true,
+          "schema": {
+            "title": "Code",
+            "type": "string"
+          }
+        },
+        "detail_code": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "detail_code",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Detail Code"
+          }
+        },
+        "details": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "details",
+          "required": false,
+          "schema": {
+            "title": "Details"
+          }
+        },
+        "message": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "message",
+          "required": true,
+          "schema": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "node_id": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "node_id",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Node Id"
+          }
+        }
+      },
+      "json_schema": {
+        "additionalProperties": false,
+        "description": "Typed refusal observed either in the recorded run or during pinned replay.\n\nNext: Inspect ``code``, ``detail_code``, ``details``, ``budget``, ``message``, and\n``node_id``; compare recorded vs replayed refusals or run\n``pipe.test(cx, from_run=run_id)`` against a candidate reducer.",
+        "properties": {
+          "budget": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Budget"
+          },
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "detail_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Detail Code"
+          },
+          "details": {
+            "title": "Details"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "node_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Node Id"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "ProcedureRunReplayRefusal",
+        "type": "object"
+      },
+      "required_fields": [
+        "code",
+        "message"
+      ]
+    },
+    "ProcedureRunReplayRequest": {
+      "fields": {
+        "tag": {
+          "default": "cruxible-procedure-run-replay-request-v1",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "tag",
+          "required": false,
+          "schema": {
+            "const": "cruxible-procedure-run-replay-request-v1",
+            "default": "cruxible-procedure-run-replay-request-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "additionalProperties": false,
+        "description": "Read-only request to re-execute a recorded run's pinned original Provider code.",
+        "properties": {
+          "tag": {
+            "const": "cruxible-procedure-run-replay-request-v1",
+            "default": "cruxible-procedure-run-replay-request-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "title": "ProcedureRunReplayRequest",
+        "type": "object"
+      },
+      "required_fields": []
+    },
+    "ProcedureRunReplayResult": {
+      "fields": {
+        "bound_coordinate": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "bound_coordinate",
+          "required": true,
+          "schema": {
+            "$ref": "#/$defs/AcceptedCoordinate"
+          }
+        },
+        "evaluation_time": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "evaluation_time",
+          "required": true,
+          "schema": {
+            "format": "date-time",
+            "title": "Evaluation Time",
+            "type": "string"
+          }
+        },
+        "matched": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "matched",
+          "required": true,
+          "schema": {
+            "title": "Matched",
+            "type": "boolean"
+          }
+        },
+        "procedure_name": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "procedure_name",
+          "required": true,
+          "schema": {
+            "title": "Procedure Name",
+            "type": "string"
+          }
+        },
+        "provider_digests": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "provider_digests",
+          "required": false,
+          "schema": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Provider Digests",
+            "type": "object"
+          }
+        },
+        "recorded": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "recorded",
+          "required": false,
+          "schema": {
+            "default": null,
+            "title": "Recorded"
+          }
+        },
+        "recorded_refusal": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "recorded_refusal",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProcedureRunReplayRefusal"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "replayed": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "replayed",
+          "required": false,
+          "schema": {
+            "default": null,
+            "title": "Replayed"
+          }
+        },
+        "replayed_refusal": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "replayed_refusal",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProcedureRunReplayRefusal"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "run_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "run_id",
+          "required": true,
+          "schema": {
+            "title": "Run Id",
+            "type": "string"
+          }
+        },
+        "step_outputs": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "step_outputs",
+          "required": false,
+          "schema": {
+            "additionalProperties": true,
+            "title": "Step Outputs",
+            "type": "object"
+          }
+        },
+        "tag": {
+          "default": "cruxible-procedure-run-replay-v1",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "tag",
+          "required": false,
+          "schema": {
+            "const": "cruxible-procedure-run-replay-v1",
+            "default": "cruxible-procedure-run-replay-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "AcceptedCoordinate": {
+            "additionalProperties": false,
+            "description": "Path-free public handle for one fully verified accepted generation.",
+            "properties": {
+              "compiler_digest": {
+                "title": "Compiler Digest",
+                "type": "string"
+              },
+              "generation_root": {
+                "title": "Generation Root",
+                "type": "string"
+              },
+              "git_oid": {
+                "title": "Git Oid",
+                "type": "string"
+              },
+              "semantic_root": {
+                "title": "Semantic Root",
+                "type": "string"
+              },
+              "tag": {
+                "const": "playbill-accepted-coordinate-v1",
+                "default": "playbill-accepted-coordinate-v1",
+                "title": "Tag",
+                "type": "string"
+              }
+            },
+            "required": [
+              "git_oid",
+              "semantic_root",
+              "generation_root",
+              "compiler_digest"
+            ],
+            "title": "AcceptedCoordinate",
+            "type": "object"
+          },
+          "ProcedureRunReplayRefusal": {
+            "additionalProperties": false,
+            "description": "Typed refusal observed either in the recorded run or during pinned replay.\n\nNext: Inspect ``code``, ``detail_code``, ``details``, ``budget``, ``message``, and\n``node_id``; compare recorded vs replayed refusals or run\n``pipe.test(cx, from_run=run_id)`` against a candidate reducer.",
+            "properties": {
+              "budget": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Budget"
+              },
+              "code": {
+                "title": "Code",
+                "type": "string"
+              },
+              "detail_code": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Detail Code"
+              },
+              "details": {
+                "title": "Details"
+              },
+              "message": {
+                "title": "Message",
+                "type": "string"
+              },
+              "node_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Node Id"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "title": "ProcedureRunReplayRefusal",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "Result of daemon-side pinned original replay (read-only; never mutates accepted state).\n\nNext: Check ``matched`` (True when replayed output reproduces ``recorded``), inspect\n``recorded`` vs ``replayed`` and ``step_outputs``, or test candidate code with\n``pipe.test(cx, from_run=result.run_id)``.",
+        "properties": {
+          "bound_coordinate": {
+            "$ref": "#/$defs/AcceptedCoordinate"
+          },
+          "evaluation_time": {
+            "format": "date-time",
+            "title": "Evaluation Time",
+            "type": "string"
+          },
+          "matched": {
+            "title": "Matched",
+            "type": "boolean"
+          },
+          "procedure_name": {
+            "title": "Procedure Name",
+            "type": "string"
+          },
+          "provider_digests": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Provider Digests",
+            "type": "object"
+          },
+          "recorded": {
+            "default": null,
+            "title": "Recorded"
+          },
+          "recorded_refusal": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProcedureRunReplayRefusal"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "replayed": {
+            "default": null,
+            "title": "Replayed"
+          },
+          "replayed_refusal": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProcedureRunReplayRefusal"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "step_outputs": {
+            "additionalProperties": true,
+            "title": "Step Outputs",
+            "type": "object"
+          },
+          "tag": {
+            "const": "cruxible-procedure-run-replay-v1",
+            "default": "cruxible-procedure-run-replay-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "procedure_name",
+          "bound_coordinate",
+          "evaluation_time",
+          "matched"
+        ],
+        "title": "ProcedureRunReplayResult",
+        "type": "object"
+      },
+      "required_fields": [
+        "bound_coordinate",
+        "evaluation_time",
+        "matched",
+        "procedure_name",
+        "run_id"
+      ]
     },
     "ProcedureRunState": {
       "fields": {

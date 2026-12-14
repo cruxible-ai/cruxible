@@ -38,6 +38,7 @@ from cruxible_core.exhaust.records import (
 from cruxible_core.indexes.keyset import rows_before
 from cruxible_core.indexes.resident import ResidentConnections
 from cruxible_core.indexes.sql_batch import insert_rows
+from cruxible_core.storage.preview_fence import is_previewing
 from cruxible_core.storage.read_positions import unpositioned_operation
 
 if TYPE_CHECKING:
@@ -1014,6 +1015,59 @@ class JournalIndex:
         self.path = backend.root / "event-index.sqlite3"
         self.dirty = backend.root / "index-dirty"
 
+    def _open_preview_memory(self) -> sqlite3.Connection:
+        """Open a strictly read-only in-memory snapshot of the journal index during preview.
+
+        Copies any existing index file without creating WAL/SHM sidecars or mutating disk,
+        then catches up any dirty markers in memory without unlinking them on disk.
+        """
+        conn = sqlite3.connect(":memory:", check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            if self.path.is_symlink():
+                raise JournalIntegrityError("journal index must be a regular file")
+            loaded = False
+            if self.path.is_file():
+                wal_path = Path(f"{self.path}-wal")
+                has_wal = wal_path.exists() and wal_path.stat().st_size > 0
+                uri = (
+                    f"file:{self.path}?mode=ro"
+                    if has_wal
+                    else f"file:{self.path}?mode=ro&immutable=1"
+                )
+                try:
+                    source = sqlite3.connect(uri, uri=True, timeout=30.0, check_same_thread=False)
+                    try:
+                        source.backup(conn)
+                    finally:
+                        source.close()
+                    if conn.execute("PRAGMA user_version").fetchone()[0] == _SCHEMA_VERSION:
+                        loaded = True
+                except sqlite3.OperationalError:
+                    loaded = False
+            if not loaded:
+                _rebuild_schema(conn)
+                if self.backend._streams_root.is_dir():
+                    for identity in self.backend._streams_root.glob("*/*/identity.json"):
+                        raw = json.loads(identity.read_bytes())
+                        self._sync(
+                            conn,
+                            JournalStreamIdentityV1.model_validate(raw["stream"]),
+                            raw["partition_id"],
+                        )
+            elif self.dirty.exists():
+                for marker in self.dirty.iterdir():
+                    raw = json.loads(marker.read_bytes())
+                    self._sync(
+                        conn,
+                        JournalStreamIdentityV1.model_validate(raw["stream"]),
+                        raw["partition_id"],
+                    )
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
     def _open(self) -> sqlite3.Connection:
         """Connect, migrate and initialize the index file once for this process."""
 
@@ -1066,7 +1120,18 @@ class JournalIndex:
         The operation's writes commit when the block exits and roll back when it
         raises; a nested block shares the outer block's transaction. Dirty
         partitions are caught up first, as on every open before.
+
+        Inside ``previewing()`` nothing on disk is created, synced, or unlinked:
+        reads run against an in-memory snapshot.
         """
+
+        if is_previewing():
+            conn = self._open_preview_memory()
+            try:
+                yield conn
+            finally:
+                conn.close()
+            return
 
         with _RESIDENT.transaction(
             self.path,

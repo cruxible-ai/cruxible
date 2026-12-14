@@ -890,14 +890,9 @@ def test_publish_renders_the_build_the_move_and_the_proposal(
             "--offline",
             "--wheelhouse",
             str(tmp_path),
-            "--pipeline",
-            "inc",
-            "--capability",
-            "inc.reduce@2",
         ],
     )
     assert result.exit_code == 0, result.output
-    assert seen["capability"] == "inc.reduce@2"
     assert seen["wheelhouse"] == tmp_path
     assert seen["move"] is True and seen["only"] == ("Line:inc",) and seen["offline"] is True
     assert "Built local-inc 0.0.0.dev7 (local_inc.py): local.increment" in result.output
@@ -905,6 +900,11 @@ def test_publish_renders_the_build_the_move_and_the_proposal(
     assert "successor: Line:inc: local-inc/old -> local-inc/abc" in result.output
     assert "retains observation settle on inc.value; retains Line enablement" in result.output
     assert "Proposal: prop-1" in result.output
+
+    # Retired declarative pipeline flags are rejected cleanly on `provider publish`.
+    for retired in (["--pipeline", "inc"], ["--capability", "inc.reduce@2"], ["--fn", "reduce"]):
+        retired_res = runner.invoke(cli, ["provider", "publish", str(file), *retired])
+        assert retired_res.exit_code == 2 and "No such option" in retired_res.output
     as_json = runner.invoke(cli, ["provider", "publish", str(file), "--json"])
     assert as_json.exit_code == 0, as_json.output
     document = json.loads(as_json.output)

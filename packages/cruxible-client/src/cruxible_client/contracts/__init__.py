@@ -705,6 +705,24 @@ if TYPE_CHECKING:
     from cruxible_client.contracts.principals import (
         AuthoringRefusal as AuthoringRefusal,
     )
+    from cruxible_client.contracts.procedure_replay import (
+        ProcedureRunReplayFileCapture as ProcedureRunReplayFileCapture,
+    )
+    from cruxible_client.contracts.procedure_replay import (
+        ProcedureRunReplayInputs as ProcedureRunReplayInputs,
+    )
+    from cruxible_client.contracts.procedure_replay import (
+        ProcedureRunReplayInputValue as ProcedureRunReplayInputValue,
+    )
+    from cruxible_client.contracts.procedure_replay import (
+        ProcedureRunReplayRefusal as ProcedureRunReplayRefusal,
+    )
+    from cruxible_client.contracts.procedure_replay import (
+        ProcedureRunReplayRequest as ProcedureRunReplayRequest,
+    )
+    from cruxible_client.contracts.procedure_replay import (
+        ProcedureRunReplayResult as ProcedureRunReplayResult,
+    )
     from cruxible_client.contracts.procedures.artifacts import (
         ProcedureNodeSupport as ProcedureNodeSupport,
     )
@@ -1327,6 +1345,30 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "cruxible_client.contracts.procedures.results",
         "ProcedureRunReceiptWithheld",
     ),
+    "ProcedureRunReplayFileCapture": (
+        "cruxible_client.contracts.procedure_replay",
+        "ProcedureRunReplayFileCapture",
+    ),
+    "ProcedureRunReplayInputValue": (
+        "cruxible_client.contracts.procedure_replay",
+        "ProcedureRunReplayInputValue",
+    ),
+    "ProcedureRunReplayInputs": (
+        "cruxible_client.contracts.procedure_replay",
+        "ProcedureRunReplayInputs",
+    ),
+    "ProcedureRunReplayRefusal": (
+        "cruxible_client.contracts.procedure_replay",
+        "ProcedureRunReplayRefusal",
+    ),
+    "ProcedureRunReplayRequest": (
+        "cruxible_client.contracts.procedure_replay",
+        "ProcedureRunReplayRequest",
+    ),
+    "ProcedureRunReplayResult": (
+        "cruxible_client.contracts.procedure_replay",
+        "ProcedureRunReplayResult",
+    ),
     "ProcedureRunState": ("cruxible_client.contracts._root", "ProcedureRunState"),
     "ProcedureRunnable": ("cruxible_client.contracts.procedures.artifacts", "ProcedureRunnable"),
     "ProcedureSourceObservation": (
@@ -1779,6 +1821,12 @@ __all__ = [
     "ProcedureRunAttributionWithheld",
     "ProcedureRunReceipt",
     "ProcedureRunReceiptWithheld",
+    "ProcedureRunReplayFileCapture",
+    "ProcedureRunReplayInputValue",
+    "ProcedureRunReplayInputs",
+    "ProcedureRunReplayRefusal",
+    "ProcedureRunReplayRequest",
+    "ProcedureRunReplayResult",
     "ProcedureRunState",
     "ProcedureRunnable",
     "ProcedureSourceObservation",

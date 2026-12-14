@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import ast
 import base64
+import builtins
+import enum
 import hashlib
 import inspect
 import json
@@ -30,7 +32,7 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, is_typeddict
 
 from cruxible_client.contracts._cas_python_ast import (
     ALLOWED_CAS_PYTHON_ROOT_MODULES,
@@ -41,6 +43,7 @@ from cruxible_client.contracts._cas_python_ast import (
 )
 from cruxible_client.contracts._provider_shared import (
     PipelineCasBindingMeta,
+    PipelineCasStepBindingMeta,
     ProviderCasWheelDependencyPin,
 )
 from cruxible_client.contracts.authoring.inputs import ProviderCodeInput
@@ -105,6 +108,66 @@ def current_tx_pending_definitions() -> tuple[WriteDefinitionInput, ...]:
 
 
 @dataclass(frozen=True)
+class DeriveSpec:
+    """One pure Python reducer step inside a composable ``Pipeline(..., steps={...})``."""
+
+    fn: Callable[..., Any]
+    inputs: tuple[tuple[str, str], ...] | None = None
+    description: str | None = None
+
+
+def Derive(  # noqa: N802
+    fn: Callable[..., Any],
+    *,
+    inputs: Sequence[str] | Mapping[str, str] | None = None,
+    description: str | None = None,
+) -> DeriveSpec:
+    """Declare one composable pure Python reducer step for ``Pipeline(..., steps={...})``.
+
+    ``inputs`` accepts either a sequence of matching names (``["feed", "parse"]`` ->
+    ``{"feed": "feed", "parse": "parse"}``) or a ``{param_name: upstream_name}`` mapping
+    referencing declared pipeline inputs or earlier ``Derive`` steps. When ``inputs`` is
+    omitted, parameter names of ``fn`` bind directly to matching declared inputs or steps.
+
+    Next: pass ``steps={"step_name": Derive(fn, inputs=...)}`` to ``Pipeline(...)``
+    with explicit ``output=Emit(...)`` or ``outputs={...}``.
+    """
+    from cruxible_client.authoring.pipeline import PipelineError
+
+    if not callable(fn):
+        raise PipelineError(f"Derive() expects a callable function, got {type(fn).__name__}")
+    normalized_inputs: tuple[tuple[str, str], ...] | None
+    if inputs is None:
+        normalized_inputs = None
+    elif isinstance(inputs, Mapping):
+        pairs: list[tuple[str, str]] = []
+        for param_name, upstream_name in inputs.items():
+            if not isinstance(param_name, str) or not isinstance(upstream_name, str):
+                raise PipelineError("Derive(inputs={...}) keys and values must be strings.")
+            pairs.append((param_name, upstream_name))
+        normalized_inputs = tuple(pairs)
+    elif isinstance(inputs, (str, bytes, bytearray)):
+        raise PipelineError(
+            "Derive(inputs=...) expects a sequence of input/step names or a {param: upstream} "
+            f"mapping, got {type(inputs).__name__}"
+        )
+    else:
+        pairs = []
+        seen_names: set[str] = set()
+        for name in inputs:
+            if not isinstance(name, str):
+                raise PipelineError(
+                    f"Derive(inputs=[...]) entries must be strings, got {type(name).__name__}"
+                )
+            if name in seen_names:
+                raise PipelineError(f"Derive(inputs=[...]) lists duplicate name {name!r}.")
+            seen_names.add(name)
+            pairs.append((name, name))
+        normalized_inputs = tuple(pairs)
+    return DeriveSpec(fn=fn, inputs=normalized_inputs, description=description)
+
+
+@dataclass(frozen=True)
 class EmitSpec:
     """Client-free pipeline target specification resolved against accepted + staged schema."""
 
@@ -115,6 +178,7 @@ class EmitSpec:
     replaces: Sequence[Any] | None = None
     key: Mapping[str, str] | None = None
     records: str | None = None
+    from_step: str | None = None
 
 
 def Emit(  # noqa: N802
@@ -126,11 +190,15 @@ def Emit(  # noqa: N802
     replaces: Sequence[Any] | None = None,
     key: Mapping[str, str] | None = None,
     records: str | None = None,
+    from_step: str | None = None,
 ) -> EmitSpec:
-    """Declare a pipeline target without requiring a daemon connection.
+    """Declare an explicit pipeline target without requiring a daemon connection.
 
     Resolved atomically against accepted base + staged ``tx.schema(...)`` at
-    ``tx.stage(pipe, ...)`` or ``pipe.plan(cx, ...)``.
+    ``tx.stage(pipe, ...)`` or ``pipe.plan(cx, ...)``. Pass ``from_step=`` when a
+    multi-step ``steps=`` pipeline has more than one terminal step.
+
+    Next: pass ``output=Emit(...)`` or ``outputs={...}`` to ``Pipeline(...)``.
     """
     return EmitSpec(
         model_or_kind=model_or_kind,
@@ -140,6 +208,7 @@ def Emit(  # noqa: N802
         replaces=replaces,
         key=key,
         records=records,
+        from_step=from_step,
     )
 
 
@@ -196,28 +265,47 @@ class _ReadFactory:
 
     @staticmethod
     def file(
-        path_or_name: str,
+        path_or_name: str | None = None,
         *,
         name: str | None = None,
         path: str | None = None,
         glob: str | None = None,
         max_files: int = 100,
         optional: bool = False,
+        model: Any = None,
         capture_contract: str | None = None,
         logical_source: str | None = None,
         path_param: str | None = None,
         workspace: str | None = None,
     ) -> FilePipelineInput:
-        from cruxible_client.authoring.pipeline import FilePipelineInput
+        from cruxible_client.authoring.pipeline import FilePipelineInput, PipelineError
 
+        inferred_name = False
         if path is None and glob is None:
+            if path_or_name is None:
+                raise PipelineError("Read.file() requires a workspace file path or glob=.")
             eff_path: str | None = path_or_name
             stem = Path(path_or_name).stem or "file"
             clean_stem = re.sub(r"[^a-zA-Z0-9_]", "_", stem).strip("_").lower() or "file"
+            if not clean_stem[0].isalpha():
+                clean_stem = f"file_{clean_stem}"
             eff_name = name or clean_stem
-        else:
+            inferred_name = name is None
+        elif path_or_name is not None:
             eff_name = name or path_or_name
             eff_path = path
+        else:
+            src_hint = path or glob or "files"
+            first_seg = next(
+                (seg for seg in Path(src_hint).parts if seg and "*" not in seg and "?" not in seg),
+                "files",
+            )
+            clean_seg = re.sub(r"[^a-zA-Z0-9_]", "_", Path(first_seg).stem).strip("_").lower()
+            if not clean_seg or not clean_seg[0].isalpha():
+                clean_seg = "files"
+            eff_name = name or clean_seg
+            eff_path = path
+            inferred_name = name is None
         eff_cc = capture_contract or f"{eff_name}.raw"
         eff_logical = logical_source or eff_cc
         return FilePipelineInput(
@@ -228,9 +316,10 @@ class _ReadFactory:
             glob=glob,
             max_files=max_files,
             optional=optional,
+            model=model,
             path_param=path_param or f"{eff_name}_path",
             workspace=workspace,
-            _name_inferred=name is None and path is None and glob is None,
+            _name_inferred=inferred_name,
             _cc_inferred=capture_contract is None,
         )
 
@@ -722,6 +811,8 @@ def _same_typed_value(a: Any, b: Any) -> bool:
         return False
     if isinstance(a, float):
         return struct.pack("!d", a) == struct.pack("!d", b)
+    if isinstance(a, re.Pattern):
+        return bool(a.pattern == b.pattern and a.flags == b.flags)
     if isinstance(a, (list, tuple)):
         return len(a) == len(b) and all(_same_typed_value(x, y) for x, y in zip(a, b, strict=True))
     if isinstance(a, (set, frozenset)):
@@ -733,20 +824,293 @@ def _same_typed_value(a: Any, b: Any) -> bool:
     return bool(a == b)
 
 
-def _eval_static_expr(
+_PURE_BUILTIN_CALLS: dict[str, Callable[..., Any]] = {
+    "abs": abs,
+    "bool": bool,
+    "bytearray": bytearray,
+    "bytes": bytes,
+    "chr": chr,
+    "complex": complex,
+    "dict": dict,
+    "float": float,
+    "frozenset": frozenset,
+    "int": int,
+    "len": len,
+    "list": list,
+    "max": max,
+    "min": min,
+    "ord": ord,
+    "range": range,
+    "round": round,
+    "set": set,
+    "slice": slice,
+    "sorted": sorted,
+    "str": str,
+    "sum": sum,
+    "tuple": tuple,
+}
+
+
+def _eval_pure_expr(
     node: ast.AST,
-    literal_assigns: Mapping[str, tuple[bool, Any]],
+    static_assigns: Mapping[str, tuple[bool, Any]],
 ) -> tuple[bool, Any]:
-    """Evaluate a literal or top-level literal-constant expression without executing code."""
+    """Evaluate a literal or pure static constant expression without executing module code."""
     try:
         return True, ast.literal_eval(node)
     except Exception:
         pass
     if isinstance(node, ast.Name):
-        known = literal_assigns.get(node.id)
+        known = static_assigns.get(node.id)
         if known is not None and known[0]:
             return True, known[1]
+        return False, None
+    if isinstance(node, ast.Tuple):
+        vals = []
+        for elt in node.elts:
+            ok, v = _eval_pure_expr(elt, static_assigns)
+            if not ok:
+                return False, None
+            vals.append(v)
+        return True, tuple(vals)
+    if isinstance(node, ast.List):
+        vals = []
+        for elt in node.elts:
+            ok, v = _eval_pure_expr(elt, static_assigns)
+            if not ok:
+                return False, None
+            vals.append(v)
+        return True, vals
+    if isinstance(node, ast.Set):
+        vals = []
+        for elt in node.elts:
+            ok, v = _eval_pure_expr(elt, static_assigns)
+            if not ok:
+                return False, None
+            vals.append(v)
+        try:
+            return True, set(vals)
+        except TypeError:
+            return False, None
+    if isinstance(node, ast.Dict):
+        out_dict: dict[Any, Any] = {}
+        for k_node, v_node in zip(node.keys, node.values, strict=True):
+            if k_node is None:
+                ok_v, v_map = _eval_pure_expr(v_node, static_assigns)
+                if not ok_v or not isinstance(v_map, Mapping):
+                    return False, None
+                out_dict.update(v_map)
+            else:
+                ok_k, k_val = _eval_pure_expr(k_node, static_assigns)
+                ok_v, v_val = _eval_pure_expr(v_node, static_assigns)
+                if not ok_k or not ok_v:
+                    return False, None
+                try:
+                    out_dict[k_val] = v_val
+                except TypeError:
+                    return False, None
+        return True, out_dict
+    if isinstance(node, ast.UnaryOp):
+        ok, operand = _eval_pure_expr(node.operand, static_assigns)
+        if not ok:
+            return False, None
+        try:
+            if isinstance(node.op, ast.UAdd):
+                return True, +operand
+            if isinstance(node.op, ast.USub):
+                return True, -operand
+            if isinstance(node.op, ast.Invert):
+                return True, ~operand
+            if isinstance(node.op, ast.Not):
+                return True, not operand
+        except Exception:
+            return False, None
+    if isinstance(node, ast.BinOp):
+        ok_l, left = _eval_pure_expr(node.left, static_assigns)
+        ok_r, right = _eval_pure_expr(node.right, static_assigns)
+        if not ok_l or not ok_r:
+            return False, None
+        try:
+            if isinstance(node.op, ast.Add):
+                return True, left + right
+            if isinstance(node.op, ast.Sub):
+                return True, left - right
+            if isinstance(node.op, ast.Mult):
+                return True, left * right
+            if isinstance(node.op, ast.Div):
+                return True, left / right
+            if isinstance(node.op, ast.FloorDiv):
+                return True, left // right
+            if isinstance(node.op, ast.Mod):
+                return True, left % right
+            if isinstance(node.op, ast.Pow):
+                if isinstance(right, (int, float)) and abs(right) > 100:
+                    return False, None
+                return True, left**right
+            if isinstance(node.op, ast.BitOr):
+                return True, left | right
+            if isinstance(node.op, ast.BitAnd):
+                return True, left & right
+            if isinstance(node.op, ast.BitXor):
+                return True, left ^ right
+            if isinstance(node.op, ast.LShift):
+                return True, left << right
+            if isinstance(node.op, ast.RShift):
+                return True, left >> right
+        except Exception:
+            return False, None
+    if isinstance(node, ast.IfExp):
+        ok_t, test_val = _eval_pure_expr(node.test, static_assigns)
+        if not ok_t:
+            return False, None
+        return _eval_pure_expr(node.body if test_val else node.orelse, static_assigns)
+    if isinstance(node, ast.Call):
+        if any(isinstance(a, ast.Starred) for a in node.args) or any(
+            kw.arg is None for kw in node.keywords
+        ):
+            return False, None
+        eval_args: list[Any] = []
+        for arg in node.args:
+            ok_a, val_a = _eval_pure_expr(arg, static_assigns)
+            if not ok_a:
+                return False, None
+            eval_args.append(val_a)
+        eval_kwargs: dict[str, Any] = {}
+        for kw in node.keywords:
+            assert kw.arg is not None
+            ok_kw, val_kw = _eval_pure_expr(kw.value, static_assigns)
+            if not ok_kw:
+                return False, None
+            eval_kwargs[kw.arg] = val_kw
+        if isinstance(node.func, ast.Name) and node.func.id in _PURE_BUILTIN_CALLS:
+            try:
+                return True, _PURE_BUILTIN_CALLS[node.func.id](*eval_args, **eval_kwargs)
+            except Exception:
+                return False, None
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "re"
+            and node.func.attr == "compile"
+        ):
+            try:
+                return True, re.compile(*eval_args, **eval_kwargs)
+            except Exception:
+                return False, None
+        if (isinstance(node.func, ast.Name) and node.func.id == "Decimal") or (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "decimal"
+            and node.func.attr == "Decimal"
+        ):
+            from decimal import Decimal
+
+            try:
+                return True, Decimal(*eval_args, **eval_kwargs)
+            except Exception:
+                return False, None
+        if (isinstance(node.func, ast.Name) and node.func.id == "timedelta") or (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "datetime"
+            and node.func.attr == "timedelta"
+        ):
+            from datetime import timedelta
+
+            try:
+                return True, timedelta(*eval_args, **eval_kwargs)
+            except Exception:
+                return False, None
     return False, None
+
+
+def _eval_static_expr(
+    node: ast.AST,
+    literal_assigns: Mapping[str, tuple[bool, Any]],
+) -> tuple[bool, Any]:
+    """Evaluate a literal or pure static constant expression without executing module code."""
+    return _eval_pure_expr(node, literal_assigns)
+
+
+_MISSING_SENTINEL = object()
+
+_SYNTHESIZED_CLASS_ATTRS: frozenset[str] = frozenset(
+    {
+        "__module__",
+        "__doc__",
+        "__dict__",
+        "__weakref__",
+        "__annotations__",
+        "__firstlineno__",
+        "__static_attributes__",
+        "__qualname__",
+        "__orig_bases__",
+        "__parameters__",
+        "__type_params__",
+        "__abstractmethods__",
+        "_abc_impl",
+        "__dataclass_fields__",
+        "__dataclass_params__",
+        "__match_args__",
+        "__replace__",
+        "__mutable_keys__",
+        "__optional_keys__",
+        "__readonly_keys__",
+        "__required_keys__",
+        "__total__",
+        "__class_vars__",
+        "__private_attributes__",
+        "__signature__",
+        "model_config",
+        "_generate_next_value_",
+        "_hashable_values_",
+        "_member_map_",
+        "_member_names_",
+        "_member_type_",
+        "_new_member_",
+        "_unhashable_values_",
+        "_unhashable_values_map_",
+        "_use_args_",
+        "_value2member_map_",
+        "_value_repr_",
+    }
+)
+
+
+def _resolve_ast_base_object(
+    node: ast.AST,
+    ns: Mapping[str, Any],
+) -> tuple[bool, Any]:
+    """Resolve a class base AST node against loaded module globals/builtins without executing."""
+    if isinstance(node, ast.Name):
+        if node.id in ns:
+            return True, ns[node.id]
+        bval = getattr(builtins, node.id, _MISSING_SENTINEL)
+        if bval is not _MISSING_SENTINEL:
+            return True, bval
+        return False, None
+    if isinstance(node, ast.Attribute):
+        ok, parent = _resolve_ast_base_object(node.value, ns)
+        if not ok:
+            return False, None
+        val = getattr(parent, node.attr, _MISSING_SENTINEL)
+        if val is _MISSING_SENTINEL:
+            return False, None
+        return True, val
+    if isinstance(node, ast.Subscript):
+        return _resolve_ast_base_object(node.value, ns)
+    return False, None
+
+
+def _collect_ast_base_root_names(bases: Sequence[ast.AST]) -> list[str]:
+    names: list[str] = []
+    for base in bases:
+        cur: ast.AST = base
+        while isinstance(cur, (ast.Subscript, ast.Attribute)):
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            names.append(cur.id)
+    return names
 
 
 def _verify_function_defaults_match_ast(
@@ -763,7 +1127,12 @@ def _verify_function_defaults_match_ast(
     for default_node, runtime_val in zip(func_node.args.defaults, runtime_defaults, strict=True):
         ok, disk_val = _eval_static_expr(default_node, literal_assigns)
         if not ok:
-            continue
+            return (
+                False,
+                f"default argument of {label} uses a non-static expression that cannot be "
+                "certified against current source on disk; use a static expression or pass "
+                "code=Path(...) explicitly",
+            )
         if not _same_typed_value(disk_val, runtime_val):
             return False, f"default argument value of {label} changed on disk"
 
@@ -780,7 +1149,12 @@ def _verify_function_defaults_match_ast(
             continue
         ok, disk_val = _eval_static_expr(dflt, literal_assigns)
         if not ok:
-            continue
+            return (
+                False,
+                f"keyword-only default {arg.arg!r} of {label} uses a non-static expression "
+                "that cannot be certified against current source on disk; use a static "
+                "expression or pass code=Path(...) explicitly",
+            )
         if not _same_typed_value(disk_val, runtime_kwdefaults[arg.arg]):
             return False, f"keyword-only default {arg.arg!r} of {label} changed on disk"
     return True, None
@@ -860,7 +1234,13 @@ def _verify_closure_helper_matches_ast(
                 if fv_name not in bound_ast:
                     continue
                 ok, disk_val = _eval_static_expr(bound_ast[fv_name], literal_assigns)
-                if ok and not _same_typed_value(disk_val, cell_val):
+                if not ok:
+                    return (
+                        False,
+                        f"closure cell {fv_name!r} of helper {helper_name!r} uses a non-static "
+                        "expression that cannot be certified against current source on disk",
+                    )
+                if not _same_typed_value(disk_val, cell_val):
                     return (
                         False,
                         f"closure cell {fv_name!r} of helper {helper_name!r} changed on disk",
@@ -938,11 +1318,14 @@ def _verify_callable_matches_disk_bytes(
         return False, f"source file has a syntax error on disk: {exc.msg}"
 
     top_defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    top_classes: dict[str, ast.ClassDef] = {}
     literal_assigns: dict[str, tuple[bool, Any]] = {}
     call_assigns: dict[str, ast.Call] = {}
     for stmt in tree.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             top_defs[stmt.name] = stmt
+        elif isinstance(stmt, ast.ClassDef):
+            top_classes[stmt.name] = stmt
         elif isinstance(stmt, ast.Assign):
             for target in stmt.targets:
                 if isinstance(target, ast.Name):
@@ -951,20 +1334,16 @@ def _verify_callable_matches_disk_bytes(
                     if target.id in literal_assigns:
                         literal_assigns[target.id] = (False, None)
                     else:
-                        try:
-                            literal_assigns[target.id] = (True, ast.literal_eval(stmt.value))
-                        except Exception:
-                            literal_assigns[target.id] = (False, None)
+                        literal_assigns[target.id] = _eval_pure_expr(stmt.value, literal_assigns)
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             if isinstance(stmt.value, ast.Call):
                 call_assigns[stmt.target.id] = stmt.value
             if stmt.target.id in literal_assigns or stmt.value is None:
                 literal_assigns[stmt.target.id] = (False, None)
             else:
-                try:
-                    literal_assigns[stmt.target.id] = (True, ast.literal_eval(stmt.value))
-                except Exception:
-                    literal_assigns[stmt.target.id] = (False, None)
+                literal_assigns[stmt.target.id] = _eval_pure_expr(stmt.value, literal_assigns)
+        elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+            literal_assigns[stmt.target.id] = (False, None)
 
     fn_node = top_defs.get(fn_code.co_name)
     if fn_node is None:
@@ -981,40 +1360,94 @@ def _verify_callable_matches_disk_bytes(
         return False, default_reason
 
     fn_globals = fn.__globals__
-    # Collect transitively referenced module names across fn and same-file helpers first
-    # so helper-chain references (fn -> helper_a -> helper_b -> CONST) are all verified.
+    # Collect transitively referenced module names across fn, same-file function helpers,
+    # AND same-file class/staticmethod/classmethod/method helpers.
     same_file_helpers: dict[str, Callable[..., Any]] = {}
-    for helper_name, helper_obj in fn_globals.items():
-        if helper_name == fn_code.co_name or not inspect.isfunction(helper_obj):
+    same_file_classes: dict[str, type[Any]] = {}
+    for sym_name, sym_obj in fn_globals.items():
+        if sym_name == fn_code.co_name:
             continue
-        try:
-            helper_file = inspect.getsourcefile(helper_obj)
-        except (TypeError, OSError):
-            continue
-        if not helper_file:
-            continue
-        try:
-            if Path(helper_file).resolve() != resolved_path:
+        if inspect.isfunction(sym_obj):
+            try:
+                helper_file = inspect.getsourcefile(sym_obj)
+            except (TypeError, OSError):
                 continue
-        except OSError:
-            continue
-        same_file_helpers[helper_name] = helper_obj
+            if not helper_file:
+                continue
+            try:
+                if Path(helper_file).resolve() != resolved_path:
+                    continue
+            except OSError:
+                continue
+            same_file_helpers[sym_name] = sym_obj
+        elif isinstance(sym_obj, type) and getattr(sym_obj, "__module__", None) == fn.__module__:
+            try:
+                cls_file = inspect.getsourcefile(sym_obj)
+            except (TypeError, OSError):
+                continue
+            if not cls_file:
+                continue
+            try:
+                if Path(cls_file).resolve() != resolved_path:
+                    continue
+            except OSError:
+                continue
+            same_file_classes[sym_name] = sym_obj
+
+    def _class_member_functions(cls_obj: type[Any]) -> list[tuple[str, Callable[..., Any], str]]:
+        members: list[tuple[str, Callable[..., Any], str]] = []
+        for attr_name, raw_attr in cls_obj.__dict__.items():
+            if isinstance(raw_attr, staticmethod) and inspect.isfunction(raw_attr.__func__):
+                members.append((attr_name, raw_attr.__func__, "staticmethod"))
+            elif isinstance(raw_attr, classmethod) and inspect.isfunction(raw_attr.__func__):
+                members.append((attr_name, raw_attr.__func__, "classmethod"))
+            elif inspect.isfunction(raw_attr):
+                members.append((attr_name, raw_attr, "method"))
+            elif isinstance(raw_attr, property):
+                for slot_name, slot_fn in (
+                    ("fget", raw_attr.fget),
+                    ("fset", raw_attr.fset),
+                    ("fdel", raw_attr.fdel),
+                ):
+                    if inspect.isfunction(slot_fn):
+                        members.append((f"{attr_name}.{slot_name}", slot_fn, "property"))
+        return members
 
     referenced_names = _collect_all_code_names(fn_code)
     queue = list(referenced_names)
-    visited_helpers: set[str] = set()
+    visited_syms: set[str] = set()
     while queue:
         sym = queue.pop()
-        if sym in visited_helpers:
+        if sym in visited_syms:
             continue
+        visited_syms.add(sym)
         h_obj = same_file_helpers.get(sym)
-        if h_obj is None:
+        if h_obj is not None:
+            for nested_sym in _collect_all_code_names(h_obj.__code__):
+                if nested_sym not in referenced_names:
+                    referenced_names.add(nested_sym)
+                    queue.append(nested_sym)
             continue
-        visited_helpers.add(sym)
-        for nested_sym in _collect_all_code_names(h_obj.__code__):
-            if nested_sym not in referenced_names:
-                referenced_names.add(nested_sym)
-                queue.append(nested_sym)
+        cls_obj = same_file_classes.get(sym)
+        if cls_obj is not None:
+            for base_cls in cls_obj.__mro__:
+                if base_cls is not cls_obj and base_cls.__name__ in same_file_classes:
+                    if base_cls.__name__ not in referenced_names:
+                        referenced_names.add(base_cls.__name__)
+                        queue.append(base_cls.__name__)
+            cls_ast_for_walk = top_classes.get(sym)
+            if cls_ast_for_walk is not None:
+                for base_name in _collect_ast_base_root_names(cls_ast_for_walk.bases):
+                    if base_name not in referenced_names:
+                        referenced_names.add(base_name)
+                        queue.append(base_name)
+            for _m_name, m_fn, _m_kind in _class_member_functions(cls_obj):
+                for nested_sym in _collect_all_code_names(m_fn.__code__):
+                    if nested_sym not in referenced_names:
+                        referenced_names.add(nested_sym)
+                        queue.append(nested_sym)
+
+    nested_codes = _collect_all_nested_codes(compiled)
 
     # Check every same-file helper function in fn.__globals__ (bytecode, defaults, closures).
     for helper_name, helper_obj in same_file_helpers.items():
@@ -1063,15 +1496,276 @@ def _verify_callable_matches_disk_bytes(
         if not ok_hd:
             return False, hd_reason
 
-    # Check referenced top-level literal constants on non-pytest modules.
-    if "@py_builtins" not in fn_globals:
-        for const_name, (is_lit, disk_lit) in literal_assigns.items():
-            if not is_lit or const_name not in referenced_names or const_name not in fn_globals:
-                continue
-            if not _same_typed_value(fn_globals[const_name], disk_lit):
+    # Check every same-file class helper (bases/MRO, methods, @staticmethod/@classmethod, attrs).
+    for cls_name, cls_obj in same_file_classes.items():
+        cls_node = top_classes.get(cls_name)
+        if cls_node is None:
+            if cls_name in referenced_names:
                 return (
                     False,
-                    f"module constant {const_name!r} in memory differs from current source on disk",
+                    f"referenced helper class {cls_name!r} was removed from disk",
+                )
+            continue
+
+        # Verify declared AST base classes (names and exact order) against cls_obj.__bases__.
+        if cls_name in referenced_names:
+            if cls_node.bases:
+                resolved_bases: list[Any] = []
+                for base_node in cls_node.bases:
+                    ok_base, base_obj = _resolve_ast_base_object(base_node, fn_globals)
+                    if not ok_base:
+                        return (
+                            False,
+                            f"base class of helper class {cls_name!r} cannot be certified "
+                            "against current source on disk",
+                        )
+                    resolved_bases.append(base_obj)
+                is_td_bases = any(
+                    b is TypedDict or (isinstance(b, type) and is_typeddict(b))
+                    for b in resolved_bases
+                )
+                if is_td_bases:
+                    if not is_typeddict(cls_obj):
+                        return (
+                            False,
+                            f"base classes of helper class {cls_name!r} changed on disk",
+                        )
+                elif tuple(resolved_bases) != cls_obj.__bases__:
+                    return (
+                        False,
+                        f"base class list or MRO order of helper class {cls_name!r} "
+                        "changed on disk",
+                    )
+            elif not cls_node.decorator_list and cls_obj.__bases__ != (object,):
+                return (
+                    False,
+                    f"base classes of helper class {cls_name!r} changed on disk",
+                )
+            for kw in cls_node.keywords:
+                if kw.arg == "metaclass":
+                    ok_meta, meta_obj = _resolve_ast_base_object(kw.value, fn_globals)
+                    if not ok_meta or meta_obj is not type(cls_obj):
+                        return (
+                            False,
+                            f"metaclass of helper class {cls_name!r} changed on disk",
+                        )
+
+        disk_methods: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+        disk_method_counts: dict[str, int] = {}
+        disk_nested_classes: set[str] = set()
+        cls_assigns: dict[str, tuple[bool, Any]] = {}
+        cls_env = dict(literal_assigns)
+        has_dynamic_body_stmt = False
+        for c_stmt in cls_node.body:
+            if isinstance(c_stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                disk_methods[c_stmt.name] = c_stmt
+                disk_method_counts[c_stmt.name] = disk_method_counts.get(c_stmt.name, 0) + 1
+            elif isinstance(c_stmt, ast.ClassDef):
+                disk_nested_classes.add(c_stmt.name)
+            elif isinstance(c_stmt, ast.Assign):
+                for tgt in c_stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        res = (
+                            (False, None)
+                            if tgt.id in cls_assigns
+                            else _eval_pure_expr(c_stmt.value, cls_env)
+                        )
+                        cls_assigns[tgt.id] = res
+                        cls_env[tgt.id] = res
+                    else:
+                        has_dynamic_body_stmt = True
+            elif isinstance(c_stmt, ast.AnnAssign) and isinstance(c_stmt.target, ast.Name):
+                if c_stmt.value is not None:
+                    res = (
+                        (False, None)
+                        if c_stmt.target.id in cls_assigns
+                        else _eval_pure_expr(c_stmt.value, cls_env)
+                    )
+                    cls_assigns[c_stmt.target.id] = res
+                    cls_env[c_stmt.target.id] = res
+            elif isinstance(c_stmt, ast.Pass):
+                continue
+            elif (
+                isinstance(c_stmt, ast.Expr)
+                and isinstance(c_stmt.value, ast.Constant)
+                and (isinstance(c_stmt.value.value, str) or c_stmt.value.value is Ellipsis)
+            ):
+                continue
+            else:
+                has_dynamic_body_stmt = True
+
+        for m_label, m_fn, m_kind in _class_member_functions(cls_obj):
+            try:
+                m_file = inspect.getsourcefile(m_fn)
+            except (TypeError, OSError):
+                continue
+            if not m_file:
+                continue
+            try:
+                if Path(m_file).resolve() != resolved_path:
+                    continue
+            except OSError:
+                continue
+            m_code = m_fn.__code__
+            m_qname = getattr(m_code, "co_qualname", f"{cls_name}.{m_code.co_name}")
+            candidates = (
+                nested_codes.get(m_qname) or nested_codes.get(f"{cls_name}.{m_code.co_name}") or ()
+            )
+            if not _is_pytest_rewritten(m_code):
+                actual_fp = _code_fingerprint(m_code)
+                if not any(_code_fingerprint(cand) == actual_fp for cand in candidates):
+                    return (
+                        False,
+                        f"class helper {cls_name}.{m_label} in memory differs from source on disk",
+                    )
+            m_node = disk_methods.get(m_code.co_name)
+            if m_node is None:
+                if cls_name in referenced_names:
+                    return (
+                        False,
+                        f"referenced class method {cls_name}.{m_label} was removed from disk",
+                    )
+                continue
+            if m_kind in ("staticmethod", "classmethod"):
+                dec_names = {
+                    (
+                        d.id
+                        if isinstance(d, ast.Name)
+                        else d.attr
+                        if isinstance(d, ast.Attribute)
+                        else ""
+                    )
+                    for d in m_node.decorator_list
+                }
+                if m_kind not in dec_names:
+                    return (
+                        False,
+                        f"decorator @{m_kind} on {cls_name}.{m_label} changed on disk",
+                    )
+            ok_md, md_reason = _verify_function_defaults_match_ast(
+                m_fn,
+                m_node,
+                label=f"class helper {cls_name}.{m_label}",
+                literal_assigns=cls_env,
+            )
+            if not ok_md:
+                return False, md_reason
+
+        if cls_name in referenced_names and "@py_builtins" not in fn_globals:
+            if has_dynamic_body_stmt:
+                return (
+                    False,
+                    f"helper class {cls_name!r} contains dynamic body statements that cannot "
+                    "be certified against current source on disk",
+                )
+            pydantic_fields = getattr(cls_obj, "__pydantic_fields__", None)
+            is_enum_cls = isinstance(cls_obj, type) and issubclass(cls_obj, enum.Enum)
+
+            # Check for newly added methods/properties on disk (not in loaded cls_obj.__dict__).
+            for m_name, m_count in disk_method_counts.items():
+                if m_name not in cls_obj.__dict__:
+                    return (
+                        False,
+                        f"class method {cls_name}.{m_name} was added on disk since module "
+                        "was loaded",
+                    )
+                loaded_member = cls_obj.__dict__[m_name]
+                if isinstance(loaded_member, property):
+                    loaded_slots = sum(
+                        1
+                        for slot_fn in (loaded_member.fget, loaded_member.fset, loaded_member.fdel)
+                        if slot_fn is not None
+                    )
+                    if loaded_slots != m_count:
+                        return (
+                            False,
+                            f"property accessors on {cls_name}.{m_name} changed on disk",
+                        )
+
+            # Check all AST-assigned class attributes (catches added AND modified attributes!).
+            for attr_name, (is_static, disk_val) in cls_assigns.items():
+                if isinstance(pydantic_fields, Mapping) and attr_name in pydantic_fields:
+                    continue
+                if attr_name not in cls_obj.__dict__:
+                    return (
+                        False,
+                        f"class attribute {cls_name}.{attr_name} was added on disk since "
+                        "module was loaded",
+                    )
+                runtime_attr = cls_obj.__dict__[attr_name]
+                if is_enum_cls and isinstance(runtime_attr, cls_obj):
+                    runtime_val = runtime_attr.value
+                elif inspect.isfunction(runtime_attr) or isinstance(
+                    runtime_attr, (staticmethod, classmethod, property, type)
+                ):
+                    return (
+                        False,
+                        f"class member {cls_name}.{attr_name} kind changed on disk",
+                    )
+                else:
+                    runtime_val = runtime_attr
+                if is_static:
+                    if not _same_typed_value(runtime_val, disk_val):
+                        return (
+                            False,
+                            f"class attribute {cls_name}.{attr_name} in memory differs from "
+                            "current source on disk",
+                        )
+                else:
+                    return (
+                        False,
+                        f"class attribute {cls_name}.{attr_name} uses a non-static expression "
+                        "that cannot be certified against current source on disk",
+                    )
+
+            # Check for removed class attributes (present in cls_obj.__dict__, absent from AST).
+            for attr_name, runtime_attr in cls_obj.__dict__.items():
+                if attr_name in _SYNTHESIZED_CLASS_ATTRS or attr_name.startswith("__pydantic_"):
+                    continue
+                if inspect.isfunction(runtime_attr) or isinstance(
+                    runtime_attr, (staticmethod, classmethod, property)
+                ):
+                    continue
+                if isinstance(runtime_attr, type):
+                    if attr_name not in disk_nested_classes:
+                        return (
+                            False,
+                            f"nested class {cls_name}.{attr_name} was removed from disk "
+                            "since module was loaded",
+                        )
+                    continue
+                if isinstance(pydantic_fields, Mapping) and attr_name in pydantic_fields:
+                    continue
+                if attr_name not in cls_assigns:
+                    return (
+                        False,
+                        f"class attribute {cls_name}.{attr_name} was removed from disk "
+                        "since module was loaded",
+                    )
+
+    # Check referenced top-level assignments (both literal AND non-literal) on non-pytest modules.
+    if "@py_builtins" not in fn_globals:
+        for const_name, (is_static, disk_val) in literal_assigns.items():
+            if const_name not in referenced_names or const_name not in fn_globals:
+                continue
+            if const_name in same_file_helpers or const_name in same_file_classes:
+                continue
+            runtime_val = fn_globals[const_name]
+            if inspect.ismodule(runtime_val) or isinstance(runtime_val, type):
+                continue
+            if is_static:
+                if not _same_typed_value(runtime_val, disk_val):
+                    return (
+                        False,
+                        f"module constant {const_name!r} in memory differs from current source "
+                        "on disk",
+                    )
+            else:
+                return (
+                    False,
+                    f"module binding {const_name!r} uses a non-static expression that cannot "
+                    "be certified against current source on disk; use a static expression, "
+                    "reload the module, or pass code=Path(...) explicitly",
                 )
 
     return True, None
@@ -1189,6 +1883,7 @@ class ResolvedPipelineCode:
     source_sha256: str | None = None
     wheel_source_bytes: bytes | None = None
     operation_name: str = "reduce"
+    step_functions: tuple[tuple[str, str], ...] = ()
 
 
 def _parse_wheel_name_version(filename: str) -> tuple[str, str]:
@@ -1293,6 +1988,13 @@ def resolve_pipeline_code(
 
     bound_snapshot: CallableSourceSnapshot | None = getattr(pipe, "_bound_fn_source", None)
     tested_snapshot: CallableSourceSnapshot | None = getattr(pipe, "_last_tested_source", None)
+    pipe_steps: Mapping[str, DeriveSpec] | None = getattr(pipe, "_steps", None)
+    bound_step_snapshots: Mapping[str, CallableSourceSnapshot | None] = (
+        getattr(pipe, "_bound_step_sources", None) or {}
+    )
+    tested_step_snapshots: Mapping[str, CallableSourceSnapshot | None] = (
+        getattr(pipe, "_last_tested_step_sources", None) or {}
+    )
 
     if code is not None:
         code_path = Path(code)
@@ -1303,6 +2005,64 @@ def resolve_pipeline_code(
         if suffix == ".py":
             raw = resolved_path.read_bytes()
             digest = sha256_bytes(raw)
+            if pipe_steps:
+                step_fn_pairs: list[tuple[str, str]] = []
+                for step_name, step_spec in pipe_steps.items():
+                    sfn = step_spec.fn
+                    s_tested = tested_step_snapshots.get(step_name)
+                    if s_tested is not None and s_tested.path == resolved_path:
+                        if not s_tested.matches_disk or s_tested.sha256 != digest:
+                            raise PipelineError(
+                                f"Reducer file {resolved_path.name!r} was modified on disk after "
+                                f"pipe.test() ran (step {step_name!r} tested digest differs from "
+                                "current file bytes); reload the module, rebind steps=, and re-run "
+                                "pipe.test() before staging so tested bytes match staged bytes."
+                            )
+                    s_bound = bound_step_snapshots.get(step_name)
+                    if s_bound is not None and s_bound.path == resolved_path:
+                        if not s_bound.matches_disk or s_bound.sha256 != digest:
+                            raise PipelineError(
+                                f"Reducer file {resolved_path.name!r} was modified on disk after "
+                                f"step {step_name!r} was bound; reload the module, rebind steps=, "
+                                "and re-run pipe.test() before staging."
+                            )
+                        if inspect.isfunction(sfn):
+                            matches, reason = _verify_callable_matches_disk_bytes(
+                                sfn, resolved_path, raw
+                            )
+                            if not matches:
+                                raise PipelineError(
+                                    f"Step {step_name!r} reducer {sfn.__name__!r} in "
+                                    f"{resolved_path.name!r} no longer matches the file on disk "
+                                    f"({reason}); reload the module, rebind steps=, and re-run "
+                                    "pipe.test() before staging."
+                                )
+                    if not inspect.isfunction(sfn) or sfn.__name__ == "<lambda>":
+                        raise PipelineError(
+                            f"Step {step_name!r} of pipeline {pipe.name!r} must bind a named "
+                            "top-level function to stage single-file '.py' code."
+                        )
+                    step_fn_pairs.append((step_name, sfn.__name__))
+                first_fn = step_fn_pairs[0][1]
+                validate_client_cas_python_source(
+                    raw,
+                    filename=resolved_path.name,
+                    function_name=first_fn,
+                    step_functions=tuple(fn_n for _s, fn_n in step_fn_pairs),
+                )
+                eff_provider = provider_name or default_pipeline_provider_name(pipe.name)
+                return ResolvedPipelineCode(
+                    artifact_kind="cas_python",
+                    provider_name=eff_provider,
+                    path=resolved_path,
+                    filename=resolved_path.name,
+                    content_bytes=raw,
+                    source_digest=digest,
+                    function_name=first_fn,
+                    inferred_from_fn=False,
+                    operation_name=step_fn_pairs[0][0],
+                    step_functions=tuple(step_fn_pairs),
+                )
             if tested_snapshot is not None and tested_snapshot.path == resolved_path:
                 if not tested_snapshot.matches_disk or tested_snapshot.sha256 != digest:
                     raise PipelineError(
@@ -1438,12 +2198,124 @@ def resolve_pipeline_code(
             "expected a single '.py' file or a '.whl' package."
         )
 
+    # Default safe inference from pipe._steps (multi-step composable reducers in one .py file).
+    if pipe_steps:
+        step_paths: dict[str, Path] = {}
+        step_fn_pairs = []
+        for step_name, step_spec in pipe_steps.items():
+            sfn = step_spec.fn
+            if not inspect.isfunction(sfn):
+                raise PipelineError(
+                    f"Cannot infer code= for pipeline {pipe.name!r} step {step_name!r} from "
+                    f"non-function callable {type(sfn).__name__!r}; pass explicit code=Path(...)."
+                )
+            if sfn.__name__ == "<lambda>":
+                raise PipelineError(
+                    f"Cannot infer code= for pipeline {pipe.name!r} step {step_name!r} from a "
+                    "lambda function; define named top-level reducer functions in a single '.py' "
+                    "file or pass explicit code=Path(...)."
+                )
+            if sfn.__closure__:
+                raise PipelineError(
+                    f"Cannot infer code= for pipeline {pipe.name!r} step {step_name!r} from "
+                    f"closure {sfn.__qualname__!r} (captures enclosing variables); define "
+                    "top-level functions in a single '.py' file or pass explicit code=Path(...)."
+                )
+            if "<locals>" in (sfn.__qualname__ or "") or sfn.__qualname__ != sfn.__name__:
+                raise PipelineError(
+                    f"Cannot infer code= for pipeline {pipe.name!r} step {step_name!r} from "
+                    f"non-top-level callable {sfn.__qualname__!r}; move it to module top level "
+                    "or pass explicit code=Path(...)."
+                )
+            try:
+                s_file = inspect.getsourcefile(sfn)
+            except (TypeError, OSError) as exc:
+                raise PipelineError(
+                    f"Cannot infer source file for step {step_name!r} reducer "
+                    f"{sfn.__qualname__!r}: {exc}; pass explicit code=Path(...)."
+                ) from exc
+            if not s_file or not Path(s_file).is_file():
+                raise PipelineError(
+                    f"Cannot infer source file on disk for step {step_name!r} reducer "
+                    f"{sfn.__qualname__!r}; save all step functions in one '.py' file or pass "
+                    "explicit code=Path(...)."
+                )
+            step_paths[step_name] = Path(s_file).resolve()
+            step_fn_pairs.append((step_name, sfn.__name__))
+        unique_paths = sorted(set(step_paths.values()), key=lambda p: str(p))
+        if len(unique_paths) != 1:
+            shown = ", ".join(p.name for p in unique_paths)
+            raise PipelineError(
+                f"Cannot infer single-file code= for pipeline {pipe.name!r} because step "
+                f"functions span multiple files ({shown}); move all step functions into one "
+                "'.py' file or package them as a wheel and pass code=Path('...whl')."
+            )
+        resolved_path = unique_paths[0]
+        raw = resolved_path.read_bytes()
+        digest = sha256_bytes(raw)
+        for step_name, step_spec in pipe_steps.items():
+            sfn = step_spec.fn
+            sfn_fp = _code_fingerprint(sfn.__code__)
+            s_tested = tested_step_snapshots.get(step_name)
+            if s_tested is not None:
+                if (
+                    not s_tested.matches_disk
+                    or s_tested.path != resolved_path
+                    or s_tested.sha256 != digest
+                    or s_tested.code_fingerprint != sfn_fp
+                ):
+                    raise PipelineError(
+                        f"Reducer file {resolved_path.name!r} was modified on disk after "
+                        f"pipe.test() ran (step {step_name!r} tested bytes differ from current "
+                        "file bytes); reload the module, rebind steps=, and re-run pipe.test() "
+                        "before staging so tested bytes match staged bytes."
+                    )
+            s_bound = bound_step_snapshots.get(step_name)
+            if s_bound is not None:
+                if (
+                    not s_bound.matches_disk
+                    or s_bound.path != resolved_path
+                    or s_bound.sha256 != digest
+                ):
+                    raise PipelineError(
+                        f"Reducer file {resolved_path.name!r} was modified on disk after step "
+                        f"{step_name!r} was bound; reload the module, rebind steps=, and re-run "
+                        "pipe.test() before staging."
+                    )
+            matches, reason = _verify_callable_matches_disk_bytes(sfn, resolved_path, raw)
+            if not matches:
+                raise PipelineError(
+                    f"Step {step_name!r} reducer {sfn.__name__!r} in {resolved_path.name!r} no "
+                    f"longer matches the file on disk ({reason}); reload the module, rebind "
+                    "steps=, and re-run pipe.test() before staging."
+                )
+        first_fn = step_fn_pairs[0][1]
+        validate_client_cas_python_source(
+            raw,
+            filename=resolved_path.name,
+            function_name=first_fn,
+            step_functions=tuple(fn_n for _s, fn_n in step_fn_pairs),
+        )
+        eff_provider = provider_name or default_pipeline_provider_name(pipe.name)
+        return ResolvedPipelineCode(
+            artifact_kind="cas_python",
+            provider_name=eff_provider,
+            path=resolved_path,
+            filename=resolved_path.name,
+            content_bytes=raw,
+            source_digest=digest,
+            function_name=first_fn,
+            inferred_from_fn=True,
+            operation_name=step_fn_pairs[0][0],
+            step_functions=tuple(step_fn_pairs),
+        )
+
     # Default safe inference from pipe._fn (gen 566 polish).
     fn = pipe._fn  # noqa: SLF001
     if fn is None:
         raise PipelineError(
-            f"Pipeline {pipe.name!r} has no bound fn=; pass code=Path(...) or provider= / "
-            "bindings= when staging a bound Line."
+            f"Pipeline {pipe.name!r} has no bound fn= or steps=; pass code=Path(...) or "
+            "provider= / bindings= when staging a bound Line."
         )
     if not inspect.isfunction(fn):
         raise PipelineError(
@@ -1553,6 +2425,84 @@ def build_provider_code_input(
     )
 
     if resolved.artifact_kind == "cas_python":
+        from cruxible_client.authoring.pipeline import (
+            FilePipelineInput,
+            SourcePipelineInput,
+        )
+
+        file_schemas_by_input: dict[str, dict[str, Any]] = {
+            inp.name: dict(inp.file_input_schema)
+            for inp in pipe.inputs
+            if isinstance(inp, FilePipelineInput) and inp.file_input_schema is not None
+        }
+        synth = pipe._last_synth or pipe._cached_synth  # noqa: SLF001
+        if resolved.step_functions and synth is not None and synth.step_specs:
+            step_fn_map = dict(resolved.step_functions)
+            refusal_map_all: dict[str, str] = {}
+            if synth.plan.refusal_contract is not None:
+                for r in pipe.refusals:
+                    refusal_map_all[r.code] = synth.plan.refusal_contract
+            step_bindings: list[PipelineCasStepBindingMeta] = []
+            for sinfo in synth.step_specs:
+                fn_n = step_fn_map[sinfo.step_name]
+                step_file_schemas: dict[str, dict[str, Any]] = {}
+                for p_name, up_name in pipe._step_wirings.get(sinfo.step_name, ()):  # noqa: SLF001
+                    if up_name in file_schemas_by_input:
+                        step_file_schemas[p_name] = file_schemas_by_input[up_name]
+                step_bindings.append(
+                    PipelineCasStepBindingMeta(
+                        step_name=sinfo.step_name,
+                        function_name=fn_n,
+                        operation_name=sinfo.step_name,
+                        serves=(sinfo.capability_name,),
+                        input_contract=sinfo.input_contract,
+                        output_contract=sinfo.output_contract,
+                        out_capture_field="reduced",
+                        record_sets=sinfo.record_sets,
+                        capture_inputs=sinfo.capture_inputs,
+                        step_capture_inputs=sinfo.step_capture_inputs,
+                        optional_files=sinfo.optional_files,
+                        observed_at_field=sinfo.observed_at_field,
+                        item_holds=sinfo.item_holds,
+                        is_intermediate=sinfo.is_intermediate,
+                        refusals=refusal_map_all,
+                        description=sinfo.description,
+                        file_input_schemas=step_file_schemas,
+                    )
+                )
+            first_step = step_bindings[0]
+            inline_b64: str | None = None
+            if dry_run:
+                inline_b64 = base64.b64encode(resolved.content_bytes).decode("ascii")
+            else:
+                cx._client.store_body(cx._instance_id, resolved.content_bytes)  # noqa: SLF001
+            return ProviderCodeInput(
+                kind="provider_code",
+                provider_name=resolved.provider_name,
+                artifact_kind="cas_python",
+                source_digest=resolved.source_digest,
+                filename=resolved.filename,
+                version=resolved.version,
+                pipeline_binding=PipelineCasBindingMeta(
+                    function_name=first_step.function_name,
+                    operation_name=first_step.operation_name,
+                    serves=first_step.serves,
+                    input_contract=first_step.input_contract,
+                    output_contract=first_step.output_contract,
+                    out_capture_field=first_step.out_capture_field,
+                    record_sets=first_step.record_sets,
+                    capture_inputs=first_step.capture_inputs,
+                    optional_files=first_step.optional_files,
+                    observed_at_field=first_step.observed_at_field,
+                    item_holds=first_step.item_holds,
+                    refusals=refusal_map_all,
+                    description=pipe.description,
+                    steps=resolved.step_functions,
+                    step_bindings=tuple(step_bindings),
+                ),
+                inline_content_base64=inline_b64,
+            )
+
         cap_name = f"{pipe.name}.reduce"
         in_contract = f"{pipe.name}.in@1"
         out_contract = f"{pipe.name}.out@1"
@@ -1566,10 +2516,6 @@ def build_provider_code_input(
                 cc = defn.capture_contract
                 if getattr(cc, "layout", None) is not None and cc.layout and cc.layout.records:
                     record_sets = tuple(cc.layout.records.keys())
-        from cruxible_client.authoring.pipeline import (
-            FilePipelineInput,
-            SourcePipelineInput,
-        )
 
         capture_inputs = tuple(
             sorted(
@@ -1585,7 +2531,6 @@ def build_provider_code_input(
                 if isinstance(inp, FilePipelineInput) and inp.optional
             )
         )
-        synth = pipe._last_synth or pipe._cached_synth  # noqa: SLF001
         if synth is not None:
             cap_name = synth.plan.capability_name
             in_contract = synth.plan.input_contract
@@ -1605,7 +2550,7 @@ def build_provider_code_input(
             for r in pipe.refusals:
                 refusal_map[r.code] = synth.plan.refusal_contract
 
-        inline_b64: str | None = None
+        inline_b64 = None
         if dry_run:
             inline_b64 = base64.b64encode(resolved.content_bytes).decode("ascii")
         else:
@@ -1633,6 +2578,7 @@ def build_provider_code_input(
                 item_holds=item_holds,
                 refusals=refusal_map,
                 description=pipe.description,
+                file_input_schemas=file_schemas_by_input,
             ),
             inline_content_base64=inline_b64,
         )
@@ -2101,6 +3047,8 @@ __all__ = [
     "CAS_PYTHON_MAX_BYTES",
     "CAS_WHEEL_MAX_BYTES",
     "CallableSourceSnapshot",
+    "Derive",
+    "DeriveSpec",
     "Emit",
     "EmitSpec",
     "LineGrantDelta",

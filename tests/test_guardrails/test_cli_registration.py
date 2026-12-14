@@ -118,7 +118,8 @@ def test_every_command_registered_on_a_group_is_in_the_lazy_cli_map() -> None:
     # attention hook) adds one; `secret` (local Provider secret custody) adds one;
     # `source` (governed source registry) adds one.
     # 0.8.0 W2A retired `authoring` and `capture-contract` groups (-2).
-    assert len(groups) == 33, f"expected 33 Cruxible/host groups, found {len(groups)}"
+    # 0.8.0 W3C-2 added the 4-verb `pipeline` group (+1).
+    assert len(groups) == 34, f"expected 34 Cruxible/host groups, found {len(groups)}"
 
     problems: list[str] = []
     for group, origin in groups:
@@ -164,8 +165,9 @@ def test_every_command_defined_in_the_commands_package_is_reachable() -> None:
     # `files add|remove` leave (+6 net); `repin` adds one; `line list` adds one.
     # 0.8.0 W2A retired the 8 `authoring *` commands, `capture-contract propose`,
     # and `claim-type propose` (-10). 0.8.0 W4A-3 added `sql` (+1).
-    assert len(leaf_claims) == 128, (
-        f"expected 128 Cruxible/host leaf commands, found {len(leaf_claims)}"
+    # 0.8.0 W3C-2 added `pipeline plan|test|stage|replay` (+4).
+    assert len(leaf_claims) == 132, (
+        f"expected 132 Cruxible/host leaf commands, found {len(leaf_claims)}"
     )
 
     reachable = set(leaf_claims)
@@ -203,6 +205,13 @@ def test_every_lazy_map_entry_points_at_the_kind_of_object_it_claims() -> None:
         if key not in defined
     )
     assert unknown == [], f"CLI_COMMANDS entries resolving outside the commands package: {unknown}"
+
+
+def test_pipeline_group_exposes_exactly_four_verbs() -> None:
+    """`cruxible pipeline` exposes exactly plan, test, stage, replay (no separate revise verb)."""
+    pipeline_spec = CLI_COMMANDS["pipeline"]
+    assert pipeline_spec.commands is not None
+    assert set(pipeline_spec.commands) == {"plan", "test", "stage", "replay"}
 
 
 def test_line_help_lists_exactly_the_line_verbs_each_with_help() -> None:

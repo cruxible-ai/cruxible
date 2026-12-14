@@ -9,10 +9,10 @@ description: Author or adapt Cruxible pipelines, Procedures, Lines, Triggers, Ma
 
 Procedures and Lines keep accepted state aligned at zero LLM tokens, waking `cruxible next` only for review.
 
-## 1. Inspect automation cleanly
+## 1. Inspect automation
 
 - Read Lines, Procedures, Mandates from `.cruxible/floor/ontology/{lines,procedures,mandates}/<name>.yaml` instead of CLI JSON.
-- CLI `--json` is single-line. Heavy reads (`get --detail proof|full`, `inbox get`, `line run --full`, `capture read`) auto-export to `.cruxible/inspect/` (`rg`, `--inline`, or `capture read --metadata-only`).
+- CLI `--json` is single-line. Heavy reads (`get --detail proof|full`, `inbox get`, `line run --full`, `capture read`) auto-export to `.cruxible/inspect/` (`rg`, `--inline`, or `--metadata-only`).
 
 ## 2. Canonical pipeline (`cx.pipeline`, `pipe.test`, `tx.stage`)
 
@@ -51,27 +51,28 @@ with Cruxible.connect() as cx:
             "policy": cx.state_input("policy", model=SyncPolicy, field="paused", subject="default"),
         },
         fn=sync_batch,
+        output=Emit(Part, fields=("state", "tags")),
         refusals={"sync_paused": "Paused by policy", "coverage_uncertain": "Outside routine coverage"},
     )
-    rows, verdict = pipe.test(feed={"items": [{"id": "p1"}]}, policy={"subject": "catalog.sync_policy/default", "value": False})
+    res = pipe.test(feed={"items": [{"id": "p1"}]}, policy={"subject": "catalog.sync_policy/default", "value": False})
     with cx.tx(because="Register catalog.sync_batch pipeline", accept="never") as tx:
-        tx.stage(pipe)  # later pass provider="pkg/0.1.0", mandate="settle", expires="P30D"
+        tx.stage(pipe, mandate="settle", expires="P30D")
 ```
 
-- `cx.state_input("items", model=M)` (no `field=`) yields `list[dict]` (`subject_id` + fields, `list[T]`) in `pipe.test()` and `line run`; `field="..."` + `subject="id"` yields `{subject, value}`. `CaptureView` has `.text`, `.decode(...)`, `.raw_bytes`, `.json()`. Missing `file_input` contracts auto-synthesize.
-- Reducers return wire dicts (`list[T]` for `cardinality="many"`, including `[]`) plus optional `holds` (`[{"target", "reason"}]`) for inbox holds while settling eligible rows. Revisions clear `based_on`; use `Field(revision_evidence="accumulate")` to keep citations.
-- Publish via `pipe.publish_provider(FILE, wheelhouse=DIR)` (defaults `fn` to reducer name, refreshes `pipe`). If additive Contracts/Capabilities return `Intent`, accept it, rebuild `pipe` at head, and re-publish.
-- **Succession & mandates:** `tx.stage(pipe, provider=build, carry_lines=True)` carries Mandates as `propose` (`renew_mandate=True` ONLY for non-widening observation renewals). Replace settle Mandates via `replace_mandate="old"`, `mandate="settle"`, `mandate_name="new"`, `scope="from_pipeline"`, `expires=` / `expires_at="2028-..."` (`enable=True`, `line_name=` for multiple Lines). Advanced: `cruxible_client.advanced`.
+- `cx.state_input("items", model=M)` (no `field=`) yields `list[dict]` (`subject_id` + fields) in `pipe.test()` and `line run`; `field=` + `subject=` yields `{subject, value}`. `CaptureView` has `.text`, `.decode(...)`, `.raw_bytes`, `.json()`.
+- Reducers return wire dicts (`list[T]` for `cardinality="many"`, including `[]`) + optional `holds` (`[{"target", "reason"}]`). Revisions clear `based_on`; use `Field(revision_evidence="accumulate")` to keep citations.
+- Stage code, Procedure, Line, and Mandate in one proposal via `tx.stage(pipe, ...)` or `cruxible pipeline plan|test|stage|replay TARGET` (`code=` inferred or explicit `.py`/`.whl`). Optional row types: `pipe.write_types(cx)` / `--write-types`.
+- **Succession & mandates:** `tx.stage(pipe, carry_lines=True)` carries Mandates as `propose` (`renew_mandate=True` only for non-widening observation renewals). Replace settle Mandates via `replace_mandate="old"`, `mandate="settle"`, `mandate_name="new"`, `scope="from_pipeline"`, `expires=` / `expires_at=` (`enable=True`, `line_name=`). Advanced: `cruxible_client.advanced`.
 
 ## 3. Positive routine coverage and structured holds
 
-- **Cruxible vs. Procedure:** Cruxible enforces contracts and authority; the Procedure decides routine coverage.
-- **Coverage != schema validity:** Valid shapes/open models allow unexpected keys, novel values, or empty required records; `cx.file_input(...)` misses unbound files.
+- **Cruxible vs. Procedure:** Cruxible enforces contracts/authority; the Procedure decides routine coverage.
+- **Coverage != schema validity:** Open models still allow unexpected keys, novel values, or empty batches; `cx.file_input(...)` misses unbound files.
 - **Observe the set, match positively:** If extra files matter, bind `cx.files_input("incoming", glob="incoming/**/*", max_files=...)` and check `view.coordinate["relative_path"]` before parsing. Allowlist keys, require non-empty records, match routine values positively.
-- **Structured hold, zero writes, retained evidence:** On uncertain coverage, `raise decline("coverage_uncertain", ..., repair=...)` (`refusals={...}`) -> `GateOutcome(status="review_required", cause="declared_domain_refusal", retryable=False, written_coordinate=None)` + retained Captures (`cx.run_source_captures(run_id)`). Example: [examples/routine-coverage.md](examples/routine-coverage.md).
+- **Structured hold, zero writes, retained evidence:** On uncertain coverage, `raise decline("coverage_uncertain", ..., repair=...)` (`refusals={...}`) -> `GateOutcome(status="review_required", cause="declared_domain_refusal", retryable=False, written_coordinate=None)` + retained Captures (`cx.run_source_captures(run_id)`). Examples: [routine-coverage.md](examples/routine-coverage.md), [routine-hold-transitions.md](examples/routine-hold-transitions.md).
 
 ## 4. Govern, enable, and dispatch
 
 - Never self-approve; commit `accept="never"`, trust `tx.receipt`, wait once on an independent `reviewer`, reconcile stale coordinates.
 - Enable Lines (`cruxible line enable NAME`) first. Admit captures via `cx.admit_source_capture(...)`, backfill via `cruxible line evaluate NAME --backfill`, drain via `cruxible line dispatch NAME` (`--resolve OCC_ID --because TEXT`).
-- **Zero-LLM hooks:** check `run["gate_outcome"]["status"]` (`settled`, `no_changes`, `proposed`, `review_required`) from `cruxible line run NAME --json` rather than snapshotting `cx.list(...)`.
+- **Zero-LLM hooks:** check `run["gate_outcome"]["status"]` (`settled`, `no_changes`, `proposed`, `review_required`) from `cruxible line run NAME --json` instead of `cx.list(...)`.

@@ -58,6 +58,7 @@ from typing import TYPE_CHECKING, Literal
 
 from cruxible_client.contracts.errors import CasError
 from cruxible_client.contracts.primitives import new_id
+from cruxible_core.storage.preview_fence import is_previewing
 
 if TYPE_CHECKING:
     from cruxible_core.storage.cas import ContentAddressedBodyStore
@@ -513,6 +514,8 @@ class LandingLog:
         completion says what the object then is. Returns whether a row landed.
         """
 
+        if is_previewing():
+            return False
         if not self._disagrees(digest, state):
             return False
         # A marker a dead writer left is settled first, never taken over.

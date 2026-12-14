@@ -1335,6 +1335,20 @@ Returns a handle on one accepted Line by name. Each handle call reaches the daem
 | `.ref` | `"Line:<name>"`, for `cx.get(line.ref)`. |
 | `.name` | The Line's name. |
 
+<a id="api-cruxible-replay"></a>
+
+### `Cruxible.replay`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
+
+```text
+replay(run_id: str) -> ProcedureRunReplayResult
+```
+
+Re-executes the pinned original Provider code for a recorded procedure run on the daemon against its original historical inputs, evidence, bound accepted coordinate, and evaluation instant. Returns `recorded`, `replayed`, `matched`, and `step_outputs`.
+
+**Conditions and effects:** Strictly read-only (needs read permission; never proposes, settles, or mutates accepted state). Honors evidence access restrictions and refuses unavailable, erased, or restricted required historical material without substituting current workspace files or current state.
+
 <a id="api-cruxible-runbook"></a>
 
 ### `Cruxible.runbook`
@@ -1379,9 +1393,9 @@ pipeline(
 ) -> Pipeline
 ```
 
-Builds a declarative single-target or multi-target pipeline anchored on typed targets (`Model.emit(cx, ...)`, `w.<kind>.emit(...)`, or inferred without `eval()` from `fn=` `*Row` `TypedDict` return annotations) and typed inputs (`cx.file_input(...)`, `cx.source_input(...)`, `cx.state_input(...)`). Synthesizes row Contracts, a derived CaptureContract, wrapper Contracts, a pure Capability, an optional refusal Contract, additive ClaimType evidence admission rules, and a Procedure graph pinned at one accepted coordinate. Call `.test(**inputs)` and `.publish_provider(file)` on the returned `Pipeline`, and stage registration, succession, and Line/Trigger/Mandate binding atomically inside `cx.tx(...)` via `tx.stage(pipe, ...)`.
+Builds a declarative single-target or multi-target pipeline anchored on explicit targets (`output=Emit(...)` or `outputs={group: Emit(...)}`, plus `Model.emit(cx, ...)` / `w.<kind>.emit(...)`), typed inputs (`Read(...)`, `Read.query(...)`, `Read.file(...)`, `cx.file_input(...)`, `cx.source_input(...)`, `cx.state_input(...)`), and either a single reducer `fn=` or composable `steps={name: Derive(fn, inputs=...)}`. Synthesizes row Contracts, derived CaptureContracts, wrapper Contracts, pure Capabilities, optional refusal Contracts, additive ClaimType evidence admission rules, and a Procedure graph pinned at one accepted coordinate. Call `pipe.plan(...)`, `pipe.test(...)` (default, `isolated=True`, or `from_run=run_id`), and optional `pipe.write_types(cx)` on the `Pipeline`, and stage registration, reducer code (`code=` inferred or explicit `.py`/`.whl`), succession, and Line/Trigger/Mandate binding atomically in one proposal inside `cx.tx(...)` via `tx.stage(pipe, ...)` or `cruxible pipeline stage TARGET`.
 
-For an in-place reducer upgrade, `pipe.publish_provider(file, wheelhouse=directory)` stages any additive Contracts, CaptureContracts and Capability via `POST /write` before packaging. If independent approval is required for those definitions, the call returns the awaiting `WriteOutcome`. After acceptance, construct the `Pipeline` again at the new head and repeat the publish. A completed build returns a package and an install result. After registration, construct a fresh `Pipeline` for `tx.stage(pipe, provider=result.install.build, carry_lines=True)`. The CLI equivalent for a previously accepted Capability is `provider publish FILE --pipeline NAME --capability NAME.reduce@N --wheelhouse DIR`.
+For an in-place pipeline or reducer upgrade, stage the updated `Pipeline` and its reducer code atomically in one proposal with `tx.stage(pipe, carry_lines=True)` (or `cruxible pipeline stage TARGET --expect-existing`). Historical runs can be re-verified with pinned original code via `cx.replay(run_id)` / `cruxible pipeline replay RUN_ID` or tested against candidate code via `pipe.test(cx, from_run=run_id)` / `cruxible pipeline test TARGET --from-run RUN_ID`.
 
 <a id="api-cruxible-file-input"></a>
 

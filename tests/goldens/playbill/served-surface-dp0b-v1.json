@@ -2,8 +2,8 @@
   "format": "playbill-served-surface-v1",
   "succession": {
     "ratified_by": "maintainer",
-    "register_entry": "2026-12-14:core-080-parallel-wave",
-    "surface_digest": "sha256:55d01c69c6d74e7c597d0b699f44aedffa7543e2ceecf1ca921a96abbbc215f9"
+    "register_entry": "2026-12-14:core-080-w3c-2",
+    "surface_digest": "sha256:4d555a57ac9c362cbe18c0748c68630caa89614ce43dc2f8eb63f10f05275b0b"
   },
   "surface": {
     "cli_leaves": [
@@ -481,6 +481,26 @@
         "delegate": "cruxible_core.cli.commands.playbill.orient"
       },
       {
+        "client_operations": [],
+        "command": "pipeline plan",
+        "delegate": "cruxible_core.cli.commands.playbill.pipeline_plan_cmd"
+      },
+      {
+        "client_operations": [],
+        "command": "pipeline replay",
+        "delegate": "cruxible_core.cli.commands.playbill.pipeline_replay_cmd"
+      },
+      {
+        "client_operations": [],
+        "command": "pipeline stage",
+        "delegate": "cruxible_core.cli.commands.playbill.pipeline_stage_cmd"
+      },
+      {
+        "client_operations": [],
+        "command": "pipeline test",
+        "delegate": "cruxible_core.cli.commands.playbill.pipeline_test_cmd"
+      },
+      {
         "client_operations": [
           "list_predictions"
         ],
@@ -947,6 +967,8 @@
       "playbill_procedure_readiness",
       "playbill_procedure_readings",
       "playbill_procedure_run",
+      "playbill_procedure_run_replay",
+      "playbill_procedure_run_replay_inputs",
       "playbill_procedure_run_status",
       "playbill_propose_compiler_upgrade",
       "playbill_propose_daemon_key_rotation",
@@ -1629,6 +1651,30 @@
         "response_schema_digest": "sha256:74281eee80c292123482147528160a2a17fc5d6a902fd20722a9c27fac61a12f"
       },
       {
+        "delegate": "cruxible_core.server.routes.playbill.procedure_run_replay",
+        "facade_operations": [
+          "playbill_procedure_run_replay"
+        ],
+        "method": "POST",
+        "path": "/api/v1/{instance_id}/procedure-runs/{run_id}/replay",
+        "request_model": "types.UnionType[cruxible_client.contracts.procedure_replay.ProcedureRunReplayRequest,NoneType]",
+        "request_schema_digest": "sha256:9255ff063bd296c01f620f04569c05fdadc7905d520dffd8c8520d7f0660ae4f",
+        "response_model": "cruxible_client.contracts.procedure_replay.ProcedureRunReplayResult",
+        "response_schema_digest": "sha256:3b8774b7dd8452b5dddc60d5b55685ac96d3c95f6d5b7abf3a08c4b81e492feb"
+      },
+      {
+        "delegate": "cruxible_core.server.routes.playbill.procedure_run_replay_inputs",
+        "facade_operations": [
+          "playbill_procedure_run_replay_inputs"
+        ],
+        "method": "GET",
+        "path": "/api/v1/{instance_id}/procedure-runs/{run_id}/replay-inputs",
+        "request_model": null,
+        "request_schema_digest": null,
+        "response_model": "cruxible_client.contracts.procedure_replay.ProcedureRunReplayInputs",
+        "response_schema_digest": "sha256:6c6b477df1b064a8bc87554094935df5eb228645bf7dc44ade3ed77c635ffab6"
+      },
+      {
         "delegate": "cruxible_core.server.routes.playbill.procedure_measure",
         "facade_operations": [
           "playbill_procedure_measure"
@@ -2044,7 +2090,7 @@
         "method": "POST",
         "path": "/api/v1/{instance_id}/write",
         "request_model": "cruxible_client.contracts.write.WriteRequest",
-        "request_schema_digest": "sha256:62e77ec68ddfba435fe5b2d807918a883333f0779d8d4a2e6c38af9a267f60ef",
+        "request_schema_digest": "sha256:4162424d6c504e2d6fbfc148752538a1c1e8af65e50fed064aad4373c3c9ef1e",
         "response_model": "cruxible_client.contracts.write.WriteOutcome",
         "response_schema_digest": "sha256:4f111613376ee08ec24354d7955641ebde9fe076d10fd16a1b0843a902168ecc"
       }

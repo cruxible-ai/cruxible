@@ -37,13 +37,23 @@ if TYPE_CHECKING:
         FileBundleCheckReport,
         FileBundleProposalResult,
     )
-    from cruxible_client.authoring.pipeline import Pipeline
+    from cruxible_client.authoring.pipeline import (
+        Pipeline,
+        PipelineTestRefusal,
+        PipelineTestResult,
+    )
     from cruxible_client.authoring.pipeline_staging import (
+        Derive,
         Emit,
         LineGrantDelta,
         LineGrantPreview,
         OverlappingMandateInfo,
         Read,
+    )
+    from cruxible_client.authoring.pipeline_types import (
+        PipelineTypeDriftDiff,
+        PipelineTypeDriftReport,
+        PipelineTypesResult,
     )
     from cruxible_client.authoring.resolved_output import (
         PolicyAuthorityDelta,
@@ -72,6 +82,10 @@ if TYPE_CHECKING:
     from cruxible_client.authoring.selectors import StaleFileSelectionError
     from cruxible_client.authoring.tx import Tx, TxReceipt, TxRefusalError, TxStatus
     from cruxible_client.contracts.gate_outcome import GateOutcome
+    from cruxible_client.contracts.procedure_replay import (
+        ProcedureRunReplayRefusal,
+        ProcedureRunReplayResult,
+    )
     from cruxible_client.contracts.proposal_summary import ReviewedProviderCodeDiff
     from cruxible_client.contracts.write import SnapshotEvidence
     from cruxible_client.transport.http import CruxibleClient
@@ -105,6 +119,7 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
     "CoverageSummary": ("cruxible_client.authoring.coverage_sdk", "CoverageSummary"),
     "Cruxible": ("cruxible_client.authoring.sdk", "Cruxible"),
     "CruxibleClient": ("cruxible_client.transport.http", "CruxibleClient"),
+    "Derive": ("cruxible_client.authoring.pipeline_staging", "Derive"),
     "Emit": ("cruxible_client.authoring.pipeline_staging", "Emit"),
     "Field": ("cruxible_client.authoring.schema", "Field"),
     "FileBundleAlignment": (
@@ -137,7 +152,29 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
         "OverlappingMandateInfo",
     ),
     "Pipeline": ("cruxible_client.authoring.pipeline", "Pipeline"),
+    "PipelineTestRefusal": ("cruxible_client.authoring.pipeline", "PipelineTestRefusal"),
+    "PipelineTestResult": ("cruxible_client.authoring.pipeline", "PipelineTestResult"),
+    "PipelineTypeDriftDiff": (
+        "cruxible_client.authoring.pipeline_types",
+        "PipelineTypeDriftDiff",
+    ),
+    "PipelineTypeDriftReport": (
+        "cruxible_client.authoring.pipeline_types",
+        "PipelineTypeDriftReport",
+    ),
+    "PipelineTypesResult": (
+        "cruxible_client.authoring.pipeline_types",
+        "PipelineTypesResult",
+    ),
     "PolicyAuthorityDelta": ("cruxible_client.authoring.resolved_output", "PolicyAuthorityDelta"),
+    "ProcedureRunReplayRefusal": (
+        "cruxible_client.contracts.procedure_replay",
+        "ProcedureRunReplayRefusal",
+    ),
+    "ProcedureRunReplayResult": (
+        "cruxible_client.contracts.procedure_replay",
+        "ProcedureRunReplayResult",
+    ),
     "Read": ("cruxible_client.authoring.pipeline_staging", "Read"),
     "Ref": ("cruxible_client.authoring.schema", "Ref"),
     "ReviewedProviderCodeDiff": (
@@ -198,6 +235,7 @@ __all__ = [
     "CoverageSummary",
     "Cruxible",
     "CruxibleClient",
+    "Derive",
     "Emit",
     "Field",
     "FileBundleAlignment",
@@ -212,7 +250,14 @@ __all__ = [
     "NextPage",
     "OverlappingMandateInfo",
     "Pipeline",
+    "PipelineTestRefusal",
+    "PipelineTestResult",
+    "PipelineTypeDriftDiff",
+    "PipelineTypeDriftReport",
+    "PipelineTypesResult",
     "PolicyAuthorityDelta",
+    "ProcedureRunReplayRefusal",
+    "ProcedureRunReplayResult",
     "Read",
     "Ref",
     "ResolvedAuthoringDefinition",

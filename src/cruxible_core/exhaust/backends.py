@@ -34,6 +34,7 @@ from cruxible_core.exhaust.records import (
     verify_journal_range,
 )
 from cruxible_core.storage import fsync_directory as _fsync_directory
+from cruxible_core.storage.preview_fence import is_previewing, refuse_write_while_previewing
 
 _FRAME_HEADER_BYTES = 8
 _MAX_RECORD_BYTES = 16 * 1024 * 1024
@@ -230,11 +231,16 @@ class LocalJournalBackend:
             raise JournalError("journal root must be an existing regular directory")
         self.root = root.resolve(strict=True)
         streams = self.root / "streams"
-        streams.mkdir(mode=0o700, exist_ok=True)
-        if streams.is_symlink() or not streams.is_dir():
-            raise JournalError("journal streams directory is not trustworthy")
-        os.chmod(streams, 0o700)
-        self._streams_root = streams.resolve(strict=True)
+        if is_previewing():
+            if streams.is_symlink() or (streams.exists() and not streams.is_dir()):
+                raise JournalError("journal streams directory is not trustworthy")
+            self._streams_root = streams.resolve(strict=False)
+        else:
+            streams.mkdir(mode=0o700, exist_ok=True)
+            if streams.is_symlink() or not streams.is_dir():
+                raise JournalError("journal streams directory is not trustworthy")
+            os.chmod(streams, 0o700)
+            self._streams_root = streams.resolve(strict=True)
         self._heads: dict[
             tuple[str, str], tuple[JournalPartitionHeadV1, tuple[int, ...] | None]
         ] = {}
@@ -260,6 +266,7 @@ class LocalJournalBackend:
             if stamp == cached[1]:
                 return cached[0]
         if create:
+            refuse_write_while_previewing("journal partition directory")
             stream_directory.mkdir(mode=0o700, exist_ok=True)
             partition_directory.mkdir(mode=0o700, exist_ok=True)
             os.chmod(stream_directory, 0o700)

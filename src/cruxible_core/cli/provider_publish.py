@@ -23,7 +23,6 @@ file the same one.
 
 from __future__ import annotations
 
-import ast
 import email.parser
 import hashlib
 import importlib
@@ -81,10 +80,8 @@ class PublishedPackage:
     operations: tuple[str, ...]
     #: The Contracts and CaptureKinds the registration carries, by name.
     carries: tuple[str, ...] = ()
-    #: SHA-256 digest of the authored source file bytes before any pipeline staging.
+    #: SHA-256 digest of the authored source file bytes.
     source_digest: str | None = None
-    #: Pipeline Procedure name bound via ``--pipeline``, if any.
-    pipeline: str | None = None
 
 
 @dataclass(frozen=True)
@@ -104,8 +101,6 @@ class PublishResult:
         }
         if self.package.source_digest is not None:
             pkg["source_digest"] = self.package.source_digest
-        if self.package.pipeline is not None:
-            pkg["pipeline"] = self.package.pipeline
         return {
             "package": pkg,
             "install": self.install.model_dump(mode="json"),
@@ -510,450 +505,6 @@ def instance_pool(
         for declared_field in contract.fields.values():
             kinds.extend(_field_kinds(declared_field.type))
     return pool
-
-
-# -- declarative pipeline binding (--pipeline NAME [--fn FUNC]) ----------------------------
-
-
-@dataclass(frozen=True)
-class _PipelineBinding:
-    """Resolved binding for one accepted pipeline Procedure at one exact coordinate."""
-
-    pipeline: str
-    coordinate: Any
-    slot_name: str
-    operation_name: str
-    serves: str
-    input_contract: str
-    output_contract: str
-    description: str
-    capture_inputs: tuple[str, ...]
-    out_capture_field: str | None
-    record_sets: tuple[str, ...]
-    refusals: dict[str, dict[str, Any]]
-    observed_at_field: str | None = None
-    optional_files: tuple[str, ...] = ()
-    item_holds: bool = False
-
-
-def _resolve_pipeline_binding(
-    client: CruxibleClient,
-    instance_id: str,
-    pipeline: str,
-    *,
-    at: str | None = None,
-    capability: str | None = None,
-    pipeline_meta: Mapping[str, Any] | None = None,
-) -> _PipelineBinding:
-    """Resolve one accepted pipeline Procedure and its pure derive slot at one coordinate."""
-
-    from cruxible_client.contracts._root import ProcedureReadiness
-    from cruxible_client.contracts.capabilities import (
-        Capability,
-        is_reserved_capability_name,
-        parse_capability_ref,
-    )
-    from cruxible_client.contracts.get_reads import GetRequest
-    from cruxible_client.contracts.shapes import CaptureType, Contract, EnumType, ListType
-
-    proc_name = pipeline.removeprefix("Procedure:")
-    try:
-        if at is None:
-            readiness = client.procedure_readiness(instance_id, proc_name)
-        else:
-            got = client.get(
-                instance_id,
-                request=GetRequest(
-                    ref=f"Procedure:{proc_name}",
-                    detail="proof",
-                    at=at,
-                    surface="cli",
-                    full_coordinate=True,
-                ),
-            )
-            readiness = ProcedureReadiness.model_validate(got.proof)
-    except Exception as exc:
-        raise ConfigError(
-            f"--pipeline {proc_name!r}: could not resolve accepted Procedure ({exc})"
-        ) from exc
-
-    coord = readiness.coordinate
-    defn = readiness.artifact.definition
-    pure_slots: list[tuple[str, Capability]] = []
-    for slot_name, slot in sorted(defn.slots.items()):
-        cap_ref = slot.capability
-        if is_reserved_capability_name(cap_ref.name):
-            continue
-        env = _accepted_envelope(client, instance_id, f"Capability:{cap_ref.spelling}", at=coord)
-        if not isinstance(env, Mapping):
-            continue
-        cap = Capability.model_validate(env)
-        if cap.effect == "pure":
-            pure_slots.append((slot_name, cap))
-
-    if not pure_slots:
-        raise ConfigError(f"--pipeline {proc_name!r}: Procedure has no pure provider slot to bind")
-    if len(pure_slots) > 1:
-        names = ", ".join(name for name, _ in pure_slots)
-        raise ConfigError(
-            f"--pipeline {proc_name!r}: Procedure has multiple pure slots ({names}); "
-            "pipeline binding requires a single pure reducer slot"
-        )
-    slot_name, cap = pure_slots[0]
-    if capability is not None:
-        try:
-            requested = parse_capability_ref(capability.removeprefix("Capability:"))
-        except ValueError as exc:
-            raise ConfigError(f"--capability requires NAME@N: {exc}") from exc
-        if requested.name != cap.name:
-            raise ConfigError(
-                f"--capability must select a version of the reducer slot {cap.name!r}"
-            )
-        if requested.spelling != cap.ref.spelling:
-            env = _accepted_envelope(
-                client, instance_id, f"Capability:{requested.spelling}", at=coord
-            )
-            if env is None:
-                raise ConfigError(
-                    f"--capability {requested.spelling} is not accepted at the selected coordinate"
-                )
-            cap = Capability.model_validate(env)
-            if cap.effect != "pure":
-                raise ConfigError(f"--capability {requested.spelling} must be pure")
-
-    in_env = _accepted_envelope(client, instance_id, f"Contract:{cap.in_.spelling}", at=coord)
-    out_env = _accepted_envelope(client, instance_id, f"Contract:{cap.out.spelling}", at=coord)
-    if not isinstance(in_env, Mapping) or not isinstance(out_env, Mapping):
-        raise ConfigError(
-            f"--pipeline {proc_name!r}: capability {cap.ref.spelling} input/output Contracts "
-            "are not accepted at the Procedure's coordinate"
-        )
-    in_contract = Contract.model_validate(in_env)
-    out_contract = Contract.model_validate(out_env)
-
-    capture_inputs = tuple(
-        sorted(
-            field_name
-            for field_name, field_def in in_contract.fields.items()
-            if isinstance(field_def.type, CaptureType)
-            or (
-                isinstance(field_def.type, ListType)
-                and isinstance(field_def.type.item, CaptureType)
-            )
-        )
-    )
-
-    out_capture_fields = [
-        (field_name, field_def.type.capture_kind)
-        for field_name, field_def in out_contract.fields.items()
-        if isinstance(field_def.type, CaptureType)
-    ]
-    out_capture_field: str | None = None
-    record_sets: tuple[str, ...] = ()
-    if len(out_capture_fields) == 1:
-        out_capture_field, out_cc_name = out_capture_fields[0]
-        if out_cc_name != "*":
-            cc_env = _accepted_envelope(
-                client, instance_id, f"CaptureContract:{out_cc_name}", at=coord
-            )
-            if isinstance(cc_env, Mapping):
-                layout = cc_env.get("layout")
-                records = layout.get("records") if isinstance(layout, Mapping) else None
-                if isinstance(records, Mapping):
-                    record_sets = tuple(str(key) for key in records)
-
-    # Read exact governed refusal declarations and state-only metadata from the
-    # accepted Procedure's annotations (`cruxible_pipeline_v1`), never guessing
-    # historical `<pipeline>.refusal@N` versions or hardcoding `absorbable`.
-    refusals: dict[str, dict[str, Any]] = {}
-    observed_at_field: str | None = None
-    optional_files: tuple[str, ...] = ()
-    if pipeline_meta is None and isinstance(defn.annotations, Mapping):
-        pipeline_meta = defn.annotations.get("cruxible_pipeline_v1")
-    if isinstance(pipeline_meta, Mapping):
-        optional_files = tuple(pipeline_meta.get("optional_files", ()))
-        raw_obs = pipeline_meta.get("observed_at_field")
-        if isinstance(raw_obs, str) and raw_obs:
-            observed_at_field = raw_obs
-        raw_refusals = pipeline_meta.get("refusals")
-        if isinstance(raw_refusals, list):
-            verified_contracts: dict[str, Contract] = {}
-            for item in raw_refusals:
-                if not isinstance(item, Mapping):
-                    continue
-                code_val = item.get("code")
-                contract_ref = item.get("contract")
-                absorbable_val = bool(item.get("absorbable", False))
-                if not isinstance(code_val, str) or not code_val:
-                    continue
-                if not isinstance(contract_ref, str) or not contract_ref:
-                    raise ConfigError(
-                        f"--pipeline {proc_name!r}: refusal {code_val!r} is missing its "
-                        "governed detail Contract reference"
-                    )
-                if contract_ref not in verified_contracts:
-                    ref_env = _accepted_envelope(
-                        client, instance_id, f"Contract:{contract_ref}", at=coord
-                    )
-                    if not isinstance(ref_env, Mapping):
-                        raise ConfigError(
-                            f"--pipeline {proc_name!r}: refusal detail Contract "
-                            f"{contract_ref!r} is not accepted at the Procedure's coordinate"
-                        )
-                    verified_contracts[contract_ref] = Contract.model_validate(ref_env)
-                ref_contract = verified_contracts[contract_ref]
-                code_field = ref_contract.fields.get("code")
-                if (
-                    code_field is not None
-                    and isinstance(code_field.type, EnumType)
-                    and code_val not in code_field.type.members
-                ):
-                    raise ConfigError(
-                        f"--pipeline {proc_name!r}: refusal code {code_val!r} is absent from "
-                        f"Contract {contract_ref!r}"
-                    )
-                refusals[code_val] = {
-                    "contract": contract_ref,
-                    "absorbable": absorbable_val,
-                }
-
-    return _PipelineBinding(
-        pipeline=proc_name,
-        coordinate=coord,
-        slot_name=slot_name,
-        operation_name=cap.name,
-        serves=cap.name,
-        input_contract=cap.in_.spelling,
-        output_contract=cap.out.spelling,
-        description=cap.description or f"Pure reducer for pipeline {proc_name}.",
-        capture_inputs=capture_inputs,
-        out_capture_field=out_capture_field,
-        record_sets=record_sets,
-        refusals=refusals,
-        observed_at_field=observed_at_field,
-        optional_files=optional_files,
-        item_holds="holds" in out_contract.fields
-        and isinstance(pipeline_meta, Mapping)
-        and pipeline_meta.get("item_holds") is True,
-    )
-
-
-def _contains_yield(node: ast.FunctionDef) -> bool:
-    """True when ``node`` directly yields (ignoring nested function/class definitions)."""
-
-    stack: list[ast.AST] = list(node.body)
-    while stack:
-        current = stack.pop()
-        if isinstance(current, (ast.Yield, ast.YieldFrom)):
-            return True
-        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            continue
-        stack.extend(ast.iter_child_nodes(current))
-    return False
-
-
-def _has_derive_decorator(tree: ast.Module) -> bool:
-    for node in tree.body:
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        for dec in node.decorator_list:
-            target = dec.func if isinstance(dec, ast.Call) else dec
-            if isinstance(target, ast.Name) and target.id == "derive":
-                return True
-            if isinstance(target, ast.Attribute) and target.attr == "derive":
-                return True
-    return False
-
-
-def _validate_pipeline_source_fn(
-    authored_source: bytes,
-    *,
-    file: Path,
-    fn: str | None,
-) -> str:
-    """Validate a plain reducer module and selected function via AST before staging/building."""
-
-    try:
-        text = authored_source.decode("utf-8")
-        tree = ast.parse(text, filename=str(file))
-    except (UnicodeDecodeError, SyntaxError) as exc:
-        raise ConfigError(f"{file.name}: cannot parse Python source ({exc})") from exc
-
-    if _has_derive_decorator(tree):
-        raise ConfigError(
-            f"{file.name} already defines an explicit @derive operation; omit --pipeline to "
-            "publish it directly, or remove @derive to bind it to a pipeline"
-        )
-
-    top_defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {
-        node.name: node
-        for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
-    if fn is not None:
-        chosen = top_defs.get(fn)
-        if chosen is None:
-            available = ", ".join(sorted(top_defs)) or "none"
-            raise ConfigError(
-                f"{file.name}: --fn {fn!r} not found as a top-level function (found: {available})"
-            )
-    else:
-        public_defs = [node for name, node in top_defs.items() if not name.startswith("_")]
-        if len(public_defs) == 0:
-            raise ConfigError(
-                f"{file.name}: defines no top-level reducer function; define one function "
-                "or pass --fn FUNC"
-            )
-        if len(public_defs) > 1:
-            names = ", ".join(sorted(node.name for node in public_defs))
-            raise ConfigError(
-                f"{file.name}: defines multiple top-level functions ({names}); pass --fn FUNC "
-                "to select the reducer"
-            )
-        chosen = public_defs[0]
-
-    if isinstance(chosen, ast.AsyncFunctionDef):
-        raise ConfigError(
-            f"{file.name}: reducer {chosen.name!r} is async; pipeline reducers must be plain "
-            "synchronous functions"
-        )
-    if _contains_yield(chosen):
-        raise ConfigError(
-            f"{file.name}: reducer {chosen.name!r} is a generator; pipeline reducers must return "
-            "their output directly"
-        )
-    return chosen.name
-
-
-def _stage_pipeline_source(
-    authored_source: bytes,
-    *,
-    file: Path,
-    fn: str | None,
-    binding: _PipelineBinding,
-) -> tuple[bytes, str]:
-    """Validate a plain reducer module and append one runtime-0.6.0 ``@derive`` binding."""
-
-    chosen_name = _validate_pipeline_source_fn(authored_source, file=file, fn=fn)
-
-    base_bytes = authored_source if authored_source.endswith(b"\n") else authored_source + b"\n"
-    refusals_literal = repr(binding.refusals) if binding.refusals else "None"
-    footer = (
-        "\n\n# --- cruxible pipeline binding (generated) ---\n"
-        "import inspect as _cruxible_inspect\n"
-        "from collections.abc import Mapping as _cruxible_Mapping\n"
-        "from datetime import datetime as _cruxible_datetime, timezone as _cruxible_timezone\n"
-        "from cruxible_provider_runtime import (\n"
-        "    CaptureView as _cruxible_CaptureView,\n"
-        "    DeriveOperation as _cruxible_DeriveOperation,\n"
-        "    ProviderResult as _cruxible_ProviderResult,\n"
-        "    derived_capture as _cruxible_derived_capture,\n"
-        ")\n\n"
-        "def __cruxible_pipeline_collect_captures__(_value):\n"
-        "    if isinstance(_value, _cruxible_CaptureView):\n"
-        "        return [_value]\n"
-        "    if isinstance(_value, (list, tuple)):\n"
-        "        _out = []\n"
-        "        for _item in _value:\n"
-        "            _out.extend(__cruxible_pipeline_collect_captures__(_item))\n"
-        "        return _out\n"
-        "    return []\n\n"
-        "def __cruxible_pipeline_entry__(**kwargs):\n"
-        f"    _fn = {chosen_name}\n"
-        f"    _obs_field = {binding.observed_at_field!r}\n"
-        "    _user_kwargs = (\n"
-        "        {_k: _v for _k, _v in kwargs.items() if _k != _obs_field}\n"
-        "        if _obs_field is not None\n"
-        "        else kwargs\n"
-        "    )\n"
-        "    _user_kwargs = dict(_user_kwargs)\n"
-        f"    for _name in {binding.optional_files!r}:\n"
-        "        _files = _user_kwargs[_name]\n"
-        "        if len(_files) > 1:\n"
-        "            raise ValueError(f'optional file {_name!r} has multiple matches')\n"
-        "        _user_kwargs[_name] = _files[0] if _files else None\n"
-        "    _sig = _cruxible_inspect.signature(_fn)\n"
-        "    _has_var_kw = any(\n"
-        "        _p.kind is _cruxible_inspect.Parameter.VAR_KEYWORD\n"
-        "        for _p in _sig.parameters.values()\n"
-        "    )\n"
-        "    _call_args = (\n"
-        "        _user_kwargs\n"
-        "        if _has_var_kw\n"
-        "        else {_k: _v for _k, _v in _user_kwargs.items() if _k in _sig.parameters}\n"
-        "    )\n"
-        "    _returned = _fn(**_call_args)\n"
-        "    if isinstance(_returned, _cruxible_ProviderResult):\n"
-        "        return _returned\n"
-        f"    _out_field = {binding.out_capture_field!r}\n"
-        f"    _record_sets = {binding.record_sets!r}\n"
-        "    if (\n"
-        "        _out_field is not None\n"
-        "        and isinstance(_returned, _cruxible_Mapping)\n"
-        "        and _out_field in _returned\n"
-        "        and isinstance(_returned[_out_field], _cruxible_Mapping)\n"
-        "        and 'body_base64' in _returned[_out_field]\n"
-        "    ):\n"
-        "        return dict(_returned)\n"
-        "    if _out_field is None:\n"
-        "        return _returned\n"
-        "    if isinstance(_returned, list) and len(_record_sets) == 1:\n"
-        "        _doc = {_record_sets[0]: _returned}\n"
-        "    elif isinstance(_returned, _cruxible_Mapping):\n"
-        "        _doc = dict(_returned)\n"
-        "    else:\n"
-        "        raise TypeError(\n"
-        "            f'pipeline reducer {_fn.__name__!r} must return a mapping '\n"
-        "            f'(or list of rows for a single-target pipeline), not '\n"
-        "            f'{type(_returned).__name__}'\n"
-        "        )\n"
-        f"    _extra = {{'holds': _doc.get('holds', [])}} if {binding.item_holds!r} else {{}}\n"
-        "    _sources = []\n"
-        f"    for _cap_name in {binding.capture_inputs!r}:\n"
-        "        if _cap_name in kwargs:\n"
-        "            _sources.extend(__cruxible_pipeline_collect_captures__(kwargs[_cap_name]))\n"
-        "    if _sources:\n"
-        "        _capture = _cruxible_derived_capture(_doc, derived_from=_sources)\n"
-        "        return {**_extra, _out_field: _capture}\n"
-        "    _obs_raw = kwargs.get(_obs_field) if _obs_field is not None else None\n"
-        "    if not isinstance(_obs_raw, str) or not _obs_raw:\n"
-        "        raise ValueError(\n"
-        "            'state-only pipeline reducer requires a canonical observation timestamp'\n"
-        "        )\n"
-        "    _obs_dt = _cruxible_datetime.fromisoformat(_obs_raw.replace('Z', '+00:00'))\n"
-        "    if _obs_dt.tzinfo is None or _obs_dt.utcoffset() is None:\n"
-        "        raise ValueError(\n"
-        "            'state-only pipeline observation timestamp must be timezone-aware'\n"
-        "        )\n"
-        "    _obs_dt = _obs_dt.astimezone(_cruxible_timezone.utc)\n"
-        "    _capture = _cruxible_derived_capture(_doc, observed_at=_obs_dt)\n"
-        "    return {**_extra, _out_field: _capture}\n\n"
-        "class __CruxiblePipelineDeriveOperation__(_cruxible_DeriveOperation):\n"
-        "    def __call__(self, context):\n"
-        "        _payload = dict(context.input)\n"
-        f"        _obs_field = {binding.observed_at_field!r}\n"
-        "        if _obs_field is not None and not _payload.get(_obs_field):\n"
-        "            _coords = getattr(context, 'coordinates', None)\n"
-        "            _eval_time = (\n"
-        "                _coords.get('evaluation_time')\n"
-        "                if isinstance(_coords, _cruxible_Mapping)\n"
-        "                else None\n"
-        "            )\n"
-        "            if isinstance(_eval_time, str) and _eval_time:\n"
-        "                _payload[_obs_field] = _eval_time\n"
-        "        return self.run(_payload)\n\n"
-        "__cruxible_pipeline_op__ = __CruxiblePipelineDeriveOperation__(\n"
-        "    __cruxible_pipeline_entry__,\n"
-        f"    name={binding.operation_name!r},\n"
-        f"    serves={binding.serves!r},\n"
-        f"    input_contract={binding.input_contract!r},\n"
-        f"    output_contract={binding.output_contract!r},\n"
-        f"    description={binding.description!r},\n"
-        f"    refusals={refusals_literal},\n"
-        f"    capture_inputs={binding.capture_inputs!r},\n"
-        ")\n"
-    ).encode("utf-8")
-    return base_bytes + footer, chosen_name
 
 
 # -- the project, lock and wheel ------------------------------------------------------------
@@ -1488,24 +1039,9 @@ def publish_provider_file(  # noqa: PLR0913
     offline: bool = False,
     dry_run: bool | None = None,
     at: str | None = None,
-    pipeline: str | None = None,
-    capability: str | None = None,
-    pipeline_meta: Mapping[str, Any] | None = None,
-    fn: str | None = None,
 ) -> PublishResult:
-    """Build ``file`` into a provider wheel and install it on ``instance_id``.
+    """Build standalone ``@derive`` ``file`` into a provider wheel and install it."""
 
-    When ``pipeline`` is given, resolves that accepted pipeline Procedure at one
-    coordinate, stages one immutable module binding ``fn`` (or the sole top-level
-    function) via ``@derive`` for unmodified ``cruxible-provider-runtime==0.6.0``,
-    and feeds those exact staged bytes to ``content_version``, ``describe``,
-    ``build``, and wheel packaging while preserving the authored file's digest.
-    """
-
-    if capability is not None and pipeline is None:
-        raise ConfigError("--capability requires --pipeline")
-    if fn is not None and pipeline is None:
-        raise ConfigError("--fn requires --pipeline")
     file = file.resolve()
     if file.suffix != ".py" or not file.is_file():
         raise ConfigError(f"{file} is not a Python file")
@@ -1540,27 +1076,11 @@ def publish_provider_file(  # noqa: PLR0913
         if pkg_name != "cruxible-provider-runtime"
     }
     given = _read_declares(declares) if declares is not None else _Pool()
-    authored_source = file.read_bytes()
-    source_digest = "sha256:" + hashlib.sha256(authored_source).hexdigest()
-    pipeline_binding: _PipelineBinding | None = None
-    if pipeline is not None:
-        _validate_pipeline_source_fn(authored_source, file=file, fn=fn)
-        pipeline_binding = _resolve_pipeline_binding(
-            client, instance_id, pipeline, at=at, capability=capability, pipeline_meta=pipeline_meta
-        )
-        source, _chosen_fn = _stage_pipeline_source(
-            authored_source, file=file, fn=fn, binding=pipeline_binding
-        )
-    else:
-        source = authored_source
-    pool_at = None if pipeline_binding is None else pipeline_binding.coordinate
+    source = file.read_bytes()
+    source_digest = "sha256:" + hashlib.sha256(source).hexdigest()
     with tempfile.TemporaryDirectory(prefix="cruxible-publish-") as scratch:
         root = Path(scratch)
-        if pipeline_binding is not None:
-            pack_file = root / file.name
-            pack_file.write_bytes(source)
-        else:
-            pack_file = file
+        pack_file = file
         staged_wheels: Path | None = None
         if local_by_name:
             staged_wheels = root / "staged-wheels"
@@ -1602,7 +1122,7 @@ def publish_provider_file(  # noqa: PLR0913
                     ) from exc
             raise
         operations = described.get("operations") or ()
-        pool = instance_pool(client, instance_id, operations, given, at=pool_at).document()
+        pool = instance_pool(client, instance_id, operations, given).document()
         chosen = (
             normalized_version(version)
             if version
@@ -1795,7 +1315,6 @@ def publish_provider_file(  # noqa: PLR0913
                 + [str(item["name"]) for item in declared.get("capture_kinds") or ()]
             ),
             source_digest=source_digest,
-            pipeline=None if pipeline_binding is None else pipeline_binding.pipeline,
         )
         install = install_provider_wheel(
             client,

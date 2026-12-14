@@ -225,7 +225,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.coverage_sdk import CoverageReport, CoverageTarget
     from cruxible_client.authoring.files import WorkspaceCatalog
     from cruxible_client.authoring.links import GuidanceLinkOutcome
-    from cruxible_client.authoring.pipeline_staging import EmitSpec
+    from cruxible_client.authoring.pipeline_staging import DeriveSpec, EmitSpec
     from cruxible_client.authoring.source_file import Sources
     from cruxible_client.authoring.vocabulary_file import Vocabulary
     from cruxible_client.contracts.procedures.authored import ProcedureLimits
@@ -297,6 +297,7 @@ class ClaimView:
     lifecycle_state: str
     verdict: str
     captures: tuple[CaptureRef, ...]
+    currency: str = "current"
 
     @property
     def claim(self) -> str:
@@ -1976,6 +1977,11 @@ class Cruxible:
             value=object_value,
             lifecycle_state=state,
             verdict=(str(verdict.get("verdict", "")) if isinstance(verdict, Mapping) else ""),
+            currency=(
+                str(verdict.get("currency", "current"))
+                if isinstance(verdict, Mapping)
+                else "current"
+            ),
             captures=tuple(
                 CaptureRef(
                     capture_digest=account.capture_digest,
@@ -2499,28 +2505,35 @@ class Cruxible:
     def file_input(
         name: str = "source",
         *,
-        capture_contract: str,
-        logical_source: str,
+        capture_contract: str | None = None,
+        logical_source: str | None = None,
         path_param: str = "path",
         path: str | None = None,
         workspace: str | None = None,
         description: str | None = None,
         optional: bool = False,
+        model: Any = None,
     ) -> FilePipelineInput:
         """Declare one workspace file input acquired via ``workspace.file@1`` for a pipeline.
 
+        Derives default ``capture_contract`` and ``logical_source`` from ``name`` when omitted,
+        and enforces ``model=`` identically in local ``pipe.test(...)`` and live execution.
+
         Next: pass the returned input to ``cx.pipeline(..., inputs=...)``.
         """
-
+        eff_cc = capture_contract or f"{name}.raw"
+        eff_logical = logical_source or eff_cc
         return FilePipelineInput(
             name=name,
-            capture_contract=capture_contract,
-            logical_source=logical_source,
+            capture_contract=eff_cc,
+            logical_source=eff_logical,
             path_param=path_param,
             path=path,
             optional=optional,
+            model=model,
             workspace=workspace,
             description=description,
+            _cc_inferred=capture_contract is None,
         )
 
     @staticmethod
@@ -2532,10 +2545,12 @@ class Cruxible:
         logical_source: str | None = None,
         max_files: int = 100,
         workspace: str | None = None,
+        model: Any = None,
     ) -> FilePipelineInput:
         """Read a bounded workspace glob into a path-ordered list of CaptureViews.
 
         A reducer reads a member's path with ``view.coordinate["relative_path"]``.
+        Pass ``model=`` to validate every matched file identically locally and live.
 
         Next: pass the returned input to ``cx.pipeline(..., inputs=...)``.
         """
@@ -2544,6 +2559,7 @@ class Cruxible:
             glob=glob,
             max_files=max_files,
             workspace=workspace,
+            model=model,
             capture_contract=capture_contract or name,
             logical_source=logical_source or name,
         )
@@ -2783,6 +2799,7 @@ class Cruxible:
         | None = None,
         output: PipelineTarget | EmitSpec | None = None,
         fn: Callable[..., Any] | None = None,
+        steps: Mapping[str, DeriveSpec] | None = None,
         refusals: Sequence[str | PipelineRefusalSpec] | Mapping[str, str | Mapping[str, Any]] = (),
         description: str | None = None,
         rationale: str | None = None,
@@ -2791,14 +2808,14 @@ class Cruxible:
         hard_caps: ProcedureLimits | None = None,
         decoding_limits: Mapping[str, int] | None = None,
     ) -> Pipeline:
-        """Build a declarative pipeline anchored on typed ``Subject`` targets and inputs.
+        """Build a declarative pipeline anchored on explicit ``Emit(...)`` targets and inputs.
 
-        Deterministically synthesizes row Contracts, derived CaptureContract,
-        wrapper Contracts, pure Capability, optional refusal Contract, additive
+        Deterministically synthesizes row Contracts, derived CaptureContract(s),
+        wrapper Contracts, pure Capability(s), optional refusal Contract, additive
         ClaimType evidence admission rules, and Procedure graph at one accepted
-        coordinate. Pass ``fn=`` to validate reducer parameter names against
-        ``inputs=``, infer ``outputs=`` from its return annotation when omitted,
-        and bind it for ``pipe.test(**inputs)``.
+        coordinate. Pass ``fn=`` for a single Python reducer or ``steps={name: Derive(...)}``
+        for composable multi-step reducers, along with explicit ``output=Emit(...)`` or
+        ``outputs={...}``.
 
         Next: ``pipe.test(**inputs)``, ``pipe.plan(cx, line_name=..., expires=...)``,
         or ``with cx.tx(because=...) as tx: tx.stage(pipe, line_name=..., expires=...)``.
@@ -2811,6 +2828,7 @@ class Cruxible:
             outputs=outputs,
             output=output,
             fn=fn,
+            steps=steps,
             refusals=refusals,
             description=description,
             rationale=rationale,
@@ -3730,6 +3748,20 @@ class Cruxible:
         """
 
         return Line(self, name.removeprefix("Line:"))
+
+    def replay(self, run_id: str) -> api.ProcedureRunReplayResult:
+        """Re-execute a recorded run's pinned original Provider code on its historical inputs.
+
+        Strictly read-only: executes on the daemon against the run's bound coordinate,
+        historical evidence, and evaluation instant without proposing, settling, or mutating
+        accepted state. Refuses restricted, erased, or missing historical material without
+        substituting current data.
+
+        Next: Check ``result.matched`` and compare ``result.recorded`` vs ``result.replayed``,
+        or test candidate reducer code with ``pipe.test(cx, from_run=run_id)``.
+        """
+
+        return self._client.procedure_run_replay(self._instance_id, run_id)
 
     def runbook(self, name: str) -> Runbook:
         """A handle on one accepted Runbook by name: preview it, or run it now.

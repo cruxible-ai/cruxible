@@ -137,7 +137,7 @@ _READ_POST_ROUTE = re.compile(
     r"|floor/deliver-now|floor/export|floor/delta|captures/read|files/check"
     r"|predictions/query|claims/read-batch|claims/backings|backlinks|get|get-batch"
     r"|query|next|since|duplicates|audit|coverage/resolve"
-    r"|proposals/[^/]+/review|procedures/[^/]+/readings))$"
+    r"|proposals/[^/]+/review|procedures/[^/]+/readings|procedure-runs/[^/]+/replay))$"
 )
 
 
@@ -1876,6 +1876,25 @@ class CruxibleClient:
     ) -> contracts.ProcedureRunState:
         response = self._client.get(f"/api/v1/{instance_id}/procedure-runs/{run_id}")
         return self._parse_model(response, contracts.ProcedureRunState)
+
+    def procedure_run_replay(
+        self,
+        instance_id: str,
+        run_id: str,
+    ) -> contracts.ProcedureRunReplayResult:
+        response = self._client.post(
+            f"/api/v1/{instance_id}/procedure-runs/{run_id}/replay",
+            json=contracts.ProcedureRunReplayRequest().model_dump(mode="json"),
+        )
+        return self._parse_model(response, contracts.ProcedureRunReplayResult)
+
+    def procedure_run_replay_inputs(
+        self,
+        instance_id: str,
+        run_id: str,
+    ) -> contracts.ProcedureRunReplayInputs:
+        response = self._client.get(f"/api/v1/{instance_id}/procedure-runs/{run_id}/replay-inputs")
+        return self._parse_model(response, contracts.ProcedureRunReplayInputs)
 
     def measure_procedure(
         self,
