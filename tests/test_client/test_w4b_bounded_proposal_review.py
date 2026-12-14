@@ -461,33 +461,344 @@ def test_bounded_proposal_review_cost_stays_o_page_across_two_proposal_sizes(
             for kind_label in ("create", "update"):
                 small = metrics[(kind_label, 20)]
                 large = metrics[(kind_label, 200)]
-                # 10x total changes must NOT cause 10x work on a fixed 10-change page!
+                # 10x total changes must NOT grow work on a fixed 10-change warm page!
                 assert large["total_changes"] == 10 * small["total_changes"]
                 assert small["git_blob_reads"] == 0 and large["git_blob_reads"] == 0
-                assert large["sql_statements"] <= small["sql_statements"] * 2.5, (
+                assert large["sql_statements"] <= small["sql_statements"] * 1.15 + 2, (
                     kind_label,
                     small,
                     large,
                 )
-                assert large["sql_vm_steps"] <= small["sql_vm_steps"] * 3.0, (
+                assert large["sql_vm_steps"] <= small["sql_vm_steps"] * 1.2 + 50, (
                     kind_label,
                     small,
                     large,
                 )
-                assert large["payload_bytes"] <= small["payload_bytes"] * 1.25, (
+                assert large["payload_bytes"] <= small["payload_bytes"] * 1.15 + 64, (
                     kind_label,
                     small,
                     large,
                 )
-                assert large["daemon_python_calls"] <= small["daemon_python_calls"] * 2.0, (
+                assert large["daemon_python_calls"] <= small["daemon_python_calls"] * 1.15 + 50, (
                     kind_label,
                     small,
                     large,
                 )
-                assert large["sdk_python_calls"] <= small["sdk_python_calls"] * 1.5, (
+                assert large["sdk_python_calls"] <= small["sdk_python_calls"] * 1.15 + 50, (
                     kind_label,
                     small,
                     large,
                 )
         finally:
             _close_world(gen)
+
+
+def test_review_cursor_tampering_cross_session_and_lane_drop_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 P1 #3: cursors are authenticated and refuse tampered offsets, lane drops, and forging."""
+    import base64
+    import json
+
+    gen, _tc, cx, http_client, instance_id, ws, _key = _make_world(tmp_path, monkeypatch)
+    try:
+        with cx.tx(because="Seed cursor security schema") as tx:
+            tx.schema(RecordItem)
+
+        seed = tuple(
+            SetChange(subject=f"w4b.rec/cur-{i:02d}", field="status", value="open")
+            for i in range(25)
+        )
+        assert (
+            http_client.write(
+                instance_id,
+                request=WriteRequest(changes=seed, because="Seed 25 records"),
+            ).status
+            == "accepted"
+        )
+
+        changes = tuple(
+            SetChange(subject=f"w4b.rec/cur-{i:02d}", field="status", value="closed")
+            for i in range(25)
+        )
+        out = http_client.write(
+            instance_id,
+            request=WriteRequest(changes=changes, because="Propose 25 changes", accept="never"),
+        )
+        assert out.proposal is not None
+        prop = cx.proposal(out.proposal.proposal_id)
+
+        page1 = prop.review(limit=10)
+        assert page1.next_cursor is not None
+        assert len(page1.changes) == 10
+        assert page1.change_count == 25
+
+        # 1. Tampering changes_from (10 -> 9999) while keeping the MAC refuses loudly
+        #    (never silently producing an empty terminal page!).
+        body_b64, mac_b64 = page1.next_cursor.split(".", 1)
+        padded = body_b64 + "=" * (-len(body_b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+        assert payload["changes_from"] == 10
+        payload["changes_from"] = 9999
+        tampered_body = (
+            base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+            .decode("ascii")
+            .rstrip("=")
+        )
+        with pytest.raises(ApprovalReviewMismatch, match="Invalid proposal review cursor"):
+            prop.review(limit=10, cursor=f"{tampered_body}.{mac_b64}")
+
+        # 2. Unauthenticated legacy v1 cursor payload is refused loudly.
+        forged_v1 = base64.urlsafe_b64encode(
+            json.dumps(
+                {
+                    "v": 1,
+                    "proposal_id": page1.proposal_id,
+                    "candidate_digest": page1.candidate_digest,
+                    "changes_from": 9999,
+                    "definitions_from": None,
+                    "definitions_skip": 0,
+                }
+            ).encode("utf-8")
+        ).decode("ascii")
+        with pytest.raises(ApprovalReviewMismatch, match="Invalid proposal review cursor"):
+            prop.review(limit=10, cursor=forged_v1)
+
+        # 3. Cursor from a different Cruxible session (different MAC key) is refused loudly.
+        other_cx = Cruxible._from_client(http_client, instance_id=instance_id, workspace=ws)  # noqa: SLF001
+        with pytest.raises(ApprovalReviewMismatch, match="Invalid proposal review cursor"):
+            other_cx.proposal(page1.proposal_id).review(limit=10, cursor=page1.next_cursor)
+
+        # 4. Lane-dropping continuation (include_changes=True -> False) refuses loudly instead
+        #    of silently dropping the remaining 15 changes!
+        with pytest.raises(ApprovalReviewMismatch, match="Review cursor lane"):
+            prop.review(
+                limit=10,
+                cursor=page1.next_cursor,
+                candidate_digest=page1.candidate_digest,
+                include_changes=False,
+            )
+
+        # 5. Unmodified continuation succeeds cleanly through all 25 changes.
+        page2 = prop.review(
+            limit=10,
+            cursor=page1.next_cursor,
+            candidate_digest=page1.candidate_digest,
+        )
+        assert len(page2.changes) == 10
+        assert page2.next_cursor is not None
+        page3 = prop.review(
+            limit=10,
+            cursor=page2.next_cursor,
+            candidate_digest=page1.candidate_digest,
+        )
+        assert len(page3.changes) == 5
+        assert page3.next_cursor is None
+    finally:
+        _close_world(gen)
+
+
+def test_paged_approval_validates_complete_governance_and_compiler_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 P1 #4: paged approval refuses missing or mismatched governance/compiler before signing."""
+    gen, _tc, cx, http_client, instance_id, _ws, reviewer_key = _make_world(
+        tmp_path, monkeypatch, require_independent_approval=True
+    )
+    try:
+        real_signer = cx.signer("reviewer", key=reviewer_key)
+        with cx.tx(because="Seed governance approval schema") as tx:
+            tx.schema(RecordItem)
+        assert tx.receipt is not None and tx.receipt.proposal_id is not None
+        schema_prop = cx.proposal(tx.receipt.proposal_id)
+        schema_prop.approve(signer=real_signer, reviewed=schema_prop.review(limit=10))
+
+        out = http_client.write(
+            instance_id,
+            request=WriteRequest(
+                changes=(SetChange(subject="w4b.rec/gov-1", field="status", value="open"),),
+                because="Propose governed record",
+                accept="never",
+            ),
+        )
+        assert out.proposal is not None
+        prop = cx.proposal(out.proposal.proposal_id)
+        page1 = prop.review(limit=5)
+
+        sign_calls = 0
+
+        class _CountingSigner:
+            signer_id = real_signer.signer_id
+            public_key = real_signer.public_key
+
+            def sign(self, statement: Any) -> Any:
+                nonlocal sign_calls
+                sign_calls += 1
+                return real_signer.sign(statement)
+
+        counting_signer = _CountingSigner()
+        real_prepare = cx._client.prepare_approval
+
+        def _mutate_governance_drop_requirements(challenge: Any) -> Any:
+            gov = dict(challenge.review.governance)
+            gov.pop("approval_requirements", None)
+            return challenge.model_copy(
+                update={"review": challenge.review.model_copy(update={"governance": gov})}
+            )
+
+        def _mutate_governance_empty(challenge: Any) -> Any:
+            return challenge.model_copy(
+                update={"review": challenge.review.model_copy(update={"governance": {}})}
+            )
+
+        def _mutate_governance_bad_requirements(challenge: Any) -> Any:
+            gov = dict(challenge.review.governance)
+            gov["approval_requirements"] = []
+            return challenge.model_copy(
+                update={"review": challenge.review.model_copy(update={"governance": gov})}
+            )
+
+        def _mutate_governance_bad_tier(challenge: Any) -> Any:
+            gov = dict(challenge.review.governance)
+            gov["required_tier"] = "admin"
+            return challenge.model_copy(
+                update={"review": challenge.review.model_copy(update={"governance": gov})}
+            )
+
+        def _mutate_governance_bad_policy(challenge: Any) -> Any:
+            gov = dict(challenge.review.governance)
+            gov["activation_policy"] = (
+                "manual" if gov.get("activation_policy") != "manual" else "snapshot"
+            )
+            return challenge.model_copy(
+                update={"review": challenge.review.model_copy(update={"governance": gov})}
+            )
+
+        def _mutate_governance_bad_law_digests(challenge: Any) -> Any:
+            gov = dict(challenge.review.governance)
+            gov["law_digests"] = {"tampered.law": "sha256:" + "0" * 64}
+            return challenge.model_copy(
+                update={"review": challenge.review.model_copy(update={"governance": gov})}
+            )
+
+        def _mutate_bad_compiler_digest(challenge: Any) -> Any:
+            bad_base = challenge.review.settlement_base.model_copy(
+                update={"compiler_digest": "sha256:" + "f" * 64}
+            )
+            return challenge.model_copy(
+                update={"review": challenge.review.model_copy(update={"settlement_base": bad_base})}
+            )
+
+        mutators = [
+            _mutate_governance_drop_requirements,
+            _mutate_governance_empty,
+            _mutate_governance_bad_requirements,
+            _mutate_governance_bad_tier,
+            _mutate_governance_bad_policy,
+            _mutate_governance_bad_law_digests,
+            _mutate_bad_compiler_digest,
+        ]
+        for mutator in mutators:
+            monkeypatch.setattr(
+                cx._client,
+                "prepare_approval",
+                lambda *a, _m=mutator, **kw: _m(real_prepare(*a, **kw)),
+            )
+            with pytest.raises(ApprovalReviewMismatch):
+                prop.approve(signer=counting_signer, reviewed=page1)
+            with pytest.raises(ApprovalReviewMismatch):
+                prop.approve(signer=counting_signer, candidate_digest=page1.candidate_digest)
+
+        # Page summary mismatch vs candidate (e.g. stale page_summary approval_requirements).
+        monkeypatch.setattr(cx._client, "prepare_approval", real_prepare)
+        tampered_summary = page1.summary.model_copy(update={"approval_requirements": ()})
+        tampered_page = ReviewedProposalPage(
+            _owner=page1._owner,  # noqa: SLF001
+            _instance_id=page1._instance_id,  # noqa: SLF001
+            proposal_id=page1.proposal_id,
+            candidate_digest=page1.candidate_digest,
+            _summary=tampered_summary.model_dump_json().encode("utf-8"),
+            changes=page1.changes,
+            definitions=page1.definitions,
+            change_count=page1.change_count,
+            definition_count=page1.definition_count,
+            next_cursor=page1.next_cursor,
+            limit=page1.limit,
+        )
+        with pytest.raises(ApprovalReviewMismatch, match="approval_requirements"):
+            prop.approve(signer=counting_signer, reviewed=tampered_page)
+
+        assert sign_calls == 0, "signer.sign() must NEVER run when governance validation fails"
+
+        # Clean unmodified challenge approves and activates cleanly.
+        result = prop.approve(signer=counting_signer, reviewed=page1)
+        assert sign_calls == 1
+        assert result.activation is not None
+    finally:
+        _close_world(gen)
+
+
+def test_warm_blast_radius_summary_cache_invalidates_when_head_advances(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 P1 #2: warm include_blast_radius=False summary cache stays fresh across head moves."""
+    gen, _tc, cx, http_client, instance_id, _ws, _key = _make_world(tmp_path, monkeypatch)
+    try:
+        with cx.tx(because="Seed blast-radius schema") as tx:
+            tx.schema(RecordItem)
+
+        seed = http_client.write(
+            instance_id,
+            request=WriteRequest(
+                changes=(
+                    SetChange(subject="w4b.rec/root", field="status", value="open"),
+                    SetChange(subject="w4b.rec/dep1", field="status", value="open"),
+                ),
+                because="Seed root and dep1",
+            ),
+        )
+        assert seed.status == "accepted"
+
+        # Stage a pending revision of root#status.
+        staged = http_client.write(
+            instance_id,
+            request=WriteRequest(
+                changes=(SetChange(subject="w4b.rec/root", field="status", value="closed"),),
+                because="Propose root revision",
+                accept="never",
+            ),
+        )
+        assert staged.proposal is not None
+        prop = cx.proposal(staged.proposal.proposal_id)
+
+        # Warm page 1 with include_blast_radius=False -> no dependents initially (cached None).
+        p1 = prop.review(limit=5)
+        assert p1.summary.blast_radius is None
+
+        # Accept a new dependent Claim citing root#status -> advances accepted head!
+        dep_write = http_client.write(
+            instance_id,
+            request=WriteRequest(
+                changes=(
+                    SetChange(
+                        subject="w4b.rec/dep1",
+                        field="status",
+                        value="closed",
+                        based_on=("w4b.rec/root#status",),
+                    ),
+                ),
+                because="Add downstream dependent on root#status",
+            ),
+        )
+        assert dep_write.status == "accepted"
+
+        # Warm paged review MUST invalidate its head-keyed blast-radius summary cache!
+        p2 = prop.review(limit=5)
+        assert p2.summary.blast_radius is not None
+        assert p2.summary.blast_radius.direct_count == 1
+        assert p2.summary.blast_radius.affected_subject_count == 1
+    finally:
+        _close_world(gen)

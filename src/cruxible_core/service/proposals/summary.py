@@ -523,6 +523,27 @@ def _build(
     resolved_at_oid, resolved_blast_targets, slots_truncated = (
         resolve_proposal_slot_targets_at_head(instance, blast_radius_targets)
     )
+    cited_sorted = sorted(cited)
+    cited_access_meta: dict[str, Any] = {}
+    if hasattr(instance, "accepted_coordinate"):
+        build_head = instance.accepted_coordinate()
+        if not cited_sorted:
+            cited_access_meta["cited_access_at"] = build_head.git_oid
+            cited_access_meta["cited_access_withheld"] = None
+        elif hasattr(instance, "body_store"):
+            from cruxible_core.service.evidence.body_access import (
+                NO_RESTRICTED_ACCESS,
+                capture_access_resolver,
+            )
+
+            _items, build_notice = capture_access_resolver(
+                instance, coordinate=build_head
+            ).withheld(cited_sorted, NO_RESTRICTED_ACCESS)
+            if build_notice is None or not build_notice.provenance_unavailable:
+                cited_access_meta["cited_access_at"] = build_head.git_oid
+                cited_access_meta["cited_access_withheld"] = (
+                    None if build_notice is None else build_notice.model_dump(mode="json")
+                )
     connection.execute(
         "INSERT INTO review_builds VALUES (?,?,?,?,?)",
         (
@@ -535,7 +556,8 @@ def _build(
                     **(metadata or {}),
                     "subject_kind_count": len(kinds),
                     "prior_refusal_member_count": prior_refusal_member_count,
-                    "cited_captures": sorted(cited),
+                    "cited_captures": cited_sorted,
+                    **cited_access_meta,
                     "guided_definitions": sorted(definitions),
                     "blast_radius_version": _BLAST_RADIUS_CACHE_VERSION,
                     "blast_radius_targets": blast_radius_targets,
@@ -599,6 +621,19 @@ def _fallback_blast_radius_targets(
             ):
                 targets.append(target)
     return targets
+
+
+def _blast_radius_summary_dict(blast_radius: BlastRadius | None) -> dict[str, Any] | None:
+    if blast_radius is None:
+        return None
+    return {
+        "direct_count": blast_radius.direct_count,
+        "transitive_count": blast_radius.transitive_count,
+        "affected_subject_count": blast_radius.affected_subject_count,
+        "max_depth_reached": blast_radius.max_depth_reached,
+        "truncated": blast_radius.truncated,
+        "truncated_reason": blast_radius.truncated_reason,
+    }
 
 
 def _rows(
@@ -759,30 +794,34 @@ def service_review_summary(
                         (cache_key,),
                     ).fetchone()
         assert built is not None
-        if group is None:
-            key = _after(after, cache_key, "groups", [-2, ""])
-            if (
-                not isinstance(key, list)
-                or len(key) != 2
-                or not isinstance(key[0], int)
-                or not isinstance(key[1], str)
-            ):
-                raise ProposalIntegrityError("Invalid group cursor; use this summary's next_cursor")
-            records = connection.execute(
-                "SELECT priority,id,data FROM review_groups WHERE candidate=? "
-                "AND (priority,id)>(?,?) ORDER BY priority,id LIMIT ?",
-                (cache_key, *key, groups_limit + 1),
-            ).fetchall()
-        else:
-            records = connection.execute(
-                "SELECT priority,id,data FROM review_groups WHERE candidate=? AND id=?",
-                (cache_key, group),
-            ).fetchall()
-            if not records:
-                raise ProposalIntegrityError(
-                    "Unknown summary group; use a group from this candidate"
-                )
         groups = groups or after is not None or group is not None
+        records: list[Any] = []
+        if groups:
+            if group is None:
+                key = _after(after, cache_key, "groups", [-2, ""])
+                if (
+                    not isinstance(key, list)
+                    or len(key) != 2
+                    or not isinstance(key[0], int)
+                    or not isinstance(key[1], str)
+                ):
+                    raise ProposalIntegrityError(
+                        "Invalid group cursor; use this summary's next_cursor"
+                    )
+                records = connection.execute(
+                    "SELECT priority,id,data FROM review_groups WHERE candidate=? "
+                    "AND (priority,id)>(?,?) ORDER BY priority,id LIMIT ?",
+                    (cache_key, *key, groups_limit + 1),
+                ).fetchall()
+            else:
+                records = connection.execute(
+                    "SELECT priority,id,data FROM review_groups WHERE candidate=? AND id=?",
+                    (cache_key, group),
+                ).fetchall()
+                if not records:
+                    raise ProposalIntegrityError(
+                        "Unknown summary group; use a group from this candidate"
+                    )
         result = []
         for _, group_id, raw in records[:groups_limit] if groups else ():
             data = json.loads(raw)
@@ -799,6 +838,9 @@ def service_review_summary(
         }
         metadata = json.loads(built[3])
         cited_captures = metadata.pop("cited_captures", None)
+        cited_access_at = metadata.pop("cited_access_at", None)
+        has_cited_access = "cited_access_withheld" in metadata
+        cited_access_cached = metadata.pop("cited_access_withheld", None)
         change_count = int(metadata.pop("change_count", 0))
         definition_count = int(metadata.pop("definition_count", 0))
         if changes_from < 0 or definitions_from < 0:
@@ -837,13 +879,35 @@ def service_review_summary(
         resolved_at = metadata.pop("blast_radius_resolved_at", None)
         resolved_targets = metadata.pop("blast_radius_resolved", None)
         slots_truncated = bool(metadata.pop("blast_radius_slots_truncated", False))
+        blast_summary_at = metadata.pop("blast_radius_summary_at", None)
+        has_blast_summary = "blast_radius_summary" in metadata
+        blast_summary_cached = metadata.pop("blast_radius_summary", None)
         from cruxible_core.service.discovery.blast_radius import (
             proposal_blast_radius,
             proposal_blast_radius_with_slot_snapshot,
         )
 
-        blast_radius = None
+        current_head = (
+            instance.accepted_coordinate() if hasattr(instance, "accepted_coordinate") else None
+        )
+        current_head_oid = None if current_head is None else current_head.git_oid
+        persisted_updates: dict[str, Any] = {}
+        blast_radius: BlastRadius | None = None
         if (
+            not include_blast_radius
+            and current_head_oid is not None
+            and blast_version == _BLAST_RADIUS_CACHE_VERSION
+            and blast_targets is not None
+            and resolved_targets is not None
+            and has_blast_summary
+            and blast_summary_at == current_head_oid
+        ):
+            blast_radius = (
+                None
+                if blast_summary_cached is None
+                else BlastRadius.model_validate(blast_summary_cached)
+            )
+        elif (
             blast_version != _BLAST_RADIUS_CACHE_VERSION
             or blast_targets is None
             or resolved_targets is None
@@ -857,28 +921,36 @@ def service_review_summary(
                     admission.proposal_id,
                 )
                 blast_radius, new_at, new_resolved, new_truncated = (
-                    proposal_blast_radius_with_slot_snapshot(instance, raw_targets)
+                    proposal_blast_radius_with_slot_snapshot(
+                        instance, raw_targets, head=current_head
+                    )
                 )
-                persisted = json.loads(built[3])
-                persisted["blast_radius_version"] = _BLAST_RADIUS_CACHE_VERSION
-                persisted["blast_radius_targets"] = raw_targets
-                persisted["blast_radius_resolved_at"] = new_at
-                persisted["blast_radius_resolved"] = new_resolved
-                persisted["blast_radius_slots_truncated"] = new_truncated
-                with connection:
-                    connection.execute(
-                        "UPDATE review_builds SET metadata=? WHERE candidate=?",
-                        (_json(persisted), cache_key),
+                persisted_updates.update(
+                    {
+                        "blast_radius_version": _BLAST_RADIUS_CACHE_VERSION,
+                        "blast_radius_targets": raw_targets,
+                        "blast_radius_resolved_at": new_at,
+                        "blast_radius_resolved": new_resolved,
+                        "blast_radius_slots_truncated": new_truncated,
+                    }
+                )
+                if current_head_oid is not None:
+                    persisted_updates["blast_radius_summary_at"] = current_head_oid
+                    persisted_updates["blast_radius_summary"] = _blast_radius_summary_dict(
+                        blast_radius
                     )
             elif blast_targets:
-                blast_radius = proposal_blast_radius(instance, blast_targets)
+                blast_radius = proposal_blast_radius(instance, blast_targets, head=current_head)
         elif blast_targets:
             has_slots = any(
                 isinstance(item, Mapping) and item.get("kind") == "slot" for item in blast_targets
             )
             if has_slots:
-                current_head = instance.accepted_coordinate()
-                if resolved_at == current_head.git_oid and resolved_targets is not None:
+                if (
+                    current_head_oid is not None
+                    and resolved_at == current_head_oid
+                    and resolved_targets is not None
+                ):
                     blast_radius = proposal_blast_radius(
                         instance,
                         resolved_targets,
@@ -891,17 +963,73 @@ def service_review_summary(
                             instance, blast_targets, head=current_head
                         )
                     )
-                    persisted = json.loads(built[3])
-                    persisted["blast_radius_resolved_at"] = new_at
-                    persisted["blast_radius_resolved"] = new_resolved
-                    persisted["blast_radius_slots_truncated"] = new_truncated
-                    with connection:
-                        connection.execute(
-                            "UPDATE review_builds SET metadata=? WHERE candidate=?",
-                            (_json(persisted), cache_key),
+                    persisted_updates.update(
+                        {
+                            "blast_radius_resolved_at": new_at,
+                            "blast_radius_resolved": new_resolved,
+                            "blast_radius_slots_truncated": new_truncated,
+                        }
+                    )
+            else:
+                blast_radius = proposal_blast_radius(instance, blast_targets, head=current_head)
+            if current_head_oid is not None:
+                persisted_updates["blast_radius_summary_at"] = current_head_oid
+                persisted_updates["blast_radius_summary"] = _blast_radius_summary_dict(blast_radius)
+        elif current_head_oid is not None:
+            persisted_updates["blast_radius_summary_at"] = current_head_oid
+            persisted_updates["blast_radius_summary"] = None
+
+        from cruxible_core.service.evidence.body_access import (
+            NO_RESTRICTED_ACCESS,
+            capture_access_resolver,
+        )
+
+        reader = access or NO_RESTRICTED_ACCESS
+        precomputed_notice: BodyRestricted | None = None
+        use_precomputed_notice = False
+        if not reader.can_read_restricted:
+            if isinstance(cited_captures, list):
+                if not cited_captures:
+                    precomputed_notice = None
+                    use_precomputed_notice = True
+                elif (
+                    current_head_oid is not None
+                    and has_cited_access
+                    and cited_access_at == current_head_oid
+                ):
+                    precomputed_notice = (
+                        None
+                        if cited_access_cached is None
+                        else BodyRestricted.model_validate(cited_access_cached)
+                    )
+                    use_precomputed_notice = True
+                else:
+                    _items, computed_notice = capture_access_resolver(
+                        instance, coordinate=current_head
+                    ).withheld([str(item) for item in cited_captures], reader)
+                    precomputed_notice = computed_notice
+                    use_precomputed_notice = True
+                    if current_head_oid is not None and (
+                        computed_notice is None or not computed_notice.provenance_unavailable
+                    ):
+                        persisted_updates["cited_access_at"] = current_head_oid
+                        persisted_updates["cited_access_withheld"] = (
+                            None
+                            if computed_notice is None
+                            else computed_notice.model_dump(mode="json")
                         )
             else:
-                blast_radius = proposal_blast_radius(instance, blast_targets)
+                precomputed_notice = BodyRestricted(provenance_unavailable=True)
+                use_precomputed_notice = True
+
+        if persisted_updates:
+            persisted = json.loads(built[3])
+            persisted.update(persisted_updates)
+            with connection:
+                connection.execute(
+                    "UPDATE review_builds SET metadata=? WHERE candidate=?",
+                    (_json(persisted), cache_key),
+                )
         findings_key = _after(findings_after, cache_key, "findings", -1)
         if not isinstance(findings_key, int):
             raise ProposalIntegrityError("Invalid findings cursor; use findings_next_cursor")
@@ -984,7 +1112,14 @@ def service_review_summary(
                 else None
             ),
         )
-    summary = withhold_summary_values(instance, summary, cited_captures, access)
+    summary = withhold_summary_values(
+        instance,
+        summary,
+        cited_captures,
+        access,
+        precomputed_notice=precomputed_notice,
+        use_precomputed_notice=use_precomputed_notice,
+    )
     return _with_changes(
         instance,
         summary,
@@ -1134,6 +1269,9 @@ def withhold_summary_values(
     summary: ProposalReviewSummary,
     cited_captures: object,
     access: BodyAccessContext | None,
+    *,
+    precomputed_notice: BodyRestricted | None = None,
+    use_precomputed_notice: bool = False,
 ) -> ProposalReviewSummary:
     """A summary without candidate values extracted from restricted Captures (C14).
 
@@ -1153,10 +1291,15 @@ def withhold_summary_values(
     reader = access or NO_RESTRICTED_ACCESS
     if reader.can_read_restricted:
         return summary
-    if isinstance(cited_captures, list):
-        _items, notice = capture_access_resolver(instance).withheld(
-            [str(item) for item in cited_captures], reader
-        )
+    if use_precomputed_notice:
+        notice = precomputed_notice
+    elif isinstance(cited_captures, list):
+        if not cited_captures:
+            notice = None
+        else:
+            _items, notice = capture_access_resolver(instance).withheld(
+                [str(item) for item in cited_captures], reader
+            )
     else:
         notice = BodyRestricted(provenance_unavailable=True)
     if notice is None:
