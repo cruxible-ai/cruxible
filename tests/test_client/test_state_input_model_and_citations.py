@@ -328,16 +328,16 @@ def test_law_model_pipeline_state_symmetry(
     assert row_b == {
         "subject_id": "item-b",
         "status": "closed",
+        "tags": [],
         "aliases": [],
     }
     assert "note" not in row_b
-    assert "tags" not in row_b
     assert "due_on" not in row_b
     assert "owner" not in row_b
     assert len(runtime_one) == 1 and runtime_one[0] == row_a
     assert runtime_subset == [
         {"subject_id": "item-a", "status": "open", "tags": ["alpha", "zeta"]},
-        {"subject_id": "item-b", "status": "closed"},
+        {"subject_id": "item-b", "status": "closed", "tags": []},
     ]
 
     # Also verify passing Subject instances explicitly to pipe.test() normalizes identically!

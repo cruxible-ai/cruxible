@@ -2195,10 +2195,9 @@ def _subject_instance_to_query_row(
     for fname in field_names:
         info = model_fields[fname]
         val = getattr(obj, fname, None)
-        if val is None:
-            continue
         if info.cardinality == "many":
             if not val:
+                row[fname] = []
                 continue
             distinct: dict[bytes, Any] = {}
             for item_val in val:
@@ -2214,6 +2213,8 @@ def _subject_instance_to_query_row(
                 distinct[canonical_bytes(wire)] = wire
             row[fname] = [distinct[key] for key in sorted(distinct)]
         else:
+            if val is None:
+                continue
             if isinstance(val, Ref):
                 row[fname] = f"Subject:{val.canonical}"
             elif info.is_ref:
@@ -2326,6 +2327,8 @@ def _hydrate_model_state_input(
             info = model_fields[fname]
             views = by_pred.get(info.predicate, ())
             if not views:
+                if info.cardinality == "many":
+                    row[fname] = []
                 continue
             distinct: dict[bytes, Any] = {}
             for view in views:

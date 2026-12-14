@@ -31,6 +31,7 @@ class Advisory(Subject):
     status: Literal["affected", "clear"] | None = None
     tags: list[str] = []
     aliases: Annotated[list[str], Field(list_value=True)] = []
+    pairs: list[list[str]] = []
 
 
 class Waiver(Subject):
@@ -281,6 +282,41 @@ def test_collection_member_validation_errors(
             tx.remove_member(pending_w, "labels", "x")
         with pytest.raises(ValueError, match="pending uncommitted"):
             tx.remove_member(waiver, "reviewers", pending_m)
+
+        # Nested list element validation: list[list[str]] validates element types.
+        with pytest.raises(TypeError, match="expected str"):
+            tx.add_member(adv, "pairs", ["ok", 123])
+        with pytest.raises(TypeError, match="got set"):
+            tx.add_member(adv, "pairs", {"a", "b"})
+
+        # cite= on remove_member is explicitly refused (never silently discarded!).
+        with pytest.raises(TypeError, match="does not accept cite="):
+            tx.remove_member(waiver, "labels", "sec", cite="policy.md:1")  # type: ignore[call-overload]
+
+
+def test_collection_member_nested_list_add_and_remove(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """Nested-list collection members (list[list[str]]) add and remove via literal_digest."""
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+
+    with cx.tx(because="Define schema with nested-list collection field") as tx:
+        tx.schema(Advisory)
+    with cx.tx(because="Seed advisory with two nested-list pair members") as tx:
+        adv = tx.put(Advisory(id="adv-nested", status="affected"))
+        tx.add_member(adv, "pairs", ["cve", "2026-0001"], expect_absent=True)
+        tx.add_member(adv, "pairs", ["ghsa", "xxxx-yyyy"], expect_absent=True)
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+
+    got = cx.get(Advisory, "adv-nested")
+    assert sorted(got.pairs) == [["cve", "2026-0001"], ["ghsa", "xxxx-yyyy"]]
+
+    with cx.tx(because="Remove one nested-list pair member") as tx:
+        tx.remove_member(Ref(Advisory, "adv-nested"), "pairs", ["cve", "2026-0001"])
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+    assert cx.get(Advisory, "adv-nested").pairs == [["ghsa", "xxxx-yyyy"]]
 
 
 def _install_race_hook(

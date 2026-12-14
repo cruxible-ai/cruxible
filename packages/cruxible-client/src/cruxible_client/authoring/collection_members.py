@@ -117,7 +117,12 @@ def _coerce_member_value(
 ) -> Any:
     if member_value is None:
         raise TypeError(f"{model.__name__}.{info.name}: collection member cannot be None")
-    if isinstance(member_value, (list, tuple, set)):
+    if isinstance(member_value, set):
+        raise TypeError(
+            f"{model.__name__}.{info.name}: expected a single member value, got set "
+            "(use tx.update() to replace the whole collection)"
+        )
+    if not isinstance(info.field_type, ListType) and isinstance(member_value, (list, tuple)):
         raise TypeError(
             f"{model.__name__}.{info.name}: expected a single member value, got "
             f"{type(member_value).__name__} (use tx.update() to replace the whole collection)"
@@ -241,7 +246,11 @@ def stage_remove_member(
     )
 
     tx._ensure_open()  # noqa: SLF001
-    del cite  # Retirements carry rationale via because= / tx(because=...); accepted for parity.
+    if cite is not None:
+        raise TypeError(
+            "tx.remove_member() does not accept cite=; Claim retirements record rationale via "
+            "because= and reason= (or tx(because=...)), not citations."
+        )
 
     model, subject_id, field_name, member_value = _resolve_member_call(
         "remove_member", model_or_ref, subject_id_or_field, field_or_value, value

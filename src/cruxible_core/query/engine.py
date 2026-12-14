@@ -24,6 +24,7 @@ verdict computation reproduces these results byte for byte.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import cmp_to_key
@@ -1308,6 +1309,7 @@ def evaluate_claim_query(
     procedure_read: ProcedureReadCeiling | None = None,
     key_normalizers: Mapping[str, KeyNormalizer] | None = None,
     enum_types: Mapping[str, EnumType] | None = None,
+    many_predicates: AbstractSet[str] = frozenset(),
     live_subjects_only: bool = False,
 ) -> ClaimQueryResult:
     """Evaluate one accepted QueryDefinition against accepted Claim facts.
@@ -1356,6 +1358,7 @@ def evaluate_claim_query(
             canonical_forms=canonical_forms,
             key_normalizers=key_normalizers,
             enum_types=enum_types,
+            many_predicates=many_predicates,
             live_subjects_only=live_subjects_only,
         )
     except _RefusalSignal as signal:
@@ -1631,6 +1634,7 @@ def _evaluate(
     canonical_forms: Mapping[str, tuple[str, ...]] | None = None,
     key_normalizers: Mapping[str, KeyNormalizer] | None = None,
     enum_types: Mapping[str, EnumType] | None = None,
+    many_predicates: AbstractSet[str] = frozenset(),
     live_subjects_only: bool = False,
 ) -> ClaimQueryResult:
     query = definition.query
@@ -1761,13 +1765,21 @@ def _evaluate(
         fields: list[QueryProjectedField] = []
         for declared in () if query.projection is None else query.projection.fields:
             resolved = evaluator.resolve(row, declared.value)
-            fields.append(
-                QueryProjectedField(
-                    name=declared.name,
-                    state=resolved.state,
-                    value=resolved.value if resolved.state == "present" else None,
+            if (
+                resolved.state == "absent"
+                and isinstance(declared.value, QueryClaimValueRef)
+                and declared.value.predicate in many_predicates
+                and row.bindings.get(declared.value.binding) is not None
+            ):
+                fields.append(QueryProjectedField(name=declared.name, state="present", value=[]))
+            else:
+                fields.append(
+                    QueryProjectedField(
+                        name=declared.name,
+                        state=resolved.state,
+                        value=resolved.value if resolved.state == "present" else None,
+                    )
                 )
-            )
         relation = next(
             (item for binding, item in row.edges if binding == query.result_binding),
             None,

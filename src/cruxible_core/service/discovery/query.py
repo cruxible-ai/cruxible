@@ -1234,6 +1234,7 @@ def evaluate_accepted_query(
     canonical_forms = None
     key_normalizers: dict[str, KeyNormalizer] | None = None
     enum_types: dict[str, EnumType] | None = None
+    many_predicates: frozenset[str] = frozenset()
     if facts is None:
         with instance.bind_accepted_projection(coordinate) as projection:
             connection = projection.typed.connection
@@ -1263,6 +1264,11 @@ def evaluate_accepted_query(
                     value = parsed[predicate].value
                     if isinstance(value, EnumType):
                         enum_types[predicate] = value
+            many_predicates = frozenset(
+                predicate
+                for predicate, claim_type in parsed.items()
+                if claim_type.cardinality == "many"
+            )
             for predicate in definition.query.referenced_predicates:
                 if (
                     connection.execute(
@@ -1299,6 +1305,18 @@ def evaluate_accepted_query(
             if selection is not None:
                 canonical_forms = forms
                 key_normalizers = normalizers
+    else:
+        tree_for_many = instance.immutable_tree_at(coordinate.git_oid)
+        many_found: list[str] = []
+        for predicate in definition.query.referenced_predicates:
+            path = claim_type_path(predicate)
+            type_bytes = tree_for_many.get(path)
+            if (
+                type_bytes is not None
+                and parse_claim_type(type_bytes, path=path).cardinality == "many"
+            ):
+                many_found.append(predicate)
+        many_predicates = frozenset(many_found)
     accepted_facts = (
         facts()
         if facts
@@ -1329,6 +1347,7 @@ def evaluate_accepted_query(
         procedure_read=procedure_read,
         key_normalizers=key_normalizers,
         enum_types=enum_types,
+        many_predicates=many_predicates,
         live_subjects_only=entry_live_only,
     )
 

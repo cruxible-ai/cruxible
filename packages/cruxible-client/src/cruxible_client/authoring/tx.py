@@ -32,6 +32,7 @@ from cruxible_client.authoring.schema import (
     SchemaDefinitionError,
     Subject,
     SubjectFieldInfo,
+    SubjectPatch,
     _claim_type_content_digest,
     _ClearType,
     _coerce_field_value,
@@ -648,16 +649,13 @@ def list_kind_rows(
     )
     many_field_names: set[str] = set()
     predicate_cardinality: dict[str, Literal["one", "many"]] = {}
-    try:
-        orient_page = cx._client.orient(
-            cx._instance_id,
-            kind=clean_kind,
-            at=orient_at,
-            surface="sdk",
-        )
-    except (ReadRefusalError, CruxibleError):
-        orient_page = None
-    if orient_page is not None and orient_page.kind_detail is not None:
+    orient_page = cx._client.orient(
+        cx._instance_id,
+        kind=clean_kind,
+        at=orient_at,
+        surface="sdk",
+    )
+    if orient_page.kind_detail is not None:
         for pred_info in orient_page.kind_detail.predicates:
             predicate_cardinality[pred_info.predicate] = pred_info.cardinality
             if pred_info.cardinality == "many":
@@ -1863,7 +1861,7 @@ class Tx:
         def update(
             self,
             model_or_ref: Ref[S],
-            patch: Mapping[str, Any] | None = None,
+            patch: SubjectPatch[S] | None = None,
             /,
             *,
             cite: CiteInput | Sequence[CiteInput] | None = None,
@@ -1878,7 +1876,7 @@ class Tx:
             self,
             model_or_ref: type[S],
             subject_id: str | Ref[S],
-            patch: Mapping[str, Any] | None = None,
+            patch: SubjectPatch[S] | None = None,
             /,
             *,
             cite: CiteInput | Sequence[CiteInput] | None = None,
@@ -2320,7 +2318,6 @@ class Tx:
             *,
             reason: WriteRetireReason = "was-rescinded",
             because: str | None = None,
-            cite: CiteInput | Sequence[CiteInput] | None = None,
             expect: Any = None,
         ) -> Ref[S]: ...
 
@@ -2335,7 +2332,6 @@ class Tx:
             *,
             reason: WriteRetireReason = "was-rescinded",
             because: str | None = None,
-            cite: CiteInput | Sequence[CiteInput] | None = None,
             expect: Any = None,
         ) -> Ref[S]: ...
 

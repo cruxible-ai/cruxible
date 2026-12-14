@@ -716,7 +716,10 @@ def render_schema_stub(
         body_blocks.append("\n".join(cls_lines))
         if patch_lines:
             patch_name = f"{cls_name}Patch"
-            patch_block = f"class {patch_name}(TypedDict, total=False):\n" + "\n".join(patch_lines)
+            bound_patch_lines = [f"    __cruxible_subject__: {cls_name}", *patch_lines]
+            patch_block = f"class {patch_name}(TypedDict, total=False):\n" + "\n".join(
+                bound_patch_lines
+            )
             if split_typed_dicts:
                 types_blocks.append(patch_block)
                 exported_typed_dicts.append(patch_name)

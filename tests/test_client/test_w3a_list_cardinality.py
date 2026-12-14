@@ -201,7 +201,8 @@ def test_list_cardinality_0_1_many_across_typed_untyped_and_pipeline_reads(
     )
     _rows, _outcome = pipe.test()
     pipe_by_id = {row["subject_id"]: row for row in seen_rows}
-    assert "tags" not in pipe_by_id["adv-0"]
+    assert pipe_by_id["adv-0"]["tags"] == []
+    assert pipe_by_id["adv-0"]["reviewers"] == []
     assert "aliases" not in pipe_by_id["adv-0"]
     assert pipe_by_id["adv-1"]["tags"] == ["auth"]
     assert pipe_by_id["adv-1"]["reviewers"] == [f"Subject:{alice.canonical}"]
@@ -222,3 +223,19 @@ def test_list_cardinality_0_1_many_across_typed_untyped_and_pipeline_reads(
     assert contended_adv.tags == ["auth"]  # cardinality="many" unaffected
     with pytest.raises(ContendedClaimError):
         _ = contended_adv.aliases
+
+    # 8. Untyped cx.list("kind") propagates orient failures instead of silently dropping
+    # declared cardinality="many" metadata.
+    from cruxible_client.contracts.errors import ReadRefusalError
+
+    orig_orient = cx._client.orient  # noqa: SLF001
+
+    def _failing_orient(*args: Any, **kwargs: Any) -> Any:
+        raise ReadRefusalError("cruxible.orient.unavailable", "simulated orient failure")
+
+    cx._client.orient = _failing_orient  # type: ignore[method-assign]  # noqa: SLF001
+    try:
+        with pytest.raises(ReadRefusalError, match="simulated orient failure"):
+            cx.list("w3a_card.advisory")
+    finally:
+        cx._client.orient = orig_orient  # type: ignore[method-assign]  # noqa: SLF001

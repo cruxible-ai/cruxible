@@ -50,11 +50,13 @@ class MintedNote(Subject):
 
 
 class WaiverPatch(TypedDict, total=False):
+    __cruxible_subject__: Waiver
     status: Literal["active", "revoked"] | None
     reviewers: list[Ref[Maintainer]]
 
 
 class AdvisoryPatch(TypedDict, total=False):
+    __cruxible_subject__: Advisory
     status: Literal["affected", "clear", "contested"] | None
     tags: list[str]
 
@@ -250,9 +252,12 @@ def test_mypy_and_pyright_check_ref_subject_class_and_typed_tx_update(tmp_path: 
     good = tmp_path / "good.py"
     good.write_text(
         "from __future__ import annotations\n"
-        "from typing import Any, assert_type\n"
+        "from typing import Any, Literal, assert_type\n"
         "from cruxible_client import Ref, Tx, ref\n"
-        "from schema import Advisory, Waiver, WaiverPatch\n\n"
+        "from cruxible_client.authoring.schema import SubjectPatch\n"
+        "from schema import Advisory, AdvisoryPatch, Waiver, WaiverPatch\n\n"
+        "class HandWaiverPatch(SubjectPatch[Waiver], total=False):\n"
+        '    status: Literal["active", "revoked"] | None\n\n'
         "def check(tx: Tx) -> None:\n"
         '    w = Ref(Waiver, "adv-1")\n'
         "    assert_type(w, Ref[Waiver])\n"
@@ -265,6 +270,10 @@ def test_mypy_and_pyright_check_ref_subject_class_and_typed_tx_update(tmp_path: 
         '    patch: WaiverPatch = {"status": "active"}\n'
         "    r1 = tx.update(w, patch)\n"
         "    assert_type(r1, Ref[Waiver])\n"
+        '    r1b = tx.update(w, WaiverPatch(status="active"))\n'
+        "    assert_type(r1b, Ref[Waiver])\n"
+        '    r1c = tx.update(w, HandWaiverPatch(status="active"))\n'
+        "    assert_type(r1c, Ref[Waiver])\n"
         '    r2 = tx.update(w, status="revoked", role="normative")\n'
         "    assert_type(r2, Ref[Waiver])\n"
         '    r3 = tx.update(Waiver, "adv-1", patch)\n'
@@ -272,6 +281,8 @@ def test_mypy_and_pyright_check_ref_subject_class_and_typed_tx_update(tmp_path: 
         '    r4 = tx.update(Waiver, w, status="active")\n'
         "    assert_type(r4, Ref[Waiver])\n"
         '    r5 = tx.update(Waiver, untyped, status="active")\n'
+        '    r6 = tx.update(Ref(Advisory, "a-1"), AdvisoryPatch(tags=["ok"]))\n'
+        "    assert_type(r6, Ref[Advisory])\n"
         "    _ = r5\n",
         encoding="utf-8",
     )
@@ -280,14 +291,20 @@ def test_mypy_and_pyright_check_ref_subject_class_and_typed_tx_update(tmp_path: 
     bad.write_text(
         "from __future__ import annotations\n"
         "from cruxible_client import Ref, Tx\n"
-        "from schema import Advisory, Waiver, WaiverPatch\n\n"
+        "from schema import Advisory, AdvisoryPatch, Waiver, WaiverPatch\n\n"
         "def check_bad(tx: Tx) -> None:\n"
         '    wrong_target: Ref[Advisory] = Ref(Waiver, "adv-1")\n'
         '    not_a_subject = Ref(int, "1")\n'
         '    bad_enum: WaiverPatch = {"status": "affected"}\n'
         '    bad_key: WaiverPatch = {"tags": ["auth"]}\n'
         '    wrong_ret: Ref[Advisory] = tx.update(Ref(Waiver, "adv-1"), status="active")\n'
-        "    _ = (wrong_target, not_a_subject, bad_enum, bad_key, wrong_ret)\n",
+        '    cross_ref = tx.update(Ref(Waiver, "adv-1"), AdvisoryPatch(tags=["wrong"]))\n'
+        '    cross_cls = tx.update(Waiver, "adv-1", AdvisoryPatch(tags=["wrong"]))\n'
+        '    bad_remove_cite = tx.remove_member(Ref(Advisory, "a-1"), "tags", "x", cite="a.md:1")\n'
+        "    _ = (\n"
+        "        wrong_target, not_a_subject, bad_enum, bad_key,\n"
+        "        wrong_ret, cross_ref, cross_cls, bad_remove_cite,\n"
+        "    )\n",
         encoding="utf-8",
     )
 
@@ -324,7 +341,9 @@ def test_mypy_and_pyright_check_ref_subject_class_and_typed_tx_update(tmp_path: 
     assert "int" in mypy_out, mypy_out
     assert "affected" in mypy_out, mypy_out
     assert "tags" in mypy_out, mypy_out
-    assert len([line for line in mypy_out.splitlines() if "error:" in line]) >= 5, mypy_out
+    assert "AdvisoryPatch" in mypy_out, mypy_out
+    assert "remove_member" in mypy_out, mypy_out
+    assert len([line for line in mypy_out.splitlines() if "error:" in line]) >= 8, mypy_out
 
     # 2. Verify pyright
     if not _HAS_PYRIGHT:
@@ -354,6 +373,8 @@ def test_mypy_and_pyright_check_ref_subject_class_and_typed_tx_update(tmp_path: 
     )
     bad_report = json.loads(bad_pyright.stdout)
     messages = " | ".join(item["message"] for item in bad_report["generalDiagnostics"])
-    assert bad_report["summary"]["errorCount"] >= 5, messages
+    assert bad_report["summary"]["errorCount"] >= 8, messages
     assert "affected" in messages, messages
     assert "tags" in messages, messages
+    assert "AdvisoryPatch" in messages, messages
+    assert "remove_member" in messages, messages

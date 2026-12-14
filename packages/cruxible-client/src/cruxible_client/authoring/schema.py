@@ -25,6 +25,7 @@ from typing import (
     Generic,
     Literal,
     Self,
+    TypedDict,
     TypeVar,
     Union,
     dataclass_transform,
@@ -203,6 +204,18 @@ class ContendedClaimError(CruxibleError, ValueError):
             f"{self.error_code}: {subject}#{field} has {len(claims)} contending live claims; "
             f"inspect record.conflicts or record.claims({field!r})"
         )
+
+
+class SubjectPatch(TypedDict, Generic[S], total=False):
+    """Model-bound base TypedDict for ``tx.update(...)`` partial patches.
+
+    Generated ``*Patch`` TypedDicts declare ``__cruxible_subject__: Model`` (or
+    hand-written patches may inherit ``SubjectPatch[Model]``) so cross-model
+    patches like ``tx.update(waiver_ref, AdvisoryPatch(...))`` are rejected
+    statically by both ``mypy`` and ``pyright``.
+    """
+
+    __cruxible_subject__: S
 
 
 class Ref(Generic[K_co]):
@@ -2325,6 +2338,23 @@ class Subject(metaclass=_SubjectMeta):
 
 
 def _coerce_single_value(info: SubjectFieldInfo, value: Any, *, owner: type[Subject]) -> Any:
+    if isinstance(info.field_type, ListType):
+        if not isinstance(value, (list, tuple)):
+            raise TypeError(
+                f"{owner.__name__}.{info.name}: expected list, got {type(value).__name__}"
+            )
+        item_info = SubjectFieldInfo(
+            name=info.name,
+            predicate=info.predicate,
+            annotation=info.annotation,
+            field_type=info.field_type.item,
+            cardinality="one",
+            optional=False,
+            is_ref=info.is_ref,
+            ref_kinds=info.ref_kinds,
+            spec=FieldSpec(),
+        )
+        return [_coerce_single_value(item_info, item, owner=owner) for item in value]
     if info.is_ref:
         if isinstance(value, Ref):
             if info.ref_kinds and value.kind not in info.ref_kinds:
@@ -3047,6 +3077,7 @@ __all__ = [
     "SchemaDefinitionError",
     "Subject",
     "SubjectFieldInfo",
+    "SubjectPatch",
     "SubjectSchemaCompilation",
     "compile_subject_schema",
     "from_wire_claim_value",
