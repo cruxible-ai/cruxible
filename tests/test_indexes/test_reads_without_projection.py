@@ -3026,7 +3026,7 @@ def test_narrow_direct_ledger_enforces_coordinator_slot_and_mapped_body_memory_c
         SnapshotSelectionSelector,
     )
     from cruxible_client.contracts.sources import SnapshotSourceSpec
-    from cruxible_core.runtime import direct_ledger as dl_mod
+    from cruxible_core.service.discovery import get as get_mod
     from cruxible_core.storage import read_positions as rp_mod
 
     access = BodyAccessContext(principal_id="reader", can_read_body=True)
@@ -3046,12 +3046,12 @@ def test_narrow_direct_ledger_enforces_coordinator_slot_and_mapped_body_memory_c
 
     entered = threading.Event()
     release = threading.Event()
-    orig_narrow_ev = dl_mod.direct_ledger_claim_evidence
+    orig_claim_ev = get_mod._claim_evidence
 
-    def _blocking_narrow(*args: Any, **kwargs: Any) -> Any:
+    def _blocking_evidence(*args: Any, **kwargs: Any) -> Any:
         entered.set()
         assert release.wait(timeout=5.0)
-        return orig_narrow_ev(*args, **kwargs)
+        return orig_claim_ev(*args, **kwargs)
 
     first_out: list[Any] = []
     first_err: list[BaseException] = []
@@ -3069,7 +3069,7 @@ def test_narrow_direct_ledger_enforces_coordinator_slot_and_mapped_body_memory_c
             first_err.append(exc)
 
     with monkeypatch.context() as patch:
-        patch.setattr(dl_mod, "direct_ledger_claim_evidence", _blocking_narrow)
+        patch.setattr(get_mod, "_claim_evidence", _blocking_evidence)
         thread = threading.Thread(target=_worker)
         thread.start()
         assert entered.wait(timeout=5.0)
@@ -3591,7 +3591,7 @@ def test_narrow_direct_ledger_resolves_c14_access_before_reading_capture_envelop
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Access-order check: C14 withholding resolves strictly before any Capture envelope read."""
-    from cruxible_core.runtime.direct_ledger import DirectLedgerCaptureAccessResolver
+    from cruxible_core.service.evidence.body_access import CaptureAccessResolver
     from cruxible_core.storage import capture_metadata as cm_mod
     from cruxible_core.storage import read_positions as rp_mod
 
@@ -3643,7 +3643,7 @@ def test_narrow_direct_ledger_resolves_c14_access_before_reading_capture_envelop
 
     order: list[str] = []
     body_reads: list[str] = []
-    orig_withheld = DirectLedgerCaptureAccessResolver.withheld
+    orig_withheld = CaptureAccessResolver.withheld
     orig_cap_env = cm_mod.capture_envelope
     orig_read_body = rp_mod.read_body
 
@@ -3664,7 +3664,7 @@ def test_narrow_direct_ledger_resolves_c14_access_before_reading_capture_envelop
         principal_id="reader", can_read_body=True, can_read_restricted=False
     )
     with monkeypatch.context() as patch:
-        patch.setattr(DirectLedgerCaptureAccessResolver, "withheld", _rec_withheld)
+        patch.setattr(CaptureAccessResolver, "withheld", _rec_withheld)
         patch.setattr(cm_mod, "capture_envelope", _rec_cap_env)
         patch.setattr(rp_mod, "read_body", _rec_read_body)
         before = inst.historical_projections.stats()
@@ -3907,33 +3907,34 @@ def test_mapped_passage_excerpt_stays_bounded_with_overlapping_large_spans_under
     assert not inst.has_retained_projection(evicted)
 
     # Inject 12 distinct overlapping ~1 MiB spans on the Claim's source_mappings during read.
-    from cruxible_core.runtime import direct_ledger as dl_mod
+    from cruxible_core.service.evidence import attachments as att_mod
 
     overlapping_spans = tuple(
         ContentSpan(content_digest=body_digest, start_byte=i, end_byte=len(payload) - i)
         for i in range(12)
     )
-    c_path = claim_path(claim_id)
-    orig_parse_claim = dl_mod.parse_claim
+    orig_with_att = att_mod.claim_with_active_attachments
 
-    def _with_12_overlapping_spans(raw: bytes, *, path: str) -> Any:
-        parsed = orig_parse_claim(raw, path=path)
-        if path == c_path:
-            new_backing = parsed.backing.model_copy(
+    def _with_12_overlapping_spans(
+        inst_arg: Any, coord_arg: Any, claim_arg: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        merged = orig_with_att(inst_arg, coord_arg, claim_arg, *args, **kwargs)
+        if merged.identity.name == claim_id:
+            new_backing = merged.backing.model_copy(
                 update={
                     "source_mappings": (
                         SourceMapping(
-                            subject=parsed.statement.subject,
+                            subject=merged.statement.subject,
                             spans=overlapping_spans,
                         ),
                     )
                 }
             )
-            return parsed.model_copy(update={"backing": new_backing})
-        return parsed
+            return merged.model_copy(update={"backing": new_backing})
+        return merged
 
     # Verify parse_claim helper works cleanly and measure peak RAM under a 4 MiB cap.
-    assert parse_claim is not None
+    assert parse_claim is not None and claim_path(claim_id)
     mgr_4mib = HistoricalProjectionCoordinator(
         budget=HistoricalProjectionBudget(
             max_build_memory_bytes=4 * 1024 * 1024,
@@ -3943,8 +3944,8 @@ def test_mapped_passage_excerpt_stays_bounded_with_overlapping_large_spans_under
     inst.set_historical_projection_coordinator(mgr_4mib)
     access = BodyAccessContext(principal_id="reader", can_read_body=True)
 
-    orig_attr = dl_mod.parse_claim
-    dl_mod.parse_claim = _with_12_overlapping_spans
+    orig_attr = att_mod.claim_with_active_attachments
+    att_mod.claim_with_active_attachments = _with_12_overlapping_spans
     try:
         tracemalloc.start()
         try:
@@ -3958,7 +3959,7 @@ def test_mapped_passage_excerpt_stays_bounded_with_overlapping_large_spans_under
         finally:
             tracemalloc.stop()
     finally:
-        dl_mod.parse_claim = orig_attr
+        att_mod.claim_with_active_attachments = orig_attr
 
     assert mgr_4mib.stats().builds_started == 0
     assert isinstance(res.evidence, GetEvidence)
@@ -3982,7 +3983,6 @@ def test_narrow_direct_ledger_ledger_backed_replay_enforces_memory_budget_before
     from cruxible_client.contracts.semantic import SemanticAddress
     from cruxible_client.contracts.source_references import LedgerSourceReference
     from cruxible_core.ledger.git import GitLedger, GitTreeEntry
-    from cruxible_core.runtime import direct_ledger as dl_mod
     from cruxible_core.storage import capture_metadata as cm_mod
 
     inst, evicted, claim_id = _build_evicted_fixture(tmp_path)
@@ -4032,7 +4032,6 @@ def test_narrow_direct_ledger_ledger_backed_replay_enforces_memory_budget_before
         patch.setattr(cm_mod, "capture_envelope", _ledger_backed_envelope)
         patch.setattr(GitLedger, "list_tree_with_sizes", _5mib_tree_entry)
         patch.setattr(PlaybillInstance, "blob_at", _spy_blob_at)
-        assert dl_mod._direct_ledger_replay_available is not None
         with pytest.raises(ReadRefusalError) as mem_exc:
             service_playbill_get(
                 inst,
@@ -4371,9 +4370,10 @@ def test_narrow_direct_ledger_resolves_recursive_provider_closure(
         render_provider,
     )
     from cruxible_core.runtime.direct_ledger import (
-        DirectLedgerBudgetGuard,
-        _DirectLedgerClaimProviders,
+        direct_ledger_projection_context,
+        scope_for_get,
     )
+    from cruxible_core.service.evidence.evidence import accepted_claim_providers
     from tests.test_providers.test_provider_v2 import _bare_v2
 
     inst, _owner = seed_write_surface(tmp_path)
@@ -4423,18 +4423,10 @@ def test_narrow_direct_ledger_resolves_recursive_provider_closure(
     inst.evict_projection_pieces()
     assert not inst.has_retained_projection(evicted)
 
-    before = inst.historical_projections.stats()
-    guard = DirectLedgerBudgetGuard(
-        inst,
-        evicted,
-        budget=inst.historical_projections.budget,
-        narrow=True,
-        reason="recursive_provider_closure_test",
-    )
-    direct_providers = _DirectLedgerClaimProviders(inst, evicted, guard, claim_id="CLM-" + "0" * 32)
     # cap_leaf names ONLY prov_a in upstream_provenance (never prov_b directly);
-    # evaluate_claim_verdict must recursively load prov_a -> prov_b and collapse
-    # both captures into 1 shared root-domain control component!
+    # evaluate_claim_verdict over the consolidated Path B handle must recursively
+    # resolve prov_a -> prov_b and collapse both captures into 1 shared root-domain
+    # control component with 0 full builds!
     now = datetime(2026, 12, 13, 0, 0, tzinfo=UTC)
     rule = ClaimAdjudicationRule(
         claim_type_digest="sha256:" + "c" * 64,
@@ -4466,25 +4458,31 @@ def test_narrow_direct_ledger_resolves_recursive_provider_closure(
         observed_at=now,
         current_replay_available=True,
     )
-    direct_verdict = evaluate_claim_verdict(
-        claim_statement_digest="sha256:" + "a" * 64,
-        rule=rule,
-        evaluation_time=now,
-        captures=(cap_leaf, cap_root),
-        attestations=(),
-        providers=direct_providers,
-        referent_current=True,
-        resolved_authority_basis=(),
-    )
+    before = inst.historical_projections.stats()
+    with direct_ledger_projection_context(
+        inst,
+        evicted,
+        scope=scope_for_get(GetRequest(ref="CLM-" + "0" * 32, detail="evidence")),
+        fallback_reason="direct_ledger_exact",
+        emit_notice=False,
+    ):
+        direct_providers = accepted_claim_providers(inst, coordinate=evicted)
+        direct_verdict = evaluate_claim_verdict(
+            claim_statement_digest="sha256:" + "a" * 64,
+            rule=rule,
+            evaluation_time=now,
+            captures=(cap_leaf, cap_root),
+            attestations=(),
+            providers=direct_providers,
+            referent_current=True,
+            resolved_authority_basis=(),
+        )
     after = inst.historical_projections.stats()
     assert after.builds_started - before.builds_started == 0
-    assert guard.scanned_bytes > 0
-    assert prov_a.identity.qualified in direct_providers._cache
-    assert prov_b.identity.qualified in direct_providers._cache
+    assert prov_a.identity.qualified in direct_providers
+    assert prov_b.identity.qualified in direct_providers
 
     # Compare against MVCC's accepted_claim_providers: both collapse leaf -> root into 1 source!
-    from cruxible_core.service.evidence.evidence import accepted_claim_providers
-
     with inst.bind_accepted_projection(evicted):
         mvcc_providers = accepted_claim_providers(inst, coordinate=evicted)
         mvcc_verdict = evaluate_claim_verdict(

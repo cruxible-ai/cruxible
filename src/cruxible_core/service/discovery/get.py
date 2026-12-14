@@ -3227,31 +3227,42 @@ def _claim_evidence(
     access: BodyAccessContext | None = None,
     include_citation_id: bool = True,
 ) -> GetEvidence:
+    from cruxible_client.contracts.claims import claim_citation_references
     from cruxible_core.indexes.sql_batch import select_in
     from cruxible_core.service.claims.claims import service_explain_playbill_claim
     from cruxible_core.service.discovery.operational import _from_microseconds
+    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
     from cruxible_core.service.evidence.body_access import (
         NO_RESTRICTED_ACCESS,
         capture_access_resolver,
     )
 
     reader = access or NO_RESTRICTED_ACCESS
-    explanation = service_explain_playbill_claim(
-        instance,
-        identity=resolved.identity,
-        at=AcceptedCoordinate.from_internal(coordinate),
-        evaluation_time=evaluation_time,
-        access=reader,
-    )
-    names = CaptureContractNames(instance, coordinate)
-    bodies = instance.body_store()
-    withheld, _notice = capture_access_resolver(instance, coordinate).withheld(
-        [account.capture_digest for account in explanation.admission_accounts], reader
-    )
-    indexed: dict[str, tuple[object, ...]] = {}
-    if withheld:
-        # C14: a withheld Capture is described from the accepted citation index.
-        with instance.bind_accepted_projection(coordinate) as projection:
+    with instance.bind_accepted_projection(coordinate) as projection:
+        raw_claim = cast(ClaimArtifact, projection.typed.source(resolved.identity))
+        claim = claim_with_active_attachments(
+            instance,
+            coordinate,
+            raw_claim,
+            connection=projection.typed.connection,
+        )
+        cited_digests = tuple(
+            dict.fromkeys(ref.capture_digest for ref in claim_citation_references(claim))
+        )
+        # C14 access-order: resolve withholding from maintained metadata strictly
+        # before opening any Capture envelope.
+        withheld, _notice = capture_access_resolver(
+            instance, coordinate, projection=projection
+        ).withheld(cited_digests, reader)
+        unindexed_withheld = {
+            digest
+            for digest, item in withheld.items()
+            if item.contract_digest is None or item.kind is None
+        }
+        indexed: dict[str, tuple[object, ...]] = {}
+        indexed_withheld = sorted(set(withheld) - unindexed_withheld)
+        if indexed_withheld:
+            # C14: a withheld Capture is described from the accepted citation index.
             indexed = {
                 str(row[0]): tuple(row[1:])
                 for row in select_in(
@@ -3260,18 +3271,65 @@ def _claim_evidence(
                     "p.observed_at_us FROM captures p "
                     "JOIN source_references s USING(source_ref_key) "
                     "WHERE p.capture_digest IN ({})",
-                    sorted(withheld),
+                    indexed_withheld,
                 )
             }
-    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
-
-    with instance.bind_accepted_projection(coordinate) as projection:
-        claim = claim_with_active_attachments(
+    if not unindexed_withheld:
+        explanation = service_explain_playbill_claim(
             instance,
-            coordinate,
-            cast(ClaimArtifact, projection.typed.source(resolved.identity)),
-            connection=projection.typed.connection,
+            identity=resolved.identity,
+            at=AcceptedCoordinate.from_internal(coordinate),
+            evaluation_time=evaluation_time,
+            access=reader,
         )
+        admission_accounts = explanation.admission_accounts
+        attestation_accounts = explanation.attestation_accounts
+    else:
+        # C14 fail-closed: an unindexed withheld Capture has no maintained kind
+        # metadata, so never read its CAS envelope or bytes for an unprivileged caller.
+        from cruxible_client.contracts.claim_types import claim_type_path, parse_claim_type
+        from cruxible_core.service.claims.claims import (
+            _claim_admission_accounts,
+            _claim_admission_tree,
+            _claim_law_evidence,
+            claim_attestation_accounts,
+        )
+        from cruxible_core.service.evidence.evidence import (
+            ClaimVerdictReadContext,
+            accepted_claim_attestations,
+        )
+
+        law = _claim_law_evidence(
+            instance,
+            path=claim_path(raw_claim.identity.name),
+            at=coordinate,
+        )
+        admission_accounts = _claim_admission_accounts(
+            instance,
+            claim=claim,
+            tree=_claim_admission_tree(instance, claim=claim, coordinate=coordinate),
+            law=law,
+            coordinate=coordinate,
+            envelopes={digest: None for digest in unindexed_withheld},
+        )
+        claim_tree = ClaimVerdictReadContext(instance, coordinate).tree
+        exact_attestations = accepted_claim_attestations(
+            instance,
+            coordinate=coordinate,
+            tree=claim_tree,
+            claim=raw_claim,
+        )
+        type_path = claim_type_path(raw_claim.statement.predicate)
+        attestation_accounts = claim_attestation_accounts(
+            instance,
+            claim=raw_claim,
+            claim_type=parse_claim_type(claim_tree[type_path], path=type_path),
+            exact_attestations=exact_attestations,
+            admission_accounts=admission_accounts,
+            evaluation_time=evaluation_time,
+        )
+    names = CaptureContractNames(instance, coordinate)
+    bodies = instance.body_store()
     # The cited passage, read and cut as proposal review shows it: the spans the
     # Claim maps onto each Capture's committed bytes.
     from cruxible_core.service.proposals.review_view import CitedText
@@ -3285,7 +3343,7 @@ def _claim_evidence(
     )
     cited = CitedText(instance, reader, withheld=False)
     captures: list[GetCaptureEvidence] = []
-    for account in explanation.admission_accounts:
+    for account in admission_accounts:
         version = names.version_of(account.capture_contract_digest)
         erasure = None
         byte_length: int | None = None
@@ -3350,7 +3408,7 @@ def _claim_evidence(
             event=item.event_digest,
             rule=item.rule_id,
         )
-        for item in explanation.attestation_accounts
+        for item in attestation_accounts
     )
     value = _artifact_value(claim)
     return GetEvidence(
@@ -4744,6 +4802,7 @@ def service_playbill_get_with_path(
                 label=f"get_{request.detail}_direct_ledger",
             ),
             operation=op,
+            access=access,
         )
         if notices:
             merged_notices = tuple(dict.fromkeys((*res.notices, *notices)))
@@ -4759,19 +4818,7 @@ def service_playbill_get_with_path(
     from cruxible_core.runtime.direct_ledger import (
         run_with_direct_ledger_fallback,
         scope_for_get,
-        try_narrow_direct_ledger_get,
     )
-
-    narrow = try_narrow_direct_ledger_get(
-        instance,
-        coordinate,
-        request=request,
-        evaluation_time=evaluation_time,
-        access=access,
-        extended=extended,
-    )
-    if narrow is not None:
-        return narrow
 
     def _execute_get() -> tuple[GetResult, str | None]:
         return _execute_playbill_get_at_coordinate(
@@ -4791,6 +4838,7 @@ def service_playbill_get_with_path(
         coordinate,
         scope_factory=lambda: scope_for_get(request),
         operation=_execute_get,
+        access=access,
     )
     if notices:
         merged_notices = tuple(dict.fromkeys((*result.notices, *notices)))

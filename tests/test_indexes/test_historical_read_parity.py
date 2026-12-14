@@ -22,11 +22,17 @@ Extends ``dev.law/bounded-historical-projection-builds`` coverage across:
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from cruxible_client.contracts.captures import (
+    capture_contract_path,
+    foreign_source_capture_contract,
+    render_capture_contract,
+)
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
 from cruxible_client.contracts.claim_types import (
     claim_type_digest,
@@ -41,14 +47,18 @@ from cruxible_client.contracts.claims import (
     parse_claim,
     render_claim,
 )
+from cruxible_client.contracts.errors import ProjectionCoordinateError, ReadRefusalError
 from cruxible_client.contracts.get_reads import (
     GetClaimCard,
+    GetEvidence,
     GetRequest,
     GetSubjectCard,
+    GetSubjectEvidence,
 )
 from cruxible_client.contracts.workspace_advertisement import NOT_ATTACHED_ADVERTISEMENT
-from cruxible_client.contracts.write import SetChange, WriteRequest
+from cruxible_client.contracts.write import SectionEvidence, SetChange, WriteRequest
 from cruxible_core.runtime.historical_projections import (
+    EPHEMERAL_DIR_PREFIX,
     HistoricalProjectionBudget,
     HistoricalProjectionCoordinator,
 )
@@ -57,9 +67,12 @@ from cruxible_core.runtime.retention import RetentionSettings
 from cruxible_core.service.authoring.write_verbs import service_playbill_write
 from cruxible_core.service.discovery import blast_radius as blast_radius_mod
 from cruxible_core.service.discovery.get import service_playbill_get
+from cruxible_core.storage import capture_metadata as cm_mod
+from cruxible_core.storage.cas import ContentAddressedBodyStore
 from tests.core_support._identity_support import accept_tree
 from tests.core_support._write_support import KIND, caller, seed_write_surface
 from tests.test_claims.test_claim_retirement import _accept_historical_derivation_tree
+from tests.test_service.test_notes import SOURCE, observed
 
 WI1 = f"{KIND}/wi-1"
 WI2 = f"{KIND}/wi-2"
@@ -73,6 +86,10 @@ def _no_background_git(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         PlaybillInstance, "advertise_workspace", lambda self: NOT_ATTACHED_ADVERTISEMENT
     )
+
+
+def _projections(instance: PlaybillInstance) -> Path:
+    return instance._validated_paths(instance.root, instance.descriptor.storage)["projections"]
 
 
 def _write(instance: PlaybillInstance, *changes: Any, because: str = "step") -> Any:
@@ -604,3 +621,526 @@ def test_f1_prior_revision_dependents_hint_and_dependents_detail_parity(
     assert any("direct ledger" in n for n in ev_rev2_deps_direct.notices)
     assert any("direct ledger" in n for n in ev_rev4_deps_direct.notices)
     assert any("direct ledger" in n for n in ev_rev4_same_deps_direct.notices)
+
+
+@pytest.mark.parametrize("damage", ("missing", "corrupt"))
+def test_f2_evidence_parity_retained_vs_evicted_across_access_damage_and_notices(
+    tmp_path: Path,
+    damage: str,
+) -> None:
+    """F2 parity: consolidated Path B ``detail="evidence"`` vs genuine retained MVCC.
+
+    Compares genuine retained MVCC (captured before eviction) against evicted
+    direct-ledger at identical pinned ``evaluation_time``, accepted coordinate,
+    compiler revision, and ``BodyAccessContext`` across:
+    (a) unrestricted access with intact live evidence,
+    (b) restricted access with intact withheld Capture,
+    (c) restricted access with missing/corrupt CAS observed body AND missing/corrupt
+        Capture envelope (confirming withheld metadata row is never dropped on damaged
+        body and never crashes on damaged envelope),
+    (d) unrestricted access with missing/corrupt CAS observed body AND missing/corrupt
+        Capture envelope (explicit unavailability parity),
+    (e) ``prefer_direct_ledger`` notice parity and typed refusal parity.
+    """
+    inst, _owner = seed_write_surface(tmp_path)
+    inst.retention = RetentionSettings(generations=2)
+    assert inst._historical_projections is None
+
+    sealed = foreign_source_capture_contract(SOURCE).model_copy(
+        update={"body_access": "restricted"}
+    )
+    accept_tree(
+        inst,
+        {capture_contract_path(sealed.identity.name): render_capture_contract(sealed)},
+        name=f"sealed-{damage}",
+    )
+    _write(
+        inst,
+        SetChange(
+            subject=WI1,
+            field="status",
+            value="ready",
+            evidence=SectionEvidence(
+                file=SOURCE,
+                section=("Reason",),
+                observation=observed(b"# Reason\nWithheldParitySecret\n", ("Reason",)),
+            ),
+        ),
+        because="Seed restricted Claim for F2 parity.",
+    )
+    target_coord = inst.accepted_coordinate()
+    assert inst.has_retained_projection(target_coord)
+
+    keyholder = BodyAccessContext(
+        principal_id="keyholder", can_read_body=True, can_read_restricted=True
+    )
+    unprivileged = BodyAccessContext(
+        principal_id="reader", can_read_body=True, can_read_restricted=False
+    )
+
+    claim_id = _claim_id_for(inst, WI1, "status")
+    with inst.bind_accepted_projection(target_coord) as proj:
+        claim_obj = proj.typed.source(f"Claim:{claim_id}")
+    cap_digest = claim_obj.backing.capture_digests[0]
+    env = cm_mod.capture_envelope(inst.body_store(), cap_digest, access=keyholder)
+    body_digest = env.commitment.digest
+
+    def _get_ev(acc: BodyAccessContext) -> Any:
+        return service_playbill_get(
+            inst,
+            request=GetRequest(
+                ref=claim_id,
+                detail="evidence",
+                at=target_coord.git_oid,
+                evaluation_time=FIXED_EVAL_TIME,
+                full_coordinate=True,
+                full_ids=True,
+            ),
+            access=acc,
+        )
+
+    def _get_subj_ev(acc: BodyAccessContext) -> Any:
+        return service_playbill_get(
+            inst,
+            request=GetRequest(
+                ref=WI1,
+                detail="evidence",
+                at=target_coord.git_oid,
+                evaluation_time=FIXED_EVAL_TIME,
+                full_coordinate=True,
+                full_ids=True,
+            ),
+            access=acc,
+        )
+
+    store = inst.body_store()
+    body_path = store._path(body_digest)
+    cap_path = store._path(cap_digest)
+    orig_body = body_path.read_bytes()
+    orig_cap = cap_path.read_bytes()
+
+    def _apply_damage(path: Path) -> None:
+        if damage == "missing":
+            path.unlink()
+        else:
+            path.write_bytes(b"corrupt-bytes")
+
+    # --- Capture GENUINE RETAINED MVCC baselines across (a)-(d) ---
+    ret_before = inst.historical_projections.stats()
+    # (a) Unrestricted intact & (b) Restricted intact
+    ret_intact_priv = _get_ev(keyholder)
+    ret_intact_unpriv = _get_ev(unprivileged)
+    assert isinstance(ret_intact_priv.evidence, GetEvidence)
+    assert isinstance(ret_intact_unpriv.evidence, GetEvidence)
+    assert len(ret_intact_priv.evidence.captures) == 1
+    assert ret_intact_priv.evidence.captures[0].passage is not None
+    assert "WithheldParitySecret" in ret_intact_priv.evidence.captures[0].passage
+    assert ret_intact_priv.evidence.captures[0].byte_length == len(orig_body)
+    assert len(ret_intact_unpriv.evidence.captures) == 1
+    assert ret_intact_unpriv.evidence.captures[0].passage is None
+    assert ret_intact_unpriv.evidence.captures[0].byte_length is None
+
+    # (c1)/(d1) Missing or corrupt OBSERVED CONTENT BODY (`body_digest`)
+    _apply_damage(body_path)
+    assert store.availability(body_digest) == damage
+    ret_body_dmg_unpriv = _get_ev(unprivileged)
+    ret_body_dmg_priv = _get_ev(keyholder)
+    assert isinstance(ret_body_dmg_unpriv.evidence, GetEvidence)
+    assert isinstance(ret_body_dmg_priv.evidence, GetEvidence)
+    assert len(ret_body_dmg_unpriv.evidence.captures) == 1
+    assert ret_body_dmg_unpriv.evidence.captures[0].passage is None
+    assert ret_body_dmg_unpriv.evidence.captures[0].byte_length is None
+    assert len(ret_body_dmg_priv.evidence.captures) == 1
+    assert ret_body_dmg_priv.evidence.captures[0].passage is None
+    assert ret_body_dmg_priv.evidence.captures[0].byte_length == len(orig_body)
+    body_path.write_bytes(orig_body)
+    assert store.availability(body_digest) == "present"
+
+    # (c2)/(d2) Missing or corrupt CAPTURE ENVELOPE (`cap_digest`) + recorded damage
+    _apply_damage(cap_path)
+    assert store.availability(cap_digest) == damage
+    cm_mod._ENVELOPES.clear()
+    ret_cap_dmg_unpriv = _get_ev(unprivileged)
+    ret_cap_dmg_priv = _get_ev(keyholder)
+    ret_cap_dmg_subj_unpriv = _get_subj_ev(unprivileged)
+    ret_cap_dmg_subj_priv = _get_subj_ev(keyholder)
+    assert isinstance(ret_cap_dmg_unpriv.evidence, GetEvidence)
+    assert ret_cap_dmg_unpriv.evidence.captures == ()
+    assert isinstance(ret_cap_dmg_subj_unpriv.evidence, GetSubjectEvidence)
+    assert any(
+        c.digest == cap_digest and c.withheld is True
+        for c in ret_cap_dmg_subj_unpriv.evidence.captures
+    )
+    cap_path.write_bytes(orig_cap)
+    assert store.availability(cap_digest) == "present"
+    assert inst.historical_projections.stats().builds_started == ret_before.builds_started
+
+    # --- Advance generations and evict target_coord ---
+    for step in range(4):
+        _write(inst, SetChange(subject=WI1, field="title", value=f"evict-f2-{step}"))
+    inst.evict_projection_pieces()
+    assert not inst.has_retained_projection(target_coord)
+    with inst.accepted_history_reader():
+        pass
+
+    # --- Verify EVICTED DIRECT-LEDGER (Path B) parity across (a)-(d) with ZERO builds ---
+    before = inst.historical_projections.stats()
+    # (a) Unrestricted intact & (b) Restricted intact
+    _clear_read_memos(inst)
+    cm_mod._ENVELOPES.clear()
+    ev_intact_priv = _get_ev(keyholder)
+    _clear_read_memos(inst)
+    cm_mod._ENVELOPES.clear()
+    ev_intact_unpriv = _get_ev(unprivileged)
+    assert ev_intact_priv.model_dump(mode="json") == ret_intact_priv.model_dump(mode="json")
+    assert ev_intact_unpriv.model_dump(mode="json") == ret_intact_unpriv.model_dump(mode="json")
+
+    # (c1)/(d1) Missing or corrupt OBSERVED CONTENT BODY (`body_digest`)
+    _apply_damage(body_path)
+    assert store.availability(body_digest) == damage
+    try:
+        _clear_read_memos(inst)
+        cm_mod._ENVELOPES.clear()
+        ev_body_dmg_unpriv = _get_ev(unprivileged)
+        _clear_read_memos(inst)
+        cm_mod._ENVELOPES.clear()
+        ev_body_dmg_priv = _get_ev(keyholder)
+    finally:
+        body_path.write_bytes(orig_body)
+        assert store.availability(body_digest) == "present"
+    assert ev_body_dmg_unpriv.model_dump(mode="json") == ret_body_dmg_unpriv.model_dump(mode="json")
+    assert ev_body_dmg_priv.model_dump(mode="json") == ret_body_dmg_priv.model_dump(mode="json")
+
+    # (c3) Unrecorded Capture envelope damage on disk while `_ENVELOPES` metadata is warm:
+    #      evicted direct-ledger still renders withheld metadata identically to retained MVCC!
+    cm_mod.capture_envelope(store, cap_digest, access=keyholder)
+    _apply_damage(cap_path)
+    try:
+        _clear_read_memos(inst)
+        ev_warm_cap_unpriv = _get_ev(unprivileged)
+    finally:
+        cap_path.write_bytes(orig_cap)
+    assert ev_warm_cap_unpriv.model_dump(mode="json") == ret_intact_unpriv.model_dump(mode="json")
+
+    # (c2)/(d2) Recorded Capture envelope damage (`store.availability(cap_digest)`):
+    #           zero CasError crash, exact parity on Claim evidence and Subject evidence!
+    _apply_damage(cap_path)
+    assert store.availability(cap_digest) == damage
+    cm_mod._ENVELOPES.clear()
+    try:
+        _clear_read_memos(inst)
+        ev_cap_dmg_unpriv = _get_ev(unprivileged)
+        _clear_read_memos(inst)
+        ev_cap_dmg_priv = _get_ev(keyholder)
+        _clear_read_memos(inst)
+        ev_cap_dmg_subj_unpriv = _get_subj_ev(unprivileged)
+        _clear_read_memos(inst)
+        ev_cap_dmg_subj_priv = _get_subj_ev(keyholder)
+    finally:
+        cap_path.write_bytes(orig_cap)
+        assert store.availability(cap_digest) == "present"
+
+    assert ev_cap_dmg_unpriv.model_dump(mode="json") == ret_cap_dmg_unpriv.model_dump(mode="json")
+    assert ev_cap_dmg_priv.model_dump(mode="json") == ret_cap_dmg_priv.model_dump(mode="json")
+    assert ev_cap_dmg_subj_unpriv.model_dump(mode="json") == ret_cap_dmg_subj_unpriv.model_dump(
+        mode="json"
+    )
+    assert ev_cap_dmg_subj_priv.model_dump(mode="json") == ret_cap_dmg_subj_priv.model_dump(
+        mode="json"
+    )
+
+    after = inst.historical_projections.stats()
+    assert after.builds_started - before.builds_started == 0
+    assert after.total_temp_bytes == 0
+    assert list(_projections(inst).glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+    # (e) `prefer_direct_ledger=True` notice parity & typed refusal parity (0 builds!)
+    pref_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(prefer_direct_ledger=True, cache_max_bytes=0)
+    )
+    inst.set_historical_projection_coordinator(pref_mgr)
+    pref_ev = _get_ev(unprivileged)
+    pref_sum = service_playbill_get(
+        inst,
+        request=GetRequest(
+            ref=claim_id,
+            detail="summary",
+            at=target_coord.git_oid,
+            evaluation_time=FIXED_EVAL_TIME,
+            full_coordinate=True,
+            full_ids=True,
+        ),
+        access=unprivileged,
+    )
+    assert pref_mgr.stats().builds_started == 0
+    assert pref_ev.notices, (
+        "prefer_direct_ledger must emit direct_ledger_preferred notice on evidence"
+    )
+    assert pref_ev.notices == pref_sum.notices
+    assert any("direct ledger" in n for n in pref_ev.notices)
+    assert pref_ev.model_dump(mode="json", exclude={"notices"}) == ret_intact_unpriv.model_dump(
+        mode="json", exclude={"notices"}
+    )
+
+    # Typed refusal parity on unknown Claim ID and unknown coordinate.
+    with pytest.raises(ReadRefusalError) as missing_exc:
+        service_playbill_get(
+            inst,
+            request=GetRequest(
+                ref="CLM-" + "0" * 32,
+                detail="evidence",
+                at=target_coord.git_oid,
+                evaluation_time=FIXED_EVAL_TIME,
+            ),
+            access=unprivileged,
+        )
+    assert missing_exc.value.error_code == "cruxible.get.ref_not_found"
+    assert missing_exc.value.http_status == 404
+    with pytest.raises((ReadRefusalError, ProjectionCoordinateError)):
+        service_playbill_get(
+            inst,
+            request=GetRequest(
+                ref=claim_id,
+                detail="evidence",
+                at="0" * 40,
+                evaluation_time=FIXED_EVAL_TIME,
+            ),
+            access=unprivileged,
+        )
+    assert pref_mgr.stats().builds_started == 0
+
+
+def test_f1_and_f2_two_size_o1_bounded_work_across_10x_scale(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two-size (10x) scale guard proving BOTH F1 summary and F2 evidence stay O(1) bounded.
+
+    Measures across small (4 unrelated subjects/captures) vs 10x larger (40 unrelated
+    subjects/captures and deeper history):
+    - SQL VM steps (across both the throwaway ``:memory:`` handle and ``history.sqlite3``),
+    - Git blob reads (OIDs & bytes),
+    - CAS body reads (count & bytes),
+    - blobs loaded into the ``:memory:`` handle (``len(_direct_ledger_sources)``),
+    - zero full projection builds and zero temporary disk bytes.
+    """
+    from cruxible_core.ledger.git import GitLedger
+    from cruxible_core.runtime import direct_ledger as dl_mod
+
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+
+    def _measure_world(
+        subdir: str, *, unrelated_count: int, extra_generations: int
+    ) -> dict[str, dict[str, int]]:
+        work_dir = tmp_path / subdir
+        work_dir.mkdir(parents=True)
+        inst, _owner = seed_write_surface(work_dir)
+        inst.retention = RetentionSettings(generations=2)
+        assert inst._historical_projections is None
+
+        open_contract = foreign_source_capture_contract(SOURCE).model_copy(
+            update={"body_access": "open"}
+        )
+        accept_tree(
+            inst,
+            {
+                capture_contract_path(open_contract.identity.name): render_capture_contract(
+                    open_contract
+                )
+            },
+            name=f"open-scale-{subdir}",
+        )
+        _allow_derivation_on_field(inst, "title")
+
+        # Seed fixed target Claims in their own bounded ChangeSet (size-invariant across scales).
+        _write(
+            inst,
+            SetChange(subject=WI1, field="title", value="f1-root-v1"),
+            SetChange(
+                subject=WI1,
+                field="status",
+                value="ready",
+                evidence=SectionEvidence(
+                    file=SOURCE,
+                    section=("Reason",),
+                    observation=observed(b"# Reason\nScaleTargetPassage\n", ("Reason",)),
+                ),
+            ),
+            SetChange(subject=WI2, field="title", value="f1-dep-init"),
+            because="Seed fixed F1+F2 target Claims.",
+        )
+        f1_root_id = _claim_id_for(inst, WI1, "title")
+        f2_ev_id = _claim_id_for(inst, WI1, "status")
+        f1_dep_id = _claim_id_for(inst, WI2, "title")
+
+        tree_v1 = inst.tree_at(inst.accepted_coordinate().git_oid)
+        f1_root_v1_digest = claim_artifact_digest(
+            parse_claim(tree_v1[claim_path(f1_root_id)], path=claim_path(f1_root_id))
+        ).tagged
+        _attach_digest_only_input(
+            inst, dependent_claim_id=f1_dep_id, consumed_digest=f1_root_v1_digest
+        )
+        _write(inst, SetChange(subject=WI1, field="title", value="f1-root-v2"))
+        _write(inst, SetChange(subject=WI1, field="title", value="f1-root-v3"))
+
+        # Seed scaling unrelated population: 10x more Subjects, Claims, AND cited Captures.
+        bg_changes: list[Any] = []
+        for idx in range(unrelated_count):
+            ref = f"{KIND}/bg-{idx:03d}"
+            bg_changes.append(SetChange(subject=ref, field="title", value=f"bg-title-{idx:03d}"))
+            bg_changes.append(
+                SetChange(
+                    subject=ref,
+                    field="status",
+                    value="ready" if idx % 2 == 0 else "blocked",
+                    evidence=SectionEvidence(
+                        file=SOURCE,
+                        section=("Detail",),
+                        observation=observed(
+                            f"# Detail\nUnrelatedCapture-{idx:03d}\n".encode(), ("Detail",)
+                        ),
+                    ),
+                )
+            )
+        _write(inst, *bg_changes, because=f"Seed {unrelated_count} unrelated subjects + captures.")
+        evicted = inst.accepted_coordinate()
+
+        # Advance history past retention and evict.
+        for step in range(extra_generations):
+            _write(inst, SetChange(subject=f"{KIND}/bg-000", field="title", value=f"later-{step}"))
+        inst.evict_projection_pieces()
+        inst._accepted_history_index.close()
+        inst = PlaybillInstance.open(inst.root, trust_root=inst.trust_root)
+        inst.retention = RetentionSettings(generations=2)
+        assert not inst.has_retained_projection(evicted)
+        with inst.accepted_history_reader():
+            pass
+
+        counters: dict[str, int] = {
+            "vm_steps": 0,
+            "git_blob_oids": 0,
+            "git_blob_bytes": 0,
+            "cas_reads": 0,
+            "cas_bytes": 0,
+            "handle_blobs": 0,
+            "builds_started": 0,
+            "temp_bytes": 0,
+        }
+        orig_connect = sqlite3.connect
+        orig_read_blobs = GitLedger.read_blobs
+        orig_cas = ContentAddressedBodyStore._verified_bytes
+        orig_build = dl_mod._build_scoped_in_memory_handle
+
+        def _tick() -> int:
+            counters["vm_steps"] += 1
+            return 0
+
+        def _tracing_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+            conn = orig_connect(*args, **kwargs)
+            conn.set_progress_handler(_tick, 1)
+            return conn
+
+        def _counting_read_blobs(self: GitLedger, oids: Any) -> dict[str, bytes]:
+            res = orig_read_blobs(self, oids)
+            counters["git_blob_oids"] += len(res)
+            counters["git_blob_bytes"] += sum(len(v) for v in res.values())
+            return res
+
+        def _counting_cas(
+            self: ContentAddressedBodyStore, digest: str, *args: Any, **kwargs: Any
+        ) -> bytes:
+            raw = orig_cas(self, digest, *args, **kwargs)
+            counters["cas_reads"] += 1
+            counters["cas_bytes"] += len(raw)
+            return raw
+
+        def _counting_build(*args: Any, **kwargs: Any) -> Any:
+            handle, notice = orig_build(*args, **kwargs)
+            counters["handle_blobs"] += len(getattr(handle, "_direct_ledger_sources", ()))
+            return handle, notice
+
+        # Attach progress handler to the already-open resident history connection too.
+        with inst.accepted_history_reader() as hr:
+            hist_conn = hr._connection
+
+        results: dict[str, dict[str, int]] = {}
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(sqlite3, "connect", _tracing_connect)
+                patch.setattr(GitLedger, "read_blobs", _counting_read_blobs)
+                patch.setattr(ContentAddressedBodyStore, "_verified_bytes", _counting_cas)
+                patch.setattr(dl_mod, "_build_scoped_in_memory_handle", _counting_build)
+                hist_conn.set_progress_handler(_tick, 1)
+                try:
+                    for label, req in (
+                        (
+                            "f1_summary",
+                            GetRequest(
+                                ref=f1_root_id,
+                                detail="summary",
+                                at=evicted.git_oid,
+                                evaluation_time=FIXED_EVAL_TIME,
+                                full_ids=True,
+                            ),
+                        ),
+                        (
+                            "f2_evidence",
+                            GetRequest(
+                                ref=f2_ev_id,
+                                detail="evidence",
+                                at=evicted.git_oid,
+                                evaluation_time=FIXED_EVAL_TIME,
+                                full_ids=True,
+                            ),
+                        ),
+                    ):
+                        _clear_read_memos(inst)
+                        cm_mod._ENVELOPES.clear()
+                        for key in counters:
+                            counters[key] = 0
+                        before = inst.historical_projections.stats()
+                        res = service_playbill_get(inst, request=req, access=access)
+                        after = inst.historical_projections.stats()
+                        counters["builds_started"] = after.builds_started - before.builds_started
+                        counters["temp_bytes"] = after.total_temp_bytes
+                        if label == "f1_summary":
+                            assert isinstance(res.card, GetClaimCard)
+                            assert _has_dependents_hint(res.card)
+                        else:
+                            assert isinstance(res.evidence, GetEvidence)
+                            assert len(res.evidence.captures) == 1
+                            assert res.evidence.captures[0].passage is not None
+                            assert "ScaleTargetPassage" in res.evidence.captures[0].passage
+                        results[label] = dict(counters)
+                finally:
+                    hist_conn.set_progress_handler(None, 0)
+        finally:
+            inst._accepted_history_index.close()
+        return results
+
+    small = _measure_world("small", unrelated_count=4, extra_generations=4)
+    large = _measure_world("large", unrelated_count=40, extra_generations=20)
+
+    for label in ("f1_summary", "f2_evidence"):
+        s = small[label]
+        lg = large[label]
+        assert s["builds_started"] == 0 and lg["builds_started"] == 0
+        assert s["temp_bytes"] == 0 and lg["temp_bytes"] == 0
+        assert lg["handle_blobs"] == s["handle_blobs"], (
+            f"{label} :memory: handle_blobs grew across 10x scale: small={s} large={lg}"
+        )
+        assert lg["git_blob_oids"] == s["git_blob_oids"], (
+            f"{label} git_blob_oids grew across 10x scale: small={s} large={lg}"
+        )
+        assert lg["git_blob_bytes"] <= s["git_blob_bytes"] + 512, (
+            f"{label} git_blob_bytes grew across 10x scale: small={s} large={lg}"
+        )
+        assert lg["cas_reads"] == s["cas_reads"], (
+            f"{label} cas_reads grew across 10x scale: small={s} large={lg}"
+        )
+        assert lg["cas_bytes"] == s["cas_bytes"], (
+            f"{label} cas_bytes grew across 10x scale: small={s} large={lg}"
+        )
+        assert lg["vm_steps"] <= int(s["vm_steps"] * 1.25) + 512, (
+            f"{label} SQL VM steps grew across 10x scale: small={s} large={lg}"
+        )
