@@ -2163,6 +2163,7 @@ def _try_incremental_revision_facts(
         or statement.role != predecessor.statement.role
         or statement.subject != predecessor.statement.subject
         or claim_polarity(statement) != claim_polarity(predecessor.statement)
+        or (rule.origin_replay_exempt and curr_sm != prev_sm)
         or len(curr_sm) < len(prev_sm)
         or (curr_sm[: len(prev_sm)] != prev_sm and not set(prev_sm).issubset(curr_sm))
         or claim.backing.reducer_digest != predecessor.backing.reducer_digest
@@ -6761,43 +6762,57 @@ def _served_holds(
     limit = len(named_claims) + 1
     candidate_ids: set[str] = set()
     door_scan = connection.execute(
-        "SELECT DISTINCT claim_identity FROM door_events INDEXED BY door_events_unsure_holds "
+        "SELECT claim_identity FROM door_events INDEXED BY door_events_unsure_holds "
         "WHERE basis='examined_existing' AND stance='unsure' AND current_at_append=1 LIMIT ?",
         (limit,),
     ).fetchall()
     if len(door_scan) >= limit:
-        candidate_ids.update(
-            str(r[0])
-            for r in _rows(
-                connection,
-                "SELECT DISTINCT claim_identity FROM door_events "
-                "INDEXED BY door_events_unsure_holds "
-                "WHERE basis='examined_existing' AND stance='unsure' AND current_at_append=1 "
-                "AND claim_identity IN ({marks})",
-                tuple(sorted(named_claims)),
+        ordered_named = tuple(sorted(named_claims))
+        for start in range(0, len(ordered_named), 400):
+            chunk = ordered_named[start : start + 400]
+            values_sql = ",".join("(?)" for _ in chunk)
+            candidate_ids.update(
+                str(r[0])
+                for r in connection.execute(
+                    f"SELECT column1 FROM (VALUES {values_sql}) "
+                    "WHERE EXISTS ("
+                    "SELECT 1 FROM door_events INDEXED BY door_events_unsure_holds "
+                    "WHERE basis='examined_existing' AND stance='unsure' "
+                    "AND current_at_append=1 AND claim_identity=column1"
+                    ")",
+                    chunk,
+                )
             )
-        )
     else:
         candidate_ids.update(str(r[0]) for r in door_scan if str(r[0]) in named_claims)
 
-    att_scan = connection.execute(
-        "SELECT DISTINCT claim_identity FROM accepted_unsure_holds "
-        "INDEXED BY accepted_unsure_holds_by_claim LIMIT ?",
-        (limit,),
-    ).fetchall()
-    if len(att_scan) >= limit:
-        candidate_ids.update(
-            str(r[0])
-            for r in _rows(
-                connection,
-                "SELECT DISTINCT claim_identity FROM accepted_unsure_holds "
-                "INDEXED BY accepted_unsure_holds_by_claim "
-                "WHERE claim_identity IN ({marks})",
-                tuple(sorted(named_claims)),
-            )
-        )
-    else:
-        candidate_ids.update(str(r[0]) for r in att_scan if str(r[0]) in named_claims)
+    remaining_named = named_claims - candidate_ids
+    if remaining_named:
+        att_limit = len(remaining_named) + 1
+        att_scan = connection.execute(
+            "SELECT claim_identity FROM accepted_unsure_holds "
+            "INDEXED BY accepted_unsure_holds_by_claim LIMIT ?",
+            (att_limit,),
+        ).fetchall()
+        if len(att_scan) >= att_limit:
+            ordered_rem = tuple(sorted(remaining_named))
+            for start in range(0, len(ordered_rem), 400):
+                chunk = ordered_rem[start : start + 400]
+                values_sql = ",".join("(?)" for _ in chunk)
+                candidate_ids.update(
+                    str(r[0])
+                    for r in connection.execute(
+                        f"SELECT column1 FROM (VALUES {values_sql}) "
+                        "WHERE EXISTS ("
+                        "SELECT 1 FROM accepted_unsure_holds "
+                        "INDEXED BY accepted_unsure_holds_by_claim "
+                        "WHERE claim_identity=column1"
+                        ")",
+                        chunk,
+                    )
+                )
+        else:
+            candidate_ids.update(str(r[0]) for r in att_scan if str(r[0]) in remaining_named)
 
     if not candidate_ids:
         return _Holds(

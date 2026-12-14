@@ -44,7 +44,8 @@ from cruxible_client.contracts.accepted_attestations import (
     render_accepted_attestation,
 )
 from cruxible_client.contracts.artifacts import ArtifactIdentity
-from cruxible_client.contracts.captures import CanonicalDuration
+from cruxible_client.contracts.capture_erasure import CaptureEraseRequest
+from cruxible_client.contracts.captures import CanonicalDuration, parse_capture_envelope
 from cruxible_client.contracts.claim_attestations import claim_attestation_v2_envelope_digest
 from cruxible_client.contracts.claim_types import (
     claim_type_digest,
@@ -52,6 +53,8 @@ from cruxible_client.contracts.claim_types import (
     parse_claim_type,
 )
 from cruxible_client.contracts.claims import (
+    ClaimCitation,
+    SourceMapping,
     SubjectClaimObject,
     claim_artifact_digest,
     claim_citation_id,
@@ -59,6 +62,7 @@ from cruxible_client.contracts.claims import (
     parse_claim,
     render_claim,
 )
+from cruxible_client.contracts.semantic import ContentSpan
 from cruxible_client.contracts.snapshot_selectors import select_snapshot_observation
 from cruxible_client.contracts.sources import SnapshotSourceSpec
 from cruxible_client.contracts.subject_kinds import (
@@ -97,8 +101,10 @@ from cruxible_core.service.authoring.documents import (
     service_submit_playbill_approval,
 )
 from cruxible_core.service.authoring.write_verbs import WriteCaller, service_playbill_write
+from cruxible_core.service.change_preview import change_entry, state_change_scope
 from cruxible_core.service.discovery import next as next_module
 from cruxible_core.service.discovery.next import NextRequest, service_playbill_next
+from cruxible_core.service.evidence.capture_erasure import service_erase_capture
 from cruxible_core.service.evidence.claim_attestations import service_append_claim_attestation
 from cruxible_core.storage import capture_metadata
 from tests.core_support._claim_authoring_support import (
@@ -737,22 +743,16 @@ def _run_h3_size(base: Path, size: int) -> dict[str, dict[str, int]]:
 def test_h3_snapshot_source_drift_per_claim_isolation_scaling_and_parity(scale_env: Path) -> None:
     small = _run_h3_size(scale_env, 10)
     large = _run_h3_size(scale_env, 100)
-    strict_keys = (
+    claim_keys = (
         "cas_body_reads",
         "file_opens",
         "canonical_digests",
         "sql_statements",
+        "sql_vm_steps",
         "python_calls",
     )
     for op in ("repair", "retire", "fresh_add"):
-        _assert_flat(f"H3.snapshot.{op}", small[op], large[op], strict_keys)
-        # Note: typed_state's temp._lj_captures view adds ~54 VM steps/Claim on
-        # repair/fresh_add outside facts.sqlite3; test_r1_h4 pins facts-DB VM
-        # steps strictly flat across 10/100/1,000 citations.
-        vm_ratio = _RATIO if op == "retire" else 1.30
-        _assert_flat(
-            f"H3.snapshot.{op}.vm", small[op], large[op], ("sql_vm_steps",), ratio=vm_ratio
-        )
+        _assert_flat(f"H3.snapshot.{op}", small[op], large[op], claim_keys)
     # Updating SnapshotSourceSpec itself reads the new target CAS body once per batch, not N times.
     assert small["source_update"]["target_body_reads"] == 1
     assert large["source_update"]["target_body_reads"] == 1
@@ -2384,3 +2384,701 @@ def test_r1_m2_served_holds_1500_unrelated_new_capture_attestations_o1_and_parit
     assert one_vm["100"] <= one_vm["10"] * 1.15 + 128, one_vm
     assert one_vm["1000"] <= one_vm["10"] * 1.15 + 128, one_vm
     _REPORT["R1.M2.served_holds_1500_new_capture"] = {"zero_holds": zero_vm, "one_hold": one_vm}
+
+
+# -- Astra R2 Regressions (F1, F2, F3, F4) -------------------------------------------
+
+
+def test_r2_f1_citation_metadata_mvcc_lookup_flat_across_source_references(
+    scale_env: Path,
+) -> None:
+    """R2-F1: correlated scalar CROSS JOIN at next.py:3178 avoids MVCC LEFT-JOIN
+    table scan of _mvcc_source_references across 10 / 100 / 500 source references.
+    """
+
+    query_sql = (
+        "SELECT u.use_key, u.capture_digest, u.role, "
+        "(SELECT s.kind FROM captures c "
+        "CROSS JOIN source_references s ON s.source_ref_key = c.source_ref_key "
+        "WHERE c.capture_digest = u.capture_digest LIMIT 1) "
+        "FROM citation_uses u "
+        "WHERE u.owner_kind='Claim' AND u.owner_key=? ORDER BY u.use_key"
+    )
+    vm_by_size: dict[str, int] = {}
+    for size in (10, 100, 500):
+        f1_dir = scale_env / f"r2_f1_{size}"
+        f1_dir.mkdir(parents=True, exist_ok=True)
+        inst, _keys = _seed_family_admitting_world(f1_dir)
+        source_id = "snap-r2f1"
+        doc = _snapshot_doc(size, 1)
+        doc_stored = inst.body_store().store(doc)
+        out_own = service_playbill_write(
+            inst,
+            request=WriteRequest(
+                changes=(
+                    SetChange(
+                        subject=f"{KIND}/f1-ownwords",
+                        field="title",
+                        value="Own words (cas source_references)",
+                    ),
+                ),
+                sources=(
+                    WriteSourceRegistration(
+                        source_id=source_id,
+                        spec=SnapshotSourceSpec(
+                            body_digest=doc_stored.digest,
+                            byte_length=len(doc),
+                            label=f"F1 {size}",
+                        ),
+                    ),
+                ),
+                because=f"register source and own-words claim ({size})",
+            ),
+            caller=_snapshot_caller(),
+        )
+        assert out_own.status == "accepted", out_own
+        snap_changes: list[SetChange] = []
+        for i in range(size):
+            anchor = f"entry-{i:03d}: v1-payload-{i:03d}"
+            obs = select_snapshot_observation(doc, source_id=source_id, anchor=anchor)
+            snap_changes.append(
+                SetChange(
+                    subject=f"{KIND}/f1-{i:03d}",
+                    field="title",
+                    value=f"F1 {i}",
+                    evidence=(SnapshotEvidence(snapshot=f"{source_id}#{anchor}", observation=obs),),
+                )
+            )
+        for batch_start in range(0, len(snap_changes), 250):
+            out = service_playbill_write(
+                inst,
+                request=WriteRequest(
+                    changes=tuple(snap_changes[batch_start : batch_start + 250]),
+                    because=f"seed snapshot source_references batch {batch_start} ({size})",
+                ),
+                caller=_snapshot_caller(),
+            )
+            assert out.status == "accepted", out
+        coord = inst.accepted_coordinate()
+        with inst.bind_accepted_projection(coord) as projection:
+            pconn = projection.typed.connection
+            sr_count = int(pconn.execute("SELECT count(*) FROM source_references").fetchone()[0])
+            assert sr_count >= size
+            target_cid = str(
+                pconn.execute(
+                    "SELECT identity FROM claims WHERE subject_path=? "
+                    "AND predicate='project.work_item.title' AND lifecycle='live'",
+                    (f"subjects/{KIND}/f1-000.json",),
+                ).fetchone()[0]
+            )
+            own_cid = str(
+                pconn.execute(
+                    "SELECT identity FROM claims WHERE subject_path=? "
+                    "AND predicate='project.work_item.title' AND lifecycle='live'",
+                    (f"subjects/{KIND}/f1-ownwords.json",),
+                ).fetchone()[0]
+            )
+            plan = " | ".join(
+                str(r[3]) for r in pconn.execute("EXPLAIN QUERY PLAN " + query_sql, (target_cid,))
+            )
+            assert "_lj_" not in plan, plan
+            assert "SCAN" not in plan or "_mvcc_source_references" not in plan, plan
+
+            # Verify exact parity with the original LEFT JOIN query on both snapshot
+            # (kind='external') and own-words (kind='cas') citations, plus NULL behavior
+            # when no captures/source_references match exists.
+            legacy_sql = (
+                "SELECT u.use_key, u.capture_digest, u.role, s.kind "
+                "FROM citation_uses u "
+                "LEFT JOIN captures c ON c.capture_digest = u.capture_digest "
+                "LEFT JOIN source_references s ON s.source_ref_key = c.source_ref_key "
+                "WHERE u.owner_kind='Claim' AND u.owner_key=? ORDER BY u.use_key"
+            )
+            snap_rows = [tuple(r) for r in pconn.execute(query_sql, (target_cid,)).fetchall()]
+            legacy_snap = [tuple(r) for r in pconn.execute(legacy_sql, (target_cid,)).fetchall()]
+            assert len(snap_rows) == 1 and snap_rows[0][3] == "external"
+            assert snap_rows == legacy_snap
+
+            own_rows = [tuple(r) for r in pconn.execute(query_sql, (own_cid,)).fetchall()]
+            legacy_own = [tuple(r) for r in pconn.execute(legacy_sql, (own_cid,)).fetchall()]
+            assert len(own_rows) == 1 and own_rows[0][3] == "cas"
+            assert own_rows == legacy_own
+
+            null_kind = pconn.execute(
+                "SELECT (SELECT s.kind FROM captures c "
+                "CROSS JOIN source_references s ON s.source_ref_key = c.source_ref_key "
+                "WHERE c.capture_digest = ? LIMIT 1)",
+                ("sha256:" + "0" * 64,),
+            ).fetchone()[0]
+            assert null_kind is None
+
+            # Measure projection-DB SQLite VM steps for the single-Claim lookup.
+            proj_dir = inst.root / "projections"
+            with counting(proj_dir, count_python_calls=False) as win:
+                got = pconn.execute(query_sql, (target_cid,)).fetchall()
+            assert len(got) == 1
+            vm_by_size[str(size)] = int(win.counts["sql_vm_steps"])
+
+    _REPORT["R2.F1.mvcc_citation_lookup_10_100_500"] = vm_by_size
+    assert vm_by_size["100"] <= vm_by_size["10"] * 1.15 + 32, vm_by_size
+    assert vm_by_size["500"] <= vm_by_size["10"] * 1.15 + 32, vm_by_size
+
+
+def test_r2_f2_h2_based_on_dependent_lineage_depth_5_50_500_o1_and_parity(
+    scale_env: Path,
+) -> None:
+    """R2-F2: revising a source Claim with a fixed based-on dependent must not load
+    full claim_lineage in rows.source_keys across lineage depths 5 / 50 / 500.
+    """
+
+    results: dict[str, dict[str, int]] = {}
+    for depth, real_revs in ((5, 5), (50, 50), (500, 5)):
+        world = _make_world(scale_env, f"r2_f2_{depth}")
+        inst = world.instance
+        _migrate_claim_type(
+            world,
+            predicate="project.work_item.title",
+            update_fn=lambda ct: ct.model_copy(update={"revision_evidence": "replace"}),
+            claim_ids=(),
+        )
+        src_item = f"{KIND}/f2-src"
+        dep_item = f"{KIND}/f2-dep"
+        out0 = _worlds.write(
+            world, [{"op": "set", "subject": src_item, "field": "title", "value": "Src v0"}]
+        )
+        assert out0.status == "accepted", out0
+        src_cid = next(c.claim for c in out0.changes if c.op == "set" and c.field == "title")
+        assert src_cid is not None
+
+        # Create a fixed dependent Claim with a based-on pin targeting the source Claim.
+        dep_out = _worlds.write(
+            world,
+            [
+                {
+                    "op": "set",
+                    "subject": dep_item,
+                    "field": "title",
+                    "value": "Dep pinned to src",
+                    "based_on": [src_cid],
+                }
+            ],
+        )
+        assert dep_out.status == "accepted", dep_out
+        dep_cid = next(c.claim for c in dep_out.changes if c.op == "set" and c.field == "title")
+        assert dep_cid is not None
+
+        for i in range(1, real_revs):
+            rev_out = _worlds.write(
+                world, [{"op": "set", "subject": src_item, "field": "title", "value": f"Src v{i}"}]
+            )
+            assert rev_out.status == "accepted", rev_out
+
+        eval_now = datetime.now(UTC) + timedelta(minutes=1)
+        facts.catch_up(inst, now=eval_now)
+        if depth == real_revs:
+            _assert_parity(inst, at=eval_now)
+
+        with facts._STATE.open(inst, create=False) as conn:  # noqa: SLF001
+            assert conn is not None
+            src_row = conn.execute(
+                "SELECT id, claim_id FROM claim_facts "
+                "WHERE predicate='project.work_item.title' AND subject_path=? AND lifecycle='live'",
+                (f"subjects/{src_item}.json",),
+            ).fetchone()
+            dep_row = conn.execute(
+                "SELECT id, claim_id FROM claim_facts "
+                "WHERE predicate='project.work_item.title' AND subject_path=? AND lifecycle='live'",
+                (f"subjects/{dep_item}.json",),
+            ).fetchone()
+            assert src_row is not None and dep_row is not None
+            src_rowid, src_full_cid = int(src_row[0]), str(src_row[1])
+            dep_rowid, dep_full_cid = int(dep_row[0]), str(dep_row[1])
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM claim_pins WHERE claim_rowid=? AND target=?",
+                    (dep_rowid, src_full_cid),
+                ).fetchone()
+                is not None
+            )
+            if depth > real_revs:
+                for k in range(depth - real_revs):
+                    d_str = "sha256:" + hashlib.sha256(f"f2-hist-{depth}-{k}".encode()).hexdigest()
+                    d_id = facts._intern_digest(conn, d_str)  # noqa: SLF001
+                    conn.execute(
+                        "INSERT OR IGNORE INTO claim_lineage VALUES (?,?)", (d_id, src_rowid)
+                    )
+                conn.commit()
+            assert (
+                int(
+                    conn.execute(
+                        "SELECT count FROM claim_lineage_counts WHERE claim_rowid=?", (src_rowid,)
+                    ).fetchone()[0]
+                )
+                == depth
+            )
+        with facts._STATE.open(inst, create=False):  # noqa: SLF001
+            pass
+
+        # Revise the source Claim once more while the based-on dependent stays fixed.
+        rev_final = _worlds.write(
+            world, [{"op": "set", "subject": src_item, "field": "title", "value": "Src final"}]
+        )
+        assert rev_final.status == "accepted", rev_final
+        eval_after = datetime.now(UTC) + timedelta(minutes=2)
+        capture_metadata._ENVELOPES.clear()  # noqa: SLF001
+        m_catchup = _measure_facts_db(inst, lambda: facts.catch_up(inst, now=eval_after))
+        if depth == real_revs:
+            warm = _assert_parity(inst, at=eval_after)
+            assert any(
+                item.reason == "claim_dependency_stale"
+                and item.subject_identity == f"{dep_item}#title"
+                for item in warm.items
+            )
+
+        # Also measure isolated rows.source_keys VM steps on the (src, dep) edge directly.
+        coord = inst.accepted_coordinate()
+        edge_key = next_rows.source_edge_key(src_full_cid, dep_full_cid)
+        out_edge: list[dict[str, Any]] = []
+
+        def _run_source_keys(
+            cur_inst: PlaybillInstance = inst,
+            cur_coord: Any = coord,
+            cur_at: datetime = eval_after,
+            cur_key: str = edge_key,
+            box: list[dict[str, Any]] = out_edge,
+        ) -> None:
+            with facts._STATE.open(cur_inst, create=False) as conn:  # noqa: SLF001
+                assert conn is not None
+                ctx = next_rows.RowContext(
+                    cur_inst,
+                    cur_coord,
+                    conn,
+                    at=cur_at,
+                    expiring_within=CanonicalDuration(
+                        microseconds=next_module.DEFAULT_EXPIRING_WITHIN_MICROSECONDS
+                    ),
+                )
+                box.append(next_rows.source_keys(ctx, (cur_key,)))
+
+        m_edge = _measure_facts_db(inst, _run_source_keys)
+        assert out_edge[0][edge_key] is not None
+        assert out_edge[0][edge_key].contributions
+        results[str(depth)] = {
+            "catchup_vm": m_catchup["sql_vm_steps"],
+            "source_keys_vm": m_edge["sql_vm_steps"],
+        }
+
+    _REPORT["R2.F2.based_on_lineage_5_50_500"] = results
+    base5 = results["5"]
+    for label in ("50", "500"):
+        cur = results[label]
+        assert cur["catchup_vm"] <= base5["catchup_vm"] * 1.15 + 128, results
+        assert cur["source_keys_vm"] <= base5["source_keys_vm"] * 1.15 + 64, results
+
+
+def test_r2_f3_b1_origin_replay_exempt_erasure_and_mapping_promotion_parity(
+    scale_env: Path,
+) -> None:
+    """R2-F3: under origin_replay_exempt (evidence_requirement='none'), erasing an
+    origin-only Capture B then adding unmapped C + a mapping promoting B -> direct
+    must fall back and match cold rebuild (domain counts [2,2], not [3,3]).
+    """
+
+    from cruxible_client.contracts.canonical import canonical_bytes
+    from cruxible_core.consumers.next import run_failures as next_run_failures
+    from tests.core_support._candidate_support import submit_member_candidate
+    from tests.core_support._knowledge_loop_support import accept_proposal
+    from tests.support.capture_erasure_world import (
+        FIELD,
+        READ,
+        erasure_world,
+    )
+
+    f3_dir = scale_env / "r2_f3"
+    f3_dir.mkdir(parents=True, exist_ok=True)
+    ew = erasure_world(f3_dir, erasure=True)
+    inst = ew.instance
+
+    # Resolve the full Claim identity from the accepted projection (ew.claim is short).
+    head = inst.accepted_coordinate()
+    with inst.bind_accepted_projection(head) as projection:
+        full_claim_id = str(
+            projection.typed.connection.execute(
+                "SELECT identity FROM claims WHERE predicate=? AND lifecycle='live'",
+                (FIELD,),
+            ).fetchone()[0]
+        )
+
+    # Migrate project.work_item.severity to evidence_requirement="none", accumulate
+    # (so origin_replay_exempt=True).
+    ct_path = claim_type_path(FIELD)
+    ct = parse_claim_type(inst.blob_at(head.git_oid, ct_path), path=ct_path)
+    ct_none = ct.model_copy(
+        update={
+            "evidence_requirement": "none",
+            "revision_evidence": "accumulate",
+            "lifecycle": ct.lifecycle.model_copy(
+                update={"predecessor_digest": claim_type_digest(ct).tagged}
+            ),
+        }
+    )
+    migrated = service_migrate_claim_type(
+        inst,
+        request=ClaimTypeMigrationRequest(
+            mode="submit",
+            successor=ct_none,
+            dependents=(
+                ClaimTypeDependentDisposition(
+                    identity=ArtifactIdentity(
+                        kind="Claim", name=full_claim_id.removeprefix("Claim:")
+                    ),
+                    disposition="successor",
+                ),
+            ),
+        ),
+        actor=AuthenticatedActor(actor_id=ew.owner.principal.principal_id),
+    )
+    assert migrated.proposal is not None, migrated
+    accept_proposal(inst, ew.owner, migrated.proposal)
+
+    # Produce two additional distinct erasable Captures B and C under the same contract.
+    from tests.test_procedures.test_procedure_source_runs import NOW as SRC_NOW
+    from tests.test_procedures.test_procedure_source_runs import _run as run_src_proc
+
+    (ew.root / "data/osv-advisory.json").write_text(
+        '{"advisory_id":"OSV-2026-0002","phase":"B","severity":"high"}', encoding="utf-8"
+    )
+    st_b, _ = run_src_proc(inst, ew.root, evaluation_time=SRC_NOW + timedelta(hours=2))
+    assert st_b.status == "succeeded", st_b.terminal
+    cap_b = st_b.source_observations[0].capture_digest
+    assert cap_b is not None
+    env_b = parse_capture_envelope(inst.body_store().read(cap_b, access=READ))
+    assert env_b.commitment.byte_length is not None
+
+    (ew.root / "data/osv-advisory.json").write_text(
+        '{"advisory_id":"OSV-2026-0003","phase":"C","severity":"high"}', encoding="utf-8"
+    )
+    st_c, _ = run_src_proc(inst, ew.root, evaluation_time=SRC_NOW + timedelta(hours=4))
+    assert st_c.status == "succeeded", st_c.terminal
+    cap_c = st_c.source_observations[0].capture_digest
+    assert cap_c is not None
+    assert len({ew.capture, cap_b, cap_c}) == 3
+    next_run_failures.catch_up(inst)
+
+    # Rev 1 -> Rev 2: retain direct Capture A (with its mapping) + add unmapped origin-only B.
+    cpath = claim_path(full_claim_id.removeprefix("Claim:"))
+    rev1 = parse_claim(inst.blob_at(inst.accepted_coordinate().git_oid, cpath), path=cpath)
+    assert rev1.backing.source_mappings, "rev1 must carry direct mapping for Capture A"
+    cit_b = ClaimCitation(
+        citation_id=claim_citation_id(
+            rev1.identity, capture_digest=cap_b, role="evidence", origin="independent"
+        ).tagged,
+        capture_digest=cap_b,
+        role="evidence",
+        origin="independent",
+    )
+    rev2 = rev1.model_copy(
+        update={
+            "lifecycle": rev1.lifecycle.model_copy(
+                update={"predecessor_digest": claim_artifact_digest(rev1).tagged}
+            ),
+            "backing": rev1.backing.model_copy(
+                update={
+                    "capture_digests": tuple(sorted((*rev1.backing.capture_digests, cap_b))),
+                    "citations": tuple(
+                        sorted((*rev1.backing.citations, cit_b), key=lambda c: c.citation_id)
+                    ),
+                }
+            ),
+        }
+    )
+    insp2 = submit_member_candidate(
+        inst,
+        members={cpath: render_claim(rev2)},
+        actor_id="owner",
+        proposal_name="r2-f3-rev2-add-unmapped-b",
+        proposal_family="claim",
+        timestamp=_canonical_utc_z(),
+    )
+    assert insp2.proposal.candidate is not None, insp2.proposal.evaluation
+    accept_proposal(inst, ew.owner, insp2)
+    eval_t1 = datetime.now(UTC) + timedelta(minutes=1)
+    facts.catch_up(inst, now=eval_t1)
+    _assert_parity(inst, at=eval_t1)
+
+    # Erase Capture B's shared body under governed erasure.
+    def _do_erase(*, dry_run: bool | None, at: str | None = None) -> Any:
+        req = CaptureEraseRequest(
+            capture_digest=cap_b,
+            because="Governed erasure of origin-only Capture B for R2-F3 regression.",
+            dry_run=dry_run,
+            at=at,
+        )
+        with change_entry(req.dry_run, "irreversible"):
+            with state_change_scope(
+                dry_run=req.dry_run,
+                at=req.at,
+                kind="irreversible",
+                operation="cruxible.capture.erase",
+                describe="erasing",
+            ) as ch:
+                return service_erase_capture(
+                    inst,
+                    request=req,
+                    actor_id="owner",
+                    previewing=ch.previewing,
+                    observe=ch.observe,
+                )
+
+    preview = _do_erase(dry_run=None)
+    _do_erase(dry_run=False, at=preview.coordinate.digest)
+    eval_t2 = datetime.now(UTC) + timedelta(minutes=2)
+    facts.catch_up(inst, now=eval_t2)
+    _assert_parity(inst, at=eval_t2)
+
+    # Confirm Capture B was still counted while origin-only under origin_replay_exempt -> [2, 2].
+    with facts._STATE.open(inst, create=False) as conn:  # noqa: SLF001
+        assert conn is not None
+        vj_before = json.loads(
+            str(
+                conn.execute(
+                    "SELECT verdict_json FROM claim_facts WHERE claim_id=?", (full_claim_id,)
+                ).fetchone()[0]
+            )
+        )
+    assert sum(c[0] for c in vj_before["dc"].values()) == 2
+    assert sum(c[1] for c in vj_before["dc"].values()) == 2
+
+    # Rev 2 -> Rev 3: retain A and B, add unmapped C, + add SourceMapping promoting B -> direct.
+    cit_c = ClaimCitation(
+        citation_id=claim_citation_id(
+            rev2.identity, capture_digest=cap_c, role="evidence", origin="independent"
+        ).tagged,
+        capture_digest=cap_c,
+        role="evidence",
+        origin="independent",
+    )
+    mapping_b = SourceMapping(
+        subject=rev2.backing.source_mappings[0].subject,
+        spans=(
+            ContentSpan(
+                content_digest=env_b.commitment.digest,
+                start_byte=0,
+                end_byte=env_b.commitment.byte_length,
+            ),
+        ),
+    )
+    all_mappings = tuple(
+        sorted(
+            (*rev2.backing.source_mappings, mapping_b),
+            key=lambda m: canonical_bytes(m.model_dump(mode="json")),
+        )
+    )
+    rev3 = rev2.model_copy(
+        update={
+            "lifecycle": rev2.lifecycle.model_copy(
+                update={"predecessor_digest": claim_artifact_digest(rev2).tagged}
+            ),
+            "backing": rev2.backing.model_copy(
+                update={
+                    "capture_digests": tuple(sorted((*rev2.backing.capture_digests, cap_c))),
+                    "citations": tuple(
+                        sorted((*rev2.backing.citations, cit_c), key=lambda c: c.citation_id)
+                    ),
+                    "source_mappings": all_mappings,
+                }
+            ),
+        }
+    )
+    parse_claim(render_claim(rev3), path=cpath)
+    insp3 = submit_member_candidate(
+        inst,
+        members={cpath: render_claim(rev3)},
+        actor_id="owner",
+        proposal_name="r2-f3-rev3-promote-erased-b",
+        proposal_family="claim",
+        timestamp=_canonical_utc_z(),
+    )
+    assert insp3.proposal.candidate is not None, insp3.proposal.evaluation
+    accept_proposal(inst, ew.owner, insp3)
+
+    eval_t3 = datetime.now(UTC) + timedelta(minutes=3)
+    facts.catch_up(inst, now=eval_t3)
+    _assert_parity(inst, at=eval_t3)
+    with facts._STATE.open(inst, create=False) as conn:  # noqa: SLF001
+        assert conn is not None
+        verdict_after, vj_raw = conn.execute(
+            "SELECT verdict, verdict_json FROM claim_facts WHERE claim_id=?", (full_claim_id,)
+        ).fetchone()
+    vj_after = json.loads(str(vj_raw))
+    assert str(verdict_after) == "supported"
+    # Erased Capture B is now direct (non-exempt), so only A and C remain current -> [2, 2].
+    assert sum(c[0] for c in vj_after["dc"].values()) == 2
+    assert sum(c[1] for c in vj_after["dc"].values()) == 2
+
+
+def test_r2_f4_m2_unrelated_duplicate_unsure_holds_10_100_1000_o1_and_parity(
+    scale_env: Path,
+) -> None:
+    """R2-F4: an unrelated Claim carrying 10 / 100 / 1,000 superseded unsure records
+    must not defeat _served_holds's O(1) door or accepted discovery cost bound.
+    """
+
+    world = _make_world(scale_env, "r2_f4")
+    inst = world.instance
+    out = _worlds.write(
+        world,
+        [
+            {"op": "set", "subject": f"{KIND}/f4-open-{i}", "field": "title", "value": f"O{i}"}
+            for i in range(5)
+        ],
+    )
+    assert out.status == "accepted", out
+    now = datetime.now(UTC) + timedelta(minutes=1)
+    facts.catch_up(inst, now=now)
+    with facts._STATE.open(inst, create=False) as conn:  # noqa: SLF001
+        assert conn is not None
+        open_cids = tuple(
+            str(r[0])
+            for r in conn.execute(
+                "SELECT claim_id FROM claim_facts WHERE predicate='project.work_item.title' "
+                "ORDER BY claim_id"
+            ).fetchall()
+        )
+    assert len(open_cids) == 5
+    coord = inst.accepted_coordinate()
+    unrel_cid = "Claim:CLM-0000000000000000000000000000f400"
+    named = set(open_cids)
+
+    door_vm: dict[str, int] = {}
+    acc_vm: dict[str, int] = {}
+
+    def _call_holds(box: list[Any]) -> None:
+        with facts._STATE.open(inst, create=False) as c:  # noqa: SLF001
+            assert c is not None
+            box.append(
+                facts._served_holds(  # noqa: SLF001
+                    inst, c, coordinate=coord, evaluation_time=now, named=named
+                )
+            )
+
+    for dup_count in (10, 100, 1000):
+        # 1. Populate ONLY door_events with dup_count unsure rows + support on unrel_cid.
+        with facts._STATE.open(inst, create=False) as conn:  # noqa: SLF001
+            assert conn is not None
+            conn.execute("DELETE FROM door_events")
+            conn.execute("DELETE FROM accepted_unsure_holds")
+            base_us = utc_microseconds(now) - 10_000_000
+            for i in range(dup_count):
+                hex_d = hashlib.sha256(f"f4-door-{dup_count}-{i}".encode()).hexdigest()
+                env_d = f"sha256:{hex_d}"
+                conn.execute(
+                    "INSERT INTO door_events VALUES (?,?,?,?,?,?,?,?,?,?,NULL,1,'{}','[]')",
+                    (
+                        env_d,
+                        10_000 + i,
+                        unrel_cid,
+                        env_d,
+                        10_000 + i,
+                        env_d,
+                        "examined_existing",
+                        "owner",
+                        "unsure",
+                        base_us + i,
+                    ),
+                )
+            sup_hex = hashlib.sha256(f"f4-door-sup-{dup_count}".encode()).hexdigest()
+            conn.execute(
+                "INSERT INTO door_events VALUES (?,?,?,?,?,?,?,?,?,?,NULL,1,'{}','[]')",
+                (
+                    f"sha256:{sup_hex}",
+                    10_000 + dup_count + 1,
+                    unrel_cid,
+                    f"sha256:{sup_hex}",
+                    10_000 + dup_count + 1,
+                    f"sha256:{sup_hex}",
+                    "examined_existing",
+                    "owner",
+                    "support",
+                    base_us + dup_count + 1,
+                ),
+            )
+            conn.commit()
+        with facts._STATE.open(inst, create=False):  # noqa: SLF001
+            pass
+
+        box_d: list[Any] = []
+        m_d = _measure_facts_db(inst, lambda b=box_d: _call_holds(b))
+        assert not bool(box_d[0])
+        door_vm[str(dup_count)] = m_d["sql_vm_steps"]
+
+        # 2. Populate ONLY accepted_unsure_holds with dup_count duplicate rows on unrel_cid.
+        with facts._STATE.open(inst, create=False) as conn:  # noqa: SLF001
+            assert conn is not None
+            conn.execute("DELETE FROM door_events")
+            conn.execute("DELETE FROM accepted_unsure_holds")
+            for i in range(dup_count):
+                hex_d = hashlib.sha256(f"f4-acc-{dup_count}-{i}".encode()).hexdigest()
+                conn.execute(
+                    "INSERT INTO accepted_unsure_holds VALUES (?,?,?)",
+                    (f"attestations/{hex_d[:2]}/{hex_d}.json", unrel_cid, f"sha256:{hex_d}"),
+                )
+            conn.commit()
+        with facts._STATE.open(inst, create=False):  # noqa: SLF001
+            pass
+
+        box_a: list[Any] = []
+        m_a = _measure_facts_db(inst, lambda b=box_a: _call_holds(b))
+        assert not bool(box_a[0])
+        acc_vm[str(dup_count)] = m_a["sql_vm_steps"]
+
+    _REPORT["R2.F4.duplicate_unsure_10_100_1000"] = {"door_vm": door_vm, "accepted_vm": acc_vm}
+    assert door_vm["100"] <= door_vm["10"] * 1.15 + 64, door_vm
+    assert door_vm["1000"] <= door_vm["10"] * 1.15 + 64, door_vm
+    assert acc_vm["100"] <= acc_vm["10"] * 1.15 + 64, acc_vm
+    assert acc_vm["1000"] <= acc_vm["10"] * 1.15 + 64, acc_vm
+
+    # Verify real hold detection + supersession accuracy STILL holds under overflow (1,000 dups).
+    hold_at = datetime.now(UTC) - timedelta(seconds=2)
+    req_u = _attestation(
+        inst,
+        world.owner,
+        open_cids[0].removeprefix("Claim:"),
+        scale_env / "r2_f4_real_hold",
+        basis="examined_existing",
+        stance="unsure",
+        captures=(),
+        attested_at=hold_at,
+    )
+    service_append_claim_attestation(
+        inst, request=req_u, actor_id=world.owner.principal.principal_id, recorded_at=hold_at
+    )
+    facts.catch_up(inst, now=now)
+    with facts._STATE.open(inst, create=False) as conn:  # noqa: SLF001
+        assert conn is not None
+        h_active = facts._served_holds(  # noqa: SLF001
+            inst, conn, coordinate=coord, evaluation_time=now, named=named
+        )
+    assert open_cids[0] in h_active._holds  # noqa: SLF001
+
+    sup_at = hold_at + timedelta(seconds=1)
+    req_s = _attestation(
+        inst,
+        world.owner,
+        open_cids[0].removeprefix("Claim:"),
+        scale_env / "r2_f4_real_sup",
+        basis="examined_existing",
+        stance="support",
+        captures=(),
+        attested_at=sup_at,
+    )
+    service_append_claim_attestation(
+        inst, request=req_s, actor_id=world.owner.principal.principal_id, recorded_at=sup_at
+    )
+    facts.catch_up(inst, now=now)
+    with facts._STATE.open(inst, create=False) as conn:  # noqa: SLF001
+        assert conn is not None
+        h_cleared = facts._served_holds(  # noqa: SLF001
+            inst, conn, coordinate=coord, evaluation_time=now, named=named
+        )
+    assert not bool(h_cleared)

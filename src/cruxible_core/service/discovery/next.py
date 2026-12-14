@@ -3185,10 +3185,11 @@ def claim_citation_commitments(
                     None if src_kind is None else str(src_kind),
                 )
                 for use_key, cap_digest, role, src_kind in projection.typed.connection.execute(
-                    "SELECT u.use_key, u.capture_digest, u.role, s.kind "
+                    "SELECT u.use_key, u.capture_digest, u.role, "
+                    "(SELECT s.kind FROM captures c "
+                    "CROSS JOIN source_references s ON s.source_ref_key = c.source_ref_key "
+                    "WHERE c.capture_digest = u.capture_digest LIMIT 1) "
                     "FROM citation_uses u "
-                    "LEFT JOIN captures c ON c.capture_digest = u.capture_digest "
-                    "LEFT JOIN source_references s ON s.source_ref_key = c.source_ref_key "
                     "WHERE u.owner_kind='Claim' AND u.owner_key=? ORDER BY u.use_key",
                     (claim.identity.qualified,),
                 )

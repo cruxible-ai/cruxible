@@ -813,14 +813,35 @@ def source_keys(context: RowContext, keys: Iterable[str]) -> dict[str, KeyRows |
         needed_ids.add(dep_id)
     if not by_source:
         return found
+    from cruxible_core.consumers.next import facts as next_facts
+
     facts = context.facts(needed_ids)
-    facts.update(context.facts(by_source.keys(), include_lineage=True))
     for source_id, items in sorted(by_source.items()):
         source_fact = facts.get(source_id)
-        if source_fact is None or source_fact["lineage_digests"] is None:
+        if source_fact is None or source_fact["lineage_complete"] is None:
             continue
-        lineage = tuple(json.loads(source_fact["lineage_digests"]))
-        searched = set(lineage)
+        source_rowid = int(source_fact["_rowid"])
+        dep_rowids = sorted(
+            {
+                int(dep_fact["_rowid"])
+                for _key, dep_id in items
+                if (dep_fact := facts.get(dep_id)) is not None
+            }
+        )
+        matched_by_dep_rowid: dict[int, list[str]] = {}
+        for start in range(0, len(dep_rowids), 400):
+            chunk = dep_rowids[start : start + 400]
+            marks = ",".join("?" for _ in chunk)
+            for dep_rowid, raw_digest in context.connection.execute(
+                "SELECT sd.dep_rowid, d.digest "
+                "FROM source_dependents sd INDEXED BY source_dependents_by_dep "
+                "JOIN intern_digests d ON d.id = sd.digest_id "
+                f"WHERE sd.dep_rowid IN ({marks}) AND sd.source_rowid = ?",
+                (*chunk, source_rowid),
+            ):
+                matched_by_dep_rowid.setdefault(int(dep_rowid), []).append(
+                    next_facts._unpack_digest(raw_digest)
+                )
         source_interval = context.interval(source_fact)
         source_visible = source_fact["visible"] == 1 and source_fact["error_code"] is None
         source_claim: ClaimArtifact | None = None
@@ -832,9 +853,9 @@ def source_keys(context: RowContext, keys: Iterable[str]) -> dict[str, KeyRows |
             dep_fact = facts.get(dep_id)
             if dep_fact is None:
                 continue
-            dep_inputs = json.loads(dep_fact["input_digests"])
+            matched_inputs = matched_by_dep_rowid.get(int(dep_fact["_rowid"]), ())
             dep_pins = json.loads(dep_fact["pin_targets"])
-            if not (any(d in searched for d in dep_inputs) or source_id in dep_pins):
+            if not (matched_inputs or source_id in dep_pins):
                 continue
             lower, upper = _intersect((source_interval, context.interval(dep_fact)))
             contributions: list[tuple[str, dict[str, object]]] = []
@@ -846,15 +867,16 @@ def source_keys(context: RowContext, keys: Iterable[str]) -> dict[str, KeyRows |
                         identity = source_claim.identity
                         source_identity = identity.qualified
                         path = claim_path(identity.name)
+                        accepted_digest = claim_artifact_digest(source_claim).tagged
                         source_view = DependencyImpactSourceV1(
                             address=SemanticAddress.claim_statement(path),
                             claim_path=path,
                             identity=source_identity,
                             statement_digest=claim_statement_digest(source_claim.statement).tagged,
-                            accepted_artifact_digest=claim_artifact_digest(source_claim).tagged,
+                            accepted_artifact_digest=accepted_digest,
                             lifecycle_state=source_claim.lifecycle.state,
                             predecessor_digest=source_claim.lifecycle.predecessor_digest,
-                            searched_artifact_digests=byte_sorted(lineage),
+                            searched_artifact_digests=(accepted_digest,),
                             verdict=str(source_fact["verdict"]),
                             currency=str(source_fact["currency"]),
                         )
@@ -863,7 +885,11 @@ def source_keys(context: RowContext, keys: Iterable[str]) -> dict[str, KeyRows |
                     dep_claim = context.claim(dep_id)
                     if dep_claim is not None:
                         used_inputs = byte_sorted(
-                            tuple(searched.intersection(dep_claim.backing.input_claim_digests))
+                            tuple(
+                                set(matched_inputs).intersection(
+                                    dep_claim.backing.input_claim_digests
+                                )
+                            )
                         )
                         pins = _matching_pins(dep_claim.pins, pinned)
                         if used_inputs or pins:
