@@ -48,6 +48,10 @@ from cruxible_client.contracts._cas_python_ast import (
     inspect_cas_python_dependencies,
     wheel_staging_repair_hint,
 )
+from cruxible_client.contracts._file_model_schema import (
+    FILE_INPUT_VALIDATION_REFUSAL_CODE,
+    FILE_MODEL_VALIDATOR_RUNTIME_SOURCE,
+)
 from cruxible_client.contracts._provider_shared import (
     CAS_PYTHON_ENVIRONMENT_PIN_KEY,
     PipelineCasBindingMeta,
@@ -902,10 +906,34 @@ def _render_cas_step_operation_block(
     is_intermediate: bool,
     refusals: Mapping[str, str],
     description: str,
+    file_input_schemas: Mapping[str, Any] | None = None,
 ) -> str:
     refusals_literal = repr(dict(refusals)) if refusals else "None"
     safe_op = re.sub(r"[^a-zA-Z0-9_]", "_", operation_name)
     op_cls_name = f"__CruxibleDeriveOpCls_{safe_op}__"
+    schema_check_code = ""
+    if file_input_schemas:
+        schema_dict = dict(file_input_schemas)
+        schema_check_code = (
+            f"    for _f_name, _f_sch in {schema_dict!r}.items():\n"
+            "        _f_val = _user_kwargs.get(_f_name)\n"
+            "        if _f_val is None:\n"
+            "            continue\n"
+            "        _f_views = _f_val if isinstance(_f_val, (list, tuple)) else [_f_val]\n"
+            "        for _f_view in _f_views:\n"
+            "            if _f_view is None:\n"
+            "                continue\n"
+            "            _f_err = __cruxible_validate_file_view__(_f_view, _f_sch, _f_name)\n"
+            "            if _f_err is not None:\n"
+            f"                raise _cruxible_decline(\n"
+            f"                    {FILE_INPUT_VALIDATION_REFUSAL_CODE!r},\n"
+            "                    _f_err[:1024],\n"
+            "                    repair=(\n"
+            "                        'Fix the input file to match the declared '\n"
+            "                        'Read.file(..., model=...) schema.'\n"
+            "                    ),\n"
+            "                )\n"
+        )
     return (
         f"def {entry_symbol}(**kwargs):\n"
         f"    _fn = {function_name}\n"
@@ -921,6 +949,7 @@ def _render_cas_step_operation_block(
         "        if len(_files) > 1:\n"
         "            raise ValueError(f'optional file {_name!r} has multiple matches')\n"
         "        _user_kwargs[_name] = _files[0] if _files else None\n"
+        f"{schema_check_code}"
         f"    for _sname, _unwrap_key in {step_capture_inputs!r}:\n"
         "        if _sname in _user_kwargs and _user_kwargs[_sname] is not None:\n"
         "            _sdoc = _user_kwargs[_sname].json()\n"
@@ -1028,6 +1057,11 @@ def render_cas_python_shim(
     """Append the deterministic ``__CruxiblePipelineDeriveOperation__`` wrapper(s)."""
 
     base_bytes = authored_source if authored_source.endswith(b"\n") else authored_source + b"\n"
+    has_file_schemas = bool(binding.file_input_schemas) or any(
+        bool(step_b.file_input_schemas) for step_b in binding.step_bindings
+    )
+    decline_import = "    decline as _cruxible_decline,\n" if has_file_schemas else ""
+    validator_block = f"{FILE_MODEL_VALIDATOR_RUNTIME_SOURCE}\n" if has_file_schemas else ""
     header = (
         "\n\n# --- cruxible cas-python pipeline binding (generated) ---\n"
         "import inspect as _cruxible_inspect\n"
@@ -1037,8 +1071,10 @@ def render_cas_python_shim(
         "    CaptureView as _cruxible_CaptureView,\n"
         "    DeriveOperation as _cruxible_DeriveOperation,\n"
         "    ProviderResult as _cruxible_ProviderResult,\n"
+        f"{decline_import}"
         "    derived_capture as _cruxible_derived_capture,\n"
         ")\n\n"
+        f"{validator_block}"
         "def __cruxible_pipeline_collect_captures__(_value):\n"
         "    if isinstance(_value, _cruxible_CaptureView):\n"
         "        return [_value]\n"
@@ -1069,6 +1105,7 @@ def render_cas_python_shim(
                 is_intermediate=step_b.is_intermediate,
                 refusals=step_b.refusals,
                 description=step_b.description,
+                file_input_schemas=step_b.file_input_schemas,
             )
             for step_b in binding.step_bindings
         ]
@@ -1092,6 +1129,7 @@ def render_cas_python_shim(
         is_intermediate=False,
         refusals=binding.refusals,
         description=binding.description,
+        file_input_schemas=binding.file_input_schemas,
     )
     return base_bytes + (header + body).encode("utf-8")
 

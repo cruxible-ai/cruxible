@@ -105,7 +105,8 @@ def test_nullable_model_emit_and_typeddict_optional_row_spellings(
         ],
         feed={},
     )
-    assert verdict.status == "settled"
+    assert verdict.status == "would_write"
+    assert verdict.settled is False
     assert len(rows["advisory"]) == 3
 
     with pytest.raises(PipelineError, match=r"failed row contract"):
@@ -140,7 +141,8 @@ def test_nullable_model_emit_and_typeddict_optional_row_spellings(
     assert explicit_by_field["affected_since_date"].optional is True
     assert explicit_by_field["sla_due_date"].optional is True
     _, exp_verdict = explicit_pipe.test(feed={})
-    assert exp_verdict.status == "settled"
+    assert exp_verdict.status == "would_write"
+    assert exp_verdict.settled is False
 
 
 def test_live_pipeline_nullable_fields_settle_without_absent_required(

@@ -211,7 +211,8 @@ def _run_diy_journey(
         json=lambda: json.loads(feed_text),
     )
     test_doc, test_outcome = pipe_v1.test(feed=test_feed)
-    assert test_doc is not None and test_outcome.status == "settled"
+    assert test_doc is not None and test_outcome.status == "would_write"
+    assert test_outcome.settled is False
     assert len(seen_test_state) == 3
     item1_test_row = next(r for r in seen_test_state if r["subject_id"] == "item-1")
     assert item1_test_row["summary"] == "Audit target"

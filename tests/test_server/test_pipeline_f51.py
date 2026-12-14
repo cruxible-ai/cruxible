@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, ClassVar, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 import pytest
 from fastapi.testclient import TestClient
@@ -514,8 +514,9 @@ def test_glob_and_optional_inputs_compile_and_run_locally(
     cx = _connect(client, instance_id, tmp_path)
     _seed_advisory_world(cx)
 
-    def reduce(feeds: list[str], config: str | None) -> list[dict[str, str]]:
-        return [{"slug": name, "status": config or "affected"} for name in feeds]
+    def reduce(feeds: list[Any], config: Any) -> list[dict[str, str]]:
+        status = config.text if config is not None else "affected"
+        return [{"slug": item.text, "status": status} for item in feeds]
 
     pipe = cx.pipeline(
         "sec.files",
@@ -532,9 +533,13 @@ def test_glob_and_optional_inputs_compile_and_run_locally(
         fn=reduce,
     )
     rows, result = pipe.test(feeds=["one", "two"])
-    assert result.status == "settled"
+    assert result.status == "would_write"
+    assert result.settled is False
     assert rows and rows["advisory"][1] == {"slug": "two", "status": "affected"}
-    assert pipe.test(feeds=[], config=None)[0] == {"advisory": []}
+    empty_result = pipe.test(feeds=[], config=None)
+    assert empty_result.writes == {"advisory": []}
+    assert empty_result.status == "no_changes"
+    assert empty_result.settled is False
     with pytest.raises(PipelineError, match="at most 2"):
         pipe.test(feeds=[1, 2, 3])
     with cx.tx(because="Preview glob/optional pipeline", dry_run=True) as prev_glob:
@@ -546,6 +551,6 @@ def test_glob_and_optional_inputs_compile_and_run_locally(
 
     held_rows, held_gate = pipe.test(hold_only, feeds=[])
     assert held_rows == hold_only()
-    assert (held_gate.status, held_gate.cause) == ("review_required", "attention_required")
+    assert held_gate.status == "held" and held_gate.settled is False
     with pytest.raises(PipelineError, match="invalid holds"):
         pipe.test(lambda: {"advisory": [], "holds": [{"target": "two"}]}, feeds=[])

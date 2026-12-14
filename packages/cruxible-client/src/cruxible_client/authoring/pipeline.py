@@ -15,7 +15,7 @@ import hashlib
 import inspect
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum
@@ -49,6 +49,11 @@ from cruxible_client.authoring.pipeline_staging import (
 )
 from cruxible_client.authoring.procedures import Sequence as ProcedureSequence
 from cruxible_client.authoring.procedures import item
+from cruxible_client.contracts._file_model_schema import (
+    FILE_INPUT_VALIDATION_REFUSAL_CODE,
+    compile_file_input_model_schema,
+    validate_file_input_payload,
+)
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactLifecycle
 from cruxible_client.contracts.authoring.inputs import (
     CapabilityInput,
@@ -89,7 +94,6 @@ from cruxible_client.contracts.claim_types import (
     EvidenceRequirement,
     claim_type_digest,
 )
-from cruxible_client.contracts.gate_outcome import GateOutcome
 from cruxible_client.contracts.policies import (
     CaptureContractAdmission,
     ClaimEvidenceAdmissionRule,
@@ -282,6 +286,8 @@ class FilePipelineInput:
     optional: bool = False
     glob: str | None = None
     max_files: int = 100
+    model: Any = field(default=None, repr=False, compare=False)
+    file_input_schema: dict[str, Any] | None = field(default=None, repr=False, compare=False)
     _name_inferred: bool = field(default=False, repr=False, compare=False)
     _cc_inferred: bool = field(default=False, repr=False, compare=False)
 
@@ -304,6 +310,14 @@ class FilePipelineInput:
             raise PipelineError("file_input requires a non-empty capture_contract name")
         if not self.logical_source or not self.logical_source.strip():
             raise PipelineError("file_input requires a non-empty logical_source")
+        if self.model is not None and self.file_input_schema is None:
+            try:
+                compiled = compile_file_input_model_schema(
+                    self.model, label=f"file_input {self.name!r}"
+                )
+            except ValueError as exc:
+                raise PipelineError(str(exc)) from exc
+            object.__setattr__(self, "file_input_schema", compiled)
 
 
 @dataclass(frozen=True)
@@ -526,6 +540,489 @@ class PipelineRefusalSpec:
             raise PipelineError(
                 f"refusal code {self.code!r} must be a lowercase canonical identifier"
             )
+
+
+PipelineTestStatus: TypeAlias = Literal["would_write", "no_changes", "held", "refused"]
+
+
+@dataclass(frozen=True)
+class PipelineTestRefusal:
+    """One declared domain or file-model refusal surfaced during local ``pipe.test(...)``.
+
+    Next: inspect ``code``, ``message``, ``affected_identities``, and ``repair``, then
+    adjust inputs or reducer logic and re-run ``pipe.test(...)``.
+    """
+
+    code: str
+    message: str
+    affected_identities: tuple[str, ...] = ()
+    repair: str | None = None
+    cause: str = "declared_domain_refusal"
+    retryable: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this refusal to a plain JSON-compatible dictionary.
+
+        Next: inspect ``code`` and ``repair`` or include in diagnostic output.
+        """
+        return {
+            "code": self.code,
+            "message": self.message,
+            "affected_identities": list(self.affected_identities),
+            "repair": self.repair,
+            "cause": self.cause,
+            "retryable": self.retryable,
+        }
+
+
+@dataclass(frozen=True)
+class PipelineTestResult:
+    """Explicit non-settling simulation outcome returned by ``pipe.test(...)``.
+
+    Local testing NEVER writes to the ledger or settles Claims: ``settled`` is always
+    ``False`` and ``status`` is one of ``"would_write"``, ``"no_changes"``, ``"held"``,
+    or ``"refused"`` (never ``"settled"``). Also supports tuple unpacking
+    ``rows, result = pipe.test(...)``.
+
+    Next: inspect ``result.status``, ``result.writes``, ``result.holds``, ``result.refusal``,
+    and ``result.step_outputs``; when ready, stage with ``tx.stage(pipe, ...)``.
+    """
+
+    status: PipelineTestStatus
+    rows: dict[str, list[dict[str, Any]]] | None
+    writes: dict[str, list[dict[str, Any]]]
+    holds: tuple[dict[str, Any], ...] = ()
+    refusal: PipelineTestRefusal | None = None
+    step_outputs: dict[str, Any] = field(default_factory=dict)
+    settled: Literal[False] = False
+    isolated: bool = False
+    from_run: str | None = None
+    recorded: dict[str, Any] | None = None
+    simulated: dict[str, Any] | None = None
+    matched: bool | None = None
+
+    @property
+    def cause(self) -> str:
+        """Short simulation cause tag matching this outcome.
+
+        Next: branch on ``result.status`` or inspect ``result.refusal`` when refused.
+        """
+        if self.refusal is not None:
+            return self.refusal.cause
+        if self.status == "held":
+            return "attention_required"
+        if self.status == "no_changes":
+            return "no_changes"
+        return "simulated"
+
+    @property
+    def code(self) -> str | None:
+        """Refusal code when ``status == 'refused'``, else ``None``.
+
+        Next: inspect ``result.message`` and ``result.repair`` for remediation details.
+        """
+        return None if self.refusal is None else self.refusal.code
+
+    @property
+    def message(self) -> str | None:
+        """Refusal message when ``status == 'refused'``, else ``None``.
+
+        Next: inspect ``result.repair`` for remediation guidance.
+        """
+        return None if self.refusal is None else self.refusal.message
+
+    @property
+    def affected_identities(self) -> tuple[str, ...]:
+        """Affected identities reported by a refusal, else an empty tuple.
+
+        Next: inspect ``result.refusal`` for full refusal metadata.
+        """
+        return () if self.refusal is None else self.refusal.affected_identities
+
+    @property
+    def repair(self) -> str | None:
+        """Repair hint reported by a refusal, else ``None``.
+
+        Next: apply the suggested repair and re-run ``pipe.test(...)``.
+        """
+        return None if self.refusal is None else self.refusal.repair
+
+    @property
+    def retryable(self) -> bool:
+        """Whether a refusal is retryable (always ``False`` for deterministic simulations).
+
+        Next: inspect ``result.refusal`` or update fixtures before re-running.
+        """
+        return False if self.refusal is None else self.refusal.retryable
+
+    def __iter__(self) -> Iterator[Any]:
+        yield self.rows
+        yield self
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this simulation result to a plain JSON-compatible dictionary.
+
+        Next: print or compare ``result.to_dict()`` in CLI output or tests.
+        """
+        out: dict[str, Any] = {
+            "status": self.status,
+            "settled": self.settled,
+            "isolated": self.isolated,
+            "writes": self.writes,
+            "holds": list(self.holds),
+            "refusal": None if self.refusal is None else self.refusal.to_dict(),
+            "step_outputs": self.step_outputs,
+        }
+        if self.from_run is not None:
+            out["from_run"] = self.from_run
+            out["recorded"] = self.recorded
+            out["simulated"] = self.simulated
+            out["matched"] = self.matched
+        return out
+
+
+class _LocalCaptureView:
+    """Reducer-facing CaptureView adapter for local ``pipe.test(...)`` parity.
+
+    Matches ``cruxible_provider_runtime.CaptureView`` (``.raw_bytes``, ``.content``,
+    ``.text``, ``.decode()``, ``.json()``, ``.coordinate``, ``.path``, ``.source_identity``,
+    ``.bytes_digest``, ``.byte_length``, ``.observed_at``) while optionally delegating
+    container indexing when built from an in-memory dict/list test fixture.
+    """
+
+    def __init__(
+        self,
+        *,
+        raw_bytes: bytes,
+        relative_path: str | None = None,
+        coordinate: Mapping[str, Any] | None = None,
+        source_identity: str = "local.test",
+        observed_at: datetime | None = None,
+        passthrough: Any = None,
+    ) -> None:
+        self._raw_bytes = raw_bytes
+        self._bytes_digest = sha256_bytes(raw_bytes)
+        if coordinate is not None:
+            self._coordinate: dict[str, Any] = dict(coordinate)
+        elif relative_path is not None:
+            self._coordinate = {"relative_path": relative_path}
+        else:
+            self._coordinate = {}
+        self._source_identity = source_identity
+        self._observed_at = observed_at or datetime.now(UTC)
+        self._passthrough = passthrough
+
+    @property
+    def raw_bytes(self) -> bytes:
+        return self._raw_bytes
+
+    @property
+    def content(self) -> bytes:
+        return self._raw_bytes
+
+    @property
+    def byte_length(self) -> int:
+        return len(self._raw_bytes)
+
+    @property
+    def bytes_digest(self) -> str:
+        return self._bytes_digest
+
+    @property
+    def text(self) -> str:
+        return self._raw_bytes.decode("utf-8")
+
+    def decode(self, encoding: str = "utf-8") -> str:
+        return self._raw_bytes.decode(encoding)
+
+    def json(self) -> Any:
+        return json.loads(self._raw_bytes.decode("utf-8"))
+
+    @property
+    def coordinate(self) -> dict[str, Any]:
+        return dict(self._coordinate)
+
+    @property
+    def path(self) -> str | None:
+        for key in ("relative_path", "path"):
+            val = self._coordinate.get(key)
+            if isinstance(val, str) and val:
+                return val
+        return None
+
+    @property
+    def source_identity(self) -> str:
+        return self._source_identity
+
+    @property
+    def observed_at(self) -> datetime:
+        return self._observed_at
+
+    def _container(self) -> Any:
+        if self._passthrough is not None:
+            return self._passthrough
+        return self.json()
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._container()[key]
+
+    def __contains__(self, item_val: Any) -> bool:
+        return item_val in self._container()
+
+    def __len__(self) -> int:
+        return len(self._container())
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self._container())
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        c = self._container()
+        if isinstance(c, Mapping):
+            return c.get(key, default)
+        raise TypeError("get() is only supported for JSON object fixtures")
+
+    def keys(self) -> Any:
+        return self._container().keys()
+
+    def values(self) -> Any:
+        return self._container().values()
+
+    def items(self) -> Any:
+        return self._container().items()
+
+    def __repr__(self) -> str:
+        return f"LocalCaptureView(path={self.path!r}, bytes={len(self._raw_bytes)})"
+
+
+def _resolve_capture_ref_fixture(
+    value: Any,
+    *,
+    eff_cx: Cruxible | None,
+    isolated: bool,
+    label: str,
+) -> Any:
+    """Resolve a ``CaptureRef`` override via ``cx.capture(...)`` in non-isolated mode."""
+    from cruxible_client.authoring.sdk_types import CaptureRef
+
+    if not isinstance(value, CaptureRef):
+        return value
+    if isolated or eff_cx is None:
+        raise PipelineError(
+            f"{label}: CaptureRef {value.handle} requires daemon access to read retained bytes; "
+            "pass a CaptureView, raw bytes, or JSON mapping when running with isolated=True."
+        )
+    return eff_cx.capture(value)
+
+
+def _adapt_single_file_fixture(
+    value: Any,
+    *,
+    default_path: str | None,
+    source_identity: str,
+    observed_at: datetime,
+    label: str,
+) -> _LocalCaptureView | None:
+    """Adapt bytes, CaptureView, Path, {'path','body'}, or JSON mapping/list to CaptureView."""
+    if value is None:
+        return None
+    if isinstance(value, _LocalCaptureView):
+        return value
+    if hasattr(value, "raw_bytes") and isinstance(
+        getattr(value, "raw_bytes", None), (bytes, bytearray)
+    ):
+        raw = bytes(value.raw_bytes)
+        coord = getattr(value, "coordinate", None)
+        coord_map = dict(coord) if isinstance(coord, Mapping) else None
+        path_val = getattr(value, "path", None)
+        src_id = getattr(value, "source_identity", None) or source_identity
+        obs = getattr(value, "observed_at", None) or observed_at
+        return _LocalCaptureView(
+            raw_bytes=raw,
+            relative_path=path_val if isinstance(path_val, str) else default_path,
+            coordinate=coord_map,
+            source_identity=str(src_id),
+            observed_at=obs if isinstance(obs, datetime) else observed_at,
+        )
+    if hasattr(value, "content") and isinstance(
+        getattr(value, "content", None), (bytes, bytearray)
+    ):
+        raw = bytes(value.content)
+        coord = getattr(value, "coordinate", None)
+        coord_map = dict(coord) if isinstance(coord, Mapping) else None
+        path_val = getattr(value, "path", None)
+        src_id = getattr(value, "source_identity", None) or source_identity
+        obs = getattr(value, "observed_at", None) or observed_at
+        return _LocalCaptureView(
+            raw_bytes=raw,
+            relative_path=path_val if isinstance(path_val, str) else default_path,
+            coordinate=coord_map,
+            source_identity=str(src_id),
+            observed_at=obs if isinstance(obs, datetime) else observed_at,
+        )
+    if hasattr(value, "text") and isinstance(getattr(value, "text", None), str):
+        raw = value.text.encode("utf-8")
+        coord = getattr(value, "coordinate", None)
+        coord_map = dict(coord) if isinstance(coord, Mapping) else None
+        path_val = getattr(value, "path", None)
+        src_id = getattr(value, "source_identity", None) or source_identity
+        obs = getattr(value, "observed_at", None) or observed_at
+        return _LocalCaptureView(
+            raw_bytes=raw,
+            relative_path=path_val if isinstance(path_val, str) else default_path,
+            coordinate=coord_map,
+            source_identity=str(src_id),
+            observed_at=obs if isinstance(obs, datetime) else observed_at,
+        )
+    if callable(getattr(value, "json", None)):
+        return value  # type: ignore[no-any-return]
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return _LocalCaptureView(
+            raw_bytes=bytes(value),
+            relative_path=default_path,
+            source_identity=source_identity,
+            observed_at=observed_at,
+        )
+    if isinstance(value, Path):
+        try:
+            raw = value.read_bytes()
+        except OSError as exc:
+            raise PipelineError(f"{label}: could not read fixture path {value!r}: {exc}") from exc
+        return _LocalCaptureView(
+            raw_bytes=raw,
+            relative_path=default_path or value.as_posix(),
+            source_identity=source_identity,
+            observed_at=observed_at,
+        )
+    if isinstance(value, str):
+        return _LocalCaptureView(
+            raw_bytes=value.encode("utf-8"),
+            relative_path=default_path,
+            source_identity=source_identity,
+            observed_at=observed_at,
+        )
+    if isinstance(value, Mapping):
+        if set(value.keys()) <= {
+            "path",
+            "body",
+            "coordinate",
+            "source_identity",
+            "observed_at",
+        } and ("body" in value and ("path" in value or "coordinate" in value)):
+            rel = (
+                str(value["path"])
+                if "path" in value and value["path"] is not None
+                else default_path
+            )
+            body = value["body"]
+            if isinstance(body, (bytes, bytearray, memoryview)):
+                raw = bytes(body)
+            elif isinstance(body, str):
+                raw = body.encode("utf-8")
+            else:
+                raw = json.dumps(body, allow_nan=False).encode("utf-8")
+            coord_arg = value.get("coordinate")
+            coord_map = dict(coord_arg) if isinstance(coord_arg, Mapping) else None
+            return _LocalCaptureView(
+                raw_bytes=raw,
+                relative_path=rel,
+                coordinate=coord_map,
+                source_identity=str(value.get("source_identity") or source_identity),
+                observed_at=observed_at,
+                passthrough=dict(value),
+            )
+        try:
+            raw = json.dumps(dict(value), allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise PipelineError(
+                f"{label}: fixture mapping is not JSON-serializable: {exc}"
+            ) from exc
+        return _LocalCaptureView(
+            raw_bytes=raw,
+            relative_path=default_path,
+            source_identity=source_identity,
+            observed_at=observed_at,
+            passthrough=dict(value),
+        )
+    if isinstance(value, list):
+        try:
+            raw = json.dumps(value, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise PipelineError(f"{label}: fixture list is not JSON-serializable: {exc}") from exc
+        return _LocalCaptureView(
+            raw_bytes=raw,
+            relative_path=default_path,
+            source_identity=source_identity,
+            observed_at=observed_at,
+            passthrough=list(value),
+        )
+    raise PipelineError(
+        f"{label}: unsupported file fixture type {type(value).__name__}; pass bytes, CaptureView, "
+        "str, Path, or JSON mapping/list."
+    )
+
+
+def _hydrate_file_input_from_workspace(
+    cx: Cruxible,
+    inp: FilePipelineInput,
+    *,
+    pipeline_name: str,
+    observed_at: datetime,
+) -> Any:
+    """Resolve an omitted ``FilePipelineInput`` from the connection workspace."""
+    workspace = getattr(cx, "_workspace", None)
+    if workspace is None:
+        return None if inp.optional else _UNRESOLVED_INPUT
+    ws_root = Path(workspace).resolve()
+    if inp.glob is not None:
+        matched: list[tuple[str, Path]] = []
+        for candidate in ws_root.glob(inp.glob):
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if not resolved.is_file() or not resolved.is_relative_to(ws_root):
+                continue
+            rel = resolved.relative_to(ws_root).as_posix()
+            matched.append((rel, resolved))
+        matched.sort(key=lambda pair: pair[0].encode("utf-8"))
+        if len(matched) > inp.max_files:
+            raise PipelineError(
+                f"pipeline {pipeline_name!r}: files_input {inp.name!r} glob {inp.glob!r} matched "
+                f"{len(matched)} files, exceeding max_files={inp.max_files}"
+            )
+        return [
+            _LocalCaptureView(
+                raw_bytes=path_obj.read_bytes(),
+                relative_path=rel,
+                source_identity=inp.logical_source,
+                observed_at=observed_at,
+            )
+            for rel, path_obj in matched
+        ]
+    if inp.path is None:
+        return None if inp.optional else _UNRESOLVED_INPUT
+    target_path = (ws_root / inp.path).resolve()
+    if not target_path.is_relative_to(ws_root):
+        raise PipelineError(
+            f"pipeline {pipeline_name!r}: file_input {inp.name!r} path {inp.path!r} escapes "
+            "the workspace root"
+        )
+    if not target_path.is_file():
+        if inp.optional:
+            return None
+        raise PipelineError(
+            f"pipeline {pipeline_name!r}: file_input {inp.name!r} path {inp.path!r} does not exist "
+            f"in workspace {ws_root}"
+        )
+    return _LocalCaptureView(
+        raw_bytes=target_path.read_bytes(),
+        relative_path=inp.path,
+        source_identity=inp.logical_source,
+        observed_at=observed_at,
+    )
+
+
+_UNRESOLVED_INPUT = object()
 
 
 @dataclass(frozen=True)
@@ -1216,9 +1713,19 @@ def _subject_instance_to_query_row(
 
     sid = getattr(obj, "id", None)
     if not isinstance(sid, str) or not sid:
-        raise PipelineError(
-            f"state_input Subject instance {obj!r} must have a non-empty string .id"
-        )
+        key_fields = model.key_fields()
+        if key_fields:
+            key_blob = canonical_bytes(
+                {
+                    kf.predicate: to_wire_claim_value(kf, getattr(obj, kf.name, None))
+                    for kf in key_fields
+                }
+            )
+            sid = "k-" + hashlib.sha256(key_blob).hexdigest()[:16]
+        else:
+            raise PipelineError(
+                f"state_input Subject instance {obj!r} must have a non-empty string .id"
+            )
     row: dict[str, Any] = {"subject_id": sid}
     model_fields = model.subject_fields()
     for fname in field_names:
@@ -1263,9 +1770,17 @@ def _hydrate_model_state_input(
     inp: StatePipelineInput,
     *,
     default_limit: int,
+    evaluation_time: datetime | str | None = None,
 ) -> list[dict[str, Any]]:
-    """Read live accepted state for a multi-field model state_input matching live line run."""
-    from cruxible_client.authoring.tx import _fetch_live_claims_for_subjects
+    """Read live accepted state for a multi-field model state_input matching live line run.
+
+    Executes the exact same ``QueryDefinitionSpec`` through the daemon's query engine as live
+    ``PlaybillProcedureStateTapReader``, guaranteeing ``dev.law/model-pipeline-state-symmetry``
+    (including temporal evaluation, T32 attestation/evidence expiry, authored keys, canonical
+    identities, retired-Subject exclusion, and ``Ref`` formatting).
+    """
+    from cruxible_client.contracts.compact_query import QUERY_MAX_LIMIT
+    from cruxible_client.contracts.errors import ReadRefusalError
 
     assert inp.model is not None
     model = inp.model
@@ -1274,103 +1789,353 @@ def _hydrate_model_state_input(
     field_names = inp.fields if inp.fields is not None else tuple(model_fields.keys())
     limit = inp.all if inp.all is not None else default_limit
     read_at: AcceptedCoordinate | str | None = cx._read_at(None) if cx._pinned else None
+    eff_eval_time: datetime | str | None = (
+        evaluation_time if evaluation_time is not None else cx._clock()
+    )
 
-    subject_ids: list[str] = []
-    seen_sids: set[str] = set()
-    pinned_coord: AcceptedCoordinate | str | None = read_at
+    proj_fields: list[QueryProjectionField] = [
+        QueryProjectionField(
+            name="subject_id",
+            value=QuerySubjectFieldRef(binding="s", field="subject_id"),
+        )
+    ]
+    for fname in field_names:
+        finfo = model_fields[fname]
+        proj_fields.append(
+            QueryProjectionField(
+                name=fname,
+                value=QueryClaimValueRef(binding="s", predicate=finfo.predicate),
+            )
+        )
+    proj_fields.sort(key=lambda pf: pf.name.encode("utf-8"))
 
-    if inp.subject is not None:
-        from cruxible_client.contracts.errors import ReadRefusalError
-
+    uses_subject_filter = inp.subject is not None
+    resolved_subject_id: str | None = inp.subject
+    if uses_subject_filter:
         try:
-            res = cx.query(
+            lookup_page = cx.query(
                 model_kind,
                 where=[{"field": "subject_id", "eq": inp.subject}],
                 limit=1,
-                at=pinned_coord,
+                at=read_at,
+                evaluation_time=eff_eval_time,
             )
         except ReadRefusalError as exc:
             if exc.error_code == "cruxible.query.unknown_ref":
                 return []
             raise
-        if pinned_coord is None:
-            pinned_coord = res.page.receipt.coordinate
-        for qrow in res.rows:
-            raw_sid = qrow.get("subject_id") or qrow.get("subject")
-            if not isinstance(raw_sid, str) or not raw_sid:
-                continue
-            bare = raw_sid.removeprefix("Subject:").removeprefix(f"{model_kind}/")
-            if bare not in seen_sids:
-                seen_sids.add(bare)
-                subject_ids.append(bare)
-    else:
-        cursor: str | None = None
-        while len(subject_ids) < limit:
-            page_limit = min(500, limit - len(subject_ids))
-            res = cx.query(
-                model_kind,
-                limit=page_limit,
-                cursor=cursor,
-                at=pinned_coord,
-            )
-            if pinned_coord is None:
-                pinned_coord = res.page.receipt.coordinate.git_oid
-            for qrow in res.rows:
-                raw_sid = qrow.get("subject_id") or qrow.get("subject")
-                if not isinstance(raw_sid, str) or not raw_sid:
-                    continue
-                bare = raw_sid.removeprefix("Subject:").removeprefix(f"{model_kind}/")
-                if bare not in seen_sids:
-                    seen_sids.add(bare)
-                    subject_ids.append(bare)
-            if not res.truncated or res.next_cursor is None:
-                break
-            cursor = res.next_cursor
+        if not lookup_page.rows:
+            return []
+        raw_sid = lookup_page.rows[0].get("subject_id") or lookup_page.rows[0].get("subject")
+        if isinstance(raw_sid, str) and raw_sid:
+            resolved_subject_id = raw_sid.removeprefix("Subject:").removeprefix(f"{model_kind}/")
+        if read_at is None:
+            read_at = lookup_page.page.receipt.coordinate
 
-    if not subject_ids:
-        return []
-    subject_ids.sort(key=lambda sid: sid.encode("utf-8"))
-    subject_paths = tuple(subject_path(model_kind, sid) for sid in subject_ids)
-    predicates = tuple(sorted({model_fields[fname].predicate for fname in field_names}))
-    claims_map, _ = _fetch_live_claims_for_subjects(
-        cx,
-        subject_paths,
-        at=pinned_coord,
-        predicates=predicates,
+    safe_inp = re.sub(r"[^a-zA-Z0-9.-]", "-", inp.name).strip(".-") or "input"
+    q_spec = QueryDefinitionSpec(
+        identity=ArtifactIdentity(kind="QueryDefinition", name=f"local.test.state.{safe_inp}"),
+        description=f"Local test state read for {inp.name} ({model_kind}).",
+        entry=QueryEntry(
+            binding="s",
+            subject_kinds=(model_kind,),
+            subject_id=(QueryParameterRef(parameter="subject_id") if uses_subject_filter else None),
+            live_subjects_only=True,
+        ),
+        result_binding="s",
+        result_shape="subject",
+        result_cardinality="many",
+        dedupe="subject",
+        projection=QueryProjection(fields=tuple(proj_fields)),
+        orderings=(
+            QueryOrdering(
+                key=QuerySubjectFieldRef(binding="s", field="subject_id"),
+                direction="ascending",
+                value_type="string",
+            ),
+        ),
+        parameters=(
+            (
+                QueryParameterDeclaration(
+                    name="subject_id",
+                    value_type="string",
+                    required=False,
+                    default=resolved_subject_id,
+                ),
+            )
+            if uses_subject_filter
+            else ()
+        ),
+        evaluation_policy=QueryEvaluationPolicy(
+            visible_verdicts=("supported",),
+            visible_currency=("current",),
+            conflict_behavior="surface_conflicts",
+        ),
+        default_budgets=QueryBudgets(
+            max_results=max(1, limit),
+            max_traversal_depth=0,
+        ),
+        maximum_budgets=QueryBudgets(
+            max_results=max(limit, 2000),
+            max_traversal_depth=0,
+        ),
     )
 
+    try:
+        page = cx.query(
+            spec=q_spec,
+            limit=max(1, min(limit, QUERY_MAX_LIMIT)),
+            at=read_at,
+            evaluation_time=eff_eval_time,
+        )
+    except ReadRefusalError as exc:
+        if uses_subject_filter and exc.error_code == "cruxible.query.unknown_ref":
+            return []
+        raise
+
     rows: list[dict[str, Any]] = []
-    for sid in subject_ids:
-        spath = subject_path(model_kind, sid)
-        row: dict[str, Any] = {"subject_id": sid}
-        by_pred: dict[str, list[Any]] = {}
-        for view in claims_map.get(spath, ()):
-            if (
-                view.lifecycle_state != "live"
-                or view.verdict != "supported"
-                or view.object_kind == "none"
-            ):
-                continue
-            by_pred.setdefault(view.predicate, []).append(view)
-        for fname in field_names:
-            info = model_fields[fname]
-            views = by_pred.get(info.predicate, ())
-            if not views:
-                if info.cardinality == "many":
-                    row[fname] = []
-                continue
-            distinct: dict[bytes, Any] = {}
-            for view in views:
-                val: Any = view.value
-                if view.object_kind == "subject":
-                    val = _format_query_ref_value(val)
-                distinct[canonical_bytes(val)] = val
-            if info.cardinality == "many":
-                row[fname] = [distinct[key] for key in sorted(distinct)]
-            elif len(distinct) == 1:
-                row[fname] = next(iter(distinct.values()))
-        rows.append(row)
+    while True:
+        for raw_row in page.rows:
+            cleaned: dict[str, Any] = {}
+            raw_sid = raw_row.get("subject_id")
+            if isinstance(raw_sid, str):
+                cleaned["subject_id"] = raw_sid
+            for fname in field_names:
+                info = model_fields[fname]
+                val = raw_row.get(fname)
+                if val is None:
+                    if info.cardinality == "many":
+                        cleaned[fname] = []
+                    continue
+                if info.is_ref:
+                    if isinstance(val, list):
+                        cleaned[fname] = [_format_query_ref_value(v) for v in val]
+                    else:
+                        cleaned[fname] = _format_query_ref_value(val)
+                else:
+                    cleaned[fname] = val
+            rows.append(cleaned)
+            if len(rows) >= limit:
+                return rows[:limit]
+        if not page.truncated or page.next_cursor is None:
+            break
+        next_page = page.next_page()
+        if next_page is None:
+            break
+        page = next_page
     return rows
+
+
+def _hydrate_claim_type_state_input(
+    cx: Cruxible,
+    inp: StatePipelineInput,
+    *,
+    pipeline_name: str,
+    evaluation_time: datetime | str | None = None,
+) -> Any:
+    """Read accepted Claim(s) for a ``claim_type=`` state_input matching live read_claims."""
+    from cruxible_client.contracts.claim_reads import (
+        MAX_CLAIM_READ_BATCH,
+        ClaimReadBatchRequest,
+    )
+    from cruxible_client.contracts.claims import (
+        ClaimArtifact,
+        claim_artifact_digest,
+        claim_statement_digest,
+    )
+
+    assert inp.claim_type is not None
+    if inp.subject is None:
+        return _UNRESOLVED_INPUT
+    ct_name = inp.claim_type.removeprefix("ClaimType:")
+    read_coord: AcceptedCoordinate | None = cx.coordinate if cx._pinned else None
+    eff_eval_time: datetime | str | None = (
+        evaluation_time if evaluation_time is not None else cx._clock()
+    )
+    eff_eval_dt: datetime | None = (
+        _parse_iso_datetime(eff_eval_time, label="evaluation_time=")
+        if eff_eval_time is not None
+        else None
+    )
+    resolved_sk = inp.subject_kind
+    if resolved_sk is None:
+        ct_res = cx._get(f"ClaimType:{ct_name}", "proof", None, read_coord)
+        ct_env = ct_res.proof.get("envelope") if isinstance(ct_res.proof, Mapping) else None
+        if isinstance(ct_env, Mapping):
+            ct_obj = ClaimType.model_validate(ct_env)
+            if len(ct_obj.allowed_subject_kinds) == 1:
+                resolved_sk = ct_obj.allowed_subject_kinds[0]
+    if resolved_sk is None:
+        raise PipelineError(
+            f"pipeline {pipeline_name!r}: state_input {inp.name!r} requires subject_kind= "
+            f"to hydrate ClaimType {ct_name!r}"
+        )
+    spath = subject_path(resolved_sk, inp.subject)
+    bound = 1 if inp.all is None else inp.all
+    collected: list[Any] = []
+    cursor: str | None = None
+    pinned: AcceptedCoordinate | str | None = read_coord
+    while len(collected) < bound + 1:
+        res = cx._client.read_claim_batch(
+            cx._instance_id,
+            request=ClaimReadBatchRequest(
+                at=pinned,
+                subject_paths=(spath,),
+                predicates=(ct_name,),
+                include_retired=False,
+                limit=min(MAX_CLAIM_READ_BATCH, bound + 1 - len(collected)),
+                cursor=cursor,
+                evaluation_time=eff_eval_dt,
+            ),
+        )
+        if pinned is None:
+            pinned = res.coordinate
+        collected.extend(res.claims)
+        if not res.truncated or res.cursor is None:
+            break
+        cursor = res.cursor
+
+    def _subject_val(path_str: str) -> str:
+        if path_str.startswith("claim-types/"):
+            return "semantic.claim_type/" + path_str.removeprefix("claim-types/").removesuffix(
+                ".json"
+            ).replace("/", ".")
+        return path_str.removeprefix("subjects/").removesuffix(".json")
+
+    formatted: list[dict[str, Any]] = []
+    for rec in collected[:bound]:
+        env = rec.envelope
+        facts = {item["schema_id"]: item["value"] for item in rec.facts}
+        statement_val = facts.get("cruxible.claim.statement")
+        backing_val = facts.get("cruxible.claim.backing")
+        lifecycle_val = facts.get("cruxible.claim.lifecycle")
+        identity_str = env.get("identity")
+        artifact_format = env.get("format_tag")
+        if not (
+            isinstance(identity_str, str)
+            and isinstance(statement_val, Mapping)
+            and isinstance(backing_val, Mapping)
+            and isinstance(lifecycle_val, Mapping)
+        ):
+            raise PipelineError(
+                f"pipeline {pipeline_name!r}: Claim projection lacks its canonical artifact fields"
+            )
+        claim_payload: dict[str, Any] = {
+            "artifact_format": artifact_format,
+            "identity": {
+                "kind": "Claim",
+                "name": identity_str.removeprefix("Claim:"),
+            },
+            "statement": dict(statement_val),
+            "backing": dict(backing_val),
+            "pins": lifecycle_val.get("pins"),
+            "lifecycle": lifecycle_val.get("lifecycle"),
+        }
+        if lifecycle_val.get("retirement") is not None:
+            claim_payload["retirement"] = lifecycle_val["retirement"]
+        claim = ClaimArtifact.model_validate(claim_payload)
+        verdict = facts.get("cruxible.claim.current_verdict", {})
+        obj = claim.statement.object.model_dump(mode="json")
+        val = obj.get("value") if obj.get("kind") == "literal" else obj
+        payload: dict[str, Any] = {
+            "value": val,
+            "claim_id": claim.identity.name,
+            "revision": claim_artifact_digest(claim).tagged,
+            "subject": _subject_val(claim.statement.subject.artifact_path),
+            "predicate": claim.statement.predicate,
+            "qualifier": claim.statement.qualifier,
+            "role": claim.statement.role,
+            "object_kind": obj.get("kind", "literal"),
+            "lifecycle_state": claim.lifecycle.state,
+            "captures": list(claim.backing.capture_digests),
+            "verdict": verdict.get("verdict", "supported"),
+            "currency": verdict.get("currency", "current"),
+            "identity": claim.identity.qualified,
+            "artifact_digest": claim_artifact_digest(claim).tagged,
+            "statement_digest": claim_statement_digest(claim.statement).tagged,
+            "path": env.get("path", ""),
+        }
+        if obj.get("kind") == "subject":
+            addr = getattr(claim.statement.object, "address", None)
+            if addr is not None:
+                payload["value"] = _subject_val(addr.artifact_path)
+        elif obj.get("kind") == "none":
+            payload.pop("value", None)
+        if payload["qualifier"] is None:
+            payload.pop("qualifier")
+        formatted.append(payload)
+
+    if inp.all is None:
+        if len(formatted) != 1:
+            raise PipelineError(
+                f"pipeline {pipeline_name!r}: state_input {inp.name!r} expected 1 accepted "
+                f"Claim for {resolved_sk}/{inp.subject} ({ct_name}), found {len(formatted)}"
+            )
+        return formatted[0]
+    return formatted
+
+
+def _hydrate_query_state_input(
+    cx: Cruxible,
+    inp: StatePipelineInput,
+    *,
+    default_limit: int,
+    evaluation_time: datetime | str | None = None,
+) -> list[dict[str, Any]]:
+    """Read accepted query rows for a named ``query=`` state_input matching live line run."""
+    assert inp.query is not None
+    read_at: AcceptedCoordinate | str | None = cx._read_at(None) if cx._pinned else None
+    eff_eval_time: datetime | str | None = (
+        evaluation_time if evaluation_time is not None else cx._clock()
+    )
+    limit = inp.all if inp.all is not None else default_limit
+    res = cx.query(
+        name=inp.query.removeprefix("QueryDefinition:"),
+        params=dict(inp.params) or None,
+        limit=limit,
+        at=read_at,
+        evaluation_time=eff_eval_time,
+    )
+    return [dict(row) for row in res.rows]
+
+
+def _hydrate_source_input(
+    cx: Cruxible,
+    inp: SourcePipelineInput,
+    *,
+    pipeline_name: str,
+    observed_at: datetime,
+) -> Any:
+    """Resolve an omitted workspace-backed ``SourcePipelineInput`` from the workspace."""
+    if inp.source_id is None:
+        return _UNRESOLVED_INPUT
+    read_coord: AcceptedCoordinate | None = cx.coordinate if cx._pinned else None
+    try:
+        src_res = cx._get(f"Source:{inp.source_id}", "proof", None, read_coord)
+    except Exception:
+        return _UNRESOLVED_INPUT
+    src_env = src_res.proof.get("envelope") if isinstance(src_res.proof, Mapping) else None
+    if not isinstance(src_env, Mapping):
+        return _UNRESOLVED_INPUT
+    src_reg = SourceRegistration.model_validate(src_env)
+    if isinstance(src_reg.spec, WorkspaceSourceSpec):
+        workspace = getattr(cx, "_workspace", None)
+        if workspace is None:
+            return _UNRESOLVED_INPUT
+        ws_root = Path(workspace).resolve()
+        target_path = (ws_root / src_reg.spec.path).resolve()
+        if not target_path.is_relative_to(ws_root) or not target_path.is_file():
+            raise PipelineError(
+                f"pipeline {pipeline_name!r}: source_input {inp.name!r} workspace path "
+                f"{src_reg.spec.path!r} is missing"
+            )
+        return _LocalCaptureView(
+            raw_bytes=target_path.read_bytes(),
+            relative_path=src_reg.spec.path,
+            source_identity=inp.logical_source or inp.source_id,
+            observed_at=observed_at,
+        )
+    return _UNRESOLVED_INPUT
 
 
 @dataclass(frozen=True)
@@ -1458,10 +2223,34 @@ def _offline_target_from_emit_spec(spec: EmitSpec) -> PipelineTarget:
     """Build an offline model-only ``PipelineTarget`` for ``pipe.test()`` on unbound Pipelines."""
 
     if not _is_subject_type(spec.model_or_kind):
-        raise PipelineError(
-            "Calling pipe.test() on a client-free Pipeline requires a Subject subclass target "
-            "(Emit(Model)), or bind the Pipeline to a Cruxible client via cx.pipeline(...)."
-        )
+        if isinstance(spec.model_or_kind, str) and spec.model_or_kind.strip():
+            dummy_coord = AcceptedCoordinate(
+                git_oid="0" * 40,
+                semantic_root="sha256:" + "0" * 64,
+                generation_root="sha256:" + "0" * 64,
+                compiler_digest="sha256:" + "0" * 64,
+            )
+            return PipelineTarget(
+                subject_kind=spec.model_or_kind.strip(),
+                create=spec.create,
+                key_parts=(),
+                fields=(),
+                coordinate=dummy_coord,
+                instance_id="deferred",
+                records_name=spec.records,
+                from_step=spec.from_step,
+                _source_model=spec.model_or_kind.strip(),
+                _emit_options={
+                    "fields": spec.fields,
+                    "create": spec.create,
+                    "role": spec.role,
+                    "replaces": spec.replaces,
+                    "key": spec.key,
+                    "records": spec.records,
+                    "from_step": spec.from_step,
+                },
+            )
+        raise PipelineError("Emit(...) requires a Subject subclass or SubjectKind name string.")
     model = cast("type[Subject]", spec.model_or_kind)
     kind = model.subject_kind()
     schema_fields = model.subject_fields()
@@ -1654,7 +2443,20 @@ class Pipeline:
                     self._bound_step_sources[step_name] = snap
 
         self._raw_emit_outputs: Any = None
-        self.refusals = _normalize_refusals(refusals)
+        base_refusals = list(_normalize_refusals(refusals))
+        if any(
+            isinstance(inp, FilePipelineInput) and inp.file_input_schema is not None
+            for inp in self.inputs
+        ) and not any(r.code == FILE_INPUT_VALIDATION_REFUSAL_CODE for r in base_refusals):
+            base_refusals.append(
+                PipelineRefusalSpec(
+                    code=FILE_INPUT_VALIDATION_REFUSAL_CODE,
+                    description="File input failed declared model validation.",
+                )
+            )
+            base_refusals.sort(key=lambda r: r.code)
+        self.refusals = tuple(base_refusals)
+        self._has_deferred_string_targets: bool = False
         raw_doc = (getattr(fn, "__doc__", None) or "").strip() if fn else ""
         fn_doc = raw_doc.splitlines()[0] if raw_doc else ""
         if description is not None:
@@ -1700,6 +2502,9 @@ class Pipeline:
                 )
                 raw_norm = _normalize_outputs(offline_seq)
             self.outputs = self._bind_output_steps(raw_norm)
+            self._has_deferred_string_targets = any(
+                tgt.instance_id == "deferred" for _, tgt in self.outputs
+            )
             if any(rs_name == "holds" for rs_name, _ in self.outputs):
                 raise PipelineError("The record set 'holds' is reserved for per-item review.")
             self._coordinate: Any = None
@@ -3364,77 +4169,319 @@ class Pipeline:
 
     def test(
         self,
-        fn: Callable[..., Any] | None = None,
+        cx_or_fn: Cruxible | Callable[..., Any] | None = None,
         /,
-        **inputs: Any,
-    ) -> tuple[dict[str, list[dict[str, Any]]] | None, GateOutcome]:
-        """Run reducer function(s) locally and validate outputs and refusals before staging.
+        *,
+        inputs: Mapping[str, Any] | None = None,
+        isolated: bool = False,
+        from_run: str | None = None,
+        evaluation_time: datetime | str | None = None,
+        **input_overrides: Any,
+    ) -> PipelineTestResult:
+        """Simulate reducer execution locally and return a non-settling ``PipelineTestResult``.
 
-        Next: inspect the returned rows/holds and stage via ``tx.stage(pipe, ...)``.
+        Default mode (``pipe.test(cx, ...)`` or bound ``pipe.test(...)``) resolves omitted
+        declared file and state inputs from the daemon/workspace and honors overrides in
+        ``inputs={...}`` or keyword arguments. Pass ``isolated=True`` to run purely locally
+        with ZERO SDK/HTTP/workspace calls, or ``from_run=<RUN-ID>`` to test against a
+        historical run's recorded inputs. Never proposes, settles, or mutates accepted state
+        (``result.settled`` is always ``False`` and ``result.status`` is never ``"settled"``).
+
+        Next: inspect ``result.status``, ``result.writes``, ``result.holds``, ``result.refusal``,
+        and ``result.step_outputs``, then stage with ``tx.stage(pipe, ...)``.
         """
+        from cruxible_client.authoring.sdk import Cruxible as _CruxibleCls
+
+        fn_override: Callable[..., Any] | None = None
+        passed_cx: Cruxible | None = None
+        if cx_or_fn is not None:
+            if isinstance(cx_or_fn, _CruxibleCls):
+                passed_cx = cx_or_fn
+            elif callable(cx_or_fn):
+                fn_override = cx_or_fn
+            else:
+                raise PipelineError(
+                    f"pipeline {self.name!r}: first positional argument to pipe.test() must be "
+                    f"a Cruxible client or reducer callable, got {type(cx_or_fn).__name__}"
+                )
+
+        if from_run is not None:
+            if isolated:
+                raise PipelineError(
+                    f"pipeline {self.name!r}: isolated=True cannot be combined with from_run=."
+                )
+            eff_cx_hist = passed_cx if passed_cx is not None else self._cx
+            if eff_cx_hist is None:
+                raise PipelineError(
+                    f"pipeline {self.name!r}: pipe.test(cx, from_run=...) requires a Cruxible "
+                    "client connection."
+                )
+            if inputs or input_overrides:
+                raise PipelineError(
+                    f"pipeline {self.name!r}: do not combine input overrides with from_run=."
+                )
+            return self._test_from_run(
+                eff_cx_hist,
+                from_run=from_run,
+                fn_override=fn_override,
+            )
+
+        # In isolated=True mode, strictly suppress EVERY SDK / HTTP / workspace call.
+        eff_cx: Cruxible | None = (
+            None if isolated else (passed_cx if passed_cx is not None else self._cx)
+        )
+
+        # Resolve deferred string-kind targets on a client-free Pipeline when cx is available.
+        if (
+            not isolated
+            and self._cx is None
+            and eff_cx is not None
+            and self._has_deferred_string_targets
+        ):
+            bound_self = self._resolve_for_staging(
+                eff_cx, pending_definitions=(), strict_drift=False
+            )
+            return bound_self.test(
+                fn_override,
+                inputs=inputs,
+                isolated=False,
+                evaluation_time=evaluation_time,
+                **input_overrides,
+            )
+        if self._has_deferred_string_targets:
+            raise PipelineError(
+                f"pipeline {self.name!r}: isolated/offline pipe.test() requires Subject subclass "
+                "targets (Emit(Model)) rather than string kind names, or pass a Cruxible client "
+                "via pipe.test(cx, ...)."
+            )
+
+        merged_inputs: dict[str, Any] = {}
+        if inputs is not None:
+            if not isinstance(inputs, Mapping):
+                raise PipelineError(
+                    f"pipeline {self.name!r}: inputs= must be a mapping, "
+                    f"got {type(inputs).__name__}"
+                )
+            for k, v in inputs.items():
+                merged_inputs[str(k)] = v
+        for k, v in input_overrides.items():
+            if k in merged_inputs:
+                raise PipelineError(
+                    f"pipeline {self.name!r}: input {k!r} passed in both inputs= and keyword args"
+                )
+            merged_inputs[k] = v
+
         declared_inputs = {inp.name for inp in self.inputs}
-        unknown_inputs = sorted(set(inputs) - declared_inputs)
+        unknown_inputs = sorted(set(merged_inputs) - declared_inputs)
         if unknown_inputs:
             known = ", ".join(sorted(declared_inputs))
             raise PipelineError(
                 f"pipeline {self.name!r}: unknown test input(s) {', '.join(unknown_inputs)}; "
                 f"declared inputs: {known}"
             )
+
         default_read_rows = (
             self._hard_caps.read_rows
             if self._hard_caps is not None and self._hard_caps.read_rows is not None
             else 10_000
         )
+        observed_at = (
+            _parse_iso_datetime(evaluation_time, label="evaluation_time=")
+            if evaluation_time is not None
+            else (eff_cx._clock() if eff_cx is not None else datetime.now(UTC))
+        )
+
+        # Hydrate omitted declared inputs (ONLY when not isolated and eff_cx is available)
+        # and adapt all provided fixtures into reducer-facing shapes.
         for inp in self.inputs:
             if isinstance(inp, FilePipelineInput):
-                if inp.optional:
-                    inputs.setdefault(inp.name, None)
-                elif inp.glob is not None and inp.name in inputs:
-                    sample = inputs[inp.name]
-                    if not isinstance(sample, list) or len(sample) > inp.max_files:
-                        raise PipelineError(
-                            f"files_input {inp.name!r} expects at most {inp.max_files} files"
+                if inp.name not in merged_inputs:
+                    if not isolated and eff_cx is not None:
+                        hydrated = _hydrate_file_input_from_workspace(
+                            eff_cx,
+                            inp,
+                            pipeline_name=self.name,
+                            observed_at=observed_at,
                         )
-            elif isinstance(inp, StatePipelineInput) and inp.model is not None:
-                field_names = (
-                    inp.fields if inp.fields is not None else tuple(inp.model.subject_fields())
-                )
-                if inp.name not in inputs:
-                    if inp.subject_param is None and self._cx is not None:
-                        inputs[inp.name] = _hydrate_model_state_input(
-                            self._cx,
+                        if hydrated is not _UNRESOLVED_INPUT:
+                            merged_inputs[inp.name] = hydrated
+                    elif inp.optional:
+                        merged_inputs[inp.name] = None
+                else:
+                    raw_val = merged_inputs[inp.name]
+                    if inp.glob is not None:
+                        if not isinstance(raw_val, list) or len(raw_val) > inp.max_files:
+                            raise PipelineError(
+                                f"files_input {inp.name!r} expects a list of at most "
+                                f"{inp.max_files} files"
+                            )
+                        adapted_list: list[_LocalCaptureView] = []
+                        for idx, elem in enumerate(raw_val):
+                            elem_resolved = _resolve_capture_ref_fixture(
+                                elem,
+                                eff_cx=eff_cx,
+                                isolated=isolated,
+                                label=f"pipeline {self.name!r} files_input {inp.name!r}[{idx}]",
+                            )
+                            adapted_elem = _adapt_single_file_fixture(
+                                elem_resolved,
+                                default_path=f"{inp.name}/{idx}",
+                                source_identity=inp.logical_source,
+                                observed_at=observed_at,
+                                label=f"pipeline {self.name!r} files_input {inp.name!r}[{idx}]",
+                            )
+                            if adapted_elem is None:
+                                raise PipelineError(
+                                    f"pipeline {self.name!r}: files_input {inp.name!r}[{idx}] "
+                                    "cannot be None"
+                                )
+                            adapted_list.append(adapted_elem)
+                        merged_inputs[inp.name] = adapted_list
+                    else:
+                        if raw_val is None and not inp.optional:
+                            raise PipelineError(
+                                f"pipeline {self.name!r}: file_input {inp.name!r} is required and "
+                                "cannot be None"
+                            )
+                        raw_resolved = _resolve_capture_ref_fixture(
+                            raw_val,
+                            eff_cx=eff_cx,
+                            isolated=isolated,
+                            label=f"pipeline {self.name!r} file_input {inp.name!r}",
+                        )
+                        merged_inputs[inp.name] = _adapt_single_file_fixture(
+                            raw_resolved,
+                            default_path=inp.path or f"{inp.name}.json",
+                            source_identity=inp.logical_source,
+                            observed_at=observed_at,
+                            label=f"pipeline {self.name!r} file_input {inp.name!r}",
+                        )
+            elif isinstance(inp, SourcePipelineInput):
+                if inp.name not in merged_inputs:
+                    if not isolated and eff_cx is not None:
+                        hydrated_src = _hydrate_source_input(
+                            eff_cx,
+                            inp,
+                            pipeline_name=self.name,
+                            observed_at=observed_at,
+                        )
+                        if hydrated_src is not _UNRESOLVED_INPUT:
+                            merged_inputs[inp.name] = hydrated_src
+                else:
+                    src_resolved = _resolve_capture_ref_fixture(
+                        merged_inputs[inp.name],
+                        eff_cx=eff_cx,
+                        isolated=isolated,
+                        label=f"pipeline {self.name!r} source_input {inp.name!r}",
+                    )
+                    merged_inputs[inp.name] = _adapt_single_file_fixture(
+                        src_resolved,
+                        default_path=inp.logical_source or inp.source_id or inp.name,
+                        source_identity=inp.logical_source or inp.source_id or inp.name,
+                        observed_at=observed_at,
+                        label=f"pipeline {self.name!r} source_input {inp.name!r}",
+                    )
+            else:
+                assert isinstance(inp, StatePipelineInput)
+                if inp.model is not None:
+                    field_names = (
+                        inp.fields if inp.fields is not None else tuple(inp.model.subject_fields())
+                    )
+                    if inp.name not in merged_inputs:
+                        if not isolated and eff_cx is not None and inp.subject_param is None:
+                            merged_inputs[inp.name] = _hydrate_model_state_input(
+                                eff_cx,
+                                inp,
+                                default_limit=default_read_rows,
+                                evaluation_time=evaluation_time,
+                            )
+                    else:
+                        raw_rows = merged_inputs[inp.name]
+                        if isinstance(raw_rows, list):
+                            normalized_state_rows: list[dict[str, Any]] = []
+                            for item_row in raw_rows:
+                                if isinstance(item_row, inp.model):
+                                    normalized_state_rows.append(
+                                        _subject_instance_to_query_row(
+                                            item_row,
+                                            model=inp.model,
+                                            field_names=field_names,
+                                        )
+                                    )
+                                elif isinstance(item_row, Mapping):
+                                    normalized_state_rows.append(dict(item_row))
+                                else:
+                                    raise PipelineError(
+                                        f"state_input {inp.name!r} expects a list of dicts or "
+                                        f"{inp.model.__name__} instances, got "
+                                        f"{type(item_row).__name__}"
+                                    )
+                            merged_inputs[inp.name] = normalized_state_rows
+                elif inp.claim_type is not None:
+                    if inp.name not in merged_inputs and not isolated and eff_cx is not None:
+                        hydrated_ct = _hydrate_claim_type_state_input(
+                            eff_cx,
+                            inp,
+                            pipeline_name=self.name,
+                            evaluation_time=evaluation_time,
+                        )
+                        if hydrated_ct is not _UNRESOLVED_INPUT:
+                            merged_inputs[inp.name] = hydrated_ct
+                elif inp.query is not None:
+                    if inp.name not in merged_inputs and not isolated and eff_cx is not None:
+                        merged_inputs[inp.name] = _hydrate_query_state_input(
+                            eff_cx,
                             inp,
                             default_limit=default_read_rows,
+                            evaluation_time=evaluation_time,
                         )
-                else:
-                    raw_rows = inputs[inp.name]
-                    if isinstance(raw_rows, list):
-                        normalized_state_rows: list[dict[str, Any]] = []
-                        for item_row in raw_rows:
-                            if isinstance(item_row, inp.model):
-                                normalized_state_rows.append(
-                                    _subject_instance_to_query_row(
-                                        item_row,
-                                        model=inp.model,
-                                        field_names=field_names,
-                                    )
-                                )
-                            elif isinstance(item_row, Mapping):
-                                normalized_state_rows.append(dict(item_row))
-                            else:
-                                raise PipelineError(
-                                    f"state_input {inp.name!r} expects a list of dicts or "
-                                    f"{inp.model.__name__} instances, got {type(item_row).__name__}"
-                                )
-                        inputs[inp.name] = normalized_state_rows
+
+        # Enforce declared Read.file(..., model=...) validation BEFORE executing reducers
+        # so local pipe.test(...) matches live cas_python shim enforcement identically.
+        for inp in self.inputs:
+            if not (isinstance(inp, FilePipelineInput) and inp.file_input_schema is not None):
+                continue
+            if inp.name not in merged_inputs or merged_inputs[inp.name] is None:
+                continue
+            val = merged_inputs[inp.name]
+            views_to_check = val if isinstance(val, list) else [val]
+            for view in views_to_check:
+                if view is None:
+                    continue
+                ok, err_msg = validate_file_input_payload(
+                    view.raw_bytes,
+                    inp.file_input_schema,
+                    input_name=inp.name,
+                    path_label=view.path,
+                )
+                if not ok:
+                    assert err_msg is not None
+                    return PipelineTestResult(
+                        status="refused",
+                        rows=None,
+                        writes={},
+                        holds=(),
+                        refusal=PipelineTestRefusal(
+                            code=FILE_INPUT_VALIDATION_REFUSAL_CODE,
+                            message=err_msg,
+                            repair=(
+                                "Fix the input file to match the declared "
+                                "Read.file(..., model=...) schema."
+                            ),
+                        ),
+                        step_outputs={},
+                        settled=False,
+                        isolated=isolated,
+                    )
 
         raw_doc: dict[str, Any] = {}
         holds: list[Any] = []
+        step_outputs: dict[str, Any] = {}
         pre_test_snapshot: CallableSourceSnapshot | None = None
         pre_step_snapshots: dict[str, CallableSourceSnapshot] = {}
 
         if self._steps is not None:
-            if fn is not None:
+            if fn_override is not None:
                 raise PipelineError(
                     f"pipeline {self.name!r}: do not pass a positional reducer fn to "
                     "pipe.test() on a steps= pipeline."
@@ -3451,7 +4498,6 @@ class Pipeline:
                 )
                 if snap is not None:
                     pre_step_snapshots[step_name] = snap
-            step_outputs: dict[str, Any] = {}
             for step_name in self._step_order:
                 sfn = self._steps[step_name].fn
                 s_sig = inspect.signature(sfn)
@@ -3463,8 +4509,8 @@ class Pipeline:
                 for p_name, up_name in self._step_wirings[step_name]:
                     if up_name in step_outputs:
                         s_kwargs[p_name] = step_outputs[up_name]
-                    elif up_name in inputs:
-                        s_kwargs[p_name] = inputs[up_name]
+                    elif up_name in merged_inputs:
+                        s_kwargs[p_name] = merged_inputs[up_name]
                     else:
                         param_obj = s_sig.parameters.get(p_name)
                         if param_obj is None or param_obj.default is inspect.Parameter.empty:
@@ -3493,14 +4539,20 @@ class Pipeline:
                             f"pipeline {self.name!r}: step {step_name!r} declined with "
                             f"undeclared code {code!r}; declared refusals: {known_codes}"
                         ) from exc
-                    return None, GateOutcome(
-                        status="review_required",
-                        cause="declared_domain_refusal",
-                        code=code,
-                        message=message,
-                        affected_identities=affected,
-                        repair=repair,
-                        retryable=False,
+                    return PipelineTestResult(
+                        status="refused",
+                        rows=None,
+                        writes={},
+                        holds=(),
+                        refusal=PipelineTestRefusal(
+                            code=code,
+                            message=message,
+                            affected_identities=affected,
+                            repair=repair,
+                        ),
+                        step_outputs=dict(step_outputs),
+                        settled=False,
+                        isolated=isolated,
                     )
                 step_outputs[step_name] = step_returned
                 if step_name not in outputs_by_step:
@@ -3550,7 +4602,7 @@ class Pipeline:
                     )
                 raw_doc.update(step_doc)
         else:
-            reducer = self._fn if fn is None else fn
+            reducer = self._fn if fn_override is None else fn_override
             if reducer is None:
                 raise PipelineError(
                     f"pipeline {self.name!r}: pass a reducer function to pipe.test(fn, **inputs) "
@@ -3566,7 +4618,7 @@ class Pipeline:
                 if p.kind
                 in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
                 and p.default is inspect.Parameter.empty
-                and p_name not in inputs
+                and p_name not in merged_inputs
             ]
             if missing_required:
                 raise PipelineError(
@@ -3574,9 +4626,9 @@ class Pipeline:
                     + ", ".join(missing_required)
                 )
             call_args = (
-                dict(inputs)
+                dict(merged_inputs)
                 if has_var_kw
-                else {k: v for k, v in inputs.items() if k in sig.parameters}
+                else {k: v for k, v in merged_inputs.items() if k in sig.parameters}
             )
             pre_test_snapshot = verify_callable_source_for_test(
                 reducer,
@@ -3596,14 +4648,20 @@ class Pipeline:
                         f"pipeline {self.name!r}: reducer declined with undeclared code {code!r}; "
                         f"declared refusals: {known_codes}"
                     ) from exc
-                return None, GateOutcome(
-                    status="review_required",
-                    cause="declared_domain_refusal",
-                    code=code,
-                    message=message,
-                    affected_identities=affected,
-                    repair=repair,
-                    retryable=False,
+                return PipelineTestResult(
+                    status="refused",
+                    rows=None,
+                    writes={},
+                    holds=(),
+                    refusal=PipelineTestRefusal(
+                        code=code,
+                        message=message,
+                        affected_identities=affected,
+                        repair=repair,
+                    ),
+                    step_outputs={},
+                    settled=False,
+                    isolated=isolated,
                 )
 
             expected_sets = dict(self.outputs)
@@ -3773,12 +4831,52 @@ class Pipeline:
             self._last_tested_source = pre_test_snapshot
         else:
             self._last_tested_source = None
-        if holds:
-            normalized["holds"] = [hold.model_dump() for hold in holds]
-            return normalized, GateOutcome(status="review_required", cause="attention_required")
+        writes_only = {k: list(v) for k, v in normalized.items()}
+        holds_dicts = tuple(hold.model_dump() for hold in holds)
+        if holds_dicts:
+            normalized["holds"] = list(holds_dicts)
+            return PipelineTestResult(
+                status="held",
+                rows=normalized,
+                writes=writes_only,
+                holds=holds_dicts,
+                refusal=None,
+                step_outputs=dict(step_outputs),
+                settled=False,
+                isolated=isolated,
+            )
         if total_rows == 0:
-            return normalized, GateOutcome(status="no_changes", cause="no_changes")
-        return normalized, GateOutcome(status="settled", cause="settled")
+            return PipelineTestResult(
+                status="no_changes",
+                rows=normalized,
+                writes=writes_only,
+                holds=(),
+                refusal=None,
+                step_outputs=dict(step_outputs),
+                settled=False,
+                isolated=isolated,
+            )
+        return PipelineTestResult(
+            status="would_write",
+            rows=normalized,
+            writes=writes_only,
+            holds=(),
+            refusal=None,
+            step_outputs=dict(step_outputs),
+            settled=False,
+            isolated=isolated,
+        )
+
+    def _test_from_run(
+        self,
+        cx: Cruxible,
+        *,
+        from_run: str,
+        fn_override: Callable[..., Any] | None = None,
+    ) -> PipelineTestResult:
+        """Evaluate this candidate pipeline locally against recorded inputs of ``from_run``."""
+        del cx, from_run, fn_override
+        raise NotImplementedError("from_run historical testing is wired in Commit 4.")
 
     def plan(
         self,
@@ -5790,6 +6888,9 @@ __all__ = [
     "PipelineRefusalSpec",
     "PipelineStalePreviewError",
     "PipelineTarget",
+    "PipelineTestRefusal",
+    "PipelineTestResult",
+    "PipelineTestStatus",
     "SourcePipelineInput",
     "StatePipelineInput",
     "build_pipeline_target",

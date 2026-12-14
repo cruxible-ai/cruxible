@@ -183,7 +183,8 @@ def test_steps_dag_validation_from_step_defaults_and_ambiguous_multi_leaf_refusa
     assert diamond.outputs[0][1].from_step == "join"
     rows, outcome = diamond.test(feed=[{"id": "t1"}])
     assert rows == {"summary": [{"id": "sum-1", "verdict": "escalate"}]}
-    assert outcome.status == "settled"
+    assert outcome.status == "would_write"
+    assert outcome.settled is False
 
     # Multiple terminal steps without explicit from_step= are refused loudly.
     with pytest.raises(PipelineError, match=r"multiple terminal steps.*explicit from_step="):
@@ -333,7 +334,8 @@ def test_multi_step_linear_and_branching_end_to_end_plan_test_stage_and_live_run
         assert local_rows["holds"] == [
             {"target": "w3c2a.ticket/t3", "reason": "manual review requested"}
         ]
-        assert local_outcome.status == "review_required"
+        assert local_outcome.status == "held"
+        assert local_outcome.settled is False
 
         # 2. Plan inspects all 3 step capabilities & capture contracts without mutating state.
         plan = pipe.plan(cx, mandate="settle", expires="P30D")

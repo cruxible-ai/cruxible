@@ -11,7 +11,7 @@ import hashlib
 import re
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Annotated, Literal, TypeAlias
+from typing import Annotated, Any, Literal, TypeAlias
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -335,6 +335,9 @@ class PipelineCasStepBindingMeta(_StrictProviderModel):
     is_intermediate: bool = False
     refusals: dict[str, str] = Field(default_factory=dict)
     description: str = ""
+    file_input_schemas: dict[str, dict[str, Any]] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
 
 
 class PipelineCasBindingMeta(_StrictProviderModel):
@@ -356,6 +359,9 @@ class PipelineCasBindingMeta(_StrictProviderModel):
     steps: tuple[tuple[str, str], ...] = Field(default=(), exclude_if=lambda value: not value)
     step_bindings: tuple[PipelineCasStepBindingMeta, ...] = Field(
         default=(), exclude_if=lambda value: not value
+    )
+    file_input_schemas: dict[str, dict[str, Any]] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
     )
 
 

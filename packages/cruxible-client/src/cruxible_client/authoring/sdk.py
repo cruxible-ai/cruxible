@@ -297,6 +297,7 @@ class ClaimView:
     lifecycle_state: str
     verdict: str
     captures: tuple[CaptureRef, ...]
+    currency: str = "current"
 
     @property
     def claim(self) -> str:
@@ -1976,6 +1977,11 @@ class Cruxible:
             value=object_value,
             lifecycle_state=state,
             verdict=(str(verdict.get("verdict", "")) if isinstance(verdict, Mapping) else ""),
+            currency=(
+                str(verdict.get("currency", "current"))
+                if isinstance(verdict, Mapping)
+                else "current"
+            ),
             captures=tuple(
                 CaptureRef(
                     capture_digest=account.capture_digest,
@@ -2499,28 +2505,35 @@ class Cruxible:
     def file_input(
         name: str = "source",
         *,
-        capture_contract: str,
-        logical_source: str,
+        capture_contract: str | None = None,
+        logical_source: str | None = None,
         path_param: str = "path",
         path: str | None = None,
         workspace: str | None = None,
         description: str | None = None,
         optional: bool = False,
+        model: Any = None,
     ) -> FilePipelineInput:
         """Declare one workspace file input acquired via ``workspace.file@1`` for a pipeline.
 
+        Derives default ``capture_contract`` and ``logical_source`` from ``name`` when omitted,
+        and enforces ``model=`` identically in local ``pipe.test(...)`` and live execution.
+
         Next: pass the returned input to ``cx.pipeline(..., inputs=...)``.
         """
-
+        eff_cc = capture_contract or f"{name}.raw"
+        eff_logical = logical_source or eff_cc
         return FilePipelineInput(
             name=name,
-            capture_contract=capture_contract,
-            logical_source=logical_source,
+            capture_contract=eff_cc,
+            logical_source=eff_logical,
             path_param=path_param,
             path=path,
             optional=optional,
+            model=model,
             workspace=workspace,
             description=description,
+            _cc_inferred=capture_contract is None,
         )
 
     @staticmethod
@@ -2532,10 +2545,12 @@ class Cruxible:
         logical_source: str | None = None,
         max_files: int = 100,
         workspace: str | None = None,
+        model: Any = None,
     ) -> FilePipelineInput:
         """Read a bounded workspace glob into a path-ordered list of CaptureViews.
 
         A reducer reads a member's path with ``view.coordinate["relative_path"]``.
+        Pass ``model=`` to validate every matched file identically locally and live.
 
         Next: pass the returned input to ``cx.pipeline(..., inputs=...)``.
         """
@@ -2544,6 +2559,7 @@ class Cruxible:
             glob=glob,
             max_files=max_files,
             workspace=workspace,
+            model=model,
             capture_contract=capture_contract or name,
             logical_source=logical_source or name,
         )

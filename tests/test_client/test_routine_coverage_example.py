@@ -20,7 +20,7 @@ from typing import Annotated, Any, ClassVar, Literal
 import pytest
 from fastapi.testclient import TestClient
 
-from cruxible_client import Cruxible, Field, GateOutcome, Subject
+from cruxible_client import Cruxible, Field, GateOutcome, PipelineTestResult, Subject
 from cruxible_client.contracts.captures import parse_capture_envelope
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
 from cruxible_client.transport.http import CruxibleClient
@@ -137,12 +137,21 @@ def _batch_payload(
 
 
 def _assert_uncertain_hold(
-    outcome: GateOutcome | None,
+    outcome: GateOutcome | PipelineTestResult | None,
     *,
     expected_substring: str,
     expected_affected: tuple[str, ...] = (),
 ) -> None:
     assert outcome is not None
+    if isinstance(outcome, PipelineTestResult):
+        assert outcome.status == "refused"
+        assert outcome.settled is False
+        assert outcome.refusal is not None
+        assert outcome.refusal.code == "coverage_uncertain"
+        assert expected_substring in outcome.refusal.message
+        assert outcome.refusal.repair is not None and outcome.refusal.repair.strip()
+        assert outcome.refusal.affected_identities == expected_affected
+        return
     assert outcome.status == "review_required"
     assert outcome.cause == "declared_domain_refusal"
     assert outcome.code == "coverage_uncertain"
@@ -283,17 +292,17 @@ def test_routine_coverage_example_offline_pipe_test_matrix(
         policy_active = {"subject": "catalog.sync_policy/default", "value": False}
         routine_arrival = [{"path": "incoming/batch.json", "body": _batch_payload()}]
 
-        # 1. Normal routine arrival settles cleanly.
+        # 1. Normal routine arrival simulates writes cleanly without settling.
         rows1, out1 = pipe.test(incoming=routine_arrival, policy=policy_active)
-        assert out1 == GateOutcome(status="settled", cause="settled")
+        assert out1.status == "would_write" and out1.settled is False
         assert rows1 == {"part": [{"id": "part-101", "state": "available"}]}
 
         # 2. Replayed identical arrival is deterministic and covered.
         rows_replay, out_replay = pipe.test(incoming=routine_arrival, policy=policy_active)
-        assert out_replay == GateOutcome(status="settled", cause="settled")
+        assert out_replay.status == "would_write" and out_replay.settled is False
         assert rows_replay == rows1
 
-        # 3. Routine replacement update settles cleanly.
+        # 3. Routine replacement update simulates writes cleanly.
         rows_upd, out_upd = pipe.test(
             incoming=[
                 {
@@ -309,7 +318,7 @@ def test_routine_coverage_example_offline_pipe_test_matrix(
             ],
             policy=policy_active,
         )
-        assert out_upd == GateOutcome(status="settled", cause="settled")
+        assert out_upd.status == "would_write" and out_upd.settled is False
         assert rows_upd == {
             "part": [
                 {"id": "part-101", "state": "backordered"},
@@ -489,15 +498,13 @@ def test_routine_coverage_example_offline_pipe_test_matrix(
             policy={"subject": "catalog.sync_policy/default", "value": True},
         )
         assert doc is None
-        assert out == GateOutcome(
-            status="review_required",
-            cause="declared_domain_refusal",
-            code="automation_paused",
-            message="Catalog automation is paused by governed policy.",
-            affected_identities=("catalog.sync_policy/default",),
-            repair="Clear catalog.sync_policy/default#paused before re-running.",
-            retryable=False,
-        )
+        assert out.status == "refused"
+        assert out.settled is False
+        assert out.refusal is not None
+        assert out.refusal.code == "automation_paused"
+        assert out.refusal.message == "Catalog automation is paused by governed policy."
+        assert out.refusal.affected_identities == ("catalog.sync_policy/default",)
+        assert out.refusal.repair == "Clear catalog.sync_policy/default#paused before re-running."
 
         doc, out = pipe.test(incoming=routine_arrival, policy={})
         assert doc is None

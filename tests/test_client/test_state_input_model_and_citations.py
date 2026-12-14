@@ -14,7 +14,6 @@ from fastapi.testclient import TestClient
 from cruxible_client import (
     Cruxible,
     Field,
-    GateOutcome,
     Ref,
     RunSourceCapture,
     Subject,
@@ -288,7 +287,7 @@ def test_law_model_pipeline_state_symmetry(
 
     # Run pipe.test() auto-hydrating from live accepted state.
     doc, outcome = pipe.test()
-    assert outcome == GateOutcome(status="settled", cause="settled")
+    assert outcome.status == "would_write" and outcome.settled is False
     assert doc is not None
 
     # Run exact Procedure runtime state-tap reader for all 5 synthesized queries and assert
@@ -408,7 +407,7 @@ def test_law_model_pipeline_state_symmetry(
 
     # pipe.test() and Procedure runtime state-tap agree after retirement (multi-Subject & filtered).
     doc_after_retire, outcome_after_retire = pipe.test()
-    assert outcome_after_retire == GateOutcome(status="settled", cause="settled")
+    assert outcome_after_retire.status == "would_write" and outcome_after_retire.settled is False
     assert doc_after_retire is not None
 
     runtime_all_after = _read_query_rows_as_procedure_runtime(
@@ -558,7 +557,7 @@ def test_filtered_state_input_resolves_retired_id_to_surviving_key_holder(
         tx.stage(pipe)
 
     doc, outcome = pipe.test()
-    assert outcome == GateOutcome(status="settled", cause="settled")
+    assert outcome.status == "would_write" and outcome.settled is False
     assert doc is not None
     runtime_rows = _read_query_rows_as_procedure_runtime(
         instance_id,
@@ -1809,7 +1808,7 @@ def test_live_line_run_state_input_model_accumulate_and_run_source_captures(
     )
 
     test_doc, test_outcome = pipe.test(feed=_FakeFeed())
-    assert test_outcome == GateOutcome(status="settled", cause="settled")
+    assert test_outcome.status == "would_write" and test_outcome.settled is False
     assert test_doc is not None
     test_echo = test_doc["summary"][0]["digest_json"]
 
@@ -1890,7 +1889,7 @@ def test_live_line_run_state_input_model_accumulate_and_run_source_captures(
         text = feed_path.read_text(encoding="utf-8")
 
     test_doc_after, test_outcome_after = pipe.test(feed=_FakeFeedAfter())
-    assert test_outcome_after == GateOutcome(status="settled", cause="settled")
+    assert test_outcome_after.status == "would_write" and test_outcome_after.settled is False
     assert test_doc_after is not None
     test_echo_after = test_doc_after["summary"][0]["digest_json"]
 

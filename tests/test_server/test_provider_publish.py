@@ -2432,7 +2432,7 @@ def test_pipeline_deduplicated_holds_settle_cleanly_while_new_and_unrouted_holds
         holds=[],
         state="t1",
     )
-    assert (test_gate.status, test_gate.cause) == ("review_required", "attention_required")
+    assert test_gate.status == "held" and test_gate.settled is False
 
     pub = _build_routine_pipe().publish_provider(reducer, runtime_wheel=runtime)
     installation = pub.install

@@ -1,0 +1,423 @@
+"""Pure-stdlib file-input model schema compilation and validation for pipelines.
+
+Enforces ``Read.file(..., model=...)`` identically both locally in ``pipe.test(...)``
+and inside live daemon-pinned ``cas_python`` provider execution with zero third-party
+runtime dependencies inside the child process.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+from copy import deepcopy
+from datetime import date, datetime
+from typing import Any
+
+from pydantic import TypeAdapter
+
+FILE_INPUT_VALIDATION_REFUSAL_CODE = "file_input_validation_failed"
+
+
+def _inline_json_schema_refs(
+    node: Any,
+    defs: Mapping[str, Any],
+    *,
+    seen: frozenset[str],
+    label: str,
+) -> Any:
+    if isinstance(node, list):
+        return [_inline_json_schema_refs(item, defs, seen=seen, label=label) for item in node]
+    if not isinstance(node, Mapping):
+        return node
+    ref = node.get("$ref")
+    if isinstance(ref, str):
+        prefix = "#/$defs/"
+        if not ref.startswith(prefix):
+            raise ValueError(
+                f"{label}: unsupported JSON schema $ref {ref!r}; use a self-contained model or "
+                "schema."
+            )
+        def_name = ref[len(prefix) :]
+        if def_name in seen:
+            raise ValueError(
+                f"{label}: recursive file-input model reference {def_name!r} is not supported."
+            )
+        target = defs.get(def_name)
+        if target is None:
+            raise ValueError(f"{label}: unresolved JSON schema $ref {ref!r}.")
+        merged = {k: v for k, v in node.items() if k != "$ref"}
+        inlined = _inline_json_schema_refs(
+            deepcopy(target), defs, seen=seen | {def_name}, label=label
+        )
+        if isinstance(inlined, dict) and merged:
+            extra = {
+                k: _inline_json_schema_refs(v, defs, seen=seen, label=label)
+                for k, v in merged.items()
+            }
+            inlined.update(extra)
+        return inlined
+    out: dict[str, Any] = {}
+    for key, val in node.items():
+        if key == "$defs":
+            continue
+        out[str(key)] = _inline_json_schema_refs(val, defs, seen=seen, label=label)
+    return out
+
+
+def compile_file_input_model_schema(model: Any, *, label: str = "file_input") -> dict[str, Any]:
+    """Compile a Pydantic model, TypedDict, dataclass, type hint, or JSON schema dict."""
+    if isinstance(model, Mapping):
+        raw_schema: dict[str, Any] = dict(model)
+    else:
+        try:
+            adapter: TypeAdapter[Any] = TypeAdapter(model)
+            raw_schema = adapter.json_schema()
+        except Exception as exc:
+            raise ValueError(
+                f"{label}: model={model!r} could not be compiled to a JSON schema: {exc}"
+            ) from exc
+    raw_defs = raw_schema.get("$defs")
+    defs: Mapping[str, Any] = raw_defs if isinstance(raw_defs, Mapping) else {}
+    inlined = _inline_json_schema_refs(raw_schema, defs, seen=frozenset(), label=label)
+    if not isinstance(inlined, dict):
+        raise ValueError(f"{label}: compiled file-input schema must be a JSON object")
+    # Ensure canonical JSON-serializable dict.
+    return dict(json.loads(json.dumps(inlined, allow_nan=False)))
+
+
+def _check_type_tag(value: Any, expected: str) -> bool:
+    if expected == "null":
+        return value is None
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "object":
+        return isinstance(value, dict)
+    return True
+
+
+def validate_json_against_schema(
+    value: Any,
+    schema: Mapping[str, Any],
+    *,
+    path: str = "$",
+) -> list[str]:
+    """Pure-stdlib JSON Schema subset validator shared by local tests and live shims."""
+    errors: list[str] = []
+
+    if "anyOf" in schema and isinstance(schema["anyOf"], list):
+        branch_errors: list[list[str]] = []
+        for sub in schema["anyOf"]:
+            if isinstance(sub, Mapping):
+                sub_err = validate_json_against_schema(value, sub, path=path)
+                if not sub_err:
+                    return []
+                branch_errors.append(sub_err)
+        if branch_errors:
+            return [
+                f"{path}: value did not match any allowed schema variant ({branch_errors[0][0]})"
+            ]
+
+    if "oneOf" in schema and isinstance(schema["oneOf"], list):
+        matched = 0
+        first_err: str | None = None
+        for sub in schema["oneOf"]:
+            if isinstance(sub, Mapping):
+                sub_err = validate_json_against_schema(value, sub, path=path)
+                if not sub_err:
+                    matched += 1
+                elif first_err is None:
+                    first_err = sub_err[0]
+        if matched != 1:
+            return [
+                f"{path}: value must match exactly one schema variant ({first_err or 'ambiguous'})"
+            ]
+        return []
+
+    if "const" in schema and value != schema["const"]:
+        return [f"{path}: expected constant {schema['const']!r}, got {value!r}"]
+
+    if "enum" in schema and isinstance(schema["enum"], list):
+        if value not in schema["enum"]:
+            return [f"{path}: value {value!r} not in allowed enum {schema['enum']!r}"]
+
+    expected_type = schema.get("type")
+    if isinstance(expected_type, str):
+        if not _check_type_tag(value, expected_type):
+            return [f"{path}: expected {expected_type}, got {type(value).__name__}"]
+    elif isinstance(expected_type, list):
+        if not any(_check_type_tag(value, str(t)) for t in expected_type):
+            return [f"{path}: expected one of {expected_type!r}, got {type(value).__name__}"]
+
+    if isinstance(value, str):
+        min_len = schema.get("minLength")
+        if isinstance(min_len, int) and len(value) < min_len:
+            errors.append(f"{path}: string length {len(value)} < minLength {min_len}")
+        max_len = schema.get("maxLength")
+        if isinstance(max_len, int) and len(value) > max_len:
+            errors.append(f"{path}: string length {len(value)} > maxLength {max_len}")
+        pattern = schema.get("pattern")
+        if isinstance(pattern, str) and re.search(pattern, value) is None:
+            errors.append(f"{path}: string {value!r} does not match pattern {pattern!r}")
+        fmt = schema.get("format")
+        if fmt == "date":
+            try:
+                date.fromisoformat(value)
+            except ValueError:
+                errors.append(f"{path}: invalid ISO date {value!r}")
+        elif fmt == "date-time":
+            try:
+                datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                errors.append(f"{path}: invalid ISO date-time {value!r}")
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        minimum = schema.get("minimum")
+        if isinstance(minimum, (int, float)) and value < minimum:
+            errors.append(f"{path}: value {value} < minimum {minimum}")
+        maximum = schema.get("maximum")
+        if isinstance(maximum, (int, float)) and value > maximum:
+            errors.append(f"{path}: value {value} > maximum {maximum}")
+        exc_min = schema.get("exclusiveMinimum")
+        if isinstance(exc_min, (int, float)) and value <= exc_min:
+            errors.append(f"{path}: value {value} <= exclusiveMinimum {exc_min}")
+        exc_max = schema.get("exclusiveMaximum")
+        if isinstance(exc_max, (int, float)) and value >= exc_max:
+            errors.append(f"{path}: value {value} >= exclusiveMaximum {exc_max}")
+
+    if isinstance(value, list):
+        min_items = schema.get("minItems")
+        if isinstance(min_items, int) and len(value) < min_items:
+            errors.append(f"{path}: array length {len(value)} < minItems {min_items}")
+        max_items = schema.get("maxItems")
+        if isinstance(max_items, int) and len(value) > max_items:
+            errors.append(f"{path}: array length {len(value)} > maxItems {max_items}")
+        prefix_items = schema.get("prefixItems")
+        if isinstance(prefix_items, list):
+            for idx, item_schema in enumerate(prefix_items):
+                if idx < len(value) and isinstance(item_schema, Mapping):
+                    errors.extend(
+                        validate_json_against_schema(value[idx], item_schema, path=f"{path}[{idx}]")
+                    )
+        items_schema = schema.get("items")
+        if isinstance(items_schema, Mapping):
+            start_idx = len(prefix_items) if isinstance(prefix_items, list) else 0
+            for idx in range(start_idx, len(value)):
+                errors.extend(
+                    validate_json_against_schema(value[idx], items_schema, path=f"{path}[{idx}]")
+                )
+
+    if isinstance(value, dict):
+        required = schema.get("required")
+        if isinstance(required, list):
+            for req_key in required:
+                if req_key not in value:
+                    errors.append(f"{path}: missing required field {req_key!r}")
+        props = schema.get("properties")
+        prop_map = props if isinstance(props, Mapping) else {}
+        for k, v in value.items():
+            if k in prop_map and isinstance(prop_map[k], Mapping):
+                errors.extend(validate_json_against_schema(v, prop_map[k], path=f"{path}.{k}"))
+            else:
+                add_props = schema.get("additionalProperties", True)
+                if add_props is False:
+                    errors.append(f"{path}: unexpected field {k!r}")
+                elif isinstance(add_props, Mapping):
+                    errors.extend(validate_json_against_schema(v, add_props, path=f"{path}.{k}"))
+
+    return errors
+
+
+def validate_file_input_payload(
+    raw_bytes: bytes,
+    schema: Mapping[str, Any],
+    *,
+    input_name: str,
+    path_label: str | None = None,
+) -> tuple[bool, str | None]:
+    """Validate raw file input bytes against its compiled JSON schema."""
+    where = f"{input_name!r} ({path_label})" if path_label else repr(input_name)
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return False, f"file input {where} is not valid UTF-8: {exc}"
+    try:
+        doc = json.loads(text)
+    except ValueError as exc:
+        return False, f"file input {where} is not valid JSON: {exc}"
+    errs = validate_json_against_schema(doc, schema)
+    if errs:
+        preview = "; ".join(errs[:5])
+        return False, f"file input {where} failed model validation: {preview}"
+    return True, None
+
+
+# Pure-stdlib runtime source embedded into cas_python shims only when file_input_schemas is set.
+FILE_MODEL_VALIDATOR_RUNTIME_SOURCE = """
+import json as _cruxible_json
+import re as _cruxible_re
+from datetime import date as _cruxible_date
+
+def __cruxible_check_type__(_val, _exp):
+    if _exp == 'null':
+        return _val is None
+    if _exp == 'boolean':
+        return isinstance(_val, bool)
+    if _exp == 'integer':
+        return isinstance(_val, int) and not isinstance(_val, bool)
+    if _exp == 'number':
+        return isinstance(_val, (int, float)) and not isinstance(_val, bool)
+    if _exp == 'string':
+        return isinstance(_val, str)
+    if _exp == 'array':
+        return isinstance(_val, list)
+    if _exp == 'object':
+        return isinstance(_val, dict)
+    return True
+
+def __cruxible_validate_json_schema__(_val, _sch, _path='$'):
+    _errs = []
+    if 'anyOf' in _sch and isinstance(_sch['anyOf'], list):
+        _berrs = []
+        for _sub in _sch['anyOf']:
+            if isinstance(_sub, _cruxible_Mapping):
+                _se = __cruxible_validate_json_schema__(_val, _sub, _path)
+                if not _se:
+                    return []
+                _berrs.append(_se)
+        if _berrs:
+            return [f'{_path}: value did not match any allowed schema variant ({_berrs[0][0]})']
+    if 'oneOf' in _sch and isinstance(_sch['oneOf'], list):
+        _matched = 0
+        _first = None
+        for _sub in _sch['oneOf']:
+            if isinstance(_sub, _cruxible_Mapping):
+                _se = __cruxible_validate_json_schema__(_val, _sub, _path)
+                if not _se:
+                    _matched += 1
+                elif _first is None:
+                    _first = _se[0]
+        if _matched != 1:
+            _m_msg = _first or 'ambiguous'
+            return [f'{_path}: value must match exactly one schema variant ({_m_msg})']
+        return []
+    if 'const' in _sch and _val != _sch['const']:
+        return [f'{_path}: expected constant {_sch["const"]!r}, got {_val!r}']
+    if 'enum' in _sch and isinstance(_sch['enum'], list):
+        if _val not in _sch['enum']:
+            return [f'{_path}: value {_val!r} not in allowed enum {_sch["enum"]!r}']
+    _et = _sch.get('type')
+    if isinstance(_et, str):
+        if not __cruxible_check_type__(_val, _et):
+            return [f'{_path}: expected {_et}, got {type(_val).__name__}']
+    elif isinstance(_et, list):
+        if not any(__cruxible_check_type__(_val, str(_t)) for _t in _et):
+            return [f'{_path}: expected one of {_et!r}, got {type(_val).__name__}']
+    if isinstance(_val, str):
+        _ml = _sch.get('minLength')
+        if isinstance(_ml, int) and len(_val) < _ml:
+            _errs.append(f'{_path}: string length {len(_val)} < minLength {_ml}')
+        _xl = _sch.get('maxLength')
+        if isinstance(_xl, int) and len(_val) > _xl:
+            _errs.append(f'{_path}: string length {len(_val)} > maxLength {_xl}')
+        _pat = _sch.get('pattern')
+        if isinstance(_pat, str) and _cruxible_re.search(_pat, _val) is None:
+            _errs.append(f'{_path}: string {_val!r} does not match pattern {_pat!r}')
+        _fmt = _sch.get('format')
+        if _fmt == 'date':
+            try:
+                _cruxible_date.fromisoformat(_val)
+            except ValueError:
+                _errs.append(f'{_path}: invalid ISO date {_val!r}')
+        elif _fmt == 'date-time':
+            try:
+                _cruxible_datetime.fromisoformat(_val.replace('Z', '+00:00'))
+            except ValueError:
+                _errs.append(f'{_path}: invalid ISO date-time {_val!r}')
+    if isinstance(_val, (int, float)) and not isinstance(_val, bool):
+        _mn = _sch.get('minimum')
+        if isinstance(_mn, (int, float)) and _val < _mn:
+            _errs.append(f'{_path}: value {_val} < minimum {_mn}')
+        _mx = _sch.get('maximum')
+        if isinstance(_mx, (int, float)) and _val > _mx:
+            _errs.append(f'{_path}: value {_val} > maximum {_mx}')
+        _emn = _sch.get('exclusiveMinimum')
+        if isinstance(_emn, (int, float)) and _val <= _emn:
+            _errs.append(f'{_path}: value {_val} <= exclusiveMinimum {_emn}')
+        _emx = _sch.get('exclusiveMaximum')
+        if isinstance(_emx, (int, float)) and _val >= _emx:
+            _errs.append(f'{_path}: value {_val} >= exclusiveMaximum {_emx}')
+    if isinstance(_val, list):
+        _mi = _sch.get('minItems')
+        if isinstance(_mi, int) and len(_val) < _mi:
+            _errs.append(f'{_path}: array length {len(_val)} < minItems {_mi}')
+        _xi = _sch.get('maxItems')
+        if isinstance(_xi, int) and len(_val) > _xi:
+            _errs.append(f'{_path}: array length {len(_val)} > maxItems {_xi}')
+        _pi = _sch.get('prefixItems')
+        if isinstance(_pi, list):
+            for _idx, _isch in enumerate(_pi):
+                if _idx < len(_val) and isinstance(_isch, _cruxible_Mapping):
+                    _errs.extend(
+                        __cruxible_validate_json_schema__(_val[_idx], _isch, f'{_path}[{_idx}]')
+                    )
+        _isch = _sch.get('items')
+        if isinstance(_isch, _cruxible_Mapping):
+            _start = len(_pi) if isinstance(_pi, list) else 0
+            for _idx in range(_start, len(_val)):
+                _errs.extend(
+                    __cruxible_validate_json_schema__(_val[_idx], _isch, f'{_path}[{_idx}]')
+                )
+    if isinstance(_val, dict):
+        _req = _sch.get('required')
+        if isinstance(_req, list):
+            for _rk in _req:
+                if _rk not in _val:
+                    _errs.append(f'{_path}: missing required field {_rk!r}')
+        _props = _sch.get('properties')
+        _pmap = _props if isinstance(_props, _cruxible_Mapping) else {}
+        for _k, _v in _val.items():
+            if _k in _pmap and isinstance(_pmap[_k], _cruxible_Mapping):
+                _errs.extend(__cruxible_validate_json_schema__(_v, _pmap[_k], f'{_path}.{_k}'))
+            else:
+                _ap = _sch.get('additionalProperties', True)
+                if _ap is False:
+                    _errs.append(f'{_path}: unexpected field {_k!r}')
+                elif isinstance(_ap, _cruxible_Mapping):
+                    _errs.extend(__cruxible_validate_json_schema__(_v, _ap, f'{_path}.{_k}'))
+    return _errs
+
+def __cruxible_validate_file_view__(_view, _sch, _input_name):
+    _coord = getattr(_view, 'coordinate', None)
+    _pl = _coord.get('relative_path') if isinstance(_coord, _cruxible_Mapping) else None
+    _where = f'{_input_name!r} ({_pl})' if _pl else repr(_input_name)
+    try:
+        _text = _view.raw_bytes.decode('utf-8')
+    except UnicodeDecodeError as _exc:
+        return f'file input {_where} is not valid UTF-8: {_exc}'
+    try:
+        _doc = _cruxible_json.loads(_text)
+    except ValueError as _exc:
+        return f'file input {_where} is not valid JSON: {_exc}'
+    _errs = __cruxible_validate_json_schema__(_doc, _sch)
+    if _errs:
+        return f'file input {_where} failed model validation: ' + '; '.join(_errs[:5])
+    return None
+""".lstrip()
+
+
+__all__ = [
+    "FILE_INPUT_VALIDATION_REFUSAL_CODE",
+    "FILE_MODEL_VALIDATOR_RUNTIME_SOURCE",
+    "compile_file_input_model_schema",
+    "validate_file_input_payload",
+    "validate_json_against_schema",
+]

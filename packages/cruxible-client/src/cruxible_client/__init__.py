@@ -37,7 +37,11 @@ if TYPE_CHECKING:
         FileBundleCheckReport,
         FileBundleProposalResult,
     )
-    from cruxible_client.authoring.pipeline import Pipeline
+    from cruxible_client.authoring.pipeline import (
+        Pipeline,
+        PipelineTestRefusal,
+        PipelineTestResult,
+    )
     from cruxible_client.authoring.pipeline_staging import (
         Derive,
         Emit,
@@ -139,6 +143,8 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
         "OverlappingMandateInfo",
     ),
     "Pipeline": ("cruxible_client.authoring.pipeline", "Pipeline"),
+    "PipelineTestRefusal": ("cruxible_client.authoring.pipeline", "PipelineTestRefusal"),
+    "PipelineTestResult": ("cruxible_client.authoring.pipeline", "PipelineTestResult"),
     "PolicyAuthorityDelta": ("cruxible_client.authoring.resolved_output", "PolicyAuthorityDelta"),
     "Read": ("cruxible_client.authoring.pipeline_staging", "Read"),
     "Ref": ("cruxible_client.authoring.schema", "Ref"),
@@ -215,6 +221,8 @@ __all__ = [
     "NextPage",
     "OverlappingMandateInfo",
     "Pipeline",
+    "PipelineTestRefusal",
+    "PipelineTestResult",
     "PolicyAuthorityDelta",
     "Read",
     "Ref",

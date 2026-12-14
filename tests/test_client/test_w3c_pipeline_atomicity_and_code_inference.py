@@ -187,7 +187,8 @@ def _run_staged_enum_target_probe_body(
     # Run pipe.test() before staging (verifies offline EmitSpec + digest snapshot).
     rows_map, test_outcome = pipe_a.test(feed=b'{"tickets": [{"id": "t1", "status": "open"}]}')
     assert rows_map == {"ticket": [{"id": "t1", "status": "open"}]}
-    assert test_outcome.status == "settled"
+    assert test_outcome.status == "would_write"
+    assert test_outcome.settled is False
 
     # Check CAS count before dry_run so we prove dry_run writes ZERO CAS blobs.
     inst_cas = manager.get(instance_id).root / "cas"
@@ -541,7 +542,8 @@ def test_safe_code_inference_refusals_and_enable_separation(
             fn=editable_fn,
         )
         rows_v1, outcome_v1 = pipe_edit.test(feed=b"{}")
-        assert outcome_v1.status == "settled"
+        assert outcome_v1.status == "would_write"
+        assert outcome_v1.settled is False
         assert rows_v1 is not None
         assert next(iter(rows_v1.values()))[0]["status"] == "open"
         # Modify the file on disk AFTER pipe.test() ran (without reloading editable_fn).
@@ -588,7 +590,8 @@ def test_safe_code_inference_refusals_and_enable_separation(
             fn=reloaded_fn,
         )
         rows_v2, outcome_v2 = pipe_edit_v2.test(feed=b"{}")
-        assert outcome_v2.status == "settled"
+        assert outcome_v2.status == "would_write"
+        assert outcome_v2.settled is False
         assert rows_v2 is not None
         assert next(iter(rows_v2.values()))[0]["status"] == "closed"
         with cx.tx(because="Reloaded and re-tested bytes succeed", dry_run=True) as tx_ok:
@@ -837,7 +840,8 @@ def test_helper_default_and_closure_edits_before_pipeline_construction_refuse_ce
             fn=reloaded_fn,
         )
         rows, outcome = pipe_fresh.test(feed=b"{}")
-        assert outcome.status == "settled"
+        assert outcome.status == "would_write"
+        assert outcome.settled is False
         assert rows is not None and next(iter(rows.values()))[0]["status"] == "closed"
         with cx.tx(because="Reloaded helper default certifies cleanly", dry_run=True) as tx_ok:
             tx_ok.stage(pipe_fresh, line_name="demo.helper_default", expires="7d")
@@ -914,7 +918,8 @@ def test_helper_default_and_closure_edits_before_pipeline_construction_refuse_ce
             fn=reloaded_closure_fn,
         )
         rows_c, outcome_c = pipe_closure_ok.test(feed=b"{}")
-        assert outcome_c.status == "settled"
+        assert outcome_c.status == "would_write"
+        assert outcome_c.settled is False
         assert rows_c is not None and next(iter(rows_c.values()))[0]["status"] == "closed"
     finally:
         gen.close()

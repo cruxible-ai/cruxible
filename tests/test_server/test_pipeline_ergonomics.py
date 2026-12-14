@@ -11,7 +11,7 @@ from typing import Annotated, Any, ClassVar, Literal, TypedDict
 import pytest
 from fastapi.testclient import TestClient
 
-from cruxible_client import Cruxible, Field, GateOutcome, Ref, Subject
+from cruxible_client import Cruxible, Field, Ref, Subject
 from cruxible_client.advanced import PipelineError
 from cruxible_client.contracts.authoring.inputs import CaptureContractInput
 from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
@@ -292,7 +292,8 @@ def test_pipeline_fn_inference_type_checking_typeddict_and_param_validation(
             feed={"tick": "t1", "items": [{"id": "a1", "summary": "XSS", "tags": ["web"]}]},
             waivers=[{"id": "a1", "active": True}],
         )
-        assert outcome == GateOutcome(status="settled", cause="settled")
+        assert outcome.status == "would_write"
+        assert outcome.settled is False
         assert doc is not None
         assert doc["advisories"][0]["status"] == "waived"
         assert doc["ticks"] == [{"id": "t1", "verdict": "clean"}]
@@ -346,11 +347,13 @@ def test_pipeline_fn_inference_type_checking_typeddict_and_param_validation(
     )
     assert [f.row_field for f in single_pipe.outputs[0][1].fields] == ["status", "summary"]
     rows, out = single_pipe.test(feed=[{"id": "a2", "s": "CSRF"}])
-    assert out.status == "settled"
+    assert out.status == "would_write"
+    assert out.settled is False
     assert rows == {"advisory": [{"id": "a2", "status": "open", "summary": "CSRF"}]}
 
     empty_rows, empty_out = single_pipe.test(feed=[])
-    assert empty_out == GateOutcome(status="no_changes", cause="no_changes")
+    assert empty_out.status == "no_changes"
+    assert empty_out.settled is False
     assert empty_rows == {"advisory": []}
 
     # Reject positional-only param on reducer signature.
@@ -390,15 +393,13 @@ def test_pipeline_test_catches_refusals_and_row_defects(
 
     doc, outcome = pipe.test(refuses_declared, feed={})
     assert doc is None
-    assert outcome == GateOutcome(
-        status="review_required",
-        cause="declared_domain_refusal",
-        code="ambiguous_severity",
-        message="Unknown severity 'weird'",
-        affected_identities=("erg.advisory/a1",),
-        repair="Escalate to security reviewer.",
-        retryable=False,
-    )
+    assert outcome.status == "refused"
+    assert outcome.settled is False
+    assert outcome.refusal is not None
+    assert outcome.refusal.code == "ambiguous_severity"
+    assert outcome.refusal.message == "Unknown severity 'weird'"
+    assert outcome.refusal.affected_identities == ("erg.advisory/a1",)
+    assert outcome.refusal.repair == "Escalate to security reviewer."
 
     def refuses_undeclared(feed: Any) -> list[dict[str, Any]]:
         del feed
@@ -438,7 +439,8 @@ def test_pipeline_test_catches_refusals_and_row_defects(
         ],
         feed={},
     )
-    assert opt_out.status == "settled"
+    assert opt_out.status == "would_write"
+    assert opt_out.settled is False
     assert len(opt_rows["advisory"]) == 2
 
     with pytest.raises(PipelineError, match=r"failed key contract"):
@@ -768,7 +770,8 @@ def test_pipeline_inference_shadowing_lazy_mod_forwardref_predicates_and_json_ro
         with pytest.raises(PipelineError, match="string keys"):
             work_pipe.test(lambda feed: [{1: "bad"}], feed={})
         ok_rows, ok_verdict = work_pipe.test(feed={})
-        assert ok_verdict.status == "settled"
+        assert ok_verdict.status == "would_write"
+        assert ok_verdict.settled is False
         assert ok_rows["work"][0]["details_summary"] == "ok"
     finally:
         for mod_key in ("r2_alpha_mod", "r2_beta_mod", "r2_lazy_mod", "r2_shadow_mod"):

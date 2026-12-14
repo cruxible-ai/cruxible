@@ -263,28 +263,47 @@ class _ReadFactory:
 
     @staticmethod
     def file(
-        path_or_name: str,
+        path_or_name: str | None = None,
         *,
         name: str | None = None,
         path: str | None = None,
         glob: str | None = None,
         max_files: int = 100,
         optional: bool = False,
+        model: Any = None,
         capture_contract: str | None = None,
         logical_source: str | None = None,
         path_param: str | None = None,
         workspace: str | None = None,
     ) -> FilePipelineInput:
-        from cruxible_client.authoring.pipeline import FilePipelineInput
+        from cruxible_client.authoring.pipeline import FilePipelineInput, PipelineError
 
+        inferred_name = False
         if path is None and glob is None:
+            if path_or_name is None:
+                raise PipelineError("Read.file() requires a workspace file path or glob=.")
             eff_path: str | None = path_or_name
             stem = Path(path_or_name).stem or "file"
             clean_stem = re.sub(r"[^a-zA-Z0-9_]", "_", stem).strip("_").lower() or "file"
+            if not clean_stem[0].isalpha():
+                clean_stem = f"file_{clean_stem}"
             eff_name = name or clean_stem
-        else:
+            inferred_name = name is None
+        elif path_or_name is not None:
             eff_name = name or path_or_name
             eff_path = path
+        else:
+            src_hint = path or glob or "files"
+            first_seg = next(
+                (seg for seg in Path(src_hint).parts if seg and "*" not in seg and "?" not in seg),
+                "files",
+            )
+            clean_seg = re.sub(r"[^a-zA-Z0-9_]", "_", Path(first_seg).stem).strip("_").lower()
+            if not clean_seg or not clean_seg[0].isalpha():
+                clean_seg = "files"
+            eff_name = name or clean_seg
+            eff_path = path
+            inferred_name = name is None
         eff_cc = capture_contract or f"{eff_name}.raw"
         eff_logical = logical_source or eff_cc
         return FilePipelineInput(
@@ -295,9 +314,10 @@ class _ReadFactory:
             glob=glob,
             max_files=max_files,
             optional=optional,
+            model=model,
             path_param=path_param or f"{eff_name}_path",
             workspace=workspace,
-            _name_inferred=name is None and path is None and glob is None,
+            _name_inferred=inferred_name,
             _cc_inferred=capture_contract is None,
         )
 
@@ -1798,6 +1818,16 @@ def build_provider_code_input(
     )
 
     if resolved.artifact_kind == "cas_python":
+        from cruxible_client.authoring.pipeline import (
+            FilePipelineInput,
+            SourcePipelineInput,
+        )
+
+        file_schemas_by_input: dict[str, dict[str, Any]] = {
+            inp.name: dict(inp.file_input_schema)
+            for inp in pipe.inputs
+            if isinstance(inp, FilePipelineInput) and inp.file_input_schema is not None
+        }
         synth = pipe._last_synth or pipe._cached_synth  # noqa: SLF001
         if resolved.step_functions and synth is not None and synth.step_specs:
             step_fn_map = dict(resolved.step_functions)
@@ -1808,6 +1838,10 @@ def build_provider_code_input(
             step_bindings: list[PipelineCasStepBindingMeta] = []
             for sinfo in synth.step_specs:
                 fn_n = step_fn_map[sinfo.step_name]
+                step_file_schemas: dict[str, dict[str, Any]] = {}
+                for p_name, up_name in pipe._step_wirings.get(sinfo.step_name, ()):  # noqa: SLF001
+                    if up_name in file_schemas_by_input:
+                        step_file_schemas[p_name] = file_schemas_by_input[up_name]
                 step_bindings.append(
                     PipelineCasStepBindingMeta(
                         step_name=sinfo.step_name,
@@ -1826,6 +1860,7 @@ def build_provider_code_input(
                         is_intermediate=sinfo.is_intermediate,
                         refusals=refusal_map_all,
                         description=sinfo.description,
+                        file_input_schemas=step_file_schemas,
                     )
                 )
             first_step = step_bindings[0]
@@ -1874,10 +1909,6 @@ def build_provider_code_input(
                 cc = defn.capture_contract
                 if getattr(cc, "layout", None) is not None and cc.layout and cc.layout.records:
                     record_sets = tuple(cc.layout.records.keys())
-        from cruxible_client.authoring.pipeline import (
-            FilePipelineInput,
-            SourcePipelineInput,
-        )
 
         capture_inputs = tuple(
             sorted(
@@ -1940,6 +1971,7 @@ def build_provider_code_input(
                 item_holds=item_holds,
                 refusals=refusal_map,
                 description=pipe.description,
+                file_input_schemas=file_schemas_by_input,
             ),
             inline_content_base64=inline_b64,
         )
