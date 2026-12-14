@@ -2368,6 +2368,18 @@
                 "default": null,
                 "title": "Predecessor Source Digest"
               },
+              "predecessor_wheel_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Predecessor Wheel Digest"
+              },
               "provider": {
                 "title": "Provider",
                 "type": "string"
@@ -2383,6 +2395,18 @@
                 ],
                 "default": null,
                 "title": "Source Digest"
+              },
+              "wheel_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Wheel Digest"
               }
             },
             "required": [
@@ -84495,6 +84519,18 @@
                 "default": null,
                 "title": "Predecessor Source Digest"
               },
+              "predecessor_wheel_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Predecessor Wheel Digest"
+              },
               "provider": {
                 "title": "Provider",
                 "type": "string"
@@ -84510,6 +84546,18 @@
                 ],
                 "default": null,
                 "title": "Source Digest"
+              },
+              "wheel_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Wheel Digest"
               }
             },
             "required": [
@@ -87834,6 +87882,18 @@
                 "default": null,
                 "title": "Predecessor Source Digest"
               },
+              "predecessor_wheel_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Predecessor Wheel Digest"
+              },
               "provider": {
                 "title": "Provider",
                 "type": "string"
@@ -87849,6 +87909,18 @@
                 ],
                 "default": null,
                 "title": "Source Digest"
+              },
+              "wheel_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Wheel Digest"
               }
             },
             "required": [
@@ -114367,6 +114439,26 @@
             "title": "Predecessor Source Digest"
           }
         },
+        "predecessor_wheel_digest": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "predecessor_wheel_digest",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Predecessor Wheel Digest"
+          }
+        },
         "provider": {
           "has_default": false,
           "has_default_factory": false,
@@ -114395,6 +114487,26 @@
             ],
             "default": null,
             "title": "Source Digest"
+          }
+        },
+        "wheel_digest": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "wheel_digest",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Wheel Digest"
           }
         }
       },
@@ -114473,6 +114585,18 @@
             "default": null,
             "title": "Predecessor Source Digest"
           },
+          "predecessor_wheel_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Predecessor Wheel Digest"
+          },
           "provider": {
             "title": "Provider",
             "type": "string"
@@ -114488,6 +114612,18 @@
             ],
             "default": null,
             "title": "Source Digest"
+          },
+          "wheel_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Wheel Digest"
           }
         },
         "required": [

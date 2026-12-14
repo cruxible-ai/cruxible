@@ -5616,6 +5616,14 @@ def compile_pipeline_definitions(
         members.append(prov_input)
         eff_bindings["reduce"] = f"{code_obj.provider_name}#{code_obj.operation_name}"
 
+    eval_now: datetime | None = None
+
+    def _shared_clock_now() -> datetime:
+        nonlocal eval_now
+        if eval_now is None:
+            eval_now = cx._clock()  # noqa: SLF001
+        return eval_now
+
     def _emit_grant_preview(
         final_defs: Sequence[WriteDefinitionInput],
     ) -> LineGrantPreview | None:
@@ -5633,6 +5641,7 @@ def compile_pipeline_definitions(
             explicit_allow_create=allow_create,
             resolved_code=resolved_code,
             coordinate=pipe.coordinate,
+            now=_shared_clock_now(),
         )
         if preview is not None and _grant_preview_out is not None:
             _grant_preview_out.append(preview)
@@ -5666,6 +5675,7 @@ def compile_pipeline_definitions(
                 explicit_provider_name=provider_name,
                 explicit_wheel_source=wheel_source,
                 base_coordinate=pipe.coordinate,
+                now=_shared_clock_now(),
             )
         )
 

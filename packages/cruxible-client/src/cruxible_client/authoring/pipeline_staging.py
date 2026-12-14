@@ -1877,6 +1877,7 @@ def build_line_grant_preview(
     explicit_allow_create: Any,
     resolved_code: ResolvedPipelineCode | None,
     coordinate: Any,
+    now: datetime | None = None,
 ) -> LineGrantPreview | None:
     """Compute a non-mutating ``LineGrantPreview`` from compiled pipeline definitions."""
     from cruxible_client.authoring.pipeline import PipelineError
@@ -1909,7 +1910,7 @@ def build_line_grant_preview(
     )
 
     eff_max_authority: Literal["observe", "propose", "settle"] = line_inp.max_authority or "propose"
-    now = cx._clock()  # noqa: SLF001
+    eff_now = cx._clock() if now is None else now  # noqa: SLF001
     code_wheel_digest = (
         resolved_code.source_digest
         if resolved_code is not None and resolved_code.artifact_kind == "cas_wheel"
@@ -1965,7 +1966,7 @@ def build_line_grant_preview(
     )
     try:
         eff_valid_from, eff_expires_at = resolve_mandate_validity_window(
-            intent_time=now,
+            intent_time=eff_now,
             valid_from=active_mandate.valid_from,
             expires=eff_expires_str,
             expires_at=active_mandate.expires_at,

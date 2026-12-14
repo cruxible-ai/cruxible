@@ -886,3 +886,215 @@ def test_grant_preview_valid_from_parity_invalid_spans_and_resolved_origins_whee
         assert rev_rp.attribution["source_digest"] == "explicit"
     finally:
         gen.close()
+
+
+def test_absent_predecessor_wheel_deltas_preserve_source_vs_wheel_attribution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 Medium #8a: absent predecessor never misclassifies source_digest as wheel_digest."""
+    from cruxible_client.authoring.resolved_output import (
+        compute_provider_policy_deltas,
+        resolved_from_proposal_review,
+    )
+    from cruxible_client.contracts.proposal_summary import ReviewedProviderCodeDiff
+
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer_key = next(gen)
+    try:
+        cx = _make_sdk(test_client, instance_id, tmp_path / "ws")
+        with cx.tx(because="Seed schema for wheel delta attribution test") as seed:
+            seed.add_definitions(
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="w3c.feed",
+                        shape="http_response",
+                        grade="observed",
+                    ),
+                )
+            )
+            seed.schema(Ticket)
+
+        src_v1 = tmp_path / "m8_wheel_v1.py"
+        src_v1.write_text(
+            "def reduce_fn(feed: bytes) -> list[dict]:\n"
+            '    return [{"id": "t1", "status": "open"}]\n',
+            encoding="utf-8",
+        )
+        src_v2 = tmp_path / "m8_wheel_v2.py"
+        src_v2.write_text(
+            "def reduce_fn(feed: bytes) -> list[dict]:\n"
+            '    return [{"id": "t1", "status": "closed"}]\n',
+            encoding="utf-8",
+        )
+        fn_v2 = _load_fn(src_v2, "reduce_fn", "_w3c_m8_wheel_v2")
+        pipe = Pipeline(
+            "w3c.m8_wheel",
+            inputs={"feed": Read.file("feed.json", capture_contract="w3c.feed")},
+            output=Emit(Ticket, fields=("status",), role="observation"),
+            fn=fn_v2,
+        )
+        whl_v2 = _write_minimal_schema3_wheel(
+            tmp_path / "m8_wheel_prov-0.2.0-py3-none-any.whl",
+            cx=cx,
+            pipe=pipe,
+            dist_name="m8-wheel-prov",
+            version="0.2.0",
+            provider_id="w3c.m8.wheel_provider",
+        )
+        wheel_v2_sha = "sha256:" + hashlib.sha256(whl_v2.read_bytes()).hexdigest()
+        src_v1_sha = "sha256:" + hashlib.sha256(src_v1.read_bytes()).hexdigest()
+        src_v2_sha = "sha256:" + hashlib.sha256(src_v2.read_bytes()).hexdigest()
+        prior_wheel_sha = "sha256:" + hashlib.sha256(b"prior-wheel-v1-bytes").hexdigest()
+
+        # Propose wheel v2 with supplied wheel_source so daemon lowers a real NamedProviderBuild.
+        with cx.tx(because="Propose wheel v2 with supplied source", accept="never") as tx_v2:
+            tx_v2.stage(
+                pipe,
+                line_name="w3c.m8_wheel",
+                code=whl_v2,
+                wheel_source=src_v2,
+                expires="7d",
+            )
+        assert tx_v2.receipt is not None and tx_v2.receipt.proposal_id is not None
+        review_v2 = cx.proposal(tx_v2.receipt.proposal_id).review()
+        rp_v2 = review_v2.resolved.get_provider("w3c.m8.wheel_provider")
+        assert rp_v2 is not None and rp_v2.artifact is not None
+        after_build = rp_v2.artifact
+
+        # 1. Direct call with before=None and ONLY previous_source_digest (supplied source):
+        #    MUST NOT emit a bogus wheel_digest delta using src_v1_sha!
+        deltas_src_only = compute_provider_policy_deltas(
+            None,
+            after_build,
+            previous_source_digest=src_v1_sha,
+        )
+        by_field_src_only = {d.field: d for d in deltas_src_only}
+        assert "wheel_digest" not in by_field_src_only, deltas_src_only
+        assert by_field_src_only["source_digest"].before == src_v1_sha
+        assert by_field_src_only["source_digest"].after == src_v2_sha
+
+        # 2. Direct call with before=None and BOTH previous_wheel_digest and previous_source_digest:
+        deltas_both = compute_provider_policy_deltas(
+            None,
+            after_build,
+            previous_source_digest=src_v1_sha,
+            previous_wheel_digest=prior_wheel_sha,
+        )
+        by_field_both = {d.field: d for d in deltas_both}
+        assert by_field_both["wheel_digest"].before == prior_wheel_sha
+        assert by_field_both["wheel_digest"].after == wheel_v2_sha
+        assert by_field_both["source_digest"].before == src_v1_sha
+        assert by_field_both["source_digest"].after == src_v2_sha
+
+        # 3. Simulated revision ProposalReview where base_semantic_artifact is absent (new build
+        #    key path) and code_diffs carries distinct predecessor_wheel_digest &
+        #    predecessor_source_digest: review resolves BOTH deltas cleanly without conflation!
+        raw_review = review_v2.details
+        synth_diff = ReviewedProviderCodeDiff(
+            provider="w3c.m8.wheel_provider",
+            build=after_build.build_key,
+            action="revised",
+            artifact_kind="cas_wheel",
+            source_digest=src_v2_sha,
+            predecessor_source_digest=src_v1_sha,
+            wheel_digest=wheel_v2_sha,
+            predecessor_wheel_digest=prior_wheel_sha,
+            filename=whl_v2.name,
+        )
+        revised_review = raw_review.model_copy(update={"code_diffs": (synth_diff,)})
+        res_map, all_deltas = resolved_from_proposal_review(revised_review)
+        rev_prov = res_map.get_provider("w3c.m8.wheel_provider")
+        assert rev_prov is not None
+        assert rev_prov.action == "revised"
+        rev_by_field = {d.field: d for d in rev_prov.policy_deltas}
+        assert rev_by_field["wheel_digest"].before == prior_wheel_sha
+        assert rev_by_field["wheel_digest"].after == wheel_v2_sha
+        assert rev_by_field["source_digest"].before == src_v1_sha
+        assert rev_by_field["source_digest"].after == src_v2_sha
+        assert any(d.field == "wheel_digest" for d in all_deltas)
+        assert any(d.field == "source_digest" for d in all_deltas)
+    finally:
+        gen.close()
+
+
+def test_grant_preview_and_resolved_output_share_single_clock_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 Medium #8b: ticking clock keeps preview & resolved valid_from/expires_at identical."""
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer_key = next(gen)
+    try:
+        base_clock = datetime(2026, 12, 14, 12, 0, 0, tzinfo=UTC)
+        ticks = {"count": 0}
+
+        def _ticking_clock() -> datetime:
+            now = base_clock + timedelta(seconds=ticks["count"])
+            ticks["count"] += 1
+            return now
+
+        transport = CruxibleClient(base_url="http://testserver")
+        transport._client._client = test_client  # noqa: SLF001
+        ws = tmp_path / "ws"
+        ws.mkdir(parents=True, exist_ok=True)
+        cx = Cruxible._from_client(  # noqa: SLF001
+            transport,
+            instance_id=instance_id,
+            workspace=ws,
+            clock=_ticking_clock,
+        )
+        with cx.tx(because="Seed schema for single clock read test") as seed:
+            seed.add_definitions(
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="w3c.feed",
+                        shape="http_response",
+                        grade="observed",
+                    ),
+                )
+            )
+            seed.schema(Ticket)
+
+        reducer_file = tmp_path / "m8_clock_reducer.py"
+        reducer_file.write_text(
+            "def reduce_fn(feed: bytes) -> list[dict]:\n"
+            '    return [{"id": "t1", "status": "open"}]\n',
+            encoding="utf-8",
+        )
+        fn = _load_fn(reducer_file, "reduce_fn", "_w3c_m8_clock_reducer")
+        pipe = Pipeline(
+            "w3c.m8_clock",
+            inputs={"feed": Read.file("feed.json")},
+            output=Emit(Ticket, fields=("status",), role="observation"),
+            fn=fn,
+        )
+
+        # 1. pipe.plan(): clock advances +1s on every call (including internal HTTP calls
+        #    between preview & resolved output); preview & resolved MUST share one clock read!
+        before_plan_ticks = ticks["count"]
+        plan = pipe.plan(cx, line_name="w3c.m8_clock", expires="7d")
+        plan_ticks = ticks["count"] - before_plan_ticks
+        assert plan_ticks > 1, "clock must tick across multiple seconds during plan()"
+        assert plan.grant is not None
+        mandate_plan = plan.resolved.get_mandate("w3c.m8_clock.mandate")
+        assert mandate_plan is not None
+        assert plan.grant.valid_from == mandate_plan.valid_from
+        assert plan.grant.expires_at == mandate_plan.expires_at
+
+        # 2. tx(dry_run=True) with tx.stage(): preview & resolved MUST share a single clock read!
+        before_tx_ticks = ticks["count"]
+        with cx.tx(because="Dry-run clock parity", dry_run=True) as tx:
+            tx.stage(pipe, line_name="w3c.m8_clock", expires="7d")
+        tx_ticks = ticks["count"] - before_tx_ticks
+        assert tx_ticks > 1, "clock must tick across multiple seconds during dry-run stage()"
+        assert tx.receipt is not None
+        assert len(tx.receipt.grants) == 1
+        mandate_tx = tx.receipt.resolved.get_mandate("w3c.m8_clock.mandate")
+        assert mandate_tx is not None
+        assert tx.receipt.grants[0].valid_from == mandate_tx.valid_from
+        assert tx.receipt.grants[0].expires_at == mandate_tx.expires_at
+    finally:
+        gen.close()

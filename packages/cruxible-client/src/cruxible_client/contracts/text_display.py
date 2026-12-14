@@ -1158,6 +1158,10 @@ def render_review_summary(
         lines.append(f"Provider code changes ({len(review.code_diffs)}):")
         for code_item in review.code_diffs:
             header = f"  {code_item.provider} ({code_item.artifact_kind}, {code_item.action})"
+            if code_item.wheel_digest is not None:
+                header += f"  wheel_digest={code_item.wheel_digest}"
+            if code_item.predecessor_wheel_digest is not None:
+                header += f"  predecessor_wheel={code_item.predecessor_wheel_digest}"
             if code_item.source_digest is not None:
                 header += f"  source_digest={code_item.source_digest}"
             if code_item.predecessor_source_digest is not None:

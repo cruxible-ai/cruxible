@@ -789,6 +789,7 @@ def compute_provider_policy_deltas(
     after: NamedProviderBuild,
     *,
     previous_source_digest: str | None = None,
+    previous_wheel_digest: str | None = None,
 ) -> tuple[PolicyAuthorityDelta, ...]:
     """Compute granular before->after code/wheel/source deltas for a Provider build revision."""
     target = f"Provider:{after.provider_name}"
@@ -800,7 +801,7 @@ def compute_provider_policy_deltas(
         prior_wheel = (
             before_dist.sha256
             if isinstance(before_dist, ProviderCasWheelPin)
-            else (previous_source_digest if before is None else None)
+            else (previous_wheel_digest if before is None else None)
         )
         if prior_wheel is not None and prior_wheel != after_dist.sha256:
             deltas.append(
@@ -816,12 +817,14 @@ def compute_provider_policy_deltas(
                 )
             )
         prior_supplied_src = (
-            before_dist.source_sha256 if isinstance(before_dist, ProviderCasWheelPin) else None
+            before_dist.source_sha256
+            if isinstance(before_dist, ProviderCasWheelPin)
+            else (previous_source_digest if before is None else None)
         )
-        if (
-            prior_supplied_src != after_dist.source_sha256
-            and (prior_supplied_src is not None or after_dist.source_sha256 is not None)
-            and before is not None
+        is_known_revision = before is not None or previous_wheel_digest is not None
+        if prior_supplied_src != after_dist.source_sha256 and (
+            prior_supplied_src is not None
+            or (after_dist.source_sha256 is not None and is_known_revision)
         ):
             deltas.append(
                 PolicyAuthorityDelta(
@@ -1891,12 +1894,16 @@ def _resolved_provider_from_build(
     base_coordinate: AcceptedCoordinate | None,
     predecessor: NamedProviderBuild | None = None,
     previous_source_digest: str | None = None,
+    previous_wheel_digest: str | None = None,
 ) -> ResolvedProvider:
     art_kind, filename, fn_name, req_admin, wheel_dig, src_dig = _provider_metadata_from_build(
         build
     )
     deltas = compute_provider_policy_deltas(
-        predecessor, build, previous_source_digest=previous_source_digest
+        predecessor,
+        build,
+        previous_source_digest=previous_source_digest,
+        previous_wheel_digest=previous_wheel_digest,
     )
     return ResolvedProvider(
         provider_name=build.provider_name,
@@ -2071,6 +2078,7 @@ def resolved_from_pipeline_staging(
     explicit_provider_name: str | None = None,
     explicit_wheel_source: Any = None,
     base_coordinate: AcceptedCoordinate | None = None,
+    now: datetime | None = None,
 ) -> ResolvedAuthoringMap:
     """Build provisional ``ResolvedAuthoringMap`` for a staged pipeline, provider, Line, Mandate."""
     from cruxible_client.authoring.pipeline import PipelineError
@@ -2408,7 +2416,7 @@ def resolved_from_pipeline_staging(
         )
 
     # 4. ResolvedProcedureMandate
-    now = cx._clock()  # noqa: SLF001
+    eff_now = cx._clock() if now is None else now  # noqa: SLF001
     for m_inp in mandate_inps:
         prev_m_raw = existing_envelopes.get(f"ProcedureMandate:{m_inp.name}")
         prev_m = ProcedureMandate.model_validate(prev_m_raw) if prev_m_raw is not None else None
@@ -2466,7 +2474,7 @@ def resolved_from_pipeline_staging(
         eff_exp_str = None if m_inp.expires is None else normalize_expires_shorthand(m_inp.expires)
         try:
             eff_valid_from, eff_exp_at = resolve_mandate_validity_window(
-                intent_time=now,
+                intent_time=eff_now,
                 valid_from=m_inp.valid_from,
                 expires=eff_exp_str,
                 expires_at=m_inp.expires_at,
@@ -2891,6 +2899,11 @@ def resolved_from_proposal_review(
                 (effective_prov.provider_name, effective_prov.build_key)
             ) or code_diff_by_provider.get((effective_prov.provider_name, None))
             prev_src_digest = None if diff_entry is None else diff_entry.predecessor_source_digest
+            prev_wheel_digest = (
+                None
+                if diff_entry is None
+                else getattr(diff_entry, "predecessor_wheel_digest", None)
+            )
             if disposition in ("retire", "delete") or effective_prov.lifecycle.state == "retired":
                 prov_action: ResolvedAuthoringAction = "retired"
             elif before_prov is not None or (
@@ -2912,6 +2925,7 @@ def resolved_from_proposal_review(
                 base_coordinate=base_coord,
                 predecessor=before_prov,
                 previous_source_digest=prev_src_digest,
+                previous_wheel_digest=prev_wheel_digest,
             )
             all_deltas.extend(res_prov.policy_deltas)
             entries.append(res_prov)

@@ -1644,8 +1644,13 @@ def _predecessor_provider_build(
 def _provider_source_text(
     instance: PlaybillInstance,
     provider: NamedProviderBuild,
-) -> tuple[str | None, str | None, str | None]:
-    """Return ``(filename, source_digest, source_text)`` for a CAS-backed build, if available."""
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Return ``(filename, source_digest, wheel_digest, source_text)`` for a CAS-backed build.
+
+    For ``ProviderCasWheelPin`` builds, ``wheel_digest`` is always the wheel archive SHA-256
+    and ``source_digest`` is ONLY the optional supplied ``source_sha256`` (never conflated
+    with the wheel digest).
+    """
 
     dist = provider.runtime_artifact.distribution
     if isinstance(dist, ProviderCasSourcePin):
@@ -1654,7 +1659,7 @@ def _provider_source_text(
             text = raw.decode("utf-8", errors="replace")
         except Exception:
             text = None
-        return dist.filename, dist.sha256, text
+        return dist.filename, dist.sha256, None, text
     if isinstance(dist, ProviderCasWheelPin):
         if dist.source_sha256 is not None:
             try:
@@ -1662,7 +1667,7 @@ def _provider_source_text(
                 text = raw.decode("utf-8", errors="replace")
             except Exception:
                 text = None
-            return dist.filename, dist.source_sha256, text
+            return dist.filename, dist.source_sha256, dist.sha256, text
         summary_lines = [
             f"wheel: {dist.filename} ({dist.name}=={dist.version})",
             f"sha256: {dist.sha256}",
@@ -1674,8 +1679,8 @@ def _provider_source_text(
         if dist.dependency_wheels:
             deps = ", ".join(f"{d.filename} ({d.sha256[:19]}...)" for d in dist.dependency_wheels)
             summary_lines.append(f"dependency_wheels: {deps}")
-        return dist.filename, dist.sha256, "\n".join(summary_lines)
-    return None, provider.source_digest, None
+        return dist.filename, None, dist.sha256, "\n".join(summary_lines)
+    return None, provider.source_digest, None, None
 
 
 def _render_source_unified_diff(
@@ -1782,12 +1787,19 @@ def build_reviewed_provider_code_diffs(
             else ("cas_wheel" if isinstance(dist, ProviderCasWheelPin) else "package")
         )
         if parsed.lifecycle.state == "retired":
+            retired_source_digest = (
+                dist.source_sha256
+                if isinstance(dist, ProviderCasWheelPin)
+                else parsed.source_digest
+            )
+            retired_wheel_digest = dist.sha256 if isinstance(dist, ProviderCasWheelPin) else None
             entry = ReviewedProviderCodeDiff(
                 provider=parsed.provider_name,
                 build=parsed.build_key,
                 action="retired",
                 artifact_kind=artifact_kind,
-                source_digest=parsed.source_digest,
+                source_digest=retired_source_digest,
+                wheel_digest=retired_wheel_digest,
                 filename=getattr(dist, "filename", None),
             )
             diffs.append(entry)
@@ -1809,22 +1821,37 @@ def build_reviewed_provider_code_diffs(
             )
 
         action: Literal["created", "revised"] = "revised" if predecessor is not None else "created"
-        filename, source_digest, new_text = (
-            _provider_source_text(instance, parsed)
-            if can_read_body
-            else (getattr(dist, "filename", None), parsed.source_digest, None)
-        )
+        if can_read_body:
+            filename, source_digest, wheel_digest, new_text = _provider_source_text(
+                instance, parsed
+            )
+        else:
+            filename = getattr(dist, "filename", None)
+            if isinstance(dist, ProviderCasWheelPin):
+                source_digest = dist.source_sha256
+                wheel_digest = dist.sha256
+            else:
+                source_digest = parsed.source_digest
+                wheel_digest = None
+            new_text = None
         pred_filename: str | None = None
         pred_source_digest: str | None = None
+        pred_wheel_digest: str | None = None
         old_text: str | None = None
         if predecessor is not None:
             if can_read_body:
-                pred_filename, pred_source_digest, old_text = _provider_source_text(
-                    instance, predecessor
+                pred_filename, pred_source_digest, pred_wheel_digest, old_text = (
+                    _provider_source_text(instance, predecessor)
                 )
             else:
-                pred_filename = getattr(predecessor.runtime_artifact.distribution, "filename", None)
-                pred_source_digest = predecessor.source_digest
+                pred_dist = predecessor.runtime_artifact.distribution
+                pred_filename = getattr(pred_dist, "filename", None)
+                if isinstance(pred_dist, ProviderCasWheelPin):
+                    pred_source_digest = pred_dist.source_sha256
+                    pred_wheel_digest = pred_dist.sha256
+                else:
+                    pred_source_digest = predecessor.source_digest
+                    pred_wheel_digest = None
 
         diff_text: str | None = None
         diff_truncated = False
@@ -1842,8 +1869,14 @@ def build_reviewed_provider_code_diffs(
             build=parsed.build_key,
             action=action,
             artifact_kind=artifact_kind,
-            source_digest=source_digest or parsed.source_digest,
+            source_digest=(
+                source_digest
+                if isinstance(dist, ProviderCasWheelPin)
+                else (source_digest or parsed.source_digest)
+            ),
             predecessor_source_digest=pred_source_digest,
+            wheel_digest=wheel_digest,
+            predecessor_wheel_digest=pred_wheel_digest,
             filename=filename,
             diff=diff_text,
             diff_truncated=diff_truncated,

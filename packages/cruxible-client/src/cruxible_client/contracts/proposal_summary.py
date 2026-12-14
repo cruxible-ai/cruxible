@@ -331,6 +331,8 @@ class ReviewedProviderCodeDiff(_SummaryModel):
     artifact_kind: Literal["cas_python", "cas_wheel", "package"]
     source_digest: str | None = Field(default=None, exclude_if=_omit_none)
     predecessor_source_digest: str | None = Field(default=None, exclude_if=_omit_none)
+    wheel_digest: str | None = Field(default=None, exclude_if=_omit_none)
+    predecessor_wheel_digest: str | None = Field(default=None, exclude_if=_omit_none)
     filename: str | None = Field(default=None, exclude_if=_omit_none)
     diff: str | None = Field(default=None, exclude_if=_omit_none)
     diff_truncated: bool = Field(default=False, exclude_if=lambda value: not value)
