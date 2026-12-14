@@ -753,17 +753,27 @@ class NextPage:
 
     @property
     def is_delta(self) -> bool:
-        """Whether the daemon answered with an incremental delta against ``delta_since``."""
+        """Whether the daemon answered with an incremental delta against ``delta_since``.
+
+        Next: read ``page.added`` and ``page.removed`` when True, or ``page.items`` otherwise.
+        """
         return self.delta_since is not None
 
     @property
     def delta_unavailable(self) -> bool:
-        """Whether ``since_result_digest`` was unavailable and the full queue was returned."""
+        """Whether ``since_result_digest`` was unavailable and the full queue was returned.
+
+        Next: iterate ``page.items`` to re-sync state, then pass ``page.result_digest``
+        to the next ``cx.next(since_result_digest=...)`` call.
+        """
         return self.requested_since_result_digest is not None and self.delta_since is None
 
     @property
     def truncated(self) -> bool:
-        """Whether more rows remain behind ``next_cursor``."""
+        """Whether more rows remain behind ``next_cursor``.
+
+        Next: call ``cx.next(cursor=page.next_cursor)`` to fetch the remaining items.
+        """
         return self.next_cursor is not None
 
     @property
@@ -772,6 +782,9 @@ class NextPage:
 
         Raises :class:`NextDeltaUnavailableError` when ``delta_unavailable`` is True so
         callers never misread a full-queue fallback as an empty or corrupt delta.
+
+        Next: inspect ``item.repair`` or pass ``page.result_digest`` to
+        ``cx.next(since_result_digest=...)``.
         """
         if self.delta_unavailable:
             assert self.requested_since_result_digest is not None
@@ -786,6 +799,9 @@ class NextPage:
 
         Raises :class:`NextDeltaUnavailableError` when ``delta_unavailable`` is True so
         callers never misread a full-queue fallback as zero removals.
+
+        Next: drop those IDs from local state, then pass ``page.result_digest`` to
+        ``cx.next(since_result_digest=...)``.
         """
         if self.delta_unavailable:
             assert self.requested_since_result_digest is not None
@@ -2237,6 +2253,10 @@ class Cruxible:
         directly with ``cx.coverage(passage)`` for any valid range, while citation-only
         checks (nonblank, uniqueness, size limit) run when used as ``cite=passage``.
         Stale selections are refused if the file changes on disk.
+
+        Next: call ``.lines(start, end)``, ``.section(...)``, ``.anchor(...)``, or
+        ``.bytes(start, end)``, then pass the selection to ``cx.coverage(...)`` or
+        ``tx.put(..., cite=...)``.
         """
 
         from cruxible_client._safe_files import read_regular_file
@@ -2325,6 +2345,9 @@ class Cruxible:
         handles, batches/sequences of targets, or ``all_files=True``. Returns a typed
         :class:`CoverageReport` exposing ``affected_claims``, ``cited_passages``,
         ``completeness``, and ``health``.
+
+        Next: inspect ``report.affected_claims`` or ``report.cited_passages``, then
+        update or rebind Claims with ``cx.tx(...)``.
         """
         from cruxible_client.authoring.coverage_sdk import resolve_sdk_coverage
 
