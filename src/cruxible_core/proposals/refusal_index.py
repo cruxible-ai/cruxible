@@ -1151,6 +1151,16 @@ class RefusalIndex:
         def run() -> tuple[dict[tuple[str, str], LineSettledRefusals], PriorRefusalCoverage | None]:
             found: dict[tuple[str, str], LineSettledRefusals] = {}
             with self.current(instance) as connection:
+                coverage = self._coverage
+                if not lines:
+                    return found, coverage
+                if (
+                    len(lines) > 1
+                    and connection.execute("SELECT 1 FROM line_settled_refusals LIMIT 1").fetchone()
+                    is None
+                ):
+                    self.line_probes += 1
+                    return found, coverage
                 for line_identity, spec_digest in lines:
                     self.line_probes += 1
                     row = connection.execute(
@@ -1167,7 +1177,6 @@ class RefusalIndex:
                             latest_run_id=str(row[2]),
                             latest_settled_at=str(row[3]),
                         )
-                coverage = self._coverage
             return found, coverage
 
         return self._recovering("settled_refusals", run, cast(_SettledRead, ({}, None)))

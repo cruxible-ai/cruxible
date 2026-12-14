@@ -1,0 +1,785 @@
+"""Two-size counted regressions for Core 0.8 W0 #4b Part 1 served ``next`` reads.
+
+Covers:
+- H1: ``line_arm_health`` & ``line_attention`` scaling across historical Line sessions
+  (``S=10`` vs ``S=100``).
+- H5: ``_readmissions_by_source`` scaling across historical readmissions (``R=5`` vs
+  ``R=50``) + shared ``_bound_inventory`` / ``overlap_check`` / ``ordinary_principal_ids``
+  across ``_proposal_items``, ``_approval_items``, ``_stale_approval_items``, and
+  ``_activation_items`` in one ``service_playbill_next`` pass (``overlap_calls == 1``).
+- H8: ``unenabled_lines`` single dispatch-store open + ``settled_refusals_with_coverage``
+  empty-table short-circuit across live unenabled Lines (``L=10`` vs ``L=100``).
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from cruxible_client.contracts.artifacts import ArtifactIdentity
+from cruxible_client.contracts.documents import (
+    DocumentAuthority,
+    DocumentLifecycle,
+    DocumentShell,
+)
+from cruxible_client.contracts.line_dispatch import LineEvaluateRequest
+from cruxible_client.contracts.procedures.line_specs import (
+    line_spec_path,
+    render_line_spec,
+)
+from cruxible_client.contracts.projection import AcceptedCoordinate
+from cruxible_client.contracts.temporal import parse_datetime
+from cruxible_client.contracts.triggers import CaptureLandingSchedule, GenerationAcceptedSchedule
+from cruxible_client.contracts.write import WriteRequest
+from cruxible_core.consumers.next import NEXT_QUEUE
+from cruxible_core.consumers.next.line_upgrades import unenabled_lines
+from cruxible_core.coverage.contracts import CoverageAccessProfile
+from cruxible_core.exhaust.line_dispatch import LineDispatchStore, dispatch_root
+from cruxible_core.runtime.instance import PlaybillInstance
+from cruxible_core.service.authoring.documents import (
+    service_activate_playbill_proposal,
+    service_propose_playbill_document,
+    service_store_playbill_body,
+    service_submit_playbill_approval,
+)
+from cruxible_core.service.authoring.write_verbs import service_playbill_write
+from cruxible_core.service.discovery import next as next_module
+from cruxible_core.service.discovery.next import (
+    NEXT_MAX_LIMIT,
+    NextRequest,
+    _line_settled_refusal_items,
+    service_playbill_next,
+)
+from cruxible_core.service.procedures.line_dispatch import (
+    LineCoverageGap,
+    _uncovered,
+    line_arm_health,
+    line_attention,
+    service_disable_line,
+    service_enable_line,
+    service_evaluate_line,
+    service_match_listening_lines,
+)
+from cruxible_core.service.proposals import proposals as proposals_module
+from cruxible_core.service.proposals import staleness as staleness_module
+from cruxible_core.service.proposals.proposals import (
+    proposal_readmission,
+    service_readmit_playbill_proposal,
+    stale_unreadmitted_proposals,
+)
+from tests.core_support._support import (
+    client_material,
+    every_moved_base_overlaps,
+    initialize_local,
+)
+from tests.core_support._write_support import KIND, caller, seed_write_surface
+from tests.test_indexes.test_resolution_contracts import _accept_tree
+from tests.test_ledger.test_activation import _sign
+from tests.test_procedures.test_line_arming import LOCAL
+from tests.test_procedures.test_line_triggers import SELECTOR, line_world
+from tests.test_procedures.test_procedure_run_surface import READ_TIME, _actor
+from tests.test_scale._counters import counting, trace_sqlite
+from tests.test_scale.test_scale_guard import RATIO, SLACK
+
+_PROFILE = CoverageAccessProfile(
+    profile_id="next-scale",
+    permitted_access_classes=("instance", "public"),
+)
+
+
+def _drain_next_worker(instance: PlaybillInstance, *, now: datetime) -> None:
+    manager = SimpleNamespace(get=lambda _instance_id: instance)
+    for _ in range(10):
+        NEXT_QUEUE.match(instance, now=now, daemon_id="scale-worker")
+        units = tuple(NEXT_QUEUE.due(instance, now=now))
+        if not units:
+            break
+        for work in units:
+            NEXT_QUEUE.run(manager, instance.descriptor.instance_id, work, now=now)
+
+
+def _instant(text: str) -> datetime:
+    value = parse_datetime(text)
+    assert value is not None
+    return value
+
+
+def _oracle_line_arm_health(
+    instance: PlaybillInstance, *, now: datetime, stall_after: timedelta
+) -> tuple[tuple[str, Any], ...]:
+    """Reference oracle matching the pre-index correlated subquery over sessions."""
+
+    if not dispatch_root(instance).exists():
+        return ()
+    from cruxible_core.service.procedures.line_dispatch import _arm_view
+
+    store = LineDispatchStore(instance)
+    arms: list[tuple[str, Any]] = []
+    with store.locked() as conn:
+        latest = conn.execute(
+            "SELECT s.payload FROM sessions s WHERE s.rowid = "
+            "(SELECT max(rowid) FROM sessions WHERE line_id=s.line_id)"
+        ).fetchall()
+        for (payload,) in latest:
+            data = json.loads(payload)
+            if data["stops_at"] is not None:
+                if data.get("stop_reason") not in {None, "disabled"}:
+                    arms.append(("stopped", _arm_view(store, conn, data)))
+                continue
+            oldest = conn.execute(
+                "SELECT min(eligible_at) FROM pending WHERE session_id=? AND disposition='pending'",
+                (data["session_id"],),
+            ).fetchone()[0]
+            due = None if oldest is None else parse_datetime(oldest)
+            stalled = due is not None and due <= now - stall_after
+            arms.append(("stalled" if stalled else "running", _arm_view(store, conn, data)))
+    return tuple(sorted(arms, key=lambda item: item[1].line.encode("utf-8")))
+
+
+def _oracle_line_attention_gaps(instance: PlaybillInstance) -> tuple[LineCoverageGap, ...]:
+    """Reference oracle recomputing coverage gaps from full sessions and evaluated tables."""
+
+    if not dispatch_root(instance).exists():
+        return ()
+    gaps: list[LineCoverageGap] = []
+    store = LineDispatchStore(instance)
+    with store.locked() as conn:
+        active = [
+            json.loads(row[0])
+            for row in conn.execute("SELECT payload FROM sessions WHERE active=1").fetchall()
+        ]
+        for session in sorted(active, key=lambda item: item["line"].encode("utf-8")):
+            by_enablement: dict[str, list[dict[str, Any]]] = {}
+            for (payload,) in conn.execute(
+                "SELECT payload FROM sessions WHERE line_id=? AND epoch=?",
+                (session["line_id"], session["occurrence_epoch"]),
+            ).fetchall():
+                data = json.loads(payload)
+                by_enablement.setdefault(data["arm_id"], []).append(data)
+            covered = sorted(
+                (_instant(since), _instant(until))
+                for since, until in conn.execute(
+                    "SELECT since,until FROM evaluated WHERE line_id=? AND epoch=?",
+                    (session["line_id"], session["occurrence_epoch"]),
+                ).fetchall()
+            )
+            line_gaps: list[LineCoverageGap] = []
+            for segments in by_enablement.values():
+                segments.sort(key=lambda data: data["starts_at"])
+                for before, after in zip(segments, segments[1:], strict=False):
+                    if before["stops_at"] is None or before.get("stop_reason") is not None:
+                        continue
+                    line_gaps.extend(
+                        LineCoverageGap(session["line"], session["line_id"], since, until)
+                        for since, until in _uncovered(
+                            _instant(before["stops_at"]), _instant(after["starts_at"]), covered
+                        )
+                    )
+            gaps.extend(sorted(line_gaps, key=lambda gap: (gap.since, gap.until)))
+    return tuple(gaps)
+
+
+# -- H1: line_arm_health & line_attention scaling across Line sessions ----------------
+
+
+def _build_sessions_world(root: Path, sessions: int) -> tuple[PlaybillInstance, Any, datetime]:
+    """Build an instance with ``sessions`` historical Line sessions in one epoch.
+
+    Alternates disable/enable cycles and daemon rollovers (whose empty gaps are
+    covered by ``evaluated``), leaving the Line actively armed at the end.
+    """
+
+    root.mkdir(parents=True, exist_ok=True)
+    instance, line, _accepted = line_world(root, CaptureLandingSchedule(event=SELECTOR))
+    actor = _actor(instance)
+    now = READ_TIME + timedelta(seconds=10)
+    daemon_counter = 0
+
+    service_enable_line(
+        instance,
+        line.identity.name,
+        principal=LOCAL,
+        actor=actor,
+        now=now,
+        daemon_id=f"daemon-{daemon_counter}",
+    )
+    created = 1
+    while created < sessions:
+        now += timedelta(seconds=2)
+        if created % 2 == 1:
+            # Daemon rollover: stops current segment with stop_reason=None and opens a
+            # successor under the same arm_id; nothing was due so evaluated covers the gap.
+            daemon_counter += 1
+            service_match_listening_lines(
+                instance,
+                actor=actor,
+                now=now,
+                daemon_id=f"daemon-{daemon_counter}",
+            )
+        else:
+            # Deliberate disable + fresh enable (new arm_id).
+            service_disable_line(instance, line.identity.name, actor=actor, now=now)
+            now += timedelta(seconds=1)
+            daemon_counter += 1
+            service_enable_line(
+                instance,
+                line.identity.name,
+                principal=LOCAL,
+                actor=actor,
+                now=now,
+                daemon_id=f"daemon-{daemon_counter}",
+            )
+        created += 1
+
+    with LineDispatchStore(instance).locked() as conn:
+        count = int(conn.execute("SELECT count(*) FROM sessions").fetchone()[0])
+    assert count == sessions
+    read_at = now + timedelta(seconds=5)
+    _drain_next_worker(instance, now=read_at)
+    return instance, line, read_at
+
+
+def test_h1_line_arm_health_and_attention_scale_in_sessions(tmp_path: Path) -> None:
+    """H1: ``line_arm_health``, ``line_attention`` and ``next`` stay flat from S=10 to S=100."""
+
+    with trace_sqlite(tmp_path):
+        small_inst, _small_line, small_at = _build_sessions_world(tmp_path / "s10", 10)
+        large_inst, _large_line, large_at = _build_sessions_world(tmp_path / "s100", 100)
+
+        # Warm one read before measuring so cold projection/cache init does not skew.
+        small_health_oracle = _oracle_line_arm_health(
+            small_inst, now=small_at, stall_after=timedelta(minutes=5)
+        )
+        large_health_oracle = _oracle_line_arm_health(
+            large_inst, now=large_at, stall_after=timedelta(minutes=5)
+        )
+        small_gaps_oracle = _oracle_line_attention_gaps(small_inst)
+        large_gaps_oracle = _oracle_line_attention_gaps(large_inst)
+
+        with counting(small_inst.root) as c_health_small:
+            small_health = line_arm_health(
+                small_inst, now=small_at, stall_after=timedelta(minutes=5)
+            )
+        with counting(large_inst.root) as c_health_large:
+            large_health = line_arm_health(
+                large_inst, now=large_at, stall_after=timedelta(minutes=5)
+            )
+
+        with counting(small_inst.root) as c_attn_small:
+            small_attn = line_attention(small_inst, now=small_at)
+        with counting(large_inst.root) as c_attn_large:
+            large_attn = line_attention(large_inst, now=large_at)
+
+        small_req = NextRequest(evaluation_time=small_at, access_profile=_PROFILE)
+        large_req = NextRequest(evaluation_time=large_at, access_profile=_PROFILE)
+        service_playbill_next(small_inst, request=small_req)
+        service_playbill_next(large_inst, request=large_req)
+
+        with counting(small_inst.root) as c_next_small:
+            small_next = service_playbill_next(small_inst, request=small_req)
+        with counting(large_inst.root) as c_next_large:
+            large_next = service_playbill_next(large_inst, request=large_req)
+
+    # Exact output parity against oracle.
+    assert small_health == small_health_oracle
+    assert large_health == large_health_oracle
+    assert small_attn[0] == small_gaps_oracle == ()
+    assert large_attn[0] == large_gaps_oracle == ()
+    assert [i.reason for i in small_next.items] == [i.reason for i in large_next.items]
+
+    # Counted bounds: S=100 must stay bounded relative to S=10.
+    assert c_health_large.counts["sql_vm_steps"] <= (
+        c_health_small.counts["sql_vm_steps"] * RATIO + SLACK["sql_vm_steps"]
+    ), f"line_arm_health sql_vm_steps grew: {c_health_small.counts} -> {c_health_large.counts}"
+    assert c_attn_large.counts["sql_vm_steps"] <= (
+        c_attn_small.counts["sql_vm_steps"] * RATIO + SLACK["sql_vm_steps"]
+    ), f"line_attention sql_vm_steps grew: {c_attn_small.counts} -> {c_attn_large.counts}"
+    assert c_next_large.counts["sql_vm_steps"] <= (
+        c_next_small.counts["sql_vm_steps"] * RATIO + SLACK["sql_vm_steps"]
+    ), f"next sql_vm_steps grew: {c_next_small.counts} -> {c_next_large.counts}"
+
+
+def test_h1_coverage_gaps_oracle_parity_across_partial_and_full_evaluation(
+    tmp_path: Path,
+) -> None:
+    """Uncovered restart gaps, partial splits, and full closure match the oracle exactly."""
+
+    gap_root = tmp_path / "gap-parity"
+    gap_root.mkdir(parents=True, exist_ok=True)
+    instance, line, _accepted, owner = line_world(
+        gap_root, GenerationAcceptedSchedule(), with_owner=True
+    )
+    actor = _actor(instance)
+    start = READ_TIME + timedelta(seconds=10)
+    service_enable_line(
+        instance, line.identity.name, principal=LOCAL, actor=actor, now=start, daemon_id="d1"
+    )
+    service_match_listening_lines(
+        instance, actor=actor, now=start + timedelta(seconds=1), daemon_id="d1"
+    )
+    # Accept a generation while daemon is down so restart leaves a real uncovered gap.
+    body = service_store_playbill_body(instance, content=b"gap-gen").digest
+    doc = DocumentShell(
+        identity="document:gap-gen",
+        document_kind="design",
+        title="Gap Gen",
+        media_type="text/markdown",
+        body_digest=body,
+        authority=DocumentAuthority(required_tier="graph_write"),
+        governance_scope=("project:playbill",),
+        lifecycle=DocumentLifecycle(revision=1),
+    )
+    prop = service_propose_playbill_document(
+        instance,
+        shell=doc,
+        actor_id=owner.principal.principal_id,
+        proposal_name="gap-gen",
+        timestamp=(start + timedelta(seconds=3))
+        .isoformat(timespec="microseconds")
+        .replace("+00:00", "Z"),
+    )
+    _accept_inspection(instance, prop, owner.principal.principal_id)
+
+    restarted = start + timedelta(seconds=10)
+    service_match_listening_lines(instance, actor=actor, now=restarted, daemon_id="d2")
+    gaps, _ = line_attention(instance, now=restarted)
+    assert len(gaps) == 1
+    assert gaps == _oracle_line_attention_gaps(instance)
+
+    # Partial middle evaluation splits the gap into two uncovered fragments.
+    gap = gaps[0]
+    mid_a = gap.since + timedelta(seconds=2)
+    mid_b = gap.since + timedelta(seconds=5)
+    service_evaluate_line(
+        instance,
+        line.identity.name,
+        LineEvaluateRequest(since=mid_a, until=mid_b),
+        actor=actor,
+        now=restarted + timedelta(seconds=1),
+    )
+    split_gaps, _ = line_attention(instance, now=restarted + timedelta(seconds=1))
+    assert len(split_gaps) == 2
+    assert split_gaps == _oracle_line_attention_gaps(instance)
+
+    # Rebuild from journal (delete disposable SQLite) and re-check exact parity.
+    LineDispatchStore(instance).path.unlink()
+    rebuilt_gaps, _ = line_attention(instance, now=restarted + timedelta(seconds=1))
+    assert rebuilt_gaps == split_gaps == _oracle_line_attention_gaps(instance)
+
+    # Full evaluation closes all remaining fragments.
+    service_evaluate_line(
+        instance,
+        line.identity.name,
+        LineEvaluateRequest(since=gap.since, until=gap.until),
+        actor=actor,
+        now=restarted + timedelta(seconds=2),
+    )
+    closed_gaps, _ = line_attention(instance, now=restarted + timedelta(seconds=2))
+    assert closed_gaps == () == _oracle_line_attention_gaps(instance)
+
+
+# -- H5: proposal readmissions + shared _bound_inventory / overlap_check --------------
+
+
+def _accept_inspection(instance: PlaybillInstance, inspection: Any, activated_by: str) -> None:
+    candidate = inspection.proposal.candidate
+    assert candidate is not None
+    approver = client_material(instance.root.parent, instance)
+    approval = _sign(
+        approver,
+        candidate.candidate_digest,
+        candidate.candidate.parent_semantic_root,
+    )
+    service_submit_playbill_approval(
+        instance,
+        proposal_id=inspection.proposal.admission.proposal_id,
+        attestation=approval.attestation,
+        authenticated_submitter=approver.principal.principal_id,
+    )
+    outcome = service_activate_playbill_proposal(
+        instance,
+        proposal_id=inspection.proposal.admission.proposal_id,
+        activated_by=activated_by,
+    )
+    assert outcome.status == "accepted", outcome
+
+
+def _build_readmissions_world(
+    root: Path, readmissions: int
+) -> tuple[PlaybillInstance, str, str, datetime]:
+    """Create ``readmissions`` historical readmissions + 1 open stale proposal."""
+
+    root.mkdir(parents=True, exist_ok=True)
+    instance, owner = seed_write_surface(root)
+    actor_id = owner.principal.principal_id
+    subject = f"{KIND}/shared"
+    now = datetime(2026, 9, 15, 12, 0, 0, tzinfo=UTC)
+
+    # Initial Claim on subject so subsequent competing writes touch the same slot.
+    first = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            changes=({"op": "set", "subject": subject, "field": "title", "value": "init"},),
+            because="seed",
+            accept="if_allowed",
+        ),
+        caller=caller(),
+    )
+    assert first.status == "accepted", first
+
+    behind_ids: list[str] = []
+    for idx in range(readmissions):
+        behind = service_playbill_write(
+            instance,
+            request=WriteRequest(
+                changes=(
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/re-{idx}",
+                        "field": "title",
+                        "value": f"re-{idx}",
+                    },
+                ),
+                because=f"re-{idx}",
+                accept="never",
+            ),
+            caller=caller(),
+        )
+        assert behind.proposal is not None
+        behind_ids.append(behind.proposal.proposal_id)
+
+    # Advance head once so all ``behind_ids`` are behind head and cleanly readmit.
+    winner = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            changes=({"op": "set", "subject": f"{KIND}/win", "field": "title", "value": "win"},),
+            because="win",
+            accept="if_allowed",
+        ),
+        caller=caller(),
+    )
+    assert winner.status == "accepted", winner
+
+    for behind_id in behind_ids:
+        now += timedelta(seconds=2)
+        readmitted = service_readmit_playbill_proposal(
+            instance, proposal_id=behind_id, actor_id=actor_id
+        )
+        assert readmitted.proposal is not None
+        readmitted_id = readmitted.proposal.proposal.admission.proposal_id
+        assert (
+            service_activate_playbill_proposal(
+                instance, proposal_id=readmitted_id, activated_by=actor_id
+            ).status
+            == "accepted"
+        )
+
+    # Leave 1 open stale proposal authored by owner.
+    now += timedelta(seconds=2)
+    final_win = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            changes=({"op": "set", "subject": subject, "field": "title", "value": "final-win"},),
+            because="final-win",
+            accept="never",
+        ),
+        caller=caller(),
+    )
+    open_stale = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            changes=({"op": "set", "subject": subject, "field": "title", "value": "open-stale"},),
+            because="open-stale",
+            accept="never",
+        ),
+        caller=caller(),
+    )
+    assert final_win.proposal is not None and open_stale.proposal is not None
+    assert (
+        service_activate_playbill_proposal(
+            instance, proposal_id=final_win.proposal.proposal_id, activated_by=actor_id
+        ).status
+        == "accepted"
+    )
+    read_at = now + timedelta(seconds=5)
+    _drain_next_worker(instance, now=read_at)
+    return instance, actor_id, open_stale.proposal.proposal_id, read_at
+
+
+def _standalone_proposal_items(instance: PlaybillInstance, *, actor_id: str) -> tuple[Any, ...]:
+    """Reference oracle: call the three proposal item builders standalone (unshared)."""
+
+    coord = instance.accepted_coordinate()
+    pub = AcceptedCoordinate.from_internal(coord)
+    return (
+        *next_module._proposal_items(  # noqa: SLF001
+            instance, coordinate=pub, caller_principal_id=actor_id, access_profile=_PROFILE
+        ),
+        *next_module._approval_items(  # noqa: SLF001
+            instance, coordinate=coord, caller_principal_id=actor_id, access_profile=_PROFILE
+        ),
+        *next_module._activation_items(  # noqa: SLF001
+            instance, coordinate=coord, caller_principal_id=actor_id, access_profile=_PROFILE
+        ),
+    )
+
+
+def test_h5_proposal_readmissions_and_shared_overlap_scale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H5: ``file_opens`` stays flat across R=5 vs R=50 readmissions, ``overlap_calls == 1``."""
+
+    with trace_sqlite(tmp_path):
+        small_inst, actor_s, stale_s, small_at = _build_readmissions_world(tmp_path / "r5", 5)
+        large_inst, actor_l, stale_l, large_at = _build_readmissions_world(tmp_path / "r50", 50)
+
+        real_overlap = staleness_module.overlap_check
+        overlap_contexts = {"count": 0}
+        overlap_checks = {"count": 0}
+
+        @contextmanager
+        def counted_overlap(
+            instance: PlaybillInstance, coordinate: AcceptedCoordinate
+        ) -> Iterator[Any]:
+            overlap_contexts["count"] += 1
+            with real_overlap(instance, coordinate) as check:
+
+                def wrapped(
+                    *, proposal_id: str, candidate_digest: str, parent_semantic_root: str
+                ) -> tuple[str, ...]:
+                    overlap_checks["count"] += 1
+                    return check(
+                        proposal_id=proposal_id,
+                        candidate_digest=candidate_digest,
+                        parent_semantic_root=parent_semantic_root,
+                    )
+
+                yield wrapped
+
+        monkeypatch.setattr(staleness_module, "overlap_check", counted_overlap)
+
+        req_s = NextRequest(evaluation_time=small_at, access_profile=_PROFILE, limit=NEXT_MAX_LIMIT)
+        req_l = NextRequest(evaluation_time=large_at, access_profile=_PROFILE, limit=NEXT_MAX_LIMIT)
+        # Warm one read so cold caches do not skew.
+        service_playbill_next(small_inst, request=req_s, caller_principal_id=actor_s)
+        service_playbill_next(large_inst, request=req_l, caller_principal_id=actor_l)
+
+        overlap_contexts["count"] = 0
+        overlap_checks["count"] = 0
+        with counting(small_inst.root) as c_small:
+            res_small = service_playbill_next(
+                small_inst, request=req_s, caller_principal_id=actor_s
+            )
+        small_overlap_contexts = overlap_contexts["count"]
+        small_overlap_checks = overlap_checks["count"]
+
+        overlap_contexts["count"] = 0
+        overlap_checks["count"] = 0
+        with counting(large_inst.root) as c_large:
+            res_large = service_playbill_next(
+                large_inst, request=req_l, caller_principal_id=actor_l
+            )
+        large_overlap_contexts = overlap_contexts["count"]
+        large_overlap_checks = overlap_checks["count"]
+
+        monkeypatch.undo()
+
+    # Exact output parity against standalone builders + expected open stale proposal.
+    proposal_reasons = {
+        "proposal_stale",
+        "proposal_awaiting_approval",
+        "proposal_awaiting_activation",
+    }
+    small_prop_items = tuple(i for i in res_small.items if i.reason in proposal_reasons)
+    large_prop_items = tuple(i for i in res_large.items if i.reason in proposal_reasons)
+    assert [i.subject_identity for i in small_prop_items] == [stale_s]
+    assert [i.subject_identity for i in large_prop_items] == [stale_l]
+    assert small_prop_items == _standalone_proposal_items(small_inst, actor_id=actor_s)
+    assert large_prop_items == _standalone_proposal_items(large_inst, actor_id=actor_l)
+
+    # overlap_check entered once and called once per next pass, not 4x.
+    assert small_overlap_contexts == 1 and small_overlap_checks == 1, (
+        f"small overlap_calls: contexts={small_overlap_contexts}, checks={small_overlap_checks}"
+    )
+    assert large_overlap_contexts == 1 and large_overlap_checks == 1, (
+        f"large overlap_calls: contexts={large_overlap_contexts}, checks={large_overlap_checks}"
+    )
+    # file_opens flat across R=5 vs R=50 historical readmissions.
+    assert c_large.counts["file_opens"] <= (
+        c_small.counts["file_opens"] * RATIO + SLACK["file_opens"]
+    ), f"file_opens grew with readmissions: {c_small.counts} -> {c_large.counts}"
+
+
+def test_h5_exact_byte_readmission_and_impostor_ref_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``_readmissions_by_source`` via ``proposal_readmissions`` keeps exact-byte & F-002 parity."""
+
+    every_moved_base_overlaps(monkeypatch)
+    exact_root = tmp_path / "exact-byte"
+    exact_root.mkdir(parents=True, exist_ok=True)
+    instance, owner = initialize_local(exact_root)
+    actor_id = owner.principal.principal_id
+
+    def shell(doc_id: str, content: bytes) -> DocumentShell:
+        body = service_store_playbill_body(instance, content=content).digest
+        return DocumentShell(
+            identity=f"document:{doc_id}",
+            document_kind="design",
+            title=doc_id,
+            media_type="text/markdown",
+            body_digest=body,
+            authority=DocumentAuthority(required_tier="graph_write"),
+            governance_scope=("project:playbill",),
+            lifecycle=DocumentLifecycle(revision=1),
+        )
+
+    first = service_propose_playbill_document(
+        instance,
+        shell=shell("first", b"a"),
+        actor_id=actor_id,
+        proposal_name="first",
+        timestamp="2026-08-22T12:00:00.000000Z",
+    )
+    source = service_propose_playbill_document(
+        instance,
+        shell=shell("source", b"b"),
+        actor_id=actor_id,
+        proposal_name="source",
+        timestamp="2026-08-22T12:00:00.000000Z",
+    )
+    source_id = source.proposal.admission.proposal_id
+    _accept_inspection(instance, first, actor_id)
+
+    head = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+    digest = proposals_module.readmission_operation_digest(source_id, head)
+    impostor = service_propose_playbill_document(
+        instance,
+        shell=shell("impostor", b"c"),
+        actor_id=actor_id,
+        proposal_name="readmit-" + digest.removeprefix("sha256:")[:24],
+        timestamp="2026-08-22T12:00:00.000000Z",
+    )
+    _accept_inspection(instance, impostor, actor_id)
+    head = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+    assert proposal_readmission(instance, head, source_id) is None
+    assert [p.proposal_id for p in stale_unreadmitted_proposals(instance, head)] == [source_id]
+
+    readmitted = service_readmit_playbill_proposal(
+        instance, proposal_id=source_id, actor_id=actor_id
+    )
+    assert readmitted.proposal is not None
+    landed_id = readmitted.proposal.proposal.admission.proposal_id
+    _accept_inspection(instance, readmitted.proposal, actor_id)
+    head = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+    carried = proposal_readmission(instance, head, source_id)
+    assert carried is not None and carried.proposal_id == landed_id and carried.accepted
+    assert stale_unreadmitted_proposals(instance, head) == ()
+
+
+# -- H8: unenabled_lines & empty line_settled_refusals scaling ------------------------
+
+
+def _build_unenabled_lines_world(
+    root: Path, line_count: int, *, with_dispatch_store: bool
+) -> tuple[PlaybillInstance, tuple[str, ...]]:
+    """Build an instance with ``line_count`` live unenabled Lines and 0 settled refusals."""
+
+    root.mkdir(parents=True, exist_ok=True)
+    instance, base_line, _accepted, owner = line_world(
+        root, CaptureLandingSchedule(event=SELECTOR), with_owner=True
+    )
+    # Add (line_count - 1) additional live Lines in one bulk generation.
+    extra_members: dict[str, bytes] = {}
+    expected_names = [base_line.identity.qualified]
+    for idx in range(line_count - 1):
+        name = f"unenabled-line-{idx:03d}"
+        spec = base_line.model_copy(update={"identity": ArtifactIdentity(kind="Line", name=name)})
+        extra_members[line_spec_path(name)] = render_line_spec(spec)
+        expected_names.append(spec.identity.qualified)
+    if extra_members:
+        tree = instance.tree_at(instance.accepted_coordinate().git_oid)
+        tree.update(extra_members)
+        _accept_tree(
+            instance,
+            owner,
+            tree,
+            timestamp="2026-08-24T16:00:00.000000Z",
+            proposal_name=f"add-{line_count}-lines",
+        )
+
+    if with_dispatch_store:
+        # Touch LineDispatchStore so dispatch_root exists and the single-locked() path is
+        # measured too.
+        with LineDispatchStore(instance).locked():
+            pass
+
+    # Warm line-upgrades catch_up and refusal index before measuring reads.
+    expected = tuple(sorted(expected_names))
+    assert unenabled_lines(instance) == expected
+    instance.refusal_index().coverage(instance)
+    return instance, expected
+
+
+@pytest.mark.parametrize("with_dispatch_store", [False, True])
+def test_h8_unenabled_lines_and_empty_settled_refusals_scale(
+    tmp_path: Path, with_dispatch_store: bool
+) -> None:
+    """H8: ``unenabled_lines`` SQL stays flat and empty settled refusals takes <= 1 probe."""
+
+    tag = "with_store" if with_dispatch_store else "no_store"
+    with trace_sqlite(tmp_path):
+        small_inst, small_expected = _build_unenabled_lines_world(
+            tmp_path / f"{tag}-l10", 10, with_dispatch_store=with_dispatch_store
+        )
+        large_inst, large_expected = _build_unenabled_lines_world(
+            tmp_path / f"{tag}-l100", 100, with_dispatch_store=with_dispatch_store
+        )
+
+        with counting(small_inst.root) as c_unenabled_small:
+            small_unenabled = unenabled_lines(small_inst)
+        with counting(large_inst.root) as c_unenabled_large:
+            large_unenabled = unenabled_lines(large_inst)
+
+        small_idx = small_inst.refusal_index()
+        large_idx = large_inst.refusal_index()
+        before_small_probes = small_idx.line_probes
+        with counting(small_inst.root) as c_ref_small:
+            small_ref_items = _line_settled_refusal_items(
+                small_inst, coordinate=small_inst.accepted_coordinate(), access_profile=_PROFILE
+            )
+        small_probes = small_idx.line_probes - before_small_probes
+
+        before_large_probes = large_idx.line_probes
+        with counting(large_inst.root) as c_ref_large:
+            large_ref_items = _line_settled_refusal_items(
+                large_inst, coordinate=large_inst.accepted_coordinate(), access_profile=_PROFILE
+            )
+        large_probes = large_idx.line_probes - before_large_probes
+
+    assert small_unenabled == small_expected
+    assert large_unenabled == large_expected
+    assert small_ref_items == ()
+    assert large_ref_items == ()
+
+    assert c_unenabled_large.counts["sql_statements"] <= (
+        c_unenabled_small.counts["sql_statements"] * RATIO + SLACK["sql_statements"]
+    ), (
+        f"unenabled_lines sql_statements grew ({tag}): "
+        f"{c_unenabled_small.counts} -> {c_unenabled_large.counts}"
+    )
+    assert small_probes <= 1, f"small line_probes={small_probes}"
+    assert large_probes <= 1, f"large line_probes={large_probes}"
+    assert c_ref_large.counts["sql_statements"] <= (
+        c_ref_small.counts["sql_statements"] * RATIO + SLACK["sql_statements"]
+    ), (
+        f"_line_settled_refusal_items sql_statements grew ({tag}): "
+        f"{c_ref_small.counts} -> {c_ref_large.counts}"
+    )

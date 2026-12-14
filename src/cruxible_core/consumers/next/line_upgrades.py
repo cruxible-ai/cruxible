@@ -26,7 +26,7 @@ from cruxible_client.contracts.procedures.line_specs import line_identity_digest
 from cruxible_client.contracts.temporal import format_datetime
 from cruxible_core.consumers.protocol import ConsumerHealth, ConsumerWork
 from cruxible_core.consumers.state import DisposableState
-from cruxible_core.exhaust.line_dispatch import LineDispatchStore
+from cruxible_core.exhaust.line_dispatch import LineDispatchStore, dispatch_root
 from cruxible_core.providers.automation_carry import parse_carry_line
 
 _STATE = DisposableState(
@@ -146,11 +146,11 @@ def catch_up(instance: Any, *, through: int | None = None) -> None:
 def _ever_enabled(instance: Any, line_id: str) -> bool:
     """Whether any version of the Line was ever enabled: a keyed probe of its sessions."""
 
+    if not dispatch_root(instance).exists():
+        return False
     with LineDispatchStore(instance).locked() as dispatch:
         return (
-            dispatch.execute(
-                "SELECT 1 FROM sessions WHERE line_id=? LIMIT 1", (line_id,)
-            ).fetchone()
+            dispatch.execute("SELECT 1 FROM latest_sessions WHERE line_id=?", (line_id,)).fetchone()
             is not None
         )
 
@@ -164,9 +164,28 @@ def unenabled_lines(instance: Any) -> tuple[str, ...]:
         rows = connection.execute(
             "SELECT identity,line_id FROM unenabled ORDER BY identity"
         ).fetchall()
+        if not rows:
+            return ()
+        if not dispatch_root(instance).exists():
+            return tuple(str(identity) for identity, _line_id in rows)
+        enabled_ids: set[str] = set()
+        with LineDispatchStore(instance).locked() as dispatch:
+            if dispatch.execute("SELECT 1 FROM latest_sessions LIMIT 1").fetchone() is not None:
+                line_ids = tuple(dict.fromkeys(str(line_id) for _identity, line_id in rows))
+                for start in range(0, len(line_ids), 500):
+                    chunk = line_ids[start : start + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    enabled_ids.update(
+                        str(row[0])
+                        for row in dispatch.execute(
+                            "SELECT line_id FROM latest_sessions "
+                            f"WHERE line_id IN ({placeholders})",
+                            chunk,
+                        )
+                    )
         result = []
         for identity, line_id in rows:
-            if _ever_enabled(instance, line_id):
+            if str(line_id) in enabled_ids:
                 connection.execute("DELETE FROM unenabled WHERE identity=?", (identity,))
             else:
                 result.append(str(identity))
@@ -200,6 +219,8 @@ def finding_since(
 
 
 def _was_enabled(instance: Any, line_id: str, digest: str) -> bool:
+    if not dispatch_root(instance).exists():
+        return False
     with LineDispatchStore(instance).locked() as dispatch:
         return (
             dispatch.execute(
@@ -222,6 +243,10 @@ def disabled_upgrades(instance: Any) -> tuple[tuple[str, str], ...]:
         ).fetchall()
         if not rows:
             return ()
+        if not dispatch_root(instance).exists():
+            return tuple(
+                (str(identity), str(procedure)) for identity, _lid, _dig, procedure in rows
+            )
         result = []
         with LineDispatchStore(instance).locked() as dispatch:
             for identity, line_id, digest, procedure in rows:

@@ -13,7 +13,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +37,7 @@ _LOCK = threading.RLock()
 _FENCE = "line-dispatch-local-v1"
 #: Disposable SQLite projection schema version; bumped whenever tables, indexes,
 #: or tally triggers change so older projections rebuild cleanly from the journal.
-_PROJECTION_VERSION = 3
+_PROJECTION_VERSION = 4
 OUTSTANDING_OBLIGATION_STATES: tuple[str, ...] = (
     "pending",
     "proposal_open",
@@ -64,6 +64,10 @@ CREATE INDEX IF NOT EXISTS sessions_active ON sessions(active);
 -- independent of enablement history size. Built once on projection format change.
 CREATE INDEX IF NOT EXISTS sessions_version
  ON sessions(line_id,json_extract(payload,'$.line_artifact_digest'));
+-- Latest session per Line: line_arm_health and single-Line latest reads stay O(L),
+-- independent of historical session count S.
+CREATE TABLE IF NOT EXISTS latest_sessions (
+ line_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, payload TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS pending (
  line_id TEXT NOT NULL, epoch INTEGER NOT NULL, occurrence_id TEXT NOT NULL,
  disposition TEXT NOT NULL, eligible_at TEXT NOT NULL, payload TEXT NOT NULL, run_id TEXT,
@@ -139,8 +143,15 @@ CREATE TRIGGER IF NOT EXISTS pending_tally_delete AFTER DELETE ON pending
   WHERE line_id=old.line_id AND obligation_state=old.obligation_state AND cnt=0;
 END;
 CREATE TABLE IF NOT EXISTS evaluated (
- line_id TEXT NOT NULL, epoch INTEGER NOT NULL, since TEXT NOT NULL, until TEXT NOT NULL);
+ line_id TEXT NOT NULL, epoch INTEGER NOT NULL, since TEXT NOT NULL, until TEXT NOT NULL,
+ since_us INTEGER NOT NULL, until_us INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS evaluated_by_line ON evaluated(line_id,epoch);
+CREATE INDEX IF NOT EXISTS evaluated_by_line_until ON evaluated(line_id,epoch,until_us);
+-- Maintained uncovered restart gaps per (Line, epoch): line_attention reads only
+-- active uncovered gaps instead of re-parsing historical session/evaluated rows.
+CREATE TABLE IF NOT EXISTS coverage_gaps (
+ line_id TEXT NOT NULL, epoch INTEGER NOT NULL, since TEXT NOT NULL, until TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS coverage_gaps_by_line ON coverage_gaps(line_id,epoch);
 CREATE TABLE IF NOT EXISTS open_proposals (
  line_id TEXT NOT NULL, node_id TEXT NOT NULL, proposal_id TEXT NOT NULL,
  signature TEXT NOT NULL, superseded TEXT, PRIMARY KEY(line_id,node_id));
@@ -179,6 +190,14 @@ class DispatchActivity:
     event: str
     line: str | None
     fields: dict[str, Any]
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _utc_microseconds(value: datetime) -> int:
+    delta = value.astimezone(UTC) - _EPOCH
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
 
 
 def _activity_mark(conn: sqlite3.Connection) -> int:
@@ -373,7 +392,9 @@ class LineDispatchStore:
                     conn.executescript(
                         "BEGIN IMMEDIATE; "
                         "DROP TABLE IF EXISTS pending; DROP TABLE IF EXISTS sessions; "
+                        "DROP TABLE IF EXISTS latest_sessions; "
                         "DROP TABLE IF EXISTS progress; DROP TABLE IF EXISTS evaluated; "
+                        "DROP TABLE IF EXISTS coverage_gaps; "
                         "DROP TABLE IF EXISTS open_proposals; DROP TABLE IF EXISTS activity; "
                         "DROP TABLE IF EXISTS activity_lines; "
                         "DROP TABLE IF EXISTS activity_progress; "
@@ -519,6 +540,7 @@ class LineDispatchStore:
         kind, data = event["kind"], event["data"]
         if kind in {"session", "coverage", "stop", "rollover"}:
             for segment in (data["stopped"], data["opened"]) if kind == "rollover" else (data,):
+                payload_json = json.dumps(segment)
                 conn.execute(
                     "INSERT OR REPLACE INTO sessions VALUES(?,?,?,?,?)",
                     (
@@ -526,14 +548,20 @@ class LineDispatchStore:
                         segment["line_id"],
                         segment["occurrence_epoch"],
                         int(segment["stops_at"] is None),
-                        json.dumps(segment),
+                        payload_json,
                     ),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO latest_sessions VALUES(?,?,?)",
+                    (segment["line_id"], segment["session_id"], payload_json),
                 )
                 if isinstance(segment.get("line"), str) and segment["line"]:
                     conn.execute(
                         "INSERT OR REPLACE INTO line_names VALUES(?,?)",
                         (segment["line_id"], segment["line"]),
                     )
+            if kind == "rollover":
+                self._record_rollover_gap(conn, data["stopped"], data["opened"])
         elif kind == "pending":
             # Re-evaluation and retries cannot replace the exact original binding.
             # The session that matched it, if any: only that armed segment may
@@ -679,10 +707,21 @@ class LineDispatchStore:
                 )
         elif kind == "evaluated":
             # A range explicitly evaluated in full: it covers a restart gap.
+            eval_since = parse_datetime(data["since"])
+            eval_until = parse_datetime(data["until"])
+            assert eval_since is not None and eval_until is not None
             conn.execute(
-                "INSERT INTO evaluated VALUES(?,?,?,?)",
-                (data["line_id"], data["epoch"], data["since"], data["until"]),
+                "INSERT INTO evaluated VALUES(?,?,?,?,?,?)",
+                (
+                    data["line_id"],
+                    data["epoch"],
+                    data["since"],
+                    data["until"],
+                    _utc_microseconds(eval_since),
+                    _utc_microseconds(eval_until),
+                ),
             )
+            self._cover_gaps(conn, data["line_id"], data["epoch"], eval_since, eval_until)
         elif kind == "open_proposal":
             # The proposal a Line's terminal submitted replaces the one before it.
             conn.execute(
@@ -726,10 +765,83 @@ class LineDispatchStore:
         the head and asks the (wider) time gap to be evaluated explicitly.
         """
 
+        payload_json = json.dumps(session)
         conn.execute(
             "UPDATE sessions SET payload=? WHERE session_id=? AND active=1",
-            (json.dumps(session), session["session_id"]),
+            (payload_json, session["session_id"]),
         )
+        conn.execute(
+            "UPDATE latest_sessions SET payload=? WHERE line_id=? AND session_id=?",
+            (payload_json, session["line_id"], session["session_id"]),
+        )
+
+    @staticmethod
+    def _record_rollover_gap(
+        conn: sqlite3.Connection, stopped: dict[str, Any], opened: dict[str, Any]
+    ) -> None:
+        if stopped.get("stops_at") is None or stopped.get("stop_reason") is not None:
+            return
+        gap_since = parse_datetime(stopped["stops_at"])
+        gap_until = parse_datetime(opened["starts_at"])
+        assert gap_since is not None and gap_until is not None
+        if gap_since >= gap_until:
+            return
+        line_id = stopped["line_id"]
+        epoch = stopped["occurrence_epoch"]
+        covered_rows = conn.execute(
+            "SELECT since,until FROM evaluated INDEXED BY evaluated_by_line_until "
+            "WHERE line_id=? AND epoch=? AND until_us>? AND since_us<?",
+            (line_id, epoch, _utc_microseconds(gap_since), _utc_microseconds(gap_until)),
+        ).fetchall()
+        remaining = [(gap_since, gap_until)]
+        for raw_since, raw_until in covered_rows:
+            start = parse_datetime(raw_since)
+            end = parse_datetime(raw_until)
+            assert start is not None and end is not None
+            remaining = [
+                part
+                for low, high in remaining
+                for part in ((low, min(high, start)), (max(low, end), high))
+                if part[0] < part[1]
+            ]
+            if not remaining:
+                return
+        for low, high in remaining:
+            conn.execute(
+                "INSERT INTO coverage_gaps VALUES(?,?,?,?)",
+                (line_id, epoch, format_datetime(low), format_datetime(high)),
+            )
+
+    @staticmethod
+    def _cover_gaps(
+        conn: sqlite3.Connection,
+        line_id: str,
+        epoch: int,
+        eval_since: datetime,
+        eval_until: datetime,
+    ) -> None:
+        if eval_since >= eval_until:
+            return
+        rows = conn.execute(
+            "SELECT rowid,since,until FROM coverage_gaps WHERE line_id=? AND epoch=?",
+            (line_id, epoch),
+        ).fetchall()
+        for rowid, raw_since, raw_until in rows:
+            gap_since = parse_datetime(raw_since)
+            gap_until = parse_datetime(raw_until)
+            assert gap_since is not None and gap_until is not None
+            if eval_until <= gap_since or eval_since >= gap_until:
+                continue
+            conn.execute("DELETE FROM coverage_gaps WHERE rowid=?", (rowid,))
+            for low, high in (
+                (gap_since, min(gap_until, eval_since)),
+                (max(gap_since, eval_until), gap_until),
+            ):
+                if low < high:
+                    conn.execute(
+                        "INSERT INTO coverage_gaps VALUES(?,?,?,?)",
+                        (line_id, epoch, format_datetime(low), format_datetime(high)),
+                    )
 
     def append(
         self,

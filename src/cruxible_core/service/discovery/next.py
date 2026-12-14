@@ -175,6 +175,10 @@ from cruxible_core.service.evidence.evidence import (
     service_evaluate_playbill_claim_verdict,
 )
 from cruxible_core.service.proposals.proposals import (
+    ProposalAwaitingActivation,
+    ProposalAwaitingApproval,
+    StaleProposal,
+    caller_proposal_work,
     proposals_awaiting_activation,
     proposals_awaiting_approval,
     stale_proposals_awaiting_approval,
@@ -6524,6 +6528,7 @@ def _proposal_items(
     coordinate: AcceptedCoordinate,
     caller_principal_id: str | None,
     access_profile: CoverageAccessProfile,
+    stale: tuple[StaleProposal, ...] | None = None,
 ) -> tuple[PlaybillNextItemV1, ...]:
     """Stale proposals: admitted work the head changed what it touches since its base.
 
@@ -6545,9 +6550,12 @@ def _proposal_items(
         return ()
     evidence = instance.proposal_evidence()
     items: list[PlaybillNextItemV1] = []
-    for proposal in stale_unreadmitted_proposals(
-        instance, coordinate, actor_id=caller_principal_id
-    ):
+    proposals = (
+        stale
+        if stale is not None
+        else stale_unreadmitted_proposals(instance, coordinate, actor_id=caller_principal_id)
+    )
+    for proposal in proposals:
         detail: dict[str, object] = {
             "actor_id": proposal.actor_id,
             "admitted_at": proposal.admitted_at,
@@ -6594,12 +6602,27 @@ def _proposal_items(
     return tuple(items)
 
 
+def _ordinary_principal_ids(
+    instance: PlaybillInstance, coordinate: AcceptedProjectionCoordinate
+) -> frozenset[str]:
+    with instance.bind_accepted_projection(coordinate) as projection:
+        return frozenset(
+            row[0]
+            for row in projection.typed.connection.execute(
+                "SELECT principal_id FROM principals WHERE status='active' AND kind='ordinary'"
+            )
+        )
+
+
 def _approval_items(
     instance: PlaybillInstance,
     *,
     coordinate: AcceptedProjectionCoordinate,
     caller_principal_id: str | None,
     access_profile: CoverageAccessProfile,
+    ordinary: frozenset[str] | None = None,
+    awaiting: tuple[ProposalAwaitingApproval, ...] | None = None,
+    stale_awaiting: tuple[tuple[StaleProposal, int, int], ...] | None = None,
 ) -> tuple[PlaybillNextItemV1, ...]:
     """Open proposals waiting on an approval the calling principal may give.
 
@@ -6613,13 +6636,19 @@ def _approval_items(
 
     if caller_principal_id is None or not access_profile.permits("instance"):
         return ()
-    with instance.bind_accepted_projection(coordinate) as projection:
-        ordinary = frozenset(
-            row[0]
-            for row in projection.typed.connection.execute(
-                "SELECT principal_id FROM principals WHERE status='active' AND kind='ordinary'"
-            )
+    resolved_ordinary = (
+        ordinary if ordinary is not None else _ordinary_principal_ids(instance, coordinate)
+    )
+    proposals = (
+        awaiting
+        if awaiting is not None
+        else proposals_awaiting_approval(
+            instance,
+            AcceptedCoordinate.from_internal(coordinate),
+            principal_id=caller_principal_id,
+            ordinary_principal_ids=resolved_ordinary,
         )
+    )
     return tuple(
         _item(
             severity="repair",
@@ -6647,17 +6676,13 @@ def _approval_items(
                 },
             ),
         )
-        for proposal in proposals_awaiting_approval(
-            instance,
-            AcceptedCoordinate.from_internal(coordinate),
-            principal_id=caller_principal_id,
-            ordinary_principal_ids=ordinary,
-        )
+        for proposal in proposals
     ) + _stale_approval_items(
         instance,
         coordinate=coordinate,
         caller_principal_id=caller_principal_id,
-        ordinary=ordinary,
+        ordinary=resolved_ordinary,
+        stale_awaiting=stale_awaiting,
     )
 
 
@@ -6685,6 +6710,7 @@ def _stale_approval_items(
     coordinate: AcceptedProjectionCoordinate,
     caller_principal_id: str,
     ordinary: frozenset[str],
+    stale_awaiting: tuple[tuple[StaleProposal, int, int], ...] | None = None,
 ) -> tuple[PlaybillNextItemV1, ...]:
     """Stale proposals the caller would approve: stale, awaiting the author's readmit.
 
@@ -6702,6 +6728,16 @@ def _stale_approval_items(
         tool=tool,
         tier=_TIER_BY_RUNG[min(_tool_rung(tool), len(_TIER_BY_RUNG) - 1)],
         because=("author",),
+    )
+    proposals = (
+        stale_awaiting
+        if stale_awaiting is not None
+        else stale_proposals_awaiting_approval(
+            instance,
+            AcceptedCoordinate.from_internal(coordinate),
+            principal_id=caller_principal_id,
+            ordinary_principal_ids=ordinary,
+        )
     )
     return tuple(
         _item(
@@ -6729,12 +6765,7 @@ def _stale_approval_items(
             repair=None,
             repair_requires=requires,
         )
-        for proposal, eligible, minimum in stale_proposals_awaiting_approval(
-            instance,
-            AcceptedCoordinate.from_internal(coordinate),
-            principal_id=caller_principal_id,
-            ordinary_principal_ids=ordinary,
-        )
+        for proposal, eligible, minimum in proposals
         if proposal.actor_id != caller_principal_id
     )
 
@@ -6745,6 +6776,8 @@ def _activation_items(
     coordinate: AcceptedProjectionCoordinate,
     caller_principal_id: str | None,
     access_profile: CoverageAccessProfile,
+    ordinary: frozenset[str] | None = None,
+    ready: tuple[ProposalAwaitingActivation, ...] | None = None,
 ) -> tuple[PlaybillNextItemV1, ...]:
     """The calling principal's own open proposals that activation is next for.
 
@@ -6757,13 +6790,19 @@ def _activation_items(
 
     if caller_principal_id is None or not access_profile.permits("instance"):
         return ()
-    with instance.bind_accepted_projection(coordinate) as projection:
-        ordinary = frozenset(
-            row[0]
-            for row in projection.typed.connection.execute(
-                "SELECT principal_id FROM principals WHERE status='active' AND kind='ordinary'"
-            )
+    resolved_ordinary = (
+        ordinary if ordinary is not None else _ordinary_principal_ids(instance, coordinate)
+    )
+    proposals = (
+        ready
+        if ready is not None
+        else proposals_awaiting_activation(
+            instance,
+            AcceptedCoordinate.from_internal(coordinate),
+            principal_id=caller_principal_id,
+            ordinary_principal_ids=resolved_ordinary,
         )
+    )
     return tuple(
         _item(
             severity="repair",
@@ -6789,12 +6828,7 @@ def _activation_items(
                 arguments={"proposal_id": proposal.proposal_id},
             ),
         )
-        for proposal in proposals_awaiting_activation(
-            instance,
-            AcceptedCoordinate.from_internal(coordinate),
-            principal_id=caller_principal_id,
-            ordinary_principal_ids=ordinary,
-        )
+        for proposal in proposals
     )
 
 
@@ -7653,6 +7687,16 @@ def _queue_at(
     consumer_healths = _consumer_healths(
         instance, evaluation_time=request.evaluation_time, access_profile=request.access_profile
     )
+    ordinary_principals: frozenset[str] | None = None
+    proposal_work = None
+    if caller_principal_id is not None and request.access_profile.permits("instance"):
+        ordinary_principals = _ordinary_principal_ids(instance, coordinate)
+        proposal_work = caller_proposal_work(
+            instance,
+            public_coordinate,
+            principal_id=caller_principal_id,
+            ordinary_principal_ids=ordinary_principals,
+        )
     found = (
         *(
             stored.rows
@@ -7693,18 +7737,24 @@ def _queue_at(
             coordinate=public_coordinate,
             caller_principal_id=caller_principal_id,
             access_profile=request.access_profile,
+            stale=None if proposal_work is None else proposal_work.stale_authored,
         ),
         *_approval_items(
             instance,
             coordinate=coordinate,
             caller_principal_id=caller_principal_id,
             access_profile=request.access_profile,
+            ordinary=ordinary_principals,
+            awaiting=None if proposal_work is None else proposal_work.awaiting_approval,
+            stale_awaiting=None if proposal_work is None else proposal_work.stale_awaiting_approval,
         ),
         *_activation_items(
             instance,
             coordinate=coordinate,
             caller_principal_id=caller_principal_id,
             access_profile=request.access_profile,
+            ordinary=ordinary_principals,
+            ready=None if proposal_work is None else proposal_work.awaiting_activation,
         ),
         *_mandate_items(
             instance,

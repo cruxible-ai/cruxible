@@ -1224,7 +1224,7 @@ def _disarm_line(
         current = _active_session(conn, identity)
         if current is None:
             last = conn.execute(
-                "SELECT payload FROM sessions WHERE line_id=? ORDER BY rowid DESC LIMIT 1",
+                "SELECT payload FROM latest_sessions WHERE line_id=?",
                 (identity,),
             ).fetchone()
             if last is None:
@@ -1287,10 +1287,7 @@ def line_arm_health(
     store = LineDispatchStore(instance)
     arms: list[tuple[Literal["running", "stalled", "stopped"], LineEnablement]] = []
     with store.locked() as conn:
-        latest = conn.execute(
-            "SELECT s.payload FROM sessions s WHERE s.rowid = "
-            "(SELECT max(rowid) FROM sessions WHERE line_id=s.line_id)"
-        ).fetchall()
+        latest = conn.execute("SELECT payload FROM latest_sessions").fetchall()
         for (payload,) in latest:
             data = json.loads(payload)
             if data["stops_at"] is not None:
@@ -1999,37 +1996,20 @@ def line_attention(
         ]
         active_by_line = {session["line_id"]: session for session in active}
         for session in sorted(active, key=lambda item: item["line"].encode("utf-8")):
-            # Every enablement of this Line in this epoch, not only the current
-            # one: re-enabling (another credential, or after a disable) does not
-            # evaluate a range an earlier enablement's restart left uncovered.
-            # Gaps lie between consecutive segments of one enablement, so each
-            # keeps its own boundaries; a deliberate stop is never a gap.
-            by_enablement: dict[str, list[dict[str, Any]]] = {}
-            for (payload,) in conn.execute(
-                "SELECT payload FROM sessions WHERE line_id=? AND epoch=?",
-                (session["line_id"], session["occurrence_epoch"]),
-            ).fetchall():
-                data = json.loads(payload)
-                by_enablement.setdefault(data["arm_id"], []).append(data)
-            covered = sorted(
-                (_instant(since), _instant(until))
+            # Uncovered restart gaps for every enablement of this Line in this
+            # epoch are maintained incrementally in ``coverage_gaps`` (one
+            # indexed seek per active Line instead of re-parsing historical
+            # session/evaluated rows).
+            line_gaps = [
+                LineCoverageGap(
+                    session["line"], session["line_id"], _instant(since), _instant(until)
+                )
                 for since, until in conn.execute(
-                    "SELECT since,until FROM evaluated WHERE line_id=? AND epoch=?",
+                    "SELECT since,until FROM coverage_gaps INDEXED BY coverage_gaps_by_line "
+                    "WHERE line_id=? AND epoch=?",
                     (session["line_id"], session["occurrence_epoch"]),
                 ).fetchall()
-            )
-            line_gaps: list[LineCoverageGap] = []
-            for segments in by_enablement.values():
-                segments.sort(key=lambda data: data["starts_at"])
-                for before, after in zip(segments, segments[1:], strict=False):
-                    if before["stops_at"] is None or before.get("stop_reason") is not None:
-                        continue
-                    line_gaps.extend(
-                        LineCoverageGap(session["line"], session["line_id"], since, until)
-                        for since, until in _uncovered(
-                            _instant(before["stops_at"]), _instant(after["starts_at"]), covered
-                        )
-                    )
+            ]
             gaps.extend(sorted(line_gaps, key=lambda gap: (gap.since, gap.until)))
         # Strictly O(outstanding Lines): read trigger-maintained tallies without scanning pending.
         tallies_by_line: dict[str, dict[str, int]] = {}
@@ -2053,7 +2033,7 @@ def line_attention(
                     resolved_name = str(name_row[0])
             if resolved_name is None:
                 row = conn.execute(
-                    "SELECT payload FROM sessions WHERE line_id=? ORDER BY rowid DESC LIMIT 1",
+                    "SELECT payload FROM latest_sessions WHERE line_id=?",
                     (lid,),
                 ).fetchone()
                 if row is not None:
