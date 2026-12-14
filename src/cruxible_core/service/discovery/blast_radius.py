@@ -264,13 +264,35 @@ class PriorDigestsResult:
 PriorDigestsLookup = Callable[[str], PriorDigestsResult | Iterable[str]]
 
 
-def _candidate_digests(
+def prior_digests_from_history(
+    history: Any,
     identity: str,
+    *,
+    limit: int | None = None,
+) -> PriorDigestsResult:
+    """Bounded per-identity lookup of prior Claim digests via an open history reader."""
+
+    cap = max(1, _MAX_PRIOR_DIGESTS if limit is None else limit)
+    path = claim_path(_short_claim_id(identity))
+    digests, truncated = history.recent_digests_by_path(path, identity=identity, limit=cap)
+    return PriorDigestsResult(digests=digests, truncated=truncated)
+
+
+def claim_candidate_digests(
+    identity: str,
+    *,
     artifact_digest: str | None,
     predecessor_digest: str | None,
     revision: int,
-    prior_digests: PriorDigestsLookup | None,
-) -> tuple[tuple[str, ...], bool]:
+    prior_digests: PriorDigestsLookup | None = None,
+) -> PriorDigestsResult:
+    """Bounded candidate digests for ``identity`` (current + predecessor + capped history).
+
+    Shared across MVCC ``has_live_dependents`` / ``compute_blast_radius`` and direct-ledger
+    scoped reads so prior-revision ``claim_input_digest`` discovery and truncation semantics
+    never drift.
+    """
+
     digests: list[str] = []
     seen: set[str] = set()
     for d in (artifact_digest, predecessor_digest):
@@ -291,14 +313,31 @@ def _candidate_digests(
             if d and d not in seen:
                 seen.add(d)
                 digests.append(d)
-    return tuple(digests), truncated
+    return PriorDigestsResult(digests=tuple(digests), truncated=truncated)
+
+
+def _candidate_digests(
+    identity: str,
+    artifact_digest: str | None,
+    predecessor_digest: str | None,
+    revision: int,
+    prior_digests: PriorDigestsLookup | None,
+) -> tuple[tuple[str, ...], bool]:
+    result = claim_candidate_digests(
+        identity,
+        artifact_digest=artifact_digest,
+        predecessor_digest=predecessor_digest,
+        revision=revision,
+        prior_digests=prior_digests,
+    )
+    return result.digests, result.truncated
 
 
 def history_prior_digests_lookup(
     instance: PlaybillInstance,
     coordinate: AcceptedProjectionCoordinate,
     *,
-    limit: int = _MAX_PRIOR_DIGESTS,
+    limit: int | None = None,
 ) -> Callable[[str], PriorDigestsResult]:
     """Lazy, bounded per-identity lookup of prior Claim digests via ``versions_by_path``."""
 
@@ -306,16 +345,14 @@ def history_prior_digests_lookup(
 
     cache: dict[str, PriorDigestsResult] = {}
     served = AcceptedCoordinate.from_internal(coordinate)
-    cap = max(1, limit)
+    cap = max(1, _MAX_PRIOR_DIGESTS if limit is None else limit)
 
     def lookup(identity: str) -> PriorDigestsResult:
         cached = cache.get(identity)
         if cached is not None:
             return cached
-        path = claim_path(_short_claim_id(identity))
         with instance.accepted_history_reader(at=served) as history:
-            digests, truncated = history.recent_digests_by_path(path, identity=identity, limit=cap)
-        result = PriorDigestsResult(digests=digests, truncated=truncated)
+            result = prior_digests_from_history(history, identity, limit=cap)
         cache[identity] = result
         return result
 
@@ -1308,6 +1345,7 @@ def proposal_blast_radius_with_slot_snapshot(
 __all__ = [
     "BlastRadiusSeed",
     "PriorDigestsResult",
+    "claim_candidate_digests",
     "claim_statement_and_pins_unchanged",
     "compute_blast_radius",
     "compute_subject_blast_radius",
@@ -1316,6 +1354,7 @@ __all__ = [
     "history_prior_digests_lookup",
     "live_slot_incumbents",
     "live_slot_incumbents_bounded",
+    "prior_digests_from_history",
     "proposal_blast_radius",
     "proposal_blast_radius_with_slot_snapshot",
     "proposal_member_blast_radius_target",

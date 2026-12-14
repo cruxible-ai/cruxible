@@ -2493,8 +2493,14 @@ def _build_scoped_in_memory_handle(
             _read_entries(staged_list)
 
             # Follow-up 1: For targeted Claim reads, fetch slot contenders on the same
-            # Subject(s), direct pin/backing dependents, and upstream pinned Claims.
+            # Subject(s), direct pin/backing dependents (including bounded prior-revision
+            # digests shared with blast_radius), and upstream pinned Claims.
             if target_claim_entries:
+                from cruxible_core.service.discovery.blast_radius import (
+                    claim_candidate_digests,
+                    prior_digests_from_history,
+                )
+
                 claim_subjects: set[str] = set()
                 claim_identities: set[str] = set()
                 claim_digests: set[str] = set()
@@ -2506,7 +2512,15 @@ def _build_scoped_in_memory_handle(
                     parsed_c = parse_claim(raw, path=entry.path)
                     claim_subjects.add(parsed_c.statement.subject.artifact_path)
                     claim_identities.add(parsed_c.identity.qualified)
-                    claim_digests.add(claim_artifact_digest(parsed_c).tagged)
+                    current_digest = claim_artifact_digest(parsed_c).tagged
+                    candidates = claim_candidate_digests(
+                        parsed_c.identity.qualified,
+                        artifact_digest=current_digest,
+                        predecessor_digest=parsed_c.lifecycle.predecessor_digest,
+                        revision=history.revision_of(entry.path, current_digest),
+                        prior_digests=lambda ident: prior_digests_from_history(history, ident),
+                    )
+                    claim_digests.update(candidates.digests)
                     for pin in parsed_c.pins:
                         if pin.target.kind == "Claim" and _CLAIM_FULL_RE.fullmatch(pin.target.name):
                             upstream_claim_paths.add(claim_path(pin.target.name))
