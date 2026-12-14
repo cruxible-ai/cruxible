@@ -3121,9 +3121,11 @@ class ProviderLocalRuntimeInvoker:
                 "acceptance_divergence",
                 "the admitted operation's signature does not reproduce its recorded digest",
             )
-        provider = accepted_provider.provider
-        if is_runtime_provider(provider) and isinstance(
-            provider.runtime_artifact.distribution, ProviderCasSourcePin
+        provider = getattr(accepted_provider, "provider", None)
+        if (
+            provider is not None
+            and is_runtime_provider(provider)
+            and isinstance(provider.runtime_artifact.distribution, ProviderCasSourcePin)
         ):
             if self._state_root is None:
                 raise ProviderLocalRuntimeRefused(
