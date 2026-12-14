@@ -29,6 +29,7 @@ from unittest.mock import patch
 import pytest
 
 from cruxible_client.contracts.accepted_attestations import parse_accepted_attestation
+from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
 from cruxible_client.contracts.claims import claim_statement_digest
 from cruxible_client.contracts.errors import CasError
 from cruxible_core.consumers.next import facts, rows
@@ -172,6 +173,10 @@ def _expected_claims(instance, before: _Snapshot, at: datetime) -> Counter[str]:
         if (match := _CLAIM_PATH.fullmatch(path)) is not None:
             claims.add(f"Claim:{match.group(1)}")
             keys.add(f"law:{path}")
+        elif path.startswith("claim-evidence/") and path.endswith(".json"):
+            content = instance.blob_at(head_oid, path) or instance.blob_at(before.oid, path)
+            if content is not None:
+                claims.add(parse_claim_evidence(content, path=path).claim.qualified)
         elif path.startswith("providers/"):
             keys.add(f"provider:Provider:{path.removeprefix('providers/')[:-5]}")
         elif path.startswith("attestations/"):

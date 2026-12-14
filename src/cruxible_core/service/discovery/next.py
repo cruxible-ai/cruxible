@@ -6,6 +6,7 @@ import base64
 import json
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from threading import RLock
@@ -183,6 +184,7 @@ from cruxible_core.service.proposals.publications import (
     ProjectionBlockRegistration,
     registered_projection_blocks,
 )
+from cruxible_core.storage.capture_metadata import capture_envelope
 from cruxible_core.storage.cas import BodyAccessContext
 from cruxible_core.storage.read_positions import read_body
 
@@ -2916,6 +2918,138 @@ def _citation_commitments(
 
 
 _CITATION_READER = BodyAccessContext(principal_id="playbill-next", can_read_body=True)
+_UNSET_SET_ARGUMENTS = object()
+
+
+def _claim_predecessor_citation_filter(
+    instance: PlaybillInstance,
+    *,
+    claim: ClaimArtifact,
+    coordinate: AcceptedProjectionCoordinate,
+    history_reader: Any = None,
+) -> tuple[CitationLineageNote | None, frozenset[str]]:
+    """Return ``(lineage_note, excluded_predecessor_captures)`` for one live Claim."""
+
+    predecessor_digest = claim.lifecycle.predecessor_digest
+    if predecessor_digest is None:
+        return None, frozenset()
+    predecessor = _historical_claim_artifact(
+        instance,
+        coordinate=coordinate,
+        identity=claim.identity.qualified,
+        digest=predecessor_digest,
+        history_reader=history_reader,
+    )
+    if predecessor is None:
+        return "predecessor_unresolved", frozenset()
+    if claim.statement != _statement_with_claim_type_digest(
+        predecessor.statement, claim.statement.claim_type_digest
+    ):
+        return None, frozenset(predecessor.backing.capture_digests)
+    return None, frozenset()
+
+
+def _citation_commitment_for_use(
+    claim: ClaimArtifact,
+    *,
+    citation_id: str,
+    cap_digest: str,
+    citation_role: str | None,
+    effective_captures: AbstractSet[str],
+    lineage_note: CitationLineageNote | None,
+    store: Any,
+    get_set_arguments: Callable[[], tuple[tuple[str, object], ...] | None],
+) -> tuple[_CitationCommitment | None, _UnavailableCitation | None]:
+    """Build one citation commitment (or unavailable record) reusing immutable Capture metadata."""
+
+    # A located section is a copy, so it does not have to contribute to
+    # the verdict. Its location still commits to drift: located own words
+    # (self_source) or an older pair's located copy (independent). A copy
+    # with no section label (unlocated own words) drops out below.
+    location_copy = citation_role == "copy"
+    if cap_digest not in effective_captures and not location_copy:
+        return None, None
+    # Present as of the read's landing position, or missing to it.
+    try:
+        envelope = capture_envelope(store, cap_digest, access=_CITATION_READER)
+    except CruxibleError:
+        return (
+            None,
+            _UnavailableCitation(
+                citation_id=citation_id,
+                capture_digest=cap_digest,
+                claim_identity=claim.identity.qualified,
+            ),
+        )
+    selector = (
+        envelope.source.selector if isinstance(envelope.source, ExternalSourceReference) else None
+    )
+    window = (
+        selector.get("working_selection") or selector.get("snapshot_selection") or selector
+        if isinstance(selector, Mapping)
+        else None
+    )
+    label = window.get("section") if isinstance(window, Mapping) else None
+    whole = bool(window.get("whole")) if isinstance(window, Mapping) else False
+    if cap_digest not in effective_captures and not isinstance(label, Mapping):
+        return None, None
+    heading_path = label.get("path") if isinstance(label, Mapping) else None
+    source_id: str | None = None
+    source_digest: str | None = None
+    source_kind: Literal["foreign", "snapshot"] | None = None
+    selector_json: str | None = None
+    if (
+        isinstance(envelope.source, ExternalSourceReference)
+        and envelope.source.coordinate_type
+        in (FOREIGN_SOURCE_COORDINATE_TYPE, SNAPSHOT_SOURCE_COORDINATE_TYPE)
+        and isinstance(envelope.source.coordinate, Mapping)
+    ):
+        observed_digest = envelope.source.coordinate.get("source_content_digest")
+        if isinstance(observed_digest, str):
+            try:
+                Sha256Value.from_tagged(observed_digest)
+            except ValueError:
+                pass
+            else:
+                source_id = envelope.source.source_identity
+                source_digest = observed_digest
+                if envelope.source.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE:
+                    source_kind = "snapshot"
+                    snap_sel = (
+                        selector.get("snapshot_selection")
+                        if isinstance(selector, Mapping)
+                        else None
+                    )
+                    if isinstance(snap_sel, Mapping):
+                        selector_json = canonical_json(snap_sel)
+                else:
+                    source_kind = "foreign"
+    selection_span = _source_selection_span(envelope)
+    return (
+        _CitationCommitment(
+            citation_id=citation_id,
+            commitment_digest=envelope.commitment.digest,
+            byte_length=envelope.commitment.byte_length or 0,
+            claim_identity=claim.identity.qualified,
+            source_id=source_id,
+            source_digest=source_digest,
+            original_start=None if selection_span is None else selection_span[0],
+            original_end=None if selection_span is None else selection_span[1],
+            lineage_note=lineage_note,
+            subject_path=claim.statement.subject.artifact_path,
+            predicate=claim.statement.predicate,
+            source_kind=source_kind,
+            selector_json=selector_json,
+            whole=whole,
+            section=(
+                tuple(str(item) for item in heading_path)
+                if isinstance(heading_path, list | tuple)
+                else None
+            ),
+            set_arguments=get_set_arguments(),
+        ),
+        None,
+    )
 
 
 def claim_citation_commitments(
@@ -2930,12 +3064,14 @@ def claim_citation_commitments(
     history_reader: Any = None,
     include_accepted_inline: bool | None = None,
     staged_live_attachments: Sequence[Any] | None = None,
+    set_arguments: object = _UNSET_SET_ARGUMENTS,
 ) -> tuple[tuple[_CitationCommitment, ...], tuple[_UnavailableCitation, ...]]:
     """One live Claim's citation commitments: what each effective citation committed to.
 
     Reads the Claim's law record, its predecessor version when it has one, and
-    the Capture envelope of each effective citation. ``claim_types`` is a
-    per-caller ClaimType memo for the restating ``set`` arguments.
+    the Capture envelope of each effective citation (reusing immutable Capture
+    metadata by digest). ``claim_types`` is a per-caller ClaimType memo for the
+    restating ``set`` arguments, which are prepared at most once per Claim.
 
     A citation whose cited Capture envelope cannot be read -- missing,
     corrupt, or refused -- is named in the second tuple instead of raising:
@@ -2976,21 +3112,14 @@ def claim_citation_commitments(
                 note_paths=None if read_context is None else read_context.note_paths,
             )
         )
-        predecessor_digest = claim.lifecycle.predecessor_digest
-        if predecessor_digest is not None:
-            predecessor = _historical_claim_artifact(
-                instance,
-                coordinate=coordinate,
-                identity=claim.identity.qualified,
-                digest=predecessor_digest,
-                history_reader=history_reader,
-            )
-            if predecessor is None:
-                lineage_note = "predecessor_unresolved"
-            elif claim.statement != _statement_with_claim_type_digest(
-                predecessor.statement, claim.statement.claim_type_digest
-            ):
-                effective_captures.difference_update(predecessor.backing.capture_digests)
+        lineage_note, excluded_predecessor = _claim_predecessor_citation_filter(
+            instance,
+            claim=claim,
+            coordinate=coordinate,
+            history_reader=history_reader,
+        )
+        if excluded_predecessor:
+            effective_captures.difference_update(excluded_predecessor)
     citation_rows: list[tuple[str, str, str | None]]
     use_accepted_inline = (
         effective_captures_override is None
@@ -3041,113 +3170,45 @@ def claim_citation_commitments(
                         citation_rows.append(
                             (use_id, str(cap_digest), None if role is None else str(role))
                         )
+    # Prepare Claim-level repair arguments once per Claim, never once per citation.
+    set_args_loaded = set_arguments is not _UNSET_SET_ARGUMENTS
+    cached_set_args: tuple[tuple[str, object], ...] | None = (
+        cast(tuple[tuple[str, object], ...] | None, set_arguments) if set_args_loaded else None
+    )
+
+    def _get_set_arguments() -> tuple[tuple[str, object], ...] | None:
+        nonlocal set_args_loaded, cached_set_args
+        if not set_args_loaded:
+            restated = _claim_set_arguments(
+                claim,
+                _claim_type_at(
+                    instance,
+                    coordinate.git_oid,
+                    claim.statement.predicate,
+                    claim_types,
+                ),
+            )
+            cached_set_args = None if restated is None else tuple(sorted(restated.items()))
+            set_args_loaded = True
+        return cached_set_args
+
     commitments: list[_CitationCommitment] = []
     unavailable: list[_UnavailableCitation] = []
     for citation_id, cap_digest, citation_role in citation_rows:
-        # A located section is a copy, so it does not have to contribute to
-        # the verdict. Its location still commits to drift: located own words
-        # (self_source) or an older pair's located copy (independent). A copy
-        # with no section label (unlocated own words) drops out below.
-        location_copy = citation_role == "copy"
-        if cap_digest not in effective_captures and not location_copy:
-            continue
-        # Present as of the read's landing position, or missing to it.
-        try:
-            envelope = parse_capture_envelope(read_body(store, cap_digest, access=_CITATION_READER))
-        except CruxibleError:
-            unavailable.append(
-                _UnavailableCitation(
-                    citation_id=citation_id,
-                    capture_digest=cap_digest,
-                    claim_identity=claim.identity.qualified,
-                )
-            )
-            continue
-        selector = (
-            envelope.source.selector
-            if isinstance(envelope.source, ExternalSourceReference)
-            else None
+        commitment, missing = _citation_commitment_for_use(
+            claim,
+            citation_id=citation_id,
+            cap_digest=cap_digest,
+            citation_role=citation_role,
+            effective_captures=effective_captures,
+            lineage_note=lineage_note,
+            store=store,
+            get_set_arguments=_get_set_arguments,
         )
-        window = (
-            selector.get("working_selection") or selector.get("snapshot_selection") or selector
-            if isinstance(selector, Mapping)
-            else None
-        )
-        label = window.get("section") if isinstance(window, Mapping) else None
-        whole = bool(window.get("whole")) if isinstance(window, Mapping) else False
-        if cap_digest not in effective_captures and not isinstance(label, Mapping):
-            continue
-        heading_path = label.get("path") if isinstance(label, Mapping) else None
-        source_id: str | None = None
-        source_digest: str | None = None
-        source_kind: Literal["foreign", "snapshot"] | None = None
-        selector_json: str | None = None
-        if (
-            isinstance(envelope.source, ExternalSourceReference)
-            and envelope.source.coordinate_type
-            in (FOREIGN_SOURCE_COORDINATE_TYPE, SNAPSHOT_SOURCE_COORDINATE_TYPE)
-            and isinstance(envelope.source.coordinate, Mapping)
-        ):
-            observed_digest = envelope.source.coordinate.get("source_content_digest")
-            if isinstance(observed_digest, str):
-                try:
-                    Sha256Value.from_tagged(observed_digest)
-                except ValueError:
-                    pass
-                else:
-                    source_id = envelope.source.source_identity
-                    source_digest = observed_digest
-                    if envelope.source.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE:
-                        source_kind = "snapshot"
-                        snap_sel = (
-                            selector.get("snapshot_selection")
-                            if isinstance(selector, Mapping)
-                            else None
-                        )
-                        if isinstance(snap_sel, Mapping):
-                            selector_json = canonical_json(snap_sel)
-                    else:
-                        source_kind = "foreign"
-        selection_span = _source_selection_span(envelope)
-        commitments.append(
-            _CitationCommitment(
-                citation_id=citation_id,
-                commitment_digest=envelope.commitment.digest,
-                byte_length=envelope.commitment.byte_length or 0,
-                claim_identity=claim.identity.qualified,
-                source_id=source_id,
-                source_digest=source_digest,
-                original_start=None if selection_span is None else selection_span[0],
-                original_end=None if selection_span is None else selection_span[1],
-                lineage_note=lineage_note,
-                subject_path=claim.statement.subject.artifact_path,
-                predicate=claim.statement.predicate,
-                source_kind=source_kind,
-                selector_json=selector_json,
-                whole=whole,
-                section=(
-                    tuple(str(item) for item in heading_path)
-                    if isinstance(heading_path, list | tuple)
-                    else None
-                ),
-                set_arguments=(
-                    None
-                    if (
-                        restated := _claim_set_arguments(
-                            claim,
-                            _claim_type_at(
-                                instance,
-                                coordinate.git_oid,
-                                claim.statement.predicate,
-                                claim_types,
-                            ),
-                        )
-                    )
-                    is None
-                    else tuple(sorted(restated.items()))
-                ),
-            )
-        )
+        if commitment is not None:
+            commitments.append(commitment)
+        elif missing is not None:
+            unavailable.append(missing)
     return tuple(commitments), tuple(unavailable)
 
 

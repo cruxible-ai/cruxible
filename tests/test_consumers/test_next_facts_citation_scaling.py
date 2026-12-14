@@ -1,0 +1,1304 @@
+"""Incremental citation scaling and lifecycle parity for ``next/facts``.
+
+Enforces ``dev.law/per-change-cost-invariant-at-scale`` for
+``dev.roadmap_item/core-080-facts-citation-scaling-followup``: attaching or
+retiring a single ``ClaimEvidenceAttachment`` on a live Claim with N existing
+citations (4 -> 40 -> 400) runs in bounded O(1) work across full worker
+catch-up (SQLite VM steps/statements, CAS/Capture envelope reads, attachment
+blob reads, and derived row writes), prepares Claim-level repair arguments
+once per Claim, reuses immutable Capture metadata, and maintains bit-for-bit
+parity with ``rebuilt_tables`` and ``_oracle_claim_rows`` across add, retire,
+Claim revision/replacement/retirement, evidence unavailability/recovery,
+workspace and snapshot source drift, and ``next.expire`` freshness deadlines.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import sqlite3
+from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+from cruxible_client.authoring.write_evidence import observe_evidence
+from cruxible_client.contracts import claim_evidence_attachments
+from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactLifecycle
+from cruxible_client.contracts.authoring.models import (
+    SnapshotSelectionObservation,
+    SnapshotSelectionSelector,
+)
+from cruxible_client.contracts.captures import parse_capture_envelope
+from cruxible_client.contracts.cas_contracts import BodyAccessContext
+from cruxible_client.contracts.claim_evidence_attachments import (
+    ClaimEvidenceAttachment,
+    claim_evidence_id,
+    claim_evidence_path,
+    parse_claim_evidence,
+    render_claim_evidence,
+)
+from cruxible_client.contracts.claim_types import (
+    ClaimEvidenceFreshness,
+    ClaimFreshnessDuration,
+    ClaimType,
+    claim_type_path,
+    render_claim_type,
+)
+from cruxible_client.contracts.claims import (
+    ClaimBacking,
+    claim_artifact_digest,
+    claim_path,
+    claim_statement_digest,
+    parse_claim,
+)
+from cruxible_client.contracts.proposal_models import AuthenticatedActor
+from cruxible_client.contracts.sources import SnapshotSourceSpec
+from cruxible_client.contracts.write import FileEvidence, WriteRequest
+from cruxible_core.consumers.next import NEXT_QUEUE, facts
+from cruxible_core.governance.keys import generate_client_principal_key
+from cruxible_core.indexes.projection import AcceptedCoordinate
+from cruxible_core.proposals.proposals import evaluate_proposal_tree
+from cruxible_core.proposals.settlement import ChangeActorBinding
+from cruxible_core.runtime import playbill_api
+from cruxible_core.runtime.instance import PlaybillInstance
+from cruxible_core.runtime.permissions import reset_permissions
+from cruxible_core.runtime.playbill_manager import get_playbill_manager
+from cruxible_core.server.credentials import reset_runtime_credential_store
+from cruxible_core.server.registry import get_registry, reset_registry
+from cruxible_core.service.authoring.write_verbs import WriteCaller, service_playbill_write
+from cruxible_core.service.discovery import next as next_module
+from cruxible_core.service.discovery.next import (
+    NextDriftObservation,
+    NextRequest,
+    NextWorkspaceObservation,
+    claim_citation_commitments,
+    service_playbill_next,
+)
+from cruxible_core.service.evidence import evidence as ev_mod
+from cruxible_core.storage import capture_metadata
+from cruxible_core.triggers.journal import journal_path
+from tests.core_support._write_support import _REPORTS_CATALOG, KIND, seed_write_vocabulary
+from tests.support.internal_triggers import fire_internal_triggers
+from tests.test_consumers.test_next_queue import _maintained_workspace_reads, _oracle_only
+from tests.test_evidence.test_slot_verdict_reuse import _rewrite_in_place
+from tests.test_integration.test_next_closed_loop import _access
+from tests.test_scale import _counters
+from tests.test_scale._counters import counting, trace_sqlite
+
+_READ = BodyAccessContext(principal_id="citation-scaling-test", can_read_body=True)
+_WI1 = f"{KIND}/wi-1"
+
+
+def _caller() -> WriteCaller:
+    return WriteCaller(
+        actor=AuthenticatedActor(actor_id="operator"),
+        may_approve=True,
+        may_activate=True,
+    )
+
+
+@contextmanager
+def _isolated_state(tmp_path: Path) -> Iterator[Path]:
+    state = tmp_path / "state"
+    prev_env = os.environ.get("CRUXIBLE_STATE_ROOT")
+    os.environ["CRUXIBLE_STATE_ROOT"] = str(state)
+    orig_prefixes = _counters._prefixes
+    _counters._prefixes = lambda path: (*orig_prefixes(path), "/dev/fd", "/proc/self/fd")
+    reset_permissions()
+    reset_registry()
+    reset_runtime_credential_store()
+    get_playbill_manager().clear()
+    try:
+        with trace_sqlite(state):
+            yield state
+    finally:
+        _counters._prefixes = orig_prefixes
+        get_playbill_manager().clear()
+        reset_runtime_credential_store()
+        reset_registry()
+        reset_permissions()
+        if prev_env is None:
+            os.environ.pop("CRUXIBLE_STATE_ROOT", None)
+        else:
+            os.environ["CRUXIBLE_STATE_ROOT"] = prev_env
+
+
+def _init_world(
+    tmp_path: Path,
+    *,
+    inst_id: str,
+    stale_after_seconds: int | None = None,
+    include_replace: bool = False,
+) -> tuple[PlaybillInstance, Path]:
+    reg = get_registry().create_governed_instance_with_id(inst_id)
+    owner = generate_client_principal_key(
+        tmp_path / f"custody-{inst_id}",
+        principal_id="operator",
+        kind="ordinary",
+        forbidden_roots=(Path(reg.record.location),),
+    )
+    playbill_api.playbill_init(inst_id, principals=(owner.principal,))
+    instance = get_playbill_manager().get(inst_id)
+    seed_write_vocabulary(instance, actor_id="operator")
+
+    head = instance.accepted_coordinate()
+    tree = dict(instance.tree_at(head.git_oid))
+    base_ct = ClaimType.model_validate_json(tree[claim_type_path(f"{KIND}.measured")])
+    title_ct = ClaimType.model_validate_json(tree[claim_type_path(f"{KIND}.title")])
+
+    accum_update: dict[str, Any] = {
+        "identity": title_ct.identity.model_copy(update={"name": f"{KIND}.accum_metric"}),
+        "predicate": f"{KIND}.accum_metric",
+        "revision_evidence": "accumulate",
+        "evidence_requirement": "captured",
+        "evidence_admission_policy": base_ct.evidence_admission_policy,
+    }
+    if stale_after_seconds is not None:
+        accum_update["evidence_freshness"] = ClaimEvidenceFreshness(
+            stale_after=ClaimFreshnessDuration(microseconds=stale_after_seconds * 1_000_000)
+        )
+    accum_ct = title_ct.model_copy(update=accum_update)
+    tree[claim_type_path(f"{KIND}.accum_metric")] = render_claim_type(accum_ct)
+
+    if include_replace:
+        replace_ct = title_ct.model_copy(
+            update={
+                "identity": title_ct.identity.model_copy(update={"name": f"{KIND}.replace_metric"}),
+                "predicate": f"{KIND}.replace_metric",
+                "revision_evidence": "replace",
+                "evidence_requirement": "captured",
+                "evidence_admission_policy": base_ct.evidence_admission_policy,
+            }
+        )
+        tree[claim_type_path(f"{KIND}.replace_metric")] = render_claim_type(replace_ct)
+
+    evaluated = evaluate_proposal_tree(
+        base_tree=instance.tree_at(head.git_oid),
+        current_tree=instance.tree_at(head.git_oid),
+        proposed_tree=tree,
+        current=head,
+        bodies=instance.body_store(),
+        timestamp="2026-12-03T12:00:00.000000Z",
+        rebased=False,
+        actor_id="operator",
+    )
+    assert evaluated.candidate is not None
+    instance.settle_and_activate(
+        base=head,
+        candidate_tree=evaluated.tree,
+        candidate=evaluated.candidate,
+        approvals=(),
+        actor_binding=ChangeActorBinding(actor_id="operator"),
+        proposal_actor_id="operator",
+    )
+
+    ws = tmp_path / f"ws-{inst_id}"
+    (ws / ".cruxible").mkdir(parents=True, exist_ok=True)
+    (ws / ".cruxible" / "files.yaml").write_text(_REPORTS_CATALOG, encoding="utf-8")
+    return instance, ws
+
+
+def _catch_up_facts(instance: PlaybillInstance, *, inst_id: str, now: datetime) -> None:
+    facts._PART.match(instance, now=now, daemon_id="test")
+    mgr = SimpleNamespace(get=lambda _id: instance)
+    for work in facts._PART.due(instance, now=now):
+        facts._PART.run(mgr, inst_id, work, now=now)
+
+
+def _drain_next_queue(instance: PlaybillInstance, *, inst_id: str, now: datetime) -> None:
+    fire_internal_triggers(instance, now=now)
+    mgr = SimpleNamespace(get=lambda _id: instance)
+    for _pass in range(16):
+        NEXT_QUEUE.match(instance, now=now, daemon_id="test")
+        units = tuple(NEXT_QUEUE.due(instance, now=now))
+        if not units:
+            return
+        for work in units:
+            NEXT_QUEUE.run(mgr, inst_id, work, now=now)
+    raise AssertionError("NEXT_QUEUE did not quiesce")
+
+
+def _assert_facts_and_oracle_parity(
+    instance: PlaybillInstance,
+    *,
+    at: datetime,
+    workspace_observation: NextWorkspaceObservation | None = None,
+) -> Any:
+    stored = facts.stored_tables(instance)
+    assert stored is not None
+    rebuilt = facts.rebuilt_tables(instance, at=at)
+    for table in facts.TABLES:
+        assert stored[table] == rebuilt[table], f"rebuilt parity mismatch on {table}"
+
+    request = NextRequest(
+        at=AcceptedCoordinate.from_internal(instance.accepted_coordinate()),
+        evaluation_time=at,
+        access_profile=_access(),
+        workspace_observation=workspace_observation,
+    )
+    with (
+        patch.object(next_module, "_oracle_claim_rows", side_effect=AssertionError("folded")),
+        _maintained_workspace_reads(),
+    ):
+        served = service_playbill_next(instance, request=request)
+    with _oracle_only():
+        oracle = service_playbill_next(instance, request=request)
+    assert served.model_dump_json() == oracle.model_dump_json()
+    assert served.result_digest == oracle.result_digest
+    return served
+
+
+def _write_file_evidence(
+    instance: PlaybillInstance,
+    ws: Path,
+    *,
+    subject: str,
+    field: str,
+    value: Any,
+    line_text: str,
+    because: str,
+    full_ids: bool = True,
+) -> Any:
+    (ws / "reports.md").write_text(f"# Reports\n\n{line_text}\n", encoding="utf-8")
+    ev = observe_evidence(FileEvidence.parse(f"reports.md#{line_text}"), workspace=ws)
+    assert ev is not None
+    req = WriteRequest.model_validate(
+        {
+            "changes": [
+                {
+                    "op": "set",
+                    "subject": subject,
+                    "field": field,
+                    "value": value,
+                    "evidence": ev.model_dump(mode="json"),
+                }
+            ],
+            "because": because,
+            "accept": "if_allowed",
+            "surface": "sdk",
+            "full_ids": full_ids,
+        }
+    )
+    out = service_playbill_write(instance, request=req, caller=_caller())
+    assert out.status == "accepted", out
+    return out
+
+
+def _seed_many_distinct_attachments(
+    instance: PlaybillInstance,
+    ws: Path,
+    *,
+    target_citations: int,
+    field: str = "accum_metric",
+    value: str = "steady",
+) -> str:
+    """Seed 1 inline citation + ``target_citations - 1`` distinct ClaimEvidenceAttachments.
+
+    Produces genuine daemon-signed workspace-file Captures in batches of 32
+    (``MAX_WRITE_EVIDENCE_ITEMS``) through ``service_playbill_write`` on a
+    staging Subject, then activates ``target_citations - 1`` distinct single-citation
+    ``ClaimEvidenceAttachment`` artifacts on ``_WI1`` in one governed proposal and
+    retires the staging Claim so every citation is a real accepted ledger artifact.
+    """
+
+    assert target_citations >= 1
+    first = _write_file_evidence(
+        instance,
+        ws,
+        subject=_WI1,
+        field=field,
+        value=value,
+        line_text="observation line 0000 payload",
+        because="Seed base Claim",
+    )
+    claim_id = first.changes[0].claim
+    assert claim_id is not None
+    if target_citations == 1:
+        return claim_id
+
+    needed = target_citations - 1
+    batch_size = 32
+    produced_count = 0
+    idx = 1
+    while produced_count < needed:
+        chunk = min(batch_size, needed - produced_count)
+        lines = [f"observation line {idx + k:04d} payload" for k in range(chunk)]
+        idx += chunk
+        (ws / "reports.md").write_text("# Reports\n\n" + "\n".join(lines) + "\n", encoding="utf-8")
+        evs = []
+        for line in lines:
+            ev = observe_evidence(FileEvidence.parse(f"reports.md#{line}"), workspace=ws)
+            assert ev is not None
+            evs.append(ev.model_dump(mode="json"))
+        req = WriteRequest.model_validate(
+            {
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": _WI1,
+                        "field": field,
+                        "value": value,
+                        "evidence": evs if len(evs) > 1 else evs[0],
+                    }
+                ],
+                "because": f"Seed capture batch {produced_count}",
+                "accept": "if_allowed",
+                "surface": "sdk",
+                "full_ids": True,
+            }
+        )
+        out = service_playbill_write(instance, request=req, caller=_caller())
+        assert out.status == "accepted", out
+        produced_count += chunk
+
+    # Split the batched ClaimEvidenceAttachments into one live attachment per
+    # Capture so ``claim_evidence`` also scales 4 -> 40 -> 400 (all direct-admitted).
+    head = instance.accepted_coordinate()
+    base_raw = instance.blob_at(head.git_oid, claim_path(claim_id))
+    assert base_raw is not None
+    base_claim = parse_claim(base_raw, path=claim_path(claim_id))
+    inline_captures = set(base_claim.backing.capture_digests)
+    with instance.bind_accepted_projection(head) as proj:
+        batch_att_paths = [
+            str(r[0])
+            for r in proj.typed.connection.execute(
+                "SELECT path FROM claim_evidence WHERE claim_identity=? AND lifecycle='live' "
+                "ORDER BY path",
+                (f"Claim:{claim_id}",),
+            ).fetchall()
+        ]
+    produced_citations: list[tuple[str, Any]] = []
+    provenance_pins: tuple[Any, ...] = ()
+    tree = dict(instance.tree_at(head.git_oid))
+    for att_path in batch_att_paths:
+        batch_att = parse_claim_evidence(tree[att_path], path=att_path)
+        if not provenance_pins:
+            provenance_pins = batch_att.pins
+        if len(batch_att.backing.capture_digests) == 1:
+            continue
+        for cit in batch_att.backing.citations:
+            if cit.capture_digest not in inline_captures:
+                produced_citations.append((cit.capture_digest, cit))
+        retired_batch = batch_att.model_copy(
+            update={
+                "lifecycle": ArtifactLifecycle(
+                    state="retired",
+                    predecessor_digest=claim_evidence_attachments.claim_evidence_digest(
+                        batch_att
+                    ).tagged,
+                )
+            }
+        )
+        tree[att_path] = render_claim_evidence(retired_batch)
+
+    if produced_citations:
+        base_artifact_digest = claim_artifact_digest(base_claim).tagged
+        base_statement_digest = claim_statement_digest(base_claim.statement).tagged
+        for cap_d, cit in produced_citations:
+            ev_id = claim_evidence_id(
+                base_claim.identity,
+                claim_artifact_digest=base_artifact_digest,
+                claim_statement_digest=base_statement_digest,
+                citations=(cit,),
+            )
+            attachment = ClaimEvidenceAttachment(
+                identity=ArtifactIdentity(kind="ClaimEvidence", name=ev_id),
+                claim=base_claim.identity,
+                claim_artifact_digest=base_artifact_digest,
+                claim_statement_digest=base_statement_digest,
+                backing=ClaimBacking(
+                    referent_context=base_claim.backing.referent_context,
+                    capture_digests=(cap_d,),
+                    citations=(cit,),
+                ),
+                pins=provenance_pins,
+            )
+            tree[claim_evidence_path(ev_id)] = render_claim_evidence(attachment)
+
+        evaluated = evaluate_proposal_tree(
+            base_tree=instance.tree_at(head.git_oid),
+            current_tree=instance.tree_at(head.git_oid),
+            proposed_tree=tree,
+            current=head,
+            bodies=instance.body_store(),
+            producer_receipt_resolver=instance.capture_verification_context(),
+            timestamp=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            rebased=False,
+            actor_id="operator",
+        )
+        assert evaluated.candidate is not None, evaluated.diagnostics
+        instance.settle_and_activate(
+            base=head,
+            candidate_tree=evaluated.tree,
+            candidate=evaluated.candidate,
+            approvals=(),
+            actor_binding=ChangeActorBinding(actor_id="operator"),
+            proposal_actor_id="operator",
+        )
+    return claim_id
+
+
+def _retire_attachments(
+    instance: PlaybillInstance,
+    att_paths: tuple[str, ...],
+    *,
+    timestamp: str,
+) -> None:
+    head = instance.accepted_coordinate()
+    tree = dict(instance.tree_at(head.git_oid))
+    for att_path in att_paths:
+        raw = tree[att_path]
+        att = parse_claim_evidence(raw, path=att_path)
+        retired = att.model_copy(
+            update={
+                "lifecycle": ArtifactLifecycle(
+                    state="retired",
+                    predecessor_digest=claim_evidence_attachments.claim_evidence_digest(att).tagged,
+                )
+            }
+        )
+        tree[att_path] = render_claim_evidence(retired)
+    evaluated = evaluate_proposal_tree(
+        base_tree=instance.tree_at(head.git_oid),
+        current_tree=instance.tree_at(head.git_oid),
+        proposed_tree=tree,
+        current=head,
+        bodies=instance.body_store(),
+        producer_receipt_resolver=instance.capture_verification_context(),
+        timestamp=timestamp,
+        rebased=False,
+        actor_id="operator",
+    )
+    assert evaluated.candidate is not None, evaluated.diagnostics
+    instance.settle_and_activate(
+        base=head,
+        candidate_tree=evaluated.tree,
+        candidate=evaluated.candidate,
+        approvals=(),
+        actor_binding=ChangeActorBinding(actor_id="operator"),
+        proposal_actor_id="operator",
+    )
+
+
+def _statement_runs(window: Any, needle: str) -> int:
+    total = 0
+    for stmt, paths in window.paths.items():
+        if needle in stmt:
+            total += sum(count for (kind, _), count in paths.items() if kind == "runs")
+    return total
+
+
+def _deadline(instance: PlaybillInstance) -> datetime | None:
+    if not journal_path(instance).exists():
+        return None
+    with sqlite3.connect(journal_path(instance)) as conn:
+        row = conn.execute(
+            "SELECT due_at FROM deadlines WHERE name=?", (facts.NEXT_EXPIRE,)
+        ).fetchone()
+    return None if row is None else datetime.fromisoformat(str(row[0]).replace("Z", "+00:00"))
+
+
+def _stage_snapshot(
+    instance: PlaybillInstance, *, source_id: str, payload: bytes, replace: bool = False
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+    instance.body_store().store(payload)
+    src: dict[str, Any] = {
+        "source_id": source_id,
+        "spec": SnapshotSourceSpec(body_digest=digest, byte_length=len(payload)).model_dump(
+            mode="json"
+        ),
+    }
+    if replace:
+        src["replace"] = True
+    obs = SnapshotSelectionObservation(
+        source_id=source_id,
+        source_content_digest=digest,
+        source_byte_length=len(payload),
+        selector=SnapshotSelectionSelector(mode="whole"),
+        selected_bytes_digest=digest,
+    )
+    ev: dict[str, Any] = {
+        "kind": "snapshot",
+        "source_id": source_id,
+        "whole": True,
+        "observation": obs.model_dump(mode="json"),
+    }
+    if replace:
+        ev["replace"] = True
+    return src, ev
+
+
+def test_incremental_attachment_add_is_o1_across_4_40_400_citations(tmp_path: Path) -> None:
+    """dev.law/per-change-cost-invariant-at-scale: +1 citation catch-up is O(1) at 4/40/400."""
+
+    metrics: dict[int, dict[str, int]] = {}
+    now = datetime.now(UTC) + timedelta(minutes=1)
+    for n in (4, 40, 400):
+        with _isolated_state(tmp_path / f"run_{n}") as state:
+            inst_id = f"inst_scale_{n}"
+            instance, ws = _init_world(tmp_path / f"run_{n}", inst_id=inst_id)
+            claim_id = _seed_many_distinct_attachments(instance, ws, target_citations=n)
+            _catch_up_facts(instance, inst_id=inst_id, now=now)
+
+            head = instance.accepted_coordinate()
+            with instance.bind_accepted_projection(head) as proj:
+                att_count = int(
+                    proj.typed.connection.execute(
+                        "SELECT count(*) FROM claim_evidence "
+                        "WHERE claim_identity=? AND lifecycle='live'",
+                        (f"Claim:{claim_id}",),
+                    ).fetchone()[0]
+                )
+                use_count = int(
+                    proj.typed.connection.execute(
+                        "SELECT count(*) FROM citation_uses "
+                        "WHERE owner_kind='Claim' AND owner_key=?",
+                        (f"Claim:{claim_id}",),
+                    ).fetchone()[0]
+                )
+            assert att_count == n - 1
+            assert use_count == n
+
+            # Attach ONE new citation through the public write verb.
+            _write_file_evidence(
+                instance,
+                ws,
+                subject=_WI1,
+                field="accum_metric",
+                value="steady",
+                line_text=f"measured incremental citation {n:04d}",
+                because=f"Measured +1 citation at N={n}",
+            )
+
+            # Normalize the MVCC connection pool (steady-state daemon), while
+            # clearing Capture/availability memos so even a cold metadata cache
+            # reads ONLY the 1 new Capture, never the N unchanged ones.
+            with instance.bind_accepted_projection(instance.accepted_coordinate()):
+                pass
+            capture_metadata._ENVELOPES.clear()
+            ev_mod._AVAILABILITY_MEMO.clear()
+
+            extra: Counter[str] = Counter()
+            orig_parse_att = claim_evidence_attachments.parse_claim_evidence
+
+            def counted_parse_att(*args: Any, **kwargs: Any) -> Any:
+                extra["parse_claim_evidence"] += 1
+                return orig_parse_att(*args, **kwargs)
+
+            with (
+                patch.object(claim_evidence_attachments, "parse_claim_evidence", counted_parse_att),
+                counting(state) as window,
+            ):
+                _catch_up_facts(instance, inst_id=inst_id, now=now)
+
+            _assert_facts_and_oracle_parity(instance, at=now)
+            stored_after = facts.stored_tables(instance)
+            assert stored_after is not None
+            vi = facts._FACT_COLUMNS.index("verdict_json")
+            claim_rows = [r for r in stored_after["claim_facts"] if r[0] == f"Claim:{claim_id}"]
+            assert len(claim_rows) == 1
+            verdict_after = facts.decode_verdict(str(claim_rows[0][vi]), evaluation_time=now)
+            assert sum(len(c.evidence_digests) for c in verdict_after.control_components) == n + 1
+            assert (
+                len(
+                    [r for r in stored_after["citation_commitments"] if r[0] == f"Claim:{claim_id}"]
+                )
+                == n + 1
+            )
+
+            metrics[n] = {
+                "sql_vm_steps": window.counts["sql_vm_steps"],
+                "sql_statements": window.counts["sql_statements"],
+                "cas_body_reads": window.counts["cas_body_reads"],
+                "git_blob_reads": window.counts["git_blob_reads"],
+                "parse_claim_evidence": extra["parse_claim_evidence"],
+                "cit_inserts": _statement_runs(window, "INSERT INTO citation_commitments"),
+                "cit_deletes": _statement_runs(window, "DELETE FROM citation_commitments"),
+                "cb_inserts": _statement_runs(window, "INSERT INTO capture_bodies"),
+                "cb_deletes": _statement_runs(window, "DELETE FROM capture_bodies"),
+                "fr_inserts": _statement_runs(window, "INSERT OR IGNORE INTO fact_reads"),
+                "fr_deletes": _statement_runs(window, "DELETE FROM fact_reads"),
+                "mvcc_ce_scans": _statement_runs(window, "FROM claim_evidence"),
+            }
+
+    for n in (4, 40, 400):
+        m = metrics[n]
+        assert m["parse_claim_evidence"] == 1, (n, m)
+        assert m["git_blob_reads"] == 1, (n, m)
+        # SQLite trace counts outer statement + nested trigger sub-statements:
+        # 1 citation insert (+6 triggers = 7), 1 PK delete check matching 0 rows (= 1),
+        # 2 capture_bodies inserts (+triggers = 8), 0 capture_bodies deletes,
+        # 3 fact_reads inserts (+triggers = 9), 0 fact_reads deletes.
+        assert m["cit_inserts"] == 7, (n, m)
+        assert m["cit_deletes"] == 1, (n, m)
+        assert m["cb_inserts"] == 8, (n, m)
+        assert m["cb_deletes"] == 0, (n, m)
+        assert m["fr_inserts"] <= 12, (n, m)
+        assert m["fr_deletes"] == 0, (n, m)
+        assert m["mvcc_ce_scans"] == 0, (n, m)
+        # Cold cache reads ONLY the 1 new Capture, never the N unchanged ones.
+        assert m["cas_body_reads"] == 1, (n, m)
+
+    # Bounded O(1) SQL, blob, CAS, and derived-write work across 100x growth (4 -> 40 -> 400).
+    assert metrics[40]["sql_statements"] <= metrics[4]["sql_statements"] + 10, metrics
+    assert metrics[400]["sql_statements"] <= metrics[4]["sql_statements"] + 10, metrics
+    assert metrics[40]["sql_vm_steps"] <= int(metrics[4]["sql_vm_steps"] * 1.15) + 500, metrics
+    assert metrics[400]["sql_vm_steps"] <= int(metrics[4]["sql_vm_steps"] * 1.15) + 500, metrics
+    assert metrics[400]["cas_body_reads"] == metrics[4]["cas_body_reads"], metrics
+    assert metrics[400]["git_blob_reads"] == metrics[4]["git_blob_reads"], metrics
+    assert metrics[400]["cit_inserts"] == metrics[4]["cit_inserts"], metrics
+    assert metrics[400]["cb_inserts"] == metrics[4]["cb_inserts"], metrics
+    assert metrics[400]["fr_inserts"] == metrics[4]["fr_inserts"], metrics
+
+
+def test_claim_citation_commitments_reuses_capture_metadata_and_preps_repair_args_once(
+    tmp_path: Path,
+) -> None:
+    """Repair arguments are computed once per Claim and Capture envelopes are reused."""
+
+    with _isolated_state(tmp_path) as state:
+        instance, ws = _init_world(tmp_path, inst_id="inst_helper_reuse")
+        claim_id = _seed_many_distinct_attachments(instance, ws, target_citations=40)
+        head = instance.accepted_coordinate()
+        raw = instance.blob_at(head.git_oid, claim_path(claim_id))
+        assert raw is not None
+        claim = parse_claim(raw, path=claim_path(claim_id))
+
+        set_arg_calls = 0
+        orig_set_args = next_module._claim_set_arguments
+
+        def counted_set_args(*args: Any, **kwargs: Any) -> Any:
+            nonlocal set_arg_calls
+            set_arg_calls += 1
+            return orig_set_args(*args, **kwargs)
+
+        capture_metadata._ENVELOPES.clear()
+        store = instance.body_store()
+        with patch.object(next_module, "_claim_set_arguments", counted_set_args):
+            first_cits, first_unavail = claim_citation_commitments(
+                instance, claim=claim, coordinate=head, store=store, claim_types={}
+            )
+        assert len(first_cits) == 40
+        assert first_unavail == ()
+        assert set_arg_calls == 1
+
+        # Second call reuses immutable Capture metadata from capture_envelope cache.
+        with counting(state) as window:
+            second_cits, second_unavail = claim_citation_commitments(
+                instance, claim=claim, coordinate=head, store=store, claim_types={}
+            )
+        assert second_cits == first_cits
+        assert second_unavail == ()
+        assert window.counts["cas_body_reads"] == 0
+
+
+def test_attachment_retirement_middle_rebind_and_final_parity(tmp_path: Path) -> None:
+    """Retiring middle, rebinding, or retiring all attachments stays exact with oracle."""
+
+    with _isolated_state(tmp_path) as state:
+        inst_id = "inst_retire"
+        instance, ws = _init_world(tmp_path, inst_id=inst_id)
+        claim_id = _seed_many_distinct_attachments(instance, ws, target_citations=12)
+        # Add one more citation later so its observed_at is the active lower_us;
+        # earlier attachments do not sit on lower_us and retire via O(1) patch.
+        _write_file_evidence(
+            instance,
+            ws,
+            subject=_WI1,
+            field="accum_metric",
+            value="steady",
+            line_text="newest anchor observation",
+            because="Add newest attachment",
+        )
+        now = datetime.now(UTC) + timedelta(minutes=2)
+        _catch_up_facts(instance, inst_id=inst_id, now=now)
+        _assert_facts_and_oracle_parity(instance, at=now)
+
+        head = instance.accepted_coordinate()
+        with instance.bind_accepted_projection(head) as proj:
+            att_rows = proj.typed.connection.execute(
+                "SELECT path FROM claim_evidence WHERE claim_identity=? AND lifecycle='live' "
+                "ORDER BY path",
+                (f"Claim:{claim_id}",),
+            ).fetchall()
+        att_paths = [str(r[0]) for r in att_rows]
+        assert len(att_paths) == 12
+
+        # Pick an older attachment (not the newest anchor) to verify O(1) incremental retirement.
+        middle_path = att_paths[0]
+        _retire_attachments(
+            instance,
+            (middle_path,),
+            timestamp=(now + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        )
+        t1 = now + timedelta(seconds=2)
+        with counting(state) as window:
+            _catch_up_facts(instance, inst_id=inst_id, now=t1)
+        # 1 deleted citation row (+7 SQLite trigger sub-statements = 8 runs), 0 rewrites.
+        assert _statement_runs(window, "DELETE FROM citation_commitments") == 8
+        assert _statement_runs(window, "INSERT INTO citation_commitments") == 0
+        assert _statement_runs(window, "FROM claim_evidence") == 0
+        assert window.counts["cas_body_reads"] == 0
+        _assert_facts_and_oracle_parity(instance, at=t1)
+
+        # Rebind one live attached citation through the public rebind verb.
+        target_att = parse_claim_evidence(
+            instance.blob_at(instance.accepted_coordinate().git_oid, att_paths[1]) or b"",
+            path=att_paths[1],
+        )
+        target_cit_id = target_att.backing.citations[0].citation_id
+        (ws / "reports.md").write_text("# Reports\n\nrebound citation line\n", encoding="utf-8")
+        rebound_ev = observe_evidence(
+            FileEvidence.parse("reports.md#rebound citation line"), workspace=ws
+        )
+        assert rebound_ev is not None
+        rebound = service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {
+                    "changes": [
+                        {
+                            "op": "rebind",
+                            "target": claim_id,
+                            "citation": target_cit_id,
+                            "evidence": rebound_ev.model_dump(mode="json"),
+                        }
+                    ],
+                    "because": "Rebind one attached citation",
+                    "accept": "if_allowed",
+                    "surface": "sdk",
+                }
+            ),
+            caller=_caller(),
+        )
+        assert rebound.status == "accepted", rebound
+        t2 = now + timedelta(seconds=4)
+        _catch_up_facts(instance, inst_id=inst_id, now=t2)
+        _assert_facts_and_oracle_parity(instance, at=t2)
+
+        # Retire ALL remaining live attachments (including the final attachment).
+        head2 = instance.accepted_coordinate()
+        with instance.bind_accepted_projection(head2) as proj:
+            remaining = tuple(
+                str(r[0])
+                for r in proj.typed.connection.execute(
+                    "SELECT path FROM claim_evidence WHERE claim_identity=? AND lifecycle='live' "
+                    "ORDER BY path",
+                    (f"Claim:{claim_id}",),
+                ).fetchall()
+            )
+        assert remaining
+        _retire_attachments(
+            instance,
+            remaining,
+            timestamp=(t2 + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        )
+        t3 = t2 + timedelta(seconds=2)
+        _catch_up_facts(instance, inst_id=inst_id, now=t3)
+        stored = facts.stored_tables(instance)
+        assert stored is not None
+        # Only the original inline citation remains for this Claim.
+        claim_cits = [r for r in stored["citation_commitments"] if r[0] == f"Claim:{claim_id}"]
+        assert len(claim_cits) == 1
+        _assert_facts_and_oracle_parity(instance, at=t3)
+
+
+def test_claim_revision_replace_and_retirement_clear_superseded_attachments(tmp_path: Path) -> None:
+    """Replace A -> B -> A clears superseded attachments; retiring Claim clears all citations."""
+
+    with _isolated_state(tmp_path):
+        inst_id = "inst_replace_retire"
+        instance, ws = _init_world(tmp_path, inst_id=inst_id, include_replace=True)
+        now = datetime.now(UTC) + timedelta(minutes=1)
+
+        out_a1 = _write_file_evidence(
+            instance,
+            ws,
+            subject=_WI1,
+            field="replace_metric",
+            value="alpha",
+            line_text="alpha evidence one",
+            because="Set alpha first",
+        )
+        claim_id = out_a1.changes[0].claim
+        assert claim_id is not None
+        _write_file_evidence(
+            instance,
+            ws,
+            subject=_WI1,
+            field="replace_metric",
+            value="alpha",
+            line_text="alpha evidence two",
+            because="Attach second alpha evidence",
+        )
+        _catch_up_facts(instance, inst_id=inst_id, now=now)
+        stored_a = facts.stored_tables(instance)
+        assert stored_a is not None
+        assert (
+            len([r for r in stored_a["citation_commitments"] if r[0] == f"Claim:{claim_id}"]) == 2
+        )
+        _assert_facts_and_oracle_parity(instance, at=now)
+
+        # Revise alpha -> beta under replace: supersedes prior alpha attachments.
+        _write_file_evidence(
+            instance,
+            ws,
+            subject=_WI1,
+            field="replace_metric",
+            value="beta",
+            line_text="beta evidence one",
+            because="Revise alpha -> beta",
+        )
+        t1 = now + timedelta(seconds=2)
+        _catch_up_facts(instance, inst_id=inst_id, now=t1)
+        stored_b = facts.stored_tables(instance)
+        assert stored_b is not None
+        assert (
+            len([r for r in stored_b["citation_commitments"] if r[0] == f"Claim:{claim_id}"]) == 1
+        )
+        _assert_facts_and_oracle_parity(instance, at=t1)
+
+        # Revise beta -> alpha: must NEVER resurrect superseded alpha attachments.
+        _write_file_evidence(
+            instance,
+            ws,
+            subject=_WI1,
+            field="replace_metric",
+            value="alpha",
+            line_text="alpha evidence three",
+            because="Revise beta -> alpha",
+        )
+        t2 = now + timedelta(seconds=4)
+        _catch_up_facts(instance, inst_id=inst_id, now=t2)
+        stored_a2 = facts.stored_tables(instance)
+        assert stored_a2 is not None
+        assert (
+            len([r for r in stored_a2["citation_commitments"] if r[0] == f"Claim:{claim_id}"]) == 1
+        )
+        _assert_facts_and_oracle_parity(instance, at=t2)
+
+        # Retire the Claim itself: all citation commitments and unavailable rows clear.
+        retired = service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {
+                    "changes": [{"op": "retire", "target": claim_id, "reason": "was-rescinded"}],
+                    "because": "Retire Claim completely",
+                    "accept": "if_allowed",
+                    "surface": "sdk",
+                }
+            ),
+            caller=_caller(),
+        )
+        assert retired.status == "accepted", retired
+        t3 = now + timedelta(seconds=6)
+        _catch_up_facts(instance, inst_id=inst_id, now=t3)
+        stored_ret = facts.stored_tables(instance)
+        assert stored_ret is not None
+        assert [r for r in stored_ret["citation_commitments"] if r[0] == f"Claim:{claim_id}"] == []
+        assert [r for r in stored_ret["citation_unavailable"] if r[0] == f"Claim:{claim_id}"] == []
+        _assert_facts_and_oracle_parity(instance, at=t3)
+
+
+def test_evidence_unavailability_and_recovery_parity(tmp_path: Path) -> None:
+    """Erase, in-place corruption sweep, pre-catchup missing body, and recovery match oracle."""
+
+    with _isolated_state(tmp_path):
+        inst_id = "inst_unavail"
+        instance, ws = _init_world(tmp_path, inst_id=inst_id)
+        claim_id = _seed_many_distinct_attachments(instance, ws, target_citations=6)
+        now = datetime.now(UTC) + timedelta(minutes=1)
+        _drain_next_queue(instance, inst_id=inst_id, now=now)
+        _assert_facts_and_oracle_parity(instance, at=now)
+
+        head = instance.accepted_coordinate()
+        with instance.bind_accepted_projection(head) as proj:
+            att_rows = proj.typed.connection.execute(
+                "SELECT path FROM claim_evidence WHERE claim_identity=? AND lifecycle='live' "
+                "ORDER BY path",
+                (f"Claim:{claim_id}",),
+            ).fetchall()
+        att0 = parse_claim_evidence(
+            instance.blob_at(head.git_oid, str(att_rows[0][0])) or b"",
+            path=str(att_rows[0][0]),
+        )
+        att1 = parse_claim_evidence(
+            instance.blob_at(head.git_oid, str(att_rows[1][0])) or b"",
+            path=str(att_rows[1][0]),
+        )
+        cap0 = att0.backing.citations[0].capture_digest
+        cit0 = att0.backing.citations[0].citation_id
+        cap1 = att1.backing.citations[0].capture_digest
+        cit1 = att1.backing.citations[0].citation_id
+
+        store = instance.body_store()
+        env0_bytes = store.read(cap0, access=_READ)
+        env0 = parse_capture_envelope(env0_bytes)
+        env1_bytes = store.read(cap1, access=_READ)
+        env1 = parse_capture_envelope(env1_bytes)
+
+        # Case A: Erase cap0 via CAS erase (landing-log damage record).
+        store.erase(cap0)
+        t1 = now + timedelta(seconds=5)
+        _catch_up_facts(instance, inst_id=inst_id, now=t1)
+        stored = facts.stored_tables(instance)
+        assert stored is not None
+        assert {(r[1], r[2]) for r in stored["citation_unavailable"]} == {(cit0, cap0)}
+        assert len([r for r in stored["citation_commitments"] if r[0] == f"Claim:{claim_id}"]) == 5
+        obs0 = NextWorkspaceObservation(
+            drift_observations=(
+                NextDriftObservation(
+                    citation_id=cit0,
+                    expected_commitment_digest=env0.commitment.digest,
+                    observed_commitment_digest=env0.commitment.digest,
+                ),
+            )
+        )
+        served_unavail = _assert_facts_and_oracle_parity(
+            instance, at=t1, workspace_observation=obs0
+        )
+        assert any(
+            item.reason == "evidence_unavailable" and item.subject_identity == f"Capture:{cap0}"
+            for item in served_unavail.items
+        )
+
+        # Case B: Restore cap0 -> clears unavailability and restores commitment.
+        store.store(env0_bytes)
+        t2 = t1 + timedelta(seconds=5)
+        _catch_up_facts(instance, inst_id=inst_id, now=t2)
+        stored_rec = facts.stored_tables(instance)
+        assert stored_rec is not None
+        assert stored_rec["citation_unavailable"] == []
+        assert (
+            len([r for r in stored_rec["citation_commitments"] if r[0] == f"Claim:{claim_id}"]) == 6
+        )
+        served_rec = _assert_facts_and_oracle_parity(instance, at=t2, workspace_observation=obs0)
+        assert not any(item.reason == "evidence_unavailable" for item in served_rec.items)
+
+        # Case C: Corrupt cap1 envelope in place + trigger evidence sweep -> marks unavailable.
+        _rewrite_in_place(store._path(cap1), keep_mtime=True)
+        t3 = now + timedelta(days=1)
+        assert any(
+            event.action == facts.EVIDENCE_SWEEP
+            for event in fire_internal_triggers(instance, now=t3)
+        )
+        _drain_next_queue(instance, inst_id=inst_id, now=t3)
+        obs1 = NextWorkspaceObservation(
+            drift_observations=(
+                NextDriftObservation(
+                    citation_id=cit1,
+                    expected_commitment_digest=env1.commitment.digest,
+                    observed_commitment_digest=env1.commitment.digest,
+                ),
+            )
+        )
+        served_corrupt = _assert_facts_and_oracle_parity(
+            instance, at=t3, workspace_observation=obs1
+        )
+        assert any(
+            item.reason == "evidence_unavailable" and item.subject_identity == f"Capture:{cap1}"
+            for item in served_corrupt.items
+        )
+
+        # Recover cap1 bytes and run sweep -> clears unavailability.
+        store._path(cap1).chmod(0o600)
+        store._path(cap1).write_bytes(env1_bytes)
+        t4 = now + timedelta(days=2)
+        assert any(
+            event.action == facts.EVIDENCE_SWEEP
+            for event in fire_internal_triggers(instance, now=t4)
+        )
+        _drain_next_queue(instance, inst_id=inst_id, now=t4)
+        served_clean = _assert_facts_and_oracle_parity(instance, at=t4, workspace_observation=obs1)
+        assert not any(item.reason == "evidence_unavailable" for item in served_clean.items)
+
+        # Case D: Attach a NEW citation, then erase its envelope BEFORE worker catch-up.
+        _write_file_evidence(
+            instance,
+            ws,
+            subject=_WI1,
+            field="accum_metric",
+            value="steady",
+            line_text="attached then immediately missing",
+            because="Attach citation whose envelope disappears before catch-up",
+        )
+        head_new = instance.accepted_coordinate()
+        with instance.bind_accepted_projection(head_new) as proj:
+            new_paths = {
+                str(r[0])
+                for r in proj.typed.connection.execute(
+                    "SELECT path FROM claim_evidence WHERE claim_identity=? AND lifecycle='live'",
+                    (f"Claim:{claim_id}",),
+                ).fetchall()
+            } - {str(r[0]) for r in att_rows}
+        (new_att_path,) = tuple(new_paths)
+        new_att = parse_claim_evidence(
+            instance.blob_at(head_new.git_oid, new_att_path) or b"", path=new_att_path
+        )
+        new_cit_id = new_att.backing.citations[0].citation_id
+        new_cap = new_att.backing.citations[0].capture_digest
+        new_env_bytes = store.read(new_cap, access=_READ)
+        new_env = parse_capture_envelope(new_env_bytes)
+        store.erase(new_cap)
+
+        t5 = t4 + timedelta(seconds=5)
+        _catch_up_facts(instance, inst_id=inst_id, now=t5)
+        stored_new_unavail = facts.stored_tables(instance)
+        assert stored_new_unavail is not None
+        assert {(r[1], r[2]) for r in stored_new_unavail["citation_unavailable"]} == {
+            (new_cit_id, new_cap)
+        }
+        obs_new = NextWorkspaceObservation(
+            drift_observations=(
+                NextDriftObservation(
+                    citation_id=new_cit_id,
+                    expected_commitment_digest=new_env.commitment.digest,
+                    observed_commitment_digest=new_env.commitment.digest,
+                ),
+            )
+        )
+        served_new = _assert_facts_and_oracle_parity(instance, at=t5, workspace_observation=obs_new)
+        assert any(
+            item.reason == "evidence_unavailable" and item.subject_identity == f"Capture:{new_cap}"
+            for item in served_new.items
+        )
+
+
+def test_source_drift_workspace_and_snapshot_after_incremental_attachment(tmp_path: Path) -> None:
+    """Both workspace-file drift and governed snapshot drift work after incremental attach."""
+
+    with _isolated_state(tmp_path):
+        inst_id = "inst_drift"
+        instance, ws = _init_world(tmp_path, inst_id=inst_id)
+        claim_id = _seed_many_distinct_attachments(instance, ws, target_citations=5)
+        now = datetime.now(UTC) + timedelta(minutes=1)
+        _catch_up_facts(instance, inst_id=inst_id, now=now)
+
+        # 1. Incremental workspace-file attachment -> observe drift on that citation.
+        _write_file_evidence(
+            instance,
+            ws,
+            subject=_WI1,
+            field="accum_metric",
+            value="steady",
+            line_text="workspace drift target line",
+            because="Attach workspace citation for drift test",
+        )
+        t1 = now + timedelta(seconds=2)
+        _catch_up_facts(instance, inst_id=inst_id, now=t1)
+        head1 = instance.accepted_coordinate()
+        with instance.bind_accepted_projection(head1) as proj:
+            use_rows = proj.typed.connection.execute(
+                "SELECT use_key, capture_digest FROM citation_uses "
+                "WHERE owner_kind='Claim' AND owner_key=?",
+                (f"Claim:{claim_id}",),
+            ).fetchall()
+        store = instance.body_store()
+        drifted_cit_id: str | None = None
+        expected_digest: str | None = None
+        for cit_id, cap_d in use_rows:
+            env = parse_capture_envelope(store.read(str(cap_d), access=_READ))
+            body = store.read(env.commitment.digest, access=_READ)
+            if b"workspace drift target line" in body:
+                drifted_cit_id = str(cit_id)
+                expected_digest = env.commitment.digest
+                break
+        assert drifted_cit_id is not None and expected_digest is not None
+
+        obs_drift = NextWorkspaceObservation(
+            drift_observations=(
+                NextDriftObservation(
+                    citation_id=drifted_cit_id,
+                    expected_commitment_digest=expected_digest,
+                    observed_commitment_digest="sha256:" + "f" * 64,
+                ),
+            )
+        )
+        served_ws_drift = _assert_facts_and_oracle_parity(
+            instance, at=t1, workspace_observation=obs_drift
+        )
+        assert any(
+            item.reason == "citation_drifted" and drifted_cit_id in item.related_identities
+            for item in served_ws_drift.items
+        )
+
+        # 2. Incremental governed SnapshotSourceSpec attachment -> update source -> snapshot drift.
+        src_v1, ev_v1 = _stage_snapshot(
+            instance, source_id="snap.metric", payload=b"snapshot metric payload v1\n"
+        )
+        attach_snap = service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {
+                    "because": "Attach governed snapshot citation incrementally",
+                    "sources": [src_v1],
+                    "changes": [
+                        {
+                            "op": "set",
+                            "subject": _WI1,
+                            "field": "accum_metric",
+                            "value": "steady",
+                            "evidence": ev_v1,
+                        }
+                    ],
+                    "accept": "if_allowed",
+                    "surface": "sdk",
+                }
+            ),
+            caller=_caller(),
+        )
+        assert attach_snap.status == "accepted", attach_snap
+        t2 = t1 + timedelta(seconds=2)
+        _catch_up_facts(instance, inst_id=inst_id, now=t2)
+        served_snap_clean = _assert_facts_and_oracle_parity(instance, at=t2)
+        assert not any(item.reason == "citation_drifted" for item in served_snap_clean.items)
+
+        # Update the governed snapshot source on another Claim so snap.metric drifts.
+        src_v2, ev_v2 = _stage_snapshot(
+            instance,
+            source_id="snap.metric",
+            payload=b"snapshot metric payload v2 (drifted)\n",
+            replace=True,
+        )
+        update_snap = service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {
+                    "because": "Update governed snapshot source to trigger drift",
+                    "sources": [src_v2],
+                    "changes": [
+                        {
+                            "op": "set",
+                            "subject": f"{KIND}/wi-2",
+                            "field": "status",
+                            "value": "done",
+                            "evidence": ev_v2,
+                        }
+                    ],
+                    "accept": "if_allowed",
+                    "surface": "sdk",
+                }
+            ),
+            caller=_caller(),
+        )
+        assert update_snap.status == "accepted", update_snap
+        t3 = t2 + timedelta(seconds=2)
+        _catch_up_facts(instance, inst_id=inst_id, now=t3)
+        served_snap_drift = _assert_facts_and_oracle_parity(instance, at=t3)
+        assert any(item.reason == "citation_drifted" for item in served_snap_drift.items)
+
+
+def test_freshness_expiration_and_next_expire_deadline_add_and_retire(tmp_path: Path) -> None:
+    """next.expire deadline stays exact when earliest-expiring citation is added or retired."""
+
+    with _isolated_state(tmp_path):
+        inst_id = "inst_fresh_deadline"
+        # stale_after = 40s -> lead is clamped to 1/4 horizon = 10s, so lead starts at obs + 30s.
+        instance, ws = _init_world(tmp_path, inst_id=inst_id, stale_after_seconds=40)
+        t_base = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
+
+        # Create _WI1 at t_base (lead starts at base_obs + 30s).
+        with patch("cruxible_core.service.authoring.write_verbs.utc_now", return_value=t_base):
+            base_out = _write_file_evidence(
+                instance,
+                ws,
+                subject=_WI1,
+                field="accum_metric",
+                value="steady",
+                line_text="base capture line",
+                because="Create base Claim at t_base",
+            )
+        claim_id = base_out.changes[0].claim
+        assert claim_id is not None
+        base_raw = instance.blob_at(instance.accepted_coordinate().git_oid, claim_path(claim_id))
+        assert base_raw is not None
+        base_claim = parse_claim(base_raw, path=claim_path(claim_id))
+        base_obs = parse_capture_envelope(
+            instance.body_store().read(base_claim.backing.capture_digests[0], access=_READ)
+        ).observed_at
+
+        eval_at = base_obs + timedelta(seconds=10)
+        _catch_up_facts(instance, inst_id=inst_id, now=eval_at)
+        assert _deadline(instance) == base_obs + timedelta(seconds=30)
+        _assert_facts_and_oracle_parity(instance, at=eval_at)
+
+        # 1. Attach a LATER-expiring citation (obs = base_obs + 6s) -> deadline stays at base + 30s.
+        with patch(
+            "cruxible_core.service.authoring.write_verbs.utc_now",
+            return_value=base_obs + timedelta(seconds=6),
+        ):
+            _write_file_evidence(
+                instance,
+                ws,
+                subject=_WI1,
+                field="accum_metric",
+                value="steady",
+                line_text="later capture line",
+                because="Attach later-expiring citation",
+            )
+        _catch_up_facts(instance, inst_id=inst_id, now=eval_at)
+        assert _deadline(instance) == base_obs + timedelta(seconds=30)
+        _assert_facts_and_oracle_parity(instance, at=eval_at)
+
+        with instance.bind_accepted_projection(instance.accepted_coordinate()) as proj:
+            prior_att_paths = {
+                str(r[0])
+                for r in proj.typed.connection.execute(
+                    "SELECT path FROM claim_evidence WHERE claim_identity=? AND lifecycle='live'",
+                    (f"Claim:{claim_id}",),
+                ).fetchall()
+            }
+
+        # 2. Attach an EARLIER-expiring citation directly onto _WI1 (obs = base_obs - 6s)
+        #    -> deadline MUST tighten earlier to early_obs + 30s!
+        early_obs = base_obs - timedelta(seconds=6)
+        with patch("cruxible_core.service.authoring.write_verbs.utc_now", return_value=early_obs):
+            _write_file_evidence(
+                instance,
+                ws,
+                subject=_WI1,
+                field="accum_metric",
+                value="steady",
+                line_text="early capture line",
+                because="Attach earlier-expiring citation",
+            )
+        with instance.bind_accepted_projection(instance.accepted_coordinate()) as proj:
+            new_att_paths = {
+                str(r[0])
+                for r in proj.typed.connection.execute(
+                    "SELECT path FROM claim_evidence WHERE claim_identity=? AND lifecycle='live'",
+                    (f"Claim:{claim_id}",),
+                ).fetchall()
+            } - prior_att_paths
+        (early_att_path,) = tuple(new_att_paths)
+
+        _catch_up_facts(instance, inst_id=inst_id, now=eval_at)
+        assert _deadline(instance) == early_obs + timedelta(seconds=30)
+        _assert_facts_and_oracle_parity(instance, at=eval_at)
+
+        # 3. Retire that earliest-expiring citation -> deadline moves back to exact base_obs + 30s!
+        _retire_attachments(
+            instance,
+            (early_att_path,),
+            timestamp=eval_at.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        )
+        _catch_up_facts(instance, inst_id=inst_id, now=eval_at)
+        assert _deadline(instance) == base_obs + timedelta(seconds=30)
+        _assert_facts_and_oracle_parity(instance, at=eval_at)
+
+        # 4. Advance past all citations' expiry (base_obs + 60s), fire next.expire, catch up
+        #    -> transitions to stale_evidence with exact oracle parity!
+        after_all_expired = base_obs + timedelta(seconds=60)
+        fire_internal_triggers(instance, now=after_all_expired)
+        _catch_up_facts(instance, inst_id=inst_id, now=after_all_expired)
+        while (due := _deadline(instance)) is not None and due <= after_all_expired:
+            fire_internal_triggers(instance, now=after_all_expired)
+            _catch_up_facts(instance, inst_id=inst_id, now=after_all_expired)
+        served_stale = _assert_facts_and_oracle_parity(instance, at=after_all_expired)
+        assert any(item.reason == "claim_stale_evidence" for item in served_stale.items)
