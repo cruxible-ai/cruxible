@@ -75,6 +75,7 @@ from cruxible_client.authoring.sdk_types import (
     ReferenceKindError,
     RefKind,
     RunSourceCapture,
+    SdkError,
     SourceRef,
     SourceSelectionError,
     SubjectRef,
@@ -108,6 +109,7 @@ from cruxible_client.contracts.authoring.models import (
 from cruxible_client.contracts.backlinks import BacklinksRequest, BacklinksResult
 from cruxible_client.contracts.canonical import (
     CanonicalValue,
+    Sha256Value,
     normalize_canonical,
 )
 from cruxible_client.contracts.capture_erasure import CaptureEraseRequest, CaptureEraseResult
@@ -609,13 +611,45 @@ class KnowledgeCard:
         return tuple(out)
 
 
+class NextDeltaUnavailableError(SdkError):
+    """A requested ``since_result_digest`` was no longer available for an incremental delta.
+
+    The daemon fell back to returning the full current queue (never pretending nothing
+    changed). Inspect ``fallback_page.items`` for the full queue and use
+    ``fallback_page.result_digest`` as the base for subsequent deltas.
+    """
+
+    code = "cruxible.sdk.next_delta_unavailable"
+
+    def __init__(self, requested_digest: str, fallback_page: NextPage) -> None:
+        self.requested_digest = requested_digest
+        self.fallback_page = fallback_page
+        self.repair = (
+            "Read the full queue from fallback_page.items (or call cx.next()) and pass "
+            "its result_digest as since_result_digest on subsequent calls."
+        )
+        super().__init__(
+            f"{self.code}: prior next result_digest {requested_digest!r} is unavailable "
+            "(expired, evicted, unknown, daemon restarted, or different caller scope); "
+            f"cannot compute incremental delta. Repair: {self.repair}"
+        )
+
+
 @dataclass(frozen=True)
 class NextPage:
-    """The whole ``cx.next(...)`` queue for this caller: iterate it for the items.
+    """One page (or the whole queue) from ``cx.next(...)``: iterate it for the items.
 
     ``status`` is the environment the queue was read in. A row whose repair this caller cannot
-    run stays with ``repair_requires`` set. Next: run an item's ``repair.command``, or
-    ``cx.get(item.subject_identity)`` to look first.
+    run stays with ``repair_requires`` set. On an incremental delta read
+    (``since_result_digest=...``), ``added`` and ``removed`` expose the newly added/updated
+    items and removed item IDs, while ``result_digest`` always names the complete current
+    queue. If the daemon could not compute a delta because the prior digest was unavailable,
+    ``delta_unavailable`` is ``True``, ``items`` holds the full current queue, and accessing
+    ``added`` or ``removed`` raises :class:`NextDeltaUnavailableError` rather than silently
+    pretending nothing changed.
+
+    Next: run an item's ``repair.command``, pass ``page.next_cursor`` as ``cursor=`` when
+    ``page.truncated`` is True, or pass ``page.result_digest`` as ``since_result_digest=``.
     """
 
     coordinate: AcceptedCoordinate
@@ -631,6 +665,59 @@ class NextPage:
     #: Why each unobserved domain was not observed, read from the workspace when
     #: ``cx.next()`` observed it; what ``cruxible next`` prints as "Unobserved:".
     unobserved: tuple[str, ...] = ()
+    #: Prior queue digest this delta was diffed against, or ``None`` for a full queue read.
+    delta_since: str | None = None
+    #: Item IDs removed since ``delta_since`` (reported on page 1 or whole-delta reads).
+    removed_item_ids: tuple[str, ...] = ()
+    #: Total rows across all pages of this answer (the queue or delta).
+    total_items: int | None = None
+    #: Continuation cursor for the next page, or ``None`` when no further page exists.
+    next_cursor: str | None = None
+    #: Caller-requested ``since_result_digest`` when an incremental delta was asked for.
+    requested_since_result_digest: str | None = None
+    #: Actionable explanation when ``requested_since_result_digest`` was unavailable.
+    delta_unavailable_reason: str | None = None
+
+    @property
+    def is_delta(self) -> bool:
+        """Whether the daemon answered with an incremental delta against ``delta_since``."""
+        return self.delta_since is not None
+
+    @property
+    def delta_unavailable(self) -> bool:
+        """Whether ``since_result_digest`` was unavailable and the full queue was returned."""
+        return self.requested_since_result_digest is not None and self.delta_since is None
+
+    @property
+    def truncated(self) -> bool:
+        """Whether more rows remain behind ``next_cursor``."""
+        return self.next_cursor is not None
+
+    @property
+    def added(self) -> tuple[api.NextItem, ...]:
+        """Items added or updated since ``delta_since``.
+
+        Raises :class:`NextDeltaUnavailableError` when ``delta_unavailable`` is True so
+        callers never misread a full-queue fallback as an empty or corrupt delta.
+        """
+        if self.delta_unavailable:
+            assert self.requested_since_result_digest is not None
+            raise NextDeltaUnavailableError(self.requested_since_result_digest, self)
+        if self.delta_since is None:
+            return ()
+        return self.items
+
+    @property
+    def removed(self) -> tuple[str, ...]:
+        """Item IDs removed since ``delta_since``.
+
+        Raises :class:`NextDeltaUnavailableError` when ``delta_unavailable`` is True so
+        callers never misread a full-queue fallback as zero removals.
+        """
+        if self.delta_unavailable:
+            assert self.requested_since_result_digest is not None
+            raise NextDeltaUnavailableError(self.requested_since_result_digest, self)
+        return self.removed_item_ids
 
     def __iter__(self):  # type: ignore[no-untyped-def]
         return iter(self.items)
@@ -641,7 +728,15 @@ class NextPage:
         from cruxible_client.contracts.text_display import next_lines
 
         return "\n".join(
-            next_lines(status=self.status, items=self.items, unobserved=self.unobserved)
+            next_lines(
+                status=self.status,
+                items=self.items,
+                delta_since=self.delta_since,
+                removed_item_ids=self.removed_item_ids,
+                unobserved=self.unobserved,
+                total_items=self.total_items,
+                next_cursor=self.next_cursor,
+            )
         )
 
     def __repr__(self) -> str:
@@ -1520,7 +1615,7 @@ class Cruxible:
         self,
         cursor: object,
         *,
-        kind: Literal["query", "list", "since", "audit", "readings"],
+        kind: Literal["query", "list", "since", "audit", "readings", "next"],
     ) -> None:
         """Refuse any continuation cursor bound to a different coordinate when pinned."""
         if not self._pinned or cursor is None:
@@ -1582,7 +1677,7 @@ class Cruxible:
             return
         if not isinstance(payload, dict):
             return
-        if kind == "readings":
+        if kind in ("readings", "next"):
             raw_at = payload.get("at")
             if isinstance(raw_at, Mapping):
                 try:
@@ -4429,18 +4524,87 @@ class Cruxible:
             ),
         )
 
-    def next(self, *, expiring_within: Duration | None = None) -> NextPage:
-        """Read the whole queue of work that needs this caller.
+    def next(
+        self,
+        *,
+        expiring_within: Duration | None = None,
+        since_result_digest: str | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+        on_unavailable_delta: Literal["full", "raise"] = "full",
+    ) -> NextPage:
+        """Read the repair queue, or an incremental delta since a previous ``result_digest``.
 
-        The queue covers accepted state and this workspace. Every page is read, pinned to
-        the first page's instant, coordinate and attestation head; ``expiring_within`` says
-        how far ahead expiring evidence counts (default seven days, as ``cruxible next``).
-        Each item names its ``reason``, the thing it is about and its ``repair``, rendered
-        as an SDK call this caller can run
-        (``repair_requires`` names what a withheld one needs). ``page.status`` reports the
-        environment: the floor, the ledger mirror, providers, Line dispatch. Next: run an
-        item's ``repair.command``, or ``cx.get(item.subject_identity)`` to look first.
+        The queue covers accepted state and this workspace. When ``limit`` and ``cursor``
+        are omitted, every page is drained, pinned to the first page's instant, coordinate
+        and attestation head. Passing ``limit`` or ``cursor`` returns one bounded page
+        with ``next_cursor`` and ``truncated``.
+
+        Passing ``since_result_digest`` (from a prior ``page.result_digest``) requests an
+        incremental delta with CLI-equivalent semantics: ``added`` carries newly added or
+        updated items, ``removed`` carries removed item IDs, and ``result_digest`` names
+        the complete current queue. If the daemon no longer remembers the prior digest
+        (expired, evicted, unknown, restarted, or different scope), ``on_unavailable_delta``
+        controls the response: ``"full"`` (default, matching CLI) returns the full queue
+        with ``delta_unavailable=True`` (and accessing ``added``/``removed`` raises
+        :class:`NextDeltaUnavailableError`), while ``"raise"`` raises
+        :class:`NextDeltaUnavailableError` immediately with ``fallback_page`` attached.
+
+        ``expiring_within`` says how far ahead expiring evidence counts (default seven
+        days, as ``cruxible next``). Each item names its ``reason``, the thing it is about
+        and its ``repair``, rendered as an SDK call this caller can run.
+        Next: run an item's ``repair.command``, continue with ``cursor=page.next_cursor``,
+        or poll again with ``since_result_digest=page.result_digest``.
         """
+
+        if on_unavailable_delta not in ("full", "raise"):
+            raise ValueError(
+                f"on_unavailable_delta must be 'full' or 'raise', got {on_unavailable_delta!r}"
+            )
+        if limit is not None and (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or limit < 1
+            or limit > api.NEXT_MAX_LIMIT
+        ):
+            raise ValueError(
+                f"next() limit must be between 1 and {api.NEXT_MAX_LIMIT}, got {limit!r}"
+            )
+        cleaned_since: str | None = None
+        if since_result_digest is not None:
+            if not isinstance(since_result_digest, str):
+                raise ValueError(
+                    "since_result_digest must be a 'sha256:<64 lowercase hex>' string; "
+                    "obtain it from cx.next().result_digest"
+                )
+            cleaned_since = since_result_digest.strip()
+            try:
+                Sha256Value.from_tagged(cleaned_since)
+            except ValueError as exc:
+                raise ValueError(
+                    f"expected a prior result_digest in 'sha256:<64 lowercase hex>' form "
+                    f"(not {since_result_digest!r}); obtain it from cx.next().result_digest "
+                    "(for history since a generation or git OID, use cx.since(...))."
+                ) from exc
+
+        self._assert_pinned_cursor(cursor, kind="next")
+        if cursor is not None and cleaned_since is not None:
+            import base64
+            import binascii
+
+            try:
+                padded = cursor + "=" * (-len(cursor) % 4)
+                decoded = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+            except (UnicodeError, ValueError, binascii.Error):
+                decoded = None
+            if isinstance(decoded, dict) and "delta_since" in decoded:
+                cursor_since = decoded.get("delta_since")
+                if cursor_since != cleaned_since:
+                    raise ValueError(
+                        f"next cursor delta_since ({cursor_since!r}) disagrees with "
+                        f"since_result_digest ({cleaned_since!r}); continue with the cursor's "
+                        "own delta base or restart without cursor."
+                    )
 
         if expiring_within is None:
             expiring_within = Duration.days(count=7)
@@ -4465,32 +4629,65 @@ class Cruxible:
             resolve_coordinate=lambda: self._client.whoami(self._instance_id).coordinate,
         )
         evaluation_time = self._evaluation_time()
+        paged_mode = limit is not None or cursor is not None
+        page_limit = (
+            limit
+            if limit is not None
+            else (api.NEXT_DEFAULT_LIMIT if paged_mode else api.NEXT_MAX_LIMIT)
+        )
 
-        def page(cursor: str | None) -> api.NextResult:
-            return self._client.next(
-                self._instance_id,
-                evaluation_time=evaluation_time,
-                access_profile=access_profile,
-                at=scanned_coordinate or requested_coordinate,
-                expiring_within=expiring_within.model_dump(),
-                workspace_observation=observation,
-                limit=api.NEXT_MAX_LIMIT,
-                cursor=cursor,
+        def fetch_page(page_cursor: str | None) -> api.NextResult:
+            kwargs: dict[str, Any] = {
+                "evaluation_time": evaluation_time,
+                "access_profile": access_profile,
+                "at": scanned_coordinate or requested_coordinate,
+                "expiring_within": expiring_within.model_dump(),
+                "workspace_observation": observation,
+                "limit": page_limit,
+                "cursor": page_cursor,
                 # Repairs render as SDK calls, not CLI commands.
-                caller_surface="sdk",
+                "caller_surface": "sdk",
+            }
+            if cleaned_since is not None:
+                kwargs["since_result_digest"] = cleaned_since
+            return self._client.next(self._instance_id, **kwargs)
+
+        first_result = fetch_page(cursor)
+        delta_since = first_result.delta_since
+        removed_ids = tuple(first_result.removed_item_ids)
+        if cleaned_since is not None and delta_since is not None and delta_since != cleaned_since:
+            raise ValueError(
+                f"daemon returned delta_since={delta_since!r} instead of requested "
+                f"since_result_digest={cleaned_since!r}"
             )
 
-        # A NextPage is the whole queue. Each cursor pins its first page's
-        # instant, coordinate and head, so every later page reads that queue.
-        result = page(None)
-        items = list(result.items)
-        while result.next_cursor is not None:
-            result = page(result.next_cursor)
-            items.extend(result.items)
+        if paged_mode:
+            result = first_result
+            items = list(first_result.items)
+            next_cursor = first_result.next_cursor
+            total_items = first_result.total_items
+        else:
+            # Whole-queue drain: preserve page 1's delta_since and removed_item_ids.
+            result = first_result
+            items = list(first_result.items)
+            while result.next_cursor is not None:
+                result = fetch_page(result.next_cursor)
+                items.extend(result.items)
+            next_cursor = None
+            total_items = first_result.total_items
+
         self._observe_read(
             _coordinate(result.coordinate), expected=scanned_coordinate or requested_coordinate
         )
-        return NextPage(
+        unavailable_reason: str | None = None
+        if cleaned_since is not None and cursor is None and delta_since is None:
+            unavailable_reason = (
+                f"Prior next result_digest {cleaned_since!r} is no longer available on the "
+                "daemon (expired, evicted, unknown, daemon restarted, or different caller "
+                "scope); returning the full queue in items. Pass this page's result_digest "
+                "as since_result_digest on subsequent calls."
+            )
+        next_page = NextPage(
             coordinate=_coordinate(result.coordinate),
             evaluation_time=result.evaluation_time,
             items=tuple(items),
@@ -4503,7 +4700,17 @@ class Cruxible:
             unobserved=tuple(
                 next_unobserved_reasons(result.unobserved_domains, self._workspace_root)
             ),
+            delta_since=delta_since,
+            removed_item_ids=removed_ids,
+            total_items=total_items,
+            next_cursor=next_cursor,
+            requested_since_result_digest=cleaned_since,
+            delta_unavailable_reason=unavailable_reason,
         )
+        if next_page.delta_unavailable and on_unavailable_delta == "raise":
+            assert cleaned_since is not None
+            raise NextDeltaUnavailableError(cleaned_since, next_page)
+        return next_page
 
     def since(
         self,

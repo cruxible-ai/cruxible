@@ -36,7 +36,7 @@ if TYPE_CHECKING:
         Subject,
         ref,
     )
-    from cruxible_client.authoring.sdk import Cruxible
+    from cruxible_client.authoring.sdk import Cruxible, NextDeltaUnavailableError, NextPage
     from cruxible_client.authoring.sdk_types import RunSourceCapture
     from cruxible_client.authoring.tx import Tx, TxReceipt, TxRefusalError, TxStatus
     from cruxible_client.contracts.gate_outcome import GateOutcome
@@ -52,6 +52,8 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
     "CruxibleClient": ("cruxible_client.transport.http", "CruxibleClient"),
     "Field": ("cruxible_client.authoring.schema", "Field"),
     "GateOutcome": ("cruxible_client.contracts.gate_outcome", "GateOutcome"),
+    "NextDeltaUnavailableError": ("cruxible_client.authoring.sdk", "NextDeltaUnavailableError"),
+    "NextPage": ("cruxible_client.authoring.sdk", "NextPage"),
     "PolicyAuthorityDelta": ("cruxible_client.authoring.resolved_output", "PolicyAuthorityDelta"),
     "Ref": ("cruxible_client.authoring.schema", "Ref"),
     "ResolvedAuthoringDefinition": (
@@ -88,6 +90,8 @@ __all__ = [
     "CruxibleClient",
     "Field",
     "GateOutcome",
+    "NextDeltaUnavailableError",
+    "NextPage",
     "PolicyAuthorityDelta",
     "Ref",
     "ResolvedAuthoringDefinition",
