@@ -488,6 +488,22 @@ def attest_claim(
     signer = _assert_claim_attestation_signer(signer)
     claim = claim_id.removeprefix("Claim:")
     pinned_referent = referent_coordinate
+    if pinned_referent is not None and "#" in claim:
+        # Resolve slot references strictly at the pinned coordinate BEFORE
+        # preparing live-head evidence, so a slot that was contended or empty
+        # at pinned_referent can never silently bind to a live-head survivor.
+        pinned_proof = accepted_proof(
+            client,
+            instance_id,
+            claim,
+            at=pinned_referent,
+            evaluation_time=attested_at,
+        )
+        envelope = pinned_proof.get("envelope")
+        resolved_identity = envelope.get("identity") if isinstance(envelope, Mapping) else None
+        if not isinstance(resolved_identity, str) or not resolved_identity:
+            raise ValueError("Pinned slot proof lacks its exact Claim identity")
+        claim = resolved_identity.removeprefix("Claim:")
     captures: tuple[ClaimAttestationCaptureReference, ...] = ()
     if because is not None or evidence is not None:
         from cruxible_client.authoring.write_evidence import observe_evidence

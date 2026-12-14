@@ -4823,6 +4823,13 @@ class Cruxible:
         if isinstance(claim, ClaimRef):
             if field is not None:
                 raise ValueError("field= cannot be combined with a ClaimRef")
+            if self._pinned and claim.coordinate != self.coordinate:
+                requested = (
+                    f"{claim.coordinate.git_oid} (different coordinate digest)"
+                    if claim.coordinate.git_oid == self.coordinate.git_oid
+                    else claim.coordinate.git_oid
+                )
+                raise self._pinned_conflict_error(requested, source="reference")
             identity = claim.address
         elif isinstance(claim, SlotRef):
             if field is not None:

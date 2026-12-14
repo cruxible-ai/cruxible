@@ -215,3 +215,51 @@ def test_attestation_signer_parity_default_and_slot_disambiguation(
     wrong_signer = cx.attestation_signer("reviewer", key=reviewer.private_key_path)
     with pytest.raises(ValueError, match="differs from the authenticated caller"):
         cx.attest(Ref(Waiver, "adv-1"), field="status", stance="support", signer=wrong_signer)
+
+    # 7. Pinned session consistency (cx.at(coord).attest(...)):
+    # At `contended_coord`, `tags` has TWO live Claims ("sec" and "release").
+    contended_coord = cx.coordinate
+    claim_at_contended = cx.get(target_claim_id)
+    assert claim_at_contended.ref.coordinate == contended_coord
+
+    # Now retire one of the two `tags` Claims at live head, so `tags` is uncontended at live head
+    # (only 1 live Claim) while STILL contended (2 live Claims) at `contended_coord`!
+    with cx.tx(because="Retire one tag so live head becomes uncontended") as tx:
+        tx.remove_member(Ref(Waiver, "adv-1"), "tags", "release", reason="superseded")
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+    live_coord = cx.coordinate
+    assert live_coord != contended_coord
+
+    # 7a. Pinned session at `contended_coord` MUST refuse a conflicting ClaimRef from `live_coord`.
+    surviving_claim_id = cx.get(Waiver, "adv-1").claims("tags")[0].claim_id
+    live_claim_card = cx.get(surviving_claim_id)
+    assert live_claim_card.ref.coordinate == live_coord
+    pinned_old = cx.at(contended_coord)
+    with pytest.raises(ValueError, match="conflicting coordinate"):
+        pinned_old.attest(live_claim_card.ref, stance="support")
+
+    # Pinned session at `live_coord` MUST also refuse a ClaimRef from `contended_coord`.
+    pinned_live = cx.at(live_coord)
+    with pytest.raises(ValueError, match="conflicting coordinate"):
+        pinned_live.attest(claim_at_contended.ref, stance="support")
+
+    # 7b. Pinned session at `contended_coord` MUST refuse slot lookup on `tags` as ambiguous
+    # EVEN WHEN `because=` is supplied (must NOT silently pick the live-head survivor!).
+    with pytest.raises(ReadRefusalError) as pinned_ambig:
+        pinned_old.attest(
+            Ref(Waiver, "adv-1"),
+            field="tags",
+            stance="support",
+            because="Must refuse contended slot at pinned coordinate",
+        )
+    assert pinned_ambig.value.error_code == "cruxible.get.ref_ambiguous"
+    assert len(pinned_ambig.value.candidates) == 2
+
+    # 7c. On the uncontended live head, the same slot attestation succeeds cleanly!
+    live_attested = pinned_live.attest(
+        Ref(Waiver, "adv-1"),
+        field="tags",
+        stance="support",
+        because="Uncontended at live head",
+    )
+    assert live_attested.partition_sequence >= 1
