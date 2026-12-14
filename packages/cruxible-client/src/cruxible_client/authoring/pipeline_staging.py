@@ -28,7 +28,7 @@ import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -57,6 +57,10 @@ from cruxible_client.contracts.shapes import (
     SubjectType,
     parse_type,
     render_type,
+)
+from cruxible_client.contracts.temporal import (
+    parse_validity_span,
+    resolve_mandate_validity_window,
 )
 
 if TYPE_CHECKING:
@@ -289,51 +293,60 @@ Read = _ReadFactory()
 
 # -- friendly expires shorthand & computation ------------------------------------------------
 
-_SHORTHAND_DURATION_RE = re.compile(r"^(?P<num>[1-9][0-9]*)(?P<unit>[dhmsDHMS])$")
-_ISO_DURATION_RE = re.compile(
-    r"^P(?:(?P<days>\d+)D)?(?:T(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>\d+)S)?)?$"
-)
+_SHORTHAND_DURATION_RE = re.compile(r"^(?P<num>[1-9][0-9]{0,8})(?P<unit>[hdwyHDWY])$")
 
 
 def normalize_expires_shorthand(raw: str) -> str:
-    """Normalize shorthand durations like ``'7d'`` / ``'24h'`` to ISO-8601 (``'P7D'``)."""
+    """Validate via ``parse_validity_span`` and normalize short spans (``'7d'`` -> ``'P7D'``)."""
+    from cruxible_client.authoring.pipeline import PipelineError
+
     stripped = raw.strip()
+    try:
+        parse_validity_span(stripped)
+    except ValueError as exc:
+        raise PipelineError(f"mandate expires {raw!r} is invalid: {exc}") from exc
     match = _SHORTHAND_DURATION_RE.fullmatch(stripped)
     if match is not None:
         num = match.group("num")
         unit = match.group("unit").upper()
         if unit == "D":
             return f"P{num}D"
-        return f"PT{num}{unit}"
+        if unit == "H":
+            return f"PT{num}H"
+        if unit == "W":
+            return f"P{num}W"
+        # '1y' is valid in parse_validity_span (365d), while ISO 'P1Y' is disallowed.
+        return f"{num}y"
     return stripped
 
 
 def compute_expires_at(
     *,
     now: datetime,
-    expires: str | None,
-    expires_at: datetime | None,
+    valid_from: datetime | None = None,
+    expires: str | None = None,
+    expires_at: datetime | None = None,
 ) -> datetime | None:
-    """Resolve an ISO-8601 duration or explicit timestamp to an aware UTC ``datetime``."""
-    if expires_at is not None:
-        dt = expires_at if expires_at.tzinfo is not None else expires_at.replace(tzinfo=UTC)
-        return dt.astimezone(UTC)
-    if expires is None:
+    """Resolve a Mandate validity span or instant anchored to ``valid_from`` (default ``now``)."""
+    from cruxible_client.authoring.pipeline import PipelineError
+
+    if expires is None and expires_at is None:
         return None
-    normalized = normalize_expires_shorthand(expires)
-    match = _ISO_DURATION_RE.fullmatch(normalized)
-    if match is None or normalized in {"P", "PT"}:
-        return None
-    delta = timedelta(
-        days=int(match.group("days") or 0),
-        hours=int(match.group("hours") or 0),
-        minutes=int(match.group("minutes") or 0),
-        seconds=int(match.group("seconds") or 0),
-    )
-    if delta <= timedelta(0):
-        return None
-    base = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
-    return base.astimezone(UTC) + delta
+    try:
+        eff_valid_from, eff_expires_at = resolve_mandate_validity_window(
+            intent_time=now,
+            valid_from=valid_from,
+            expires=expires,
+            expires_at=expires_at,
+        )
+    except ValueError as exc:
+        raise PipelineError(f"mandate validity window is invalid: {exc}") from exc
+    if eff_expires_at <= eff_valid_from:
+        raise PipelineError(
+            f"mandate expires_at {eff_expires_at.isoformat()} must be later than "
+            f"valid_from {eff_valid_from.isoformat()}."
+        )
+    return eff_expires_at
 
 
 # -- strict model-vs-effective-schema drift validation ---------------------------------------
@@ -1498,6 +1511,7 @@ class LineGrantPreview:
     requires_admin: bool
     code_source: str | None = None
     source_digest: str | None = None
+    wheel_digest: str | None = None
     attribution: dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]] = field(
         default_factory=dict
     )
@@ -1522,6 +1536,7 @@ class LineGrantPreview:
             "requires_admin": self.requires_admin,
             "code_source": self.code_source,
             "source_digest": self.source_digest,
+            "wheel_digest": self.wheel_digest,
             "attribution": dict(self.attribution),
             "overlapping_mandates": [item.to_dict() for item in self.overlapping_mandates],
             "deltas": [item.to_dict() for item in self.deltas],
@@ -1631,12 +1646,14 @@ def build_line_grant_preview(
     line_name: str,
     explicit_mandate: Literal["propose", "settle", "none"] | None,
     explicit_expires: Any,
+    explicit_valid_from: Any = None,
     explicit_scope: Any,
     explicit_allow_create: Any,
     resolved_code: ResolvedPipelineCode | None,
     coordinate: Any,
 ) -> LineGrantPreview | None:
     """Compute a non-mutating ``LineGrantPreview`` from compiled pipeline definitions."""
+    from cruxible_client.authoring.pipeline import PipelineError
     from cruxible_client.contracts.authoring.inputs import (
         LineInput,
         ProcedureMandateInput,
@@ -1667,6 +1684,20 @@ def build_line_grant_preview(
 
     eff_max_authority: Literal["observe", "propose", "settle"] = line_inp.max_authority or "propose"
     now = cx._clock()  # noqa: SLF001
+    code_wheel_digest = (
+        resolved_code.source_digest
+        if resolved_code is not None and resolved_code.artifact_kind == "cas_wheel"
+        else None
+    )
+    code_source_digest = (
+        None
+        if resolved_code is None
+        else (
+            resolved_code.source_sha256
+            if resolved_code.artifact_kind == "cas_wheel"
+            else resolved_code.source_digest
+        )
+    )
     if active_mandate is None:
         action: Literal["created", "revised", "retired", "none"] = (
             "retired" if retired_mandate is not None else "none"
@@ -1687,7 +1718,8 @@ def build_line_grant_preview(
             valid_from=None,
             requires_admin=resolved_code is not None,
             code_source=None if resolved_code is None else resolved_code.filename,
-            source_digest=None if resolved_code is None else resolved_code.source_digest,
+            source_digest=code_source_digest,
+            wheel_digest=code_wheel_digest,
             attribution={
                 "mandate": "explicit" if explicit_mandate == "none" else "defaulted",
                 "max_authority": "inferred",
@@ -1705,11 +1737,20 @@ def build_line_grant_preview(
         if active_mandate.expires is None
         else normalize_expires_shorthand(active_mandate.expires)
     )
-    eff_expires_at = compute_expires_at(
-        now=now,
-        expires=eff_expires_str,
-        expires_at=active_mandate.expires_at,
-    )
+    try:
+        eff_valid_from, eff_expires_at = resolve_mandate_validity_window(
+            intent_time=now,
+            valid_from=active_mandate.valid_from,
+            expires=eff_expires_str,
+            expires_at=active_mandate.expires_at,
+        )
+    except ValueError as exc:
+        raise PipelineError(f"mandate validity window is invalid: {exc}") from exc
+    if eff_expires_at <= eff_valid_from:
+        raise PipelineError(
+            f"mandate expires_at {eff_expires_at.isoformat()} must be later than "
+            f"valid_from {eff_valid_from.isoformat()}."
+        )
     scope_dicts = tuple(
         item.model_dump(mode="json")
         if hasattr(item, "model_dump")
@@ -1732,6 +1773,19 @@ def build_line_grant_preview(
             "explicit"
             if explicit_mandate is not None
             else ("inherited" if is_revision else "defaulted")
+        ),
+        "valid_from": (
+            "explicit"
+            if explicit_valid_from is not None
+            else (
+                "inherited"
+                if (
+                    is_revision
+                    and prior_mandate is not None
+                    and prior_mandate.valid_from == eff_valid_from
+                )
+                else "defaulted"
+            )
         ),
         "expires": (
             "explicit"
@@ -1767,7 +1821,7 @@ def build_line_grant_preview(
                     after=active_mandate.grants,
                 )
             )
-        if eff_expires_at is not None and prior_mandate.expires_at != eff_expires_at:
+        if prior_mandate.expires_at != eff_expires_at:
             deltas.append(
                 LineGrantDelta(
                     field="expires_at",
@@ -1804,10 +1858,11 @@ def build_line_grant_preview(
         subject_creation=subj_create,
         expires=eff_expires_str,
         expires_at=eff_expires_at,
-        valid_from=active_mandate.valid_from,
+        valid_from=eff_valid_from,
         requires_admin=resolved_code is not None,
         code_source=None if resolved_code is None else resolved_code.filename,
-        source_digest=None if resolved_code is None else resolved_code.source_digest,
+        source_digest=code_source_digest,
+        wheel_digest=code_wheel_digest,
         attribution=attribution,
         overlapping_mandates=overlaps,
         deltas=tuple(deltas),

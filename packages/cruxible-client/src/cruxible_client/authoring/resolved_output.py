@@ -790,24 +790,69 @@ def compute_provider_policy_deltas(
     *,
     previous_source_digest: str | None = None,
 ) -> tuple[PolicyAuthorityDelta, ...]:
-    """Compute granular before->after code/source deltas for a Provider build revision."""
+    """Compute granular before->after code/wheel/source deltas for a Provider build revision."""
     target = f"Provider:{after.provider_name}"
     deltas: list[PolicyAuthorityDelta] = []
-    prior_src = previous_source_digest if before is None else before.source_digest
-    if prior_src is not None and prior_src != after.source_digest:
-        deltas.append(
-            PolicyAuthorityDelta(
-                target=target,
-                field="source_digest",
-                category="code",
-                before=prior_src,
-                after=after.source_digest,
-                summary=(
-                    f"{target} source_digest: "
-                    f"{prior_src[:19]} -> {(after.source_digest or '')[:19]}"
-                ),
-            )
+    after_dist = after.runtime_artifact.distribution
+    before_dist = None if before is None else before.runtime_artifact.distribution
+
+    if isinstance(after_dist, ProviderCasWheelPin):
+        prior_wheel = (
+            before_dist.sha256
+            if isinstance(before_dist, ProviderCasWheelPin)
+            else (previous_source_digest if before is None else None)
         )
+        if prior_wheel is not None and prior_wheel != after_dist.sha256:
+            deltas.append(
+                PolicyAuthorityDelta(
+                    target=target,
+                    field="wheel_digest",
+                    category="code",
+                    before=prior_wheel,
+                    after=after_dist.sha256,
+                    summary=(
+                        f"{target} wheel_digest: {prior_wheel[:19]} -> {after_dist.sha256[:19]}"
+                    ),
+                )
+            )
+        prior_supplied_src = (
+            before_dist.source_sha256 if isinstance(before_dist, ProviderCasWheelPin) else None
+        )
+        if (
+            prior_supplied_src != after_dist.source_sha256
+            and (prior_supplied_src is not None or after_dist.source_sha256 is not None)
+            and before is not None
+        ):
+            deltas.append(
+                PolicyAuthorityDelta(
+                    target=target,
+                    field="source_digest",
+                    category="code",
+                    before=prior_supplied_src,
+                    after=after_dist.source_sha256,
+                    summary=(
+                        f"{target} source_digest: "
+                        f"{(prior_supplied_src or 'none')[:19]} -> "
+                        f"{(after_dist.source_sha256 or 'none')[:19]}"
+                    ),
+                )
+            )
+    else:
+        prior_src = previous_source_digest if before is None else before.source_digest
+        if prior_src is not None and prior_src != after.source_digest:
+            deltas.append(
+                PolicyAuthorityDelta(
+                    target=target,
+                    field="source_digest",
+                    category="code",
+                    before=prior_src,
+                    after=after.source_digest,
+                    summary=(
+                        f"{target} source_digest: "
+                        f"{prior_src[:19]} -> {(after.source_digest or '')[:19]}"
+                    ),
+                )
+            )
     if before is not None and before.artifact_format != after.artifact_format:
         deltas.append(
             PolicyAuthorityDelta(
@@ -1077,7 +1122,7 @@ class ResolvedProcedure:
 
 @dataclass(frozen=True)
 class ResolvedProvider:
-    """Resolved executable Provider definition with source pin, attribution, and code deltas."""
+    """Resolved executable Provider definition with source/wheel pins, attribution, and deltas."""
 
     provider_name: str
     action: ResolvedAuthoringAction
@@ -1086,6 +1131,7 @@ class ResolvedProvider:
     artifact: NamedProviderBuild | None = None
     artifact_kind: Literal["cas_python", "cas_wheel", "package"] | None = None
     source_digest: str | None = None
+    wheel_digest: str | None = None
     filename: str | None = None
     function_name: str | None = None
     requires_admin: bool = False
@@ -1127,6 +1173,7 @@ class ResolvedProvider:
             artifact=self.artifact,
             artifact_kind=self.artifact_kind,
             source_digest=self.source_digest,
+            wheel_digest=self.wheel_digest,
             filename=self.filename,
             function_name=self.function_name,
             requires_admin=self.requires_admin,
@@ -1148,6 +1195,7 @@ class ResolvedProvider:
             "action": self.action,
             "artifact_kind": self.artifact_kind,
             "source_digest": self.source_digest,
+            "wheel_digest": self.wheel_digest,
             "filename": self.filename,
             "function_name": self.function_name,
             "requires_admin": self.requires_admin,
@@ -1728,11 +1776,29 @@ def _infer_provider_review_attribution(
     is_revision: bool,
 ) -> dict[str, ValueOrigin]:
     dist = after.runtime_artifact.distribution
-    is_cas = isinstance(dist, ProviderCasSourcePin | ProviderCasWheelPin)
+    if isinstance(dist, ProviderCasWheelPin):
+        attr: dict[str, ValueOrigin] = {
+            "provider_name": "inherited" if is_revision else "inferred",
+            "wheel_digest": "explicit",
+            "artifact_kind": "inferred",
+            "filename": "explicit",
+            "requires_admin": "inferred",
+        }
+        if dist.source_sha256 is not None:
+            attr["source_digest"] = "explicit"
+        return attr
+    if isinstance(dist, ProviderCasSourcePin):
+        return {
+            "provider_name": "inherited" if is_revision else "inferred",
+            "source_digest": "explicit",
+            "artifact_kind": "inferred",
+            "filename": "explicit",
+            "requires_admin": "inferred",
+        }
     return {
         "provider_name": "inherited" if is_revision else "inferred",
-        "source_digest": "explicit" if is_cas else "inferred",
-        "artifact_kind": "explicit" if is_cas else "inferred",
+        "source_digest": "inferred",
+        "artifact_kind": "inferred",
         "requires_admin": "inferred",
     }
 
@@ -1800,13 +1866,20 @@ def _infer_mandate_review_attribution(
 
 def _provider_metadata_from_build(
     build: NamedProviderBuild,
-) -> tuple[Literal["cas_python", "cas_wheel", "package"], str | None, str | None, bool]:
+) -> tuple[
+    Literal["cas_python", "cas_wheel", "package"],
+    str | None,
+    str | None,
+    bool,
+    str | None,
+    str | None,
+]:
     dist = build.runtime_artifact.distribution
     if isinstance(dist, ProviderCasSourcePin):
-        return "cas_python", dist.filename, dist.binding.function_name, True
+        return "cas_python", dist.filename, dist.binding.function_name, True, None, dist.sha256
     if isinstance(dist, ProviderCasWheelPin):
-        return "cas_wheel", dist.filename, None, True
-    return "package", None, None, False
+        return "cas_wheel", dist.filename, None, True, dist.sha256, dist.source_sha256
+    return "package", None, None, False, None, build.source_digest
 
 
 def _resolved_provider_from_build(
@@ -1819,7 +1892,9 @@ def _resolved_provider_from_build(
     predecessor: NamedProviderBuild | None = None,
     previous_source_digest: str | None = None,
 ) -> ResolvedProvider:
-    art_kind, filename, fn_name, req_admin = _provider_metadata_from_build(build)
+    art_kind, filename, fn_name, req_admin, wheel_dig, src_dig = _provider_metadata_from_build(
+        build
+    )
     deltas = compute_provider_policy_deltas(
         predecessor, build, previous_source_digest=previous_source_digest
     )
@@ -1830,7 +1905,8 @@ def _resolved_provider_from_build(
         attribution=attribution,
         artifact=build,
         artifact_kind=art_kind,
-        source_digest=build.source_digest,
+        source_digest=src_dig,
+        wheel_digest=wheel_dig,
         filename=filename,
         function_name=fn_name,
         requires_admin=req_admin,
@@ -1986,23 +2062,25 @@ def resolved_from_pipeline_staging(
     explicit_line_name: str | None = None,
     explicit_mandate: Literal["propose", "settle", "none"] | None = None,
     explicit_expires: Any = None,
+    explicit_valid_from: Any = None,
     explicit_scope: Any = None,
     explicit_allow_create: Any = None,
     explicit_parameters: Mapping[str, Any] | None = None,
     explicit_bindings: Mapping[str, str] | None = None,
     explicit_provider: Any = None,
+    explicit_provider_name: str | None = None,
+    explicit_wheel_source: Any = None,
     base_coordinate: AcceptedCoordinate | None = None,
 ) -> ResolvedAuthoringMap:
     """Build provisional ``ResolvedAuthoringMap`` for a staged pipeline, provider, Line, Mandate."""
-    from cruxible_client.authoring.pipeline_staging import (
-        compute_expires_at,
-        normalize_expires_shorthand,
-    )
+    from cruxible_client.authoring.pipeline import PipelineError
+    from cruxible_client.authoring.pipeline_staging import normalize_expires_shorthand
     from cruxible_client.contracts.authoring.inputs import (
         LineInput,
         ProcedureMandateInput,
         ProviderCodeInput,
     )
+    from cruxible_client.contracts.temporal import resolve_mandate_validity_window
 
     eff_base = base_coordinate or pipe.coordinate
     line_inps = [d for d in compiled_defs if isinstance(d, LineInput)]
@@ -2028,39 +2106,63 @@ def resolved_from_pipeline_staging(
     target_kinds = tuple(sorted({target.subject_kind for _, target in pipe.outputs}))
     target_preds = tuple(sorted({f.predicate for _, target in pipe.outputs for f in target.fields}))
     proc_deltas: list[PolicyAuthorityDelta] = []
+    prev_targets_tuple: tuple[str, ...] = ()
+    prev_preds_tuple: tuple[str, ...] = ()
     if prev_proc is not None:
-        prev_targets, prev_preds = _procedure_targets_and_predicates(prev_proc)
-        if prev_targets != target_kinds:
+        prev_targets_tuple, prev_preds_tuple = _procedure_targets_and_predicates(prev_proc)
+        if prev_targets_tuple != target_kinds:
             proc_deltas.append(
                 PolicyAuthorityDelta(
                     target=f"Procedure:{pipe.name}",
                     field="targets",
                     category="targets",
-                    before=prev_targets,
+                    before=prev_targets_tuple,
                     after=target_kinds,
-                    summary=f"Procedure:{pipe.name} targets: {prev_targets!r} -> {target_kinds!r}",
+                    summary=(
+                        f"Procedure:{pipe.name} targets: {prev_targets_tuple!r} -> {target_kinds!r}"
+                    ),
                 )
             )
-        if prev_preds != target_preds:
+        if prev_preds_tuple != target_preds:
             proc_deltas.append(
                 PolicyAuthorityDelta(
                     target=f"Procedure:{pipe.name}",
                     field="predicates",
                     category="targets",
-                    before=prev_preds,
+                    before=prev_preds_tuple,
                     after=target_preds,
                     summary=(
-                        f"Procedure:{pipe.name} predicates: {prev_preds!r} -> {target_preds!r}"
+                        f"Procedure:{pipe.name} predicates: "
+                        f"{prev_preds_tuple!r} -> {target_preds!r}"
                     ),
                 )
             )
+    raw_desc_origin: ValueOrigin = getattr(pipe, "_description_origin", "defaulted")
+    eff_desc_origin: ValueOrigin = (
+        "inherited"
+        if (
+            prev_proc is not None
+            and raw_desc_origin != "explicit"
+            and prev_proc.definition.description == pipe.description
+        )
+        else raw_desc_origin
+    )
+    raw_outputs_origin: ValueOrigin = getattr(pipe, "_outputs_origin", "explicit")
     proc_attr: dict[str, ValueOrigin] = {
         "name": "inherited" if prev_proc is not None else "explicit",
         "activation_policy": "inherited" if prev_proc is not None else "defaulted",
         "inputs": "explicit",
-        "targets": "inferred",
-        "predicates": "inferred",
-        "description": "inferred",
+        "targets": (
+            "inherited"
+            if (prev_proc is not None and prev_targets_tuple == target_kinds)
+            else raw_outputs_origin
+        ),
+        "predicates": (
+            "inherited"
+            if (prev_proc is not None and prev_preds_tuple == target_preds)
+            else raw_outputs_origin
+        ),
+        "description": eff_desc_origin,
     }
     entries.append(
         ResolvedProcedure(
@@ -2114,28 +2216,87 @@ def resolved_from_pipeline_staging(
         is_prov_rev = prior_prov is not None
         prov_action: ResolvedAuthoringAction = "revised" if is_prov_rev else "created"
         inferred_code = bool(resolved_code is not None and resolved_code.inferred_from_fn)
+        is_wheel = prov_inp.artifact_kind == "cas_wheel"
+        eff_wheel_digest = prov_inp.source_digest if is_wheel else None
+        eff_source_digest = prov_inp.source_sha256 if is_wheel else prov_inp.source_digest
+        prov_name_origin: ValueOrigin = (
+            "explicit"
+            if explicit_provider_name is not None
+            else ("inherited" if is_prov_rev else "inferred")
+        )
         prov_attr: dict[str, ValueOrigin] = {
-            "provider_name": "inherited" if is_prov_rev else "inferred",
-            "source_digest": "inferred" if inferred_code else "explicit",
-            "artifact_kind": "inferred" if inferred_code else "explicit",
+            "provider_name": prov_name_origin,
+            "artifact_kind": "inferred",
             "filename": "inferred" if inferred_code else "explicit",
             "requires_admin": "inferred",
         }
-        prov_deltas: list[PolicyAuthorityDelta] = []
-        if prior_prov is not None and prior_prov.source_digest != prov_inp.source_digest:
-            prov_deltas.append(
-                PolicyAuthorityDelta(
-                    target=f"Provider:{prov_inp.provider_name}",
-                    field="source_digest",
-                    category="code",
-                    before=prior_prov.source_digest,
-                    after=prov_inp.source_digest,
-                    summary=(
-                        f"Provider:{prov_inp.provider_name} source_digest: "
-                        f"{(prior_prov.source_digest or '')[:19]} -> {prov_inp.source_digest[:19]}"
-                    ),
+        if is_wheel:
+            prov_attr["wheel_digest"] = "explicit"
+            if eff_source_digest is not None:
+                prov_attr["source_digest"] = (
+                    "explicit" if explicit_wheel_source is not None else "inferred"
                 )
-            )
+        else:
+            prov_attr["source_digest"] = "inferred" if inferred_code else "explicit"
+        prov_deltas: list[PolicyAuthorityDelta] = []
+        if prior_prov is not None:
+            prior_dist = prior_prov.runtime_artifact.distribution
+            if is_wheel:
+                prior_wheel = (
+                    prior_dist.sha256 if isinstance(prior_dist, ProviderCasWheelPin) else None
+                )
+                if prior_wheel != eff_wheel_digest:
+                    prov_deltas.append(
+                        PolicyAuthorityDelta(
+                            target=f"Provider:{prov_inp.provider_name}",
+                            field="wheel_digest",
+                            category="code",
+                            before=prior_wheel,
+                            after=eff_wheel_digest,
+                            summary=(
+                                f"Provider:{prov_inp.provider_name} wheel_digest: "
+                                f"{(prior_wheel or 'none')[:19]} -> "
+                                f"{(eff_wheel_digest or 'none')[:19]}"
+                            ),
+                        )
+                    )
+                prior_supplied = (
+                    prior_dist.source_sha256
+                    if isinstance(prior_dist, ProviderCasWheelPin)
+                    else None
+                )
+                if prior_supplied != eff_source_digest and (
+                    prior_supplied is not None or eff_source_digest is not None
+                ):
+                    prov_deltas.append(
+                        PolicyAuthorityDelta(
+                            target=f"Provider:{prov_inp.provider_name}",
+                            field="source_digest",
+                            category="code",
+                            before=prior_supplied,
+                            after=eff_source_digest,
+                            summary=(
+                                f"Provider:{prov_inp.provider_name} source_digest: "
+                                f"{(prior_supplied or 'none')[:19]} -> "
+                                f"{(eff_source_digest or 'none')[:19]}"
+                            ),
+                        )
+                    )
+            elif prior_prov.source_digest != eff_source_digest:
+                prov_deltas.append(
+                    PolicyAuthorityDelta(
+                        target=f"Provider:{prov_inp.provider_name}",
+                        field="source_digest",
+                        category="code",
+                        before=prior_prov.source_digest,
+                        after=eff_source_digest,
+                        summary=(
+                            f"Provider:{prov_inp.provider_name} source_digest: "
+                            f"{(prior_prov.source_digest or '')[:19]} -> "
+                            f"{(eff_source_digest or '')[:19]}"
+                        ),
+                    )
+                )
         entries.append(
             ResolvedProvider(
                 provider_name=prov_inp.provider_name,
@@ -2144,7 +2305,8 @@ def resolved_from_pipeline_staging(
                 attribution=prov_attr,
                 artifact=None,
                 artifact_kind=prov_inp.artifact_kind,
-                source_digest=prov_inp.source_digest,
+                source_digest=eff_source_digest,
+                wheel_digest=eff_wheel_digest,
                 filename=prov_inp.filename,
                 function_name=(
                     None
@@ -2302,11 +2464,20 @@ def resolved_from_pipeline_staging(
         m_action = "revised" if is_m_rev else "created"
         eff_grants: Literal["propose", "settle"] = m_inp.grants or "propose"
         eff_exp_str = None if m_inp.expires is None else normalize_expires_shorthand(m_inp.expires)
-        eff_exp_at = compute_expires_at(
-            now=now,
-            expires=eff_exp_str,
-            expires_at=m_inp.expires_at,
-        )
+        try:
+            eff_valid_from, eff_exp_at = resolve_mandate_validity_window(
+                intent_time=now,
+                valid_from=m_inp.valid_from,
+                expires=eff_exp_str,
+                expires_at=m_inp.expires_at,
+            )
+        except ValueError as exc:
+            raise PipelineError(f"mandate validity window is invalid: {exc}") from exc
+        if eff_exp_at <= eff_valid_from:
+            raise PipelineError(
+                f"mandate expires_at {eff_exp_at.isoformat()} must be later than "
+                f"valid_from {eff_valid_from.isoformat()}."
+            )
         scope_dicts = tuple(
             item.model_dump(mode="json")
             if hasattr(item, "model_dump")
@@ -2321,6 +2492,15 @@ def resolved_from_pipeline_staging(
                 if explicit_mandate is not None
                 else ("inherited" if is_m_rev else "defaulted")
             ),
+            "valid_from": (
+                "explicit"
+                if explicit_valid_from is not None
+                else (
+                    "inherited"
+                    if (is_m_rev and prev_m is not None and prev_m.valid_from == eff_valid_from)
+                    else "defaulted"
+                )
+            ),
             "expires_at": (
                 "explicit"
                 if explicit_expires is not None
@@ -2329,7 +2509,11 @@ def resolved_from_pipeline_staging(
             "namespace": (
                 "explicit"
                 if explicit_allow_create is not None
-                else ("inherited" if is_m_rev else "inferred")
+                else (
+                    "inherited"
+                    if (is_m_rev and prev_m is not None and prev_m.namespace == ns)
+                    else "inferred"
+                )
             ),
             "scope": (
                 "explicit"
@@ -2363,7 +2547,7 @@ def resolved_from_pipeline_staging(
                         ),
                     )
                 )
-            if eff_exp_at is not None and prev_m.expires_at != eff_exp_at:
+            if prev_m.expires_at != eff_exp_at:
                 m_delta_list.append(
                     PolicyAuthorityDelta(
                         target=f"ProcedureMandate:{m_inp.name}",
@@ -2374,6 +2558,20 @@ def resolved_from_pipeline_staging(
                         summary=(
                             f"ProcedureMandate:{m_inp.name} expires_at: "
                             f"{prev_m.expires_at.isoformat()} -> {eff_exp_at.isoformat()}"
+                        ),
+                    )
+                )
+            if prev_m.valid_from != eff_valid_from:
+                m_delta_list.append(
+                    PolicyAuthorityDelta(
+                        target=f"ProcedureMandate:{m_inp.name}",
+                        field="valid_from",
+                        category="expiry",
+                        before=prev_m.valid_from.isoformat(),
+                        after=eff_valid_from.isoformat(),
+                        summary=(
+                            f"ProcedureMandate:{m_inp.name} valid_from: "
+                            f"{prev_m.valid_from.isoformat()} -> {eff_valid_from.isoformat()}"
                         ),
                     )
                 )
@@ -2416,7 +2614,7 @@ def resolved_from_pipeline_staging(
                 namespace=ns,
                 scope=scope_dicts,
                 subject_creation=subj_create,
-                valid_from=m_inp.valid_from,
+                valid_from=eff_valid_from,
                 expires=eff_exp_str,
                 expires_at=eff_exp_at,
                 suspended=bool(m_inp.suspended),

@@ -2601,6 +2601,15 @@ class Pipeline:
         self.refusals = _normalize_refusals(refusals)
         raw_doc = (getattr(fn, "__doc__", None) or "").strip() if fn else ""
         fn_doc = raw_doc.splitlines()[0] if raw_doc else ""
+        if description is not None:
+            self._description_origin: Literal["explicit", "inferred", "defaulted"] = "explicit"
+        elif fn_doc:
+            self._description_origin = "inferred"
+        else:
+            self._description_origin = "defaulted"
+        self._outputs_origin: Literal["explicit", "inferred"] = (
+            "inferred" if raw_outputs is None else "explicit"
+        )
         self.description = description or fn_doc or f"Declarative pipeline {self.name}."
         self.rationale = rationale or f"Define declarative pipeline {self.name}."
         self._explicit_capture_contract = (
@@ -2707,6 +2716,8 @@ class Pipeline:
             )
             bound._bound_fn_source = self._bound_fn_source
             bound._last_tested_source = self._last_tested_source
+            bound._description_origin = self._description_origin
+            bound._outputs_origin = self._outputs_origin
             return bound
 
         _assert_pipeline_belongs_to(cx, self)
@@ -2756,6 +2767,8 @@ class Pipeline:
         )
         bound._bound_fn_source = self._bound_fn_source
         bound._last_tested_source = self._last_tested_source
+        bound._description_origin = self._description_origin
+        bound._outputs_origin = self._outputs_origin
         return bound
 
     @property
@@ -5615,6 +5628,7 @@ def compile_pipeline_definitions(
             line_name=eff_line_name,
             explicit_mandate=mandate,
             explicit_expires=explicit_expires,
+            explicit_valid_from=parsed_valid_from,
             explicit_scope=scope,
             explicit_allow_create=allow_create,
             resolved_code=resolved_code,
@@ -5643,11 +5657,14 @@ def compile_pipeline_definitions(
                 explicit_line_name=line_name,
                 explicit_mandate=mandate,
                 explicit_expires=explicit_expires,
+                explicit_valid_from=parsed_valid_from,
                 explicit_scope=scope,
                 explicit_allow_create=allow_create,
                 explicit_parameters=parameters,
                 explicit_bindings=bindings,
                 explicit_provider=provider,
+                explicit_provider_name=provider_name,
+                explicit_wheel_source=wheel_source,
                 base_coordinate=pipe.coordinate,
             )
         )

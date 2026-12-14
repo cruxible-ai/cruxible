@@ -21,10 +21,12 @@ Covers:
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import sys
+import zipfile
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal
 
@@ -50,7 +52,12 @@ from cruxible_client import (
     ResolvedReviewedProposal,
     Subject,
 )
-from cruxible_client.advanced import CaptureContractInput, CaptureContractInputRecord
+from cruxible_client.advanced import (
+    CaptureContractInput,
+    CaptureContractInputRecord,
+    PipelineError,
+)
+from cruxible_client.contracts.authoring.inputs import ProcedureMandateInput
 from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.procedure_mandates import (
     ProcedureMandate,
@@ -518,5 +525,364 @@ def test_resolved_authoring_output_creation_review_accept_readback_and_revision_
         assert accepted_rev_mandate.attribution["grants"] == "inherited"
         assert accepted_rev_mandate.attribution["expires_at"] == "explicit"
         assert any(d.field == "expires_at" for d in accepted_rev_mandate.policy_deltas)
+    finally:
+        gen.close()
+
+
+def _write_minimal_schema3_wheel(
+    wheel_path: Path,
+    *,
+    cx: Cruxible,
+    pipe: Pipeline,
+    dist_name: str,
+    version: str,
+    provider_id: str,
+) -> Path:
+    """Write a valid schema-3 provider wheel archive directly in memory (zero subprocess)."""
+    from cruxible_client.authoring.pipeline import _synth_to_inputs
+    from cruxible_client.contracts.authoring.inputs import lower_authoring_input
+    from cruxible_client.contracts.capture_contract_inputs import lower_capture_contract_input
+    from cruxible_client.contracts.captures import parse_capture_contract, render_capture_contract
+    from cruxible_client.contracts.procedures.line_specs import declared_kind
+    from cruxible_client.contracts.provider_registration import (
+        DeclaredOperation,
+        OperationSource,
+        PackageRegistration,
+        ProviderDeclares,
+        RegistrationResource,
+    )
+    from cruxible_client.contracts.shapes import Contract, parse_contract
+    from cruxible_core.authoring.lowering import _render_contract_member
+
+    bound = pipe._resolve_for_staging(cx, strict_drift=True)  # noqa: SLF001
+    compiled = _synth_to_inputs(bound, strict_drift=True)
+    plan = bound.plan(cx)
+    contracts: list[Contract] = []
+    capture_kinds: list[Any] = []
+    tree: dict[str, bytes] = {}
+    for defn in compiled:
+        if getattr(defn, "kind", None) == "contract":
+            payload = lower_authoring_input(defn)
+            cpath, cbytes, _ = _render_contract_member(payload, tree=tree)
+            tree[cpath] = cbytes
+            contracts.append(parse_contract(cbytes, path=cpath))
+        elif getattr(defn, "kind", None) == "capture_contract":
+            lowered_cc = lower_capture_contract_input(defn.capture_contract)
+            cc_bytes = render_capture_contract(lowered_cc)
+            dk = declared_kind(
+                parse_capture_contract(
+                    cc_bytes, path=f"capture-contracts/{defn.capture_contract.name}.json"
+                )
+            )
+            if dk is not None:
+                capture_kinds.append(dk)
+
+    # Include the accepted input CaptureContract w3c.feed.
+    inst = get_playbill_manager().get(cx._instance_id)  # noqa: SLF001
+    feed_raw = inst.blob_at(inst.accepted_coordinate().git_oid, "capture-contracts/w3c.feed.json")
+    assert feed_raw is not None
+    feed_dk = declared_kind(
+        parse_capture_contract(feed_raw, path="capture-contracts/w3c.feed.json")
+    )
+    if feed_dk is not None:
+        capture_kinds.append(feed_dk)
+
+    contracts.sort(key=lambda c: (c.name.encode("utf-8"), c.version))
+    capture_kinds.sort(key=lambda ck: ck.name.encode("utf-8"))
+
+    from cruxible_client.contracts._provider_shared import (
+        ProviderDistributionRef,
+        ProviderImplementationManifest,
+        ProviderRuntimeManifest,
+    )
+
+    pkg = dist_name.replace("-", "_")
+    dist_info = f"{pkg}-{version}.dist-info"
+    manifest_model = ProviderRuntimeManifest(
+        schema_version=2,
+        provider_id=provider_id,
+        distribution=ProviderDistributionRef(name=dist_name, version=version),
+        supported_protocol_majors=(1,),
+        implementations=(
+            ProviderImplementationManifest(
+                entrypoint=f"{pkg}.provider:reduce",
+                backends=("local_env",),
+                deterministic=True,
+            ),
+        ),
+    )
+    manifest_bytes = manifest_model.model_dump_json().encode("utf-8")
+    manifest_sha = "sha256:" + hashlib.sha256(manifest_bytes).hexdigest()
+    reg = PackageRegistration(
+        schema_version=3,
+        manifest=RegistrationResource(path="manifest.json", digest=manifest_sha),
+        operations=(
+            DeclaredOperation.model_validate(
+                {
+                    "name": "reduce",
+                    "description": "Reduce feed into ticket rows.",
+                    "source": OperationSource(path=f"{pkg}/provider.py").model_dump(mode="json"),
+                    "serves": [plan.capability_name],
+                    "in": plan.input_contract,
+                    "out": plan.output_contract,
+                    "effect": "pure",
+                    "entrypoint": f"{pkg}.provider:reduce",
+                }
+            ),
+        ),
+        declares=ProviderDeclares(
+            contracts=tuple(contracts),
+            capture_kinds=tuple(capture_kinds),
+        ),
+    )
+    metadata = (
+        "Metadata-Version: 2.1\n"
+        f"Name: {dist_name}\n"
+        f"Version: {version}\n"
+        "Requires-Dist: cruxible-provider-runtime>=0.1.0\n"
+    )
+    entry_points = f"[cruxible.providers]\nreduce = {pkg}.provider:reduce\n"
+    wheel_meta = "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    with zipfile.ZipFile(wheel_path, "w") as zf:
+        zf.writestr(f"{pkg}/__init__.py", "")
+        zf.writestr(f"{pkg}/provider.py", "def reduce(feed):\n    return []\n")
+        zf.writestr(f"{pkg}/manifest.json", manifest_bytes)
+        zf.writestr(f"{pkg}/registration.json", reg.model_dump_json(by_alias=True))
+        zf.writestr(f"{dist_info}/METADATA", metadata)
+        zf.writestr(f"{dist_info}/WHEEL", wheel_meta)
+        zf.writestr(f"{dist_info}/entry_points.txt", entry_points)
+        zf.writestr(f"{dist_info}/RECORD", "")
+    return wheel_path
+
+
+def test_grant_preview_valid_from_parity_invalid_spans_and_resolved_origins_wheel_digests(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #9: valid_from parity, identical invalid-span refusal, accurate origins & digests."""
+    from pydantic import ValidationError
+
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer = next(gen)
+    try:
+        cx = _make_sdk(test_client, instance_id, tmp_path / "ws")
+        with cx.tx(because="Seed Ticket schema and feed contract") as seed:
+            seed.add_definitions(
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="w3c.feed",
+                        shape="http_response",
+                        grade="observed",
+                    ),
+                )
+            )
+            seed.schema(Ticket)
+
+        # Two reducers: one WITH a docstring (inferred description) and one WITHOUT (defaulted).
+        documented_file = tmp_path / "documented_reducer.py"
+        documented_file.write_text(
+            "def classify_doc(feed) -> list[dict[str, str]]:\n"
+            '    """Classify tickets from feed."""\n'
+            '    return [{"id": "t1", "status": "open"}]\n',
+            encoding="utf-8",
+        )
+        undocumented_file = tmp_path / "undocumented_reducer.py"
+        undocumented_file.write_text(
+            "def classify_plain(feed) -> list[dict[str, str]]:\n"
+            '    return [{"id": "t1", "status": "open"}]\n',
+            encoding="utf-8",
+        )
+        doc_fn = _load_fn(documented_file, "classify_doc", "_w3c_f9_doc_reducer")
+        plain_fn = _load_fn(undocumented_file, "classify_plain", "_w3c_f9_plain_reducer")
+
+        feed_input = {
+            "feed": Read.file(
+                "feed.json",
+                name="feed",
+                capture_contract="w3c.feed",
+                logical_source="w3c.feed",
+            )
+        }
+        pipe_explicit_desc = Pipeline(
+            "w3c.f9_explicit",
+            inputs=feed_input,
+            output=Emit(Ticket, fields=("status",), role="observation"),
+            fn=plain_fn,
+            description="Explicitly authored description.",
+        )
+        pipe_inferred_desc = Pipeline(
+            "w3c.f9_inferred",
+            inputs=feed_input,
+            output=Emit(Ticket, fields=("status",), role="observation"),
+            fn=doc_fn,
+        )
+        pipe_defaulted_desc = Pipeline(
+            "w3c.f9_defaulted",
+            inputs=feed_input,
+            output=Emit(Ticket, fields=("status",), role="observation"),
+            fn=plain_fn,
+        )
+
+        # 1. Exact valid_from anchoring & 12w/7d parity between preview, dry-run, and lowering!
+        # Anchor valid_from 2 days away from now (reproducing the exact 2-day discrepancy case).
+        custom_valid_from = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+        expected_12w_expiry = custom_valid_from + timedelta(weeks=12)
+
+        plan_12w = pipe_explicit_desc.plan(
+            cx,
+            line_name="w3c.f9_explicit",
+            valid_from=custom_valid_from,
+            expires="12w",
+            provider_name="custom.f9.provider",
+        )
+        assert plan_12w.grant is not None
+        assert plan_12w.grant.valid_from == custom_valid_from
+        assert plan_12w.grant.expires == "P12W"
+        assert plan_12w.grant.expires_at == expected_12w_expiry
+        assert plan_12w.grant.attribution["valid_from"] == "explicit"
+
+        with cx.tx(because="Dry-run valid_from + 12w", dry_run=True) as dry_12w:
+            dry_12w.stage(
+                pipe_explicit_desc,
+                line_name="w3c.f9_explicit",
+                valid_from=custom_valid_from,
+                expires="12w",
+                provider_name="custom.f9.provider",
+            )
+        assert dry_12w.receipt is not None
+        assert dry_12w.receipt.grants[0].valid_from == custom_valid_from
+        assert dry_12w.receipt.grants[0].expires_at == expected_12w_expiry
+        dry_mandate = dry_12w.receipt.resolved.get_mandate("w3c.f9_explicit.mandate")
+        assert dry_mandate is not None
+        assert dry_mandate.valid_from == custom_valid_from
+        assert dry_mandate.expires_at == expected_12w_expiry
+        assert dry_mandate.attribution["valid_from"] == "explicit"
+
+        # Accept live and verify the lowered/accepted ProcedureMandate matches preview EXACTLY!
+        with cx.tx(because="Accept valid_from + 12w") as live_12w:
+            live_12w.stage(
+                pipe_explicit_desc,
+                line_name="w3c.f9_explicit",
+                valid_from=custom_valid_from,
+                expires="12w",
+                provider_name="custom.f9.provider",
+            )
+        assert live_12w.receipt is not None and live_12w.receipt.status == "accepted"
+        coord_12w = live_12w.receipt.accepted_coordinate
+        assert coord_12w is not None
+        accepted_m_proof = (
+            cx.at(coord_12w).get("ProcedureMandate:w3c.f9_explicit.mandate", detail="proof").value
+        )
+        assert isinstance(accepted_m_proof, Mapping)
+        accepted_mandate = ProcedureMandate.model_validate(accepted_m_proof["envelope"])
+        assert accepted_mandate.valid_from == custom_valid_from
+        assert accepted_mandate.expires_at == expected_12w_expiry
+        assert plan_12w.grant.expires_at == accepted_mandate.expires_at
+        assert dry_mandate.expires_at == accepted_mandate.expires_at
+        _assert_pipeline_readback_matches(cx, coord_12w, live_12w.receipt.resolved)
+
+        # 2. Unsupported duration units/spellings refused identically in preview AND lowering!
+        for bad_span in ("5m", "30s", "2mo", "5x", "0d", "P1Y", "bogus"):
+            with pytest.raises(PipelineError, match="invalid"):
+                pipe_defaulted_desc.plan(cx, line_name="w3c.f9_bad", expires=bad_span)
+            with pytest.raises(ValidationError):
+                ProcedureMandateInput(
+                    name="w3c.f9_bad.mandate",
+                    line_name="w3c.f9_bad",
+                    grants="propose",
+                    expires=bad_span,
+                )
+
+        # 3. Accurate attribution origins (explicit vs inferred vs defaulted — never hardcoded!).
+        r_proc_exp = plan_12w.resolved.get_procedure("w3c.f9_explicit")
+        r_prov_exp = plan_12w.resolved.get_provider("custom.f9.provider")
+        assert r_proc_exp is not None
+        assert r_proc_exp.attribution["description"] == "explicit"
+        assert r_proc_exp.attribution["targets"] == "explicit"
+        assert r_prov_exp is not None
+        assert r_prov_exp.attribution["provider_name"] == "explicit"
+
+        plan_inf = pipe_inferred_desc.plan(cx, line_name="w3c.f9_inferred", expires="7d")
+        r_proc_inf = plan_inf.resolved.get_procedure("w3c.f9_inferred")
+        r_prov_inf = plan_inf.resolved.get_provider("w3c.f9_inferred.provider")
+        r_m_inf = plan_inf.resolved.get_mandate("w3c.f9_inferred.mandate")
+        assert r_proc_inf is not None and r_proc_inf.attribution["description"] == "inferred"
+        assert r_prov_inf is not None and r_prov_inf.attribution["provider_name"] == "inferred"
+        assert r_m_inf is not None and r_m_inf.attribution["valid_from"] == "defaulted"
+
+        plan_def = pipe_defaulted_desc.plan(cx, line_name="w3c.f9_defaulted", expires="7d")
+        r_proc_def = plan_def.resolved.get_procedure("w3c.f9_defaulted")
+        assert r_proc_def is not None and r_proc_def.attribution["description"] == "defaulted"
+
+        # 4. Distinct wheel_digest vs supplied source_digest on cas_wheel Providers!
+        whl_path = _write_minimal_schema3_wheel(
+            tmp_path / "f9_wheel_prov-0.1.0-py3-none-any.whl",
+            cx=cx,
+            pipe=pipe_defaulted_desc,
+            dist_name="f9-wheel-prov",
+            version="0.1.0",
+            provider_id="w3c.f9.wheel_provider",
+        )
+        wheel_sha = "sha256:" + hashlib.sha256(whl_path.read_bytes()).hexdigest()
+        supplied_src_sha = "sha256:" + hashlib.sha256(undocumented_file.read_bytes()).hexdigest()
+        assert wheel_sha != supplied_src_sha
+
+        # 4a. Wheel WITHOUT wheel_source: wheel_digest set, source_digest is None (not conflated!).
+        plan_whl_only = pipe_defaulted_desc.plan(
+            cx,
+            line_name="w3c.f9_whl_only",
+            code=whl_path,
+            expires="7d",
+        )
+        assert plan_whl_only.grant is not None
+        assert plan_whl_only.grant.wheel_digest == wheel_sha
+        assert plan_whl_only.grant.source_digest is None
+        rp_whl_only = plan_whl_only.resolved.get_provider("w3c.f9.wheel_provider")
+        assert rp_whl_only is not None
+        assert rp_whl_only.artifact_kind == "cas_wheel"
+        assert rp_whl_only.wheel_digest == wheel_sha
+        assert rp_whl_only.source_digest is None
+        assert rp_whl_only.attribution["wheel_digest"] == "explicit"
+        assert "source_digest" not in rp_whl_only.attribution
+
+        # 4b. Wheel WITH wheel_source: wheel_digest != source_digest in dry-run AND proposal review!
+        plan_whl_src = pipe_defaulted_desc.plan(
+            cx,
+            line_name="w3c.f9_whl_src",
+            code=whl_path,
+            wheel_source=undocumented_file,
+            expires="7d",
+        )
+        assert plan_whl_src.grant is not None
+        assert plan_whl_src.grant.wheel_digest == wheel_sha
+        assert plan_whl_src.grant.source_digest == supplied_src_sha
+        rp_whl_src = plan_whl_src.resolved.get_provider("w3c.f9.wheel_provider")
+        assert rp_whl_src is not None
+        assert rp_whl_src.wheel_digest == wheel_sha
+        assert rp_whl_src.source_digest == supplied_src_sha
+        assert rp_whl_src.attribution["wheel_digest"] == "explicit"
+        assert rp_whl_src.attribution["source_digest"] == "explicit"
+
+        # Propose (accept="never") so daemon lowers into NamedProviderBuild with ProviderCasWheelPin
+        # without requiring wheel venv installation, and verify proposal review parity!
+        with cx.tx(because="Propose wheel with wheel_source", accept="never") as prop_whl_tx:
+            prop_whl_tx.stage(
+                pipe_defaulted_desc,
+                line_name="w3c.f9_whl_src",
+                code=whl_path,
+                wheel_source=undocumented_file,
+                expires="7d",
+            )
+        assert prop_whl_tx.receipt is not None and prop_whl_tx.receipt.proposal_id is not None
+        whl_review = cx.proposal(prop_whl_tx.receipt.proposal_id).review()
+        rev_rp = whl_review.resolved.get_provider("w3c.f9.wheel_provider")
+        assert rev_rp is not None
+        assert rev_rp.artifact_kind == "cas_wheel"
+        assert rev_rp.wheel_digest == wheel_sha
+        assert rev_rp.source_digest == supplied_src_sha
+        assert rev_rp.wheel_digest != rev_rp.source_digest
+        assert rev_rp.attribution["wheel_digest"] == "explicit"
+        assert rev_rp.attribution["source_digest"] == "explicit"
     finally:
         gen.close()

@@ -302,9 +302,8 @@ from cruxible_client.contracts.subjects import (
     subject_path,
 )
 from cruxible_client.contracts.temporal import (
-    ensure_utc,
     format_datetime,
-    parse_validity_span,
+    resolve_mandate_validity_window,
 )
 from cruxible_client.contracts.triggers import (
     ActionTarget,
@@ -5627,21 +5626,21 @@ def _mandate_window(
     carries a span.
     """
 
-    valid_from = ensure_utc(payload.valid_from if payload.valid_from is not None else intent_time)
-    if payload.expires is not None:
-        try:
-            expires_at = valid_from + parse_validity_span(payload.expires)
-        except (ValueError, OverflowError) as exc:
-            _refuse(
-                "cruxible.authoring.procedure_mandate_window",
-                "expires",
-                f"expires {payload.expires!r} does not give an instant after valid_from: {exc}",
-                repair_kind="revise_procedure_mandate",
-                repair_description="Give a span such as 90d, 12w, 1y, 36h or P90D.",
-            )
-    else:
-        assert payload.expires_at is not None
-        expires_at = ensure_utc(payload.expires_at)
+    try:
+        valid_from, expires_at = resolve_mandate_validity_window(
+            intent_time=intent_time,
+            valid_from=payload.valid_from,
+            expires=payload.expires,
+            expires_at=payload.expires_at,
+        )
+    except (ValueError, OverflowError) as exc:
+        _refuse(
+            "cruxible.authoring.procedure_mandate_window",
+            "expires" if payload.expires is not None else "expires_at",
+            f"expires {payload.expires!r} does not give an instant after valid_from: {exc}",
+            repair_kind="revise_procedure_mandate",
+            repair_description="Give a span such as 90d, 12w, 1y, 36h or P90D.",
+        )
     if expires_at <= valid_from and payload.valid_from is None:
         # Both instants given and out of order refuse as an invalid Mandate,
         # as they always have; this names the default the author did not see.
