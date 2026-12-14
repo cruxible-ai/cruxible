@@ -181,13 +181,19 @@ def _authentication_stamps(directory: Path) -> list[dict[str, object]]:
         if path.is_symlink() or not path.is_file():
             return []
         loaded = json.loads(path.read_bytes())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return []
     return (
         [item for item in loaded if _is_valid_current_stamp(item)]
         if isinstance(loaded, list)
         else []
     )
+
+
+def _stamp_is_trusted(directory: Path, stamp: dict[str, object]) -> bool:
+    """Match persisted stamps by canonical JSON bytes so bool/int values never alias."""
+    expected = canonical_bytes(stamp)
+    return any(canonical_bytes(item) == expected for item in _trusted_stamps(directory))
 
 
 # The records this process trusts, per projection directory: those on disk
@@ -303,9 +309,10 @@ def _trust_stamp(
     head: tuple[list[object], str] | None = None,
 ) -> None:
     _trusted_stamps(directory)
+    expected = canonical_bytes(stamp)
     with _TRUSTED_STAMPS_LOCK:
         trusted = _TRUSTED_STAMPS[_stamp_key(directory)]
-        if stamp not in trusted:
+        if not any(canonical_bytes(item) == expected for item in trusted):
             trusted[:] = _retain_stamps([stamp, *trusted], _TRUSTED_STAMPS_RETAINED, head)
 
 
@@ -366,7 +373,8 @@ def retain_serving_head_stamp_locked(
         return
     _trust_stamp(directory, head_stamp, head=head)
     on_disk = _authentication_stamps(directory)
-    if head_stamp in on_disk:
+    expected = canonical_bytes(head_stamp)
+    if any(canonical_bytes(item) == expected for item in on_disk):
         return
     _write_stamp_ring_locked(
         directory,
@@ -1217,7 +1225,7 @@ class ProjectionHandle:
                 raise ProjectionIntegrityError("bound typed projection file identity changed")
             if mvcc_is_source_authenticated(self._verification_identity):
                 return
-            if _authentication_stamp(self.accepted, self.manifest) in _trusted_stamps(directory):
+            if _stamp_is_trusted(directory, _authentication_stamp(self.accepted, self.manifest)):
                 record_verified_mvcc_gen(self._verification_identity, source_authenticated=True)
                 return
             from cruxible_core.indexes.typed_sqlite import authenticate_source_rows
@@ -1243,8 +1251,8 @@ class ProjectionHandle:
         # Binding re-hashed this piece against its manifest in this process;
         # a trusted stamp for that digest and coordinate says its rows were
         # already derived from source.
-        if _authentication_stamp(self.accepted, self.manifest) in _trusted_stamps(
-            self.index_path.parent
+        if _stamp_is_trusted(
+            self.index_path.parent, _authentication_stamp(self.accepted, self.manifest)
         ):
             _record_verified_piece(self._verification_identity, source_authenticated=True)
             return

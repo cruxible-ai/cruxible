@@ -323,6 +323,8 @@ def _ensure_mvcc_projection(
             }
         )
         publish_serving_manifest(pub_dir, mvcc_result)
+        with bind_current_projection(pub_dir, expected=recovered.coordinate):
+            pass
     return RecoveredInstanceState(
         genesis=recovered.genesis,
         head=recovered.head,

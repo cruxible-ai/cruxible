@@ -27,12 +27,13 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
 import tomllib
 from pathlib import Path
 
 import pytest
+
+from tests.support.short_temporary_root import short_temporary_directory
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -73,6 +74,7 @@ def _run(
         cwd=cwd,
         capture_output=True,
         text=True,
+        timeout=120,
         check=False,
     )
     if completed.returncode != 0:
@@ -279,8 +281,7 @@ def test_installed_wheel_server_recovers_obsolete_derived_cache(
     xdg_config.mkdir()
 
     # Keep the Unix socket path under macOS's 104-byte sun_path limit regardless of TMPDIR.
-    short_root = "/tmp" if Path("/tmp").is_dir() else None
-    sock_dir = Path(tempfile.mkdtemp(prefix="cx-whl-", dir=short_root))
+    sock_dir = short_temporary_directory("cx-whl-")
     sock_path = sock_dir / "d.sock"
     env = {
         **os.environ,
