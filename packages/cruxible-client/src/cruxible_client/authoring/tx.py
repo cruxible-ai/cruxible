@@ -27,12 +27,15 @@ from cruxible_client.authoring.resolved_output import (
     compute_claim_type_policy_deltas,
 )
 from cruxible_client.authoring.schema import (
+    _UNSET,
     Ref,
     SchemaDefinitionError,
     Subject,
     SubjectFieldInfo,
     _claim_type_content_digest,
+    _ClearType,
     _coerce_field_value,
+    _UnsetType,
     compile_subject_schema,
     from_wire_claim_value,
     normalize_subject_ref,
@@ -80,8 +83,13 @@ from cruxible_client.contracts.write import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    from cruxible_client.authoring.claim_type_migrations import AffectedClaimDisposition
+    from cruxible_client.authoring.schema import ClaimPolicy
     from cruxible_client.authoring.sdk import ClaimView, Cruxible
     from cruxible_client.contracts.authoring.models import MandateScopeAuthoring
+    from cruxible_client.contracts.claim_type_structure import ClaimRole
+    from cruxible_client.contracts.claims import ClaimRetirementReason
+    from cruxible_client.contracts.shapes import FieldType
     from cruxible_client.contracts.subject_kinds import SubjectKind
 
 S = TypeVar("S", bound=Subject)
@@ -131,6 +139,7 @@ class TxReceipt:
     retained_citations_omitted: int = 0
     outcome: WriteOutcome | None = None
     resolved: ResolvedAuthoringMap = field(default_factory=ResolvedAuthoringMap)
+    affected_claims: tuple[AffectedClaimDisposition, ...] = ()
 
     @property
     def accepted_coordinate(self) -> AcceptedCoordinate | None:
@@ -166,6 +175,8 @@ class TxReceipt:
             parts.append(f"repinned={self.claims_repinned}")
         if self.pipelines:
             parts.append(f"pipelines={','.join(self.pipelines)}")
+        if self.affected_claims:
+            parts.append(f"affected_claims={len(self.affected_claims)}")
         if self.warnings or self.retained_citations_omitted:
             total_w = len(self.warnings) + self.retained_citations_omitted
             parts.append(f"warnings={total_w}")
@@ -704,6 +715,7 @@ class Tx:
         self._explicit_def_keys: dict[tuple[str, str], WriteDefinitionInput] = {}
         self._schema_base_coordinate: AcceptedCoordinate | None = None
         self._resolved: ResolvedAuthoringMap = ResolvedAuthoringMap()
+        self._affected_claims: list[AffectedClaimDisposition] = []
         self._existing_claims_cache: dict[str, list[ClaimView]] = {}
         self._closed = False
         self.receipt: TxReceipt | None = None
@@ -2967,6 +2979,69 @@ class Tx:
         )
         return self
 
+    def migrate_claim_type(
+        self,
+        predicate: str,
+        *,
+        members: Sequence[str] | None = None,
+        ordered: bool | None = None,
+        value: FieldType | Mapping[str, Any] | None = None,
+        cardinality: Literal["one", "many"] | None = None,
+        allowed_subject_kinds: Sequence[str] | None = None,
+        permitted_roles: Sequence[ClaimRole] | None = None,
+        default_role: ClaimRole | _ClearType | None | _UnsetType = _UNSET,
+        policy: ClaimPolicy | Mapping[str, Any] | None = None,
+        description: str | _ClearType | None | _UnsetType = _UNSET,
+        member_descriptions: Mapping[str, str] | _ClearType | None | _UnsetType = _UNSET,
+        dispositions: Mapping[Any, Any] | None = None,
+        carry_unspecified: bool = True,
+    ) -> Tx:
+        """Migrate an accepted ClaimType with dependent dispositions and sibling preservation.
+
+        Use ``dry_run=True`` on ``cx.tx(...)`` to preview ``receipt.affected_claims`` and
+        ``receipt.resolved[predicate]`` without creating a proposal or writing ledger state.
+        Omitted ClaimType policy siblings are preserved via RFC 7396 merge-patch.
+        """
+        from cruxible_client.authoring.claim_type_migrations import stage_claim_type_migration
+
+        return stage_claim_type_migration(
+            self,
+            predicate,
+            members=members,
+            ordered=ordered,
+            value=value,
+            cardinality=cardinality,
+            allowed_subject_kinds=allowed_subject_kinds,
+            permitted_roles=permitted_roles,
+            default_role=default_role,
+            policy=policy,
+            description=description,
+            member_descriptions=member_descriptions,
+            dispositions=dispositions,
+            carry_unspecified=carry_unspecified,
+        )
+
+    def retire_claim_type(
+        self,
+        predicate: str,
+        *,
+        reason: ClaimRetirementReason = "superseded",
+        dispositions: ClaimRetirementReason | str | Mapping[Any, Any] | None = None,
+    ) -> Tx:
+        """Retire an accepted ClaimType and dispose all live Claims atomically.
+
+        Use ``dry_run=True`` on ``cx.tx(...)`` to preview ``receipt.affected_claims`` and
+        ``receipt.resolved[predicate]`` without writing proposals or ledger state.
+        """
+        from cruxible_client.authoring.claim_type_migrations import stage_claim_type_retirement
+
+        return stage_claim_type_retirement(
+            self,
+            predicate,
+            reason=reason,
+            dispositions=dispositions,
+        )
+
     def _compiled_authoring_origins(
         self,
     ) -> dict[str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]]:
@@ -3000,7 +3075,11 @@ class Tx:
                 if len(self._resolved) > 0
                 else self._resolved
             )
-            self.receipt = TxReceipt(status="unchanged", resolved=resolved_unchanged)
+            self.receipt = TxReceipt(
+                status="unchanged",
+                resolved=resolved_unchanged,
+                affected_claims=tuple(self._affected_claims),
+            )
             return self.receipt
 
         from cruxible_client.contracts.write import WriteRequest
@@ -3156,6 +3235,7 @@ class Tx:
             retained_citations_omitted=outcome.retained_citations_omitted or 0,
             outcome=outcome,
             resolved=resolved_pinned,
+            affected_claims=tuple(self._affected_claims),
         )
         if self._lines_to_enable and status == "accepted":
             landed_at = (

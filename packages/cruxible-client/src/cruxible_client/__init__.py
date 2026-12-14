@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from cruxible_client import advanced, contracts, errors
     from cruxible_client.authoring.approval import ReviewedProposalPage
     from cruxible_client.authoring.cite import CitationSpec, cite
+    from cruxible_client.authoring.claim_type_migrations import AffectedClaimDisposition
     from cruxible_client.authoring.resolved_output import (
         PolicyAuthorityDelta,
         ResolvedAuthoringDefinition,
@@ -45,6 +46,10 @@ if TYPE_CHECKING:
     from cruxible_client.transport.http import CruxibleClient
 
 _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
+    "AffectedClaimDisposition": (
+        "cruxible_client.authoring.claim_type_migrations",
+        "AffectedClaimDisposition",
+    ),
     "CLEAR": ("cruxible_client.authoring.schema", "CLEAR"),
     "CitationSpec": ("cruxible_client.authoring.cite", "CitationSpec"),
     "ClaimPolicy": ("cruxible_client.authoring.schema", "ClaimPolicy"),
@@ -84,6 +89,7 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
 _SUBMODULES = frozenset({"advanced", "contracts", "errors"})
 
 __all__ = [
+    "AffectedClaimDisposition",
     "CLEAR",
     "CitationSpec",
     "ClaimPolicy",

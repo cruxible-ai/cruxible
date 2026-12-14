@@ -2019,6 +2019,14 @@ Reads live `ClaimView` records for a Subject card at its exact coordinate via `r
 
 `schema(*models: type[Subject]) -> Tx` - stage `SubjectKind` and `ClaimType` definitions in the same atomic proposal as value writes (`T-S3`).
 
+### `Tx.migrate_claim_type`
+
+`migrate_claim_type(predicate: str, *, members=None, ordered=None, value=None, cardinality=None, allowed_subject_kinds=None, permitted_roles=None, default_role=_UNSET, policy=None, description=_UNSET, member_descriptions=_UNSET, dispositions=None, carry_unspecified=True) -> Tx` - stage a ClaimType succession with explicit dependent dispositions (`"becomes:<value>"`, `"retire:<reason>"`, `"carry"`, or mapping forms) while preserving omitted policy siblings via RFC 7396 merge-patch. Use `dry_run=True` to preview `receipt.affected_claims` and `receipt.resolved[predicate]` without creating proposals or writing ledger state.
+
+### `Tx.retire_claim_type`
+
+`retire_claim_type(predicate: str, *, reason="superseded", dispositions=None) -> Tx` - retire an accepted ClaimType and dispose its live Claims atomically (matching `cruxible claim-type retire`), exposing `receipt.affected_claims` and `receipt.resolved[predicate]` on both `dry_run=True` previews and governed application.
+
 ### `Tx.add_definitions`
 
 `add_definitions(*members: ChangeSetMemberInput) -> Tx` - append low-level definition members into this atomic transaction.
