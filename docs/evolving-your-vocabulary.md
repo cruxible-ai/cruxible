@@ -71,9 +71,8 @@ Next: cruxible vocabulary export
 ~~~
 
 The same three steps are `cx.vocabulary.export()`, `.plan()` and `.apply()` in
-the SDK (printing a result shows the text the CLI prints), and
-`cruxible_vocabulary_export`, `_plan` and `_apply` on MCP (the `full`
-profile), each reading the file from the workspace and sending its bytes.
+the SDK (printing a result shows the text the CLI prints), each reading the
+file from the workspace and sending its bytes.
 
 What the file leaves out is untouched. A kind or field it does not name is
 listed by `plan` as left as it is (`Not in file (left as they are)`), never

@@ -106,6 +106,19 @@ def test_a_form_another_client_has_says_which_client() -> None:
     )
 
 
+def test_repair_spellings_name_only_registered_mcp_tools() -> None:
+    """Zero dangling MCP tool names in REPAIR_SPELLINGS after pruning the MCP surface."""
+
+    from cruxible_core.runtime.permissions import TOOL_PERMISSIONS
+
+    dangling = {
+        operation: spelling.mcp
+        for operation, spelling in REPAIR_SPELLINGS.items()
+        if spelling.mcp is not None and spelling.mcp not in TOOL_PERMISSIONS
+    }
+    assert dangling == {}
+
+
 def test_one_repair_in_each_spelling() -> None:
     readmit = RepairOperation(
         operation="cruxible.proposal.readmit", arguments={"proposal_id": "PRP-1", "dry_run": True}
@@ -113,21 +126,30 @@ def test_one_repair_in_each_spelling() -> None:
 
     assert render_repair(readmit, surface="cli") == "cruxible proposal readmit PRP-1 --dry-run"
     assert render_repair(readmit, surface="mcp") == (
-        'cruxible_proposal_readmit(dry_run=true, proposal_id="PRP-1")'
+        "cruxible proposal readmit PRP-1 --dry-run  "
+        "(on the CLI; the MCP has no form for cruxible.proposal.readmit)"
     )
     assert render_repair(readmit, surface="sdk") == 'cx.proposal("PRP-1").readmit(dry_run=True)'
+    withdraw = RepairOperation(
+        operation="cruxible.proposal.withdraw",
+        arguments={"proposal_id": "PRP-1", "reason": "Superseded.", "dry_run": True},
+    )
+    assert render_repair(withdraw, surface="mcp") == (
+        'cruxible_proposal_withdraw(dry_run=true, proposal_id="PRP-1", reason="Superseded.")'
+    )
     # Context the producer carries for the reader is not an operand.
     orient = RepairOperation(
         operation="cruxible.orient",
         arguments={"section": "principals", "revoked_principal_id": "ops2"},
     )
     assert render_repair(orient, surface="cli") == "cruxible orient --section principals"
-    # A block repair names the tool's own arguments (gapc-28).
+    # Removed MCP tools cleanly fall back to the CLI spelling.
     repin = RepairOperation(
         operation="cruxible.block.repin", arguments={"source_id": "status", "block_id": "tiers"}
     )
-    assert (
-        render_repair(repin, surface="mcp") == 'cruxible_block_repin(file="status", block="tiers")'
+    assert render_repair(repin, surface="mcp") == (
+        "cruxible block repin status tiers  "
+        "(on the CLI; the MCP has no form for cruxible.block.repin)"
     )
 
 
@@ -154,8 +176,27 @@ def test_each_client_prints_a_refusal_repair_in_its_own_spelling() -> None:
 
     failure = ToolError(str(exc))
     failure.__cause__ = exc
-    assert _tool_failure_message("cruxible_line_run", failure).endswith(
-        ' Repair: cruxible_line_enable(line="security.kev-triage")'
+    assert _tool_failure_message("cruxible_write", failure).endswith(
+        " Repair: cruxible line enable security.kev-triage  "
+        "(on the CLI; the MCP has no form for cruxible.line.enable)"
+    )
+
+    review_repair = RepairOperation(
+        operation="cruxible.proposal.review", arguments={"proposal_id": "PRP-1"}
+    )
+    review_exc = response_to_error(
+        409,
+        ErrorResponse(
+            error_type="CoreError",
+            message="cruxible.approval.reviewed_candidate_changed: review again",
+            error_code="cruxible.approval.reviewed_candidate_changed",
+            repair=review_repair,
+        ),
+    )
+    review_failure = ToolError(str(review_exc))
+    review_failure.__cause__ = review_exc
+    assert _tool_failure_message("cruxible_proposal_approve", review_failure).endswith(
+        ' Repair: cruxible_proposal_review(proposal_id="PRP-1")'
     )
 
 
@@ -302,7 +343,8 @@ def test_a_composed_repair_keeps_every_control_it_carries() -> None:
         "cruxible block repin status tiers --clear-claims --dry-run"
     )
     assert render_repair(repin, surface="mcp") == (
-        'cruxible_block_repin(file="status", block="tiers", dry_run=true, claims=[])'
+        "cruxible block repin status tiers --clear-claims --dry-run  "
+        "(on the CLI; the MCP has no form for cruxible.block.repin)"
     )
     assert render_repair(repin, surface="sdk") == (
         'cx.block.repin("status", "tiers", claims=[], dry_run=True)'

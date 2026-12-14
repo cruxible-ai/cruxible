@@ -807,7 +807,7 @@ The base kit cannot be removed:
 ~~~text
 $ cruxible kit remove base
 Error: cruxible.kit.base_required: the base kit stays installed: it holds the capabilities and Contracts that workspace reads and web fetches name, and a definition it retired could not be added back.
-Repair: Leave the base kit installed; to stop using one of its definitions, retire that definition in an authored change (cruxible write).
+Repair: Leave the base kit installed; to stop using one of its definitions, retire that definition in a write (`cruxible write` or `cx.tx(...)`).
 ~~~
 
 ## Automation that comes with a kit
@@ -837,7 +837,7 @@ The standard start:
    can take one grant, `scope: observations`, instead of a per-ClaimType
    scope ([Lines and
    automation](lines-and-automation.md#one-grant-for-a-line-that-observes)).
-2. **Submit** it (`cruxible write automation.json`) and **approve**
+2. **Submit** it (`cruxible write automation.json --because "Install automation."`) and **approve**
    the proposal under your approval policy. A Runbook may name Lines the same
    change set adds, and a Trigger may aim at a Runbook it adds.
 3. **Preview** the start: `cruxible runbook preview security.start` shows, per
@@ -1173,7 +1173,5 @@ there never moves to different content.
 
 ## On MCP
 
-`cruxible_kit_add` (a kit directory, layout or registry reference, or an inline bundle),
-`cruxible_kit_build`, `cruxible_kit_status` and `cruxible_kit_remove` are in
-the `full` MCP profile; set `CRUXIBLE_MCP_PROFILE=full`. They behave as the
-CLI commands do. See MCP tools.
+Kit installation, building, status and removal are CLI and Python SDK
+operations (not part of the 16-tool MCP surface). See MCP tools.

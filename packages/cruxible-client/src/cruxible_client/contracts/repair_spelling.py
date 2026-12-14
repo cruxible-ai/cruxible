@@ -458,36 +458,6 @@ def _mcp_repair_call(
         value = values.get(key)
         return value if isinstance(value, str) and value else None
 
-    if operation == "cruxible.compiler.upgrade":
-        return _mcp_call("cruxible_compiler_upgrade")
-    if operation == "cruxible.line.enable" and text("line"):
-        return _mcp_call("cruxible_line_enable", line=text("line"))
-    if operation == "cruxible.line.evaluate" and text("line") and text("since") and text("until"):
-        return _mcp_call(
-            "cruxible_line_evaluate",
-            line=text("line"),
-            request={"since": text("since"), "until": text("until")},
-        )
-    if operation == "cruxible.line.dispatch" and text("line"):
-        limit = values.get("limit")
-        request = {"limit": limit} if isinstance(limit, int) and limit > 1 else {}
-        return _mcp_call("cruxible_line_dispatch", line=text("line"), request=request)
-    if operation == "cruxible.inbox.list" and text("line"):
-        return _mcp_call("cruxible_inbox_list", line=text("line"), status="unread")
-    if operation == "cruxible.runbook.run" and text("runbook"):
-        return _mcp_call("cruxible_runbook_run", runbook=text("runbook"))
-    if operation == "cruxible.kit.add" and text("reference"):
-        return _mcp_call("cruxible_kit_add", reference=text("reference"))
-    if operation == "cruxible.prediction.settle" and text("prediction_id"):
-        # The observation is the settler's to choose: its Claim ID is the one
-        # argument left to add.
-        return _mcp_call(
-            "cruxible_prediction_settle",
-            prediction_id=text("prediction_id"),
-            observation=_OBSERVATION_PLACEHOLDER,
-        )
-    if operation == "cruxible.proposal.readmit" and text("proposal_id"):
-        return _mcp_call("cruxible_proposal_readmit", proposal_id=text("proposal_id"))
     if operation == "cruxible.proposal.activate" and text("proposal_id"):
         return _mcp_call("cruxible_proposal_activate", proposal_id=text("proposal_id"))
     if operation == "cruxible.proposal.approve" and text("proposal_id") and text("signer_id"):
@@ -496,37 +466,23 @@ def _mcp_repair_call(
             proposal_id=text("proposal_id"),
             signer_id=text("signer_id"),
         )
-    if operation == "cruxible.block.depublish" and text("source_id") and text("block_id"):
-        return _mcp_call(
-            "cruxible_block_depublish",
-            file_id=text("source_id"),
-            block_id=text("block_id"),
-        )
-    if operation == "cruxible.block.repin" and text("source_id") and text("block_id"):
-        return _mcp_call("cruxible_block_repin", file=text("source_id"), block=text("block_id"))
-    if operation == "cruxible.block.sync" and values.get("all") is True:
-        return _mcp_call("cruxible_block_sync", all_files=True)
-    if operation == "cruxible.block.detach" and _repair_paths(values):
-        return _mcp_call("cruxible_block_detach", files=_repair_paths(values))
-    if operation == "cruxible.floor.export":
-        return _mcp_call("cruxible_floor_export", mode="write")
-    if operation == "cruxible.vocabulary.export":
-        if values.get("force") is True:
-            return _mcp_call("cruxible_vocabulary_export", force=True)
-        return _mcp_call("cruxible_vocabulary_export")
-    if operation == "cruxible.files.propose" and (source := text("source_id")):
-        return _mcp_call(
-            "cruxible_files_propose", file=source, proposal_name=_revision_name(source)
-        )
     if operation == "cruxible.claim.retire" and text("claim_id"):
         # Why it ends is the retirer's to say: `because` is the argument left to add.
-        return _mcp_call("cruxible_retire", target=text("claim_id"), **_because(operands))
+        return _mcp_call(
+            "cruxible_write",
+            changes=[{"op": "retire", "target": text("claim_id")}],
+            **_because(operands),
+        )
     if (
         operation == "cruxible.set"
         and (restated := _restated_set(values, operands=operands)) is not None
     ):
         # `because` (and any new value / file evidence) is the caller's to add.
-        return _mcp_call("cruxible_set", **restated, **_because(operands))
+        return _mcp_call(
+            "cruxible_write",
+            changes=[{"op": "set", **restated}],
+            **_because(operands),
+        )
     if operation == "cruxible.write":
         if changes := _write_changes(values):
             return _mcp_call("cruxible_write", changes=changes, **_because(operands))
@@ -1063,16 +1019,22 @@ def _sdk_approve(values: Mapping[str, object]) -> str:
 
 
 def _proposal_verb(
-    verb: str, *, reason: bool = False, sdk: SdkSpelling | None = None
+    verb: str, *, reason: bool = False, mcp: bool = False, sdk: SdkSpelling | None = None
 ) -> RepairSpelling:
     extra_flags = {"reason": "--reason"} if reason else {}
     return RepairSpelling(
         cli=f"proposal {verb}",
         cli_args=("proposal_id",),
         cli_flags=_flags(_CHANGE_FLAGS, **extra_flags),
-        mcp=f"cruxible_proposal_{verb}",
-        mcp_args=_flags(
-            _CHANGE_ARGS, proposal_id="proposal_id", **({"reason": "reason"} if reason else {})
+        mcp=f"cruxible_proposal_{verb}" if mcp else None,
+        mcp_args=(
+            _flags(
+                _CHANGE_ARGS,
+                proposal_id="proposal_id",
+                **({"reason": "reason"} if reason else {}),
+            )
+            if mcp
+            else {}
         ),
         sdk=sdk,
         required=("proposal_id", "reason") if reason else ("proposal_id",),
@@ -1112,14 +1074,10 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
     "cruxible.capture.read": RepairSpelling(
         cli="capture read",
         cli_args=("capture_digest",),
-        mcp="cruxible_capture_read",
-        mcp_args={"capture_digest": "request.capture_digest"},
         sdk=lambda values: _sdk_call("cx.capture", _operand(values, "capture_digest")),
         required=("capture_digest",),
     ),
-    "cruxible.coverage.resolve": RepairSpelling(
-        cli="coverage resolve", mcp="cruxible_coverage_resolve"
-    ),
+    "cruxible.coverage.resolve": RepairSpelling(cli="coverage resolve"),
     "cruxible.proposal.list": RepairSpelling(
         cli="proposal list",
         cli_flags={"status": "--status"},
@@ -1130,18 +1088,14 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
     "cruxible.inbox.list": RepairSpelling(
         cli="inbox list",
         cli_flags={"line": "--line", "status": "--status"},
-        mcp="cruxible_inbox_list",
-        mcp_args={"line": "line", "status": "status"},
         sdk=lambda values: "cx.inbox()" + _sdk_call(".list", **_given(values, "line", "status")),
     ),
-    "cruxible.kit.status": RepairSpelling(cli="kit status", mcp="cruxible_kit_status"),
-    "cruxible.provider.list": RepairSpelling(cli="provider list", mcp="cruxible_provider_list"),
+    "cruxible.kit.status": RepairSpelling(cli="kit status"),
+    "cruxible.provider.list": RepairSpelling(cli="provider list"),
     "cruxible.procedure.readings": RepairSpelling(
         cli="procedure readings",
         cli_args=("procedure",),
         cli_flags={"run_id": "--run-id"},
-        mcp="cruxible_procedure_readings",
-        mcp_args={"procedure": "name", "run_id": "request.run_id"},
         sdk=_sdk_procedure("readings"),
         required=("procedure",),
     ),
@@ -1178,10 +1132,6 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         ),
         cli_args=("subject", "field", "value"),
         cli_flags=_flags(_WRITE_FLAGS, because="--because"),
-        mcp="cruxible_set",
-        mcp_args=_flags(
-            _CHANGE_ARGS, subject="subject", field="field", value="value", because="because"
-        ),
         sdk=lambda values: _sdk_call(
             "cx.set",
             _operand(values, "subject"),
@@ -1199,8 +1149,6 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         composed_keys=frozenset({"claim_id"}),
         cli_args=("claim_id",),
         cli_flags=_flags(_WRITE_FLAGS, because="--because"),
-        mcp="cruxible_retire",
-        mcp_args=_flags(_CHANGE_ARGS, claim_id="target", because="because"),
         sdk=lambda values: _sdk_call(
             "cx.retire",
             _operand(values, "claim_id"),
@@ -1229,28 +1177,22 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
     ),
     "cruxible.vocabulary.plan": RepairSpelling(
         cli="vocabulary plan",
-        mcp="cruxible_vocabulary_plan",
         sdk=lambda _values: "cx.vocabulary.plan()",
     ),
     "cruxible.vocabulary.apply": RepairSpelling(
         cli="vocabulary apply",
-        mcp="cruxible_vocabulary_apply",
         sdk=lambda _values: "cx.vocabulary.apply()",
     ),
     "cruxible.compiler.upgrade": RepairSpelling(
         cli="compiler upgrade",
         composed_first=True,
         cli_flags=_flags(_CHANGE_FLAGS, to="--to", name="--name"),
-        mcp="cruxible_compiler_upgrade",
-        mcp_args=_flags(_CHANGE_ARGS, to="target_compiler_digest", name="proposal_name"),
     ),
     "cruxible.files.propose": RepairSpelling(
         cli="files propose",
         composed_first=True,
         composed_keys=frozenset({"source_id"}),
         cli_flags=_flags(_CHANGE_FLAGS, source_id="--file", name="--name"),
-        mcp="cruxible_files_propose",
-        mcp_args=_flags(_CHANGE_ARGS, source_id="file", name="proposal_name"),
         required=("source_id", "name"),
         context=frozenset({"document_id"}),
     ),
@@ -1258,9 +1200,6 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         cli="floor export",
         composed_first=True,
         cli_flags={"force": "--force"},
-        mcp="cruxible_floor_export",
-        mcp_args={"force": "force"},
-        mcp_fixed={"mode": "write"},
         # A consumer's repair says which mode; writing is the only one a repair runs.
         context=frozenset({"mode"}),
     ),
@@ -1269,23 +1208,17 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         composed_first=True,
         composed_keys=frozenset({"force"}),
         cli_flags={"force": "--force"},
-        mcp="cruxible_vocabulary_export",
-        mcp_args={"force": "force"},
         sdk=lambda values: _sdk_call("cx.vocabulary.export", **_given(values, "force")),
     ),
     "cruxible.claim-type.migrate": RepairSpelling(
         cli="claim-type migrate",
         cli_args=("request_file",),
         cli_flags={"dry_run": "--dry-run"},
-        mcp="cruxible_claim_type_migrate",
-        mcp_args={"request": "request"},
-        required=("request_file", "request"),
+        required=("request_file",),
     ),
     "cruxible.document.propose": RepairSpelling(
         cli="document propose",
         cli_flags=_flags(_CHANGE_FLAGS, envelope="--envelope", name="--name"),
-        mcp="cruxible_document_propose",
-        mcp_args=_flags(_CHANGE_ARGS, envelope="shell", name="proposal_name"),
         required=("envelope", "name"),
     ),
     # Proposals.
@@ -1293,7 +1226,7 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         "readmit", sdk=_sdk_proposal("readmit", "dry_run", "at")
     ),
     "cruxible.proposal.reject": _proposal_verb("reject", reason=True),
-    "cruxible.proposal.withdraw": _proposal_verb("withdraw", reason=True),
+    "cruxible.proposal.withdraw": _proposal_verb("withdraw", reason=True, mcp=True),
     "cruxible.proposal.review": RepairSpelling(
         cli="proposal review",
         cli_args=("proposal_id",),
@@ -1326,14 +1259,6 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         composed_keys=frozenset({"source_id", "block_id", "claim_id", "claim"}),
         cli_args=("source_id", "block_id"),
         cli_flags={"claim": "--claim", "clear_claims": "--clear-claims", "dry_run": "--dry-run"},
-        mcp="cruxible_block_repin",
-        mcp_args={
-            "source_id": "file",
-            "block_id": "block",
-            "claim": "claims",
-            "dry_run": "dry_run",
-        },
-        mcp_constants={"clear_claims": ("claims", [])},
         context=frozenset({"backing_candidates"}),
         sdk=lambda values: _sdk_call(
             "cx.block.repin",
@@ -1356,8 +1281,6 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         composed_keys=frozenset({"source_id", "block_id"}),
         cli_args=("source_id", "block_id"),
         cli_flags=_CHANGE_FLAGS,
-        mcp="cruxible_block_depublish",
-        mcp_args=_flags(_CHANGE_ARGS, source_id="file_id", block_id="block_id"),
         sdk=lambda values: _sdk_call(
             "cx.block.depublish",
             file_id=_operand(values, "source_id"),
@@ -1372,8 +1295,6 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         composed_keys=frozenset({"paths"}),
         cli_args=("paths",),
         cli_flags=_CHANGE_FLAGS,
-        mcp="cruxible_block_detach",
-        mcp_args=_flags(_CHANGE_ARGS, paths="files"),
         sdk=lambda values: _sdk_call(
             "cx.block.detach", *_listed(values, "paths"), **_given(values, "dry_run")
         ),
@@ -1385,8 +1306,6 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
     "cruxible.block.observe": RepairSpelling(
         cli="block sync",
         cli_args=("paths",),
-        mcp="cruxible_block_sync",
-        mcp_args={"paths": "files"},
         sdk=lambda values: _sdk_call("cx.block.sync", *_listed(values, "paths")),
         required=("paths",),
     ),
@@ -1395,8 +1314,6 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         composed_first=True,
         composed_keys=frozenset({"all"}),
         cli_args=("paths",),
-        mcp="cruxible_block_sync",
-        mcp_args={"paths": "files"},
         sdk=lambda values: _sdk_call("cx.block.sync", *_listed(values, "paths")),
         required=("paths",),
     ),
@@ -1405,8 +1322,6 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         cli="capture erase",
         cli_args=("capture_digest",),
         cli_flags=_flags(_CHANGE_FLAGS, because="--because"),
-        mcp="cruxible_capture_erase",
-        mcp_args=_flags(_CHANGE_ARGS, capture_digest="capture", because="because"),
         sdk=lambda values: _sdk_call(
             "cx.erase_capture",
             _operand(values, "capture_digest"),
@@ -1420,8 +1335,6 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         cli="line enable",
         cli_args=("line",),
         cli_flags=_CHANGE_FLAGS,
-        mcp="cruxible_line_enable",
-        mcp_args=_flags(_CHANGE_ARGS, line="line"),
         sdk=_sdk_line("enable", "dry_run", "at"),
         required=("line",),
     ),
@@ -1429,16 +1342,12 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         cli="line disable",
         cli_args=("line",),
         cli_flags=_CHANGE_FLAGS,
-        mcp="cruxible_line_disable",
-        mcp_args=_flags(_CHANGE_ARGS, line="line"),
         sdk=_sdk_line("disable", "dry_run", "at"),
         required=("line",),
     ),
     "cruxible.line.run": RepairSpelling(
         cli="line run",
         cli_args=("line",),
-        mcp="cruxible_line_run",
-        mcp_args={"line": "line"},
         sdk=_sdk_line("run"),
         required=("line",),
     ),
@@ -1448,23 +1357,15 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         composed_keys=frozenset({"line", "limit"}),
         cli_args=("line",),
         cli_flags={"occurrence_id": "--occurrence-id", "limit": "--limit"},
-        mcp="cruxible_line_dispatch",
-        mcp_args={
-            "line": "line",
-            "occurrence_id": "request.occurrence_id",
-            "limit": "request.limit",
-        },
         sdk=_sdk_line("dispatch", "occurrence_id", "limit"),
         required=("line",),
     ),
-    # A Runbook runs on every client; an action runs on the CLI alone.
+    # A Runbook runs on the CLI and SDK; an action runs on the CLI alone.
     "cruxible.runbook.run": RepairSpelling(
         cli="runbook run",
         cli_args=("runbook",),
         # Its --dry-run is the static preview: definitions only, nothing runs.
         cli_flags={"dry_run": "--dry-run"},
-        mcp="cruxible_runbook_run",
-        mcp_args={"runbook": "runbook"},
         sdk=lambda values: _sdk_call("cx.runbook", _operand(values, "runbook")) + ".run()",
         required=("runbook",),
     ),
@@ -1476,20 +1377,15 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
     "cruxible.procedure.run": RepairSpelling(
         cli="procedure run",
         cli_args=("procedure", "input_file"),
-        mcp="cruxible_procedure_run",
-        mcp_args={"procedure": "name", "input": "input"},
         sdk=lambda values: (
             _sdk_call("cx.accepted_procedure", _operand(values, "procedure")) + ".run(input=INPUT)"
         ),
-        required=("procedure", "input_file", "input"),
-        opaque=frozenset({"input"}),
+        required=("procedure", "input_file"),
     ),
     "cruxible.procedure.measure": RepairSpelling(
         cli="procedure measure",
         cli_args=("procedure",),
         cli_flags={"run_id": "--run-id"},
-        mcp="cruxible_procedure_measure",
-        mcp_args={"procedure": "name", "run_id": "request.run_id"},
         sdk=_sdk_procedure("measure"),
         required=("procedure",),
     ),
@@ -1499,13 +1395,6 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         composed_keys=frozenset({"line", "since", "until"}),
         cli_args=("line",),
         cli_flags={"since": "--since", "until": "--until", "dry_run": "--dry-run"},
-        mcp="cruxible_line_evaluate",
-        mcp_args={
-            "line": "line",
-            "since": "request.since",
-            "until": "request.until",
-            "dry_run": "request.dry_run",
-        },
         sdk=lambda values: (
             _sdk_call("cx.line", _operand(values, "line"))
             + _sdk_call(
@@ -1523,8 +1412,6 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         composed_keys=frozenset({"prediction_id"}),
         cli_args=("prediction_id",),
         cli_flags={"observation": "--observation"},
-        mcp="cruxible_prediction_settle",
-        mcp_args={"prediction_id": "prediction_id", "observation": "observation"},
         sdk=lambda values: _sdk_call(
             "cx.settle",
             _operand(values, "prediction_id"),
@@ -1539,23 +1426,17 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         composed_keys=frozenset({"reference"}),
         cli_args=("kit",),
         cli_flags=_CHANGE_FLAGS,
-        mcp="cruxible_kit_add",
-        mcp_args=_flags(_CHANGE_ARGS, kit="reference"),
         required=("kit",),
     ),
     "cruxible.kit.remove": RepairSpelling(
         cli="kit remove",
         cli_args=("kit_id",),
         cli_flags=_CHANGE_FLAGS,
-        mcp="cruxible_kit_remove",
-        mcp_args={"kit_id": "request.kit_id", "dry_run": "request.dry_run"},
         required=("kit_id",),
     ),
     "cruxible.kit.build": RepairSpelling(
         cli="kit build",
         cli_flags={"id": "--id", "version": "--version", "owns": "--owns", "out": "--out"},
-        mcp="cruxible_kit_build",
-        mcp_args={"id": "request.kit_id", "version": "request.version", "owns": "request.owns"},
         required=("id", "version", "owns", "out"),
         opaque=frozenset({"out"}),
     ),
@@ -1563,24 +1444,18 @@ REPAIR_SPELLINGS: Mapping[str, RepairSpelling] = {
         cli="provider install",
         cli_args=("package",),
         cli_flags=_CHANGE_FLAGS,
-        mcp="cruxible_provider_install",
-        mcp_args={"package": "request.package", "dry_run": "request.dry_run"},
         required=("package",),
     ),
     "cruxible.provider.move": RepairSpelling(
         cli="provider move",
         cli_args=("provider",),
         cli_flags=_flags(_CHANGE_FLAGS, to="--to"),
-        mcp="cruxible_provider_move",
-        mcp_args={"provider": "request.provider", "to": "request.to", "dry_run": "request.dry_run"},
         required=("provider", "to"),
     ),
     "cruxible.provider.retire": RepairSpelling(
         cli="provider retire",
         cli_args=("build",),
         cli_flags=_CHANGE_FLAGS,
-        mcp="cruxible_provider_retire",
-        mcp_args={"build": "request.build", "dry_run": "request.dry_run"},
         required=("build",),
     ),
     # Governance, credentials and the daemon: served on the CLI only.

@@ -497,14 +497,11 @@ def _mcp_tools() -> Mapping[str, Any]:
 
     from cruxible_core.mcp.server import create_server
 
-    previous = os.environ.get("CRUXIBLE_MCP_PROFILE")
-    os.environ["CRUXIBLE_MCP_PROFILE"] = "full"
+    previous = os.environ.pop("CRUXIBLE_MCP_PROFILE", None)
     try:
         server = create_server()
     finally:
-        if previous is None:
-            os.environ.pop("CRUXIBLE_MCP_PROFILE", None)
-        else:
+        if previous is not None:
             os.environ["CRUXIBLE_MCP_PROFILE"] = previous
     return dict(server._tool_manager._tools)
 
@@ -860,7 +857,8 @@ def test_a_line_evaluation_preview_never_dispatches() -> None:
     )
     cli_line = render_repair(evaluate, surface="cli")
     assert "--dry-run" in cli_line.split() and "--dispatch" not in cli_line.split()
-    assert '"dry_run": true' in render_repair(evaluate, surface="mcp")
+    mcp_line = render_repair(evaluate, surface="mcp")
+    assert "--dry-run" in mcp_line and "the MCP has no form for cruxible.line.evaluate" in mcp_line
     assert "dry_run=True" in render_repair(evaluate, surface="sdk")
 
 
@@ -1068,8 +1066,9 @@ def test_a_value_left_out_of_a_reasoned_set_only_previews() -> None:
         "--because 'The source now reports this status.'"
     )
     assert render_repair(repair, surface="mcp") == (
-        'cruxible_set(dry_run=true, subject="dev.item/a", field="status", value="<VALUE>", '
-        'because="The source now reports this status.")'
+        "cruxible set dev.item/a status '<VALUE>' --dry-run "
+        "--because 'The source now reports this status.'  "
+        "(on the CLI; the MCP has no form for cruxible.set)"
     )
     assert render_repair(repair, surface="sdk") == (
         'cx.set("dev.item/a", "status", "<VALUE>", '

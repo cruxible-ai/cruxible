@@ -178,14 +178,16 @@ from a kit, and `create-state`, `automate-state` and `review-state` cover the
 work after that. Optional Claude Code and Codex plugin bundles (which package
 the same five skills with `uvx cruxible mcp`) also live in `plugins/README.md`.
 
-The `default` MCP profile advertises 13 tools, the everyday loop: `orient`,
-`query`, `get`, `next`, `set`, `retire`, `write`, `proposal_list`,
-`proposal_review`, `proposal_approve`, `proposal_activate`, `whoami` and
-`server_info` (each prefixed `cruxible_`), with compact read and write payloads
-so MCP-only clients stay within tight token budgets. Set
-`CRUXIBLE_MCP_PROFILE=full` for the rest: authoring, ClaimTypes, Procedures,
-Lines, predictions, files, coverage, blocks, kits and providers. Profiles
-change what is advertised; the credential's tier still gates every call.
+The MCP server exposes a single 16-tool surface for the everyday agent loop:
+`orient`, `query`, `sql`, `get`, `backlinks`, `next`, `write`,
+`proposal_list`, `proposal_review`, `proposal_approve`, `proposal_withdraw`,
+`proposal_activate`, `inbox_ack`, `inbox_dismiss`, `whoami` and `server_info`
+(each prefixed `cruxible_`), with compact read and write payloads so MCP-only
+clients stay within tight token budgets. Specialized administration and
+authoring (init, providers, kits, blocks, captures, vocabulary files,
+Procedures, Lines, Runbooks, predictions and principals) stay on the CLI and
+Python SDK. `CRUXIBLE_MCP_TOOLS` narrows the advertised set further, and
+`CRUXIBLE_MODE` and the credential's tier still gate every call.
 
 **CLI.** Primary shell interface, with `--json` for structured output and
 `--full-ids` when full 32-hex Claim IDs are needed (default output prints
@@ -486,7 +488,7 @@ The value verbs on each surface:
 |---|---|---|
 | SDK | `cx.set(...)`, `cx.retire(...)`, `cx.rebind(...)`, `cx.repin(...)` | `with cx.tx(because=...) as tx:` (`tx.schema`, `tx.put`, `tx.update`, `tx.rebind`, `tx.repin`, `tx.retire`, `tx.note`, `tx.stage`) |
 | CLI | `cruxible set`, `add`, `retire`, `rebind` | `cruxible write FILE` or `write -` |
-| MCP (optional) | `cruxible_set`, `cruxible_retire` | `cruxible_write` (`set`, `add`, `retire` changes, plus `docs`) |
+| MCP (optional) | `cruxible_write` (one `set` or `retire` change) | `cruxible_write` (`create`, `set`, `add`, `retire`, `rebind`, `about`, `docs`, `definitions`) |
 
 An atomic transaction can author the note and the Claim that cites it together:
 
@@ -633,8 +635,7 @@ The ordinary way to change kinds and fields is the vocabulary file:
 `cruxible vocabulary export` writes `.cruxible/vocabulary.yaml` from accepted
 state, you edit it, `plan` shows what would change (and the Claims an enum
 mapping moves), and `apply` submits it as one change set. The SDK spelling is
-`cx.vocabulary.export()`, `.plan()` and `.apply()`; MCP has
-`cruxible_vocabulary_export`, `_plan` and `_apply` in the `full` profile.
+`cx.vocabulary.export()`, `.plan()` and `.apply()`.
 `orient` and `next` say when the file is behind accepted state
 (`vocabulary_file_behind`); `vocabulary export` repairs it. [Evolving your
 vocabulary](evolving-your-vocabulary.md#the-vocabulary-file) has the format.

@@ -73,9 +73,8 @@ Next: cruxible vocabulary export
 ~~~
 
 The same three steps are `cx.vocabulary.export()`, `.plan()` and `.apply()` in
-the SDK (printing a result shows the text the CLI prints), and
-`cruxible_vocabulary_export`, `_plan` and `_apply` on MCP (the `full`
-profile), each reading the file from the workspace and sending its bytes.
+the SDK (printing a result shows the text the CLI prints), each reading the
+file from the workspace and sending its bytes.
 
 What the file leaves out is untouched. A kind or field it does not name is
 listed by `plan` as left as it is (`Not in file (left as they are)`), never
@@ -326,8 +325,8 @@ entry: `value` (below), `description`, `default_role`, `permitted_roles`,
 `evidence_admission_policy`,
 `evidence_freshness` (`{stale_after: P30D}`), `inverse`, `requires_complete_input`
 and `incomplete_fallback`, `allowed_subject_kinds` (for a field several kinds
-share), and the rest of the ClaimType definition fields with their defaults
-(which `cruxible vocabulary export` renders faithfully). Anything shorthand cannot say is written this way,
+share), and the rest that `cruxible write --schema` documents
+prints with their defaults. Anything shorthand cannot say is written this way,
 so an export never loses meaning (a ClaimType's `inverse` included; when some
 field cannot be written faithfully, export refuses once, naming each one).
 Export writes every field's `permitted_roles`, and `evidence_requirement:

@@ -28,13 +28,23 @@ from tests.core_support._mcp_budget import (
 )
 from tests.support.short_temporary_root import short_temporary_directory
 
-START_TOOLS = {
-    "cruxible_kit_add",
-    "cruxible_provider_install",
-    "cruxible_line_enable",
-    "cruxible_line_run",
-    "cruxible_runbook_preview",
-    "cruxible_runbook_run",
+CORE_AGENT_TOOLS = {
+    "cruxible_orient",
+    "cruxible_query",
+    "cruxible_sql",
+    "cruxible_get",
+    "cruxible_backlinks",
+    "cruxible_next",
+    "cruxible_write",
+    "cruxible_proposal_list",
+    "cruxible_proposal_review",
+    "cruxible_proposal_approve",
+    "cruxible_proposal_withdraw",
+    "cruxible_proposal_activate",
+    "cruxible_inbox_ack",
+    "cruxible_inbox_dismiss",
+    "cruxible_whoami",
+    "cruxible_server_info",
 }
 
 
@@ -74,18 +84,18 @@ def test_generated_host_packages_are_current_and_share_the_release() -> None:
             assert target.is_relative_to(package) and target.is_file(), (path, link)
 
 
-def test_plugin_admin_catalog_is_lean_and_start_tools_are_callable() -> None:
+def test_plugin_admin_catalog_is_lean_and_16_tools_are_callable() -> None:
     config = _config()
     assert config["env"]["CRUXIBLE_MODE"] == "admin"
+    assert "CRUXIBLE_MCP_PROFILE" not in config["env"]
     curation = resolve_tool_curation(config["env"])
     server = FastMCP("plugin-catalog-only")
     registered = set(register_tools(server))
     names = advertised_tool_names(
         mode=PermissionMode.ADMIN, registered_tools=registered, curation=curation
     )
-    assert START_TOOLS <= names
-    assert len(names) == 25 and "cruxible_authoring_submit" not in names
-    assert {"cruxible_init", "cruxible_write", "cruxible_console"} <= names
+    assert names == CORE_AGENT_TOOLS
+    assert len(names) == 16 and "cruxible_authoring_submit" not in names
     _install_tool_curation(server, names, mode=PermissionMode.ADMIN, curation=curation)
     tools = asyncio.run(server.list_tools())
     estimate = catalog_model_visible_tokens(tools)
@@ -94,10 +104,8 @@ def test_plugin_admin_catalog_is_lean_and_start_tools_are_callable() -> None:
     team = advertised_tool_names(
         mode=PermissionMode.GOVERNED_WRITE, registered_tools=registered, curation=curation
     )
-    assert "cruxible_provider_install" not in team and "cruxible_proposal_approve" not in team
-    assert "cruxible_kit_add" in team
-    # next's inbox repair and review-state's attestation stay reachable for authors.
-    assert {"cruxible_inbox_list", "cruxible_claim_attest"} <= team
+    assert "cruxible_proposal_approve" not in team and "cruxible_proposal_activate" not in team
+    assert {"cruxible_write", "cruxible_proposal_withdraw", "cruxible_inbox_ack"} <= team
 
 
 @pytest.mark.parametrize("filename", ["mcp.json", ".mcp.json"])
@@ -140,16 +148,16 @@ def test_plugin_config_starts_mcp_autostarts_scratch_daemon_and_orients(filename
                 await session.initialize()
                 listed = await session.list_tools()
                 names = {tool.name for tool in listed.tools}
-                assert START_TOOLS <= names and len(names) == 25
-                for name in sorted(START_TOOLS):
-                    # Incomplete arguments may refuse, but the default catalog
+                assert names == CORE_AGENT_TOOLS and len(names) == 16
+                for name in ("cruxible_sql", "cruxible_backlinks", "cruxible_inbox_ack"):
+                    # Incomplete arguments may refuse, but the 16-tool catalog
                     # must dispatch these names rather than hide them.
                     dispatched = await session.call_tool(name, {})
                     text = " ".join(
                         block.text for block in dispatched.content if hasattr(block, "text")
                     )
-                    assert "excluded by MCP profile" not in text, (name, text)
-                hidden = await session.call_tool("cruxible_authoring_compile", {})
+                    assert "excluded by" not in text, (name, text)
+                hidden = await session.call_tool("cruxible_kit_add", {})
                 assert hidden.isError
                 # First real request must auto-start a daemon in this fresh root.
                 info = await session.call_tool("cruxible_server_info", {})

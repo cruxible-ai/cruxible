@@ -4203,8 +4203,7 @@ the rows each read returned. It pages
 each page.
 A cut page has `truncated: true` and a `next_cursor` for `--cursor`, which
 continues only while accepted state is unchanged; otherwise it is refused as
-`cruxible.list.cursor_stale`. MCP: `cruxible_duplicates` (full profile); SDK:
-`cx.duplicates(kind)`.
+`cruxible.list.cursor_stale`. SDK: `cx.duplicates(kind)`.
 
 ## audit
 
@@ -4516,7 +4515,7 @@ no file. A refusal prints its code, the nearest valid names and the repair, and
 exits 1.
 
 One unified write lane changes accepted state. Single-change helpers (`set`,
-`add`, `retire`; MCP `cruxible_set` and `cruxible_retire`; SDK `cx.set`,
+`add`, `retire`; SDK `cx.set`,
 `cx.add`, `cx.retire`) and multi-change or definition writes (`write`; MCP
 `cruxible_write`; SDK `with cx.tx(because=...) as tx:` with `tx.schema`,
 `tx.add_definitions`, `tx.put`, `tx.update`, `tx.retire`, `tx.stage`, and

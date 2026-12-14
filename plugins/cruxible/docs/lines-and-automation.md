@@ -343,7 +343,7 @@ status: accepted
 ...
 $ cruxible write supplier-file.yaml
 status: accepted
-...
+coordinate: f5091acc7af1
 ~~~
 
 A layout needs a `json` or `csv` decoding. A CSV record set is every data row
