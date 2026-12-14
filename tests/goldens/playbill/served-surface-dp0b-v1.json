@@ -3,7 +3,7 @@
   "succession": {
     "ratified_by": "maintainer",
     "register_entry": "2026-12-14:core-080-w3a-mcp-16-tools",
-    "surface_digest": "sha256:80421ec232d9b4550317ee0a7f17aca971023a243039bbf7ffa5e9c489721223"
+    "surface_digest": "sha256:d395febd3e4a8884156798ccbc8b03226018389b7f8895e272302a29e403b112"
   },
   "surface": {
     "cli_leaves": [
@@ -1542,7 +1542,7 @@
         "request_model": "cruxible_core.server.playbill_request_models.NextRequest",
         "request_schema_digest": "sha256:c0ebe124b41186a16d89073f442cd516d1f77773297f455d3307bfbe94a265f2",
         "response_model": "cruxible_client.contracts.NextResult",
-        "response_schema_digest": "sha256:948200f56ff1d7ee4e9de8fb0bbeee1b06010c4dd3f6d1e6f019f7a8d7f7ffd3"
+        "response_schema_digest": "sha256:09d462f436da433e7a2fdc620e9e6f3c4620f8677d567825dc78babfc1751c1f"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.orient",
@@ -2099,7 +2099,7 @@
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_next",
         "input_schema_digest": "sha256:c0856399ea3827e40c44050d58ad3e33f6ccf1b7bc645b225e8d6d8c5fb30749",
         "name": "cruxible_next",
-        "output_schema_digest": "sha256:848b197af6bc25d41e51aec064ef7d03361c44dc0f3d692cc2f271cef56b261a",
+        "output_schema_digest": "sha256:d9965d2cd2a74ee85d05fde6ed7902469b5677bbfdec4708518660f85116ca20",
         "permission": "READ_ONLY"
       },
       {

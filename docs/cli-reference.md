@@ -3800,21 +3800,14 @@ No authoring option publishes a Claim as its own page text: a block whose one
 backing was the Claim it states would be a source block projected as its own
 projection, the overlap the two kinds never allow.
 
-On MCP the same adapter runs in the MCP server process:
-`cruxible_block_repin` takes the block and its catalogued page (`file`,
-the page's workspace path or its catalog name) and computes the stamp there,
-so an agent never builds one (`render: true` is `--render`);
-`cruxible_block_sync` is `block sync --check`, a read that edits no page, so on
-MCP a stale rendered block is re-rendered by `cruxible_block_repin`. The repairs
-in `cruxible_block_sync` and `cruxible_block_detach` rows use the tools' own
-argument names (`block_repin {file, block, claims}`, `block_depublish {file_id,
-block_id}`, `block_sync {all_files, files}`, `block_detach {files}`). Detaching is
-`block detach` and the write-tier `cruxible_block_detach` (`files`, `dry_run`,
-`at`): its preview
+Projection block operations (`block repin`, `block sync`, `block detach`,
+`block depublish`) run through the CLI and Python SDK (they are not part of the
+16-tool MCP surface; MCP `next` renders CLI fallback commands for block repairs).
+Detaching is `block detach`: its preview
 reports what the edit would change and is pinned to the pages' bytes, and a
 commit with `at` refuses if a page changed since. When no block can be detached
 (every row refused, for example `block_still_published`), the status is
-`unchanged` and the rows say why; the CLI offers no commit then. `--dry-run` (MCP `dry_run`)
+`unchanged` and the rows say why; the CLI offers no commit then. `--dry-run`
 on a repin computes and checks the stamp and writes nothing: no manifest, no
 page edit, no declaration.
 
@@ -4035,8 +4028,8 @@ that performs it (approval needs graph write; settle, line enable, line evaluate
 authoring need governed write; a Line dispatch needs what the Line's runs need). When the
 caller cannot perform a row's repair, or a nested finding's, the row stays: its
 `repair` is withheld (`null`) and `repair_requires` names the `tool`, the `tier`
-it runs at, and `because` (`tier`, or `profile` when an MCP session's tool
-profile does not advertise it; `profile: "full"` does; or `authoring` when the
+it runs at, and `because` (`tier`, or `allowlist` when an MCP session's
+`CRUXIBLE_MCP_TOOLS` allowlist excludes that tool, or `authoring` when the
 caller cannot author on the instance at all, with `authoring_refusal` carrying
 the code, detail and repair `whoami` reports). The text output prints
 `repair withheld: cruxible <verb> needs the <tier> tier` (the MCP tool name

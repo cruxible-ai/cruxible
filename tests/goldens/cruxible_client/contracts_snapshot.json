@@ -238,6 +238,7 @@
     "NextRepairGate": {
       "values": [
         "tier",
+        "allowlist",
         "profile",
         "authoring",
         "author"
@@ -44507,6 +44508,7 @@
                 "items": {
                   "enum": [
                     "tier",
+                    "allowlist",
                     "profile",
                     "authoring",
                     "author"
@@ -44998,6 +45000,7 @@
                 "items": {
                   "enum": [
                     "tier",
+                    "allowlist",
                     "profile",
                     "authoring",
                     "author"
@@ -45645,6 +45648,7 @@
                 "items": {
                   "enum": [
                     "tier",
+                    "allowlist",
                     "profile",
                     "authoring",
                     "author"
@@ -46245,6 +46249,7 @@
             "items": {
               "enum": [
                 "tier",
+                "allowlist",
                 "profile",
                 "authoring",
                 "author"
@@ -46469,6 +46474,7 @@
             "items": {
               "enum": [
                 "tier",
+                "allowlist",
                 "profile",
                 "authoring",
                 "author"
@@ -47254,6 +47260,7 @@
                 "items": {
                   "enum": [
                     "tier",
+                    "allowlist",
                     "profile",
                     "authoring",
                     "author"
@@ -48033,6 +48040,7 @@
                 "items": {
                   "enum": [
                     "tier",
+                    "allowlist",
                     "profile",
                     "authoring",
                     "author"

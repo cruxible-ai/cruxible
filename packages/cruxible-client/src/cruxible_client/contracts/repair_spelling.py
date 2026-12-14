@@ -729,6 +729,8 @@ def next_repair_command(
             for value in claims:
                 if isinstance(value, str) and value:
                     parts.extend(["--claim", shlex.quote(value.removeprefix("Claim:"))])
+        if values.get("clear_claims") is True:
+            parts.append("--clear-claims")
     elif operation == "cruxible.block.depublish":
         source_id = values.get("source_id")
         block_id = values.get("block_id")

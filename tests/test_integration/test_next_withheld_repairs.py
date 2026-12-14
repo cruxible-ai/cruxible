@@ -186,10 +186,12 @@ def test_admin_with_all_16_tools_keeps_primary_set_retire_and_contradicting_alte
     )
     assert held_set.repair is None and held_set.repair_requires is not None
     assert held_set.repair_requires.tool == "cruxible_write"
-    assert held_set.repair_requires.because == ("profile",)
+    assert held_set.repair_requires.because == ("allowlist",)
+    assert held_set.repair_requires.profile is None
     assert held_retire.repair is None and held_retire.repair_requires is not None
     assert held_retire.repair_requires.tool == "cruxible_write"
-    assert held_retire.repair_requires.because == ("profile",)
+    assert held_retire.repair_requires.because == ("allowlist",)
+    assert held_retire.repair_requires.profile is None
     assert held_contra.repair is not None and held_contra.repair.alternatives == ()
 
 

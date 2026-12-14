@@ -1452,6 +1452,8 @@ def next_requirement_hint(
     needs = []
     if "tier" in requires.because:
         needs.append(f"the {requires.tier} tier")
+    if "allowlist" in requires.because:
+        needs.append(f"MCP tool {requires.tool} in CRUXIBLE_MCP_TOOLS")
     if "profile" in requires.because:
         needs.append(f"the {requires.profile} MCP tool profile")
     if "author" in requires.because:

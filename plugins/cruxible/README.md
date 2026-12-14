@@ -122,9 +122,9 @@ back") covers it.
 ## Local use and pre-release testing
 
 With no explicit daemon transport, the adapter finds or auto-starts the local
-daemon. The default tier is **admin**; the single 16-tool MCP surface is pinned
-in the generated config allowlist (the legacy `CRUXIBLE_MCP_PROFILE=full` split
-is retired). Admin permits endpoints, not unlawful state: evidence, principals,
+daemon. The default tier is **admin**, serving the single 16-tool MCP surface
+by default (the legacy `CRUXIBLE_MCP_PROFILE=full` split is retired; set
+`CRUXIBLE_MCP_TOOLS` only when restricting a host to a narrower subset). Admin permits endpoints, not unlawful state: evidence, principals,
 Mandates and approval policy still apply. A separate agent session (its own
 principal) reviews the exact candidate; never self-approve, including with auth
 off. The single plugin does not enforce separate identities while auth is off.
@@ -156,7 +156,6 @@ dependencies; no published package or new virtual environment is required:
         "CRUXIBLE_STATE_ROOT": "/absolute/scratch/state",
         "CRUXIBLE_MCP_WORKSPACE_ROOT": "/absolute/scratch/project",
         "CRUXIBLE_MODE": "admin",
-        "CRUXIBLE_MCP_TOOLS": "COPY THE GENERATED CONFIG'S EXACT ALLOWLIST",
         "CRUXIBLE_PRINCIPAL_ID": "owner",
         "CRUXIBLE_MCP_KEY_DIR": "/absolute/keys/owner",
         "CRUXIBLE_PRINCIPAL_KEY": "/absolute/keys/owner/owner.ed25519"

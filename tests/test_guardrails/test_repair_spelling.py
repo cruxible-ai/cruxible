@@ -430,3 +430,18 @@ def test_sdk_create_repair_uses_valid_put_raw_create_key() -> None:
     tx.put_raw("dev.item", create_key={"slug": "abc"})
     assert len(tx._changes) == 1
     assert isinstance(tx._changes[0], CreateChange)
+
+
+def test_block_repin_next_repair_preserves_clear_claims_on_cli_and_mcp_fallback() -> None:
+    """W3A-2 R2 #3: block.repin next repair keeps --clear-claims on CLI and MCP fallback."""
+
+    from cruxible_client.contracts.repair_spelling import next_repair_command
+
+    args = {"source_id": "docs.guide", "block_id": "summary", "clear_claims": True}
+    cli_cmd = next_repair_command("cruxible.block.repin", arguments=args, surface="cli")
+    mcp_cmd = next_repair_command("cruxible.block.repin", arguments=args, surface="mcp")
+    assert cli_cmd == "cruxible block repin docs.guide summary --clear-claims"
+    assert mcp_cmd == (
+        "cruxible block repin docs.guide summary --clear-claims  "
+        "(on the CLI; the MCP has no form for cruxible.block.repin)"
+    )

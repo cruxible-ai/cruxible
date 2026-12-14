@@ -7576,7 +7576,7 @@ class _CallerView:
         if self.caller_rung is not None and self.caller_rung < rung:
             because.append("tier")
         if unadvertised:
-            because.append("profile")
+            because.append("allowlist")
         if unauthored:
             because.append("authoring")
         if not because:
@@ -7585,7 +7585,7 @@ class _CallerView:
             operation=repair.operation,
             tool=tool,
             tier=_TIER_BY_RUNG[min(rung, len(_TIER_BY_RUNG) - 1)],
-            profile="full" if unadvertised else None,
+            profile=None,
             because=tuple(because),
             authoring_refusal=self.authoring_refusal if unauthored else None,
         )

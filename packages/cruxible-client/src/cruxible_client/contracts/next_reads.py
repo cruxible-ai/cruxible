@@ -113,10 +113,11 @@ NextSeverity: TypeAlias = Literal["blocking", "repair", "warning", "setup"]
 #: placeholder to replace: ``because`` (TEXT), ``file`` (FILE#ANCHOR),
 #: ``capture`` (CAP), ``value`` (VALUE).
 NextRepairOperand: TypeAlias = Literal["because", "file", "capture", "value"]
-#: Why a repair is withheld from this caller: its permission ``tier``, its MCP
-#: tool ``profile``, a caller that cannot author here at all (``authoring``),
+#: Why a repair is withheld from this caller: its permission ``tier``, an MCP
+#: tool ``allowlist`` (``CRUXIBLE_MCP_TOOLS``) that omits it, a legacy MCP
+#: ``profile``, a caller that cannot author here at all (``authoring``),
 #: or a repair only its ``author`` may run (a stale proposal's readmit).
-NextRepairGate: TypeAlias = Literal["tier", "profile", "authoring", "author"]
+NextRepairGate: TypeAlias = Literal["tier", "allowlist", "profile", "authoring", "author"]
 NextRepairOperation: TypeAlias = Literal[
     "cruxible.claim.retire",
     "cruxible.rebind",

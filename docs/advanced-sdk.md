@@ -3004,10 +3004,9 @@ what it would change without making it; `depublish` releases a block's
 registration at the daemon. `repin(..., render=True)` writes the body from the
 block's one query backing, and `repin(..., dry_run=True)` returns the stamp it
 would write and writes nothing. The marker grammar is in the CLI
-reference under "Projection block markers"; MCP agents use the
-`cruxible_block_repin`, `cruxible_block_sync` (read-only) and
-`cruxible_block_detach` (the page edit, previewed) tools, which
-run this same adapter.
+reference under "Projection block markers"; projection block repin, sync,
+and detach run through the CLI and Python SDK (`cruxible block ...` and
+`cx.block.*`), not the 16-tool MCP surface.
 
 <a id="api-projectionblocks"></a>
 
