@@ -724,9 +724,165 @@ def _same_typed_value(a: Any, b: Any) -> bool:
         return struct.pack("!d", a) == struct.pack("!d", b)
     if isinstance(a, (list, tuple)):
         return len(a) == len(b) and all(_same_typed_value(x, y) for x, y in zip(a, b, strict=True))
+    if isinstance(a, (set, frozenset)):
+        if len(a) != len(b):
+            return False
+        return all(any(_same_typed_value(x, y) for y in b) for x in a)
     if isinstance(a, dict):
         return len(a) == len(b) and all(k in b and _same_typed_value(v, b[k]) for k, v in a.items())
     return bool(a == b)
+
+
+def _eval_static_expr(
+    node: ast.AST,
+    literal_assigns: Mapping[str, tuple[bool, Any]],
+) -> tuple[bool, Any]:
+    """Evaluate a literal or top-level literal-constant expression without executing code."""
+    try:
+        return True, ast.literal_eval(node)
+    except Exception:
+        pass
+    if isinstance(node, ast.Name):
+        known = literal_assigns.get(node.id)
+        if known is not None and known[0]:
+            return True, known[1]
+    return False, None
+
+
+def _verify_function_defaults_match_ast(
+    func: Callable[..., Any],
+    func_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    label: str,
+    literal_assigns: Mapping[str, tuple[bool, Any]],
+) -> tuple[bool, str | None]:
+    """Verify positional ``__defaults__`` and keyword-only ``__kwdefaults__`` against AST."""
+    runtime_defaults = func.__defaults__ or ()
+    if len(func_node.args.defaults) != len(runtime_defaults):
+        return False, f"default parameter list of {label} changed on disk"
+    for default_node, runtime_val in zip(func_node.args.defaults, runtime_defaults, strict=True):
+        ok, disk_val = _eval_static_expr(default_node, literal_assigns)
+        if not ok:
+            continue
+        if not _same_typed_value(disk_val, runtime_val):
+            return False, f"default argument value of {label} changed on disk"
+
+    runtime_kwdefaults = func.__kwdefaults__ or {}
+    disk_kw_default_names = {
+        arg.arg
+        for arg, dflt in zip(func_node.args.kwonlyargs, func_node.args.kw_defaults, strict=True)
+        if dflt is not None
+    }
+    if disk_kw_default_names != set(runtime_kwdefaults):
+        return False, f"keyword-only default parameters of {label} changed on disk"
+    for arg, dflt in zip(func_node.args.kwonlyargs, func_node.args.kw_defaults, strict=True):
+        if dflt is None:
+            continue
+        ok, disk_val = _eval_static_expr(dflt, literal_assigns)
+        if not ok:
+            continue
+        if not _same_typed_value(disk_val, runtime_kwdefaults[arg.arg]):
+            return False, f"keyword-only default {arg.arg!r} of {label} changed on disk"
+    return True, None
+
+
+def _collect_all_nested_codes(code: types.CodeType) -> dict[str, list[types.CodeType]]:
+    """Map ``co_qualname`` (and ``co_name``) -> code objects across a compiled module."""
+    out: dict[str, list[types.CodeType]] = {}
+
+    def _walk(co: types.CodeType) -> None:
+        qname = getattr(co, "co_qualname", co.co_name)
+        out.setdefault(qname, []).append(co)
+        for const in co.co_consts:
+            if isinstance(const, types.CodeType):
+                _walk(const)
+
+    _walk(code)
+    return out
+
+
+def _verify_closure_helper_matches_ast(
+    helper_name: str,
+    helper_obj: Callable[..., Any],
+    *,
+    compiled: types.CodeType,
+    top_defs: Mapping[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    call_assigns: Mapping[str, ast.Call],
+    literal_assigns: Mapping[str, tuple[bool, Any]],
+) -> tuple[bool, str | None]:
+    """Verify a same-file closure helper's bytecode, defaults, and captured literal cell values."""
+    nested_codes = _collect_all_nested_codes(compiled)
+    helper_code = helper_obj.__code__
+    qname = getattr(helper_code, "co_qualname", helper_code.co_name)
+    candidates = nested_codes.get(qname) or ()
+    if not _is_pytest_rewritten(helper_code):
+        actual_fp = _code_fingerprint(helper_code)
+        if not any(_code_fingerprint(cand) == actual_fp for cand in candidates):
+            return (
+                False,
+                f"closure helper {helper_name!r} in memory differs from current source on disk",
+            )
+
+    closure = helper_obj.__closure__ or ()
+    freevars = helper_code.co_freevars
+    cell_values: dict[str, Any] = {}
+    for fv_name, cell in zip(freevars, closure, strict=True):
+        try:
+            cell_values[fv_name] = cell.cell_contents
+        except ValueError:
+            continue
+
+    call_node = call_assigns.get(helper_name)
+    if call_node is not None and isinstance(call_node.func, ast.Name):
+        factory_node = top_defs.get(call_node.func.id)
+        if factory_node is not None:
+            pos_params = [a.arg for a in (*factory_node.args.posonlyargs, *factory_node.args.args)]
+            bound_ast: dict[str, ast.AST] = {}
+            # Start with factory defaults
+            if factory_node.args.defaults:
+                offset = len(pos_params) - len(factory_node.args.defaults)
+                for p_name, d_node in zip(
+                    pos_params[offset:], factory_node.args.defaults, strict=True
+                ):
+                    bound_ast[p_name] = d_node
+            for kw_arg, kw_dflt in zip(
+                factory_node.args.kwonlyargs, factory_node.args.kw_defaults, strict=True
+            ):
+                if kw_dflt is not None:
+                    bound_ast[kw_arg.arg] = kw_dflt
+            # Override with positional and keyword call arguments
+            for p_name, arg_node in zip(pos_params, call_node.args, strict=False):
+                bound_ast[p_name] = arg_node
+            for kw in call_node.keywords:
+                if kw.arg is not None:
+                    bound_ast[kw.arg] = kw.value
+            for fv_name, cell_val in cell_values.items():
+                if fv_name not in bound_ast:
+                    continue
+                ok, disk_val = _eval_static_expr(bound_ast[fv_name], literal_assigns)
+                if ok and not _same_typed_value(disk_val, cell_val):
+                    return (
+                        False,
+                        f"closure cell {fv_name!r} of helper {helper_name!r} changed on disk",
+                    )
+            # Also check literal defaults on the inner def inside the factory body.
+            inner_defs = [
+                n
+                for n in ast.walk(factory_node)
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and n is not factory_node
+                and n.name == helper_code.co_name
+            ]
+            if len(inner_defs) == 1:
+                ok_d, reason_d = _verify_function_defaults_match_ast(
+                    helper_obj,
+                    inner_defs[0],
+                    label=f"closure helper {helper_name!r}",
+                    literal_assigns=literal_assigns,
+                )
+                if not ok_d:
+                    return False, reason_d
+    return True, None
 
 
 def _collect_all_code_names(code: types.CodeType) -> set[str]:
@@ -781,14 +937,17 @@ def _verify_callable_matches_disk_bytes(
     except SyntaxError as exc:
         return False, f"source file has a syntax error on disk: {exc.msg}"
 
-    top_defs: dict[str, ast.FunctionDef] = {}
+    top_defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
     literal_assigns: dict[str, tuple[bool, Any]] = {}
+    call_assigns: dict[str, ast.Call] = {}
     for stmt in tree.body:
-        if isinstance(stmt, ast.FunctionDef):
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             top_defs[stmt.name] = stmt
         elif isinstance(stmt, ast.Assign):
             for target in stmt.targets:
                 if isinstance(target, ast.Name):
+                    if isinstance(stmt.value, ast.Call):
+                        call_assigns[target.id] = stmt.value
                     if target.id in literal_assigns:
                         literal_assigns[target.id] = (False, None)
                     else:
@@ -797,6 +956,8 @@ def _verify_callable_matches_disk_bytes(
                         except Exception:
                             literal_assigns[target.id] = (False, None)
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            if isinstance(stmt.value, ast.Call):
+                call_assigns[stmt.target.id] = stmt.value
             if stmt.target.id in literal_assigns or stmt.value is None:
                 literal_assigns[stmt.target.id] = (False, None)
             else:
@@ -809,44 +970,22 @@ def _verify_callable_matches_disk_bytes(
     if fn_node is None:
         return False, f"top-level def {fn_code.co_name!r} no longer exists on disk"
 
-    # Check positional and keyword-only literal default values against runtime defaults.
-    runtime_defaults = fn.__defaults__ or ()
-    if len(fn_node.args.defaults) != len(runtime_defaults):
-        return False, f"default parameter list of {fn.__name__!r} changed on disk"
-    for default_node, runtime_val in zip(fn_node.args.defaults, runtime_defaults, strict=True):
-        try:
-            disk_val = ast.literal_eval(default_node)
-        except Exception:
-            continue
-        if not _same_typed_value(disk_val, runtime_val):
-            return False, f"default argument value of {fn.__name__!r} changed on disk"
-
-    runtime_kwdefaults = fn.__kwdefaults__ or {}
-    disk_kw_default_names = {
-        arg.arg
-        for arg, dflt in zip(fn_node.args.kwonlyargs, fn_node.args.kw_defaults, strict=True)
-        if dflt is not None
-    }
-    if disk_kw_default_names != set(runtime_kwdefaults):
-        return False, f"keyword-only default parameters of {fn.__name__!r} changed on disk"
-    for arg, dflt in zip(fn_node.args.kwonlyargs, fn_node.args.kw_defaults, strict=True):
-        if dflt is None:
-            continue
-        try:
-            disk_val = ast.literal_eval(dflt)
-        except Exception:
-            continue
-        if not _same_typed_value(disk_val, runtime_kwdefaults[arg.arg]):
-            return False, f"keyword-only default {arg.arg!r} of {fn.__name__!r} changed on disk"
+    # Check positional and keyword-only default values of primary reducer against disk AST.
+    ok_defaults, default_reason = _verify_function_defaults_match_ast(
+        fn,
+        fn_node,
+        label=repr(fn.__name__),
+        literal_assigns=literal_assigns,
+    )
+    if not ok_defaults:
+        return False, default_reason
 
     fn_globals = fn.__globals__
-    referenced_names = _collect_all_code_names(fn_code)
-
-    # Check same-file top-level helper functions present in fn.__globals__.
+    # Collect transitively referenced module names across fn and same-file helpers first
+    # so helper-chain references (fn -> helper_a -> helper_b -> CONST) are all verified.
+    same_file_helpers: dict[str, Callable[..., Any]] = {}
     for helper_name, helper_obj in fn_globals.items():
         if helper_name == fn_code.co_name or not inspect.isfunction(helper_obj):
-            continue
-        if helper_obj.__qualname__ != helper_obj.__name__:
             continue
         try:
             helper_file = inspect.getsourcefile(helper_obj)
@@ -858,6 +997,39 @@ def _verify_callable_matches_disk_bytes(
             if Path(helper_file).resolve() != resolved_path:
                 continue
         except OSError:
+            continue
+        same_file_helpers[helper_name] = helper_obj
+
+    referenced_names = _collect_all_code_names(fn_code)
+    queue = list(referenced_names)
+    visited_helpers: set[str] = set()
+    while queue:
+        sym = queue.pop()
+        if sym in visited_helpers:
+            continue
+        h_obj = same_file_helpers.get(sym)
+        if h_obj is None:
+            continue
+        visited_helpers.add(sym)
+        for nested_sym in _collect_all_code_names(h_obj.__code__):
+            if nested_sym not in referenced_names:
+                referenced_names.add(nested_sym)
+                queue.append(nested_sym)
+
+    # Check every same-file helper function in fn.__globals__ (bytecode, defaults, closures).
+    for helper_name, helper_obj in same_file_helpers.items():
+        if helper_obj.__closure__ or helper_obj.__qualname__ != helper_obj.__name__:
+            if helper_name in referenced_names:
+                ok_cl, cl_reason = _verify_closure_helper_matches_ast(
+                    helper_name,
+                    helper_obj,
+                    compiled=compiled,
+                    top_defs=top_defs,
+                    call_assigns=call_assigns,
+                    literal_assigns=literal_assigns,
+                )
+                if not ok_cl:
+                    return False, cl_reason
             continue
         disk_helper_code = disk_top_codes.get(helper_obj.__code__.co_name)
         if disk_helper_code is None:
@@ -874,6 +1046,22 @@ def _verify_callable_matches_disk_bytes(
                     f"helper function {helper_name!r} in memory differs from source on disk",
                 )
             referenced_names.update(_collect_all_code_names(helper_obj.__code__))
+        helper_node = top_defs.get(helper_obj.__code__.co_name)
+        if helper_node is None:
+            if helper_name in referenced_names:
+                return (
+                    False,
+                    f"referenced helper def {helper_name!r} no longer exists on disk",
+                )
+            continue
+        ok_hd, hd_reason = _verify_function_defaults_match_ast(
+            helper_obj,
+            helper_node,
+            label=f"helper function {helper_name!r}",
+            literal_assigns=literal_assigns,
+        )
+        if not ok_hd:
+            return False, hd_reason
 
     # Check referenced top-level literal constants on non-pytest modules.
     if "@py_builtins" not in fn_globals:
@@ -1015,31 +1203,69 @@ def _parse_wheel_name_version(filename: str) -> tuple[str, str]:
 
 
 def _inspect_wheel_manifest_provider(wheel_path: Path) -> tuple[str, str]:
-    """Read ``(provider_id, operation_name)`` from a schema-3 wheel's ZIP metadata only."""
+    """Read ``(provider_id, operation_name)`` from a schema-3 wheel via bounded in-memory ZIP."""
+    from pathlib import PurePosixPath
+
     from cruxible_client.authoring.pipeline import PipelineError
+    from cruxible_client.contracts._wheel_zip import (
+        index_bounded_wheel_zip,
+        read_bounded_zip_member,
+    )
 
     try:
+        size = wheel_path.stat().st_size
+        if size > CAS_WHEEL_MAX_BYTES:
+            raise PipelineError(
+                f"Wheel {wheel_path.name!r} exceeds maximum wheel size "
+                f"({CAS_WHEEL_MAX_BYTES} bytes)."
+            )
         with zipfile.ZipFile(wheel_path, "r") as zf:
-            manifest_names = [n for n in zf.namelist() if n.endswith("/manifest.json")]
-            reg_names = [n for n in zf.namelist() if n.endswith("/registration.json")]
-            if not manifest_names:
-                raise PipelineError(
-                    f"Wheel {wheel_path.name!r} does not contain a provider manifest.json."
-                )
-            manifest = json.loads(zf.read(manifest_names[0]).decode("utf-8"))
-            provider_id = str(manifest.get("provider_id") or "").strip()
-            if not provider_id:
-                raise PipelineError(
-                    f"Wheel {wheel_path.name!r} manifest.json is missing provider_id."
-                )
+            info_by_path = index_bounded_wheel_zip(zf)
+            manifest_paths = [
+                p
+                for p, info in info_by_path.items()
+                if not info.is_dir() and PurePosixPath(p).name == "manifest.json"
+            ]
+            reg_paths = [
+                p
+                for p, info in info_by_path.items()
+                if not info.is_dir() and PurePosixPath(p).name == "registration.json"
+            ]
             op_name = "reduce"
-            if reg_names:
-                reg = json.loads(zf.read(reg_names[0]).decode("utf-8"))
+            manifest_path: str | None = None
+            if reg_paths:
+                reg_raw = read_bounded_zip_member(
+                    zf, info_by_path[reg_paths[0]], label="registration.json"
+                )
+                reg = json.loads(reg_raw.decode("utf-8"))
                 ops = reg.get("operations") or []
                 if isinstance(ops, list) and len(ops) == 1 and isinstance(ops[0], Mapping):
                     raw_op = ops[0].get("name")
                     if isinstance(raw_op, str) and raw_op:
                         op_name = raw_op
+                reg_manifest = reg.get("manifest")
+                if isinstance(reg_manifest, Mapping) and isinstance(reg_manifest.get("path"), str):
+                    rel = PurePosixPath(reg_manifest["path"])
+                    if rel.is_absolute() or ".." in rel.parts or "\\" in reg_manifest["path"]:
+                        raise ValueError(f"resource escapes package: {reg_manifest['path']}")
+                    candidate = (PurePosixPath(reg_paths[0]).parent / rel).as_posix()
+                    if candidate in info_by_path and not info_by_path[candidate].is_dir():
+                        manifest_path = candidate
+            if manifest_path is None:
+                if not manifest_paths:
+                    raise PipelineError(
+                        f"Wheel {wheel_path.name!r} does not contain a provider manifest.json."
+                    )
+                manifest_path = manifest_paths[0]
+            manifest_raw = read_bounded_zip_member(
+                zf, info_by_path[manifest_path], label=manifest_path
+            )
+            manifest = json.loads(manifest_raw.decode("utf-8"))
+            provider_id = str(manifest.get("provider_id") or "").strip()
+            if not provider_id:
+                raise PipelineError(
+                    f"Wheel {wheel_path.name!r} manifest.json is missing provider_id."
+                )
             return provider_id, op_name
     except PipelineError:
         raise

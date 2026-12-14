@@ -34,6 +34,14 @@ from zipfile import ZipFile, ZipInfo
 import yaml
 from packaging.utils import canonicalize_name
 
+from cruxible_client.contracts._wheel_zip import (
+    MAX_METADATA_COMPRESSION_RATIO,
+    MAX_METADATA_MEMBER_BYTES,
+    MAX_UNPACKED_WHEEL_BYTES,
+    MAX_WHEEL_ZIP_ENTRIES,
+    index_bounded_wheel_zip,
+    read_bounded_zip_member,
+)
 from cruxible_client.contracts.provider_registration import (
     REGISTRATION_SCHEMA_VERSION,
     PackageRegistration,
@@ -43,14 +51,6 @@ from cruxible_client.contracts.providers import ProviderRuntimeManifest
 from cruxible_core.providers.package_registration import PackageRegistrationDocumentV1
 
 REGISTRATION_FILE = "registration.json"
-#: The runtime reader's unpacked-size bound on wheel inspection.
-MAX_UNPACKED_WHEEL_BYTES = 128 * 1024 * 1024
-#: Maximum archive member count accepted during in-memory metadata inspection.
-MAX_WHEEL_ZIP_ENTRIES = 4096
-#: Maximum inflated size of any single metadata file read in memory (16 MiB).
-MAX_METADATA_MEMBER_BYTES = 16 * 1024 * 1024
-#: Maximum compression ratio accepted on any metadata member (zip-bomb guard).
-MAX_METADATA_COMPRESSION_RATIO = 200.0
 _SHA256_PREFIX = "sha256:"
 
 
@@ -169,38 +169,7 @@ def _unpacked(path: Path) -> Iterator[Path]:
         yield root
 
 
-def _read_bounded_zip_member(
-    archive: ZipFile,
-    info: ZipInfo,
-    *,
-    max_bytes: int = MAX_METADATA_MEMBER_BYTES,
-    label: str,
-) -> bytes:
-    """Read one ZIP member strictly in memory with inflated size and ratio bounds."""
-
-    if info.file_size > max_bytes:
-        raise ValueError(f"{label} exceeds maximum metadata size ({max_bytes} bytes)")
-    if info.compress_size > 0:
-        ratio = info.file_size / info.compress_size
-        if ratio > MAX_METADATA_COMPRESSION_RATIO:
-            raise ValueError(f"{label} exceeds safe compression ratio bound")
-    elif info.file_size > 65536:
-        raise ValueError(f"{label} has suspicious zero compressed size")
-
-    chunks: list[bytes] = []
-    total = 0
-    with archive.open(info, "r") as handle:
-        while True:
-            chunk = handle.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise ValueError(f"{label} inflated past maximum metadata size ({max_bytes} bytes)")
-            chunks.append(chunk)
-    if info.compress_size > 0 and (total / info.compress_size) > MAX_METADATA_COMPRESSION_RATIO:
-        raise ValueError(f"{label} actual inflated bytes exceed safe compression ratio bound")
-    return b"".join(chunks)
+_read_bounded_zip_member = read_bounded_zip_member
 
 
 def read_wheel_registration_bytes(wheel_bytes: bytes) -> PackageRegistrationDocumentV1:
@@ -213,35 +182,16 @@ def read_wheel_registration_bytes(wheel_bytes: bytes) -> PackageRegistrationDocu
     """
 
     with ZipFile(io.BytesIO(wheel_bytes), "r") as archive:
-        infos = archive.infolist()
-        if len(infos) > MAX_WHEEL_ZIP_ENTRIES:
-            raise ValueError(
-                f"provider wheel contains {len(infos)} entries, exceeding the "
-                f"{MAX_WHEEL_ZIP_ENTRIES}-entry inspection limit"
-            )
-        total_unpacked = 0
-        info_by_path: dict[str, ZipInfo] = {}
+        info_by_path = index_bounded_wheel_zip(
+            archive,
+            max_entries=MAX_WHEEL_ZIP_ENTRIES,
+            max_unpacked_bytes=MAX_UNPACKED_WHEEL_BYTES,
+        )
         dist_info_dirs: set[str] = set()
         registration_infos: list[tuple[PurePosixPath, ZipInfo]] = []
 
-        for item in infos:
-            member = PurePosixPath(item.filename)
-            normalized = member.as_posix()
-            if (
-                not item.filename
-                or member.is_absolute()
-                or ".." in member.parts
-                or "\\" in item.filename
-                or normalized in info_by_path
-                or stat.S_ISLNK(item.external_attr >> 16)
-            ):
-                raise ValueError("wheel contains an unsafe or duplicate member")
-            total_unpacked += item.file_size
-            if total_unpacked > MAX_UNPACKED_WHEEL_BYTES:
-                raise ValueError(
-                    "provider wheel metadata inspection exceeds its unpacked size limit"
-                )
-            info_by_path[normalized] = item
+        for normalized, item in info_by_path.items():
+            member = PurePosixPath(normalized)
             if member.parts and member.parts[0].endswith(".dist-info"):
                 dist_info_dirs.add(member.parts[0])
             if not item.is_dir() and member.name == REGISTRATION_FILE:

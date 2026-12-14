@@ -773,3 +773,148 @@ def test_legacy_publish_provider_workflow_remains_intact(
         runtime_wheel=runtime_wheel,
     )
     assert installed.install.build
+
+
+def test_helper_default_and_closure_edits_before_pipeline_construction_refuse_certification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 High #2: editing helper defaults or closure factory args refuses certification."""
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer_key = next(gen)
+    try:
+        cx = _make_sdk(test_client, instance_id, tmp_path / "ws")
+        with cx.tx(because="Seed schema for helper default certification check") as seed:
+            seed.add_definitions(
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="demo.feed",
+                        shape="http_response",
+                        grade="observed",
+                    ),
+                )
+            )
+            seed.schema(TicketV2)
+
+        # 1. Exact Astra repro: positional helper default edited from "open" -> "closed"
+        #    BEFORE Pipeline(...) construction!
+        helper_file = tmp_path / "helper_default_reducer.py"
+        helper_file.write_text(
+            "def helper(status: str = 'open') -> str:\n"
+            "    return status\n\n"
+            "def classify(feed: bytes) -> list[dict]:\n"
+            "    return [{'id': 't1', 'status': helper()}]\n",
+            encoding="utf-8",
+        )
+        stale_fn = _load_fn_from_file(helper_file, "classify", "_w3c_helper_default_v1")
+        # Edit helper default on disk BEFORE Pipeline construction (stale_fn still returns "open").
+        helper_file.write_text(
+            "def helper(status: str = 'closed') -> str:\n"
+            "    return status\n\n"
+            "def classify(feed: bytes) -> list[dict]:\n"
+            "    return [{'id': 't1', 'status': helper()}]\n",
+            encoding="utf-8",
+        )
+        pipe_stale = Pipeline(
+            "demo.helper_default",
+            inputs={"feed": Read.file("feed.json")},
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+            fn=stale_fn,
+        )
+        with pytest.raises(PipelineError, match="default argument value of helper function"):
+            pipe_stale.test(feed=b"{}")
+        with pytest.raises(PipelineError, match="modified on disk|default argument value"):
+            with cx.tx(because="Must refuse stale helper default", dry_run=True) as tx_bad:
+                tx_bad.stage(pipe_stale, line_name="demo.helper_default", expires="7d")
+
+        # Reload + rebind + re-test exercises "closed" and certifies + stages cleanly!
+        reloaded_fn = _load_fn_from_file(helper_file, "classify", "_w3c_helper_default_v2")
+        pipe_fresh = Pipeline(
+            "demo.helper_default",
+            inputs={"feed": Read.file("feed.json")},
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+            fn=reloaded_fn,
+        )
+        rows, outcome = pipe_fresh.test(feed=b"{}")
+        assert outcome.status == "settled"
+        assert rows is not None and next(iter(rows.values()))[0]["status"] == "closed"
+        with cx.tx(because="Reloaded helper default certifies cleanly", dry_run=True) as tx_ok:
+            tx_ok.stage(pipe_fresh, line_name="demo.helper_default", expires="7d")
+        assert tx_ok.receipt is not None and tx_ok.receipt.status == "would_accept"
+
+        # 2. Keyword-only helper default & transitive helper-chain constant edited before bind.
+        kw_file = tmp_path / "helper_kw_default_reducer.py"
+        kw_file.write_text(
+            "DEFAULT_STATUS = 'open'\n\n"
+            "def leaf(*, status: str = DEFAULT_STATUS) -> str:\n"
+            "    return status\n\n"
+            "def mid() -> str:\n"
+            "    return leaf()\n\n"
+            "def classify(feed: bytes) -> list[dict]:\n"
+            "    return [{'id': 't1', 'status': mid()}]\n",
+            encoding="utf-8",
+        )
+        stale_kw_fn = _load_fn_from_file(kw_file, "classify", "_w3c_helper_kw_v1")
+        kw_file.write_text(
+            "DEFAULT_STATUS = 'closed'\n\n"
+            "def leaf(*, status: str = DEFAULT_STATUS) -> str:\n"
+            "    return status\n\n"
+            "def mid() -> str:\n"
+            "    return leaf()\n\n"
+            "def classify(feed: bytes) -> list[dict]:\n"
+            "    return [{'id': 't1', 'status': mid()}]\n",
+            encoding="utf-8",
+        )
+        pipe_kw_stale = Pipeline(
+            "demo.helper_kw_default",
+            inputs={"feed": Read.file("feed.json")},
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+            fn=stale_kw_fn,
+        )
+        with pytest.raises(PipelineError, match="keyword-only default|module constant"):
+            pipe_kw_stale.test(feed=b"{}")
+
+        # 3. Closure factory helper edited from _make('open') -> _make('closed') before bind.
+        closure_file = tmp_path / "helper_closure_reducer.py"
+        closure_file.write_text(
+            "def _make(status: str):\n"
+            "    def _get() -> str:\n"
+            "        return status\n"
+            "    return _get\n\n"
+            "pick_status = _make('open')\n\n"
+            "def classify(feed: bytes) -> list[dict]:\n"
+            "    return [{'id': 't1', 'status': pick_status()}]\n",
+            encoding="utf-8",
+        )
+        stale_closure_fn = _load_fn_from_file(closure_file, "classify", "_w3c_helper_closure_v1")
+        closure_file.write_text(
+            "def _make(status: str):\n"
+            "    def _get() -> str:\n"
+            "        return status\n"
+            "    return _get\n\n"
+            "pick_status = _make('closed')\n\n"
+            "def classify(feed: bytes) -> list[dict]:\n"
+            "    return [{'id': 't1', 'status': pick_status()}]\n",
+            encoding="utf-8",
+        )
+        pipe_closure_stale = Pipeline(
+            "demo.helper_closure",
+            inputs={"feed": Read.file("feed.json")},
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+            fn=stale_closure_fn,
+        )
+        with pytest.raises(PipelineError, match="closure cell"):
+            pipe_closure_stale.test(feed=b"{}")
+        reloaded_closure_fn = _load_fn_from_file(closure_file, "classify", "_w3c_helper_closure_v2")
+        pipe_closure_ok = Pipeline(
+            "demo.helper_closure",
+            inputs={"feed": Read.file("feed.json")},
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+            fn=reloaded_closure_fn,
+        )
+        rows_c, outcome_c = pipe_closure_ok.test(feed=b"{}")
+        assert outcome_c.status == "settled"
+        assert rows_c is not None and next(iter(rows_c.values()))[0]["status"] == "closed"
+    finally:
+        gen.close()

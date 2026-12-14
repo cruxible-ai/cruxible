@@ -257,6 +257,121 @@ def inspect_cas_python_dependencies(tree: ast.Module) -> CasPythonAstCheckResult
     non_stdlib: list[CasPythonDependencyIssue] = []
     dynamic: list[CasPythonDependencyIssue] = []
 
+    # Pre-scan module-level and `global`-declared mutations so a late rebinding
+    # (e.g., `TYPE_CHECKING = True` or `t.TYPE_CHECKING = True` appearing after an
+    # earlier `def` containing `if TYPE_CHECKING:`) invalidates the guard everywhere.
+    poisoned_tc_names: set[str] = set()
+    poisoned_t_mods: set[str] = set()
+    global_tc_setattr_poisoned = False
+
+    def _walk_module_named_exprs(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return
+        if isinstance(node, ast.NamedExpr):
+            names = _target_names(node.target)
+            poisoned_tc_names.update(names)
+            poisoned_t_mods.update(names)
+        for child in ast.iter_child_nodes(node):
+            _walk_module_named_exprs(child)
+
+    def _scan_module_mutations(stmts: Iterable[ast.stmt], *, in_nested_scope: bool) -> None:
+        nonlocal global_tc_setattr_poisoned
+        for node in stmts:
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Global):
+                    poisoned_tc_names.update(sub.names)
+                    poisoned_t_mods.update(sub.names)
+                elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                    if sub.func.id == "setattr":
+                        if len(sub.args) >= 1 and isinstance(sub.args[0], ast.Name):
+                            poisoned_t_mods.add(sub.args[0].id)
+                        if (
+                            len(sub.args) >= 2
+                            and isinstance(sub.args[1], ast.Constant)
+                            and sub.args[1].value == "TYPE_CHECKING"
+                        ):
+                            global_tc_setattr_poisoned = True
+                elif isinstance(sub, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Delete)):
+                    targets = (
+                        sub.targets if isinstance(sub, (ast.Assign, ast.Delete)) else (sub.target,)
+                    )
+                    for tgt in targets:
+                        attr_root = _mutated_attr_root(tgt)
+                        if attr_root is not None:
+                            poisoned_t_mods.add(attr_root)
+            if in_nested_scope:
+                continue
+            _walk_module_named_exprs(node)
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    bound = alias.asname or alias.name.split(".", 1)[0]
+                    poisoned_tc_names.add(bound)
+                    if alias.name not in _TYPING_GUARD_MODULES:
+                        poisoned_t_mods.add(bound)
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    bound = alias.asname or alias.name
+                    poisoned_t_mods.add(bound)
+                    if not (
+                        node.level == 0
+                        and node.module in _TYPING_GUARD_MODULES
+                        and alias.name == "TYPE_CHECKING"
+                    ):
+                        poisoned_tc_names.add(bound)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                poisoned_tc_names.add(node.name)
+                poisoned_t_mods.add(node.name)
+                _scan_module_mutations(node.body, in_nested_scope=True)
+            elif isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    names = _target_names(tgt)
+                    poisoned_tc_names.update(names)
+                    poisoned_t_mods.update(names)
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                names = _target_names(node.target)
+                poisoned_tc_names.update(names)
+                poisoned_t_mods.update(names)
+            elif isinstance(node, ast.Delete):
+                for tgt in node.targets:
+                    names = _target_names(tgt)
+                    poisoned_tc_names.update(names)
+                    poisoned_t_mods.update(names)
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                names = _target_names(node.target)
+                poisoned_tc_names.update(names)
+                poisoned_t_mods.update(names)
+                _scan_module_mutations(node.body, in_nested_scope=False)
+                _scan_module_mutations(node.orelse, in_nested_scope=False)
+            elif isinstance(node, (ast.If, ast.While)):
+                _scan_module_mutations(node.body, in_nested_scope=False)
+                _scan_module_mutations(node.orelse, in_nested_scope=False)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    if item.optional_vars is not None:
+                        names = _target_names(item.optional_vars)
+                        poisoned_tc_names.update(names)
+                        poisoned_t_mods.update(names)
+                _scan_module_mutations(node.body, in_nested_scope=False)
+            elif isinstance(node, (ast.Try, ast.TryStar)):
+                _scan_module_mutations(node.body, in_nested_scope=False)
+                for handler in node.handlers:
+                    if handler.name:
+                        poisoned_tc_names.add(handler.name)
+                        poisoned_t_mods.add(handler.name)
+                    _scan_module_mutations(handler.body, in_nested_scope=False)
+                _scan_module_mutations(node.orelse, in_nested_scope=False)
+                _scan_module_mutations(node.finalbody, in_nested_scope=False)
+            elif isinstance(node, ast.Match):
+                for case in node.cases:
+                    names = _target_names(case.pattern)
+                    poisoned_tc_names.update(names)
+                    poisoned_t_mods.update(names)
+                    _scan_module_mutations(case.body, in_nested_scope=False)
+
+    _scan_module_mutations(tree.body, in_nested_scope=False)
+
     def _invalidate(
         names: Iterable[str],
         tc_names: set[str],
@@ -402,7 +517,8 @@ def inspect_cas_python_dependencies(tree: ast.Module) -> CasPythonAstCheckResult
                             )
                         )
                     elif alias.name in _TYPING_GUARD_MODULES:
-                        t_mods.add(bound)
+                        if not global_tc_setattr_poisoned and bound not in poisoned_t_mods:
+                            t_mods.add(bound)
             return
 
         if isinstance(stmt, ast.ImportFrom):
@@ -446,7 +562,9 @@ def inspect_cas_python_dependencies(tree: ast.Module) -> CasPythonAstCheckResult
                     if stmt.module in _TYPING_GUARD_MODULES:
                         for alias in stmt.names:
                             if alias.name == "TYPE_CHECKING":
-                                tc_names.add(alias.asname or "TYPE_CHECKING")
+                                bound_tc = alias.asname or "TYPE_CHECKING"
+                                if bound_tc not in poisoned_tc_names:
+                                    tc_names.add(bound_tc)
             return
 
         if isinstance(stmt, ast.If):
@@ -498,6 +616,46 @@ def inspect_cas_python_dependencies(tree: ast.Module) -> CasPythonAstCheckResult
                 _check_expr(
                     dec, in_type_checking=in_type_checking, tc_names=tc_names, t_mods=t_mods
                 )
+            for type_param in getattr(stmt, "type_params", ()):
+                _check_expr(
+                    type_param,
+                    in_type_checking=in_type_checking,
+                    tc_names=tc_names,
+                    t_mods=t_mods,
+                )
+            for arg in (
+                *stmt.args.posonlyargs,
+                *stmt.args.args,
+                *stmt.args.kwonlyargs,
+            ):
+                if arg.annotation is not None:
+                    _check_expr(
+                        arg.annotation,
+                        in_type_checking=in_type_checking,
+                        tc_names=tc_names,
+                        t_mods=t_mods,
+                    )
+            if stmt.args.vararg is not None and stmt.args.vararg.annotation is not None:
+                _check_expr(
+                    stmt.args.vararg.annotation,
+                    in_type_checking=in_type_checking,
+                    tc_names=tc_names,
+                    t_mods=t_mods,
+                )
+            if stmt.args.kwarg is not None and stmt.args.kwarg.annotation is not None:
+                _check_expr(
+                    stmt.args.kwarg.annotation,
+                    in_type_checking=in_type_checking,
+                    tc_names=tc_names,
+                    t_mods=t_mods,
+                )
+            if stmt.returns is not None:
+                _check_expr(
+                    stmt.returns,
+                    in_type_checking=in_type_checking,
+                    tc_names=tc_names,
+                    t_mods=t_mods,
+                )
             for default in (*stmt.args.defaults, *stmt.args.kw_defaults):
                 if default is not None:
                     _check_expr(
@@ -522,6 +680,13 @@ def inspect_cas_python_dependencies(tree: ast.Module) -> CasPythonAstCheckResult
             for dec in stmt.decorator_list:
                 _check_expr(
                     dec, in_type_checking=in_type_checking, tc_names=tc_names, t_mods=t_mods
+                )
+            for type_param in getattr(stmt, "type_params", ()):
+                _check_expr(
+                    type_param,
+                    in_type_checking=in_type_checking,
+                    tc_names=tc_names,
+                    t_mods=t_mods,
                 )
             for base in stmt.bases:
                 _check_expr(
@@ -556,6 +721,12 @@ def inspect_cas_python_dependencies(tree: ast.Module) -> CasPythonAstCheckResult
             return
 
         if isinstance(stmt, ast.AnnAssign):
+            _check_expr(
+                stmt.annotation,
+                in_type_checking=in_type_checking,
+                tc_names=tc_names,
+                t_mods=t_mods,
+            )
             if stmt.value is not None:
                 _check_expr(
                     stmt.value, in_type_checking=in_type_checking, tc_names=tc_names, t_mods=t_mods

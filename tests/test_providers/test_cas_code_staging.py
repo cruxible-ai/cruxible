@@ -1125,3 +1125,154 @@ def test_cas_wheel_deployment_matching_isolates_dependency_wheel_shas_and_select
             rec_b.implementation_digest,
             forged_b,
         )
+
+
+def test_sdk_wheel_inspection_enforces_shared_bounded_zip_limits_before_upload(
+    tmp_path: Path,
+) -> None:
+    """R2 Medium #6: SDK wheel inspection refuses zip-bomb/unsafe descriptors before upload."""
+    import stat
+    import zipfile
+
+    from cruxible_client.authoring.pipeline import PipelineError
+    from cruxible_client.authoring.pipeline_staging import _inspect_wheel_manifest_provider
+    from cruxible_core.providers.package_metadata import read_wheel_registration_bytes
+
+    # 1. High-compression-ratio manifest.json (2 MiB repetitive JSON -> ~2 KiB compressed, >200x).
+    bomb_wheel = tmp_path / "bomb_provider-0.1.0-py3-none-any.whl"
+    padding = " " * (2 * 1024 * 1024)
+    bomb_manifest = (
+        '{"schema_version": 2, "provider_id": "demo.bomb",' + padding + '"x": 1}'
+    ).encode("utf-8")
+    with zipfile.ZipFile(bomb_wheel, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("bomb_provider/manifest.json", bomb_manifest)
+        zf.writestr(
+            "bomb_provider-0.1.0.dist-info/METADATA", "Name: bomb-provider\nVersion: 0.1.0\n"
+        )
+
+    with pytest.raises(PipelineError, match="compression ratio"):
+        _inspect_wheel_manifest_provider(bomb_wheel)
+
+    # Also verify a high-compression-ratio registration.json is refused on BOTH SDK and daemon.
+    bomb_reg_wheel = tmp_path / "bomb_reg-0.1.0-py3-none-any.whl"
+    bomb_reg = ('{"schema_version": 3,' + padding + '"operations": []}').encode("utf-8")
+    with zipfile.ZipFile(bomb_reg_wheel, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("bomb_reg/registration.json", bomb_reg)
+        zf.writestr("bomb_reg/manifest.json", b'{"schema_version": 2, "provider_id": "demo.bomb"}')
+        zf.writestr("bomb_reg-0.1.0.dist-info/METADATA", "Name: bomb-reg\nVersion: 0.1.0\n")
+
+    with pytest.raises(PipelineError, match="compression ratio"):
+        _inspect_wheel_manifest_provider(bomb_reg_wheel)
+    with pytest.raises(ValueError, match="compression ratio"):
+        read_wheel_registration_bytes(bomb_reg_wheel.read_bytes())
+
+    # 2. Symlink and path-traversal members refused on SDK side too.
+    traversal_wheel = tmp_path / "trav_provider-0.1.0-py3-none-any.whl"
+    with zipfile.ZipFile(traversal_wheel, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("../escape.txt", b"boom")
+        zf.writestr("trav_provider/manifest.json", b'{"provider_id": "demo.trav"}')
+    with pytest.raises(PipelineError, match="unsafe or duplicate member"):
+        _inspect_wheel_manifest_provider(traversal_wheel)
+
+    symlink_wheel = tmp_path / "sym_provider-0.1.0-py3-none-any.whl"
+    with zipfile.ZipFile(symlink_wheel, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        link_info = zipfile.ZipInfo("sym_provider/link.py")
+        link_info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(link_info, "/etc/passwd")
+        zf.writestr("sym_provider/manifest.json", b'{"provider_id": "demo.sym"}')
+    with pytest.raises(PipelineError, match="unsafe or duplicate member"):
+        _inspect_wheel_manifest_provider(symlink_wheel)
+
+
+def test_ast_validator_checks_function_annotations_and_late_type_checking_rebinding() -> None:
+    """R2 Medium #7: AST validator inspects annotations and rejects late TYPE_CHECKING rebinds."""
+    from cruxible_client.authoring.pipeline import PipelineError
+    from cruxible_client.authoring.pipeline_staging import validate_client_cas_python_source
+
+    # 1. Dynamic loading inside function parameter/return annotations and AnnAssign annotations.
+    annotation_escapes = [
+        (b"def reduce_rows(feed: __import__('os').PathLike):\n    return []\n"),
+        (b"def reduce_rows(feed: bytes) -> eval('list'):\n    return []\n"),
+        (b"def reduce_rows(*args: exec('1'), **kwargs: bytes):\n    return []\n"),
+        (b"x: __import__('os').PathLike = 'ok'\ndef reduce_rows(feed: bytes):\n    return []\n"),
+    ]
+    for src in annotation_escapes:
+        with pytest.raises(RequestRefusedError) as daemon_exc:
+            validate_cas_python_source(
+                src,
+                expected_digest=_sha256(src),
+                filename="ann_escape.py",
+                function_name="reduce_rows",
+            )
+        assert daemon_exc.value.error_code == "cruxible.provider.dynamic_loading_disallowed"
+        assert ".whl" in str(daemon_exc.value.repair)
+        with pytest.raises(PipelineError, match=r"\.whl"):
+            validate_client_cas_python_source(
+                src, filename="ann_escape.py", function_name="reduce_rows"
+            )
+
+    # 2. Late module-level or global-declared TYPE_CHECKING rebinding invalidates earlier guards!
+    late_rebind_sources = [
+        (
+            b"from typing import TYPE_CHECKING\n"
+            b"def reduce_rows(feed):\n"
+            b"    if TYPE_CHECKING:\n"
+            b"        import requests\n"
+            b"    return []\n"
+            b"TYPE_CHECKING = True\n"
+        ),
+        (
+            b"import typing as t\n"
+            b"def reduce_rows(feed):\n"
+            b"    if t.TYPE_CHECKING:\n"
+            b"        import requests\n"
+            b"    return []\n"
+            b"t.TYPE_CHECKING = True\n"
+        ),
+        (
+            b"from typing import TYPE_CHECKING\n"
+            b"def _flip():\n"
+            b"    global TYPE_CHECKING\n"
+            b"    TYPE_CHECKING = True\n"
+            b"def reduce_rows(feed):\n"
+            b"    if TYPE_CHECKING:\n"
+            b"        import requests\n"
+            b"    return []\n"
+        ),
+    ]
+    for src in late_rebind_sources:
+        with pytest.raises(RequestRefusedError) as daemon_exc:
+            validate_cas_python_source(
+                src,
+                expected_digest=_sha256(src),
+                filename="late_rebind.py",
+                function_name="reduce_rows",
+            )
+        assert daemon_exc.value.error_code == "cruxible.provider.non_stdlib_import"
+        assert ".whl" in str(daemon_exc.value.repair)
+        with pytest.raises(PipelineError, match=r"\.whl"):
+            validate_client_cas_python_source(
+                src, filename="late_rebind.py", function_name="reduce_rows"
+            )
+
+    # 3. Legitimate typed reducer with clean annotations and un-rebound TYPE_CHECKING still passes!
+    legit = (
+        b"from __future__ import annotations\n"
+        b"from typing import TYPE_CHECKING\n"
+        b"if TYPE_CHECKING:\n"
+        b"    from generated_types import TicketRow\n"
+        b"def reduce_rows(feed: bytes) -> list[TicketRow]:\n"
+        b"    return []\n"
+    )
+    validate_cas_python_source(
+        legit,
+        expected_digest=_sha256(legit),
+        filename="legit_typed.py",
+        function_name="reduce_rows",
+    )
+    assert (
+        validate_client_cas_python_source(
+            legit, filename="legit_typed.py", function_name="reduce_rows"
+        )
+        == "reduce_rows"
+    )
