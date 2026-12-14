@@ -12,7 +12,7 @@ resolved definition types in ``.resolved`` without breaking W4A callers.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from types import MappingProxyType
@@ -25,7 +25,7 @@ from cruxible_client.contracts._provider_shared import (
     ProviderCasWheelPin,
 )
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactLifecycle
-from cruxible_client.contracts.authoring.inputs import lower_authoring_input
+from cruxible_client.contracts.authoring.inputs import ProcedureMandateInput, lower_authoring_input
 from cruxible_client.contracts.authoring.models import SubjectKindAuthoringPayload
 from cruxible_client.contracts.claim_type_inputs import (
     ValueOrigin,
@@ -707,17 +707,72 @@ def _summarize_line_bindings(line: LineSpec) -> dict[str, str]:
     }
 
 
-def _summarize_mandate_scope(mandate: ProcedureMandate) -> tuple[dict[str, Any], ...]:
+def _summarize_mandate_scope(
+    mandate: ProcedureMandate | ProcedureMandateInput,
+) -> tuple[dict[str, Any], ...]:
+    """Compare authored and pinned scopes by the same semantic fields."""
+    if mandate.scope == "observations":
+        # Pipeline synthesis expands observations before building a grant.
+        raise ValueError("Expected explicit pipeline scope entries")
     rows: list[dict[str, Any]] = []
     for item in mandate.scope:
         entry: dict[str, Any] = {
-            "claim_type": item.claim_type.target.name,
+            "claim_type": (
+                item.claim_type if isinstance(item.claim_type, str) else item.claim_type.target.name
+            ),
             "changes": item.changes.model_dump(mode="json"),
         }
+        if item.binding_subject_role != "subject":
+            entry["binding_subject_role"] = item.binding_subject_role
         if item.value is not None:
             entry["value"] = item.value.model_dump(mode="json")
         rows.append(entry)
     return tuple(rows)
+
+
+def _policy_changes(
+    target: str, *fields: tuple[str, PolicyDeltaCategory, Any, Any]
+) -> tuple[PolicyAuthorityDelta, ...]:
+    changes = []
+    for name, category, old, new in fields:
+        if old == new:
+            continue
+        if isinstance(old, datetime) and isinstance(new, datetime):
+            old, new = old.isoformat(), new.isoformat()
+        if name == "scope":
+            summary = f"{target} scope changed ({len(old)} -> {len(new)} entries)"
+        elif name in {"source_digest", "wheel_digest", "procedure", "definition_digest"}:
+            label = "procedure pin" if name == "procedure" else name
+            summary = f"{target} {label}: {(old or 'none')[:19]} -> {(new or 'none')[:19]}"
+        else:
+            summary = f"{target} {name}: {old!r} -> {new!r}"
+        changes.append(PolicyAuthorityDelta(target, name, category, old, new, summary))
+    return tuple(changes)
+
+
+def _procedure_deltas(
+    before: ProcedureArtifact | None,
+    *,
+    activation: str,
+    targets: tuple[str, ...],
+    predicates: tuple[str, ...],
+    definition_digest: str | None = None,
+) -> tuple[PolicyAuthorityDelta, ...]:
+    if before is None:
+        return ()
+    old_targets, old_preds = _procedure_targets_and_predicates(before)
+    return _policy_changes(
+        before.identity.qualified,
+        ("activation_policy", "procedure", before.activation_policy, activation),
+        ("targets", "targets", old_targets, targets),
+        ("predicates", "targets", old_preds, predicates),
+        (
+            "definition_digest",
+            "procedure",
+            before.definition_digest,
+            definition_digest if definition_digest is not None else before.definition_digest,
+        ),
+    )
 
 
 def compute_procedure_policy_deltas(
@@ -725,63 +780,49 @@ def compute_procedure_policy_deltas(
     after: ProcedureArtifact,
 ) -> tuple[PolicyAuthorityDelta, ...]:
     """Compute granular before->after deltas for a Procedure revision."""
-    if before is None:
+    targets, predicates = _procedure_targets_and_predicates(after)
+    return _procedure_deltas(
+        before,
+        activation=after.activation_policy,
+        targets=targets,
+        predicates=predicates,
+        definition_digest=after.definition_digest,
+    )
+
+
+def _provider_deltas(
+    before: NamedProviderBuild | None,
+    *,
+    name: str,
+    source: str | None,
+    wheel: str | None,
+    artifact_format: str | None = None,
+    previous_source_digest: str | None = None,
+    previous_wheel_digest: str | None = None,
+) -> tuple[PolicyAuthorityDelta, ...]:
+    target = f"Provider:{name}"
+    if before is not None:
+        _, _, _, _, previous_wheel_digest, previous_source_digest = _provider_metadata_from_build(
+            before
+        )
+    # A review may carry only a predecessor source digest. Never treat it as a wheel.
+    if before is None and previous_wheel_digest is None and previous_source_digest is None:
         return ()
-    target = after.identity.qualified
-    deltas: list[PolicyAuthorityDelta] = []
-    if before.activation_policy != after.activation_policy:
-        deltas.append(
-            PolicyAuthorityDelta(
-                target=target,
-                field="activation_policy",
-                category="procedure",
-                before=before.activation_policy,
-                after=after.activation_policy,
-                summary=(
-                    f"{target} activation_policy: "
-                    f"{before.activation_policy!r} -> {after.activation_policy!r}"
-                ),
-            )
+    changes = _policy_changes(
+        target,
+        (
+            "wheel_digest",
+            "code",
+            previous_wheel_digest,
+            wheel if before is not None or previous_wheel_digest is not None else None,
+        ),
+        ("source_digest", "code", previous_source_digest, source),
+    )
+    if before is not None and artifact_format is not None:
+        changes += _policy_changes(
+            target, ("artifact_format", "code", before.artifact_format, artifact_format)
         )
-    before_targets, before_preds = _procedure_targets_and_predicates(before)
-    after_targets, after_preds = _procedure_targets_and_predicates(after)
-    if before_targets != after_targets:
-        deltas.append(
-            PolicyAuthorityDelta(
-                target=target,
-                field="targets",
-                category="targets",
-                before=before_targets,
-                after=after_targets,
-                summary=f"{target} targets: {before_targets!r} -> {after_targets!r}",
-            )
-        )
-    if before_preds != after_preds:
-        deltas.append(
-            PolicyAuthorityDelta(
-                target=target,
-                field="predicates",
-                category="targets",
-                before=before_preds,
-                after=after_preds,
-                summary=f"{target} predicates: {before_preds!r} -> {after_preds!r}",
-            )
-        )
-    if before.definition_digest != after.definition_digest:
-        deltas.append(
-            PolicyAuthorityDelta(
-                target=target,
-                field="definition_digest",
-                category="procedure",
-                before=before.definition_digest,
-                after=after.definition_digest,
-                summary=(
-                    f"{target} definition_digest: "
-                    f"{before.definition_digest[:19]} -> {after.definition_digest[:19]}"
-                ),
-            )
-        )
-    return tuple(deltas)
+    return changes
 
 
 def compute_provider_policy_deltas(
@@ -792,85 +833,35 @@ def compute_provider_policy_deltas(
     previous_wheel_digest: str | None = None,
 ) -> tuple[PolicyAuthorityDelta, ...]:
     """Compute granular before->after code/wheel/source deltas for a Provider build revision."""
-    target = f"Provider:{after.provider_name}"
-    deltas: list[PolicyAuthorityDelta] = []
-    after_dist = after.runtime_artifact.distribution
-    before_dist = None if before is None else before.runtime_artifact.distribution
+    _, _, _, _, wheel, source = _provider_metadata_from_build(after)
+    return _provider_deltas(
+        before,
+        name=after.provider_name,
+        source=source,
+        wheel=wheel,
+        artifact_format=after.artifact_format,
+        previous_source_digest=previous_source_digest,
+        previous_wheel_digest=previous_wheel_digest,
+    )
 
-    if isinstance(after_dist, ProviderCasWheelPin):
-        prior_wheel = (
-            before_dist.sha256
-            if isinstance(before_dist, ProviderCasWheelPin)
-            else (previous_wheel_digest if before is None else None)
-        )
-        if prior_wheel is not None and prior_wheel != after_dist.sha256:
-            deltas.append(
-                PolicyAuthorityDelta(
-                    target=target,
-                    field="wheel_digest",
-                    category="code",
-                    before=prior_wheel,
-                    after=after_dist.sha256,
-                    summary=(
-                        f"{target} wheel_digest: {prior_wheel[:19]} -> {after_dist.sha256[:19]}"
-                    ),
-                )
-            )
-        prior_supplied_src = (
-            before_dist.source_sha256
-            if isinstance(before_dist, ProviderCasWheelPin)
-            else (previous_source_digest if before is None else None)
-        )
-        is_known_revision = before is not None or previous_wheel_digest is not None
-        if prior_supplied_src != after_dist.source_sha256 and (
-            prior_supplied_src is not None
-            or (after_dist.source_sha256 is not None and is_known_revision)
-        ):
-            deltas.append(
-                PolicyAuthorityDelta(
-                    target=target,
-                    field="source_digest",
-                    category="code",
-                    before=prior_supplied_src,
-                    after=after_dist.source_sha256,
-                    summary=(
-                        f"{target} source_digest: "
-                        f"{(prior_supplied_src or 'none')[:19]} -> "
-                        f"{(after_dist.source_sha256 or 'none')[:19]}"
-                    ),
-                )
-            )
-    else:
-        prior_src = previous_source_digest if before is None else before.source_digest
-        if prior_src is not None and prior_src != after.source_digest:
-            deltas.append(
-                PolicyAuthorityDelta(
-                    target=target,
-                    field="source_digest",
-                    category="code",
-                    before=prior_src,
-                    after=after.source_digest,
-                    summary=(
-                        f"{target} source_digest: "
-                        f"{prior_src[:19]} -> {(after.source_digest or '')[:19]}"
-                    ),
-                )
-            )
-    if before is not None and before.artifact_format != after.artifact_format:
-        deltas.append(
-            PolicyAuthorityDelta(
-                target=target,
-                field="artifact_format",
-                category="code",
-                before=before.artifact_format,
-                after=after.artifact_format,
-                summary=(
-                    f"{target} artifact_format: "
-                    f"{before.artifact_format!r} -> {after.artifact_format!r}"
-                ),
-            )
-        )
-    return tuple(deltas)
+
+def _line_deltas(
+    before: LineSpec | None,
+    *,
+    authority: str,
+    procedure: str,
+    bindings: Mapping[str, str],
+    parameters: object,
+) -> tuple[PolicyAuthorityDelta, ...]:
+    if before is None:
+        return ()
+    return _policy_changes(
+        before.identity.qualified,
+        ("max_authority", "authority", before.max_authority, authority),
+        ("procedure", "procedure", before.procedure.artifact_digest, procedure),
+        ("bindings", "bindings", _summarize_line_bindings(before), dict(bindings)),
+        ("parameters", "bindings", before.parameters, parameters),
+    )
 
 
 def compute_line_policy_deltas(
@@ -878,63 +869,39 @@ def compute_line_policy_deltas(
     after: LineSpec,
 ) -> tuple[PolicyAuthorityDelta, ...]:
     """Compute granular before->after authority, binding, and parameter deltas for a Line."""
+    return _line_deltas(
+        before,
+        authority=after.max_authority,
+        procedure=after.procedure.artifact_digest,
+        bindings=_summarize_line_bindings(after),
+        parameters=after.parameters,
+    )
+
+
+def _mandate_deltas(
+    before: ProcedureMandate | None,
+    after: ProcedureMandate | ProcedureMandateInput,
+    *,
+    valid_from: datetime,
+    expires_at: datetime,
+    scope: tuple[dict[str, Any], ...],
+    retired: bool = False,
+) -> tuple[PolicyAuthorityDelta, ...]:
     if before is None:
         return ()
-    target = after.identity.qualified
-    deltas: list[PolicyAuthorityDelta] = []
-    if before.max_authority != after.max_authority:
-        deltas.append(
-            PolicyAuthorityDelta(
-                target=target,
-                field="max_authority",
-                category="authority",
-                before=before.max_authority,
-                after=after.max_authority,
-                summary=(
-                    f"{target} max_authority: {before.max_authority!r} -> {after.max_authority!r}"
-                ),
-            )
-        )
-    if before.procedure.artifact_digest != after.procedure.artifact_digest:
-        deltas.append(
-            PolicyAuthorityDelta(
-                target=target,
-                field="procedure",
-                category="procedure",
-                before=before.procedure.artifact_digest,
-                after=after.procedure.artifact_digest,
-                summary=(
-                    f"{target} procedure pin: "
-                    f"{before.procedure.artifact_digest[:19]} -> "
-                    f"{after.procedure.artifact_digest[:19]}"
-                ),
-            )
-        )
-    before_bindings = _summarize_line_bindings(before)
-    after_bindings = _summarize_line_bindings(after)
-    if before_bindings != after_bindings:
-        deltas.append(
-            PolicyAuthorityDelta(
-                target=target,
-                field="bindings",
-                category="bindings",
-                before=before_bindings,
-                after=after_bindings,
-                summary=f"{target} bindings: {before_bindings!r} -> {after_bindings!r}",
-            )
-        )
-    if before.parameters != after.parameters:
-        deltas.append(
-            PolicyAuthorityDelta(
-                target=target,
-                field="parameters",
-                category="bindings",
-                before=before.parameters,
-                after=after.parameters,
-                summary=f"{target} parameters: {before.parameters!r} -> {after.parameters!r}",
-            )
-        )
-    return tuple(deltas)
+    target = before.identity.qualified
+    if retired:
+        return _policy_changes(target, ("grants", "authority", before.grants, "none"))
+    return _policy_changes(
+        target,
+        ("grants", "authority", before.grants, after.grants or "propose"),
+        ("expires_at", "expiry", before.expires_at, expires_at),
+        ("valid_from", "expiry", before.valid_from, valid_from),
+        ("scope", "scope", _summarize_mandate_scope(before), scope),
+        ("namespace", "scope", before.namespace, after.namespace),
+        ("subject_creation", "subject_creation", before.subject_creation, after.subject_creation),
+        ("suspended", "authority", before.suspended, after.suspended),
+    )
 
 
 def compute_mandate_policy_deltas(
@@ -942,101 +909,14 @@ def compute_mandate_policy_deltas(
     after: ProcedureMandate,
 ) -> tuple[PolicyAuthorityDelta, ...]:
     """Compute granular before->after authority, expiry, scope, and creation deltas."""
-    if before is None:
-        return ()
-    target = after.identity.qualified
-    deltas: list[PolicyAuthorityDelta] = []
-    if before.grants != after.grants:
-        deltas.append(
-            PolicyAuthorityDelta(
-                target=target,
-                field="grants",
-                category="authority",
-                before=before.grants,
-                after=after.grants,
-                summary=f"{target} grants: {before.grants!r} -> {after.grants!r}",
-            )
-        )
-    if before.expires_at != after.expires_at:
-        deltas.append(
-            PolicyAuthorityDelta(
-                target=target,
-                field="expires_at",
-                category="expiry",
-                before=before.expires_at.isoformat(),
-                after=after.expires_at.isoformat(),
-                summary=(
-                    f"{target} expires_at: "
-                    f"{before.expires_at.isoformat()} -> {after.expires_at.isoformat()}"
-                ),
-            )
-        )
-    if before.valid_from != after.valid_from:
-        deltas.append(
-            PolicyAuthorityDelta(
-                target=target,
-                field="valid_from",
-                category="expiry",
-                before=before.valid_from.isoformat(),
-                after=after.valid_from.isoformat(),
-                summary=(
-                    f"{target} valid_from: "
-                    f"{before.valid_from.isoformat()} -> {after.valid_from.isoformat()}"
-                ),
-            )
-        )
-    before_scope = _summarize_mandate_scope(before)
-    after_scope = _summarize_mandate_scope(after)
-    if before_scope != after_scope:
-        deltas.append(
-            PolicyAuthorityDelta(
-                target=target,
-                field="scope",
-                category="scope",
-                before=before_scope,
-                after=after_scope,
-                summary=(
-                    f"{target} scope changed ({len(before_scope)} -> {len(after_scope)} entries)"
-                ),
-            )
-        )
-    if before.namespace != after.namespace:
-        deltas.append(
-            PolicyAuthorityDelta(
-                target=target,
-                field="namespace",
-                category="scope",
-                before=before.namespace,
-                after=after.namespace,
-                summary=f"{target} namespace: {before.namespace!r} -> {after.namespace!r}",
-            )
-        )
-    if before.subject_creation != after.subject_creation:
-        deltas.append(
-            PolicyAuthorityDelta(
-                target=target,
-                field="subject_creation",
-                category="subject_creation",
-                before=before.subject_creation,
-                after=after.subject_creation,
-                summary=(
-                    f"{target} subject_creation: "
-                    f"{before.subject_creation!r} -> {after.subject_creation!r}"
-                ),
-            )
-        )
-    if before.suspended != after.suspended:
-        deltas.append(
-            PolicyAuthorityDelta(
-                target=target,
-                field="suspended",
-                category="authority",
-                before=before.suspended,
-                after=after.suspended,
-                summary=f"{target} suspended: {before.suspended!r} -> {after.suspended!r}",
-            )
-        )
-    return tuple(deltas)
+    return _mandate_deltas(
+        before,
+        after,
+        valid_from=after.valid_from,
+        expires_at=after.expires_at,
+        scope=_summarize_mandate_scope(after),
+        retired=after.lifecycle.state == "retired",
+    )
 
 
 @dataclass(frozen=True)
@@ -2059,6 +1939,17 @@ def _fetch_proof_envelopes(
     return envelopes
 
 
+def _bound_provider_refs(lines: Iterable[LineSpec], names: set[str]) -> dict[str, str]:
+    refs: dict[str, str] = {}
+    for line in lines:
+        for binding in line.bindings.values():
+            target = binding.build.target
+            name = target.name.partition("/")[0]
+            if name in names:
+                refs[name] = target.qualified
+    return refs
+
+
 def resolved_from_pipeline_staging(
     cx: Cruxible,
     *,
@@ -2085,7 +1976,7 @@ def resolved_from_pipeline_staging(
     from cruxible_client.authoring.pipeline_staging import normalize_expires_shorthand
     from cruxible_client.contracts.authoring.inputs import (
         LineInput,
-        ProcedureMandateInput,
+        ProcedureInput,
         ProviderCodeInput,
     )
     from cruxible_client.contracts.temporal import resolve_mandate_validity_window
@@ -2113,38 +2004,23 @@ def resolved_from_pipeline_staging(
     input_names = tuple(inp.name for inp in pipe.inputs)
     target_kinds = tuple(sorted({target.subject_kind for _, target in pipe.outputs}))
     target_preds = tuple(sorted({f.predicate for _, target in pipe.outputs for f in target.fields}))
-    proc_deltas: list[PolicyAuthorityDelta] = []
-    prev_targets_tuple: tuple[str, ...] = ()
-    prev_preds_tuple: tuple[str, ...] = ()
-    if prev_proc is not None:
-        prev_targets_tuple, prev_preds_tuple = _procedure_targets_and_predicates(prev_proc)
-        if prev_targets_tuple != target_kinds:
-            proc_deltas.append(
-                PolicyAuthorityDelta(
-                    target=f"Procedure:{pipe.name}",
-                    field="targets",
-                    category="targets",
-                    before=prev_targets_tuple,
-                    after=target_kinds,
-                    summary=(
-                        f"Procedure:{pipe.name} targets: {prev_targets_tuple!r} -> {target_kinds!r}"
-                    ),
-                )
-            )
-        if prev_preds_tuple != target_preds:
-            proc_deltas.append(
-                PolicyAuthorityDelta(
-                    target=f"Procedure:{pipe.name}",
-                    field="predicates",
-                    category="targets",
-                    before=prev_preds_tuple,
-                    after=target_preds,
-                    summary=(
-                        f"Procedure:{pipe.name} predicates: "
-                        f"{prev_preds_tuple!r} -> {target_preds!r}"
-                    ),
-                )
-            )
+    prev_targets_tuple, prev_preds_tuple = (
+        _procedure_targets_and_predicates(prev_proc) if prev_proc is not None else ((), ())
+    )
+    spec = next(
+        (
+            d.spec
+            for d in compiled_defs
+            if isinstance(d, ProcedureInput) and d.spec.procedure == pipe.name
+        ),
+        None,
+    )
+    if spec is None:
+        raise PipelineError(f"Missing synthesized Procedure for {pipe.name!r}")
+    activation = spec.activation
+    proc_deltas = _procedure_deltas(
+        prev_proc, activation=activation, targets=target_kinds, predicates=target_preds
+    )
     raw_desc_origin: ValueOrigin = getattr(pipe, "_description_origin", "defaulted")
     eff_desc_origin: ValueOrigin = (
         "inherited"
@@ -2179,7 +2055,7 @@ def resolved_from_pipeline_staging(
             attribution=proc_attr,
             artifact=None,
             description=pipe.description,
-            activation_policy=(prev_proc.activation_policy if prev_proc is not None else "drain"),
+            activation_policy=activation,
             inputs=input_names,
             targets=target_kinds,
             predicates=target_preds,
@@ -2187,48 +2063,27 @@ def resolved_from_pipeline_staging(
             coordinate=None,
             base_coordinate=eff_base,
             predecessor=prev_proc,
-            policy_deltas=tuple(proc_deltas),
+            policy_deltas=proc_deltas,
         )
     )
 
     # 2. ResolvedProvider (when executable code is staged via ProviderCodeInput)
-    prior_prov_by_line: dict[str, NamedProviderBuild] = {}
-    if prov_inps:
-        prov_probe_refs: list[str] = []
-        line_to_prov_ref: dict[str, str] = {}
-        for line_inp in line_inps:
-            prev_line_raw = existing_envelopes.get(f"Line:{line_inp.name}")
-            if prev_line_raw is None:
-                continue
-            prev_line_spec = LineSpec.model_validate(prev_line_raw)
-            red = prev_line_spec.bindings.get("reduce")
-            if red is None:
-                red = next(
-                    (
-                        binding
-                        for slot_name, binding in sorted(prev_line_spec.bindings.items())
-                        if slot_name.startswith("derive_")
-                    ),
-                    None,
-                )
-            if red is not None:
-                prov_ref = red.build.target.qualified
-                prov_probe_refs.append(prov_ref)
-                line_to_prov_ref[line_inp.name] = prov_ref
-        if prov_probe_refs:
-            prov_envs = _fetch_proof_envelopes(cx, prov_probe_refs, at=eff_base)
-            for lname, pref in line_to_prov_ref.items():
-                if pref in prov_envs:
-                    prior_prov_by_line[lname] = NamedProviderBuild.model_validate(prov_envs[pref])
-
+    prev_lines = {
+        line.name: LineSpec.model_validate(existing_envelopes[f"Line:{line.name}"])
+        for line in line_inps
+        if f"Line:{line.name}" in existing_envelopes
+    }
+    # Slot names are user-defined for composed pipelines. Resolve each affected
+    # provider once by its pinned identity, irrespective of the slot order.
+    staged_names = {item.provider_name for item in prov_inps}
+    prior_refs = _bound_provider_refs(prev_lines.values(), staged_names)
+    prov_envs = _fetch_proof_envelopes(cx, list(prior_refs.values()), at=eff_base)
     for prov_inp in prov_inps:
-        prior_prov = next(
-            (
-                pb
-                for pb in prior_prov_by_line.values()
-                if pb.provider_name == prov_inp.provider_name
-            ),
-            None,
+        ref = prior_refs.get(prov_inp.provider_name)
+        prior_prov = (
+            NamedProviderBuild.model_validate(prov_envs[ref])
+            if ref is not None and ref in prov_envs
+            else None
         )
         is_prov_rev = prior_prov is not None
         prov_action: ResolvedAuthoringAction = "revised" if is_prov_rev else "created"
@@ -2255,65 +2110,12 @@ def resolved_from_pipeline_staging(
                 )
         else:
             prov_attr["source_digest"] = "inferred" if inferred_code else "explicit"
-        prov_deltas: list[PolicyAuthorityDelta] = []
-        if prior_prov is not None:
-            prior_dist = prior_prov.runtime_artifact.distribution
-            if is_wheel:
-                prior_wheel = (
-                    prior_dist.sha256 if isinstance(prior_dist, ProviderCasWheelPin) else None
-                )
-                if prior_wheel != eff_wheel_digest:
-                    prov_deltas.append(
-                        PolicyAuthorityDelta(
-                            target=f"Provider:{prov_inp.provider_name}",
-                            field="wheel_digest",
-                            category="code",
-                            before=prior_wheel,
-                            after=eff_wheel_digest,
-                            summary=(
-                                f"Provider:{prov_inp.provider_name} wheel_digest: "
-                                f"{(prior_wheel or 'none')[:19]} -> "
-                                f"{(eff_wheel_digest or 'none')[:19]}"
-                            ),
-                        )
-                    )
-                prior_supplied = (
-                    prior_dist.source_sha256
-                    if isinstance(prior_dist, ProviderCasWheelPin)
-                    else None
-                )
-                if prior_supplied != eff_source_digest and (
-                    prior_supplied is not None or eff_source_digest is not None
-                ):
-                    prov_deltas.append(
-                        PolicyAuthorityDelta(
-                            target=f"Provider:{prov_inp.provider_name}",
-                            field="source_digest",
-                            category="code",
-                            before=prior_supplied,
-                            after=eff_source_digest,
-                            summary=(
-                                f"Provider:{prov_inp.provider_name} source_digest: "
-                                f"{(prior_supplied or 'none')[:19]} -> "
-                                f"{(eff_source_digest or 'none')[:19]}"
-                            ),
-                        )
-                    )
-            elif prior_prov.source_digest != eff_source_digest:
-                prov_deltas.append(
-                    PolicyAuthorityDelta(
-                        target=f"Provider:{prov_inp.provider_name}",
-                        field="source_digest",
-                        category="code",
-                        before=prior_prov.source_digest,
-                        after=eff_source_digest,
-                        summary=(
-                            f"Provider:{prov_inp.provider_name} source_digest: "
-                            f"{(prior_prov.source_digest or '')[:19]} -> "
-                            f"{(eff_source_digest or '')[:19]}"
-                        ),
-                    )
-                )
+        prov_deltas = _provider_deltas(
+            prior_prov,
+            name=prov_inp.provider_name,
+            source=eff_source_digest,
+            wheel=eff_wheel_digest,
+        )
         entries.append(
             ResolvedProvider(
                 provider_name=prov_inp.provider_name,
@@ -2335,14 +2137,13 @@ def resolved_from_pipeline_staging(
                 coordinate=None,
                 base_coordinate=eff_base,
                 predecessor=prior_prov,
-                policy_deltas=tuple(prov_deltas),
+                policy_deltas=prov_deltas,
             )
         )
 
     # 3. ResolvedLine
     for line_inp in line_inps:
-        prev_line_raw = existing_envelopes.get(f"Line:{line_inp.name}")
-        prev_line = LineSpec.model_validate(prev_line_raw) if prev_line_raw is not None else None
+        prev_line = prev_lines.get(line_inp.name)
         is_line_rev = prev_line is not None
         line_action: ResolvedAuthoringAction = "revised" if is_line_rev else "created"
         eff_max_auth: Literal["observe", "propose", "settle"] = line_inp.max_authority or "propose"
@@ -2375,37 +2176,24 @@ def resolved_from_pipeline_staging(
                 else ("inherited" if is_line_rev else "defaulted")
             ),
         }
-        line_deltas: list[PolicyAuthorityDelta] = []
-        if prev_line is not None:
-            if prev_line.max_authority != eff_max_auth:
-                line_deltas.append(
-                    PolicyAuthorityDelta(
-                        target=f"Line:{line_inp.name}",
-                        field="max_authority",
-                        category="authority",
-                        before=prev_line.max_authority,
-                        after=eff_max_auth,
-                        summary=(
-                            f"Line:{line_inp.name} max_authority: "
-                            f"{prev_line.max_authority!r} -> {eff_max_auth!r}"
-                        ),
-                    )
-                )
-            prev_params = prev_line.parameters if isinstance(prev_line.parameters, Mapping) else {}
-            if dict(prev_params) != line_params:
-                line_deltas.append(
-                    PolicyAuthorityDelta(
-                        target=f"Line:{line_inp.name}",
-                        field="parameters",
-                        category="bindings",
-                        before=dict(prev_params),
-                        after=line_params,
-                        summary=(
-                            f"Line:{line_inp.name} parameters: "
-                            f"{dict(prev_params)!r} -> {line_params!r}"
-                        ),
-                    )
-                )
+        # A local plan knows the procedure identity but has no compiler pins.
+        # Surface a known revision symbolically until the compiled preview arrives.
+        procedure = f"Procedure:{line_inp.procedure_name}"
+        if (
+            prev_line is not None
+            and prev_line.procedure.target.name == line_inp.procedure_name
+            and prev_proc is not None
+            and not proc_deltas
+            and prev_proc.definition.description == pipe.description
+        ):
+            procedure = prev_line.procedure.artifact_digest
+        line_deltas = _line_deltas(
+            prev_line,
+            authority=eff_max_auth,
+            procedure=procedure,
+            bindings=line_bindings,
+            parameters=line_params,
+        )
         entries.append(
             ResolvedLine(
                 name=line_inp.name,
@@ -2420,7 +2208,7 @@ def resolved_from_pipeline_staging(
                 coordinate=None,
                 base_coordinate=eff_base,
                 predecessor=prev_line,
-                policy_deltas=tuple(line_deltas),
+                policy_deltas=line_deltas,
             )
         )
 
@@ -2432,21 +2220,16 @@ def resolved_from_pipeline_staging(
         if m_inp.retire:
             m_action: ResolvedAuthoringAction = "retired"
             m_attr: dict[str, ValueOrigin] = {"grants": "explicit"}
-            m_deltas: tuple[PolicyAuthorityDelta, ...] = (
-                (
-                    PolicyAuthorityDelta(
-                        target=f"ProcedureMandate:{m_inp.name}",
-                        field="grants",
-                        category="authority",
-                        before=prev_m.grants,
-                        after="none",
-                        summary=(
-                            f"ProcedureMandate:{m_inp.name} grants: "
-                            f"{prev_m.grants!r} -> 'none' (retired)"
-                        ),
-                    ),
+            m_deltas = (
+                _mandate_deltas(
+                    prev_m,
+                    m_inp,
+                    valid_from=prev_m.valid_from,
+                    expires_at=prev_m.expires_at,
+                    scope=(),
+                    retired=True,
                 )
-                if prev_m is not None
+                if prev_m
                 else ()
             )
             entries.append(
@@ -2495,12 +2278,7 @@ def resolved_from_pipeline_staging(
                 f"mandate expires_at {eff_exp_at.isoformat()} must be later than "
                 f"valid_from {eff_valid_from.isoformat()}."
             )
-        scope_dicts = tuple(
-            item.model_dump(mode="json")
-            if hasattr(item, "model_dump")
-            else ({"claim_type": item} if isinstance(item, str) else dict(item))
-            for item in (m_inp.scope or ())
-        )
+        scope_dicts = _summarize_mandate_scope(m_inp)
         ns = tuple(m_inp.namespace or ())
         subj_create = tuple(m_inp.subject_creation or ())
         m_attr = {
@@ -2548,78 +2326,9 @@ def resolved_from_pipeline_staging(
             for k, v in grant_preview.attribution.items():
                 if k in m_attr:
                     m_attr[k] = v
-        m_delta_list: list[PolicyAuthorityDelta] = []
-        if prev_m is not None:
-            if prev_m.grants != eff_grants:
-                m_delta_list.append(
-                    PolicyAuthorityDelta(
-                        target=f"ProcedureMandate:{m_inp.name}",
-                        field="grants",
-                        category="authority",
-                        before=prev_m.grants,
-                        after=eff_grants,
-                        summary=(
-                            f"ProcedureMandate:{m_inp.name} grants: "
-                            f"{prev_m.grants!r} -> {eff_grants!r}"
-                        ),
-                    )
-                )
-            if prev_m.expires_at != eff_exp_at:
-                m_delta_list.append(
-                    PolicyAuthorityDelta(
-                        target=f"ProcedureMandate:{m_inp.name}",
-                        field="expires_at",
-                        category="expiry",
-                        before=prev_m.expires_at.isoformat(),
-                        after=eff_exp_at.isoformat(),
-                        summary=(
-                            f"ProcedureMandate:{m_inp.name} expires_at: "
-                            f"{prev_m.expires_at.isoformat()} -> {eff_exp_at.isoformat()}"
-                        ),
-                    )
-                )
-            if prev_m.valid_from != eff_valid_from:
-                m_delta_list.append(
-                    PolicyAuthorityDelta(
-                        target=f"ProcedureMandate:{m_inp.name}",
-                        field="valid_from",
-                        category="expiry",
-                        before=prev_m.valid_from.isoformat(),
-                        after=eff_valid_from.isoformat(),
-                        summary=(
-                            f"ProcedureMandate:{m_inp.name} valid_from: "
-                            f"{prev_m.valid_from.isoformat()} -> {eff_valid_from.isoformat()}"
-                        ),
-                    )
-                )
-            if prev_m.namespace != ns:
-                m_delta_list.append(
-                    PolicyAuthorityDelta(
-                        target=f"ProcedureMandate:{m_inp.name}",
-                        field="namespace",
-                        category="scope",
-                        before=prev_m.namespace,
-                        after=ns,
-                        summary=(
-                            f"ProcedureMandate:{m_inp.name} namespace: "
-                            f"{prev_m.namespace!r} -> {ns!r}"
-                        ),
-                    )
-                )
-            if prev_m.subject_creation != subj_create:
-                m_delta_list.append(
-                    PolicyAuthorityDelta(
-                        target=f"ProcedureMandate:{m_inp.name}",
-                        field="subject_creation",
-                        category="subject_creation",
-                        before=prev_m.subject_creation,
-                        after=subj_create,
-                        summary=(
-                            f"ProcedureMandate:{m_inp.name} subject_creation: "
-                            f"{prev_m.subject_creation!r} -> {subj_create!r}"
-                        ),
-                    )
-                )
+        mandate_deltas = _mandate_deltas(
+            prev_m, m_inp, valid_from=eff_valid_from, expires_at=eff_exp_at, scope=scope_dicts
+        )
         entries.append(
             ResolvedProcedureMandate(
                 name=m_inp.name,
@@ -2639,7 +2348,7 @@ def resolved_from_pipeline_staging(
                 coordinate=None,
                 base_coordinate=eff_base,
                 predecessor=prev_m,
-                policy_deltas=tuple(m_delta_list),
+                policy_deltas=mandate_deltas,
             )
         )
 
@@ -2673,16 +2382,14 @@ def hydrate_accepted_pipeline_resolved(
     envelopes = _fetch_proof_envelopes(cx, refs, at=accepted_coordinate)
 
     # Discover exact accepted Provider build keys from hydrated Lines' bindings.
-    provider_refs_by_name: dict[str, str] = {}
-    for item in resolved._items:  # noqa: SLF001
-        if isinstance(item, ResolvedLine):
-            env = envelopes.get(item.identity)
-            if env is not None:
-                spec = LineSpec.model_validate(env)
-                for binding in spec.bindings.values():
-                    qualified = binding.build.target.qualified
-                    prov_name = binding.build.target.name.split("/", 1)[0]
-                    provider_refs_by_name[prov_name] = qualified
+    provider_refs_by_name = _bound_provider_refs(
+        (
+            LineSpec.model_validate(envelopes[item.identity])
+            for item in resolved.lines.values()
+            if item.identity in envelopes
+        ),
+        {item.provider_name for item in resolved.providers.values()},
+    )
     missing_prov_refs: list[str] = []
     for item in resolved._items:  # noqa: SLF001
         if isinstance(item, ResolvedProvider):

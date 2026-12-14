@@ -296,6 +296,40 @@ def test_line_grant_preview_via_plan_and_dry_run_tx_zero_writes_and_overlaps(
             tx_a.stage(pipe_a, line_name="w3c.classify_a", mandate="settle", expires="30d")
         assert tx_a.receipt is not None and tx_a.receipt.status == "accepted"
 
+        # An unchanged authored scope must compare equal to the compiled pins.
+        from cruxible_client.authoring.automation import _mandate_scope_to_authoring
+        from cruxible_client.authoring.resolved_output import (
+            _mandate_deltas,
+            _summarize_mandate_scope,
+            compute_mandate_policy_deltas,
+        )
+
+        prior = tx_a.receipt.resolved.mandates["w3c.classify_a.mandate"].artifact
+        assert prior is not None
+        staged = ProcedureMandateInput(
+            kind="procedure_mandate",
+            name=prior.identity.name,
+            line_name=prior.line.target.name,
+            grants=prior.grants,
+            namespace=prior.namespace,
+            subject_creation=prior.subject_creation,
+            scope=_mandate_scope_to_authoring(prior.scope),
+            valid_from=prior.valid_from,
+            expires_at=prior.expires_at,
+            suspended=True,
+        )
+        staged_delta = _mandate_deltas(
+            prior,
+            staged,
+            valid_from=prior.valid_from,
+            expires_at=prior.expires_at,
+            scope=_summarize_mandate_scope(staged),
+        )
+        assert [(d.field, d.before, d.after) for d in staged_delta] == [("suspended", False, True)]
+        assert staged_delta == compute_mandate_policy_deltas(
+            prior, prior.model_copy(update={"suspended": True})
+        )
+
         # 5. Preview a SECOND Line B targeting the same ClaimType -> detects overlapping mandate!
         pipe_b = Pipeline(
             "w3c.classify_b",
@@ -333,6 +367,27 @@ def test_line_grant_preview_via_plan_and_dry_run_tx_zero_writes_and_overlaps(
         assert "expires_at" in delta_by_field
         assert rev_plan.grant.attribution["grants"] == "explicit"
         assert rev_plan.grant.attribution["expires"] == "explicit"
+        # A demotion clears settle scope. Both grant and resolved previews must show it.
+        resolved = rev_plan.resolved.mandates["w3c.classify_a.mandate"]
+        scope_change = next(d for d in resolved.policy_deltas if d.field == "scope")
+        assert scope_change.before[0]["claim_type"] == "w3c.ticket.status"
+        assert scope_change.after == ()
+        assert delta_by_field["scope"].before == scope_change.before
+        assert delta_by_field["scope_predicates"].after == ()
+        with cx.tx(because="Propose withdrawal of settlement", accept="never") as proposed:
+            proposed.stage(pipe_a, line_name="w3c.classify_a", mandate="propose", expires="7d")
+        assert proposed.receipt is not None and proposed.receipt.proposal_id is not None
+        review = cx.proposal(proposed.receipt.proposal_id).review()
+        with cx.tx(because="Withdraw settlement") as accepted:
+            accepted.stage(pipe_a, line_name="w3c.classify_a", mandate="propose", expires="7d")
+        assert accepted.receipt is not None and accepted.receipt.accepted_coordinate is not None
+        for output in (review.resolved, accepted.receipt.resolved):
+            revised = output.mandates[prior.identity.name]
+            assert scope_change in revised.policy_deltas
+            assert revised.scope == ()
+        _assert_pipeline_readback_matches(
+            cx, accepted.receipt.accepted_coordinate, accepted.receipt.resolved
+        )
     finally:
         gen.close()
 
@@ -475,6 +530,9 @@ def test_resolved_authoring_output_creation_review_accept_readback_and_revision_
             description="Revised gate pipeline v2.",
         )
 
+        with cx.tx(because="Preview v2", dry_run=True) as dry_revision:
+            dry_revision.stage(pipe_v2, line_name="w3c.gate", expires="21d")
+        assert dry_revision.receipt is not None
         # 3a. Revision proposal review highlights code, binding, and expiry deltas!
         with cx.tx(because="Propose v2 pipeline revision", accept="never") as rev_prop_tx:
             rev_prop_tx.stage(pipe_v2, line_name="w3c.gate", expires="21d")
@@ -514,6 +572,19 @@ def test_resolved_authoring_output_creation_review_accept_readback_and_revision_
         assert isinstance(coord2, AcceptedCoordinate)
         assert coord2.git_oid != coord1.git_oid
         _assert_pipeline_readback_matches(cx, coord2, rev_accept_tx.receipt.resolved)
+
+        preview = dry_revision.receipt.resolved
+        assert preview.coordinate is None
+        for view in (
+            preview,
+            rev_prop_tx.receipt.resolved,
+            rev_review.resolved,
+            rev_accept_tx.receipt.resolved,
+        ):
+            line = view.lines["w3c.gate"]
+            assert {d.field for d in line.policy_deltas} == {"procedure", "bindings"}
+            assert line.attribution["bindings"] == "inferred"
+            assert view.providers["w3c.gate.provider"].policy_deltas == rev_prov.policy_deltas
 
         accepted_rev_prov = rev_accept_tx.receipt.resolved.get_provider("w3c.gate.provider")
         accepted_rev_mandate = rev_accept_tx.receipt.resolved.get_mandate("w3c.gate.mandate")

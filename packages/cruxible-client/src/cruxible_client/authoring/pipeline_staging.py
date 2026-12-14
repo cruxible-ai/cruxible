@@ -2924,12 +2924,9 @@ def build_line_grant_preview(
             f"mandate expires_at {eff_expires_at.isoformat()} must be later than "
             f"valid_from {eff_valid_from.isoformat()}."
         )
-    scope_dicts = tuple(
-        item.model_dump(mode="json")
-        if hasattr(item, "model_dump")
-        else ({"claim_type": item} if isinstance(item, str) else dict(item))
-        for item in (active_mandate.scope or ())
-    )
+    from cruxible_client.authoring.resolved_output import _mandate_deltas, _summarize_mandate_scope
+
+    scope_dicts = _summarize_mandate_scope(active_mandate)
     ns = tuple(active_mandate.namespace or ())
     subj_create = tuple(active_mandate.subject_creation or ())
 
@@ -2985,37 +2982,22 @@ def build_line_grant_preview(
         attribution["code"] = "inferred" if resolved_code.inferred_from_fn else "explicit"
 
     deltas: list[LineGrantDelta] = []
-    if prior_mandate is not None:
-        if prior_mandate.grants != active_mandate.grants:
-            deltas.append(
-                LineGrantDelta(
-                    field="grants",
-                    before=prior_mandate.grants,
-                    after=active_mandate.grants,
+    for change in _mandate_deltas(
+        prior_mandate,
+        active_mandate,
+        valid_from=eff_valid_from,
+        expires_at=eff_expires_at,
+        scope=scope_dicts,
+    ):
+        deltas.append(LineGrantDelta(field=change.field, before=change.before, after=change.after))
+        if change.field == "scope":
+            # Preserve the short grant-view index as well as same-predicate policy edits.
+            old_preds = tuple(sorted({item["claim_type"] for item in change.before}))
+            new_preds = tuple(sorted({item["claim_type"] for item in change.after}))
+            if old_preds != new_preds:
+                deltas.append(
+                    LineGrantDelta(field="scope_predicates", before=old_preds, after=new_preds)
                 )
-            )
-        if prior_mandate.expires_at != eff_expires_at:
-            deltas.append(
-                LineGrantDelta(
-                    field="expires_at",
-                    before=prior_mandate.expires_at.isoformat(),
-                    after=eff_expires_at.isoformat(),
-                )
-            )
-        prior_preds = tuple(sorted({s.claim_type.target.name for s in prior_mandate.scope}))
-        new_preds = tuple(sorted({str(s.get("claim_type", "")) for s in scope_dicts if s}))
-        if prior_preds != new_preds:
-            deltas.append(
-                LineGrantDelta(field="scope_predicates", before=prior_preds, after=new_preds)
-            )
-        if tuple(prior_mandate.subject_creation) != subj_create:
-            deltas.append(
-                LineGrantDelta(
-                    field="subject_creation",
-                    before=tuple(prior_mandate.subject_creation),
-                    after=subj_create,
-                )
-            )
 
     eff_grants: Literal["propose", "settle"] = active_mandate.grants or "propose"
     return LineGrantPreview(

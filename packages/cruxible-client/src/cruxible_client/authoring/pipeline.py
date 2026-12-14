@@ -5000,7 +5000,9 @@ class Pipeline:
             resolved_map = resolved_from_pipeline_staging(
                 eff_cx,
                 pipe=bound,
-                compiled_defs=(),
+                compiled_defs=(
+                    ProcedureInput(kind="procedure", spec=synth.procedure_sequence.spec()),
+                ),
                 grant_preview=None,
                 resolved_code=None,
                 base_coordinate=bound.coordinate,

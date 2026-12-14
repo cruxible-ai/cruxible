@@ -419,9 +419,21 @@ def test_multi_step_linear_and_branching_end_to_end_plan_test_stage_and_live_run
         )
         rows_v2, _ = pipe_v2.test(events=sample_payload)
         assert rows_v2 is not None and rows_v2["tickets"][0]["score"] == 800
+        # Every step has a named slot, with no slot literally called "reduce".
+        preview = pipe_v2.plan(cx, renew_mandate=True, expires="P30D")
+        assert preview.resolved is not None
+        prior = next(iter(tx.receipt.resolved.providers.values()))
+        provider = preview.resolved.providers[prior.provider_name]
+        assert provider.action == "revised"
+        assert provider.predecessor == prior.artifact
+        assert {d.field for d in provider.policy_deltas} == {"source_digest"}
         with cx.tx(because="Revise multi-step pipeline with updated multiplier") as rev_tx:
             rev_tx.stage(pipe_v2, renew_mandate=True, expires="P30D")
         assert rev_tx.receipt is not None and rev_tx.receipt.status == "accepted"
+        assert (
+            rev_tx.receipt.resolved.providers[prior.provider_name].policy_deltas
+            == provider.policy_deltas
+        )
         cx.refresh()
         run_v2 = cx.line("w3c2a.branch_triage").run()
         assert run_v2.receipt is not None
