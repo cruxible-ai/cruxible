@@ -701,6 +701,7 @@ class Tx:
         self._accepted_claim_types: dict[str, ClaimType | None] = {}
         self._staged_claim_types: dict[str, ClaimType] = {}
         self._schema_owned_def_keys: set[tuple[str, str]] = set()
+        self._explicit_def_keys: dict[tuple[str, str], WriteDefinitionInput] = {}
         self._schema_base_coordinate: AcceptedCoordinate | None = None
         self._resolved: ResolvedAuthoringMap = ResolvedAuthoringMap()
         self._existing_claims_cache: dict[str, list[ClaimView]] = {}
@@ -802,8 +803,14 @@ class Tx:
     def _schema_read_at(self) -> AcceptedCoordinate | str | None:
         if self._schema_base_coordinate is not None:
             return self._schema_base_coordinate
-        if not self._default_at and self._at is not None and self._at != "head":
+        if self._at is not None and self._at != "head":
             return _resolve_read_at(self._cx, self._at)
+        if self._staged_pipelines:
+            return self._staged_pipelines[0][1]
+        if self._observed_clear_at is not None:
+            return self._observed_clear_at
+        if self._reconcile_head_at is not None:
+            return self._reconcile_head_at
         return None
 
     def _record_schema_coordinate(self, coordinate: AcceptedCoordinate | None) -> None:
@@ -1062,18 +1069,28 @@ class Tx:
         if key is None:
             self._definitions.append(member)
             return
-        if from_schema or key in self._schema_owned_def_keys:
-            for idx, existing in enumerate(self._definitions):
-                if self._schema_def_key(existing) == key:
-                    self._definitions[idx] = member
-                    if not from_schema:
+        if not from_schema:
+            self._explicit_def_keys[key] = member
+            if key in self._schema_owned_def_keys:
+                for idx, existing in enumerate(self._definitions):
+                    if self._schema_def_key(existing) == key:
+                        self._definitions[idx] = member
                         self._schema_owned_def_keys.discard(key)
-                    return
-        if from_schema:
-            self._schema_owned_def_keys.add(key)
+                        return
+            self._definitions.append(member)
+            return
+        if key in self._explicit_def_keys:
+            return
+        for idx, existing in enumerate(self._definitions):
+            if self._schema_def_key(existing) == key:
+                self._definitions[idx] = member
+                return
+        self._schema_owned_def_keys.add(key)
         self._definitions.append(member)
 
     def _remove_schema_definition(self, key: tuple[str, str]) -> None:
+        if key not in self._schema_owned_def_keys:
+            return
         self._schema_owned_def_keys.discard(key)
         self._definitions = [d for d in self._definitions if self._schema_def_key(d) != key]
 
@@ -1126,8 +1143,44 @@ class Tx:
 
         for sk_comp in compilation.subject_kinds:
             kind_name = sk_comp.kind_name
+            sk_key = ("subject_kind", kind_name)
             orig_sk = self._accepted_subject_kinds.get(kind_name)
             prev_res_sk = self._resolved.get_subject_kind(kind_name)
+            if sk_key in self._explicit_def_keys:
+                staged_sk = self._staged_subject_kinds.get(kind_name)
+                if sk_comp.member is not None:
+                    lowered_sk = lower_authoring_input(sk_comp.member)
+                    assert isinstance(lowered_sk, SubjectKindAuthoringPayload)
+                    cand_sk = _subject_kind_from_payload(lowered_sk)
+                    if (
+                        staged_sk is None
+                        or staged_sk.lifecycle.state == "retired"
+                        or cand_sk.identity_rule != staged_sk.identity_rule
+                        or cand_sk.description != staged_sk.description
+                    ):
+                        raise SchemaDefinitionError(
+                            f"SubjectKind {kind_name!r} is explicitly staged via "
+                            "add_definitions() and cannot be overwritten with a conflicting "
+                            "tx.schema() declaration."
+                        )
+                if prev_res_sk is not None:
+                    resolved_entries.append(prev_res_sk)
+                elif staged_sk is not None:
+                    explicit_sk_action: ResolvedAuthoringAction = (
+                        "retired"
+                        if staged_sk.lifecycle.state == "retired"
+                        else ("created" if orig_sk is None else "revised")
+                    )
+                    resolved_entries.append(
+                        ResolvedSubjectKind(
+                            artifact=staged_sk,
+                            action=explicit_sk_action,
+                            attribution=sk_comp.attribution,
+                            base_coordinate=self._schema_base_coordinate,
+                            predecessor=orig_sk,
+                        )
+                    )
+                continue
             if sk_comp.member is not None:
                 self._upsert_schema_definition(sk_comp.member)
                 self._declared_kinds[kind_name] = OrientSubjectKind(
@@ -1149,8 +1202,8 @@ class Tx:
                         predecessor=orig_sk,
                     )
                 )
-            elif orig_sk is None and prev_res_sk is not None:
-                # Repeated declaration of a SubjectKind created earlier in this tx stays "created".
+            elif prev_res_sk is not None and prev_res_sk.action in ("created", "revised"):
+                # Preserve a SubjectKind already created or revised earlier in this tx.
                 resolved_entries.append(prev_res_sk)
             elif orig_sk is not None:
                 self._staged_subject_kinds.setdefault(kind_name, orig_sk)
@@ -1166,8 +1219,42 @@ class Tx:
 
         for ct_comp in compilation.claim_types:
             pred = ct_comp.predicate
+            ct_key = ("claim_type", pred)
             orig_ct = self._accepted_claim_types.get(pred)
             prev_res_ct = self._resolved.get_claim_type(pred)
+            if ct_key in self._explicit_def_keys:
+                staged_ct = self._staged_claim_types.get(pred)
+                if staged_ct is not None and _claim_type_content_digest(
+                    ct_comp.claim_type
+                ) != _claim_type_content_digest(staged_ct):
+                    if staged_ct.lifecycle.state == "retired":
+                        raise SchemaDefinitionError(
+                            f"ClaimType {pred!r} is explicitly staged for retirement via "
+                            "add_definitions() and cannot be edited by tx.schema()."
+                        )
+                    raise SchemaDefinitionError(
+                        f"ClaimType {pred!r} is explicitly staged via add_definitions() "
+                        "and cannot be overwritten with a conflicting tx.schema() edit."
+                    )
+                if prev_res_ct is not None:
+                    resolved_entries.append(prev_res_ct)
+                elif staged_ct is not None:
+                    explicit_ct_action: ResolvedAuthoringAction = (
+                        "retired"
+                        if staged_ct.lifecycle.state == "retired"
+                        else ("created" if orig_ct is None else "revised")
+                    )
+                    resolved_entries.append(
+                        ResolvedClaimType(
+                            claim_type=staged_ct,
+                            action=explicit_ct_action,
+                            attribution=ct_comp.attribution,
+                            base_coordinate=self._schema_base_coordinate,
+                            predecessor=orig_ct,
+                            policy_deltas=compute_claim_type_policy_deltas(orig_ct, staged_ct),
+                        )
+                    )
+                continue
             ct_attr = dict(ct_comp.attribution)
             if "contracts" not in ct_attr and "evidence_admission_policy" in ct_attr:
                 ct_attr["contracts"] = ct_attr["evidence_admission_policy"]
@@ -1320,14 +1407,21 @@ class Tx:
             sk_action: ResolvedAuthoringAction = (
                 "retired" if member.retire else ("created" if orig_sk is None else "revised")
             )
-            sk_attr: dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]] = {
-                "kind": "explicit",
-                "identity_rule": "explicit",
-                "keys": "explicit" if member.keys else "defaulted",
-                "minted": "explicit" if member.minted else "defaulted",
-                "uniqueness": "explicit" if member.uniqueness is not None else "defaulted",
-                "description": "explicit" if member.description is not None else "defaulted",
-            }
+            if orig_sk is not None:
+                from cruxible_client.contracts.claim_type_inputs import (
+                    infer_subject_kind_baseline_attribution,
+                )
+
+                sk_attr = infer_subject_kind_baseline_attribution(orig_sk, sk_art)
+            else:
+                sk_attr = {
+                    "kind": "explicit",
+                    "identity_rule": "explicit",
+                    "keys": "explicit" if member.keys else "defaulted",
+                    "minted": "explicit" if member.minted else "defaulted",
+                    "uniqueness": "explicit" if member.uniqueness is not None else "defaulted",
+                    "description": "explicit" if member.description is not None else "defaulted",
+                }
             entry: ResolvedAuthoringDefinition = ResolvedSubjectKind(
                 artifact=sk_art,
                 action=sk_action,
@@ -2957,7 +3051,7 @@ class Tx:
                     )
 
         if self._schema_base_coordinate is not None:
-            if self._default_at or request_at is None or request_at == "head":
+            if request_at is None or request_at == "head":
                 request_at = self._schema_base_coordinate
             else:
                 req_oid = (

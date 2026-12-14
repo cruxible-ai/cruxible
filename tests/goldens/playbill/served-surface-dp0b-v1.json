@@ -3,7 +3,7 @@
   "succession": {
     "ratified_by": "maintainer",
     "register_entry": "2026-12-13:core-080-w4a1-authoring-origins",
-    "surface_digest": "sha256:7e36b32c63724b2893641668d017d441d7531860f29f04ba7d51bac2f71fe086"
+    "surface_digest": "sha256:3785dc3f443abd18b59e89ce3084c0872bd58b1c4b6662b01790ddef6305a41a"
   },
   "surface": {
     "cli_leaves": [
@@ -1113,7 +1113,7 @@
         "method": "POST",
         "path": "/api/v1/{instance_id}/claim-types/migrations",
         "request_model": "cruxible_core.playbill.claim_type_migrations.ClaimTypeMigrationRequest",
-        "request_schema_digest": "sha256:b85ee5be461d46f3c812b68a7b3d58ffb1b875ca5b7ba60eae1c80aacc366474",
+        "request_schema_digest": "sha256:65a9209990906f28c8030f55031524bee26b604168c08dd9cf6bb507b4c10679",
         "response_model": "types.UnionType[cruxible_client.contracts.ClaimTypeMigrationPreflight,cruxible_client.contracts.ClaimTypeMigrationResult]",
         "response_schema_digest": "sha256:3611a1a5c94a7ffca9242486adb4e49933c06b3a6530da3329945267f63031ec"
       },
@@ -2170,7 +2170,7 @@
           "migrate_claim_type"
         ],
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_migrate_claim_type",
-        "input_schema_digest": "sha256:22df015d3bee7cbf4ff1430eecbfdd0d596b759968fef76b004276235ce3acdf",
+        "input_schema_digest": "sha256:9a09d44a5ef7eaebaf4f0b35082312191baf3b7f010c18fd20aca4f9fd57eb2a",
         "name": "cruxible_claim_type_migrate",
         "output_schema_digest": "sha256:158fad2f47c0adc52a3a830022e18cc7cd1966ed8a8358c89a2c30744fd2ebd1",
         "permission": "GOVERNED_WRITE"

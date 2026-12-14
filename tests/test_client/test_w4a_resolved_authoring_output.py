@@ -902,17 +902,28 @@ def test_h4_schema_reads_pin_single_coordinate_across_two_generations(tmp_path: 
     class SimpleItem(Subject):
         title: str
 
-    # 1. Unpinned tx: first batch reads head (at=None -> coord_a), second batch pins at=coord_a,
+    # 1. Default tx pins both batch reads to the client's established coordinate (coord_a),
     #    and WriteRequest submits at=coord_a!
     mock_ok = _TwoGenClient()
     cx_ok = Cruxible._from_client(mock_ok, instance_id="inst_h4", workspace=tmp_path)  # type: ignore[arg-type]  # noqa: SLF001
     with cx_ok.tx(because="Check pinned schema reads", dry_run=True) as tx_ok:
         tx_ok.schema(SimpleItem)
     assert len(mock_ok.calls) == 2
-    assert mock_ok.calls[0].at is None
+    assert mock_ok.calls[0].at == coord_a
     assert mock_ok.calls[1].at == coord_a
     assert len(mock_ok.write_reqs) == 1
     assert mock_ok.write_reqs[0].at == coord_a
+
+    # 1b. Explicit at="head" reads head on batch 1 (at=None), then pins batch 2 & commit!
+    mock_head = _TwoGenClient()
+    cx_head = Cruxible._from_client(mock_head, instance_id="inst_h4", workspace=tmp_path)  # type: ignore[arg-type]  # noqa: SLF001
+    with cx_head.tx(because="Check unpinned head schema reads", dry_run=True, at="head") as tx_head:
+        tx_head.schema(SimpleItem)
+    assert len(mock_head.calls) == 2
+    assert mock_head.calls[0].at is None
+    assert mock_head.calls[1].at == coord_a
+    assert len(mock_head.write_reqs) == 1
+    assert mock_head.write_reqs[0].at == coord_a
 
     # 2. Explicit tx(..., at=coord_a): passes at=coord_a on the VERY FIRST batch read!
     mock_exp = _TwoGenClient()
@@ -1048,3 +1059,358 @@ def test_m3_resolved_authoring_map_preserves_colliding_short_names() -> None:
     }
     with pytest.raises(KeyError, match="ambiguous short name"):
         _ = rmap["waiver.status"]
+
+
+def test_r2_b1a_b1b_raw_baseline_strict_origin_validation_and_replay_conflict(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """R2 B1a/B1b: raw baseline origins, strict forged-origin refusal, and replay immutability."""
+    import pytest
+
+    from cruxible_client.contracts.errors import WriteRefusalError
+
+    client, instance_id, _reviewer_key_path = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws-r2-b1")
+    with cx.tx(because="Install waiver ticket contract") as contract_tx:
+        contract_tx.add_definitions(_WAIVER_TICKET_CONTRACT)
+    assert contract_tx.receipt is not None and contract_tx.receipt.status == "accepted"
+
+    # 1. Raw WriteRequest creating a ClaimType with conflict_result='refuse' (omitting
+    # authoring_origins) derives and persists complete baseline attribution!
+    raw_ct = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": "rawitem.state",
+                "cardinality": "one",
+                "allowed_subject_kinds": ["rawitem"],
+                "value": {"kind": "enum", "members": ["open", "closed"]},
+                "resolution_policy": {"conflict_result": "refuse"},
+            }
+        ),
+        tree={},
+    )
+    raw_id_ct = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": "rawitem.id",
+                "cardinality": "one",
+                "allowed_subject_kinds": ["rawitem"],
+                "value": {"kind": "string", "min_len": 1},
+                "evidence_requirement": "none",
+            }
+        ),
+        tree={},
+    )
+    raw_sk = SubjectKindInput(
+        kind="subject_kind",
+        name="rawitem",
+        keys=("rawitem.id",),
+        uniqueness="unique",
+    )
+    raw_defs = (
+        ClaimTypeInput(kind="claim_type", claim_type=raw_id_ct),
+        raw_sk,
+        ClaimTypeInput(kind="claim_type", claim_type=raw_ct),
+    )
+    raw_path = claim_type_path("rawitem.state")
+
+    raw_outcome = cx._write(
+        WriteRequest(
+            because="Raw create rawitem.state with refuse",
+            definitions=raw_defs,
+            accept="never",
+            surface="sdk",
+            full_coordinate=True,
+        )
+    )
+    assert raw_outcome.proposal is not None
+    raw_pid = raw_outcome.proposal.proposal_id
+    raw_review = cx.proposal(raw_pid).review()
+    assert raw_path in raw_review.details.authoring_origins
+    assert raw_review.details.authoring_origins[raw_path]["conflict_result"] == "explicit"
+    assert raw_review.details.authoring_origins[raw_path]["precedence"] == "defaulted"
+    assert raw_review.resolved["rawitem.state"].attribution["conflict_result"] == "explicit"
+    assert raw_review.resolved["rawitem.state"].attribution["precedence"] == "defaulted"
+
+    # 2. Forged authoring_origins are strictly rejected before admission!
+    forged_cases = [
+        # Bogus 'defaulted' on non-default conflict_result='refuse'
+        {raw_path: {"conflict_result": "defaulted"}},
+        # Bogus 'inherited' on creation + unknown field name
+        {raw_path: {"conflict_result": "inherited", "not_a_field": "explicit"}},
+        # Unknown field alone
+        {raw_path: {"not_a_field": "explicit"}},
+        # Bogus 'inferred' on non-inferable policy field
+        {raw_path: {"conflict_result": "inferred"}},
+        # Unknown member path not in definitions
+        {"claim-types/ghost/missing.json": {"conflict_result": "explicit"}},
+    ]
+    for forged in forged_cases:
+        with pytest.raises(WriteRefusalError) as exc_info:
+            cx._write(
+                WriteRequest(
+                    because="Attempt forged authoring_origins",
+                    definitions=raw_defs,
+                    authoring_origins=forged,
+                    accept="never",
+                    surface="sdk",
+                    full_coordinate=True,
+                )
+            )
+        assert exc_info.value.error_code == "cruxible.authoring.invalid_authoring_origins"
+
+    # Authoring origins on a write with zero definitions (e.g. doc-only write) is refused cleanly.
+    from cruxible_client.contracts.write import AppendSection
+
+    with pytest.raises(WriteRefusalError) as exc_nodefs:
+        cx._write(
+            WriteRequest(
+                because="Origins with no definitions",
+                definitions=(),
+                docs=(AppendSection(file="notes.md", heading="Notes", text="Note body"),),
+                authoring_origins={raw_path: {"conflict_result": "explicit"}},
+                accept="never",
+                surface="sdk",
+                full_coordinate=True,
+            )
+        )
+    assert exc_nodefs.value.error_code == "cruxible.authoring.invalid_authoring_origins"
+
+    # Original raw proposal's stored origins were NEVER mutated by any forged/replay call.
+    raw_review_after = cx.proposal(raw_pid).review()
+    assert raw_review_after.resolved["rawitem.state"].attribution["conflict_result"] == "explicit"
+
+    # 3. Replaying the existing raw proposal with different VALID origins refuses cleanly!
+    with pytest.raises(WriteRefusalError) as exc_conflict:
+        cx._write(
+            WriteRequest(
+                because="Raw create rawitem.state with refuse",
+                definitions=raw_defs,
+                authoring_origins={raw_path: {"precedence": "explicit"}},
+                accept="never",
+                surface="sdk",
+                full_coordinate=True,
+            )
+        )
+    assert exc_conflict.value.error_code == "cruxible.proposal.authoring_origins_conflict"
+    assert cx.proposal(raw_pid).review().resolved["rawitem.state"].attribution["precedence"] == (
+        "defaulted"
+    )
+
+    # 4. Sparse valid authoring_origins on a fresh proposal merges onto complete baseline!
+    sparse_outcome = cx._write(
+        WriteRequest(
+            because="Sparse valid origins create",
+            definitions=raw_defs,
+            authoring_origins={raw_path: {"precedence": "explicit"}},
+            accept="never",
+            surface="sdk",
+            full_coordinate=True,
+        )
+    )
+    assert sparse_outcome.proposal is not None
+    sparse_review = cx.proposal(sparse_outcome.proposal.proposal_id).review()
+    assert sparse_review.resolved["rawitem.state"].attribution["precedence"] == "explicit"
+    # Baseline fields not in the sparse map were NOT erased!
+    assert sparse_review.resolved["rawitem.state"].attribution["conflict_result"] == "explicit"
+    assert sparse_review.resolved["rawitem.state"].attribution["admission_policy"] == "defaulted"
+
+    # 5. B1b: Same-rationale different-attribution SDK edit (CLEAR vs CLEAR + explicit refuse)
+    # returns a clean coded conflict refusal instead of crashing, while identical retry succeeds!
+    with cx.tx(because="Seed waiver schema for B1b") as seed_tx:
+        seed_tx.schema(Waiver)
+    assert seed_tx.receipt is not None and seed_tx.receipt.status == "accepted"
+
+    class WaiverClearOnly(Subject):
+        kind = "waiver"
+        status: Annotated[
+            Literal["requested", "approved", "revoked"],
+            Field(policy=ClaimPolicy(evidence_stale_after=CLEAR)),
+        ]
+
+    class WaiverClearExplicitRefuse(Subject):
+        kind = "waiver"
+        status: Annotated[
+            Literal["requested", "approved", "revoked"],
+            Field(policy=ClaimPolicy(evidence_stale_after=CLEAR, conflict_result="refuse")),
+        ]
+
+    with cx.tx(because="Clear freshness", accept="never") as tx_first:
+        tx_first.schema(WaiverClearOnly)
+    assert tx_first.receipt is not None and tx_first.receipt.proposal_id is not None
+    pid_first = tx_first.receipt.proposal_id
+    assert (
+        cx.proposal(pid_first).review().resolved["waiver.status"].attribution["conflict_result"]
+        == "inherited"
+    )
+
+    # Idempotent identical retry succeeds cleanly!
+    with cx.tx(because="Clear freshness", accept="never") as tx_retry:
+        tx_retry.schema(WaiverClearOnly)
+    assert tx_retry.receipt is not None and tx_retry.receipt.proposal_id == pid_first
+    assert (
+        cx.proposal(pid_first).review().resolved["waiver.status"].attribution["conflict_result"]
+        == "inherited"
+    )
+
+    # Same rationale + conflicting attribution returns coded conflict refusal (no crash/mutation).
+    with pytest.raises(TxRefusalError) as tx_conflict:
+        with cx.tx(because="Clear freshness", accept="never") as tx_diff:
+            tx_diff.schema(WaiverClearExplicitRefuse)
+    assert tx_conflict.value.error_code == "cruxible.proposal.authoring_origins_conflict"
+    assert (
+        cx.proposal(pid_first).review().resolved["waiver.status"].attribution["conflict_result"]
+        == "inherited"
+    )
+
+    # 6. Legacy already-admitted proposal without stored origins cannot be mutated on replay.
+    inst = get_playbill_manager().get(instance_id)
+    orig_file = inst.proposal_evidence().authoring_origins / (
+        f"{raw_pid.removeprefix('sha256:')}.json"
+    )
+    assert orig_file.is_file()
+    orig_file.unlink()
+    assert not orig_file.exists()
+
+    with pytest.raises(WriteRefusalError) as legacy_conflict:
+        cx._write(
+            WriteRequest(
+                because="Raw create rawitem.state with refuse",
+                definitions=raw_defs,
+                authoring_origins={raw_path: {"precedence": "explicit"}},
+                accept="never",
+                surface="sdk",
+                full_coordinate=True,
+            )
+        )
+    assert legacy_conflict.value.error_code == "cruxible.proposal.authoring_origins_conflict"
+    assert not orig_file.exists()
+
+
+def test_r2_h4_tx_schema_preserves_optimistic_write_coordinate_against_lost_update(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """R2 H4: no-op tx.schema() after tx.update() keeps Client A's optimistic guard."""
+    import pytest
+
+    client, instance_id, _reviewer_key_path = playbill_http
+    cx_a = _make_sdk(client, instance_id, tmp_path / "ws-r2-h4-a")
+
+    class Item(Subject):
+        kind = "item"
+        title: str
+
+    with cx_a.tx(because="Seed Item schema and x") as seed_tx:
+        seed_tx.schema(Item)
+        seed_tx.put(Item(id="x", title="initial"))
+    assert seed_tx.receipt is not None and seed_tx.receipt.status == "accepted"
+
+    # Both clients observe Item("x") at gen A.
+    cx_b = _make_sdk(client, instance_id, tmp_path / "ws-r2-h4-b")
+    loaded_a = cx_a.get(Item, "x")
+    loaded_b = cx_b.get(Item, "x")
+    assert loaded_a is not None and loaded_a.title == "initial"
+    assert loaded_b is not None and loaded_b.title == "initial"
+
+    tx_a = cx_a.tx(because="Client A update with trailing schema call")
+    tx_a.update(Item, "x", title="A wants this")
+    # Client B concurrently commits a conflicting update at gen B!
+    with cx_b.tx(because="Client B concurrent update") as tx_b:
+        tx_b.update(Item, "x", title="B wrote this")
+    assert tx_b.receipt is not None and tx_b.receipt.status == "accepted"
+    # No-op tx.schema(Item) must NOT overwrite Client A's established gen A guard!
+    tx_a.schema(Item)
+    with pytest.raises(TxRefusalError) as exc_info:
+        tx_a.commit()
+
+    assert exc_info.value.error_code == "cruxible.write.slot_changed"
+    # Client B's write was preserved!
+    final_item = cx_b.get(Item, "x")
+    assert final_item is not None and final_item.title == "B wrote this"
+
+
+def test_r2_h5_tx_schema_preserves_explicit_add_definitions_retirements_and_subject_kind_revisions(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """R2 H5: tx.schema() keeps explicit add_definitions() retirements and SubjectKind edits."""
+    import pytest
+
+    from cruxible_client import SchemaDefinitionError
+    from cruxible_client.contracts.claim_types import retired_successor
+
+    client, instance_id, _reviewer_key_path = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws-r2-h5")
+
+    class Item(Subject):
+        kind = "item"
+        title: str
+        legacy_note: str
+
+    with cx.tx(because="Seed Item schema") as seed_tx:
+        seed_tx.schema(Item)
+        seed_tx.put(Item(id="i1", title="one", legacy_note="old"))
+    assert seed_tx.receipt is not None and seed_tx.receipt.status == "accepted"
+    orig_legacy_ct = seed_tx.receipt.resolved["item.legacy_note"].claim_type
+
+    # 1. Explicit ClaimTypeSuccessionInput retiring item.legacy_note + retire_dependents,
+    # followed by tx.schema(Item) must preserve the staged retirement and reflect action='retired'!
+    with cx.tx(because="Retire legacy_note alongside schema declaration") as ret_tx:
+        ret_tx.add_definitions(
+            ClaimTypeSuccessionInput(
+                kind="claim_type_succession",
+                successor=retired_successor(orig_legacy_ct),
+                retire_dependents="superseded",
+            )
+        )
+        ret_tx.schema(Item)
+    assert ret_tx.receipt is not None and ret_tx.receipt.status == "accepted"
+    assert ret_tx.receipt.resolved["item.legacy_note"].action == "retired"
+    assert ret_tx.receipt.resolved["item.legacy_note"].claim_type.lifecycle.state == "retired"
+    assert ret_tx.receipt.accepted_coordinate is not None
+    _assert_readback_matches_resolved(
+        cx, ret_tx.receipt.accepted_coordinate, ret_tx.receipt.resolved
+    )
+
+    # 2. Attempting to edit a ClaimType explicitly staged for retirement via tx.schema() refuses!
+    orig_title_ct = seed_tx.receipt.resolved["item.title"].claim_type
+
+    class ItemEditsTitle(Subject):
+        kind = "item"
+        title: Annotated[str, Field(policy=ClaimPolicy(conflict_result="refuse"))]
+
+    with pytest.raises(SchemaDefinitionError, match="staged for retirement"):
+        with cx.tx(because="Conflicting edit of retired ClaimType") as bad_tx:
+            bad_tx.add_definitions(
+                ClaimTypeSuccessionInput(
+                    kind="claim_type_succession",
+                    successor=retired_successor(orig_title_ct),
+                    retire_dependents="superseded",
+                )
+            )
+            bad_tx.schema(ItemEditsTitle)
+
+    # 3. Explicit SubjectKind description revision via add_definitions() followed by tx.schema(Item)
+    # preserves the revised SubjectKind in tx.receipt.resolved (not overwritten to 'unchanged')!
+    class ItemActive(Subject):
+        kind = "item"
+        title: str
+
+    with cx.tx(because="Revise SubjectKind description alongside tx.schema") as sk_tx:
+        sk_tx.add_definitions(
+            SubjectKindInput(
+                kind="subject_kind",
+                name="item",
+                keys=("item.id",),
+                uniqueness="unique",
+                description="Revised item description",
+            )
+        )
+        sk_tx.schema(ItemActive)
+    assert sk_tx.receipt is not None and sk_tx.receipt.status == "accepted"
+    assert sk_tx.receipt.resolved["item"].action == "revised"
+    assert sk_tx.receipt.resolved["item"].description == "Revised item description"
+    assert sk_tx.receipt.accepted_coordinate is not None
+    _assert_readback_matches_resolved(cx, sk_tx.receipt.accepted_coordinate, sk_tx.receipt.resolved)

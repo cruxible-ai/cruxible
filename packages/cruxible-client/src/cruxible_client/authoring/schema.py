@@ -2617,6 +2617,8 @@ def compile_subject_schema(
 
         if kind_name not in emitted_kinds:
             kind_origin = _model_kind_origin(model)
+            if kind_name not in known_kinds and kind_origin == "inherited":
+                kind_origin = "inferred"
             if kind_name in known_kinds:
                 compiled_kinds.append(
                     CompiledSubjectKind(
@@ -2717,7 +2719,7 @@ def compile_subject_schema(
                                 "value": "inferred",
                                 "value_type": "inferred",
                                 "description": "inferred",
-                                "evidence_requirement": "defaulted",
+                                "evidence_requirement": "inferred",
                                 "canonical_form": "defaulted",
                             }
                         )

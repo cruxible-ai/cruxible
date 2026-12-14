@@ -24,12 +24,11 @@ from cruxible_client.contracts.authoring.inputs import lower_authoring_input
 from cruxible_client.contracts.authoring.models import SubjectKindAuthoringPayload
 from cruxible_client.contracts.claim_type_inputs import (
     ValueOrigin,
-    default_evidence_policy,
-    default_resolution_policy,
     format_human_iso_duration,
-    identity_evidence_policy,
+    infer_claim_type_baseline_attribution,
+    infer_subject_kind_baseline_attribution,
 )
-from cruxible_client.contracts.claim_type_structure import HistoricalClaimRole, active_claim_roles
+from cruxible_client.contracts.claim_type_structure import HistoricalClaimRole
 from cruxible_client.contracts.claim_types import (
     ClaimAttestationConsequencePolicy,
     ClaimEvidenceFreshness,
@@ -41,7 +40,6 @@ from cruxible_client.contracts.claim_types import (
     RevisionEvidence,
     claim_type_digest,
 )
-from cruxible_client.contracts.errors import FormatError
 from cruxible_client.contracts.identity_normalizers import NoneNormalizer
 from cruxible_client.contracts.policies import (
     ClaimAdmissionPolicy,
@@ -53,7 +51,7 @@ from cruxible_client.contracts.policies import (
 )
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.public_names import public_name
-from cruxible_client.contracts.shapes import EnumType, FieldType, StringType, SubjectType
+from cruxible_client.contracts.shapes import FieldType
 from cruxible_client.contracts.subject_kinds import (
     SubjectKeyRule,
     SubjectKind,
@@ -919,291 +917,14 @@ def _infer_claim_type_review_attribution(
     action: ResolvedAuthoringAction,
 ) -> dict[str, ValueOrigin]:
     """Derive deterministic per-value attribution for a reviewed ClaimType member."""
-    if before is not None:
-        attr: dict[str, ValueOrigin] = {
-            "predicate": "inherited",
-            "allowed_subject_kinds": (
-                "inherited"
-                if before.allowed_subject_kinds == after.allowed_subject_kinds
-                else "explicit"
-            ),
-            "cardinality": "inherited" if before.cardinality == after.cardinality else "explicit",
-            "value": "inherited" if before.value == after.value else "explicit",
-            "value_type": "inherited" if before.value == after.value else "explicit",
-            "permitted_roles": (
-                "inherited" if before.permitted_roles == after.permitted_roles else "explicit"
-            ),
-            "default_role": (
-                "inherited" if before.default_role == after.default_role else "explicit"
-            ),
-            "referent_sensitivity": (
-                "inherited"
-                if before.referent_sensitivity == after.referent_sensitivity
-                else "explicit"
-            ),
-            "evidence_requirement": (
-                "inherited"
-                if before.evidence_requirement == after.evidence_requirement
-                else "explicit"
-            ),
-            "revision_evidence": (
-                "inherited" if before.revision_evidence == after.revision_evidence else "explicit"
-            ),
-            "evidence_admission_policy": (
-                "inherited"
-                if before.evidence_admission_policy == after.evidence_admission_policy
-                else "explicit"
-            ),
-            "evidence_freshness": (
-                "inherited" if before.evidence_freshness == after.evidence_freshness else "explicit"
-            ),
-            "attestation_consequence_policy": (
-                "inherited"
-                if before.attestation_consequence_policy == after.attestation_consequence_policy
-                else "explicit"
-            ),
-            "unsure_hold_for": (
-                "inherited" if before.unsure_hold_for == after.unsure_hold_for else "explicit"
-            ),
-            "description": "inherited" if before.description == after.description else "explicit",
-            "member_descriptions": (
-                "inherited"
-                if before.member_descriptions == after.member_descriptions
-                else "explicit"
-            ),
-            "canonical_form": (
-                "inherited" if before.canonical_form == after.canonical_form else "explicit"
-            ),
-            "inverse": "inherited" if before.inverse == after.inverse else "explicit",
-            "requires_complete_input": (
-                "inherited"
-                if before.requires_complete_input == after.requires_complete_input
-                else "explicit"
-            ),
-            "incomplete_fallback": (
-                "inherited"
-                if before.incomplete_fallback == after.incomplete_fallback
-                else "explicit"
-            ),
-            "pins": "inherited" if before.pins == after.pins else "explicit",
-        }
-        if isinstance(after.value, EnumType):
-            attr["enum_members"] = attr["value"]
-        if isinstance(after.value, SubjectType):
-            attr["ref_target_kind"] = attr["value"]
-        attr["contracts"] = (
-            "inherited"
-            if _non_self_contracts(before.evidence_admission_policy)
-            == _non_self_contracts(after.evidence_admission_policy)
-            else "explicit"
-        )
-        attr["evidence_freshness.stale_after"] = attr["evidence_freshness"]
-        attr["evidence_stale_after"] = attr["evidence_freshness"]
-
-        prec_roles_o: ValueOrigin = (
-            "inherited" if before.precedence.roles == after.precedence.roles else "explicit"
-        )
-        prec_rev_o: ValueOrigin = (
-            "inherited"
-            if before.precedence.revisable_by_procedures == after.precedence.revisable_by_procedures
-            else "explicit"
-        )
-        attr["precedence.roles"] = prec_roles_o
-        attr["precedence.revisable_by_procedures"] = prec_rev_o
-        attr["precedence"] = "explicit" if "explicit" in (prec_roles_o, prec_rev_o) else "inherited"
-
-        res_any_explicit = False
-        for sub in (
-            "cardinality",
-            "eligible_verdicts",
-            "required_basis_kinds",
-            "require_current",
-            "selector",
-            "conflict_result",
-        ):
-            sub_origin: ValueOrigin = (
-                "inherited"
-                if getattr(before.resolution_policy, sub) == getattr(after.resolution_policy, sub)
-                else "explicit"
-            )
-            if sub_origin == "explicit":
-                res_any_explicit = True
-            attr[f"resolution_policy.{sub}"] = sub_origin
-            if sub != "cardinality":
-                attr[sub] = sub_origin
-        attr["resolution_policy"] = "explicit" if res_any_explicit else "inherited"
-
-        corrob_o: ValueOrigin = (
-            "inherited"
-            if before.admission_policy.corroboration_requirements
-            == after.admission_policy.corroboration_requirements
-            else "explicit"
-        )
-        freeze_o: ValueOrigin = (
-            "inherited"
-            if before.admission_policy.freeze_requirements
-            == after.admission_policy.freeze_requirements
-            else "explicit"
-        )
-        attr["admission_policy.corroboration_requirements"] = corrob_o
-        attr["corroboration_requirements"] = corrob_o
-        attr["admission_policy.freeze_requirements"] = freeze_o
-        attr["freeze_requirements"] = freeze_o
-        attr["admission_policy"] = "explicit" if "explicit" in (corrob_o, freeze_o) else "inherited"
-        if action == "retired":
-            attr["lifecycle"] = "explicit"
-        return attr
-
-    # Created ClaimType: compare against canonical new-ClaimType defaults.
-    inferred_kind = after.predicate.rpartition(".")[0]
-    default_roles = (after.default_role or "normative",)
-    default_ev_req = "captured" if set(after.permitted_roles) == {"observation"} else "self"
-    default_cf = ("nfc", "trim") if isinstance(after.value, (StringType, EnumType)) else ()
-    default_res = ClaimResolutionPolicy.model_validate(default_resolution_policy(after.cardinality))
-    default_prec = ClaimPrecedence()
-    default_adm = ClaimAdmissionPolicy()
-
-    # Check if evidence_admission_policy matches default_evidence_policy with zero shaped contracts.
-    ev_policy_defaulted = False
-    try:
-        base_ev = ClaimEvidenceAdmissionPolicy.model_validate(
-            identity_evidence_policy(
-                default_evidence_policy(
-                    active_claim_roles(after.permitted_roles), after.evidence_requirement, ()
-                ),
-                identities={},
-            )
-        )
-        ev_policy_defaulted = base_ev == after.evidence_admission_policy
-    except (FormatError, ValueError):
-        ev_policy_defaulted = False
-
-    attr = {
-        "predicate": "explicit",
-        "allowed_subject_kinds": (
-            "inferred" if after.allowed_subject_kinds == (inferred_kind,) else "explicit"
-        ),
-        "cardinality": "explicit",
-        "value": "explicit",
-        "value_type": "explicit",
-        "permitted_roles": "defaulted" if after.permitted_roles == default_roles else "explicit",
-        "default_role": "defaulted" if after.default_role is None else "explicit",
-        "referent_sensitivity": (
-            "defaulted" if after.referent_sensitivity == "identity" else "explicit"
-        ),
-        "evidence_requirement": (
-            "defaulted" if after.evidence_requirement == default_ev_req else "explicit"
-        ),
-        "revision_evidence": ("defaulted" if after.revision_evidence == "replace" else "explicit"),
-        "evidence_admission_policy": "defaulted" if ev_policy_defaulted else "explicit",
-        "evidence_freshness": "defaulted" if after.evidence_freshness is None else "explicit",
-        "attestation_consequence_policy": (
-            "defaulted" if after.attestation_consequence_policy is None else "explicit"
-        ),
-        "unsure_hold_for": "defaulted" if after.unsure_hold_for is None else "explicit",
-        "description": "defaulted" if after.description is None else "explicit",
-        "member_descriptions": "defaulted" if not after.member_descriptions else "explicit",
-        "canonical_form": "defaulted" if after.canonical_form == default_cf else "explicit",
-        "inverse": "defaulted" if after.inverse is None else "explicit",
-        "requires_complete_input": (
-            "defaulted" if not after.requires_complete_input else "explicit"
-        ),
-        "incomplete_fallback": "defaulted" if after.incomplete_fallback is None else "explicit",
-        "pins": "defaulted" if not after.pins else "explicit",
-    }
-    if isinstance(after.value, EnumType):
-        attr["enum_members"] = "explicit"
-    if isinstance(after.value, SubjectType):
-        attr["ref_target_kind"] = "explicit"
-    attr["contracts"] = (
-        "explicit" if _non_self_contracts(after.evidence_admission_policy) else "defaulted"
-    )
-    attr["evidence_freshness.stale_after"] = attr["evidence_freshness"]
-    attr["evidence_stale_after"] = attr["evidence_freshness"]
-
-    prec_roles_d: ValueOrigin = (
-        "defaulted" if after.precedence.roles == default_prec.roles else "explicit"
-    )
-    prec_rev_d: ValueOrigin = (
-        "defaulted"
-        if after.precedence.revisable_by_procedures == default_prec.revisable_by_procedures
-        else "explicit"
-    )
-    attr["precedence.roles"] = prec_roles_d
-    attr["precedence.revisable_by_procedures"] = prec_rev_d
-    attr["precedence"] = "explicit" if "explicit" in (prec_roles_d, prec_rev_d) else "defaulted"
-
-    res_any_explicit = False
-    for sub in (
-        "cardinality",
-        "eligible_verdicts",
-        "required_basis_kinds",
-        "require_current",
-        "selector",
-        "conflict_result",
-    ):
-        sub_origin = (
-            "defaulted"
-            if getattr(after.resolution_policy, sub) == getattr(default_res, sub)
-            else "explicit"
-        )
-        if sub_origin == "explicit":
-            res_any_explicit = True
-        attr[f"resolution_policy.{sub}"] = sub_origin
-        if sub != "cardinality":
-            attr[sub] = sub_origin
-    attr["resolution_policy"] = "explicit" if res_any_explicit else "defaulted"
-
-    corrob_d: ValueOrigin = (
-        "defaulted"
-        if after.admission_policy.corroboration_requirements
-        == default_adm.corroboration_requirements
-        else "explicit"
-    )
-    freeze_d: ValueOrigin = (
-        "defaulted"
-        if after.admission_policy.freeze_requirements == default_adm.freeze_requirements
-        else "explicit"
-    )
-    attr["admission_policy.corroboration_requirements"] = corrob_d
-    attr["corroboration_requirements"] = corrob_d
-    attr["admission_policy.freeze_requirements"] = freeze_d
-    attr["freeze_requirements"] = freeze_d
-    attr["admission_policy"] = "explicit" if "explicit" in (corrob_d, freeze_d) else "defaulted"
-    return attr
+    return infer_claim_type_baseline_attribution(before, after, action=action)
 
 
 def _infer_subject_kind_review_attribution(
     before: SubjectKind | None,
     after: SubjectKind,
 ) -> dict[str, ValueOrigin]:
-    if before is not None:
-        return {
-            "kind": "inherited",
-            "identity_rule": (
-                "inherited" if before.identity_rule == after.identity_rule else "explicit"
-            ),
-            "keys": "inherited" if before.keys == after.keys else "explicit",
-            "minted": "inherited" if before.minted == after.minted else "explicit",
-            "uniqueness": (
-                "inherited"
-                if getattr(before.identity_rule, "uniqueness", None)
-                == getattr(after.identity_rule, "uniqueness", None)
-                else "explicit"
-            ),
-            "description": "inherited" if before.description == after.description else "explicit",
-        }
-    implicit_id = after.keys == (f"{after.subject_kind}.id",)
-    rule_origin: ValueOrigin = "inferred" if implicit_id else "explicit"
-    uniq = getattr(after.identity_rule, "uniqueness", None)
-    return {
-        "kind": "explicit",
-        "identity_rule": rule_origin,
-        "keys": "defaulted" if after.minted else rule_origin,
-        "minted": "explicit" if after.minted else "defaulted",
-        "uniqueness": "explicit" if uniq == "hint" else "defaulted",
-        "description": "explicit" if after.description is not None else "defaulted",
-    }
+    return infer_subject_kind_baseline_attribution(before, after)
 
 
 def resolved_from_proposal_review(
@@ -1239,14 +960,13 @@ def resolved_from_proposal_review(
                 action = "revised"
             deltas = compute_claim_type_policy_deltas(before_ct, effective_ct)
             all_deltas.extend(deltas)
+            attribution = _infer_claim_type_review_attribution(
+                before_ct, effective_ct, action=action
+            )
             if isinstance(persisted, Mapping) and persisted:
-                attribution = dict(persisted)
-                if "contracts" not in attribution and "evidence_admission_policy" in attribution:
-                    attribution["contracts"] = attribution["evidence_admission_policy"]
-            else:
-                attribution = _infer_claim_type_review_attribution(
-                    before_ct, effective_ct, action=action
-                )
+                attribution.update(persisted)
+                if "contracts" not in persisted and "evidence_admission_policy" in persisted:
+                    attribution["contracts"] = persisted["evidence_admission_policy"]
             entries.append(
                 ResolvedClaimType(
                     claim_type=effective_ct,
@@ -1274,10 +994,9 @@ def resolved_from_proposal_review(
                 sk_action = "created"
             else:
                 sk_action = "revised"
+            attribution = _infer_subject_kind_review_attribution(before_sk, effective_sk)
             if isinstance(persisted, Mapping) and persisted:
-                attribution = dict(persisted)
-            else:
-                attribution = _infer_subject_kind_review_attribution(before_sk, effective_sk)
+                attribution.update(persisted)
             entries.append(
                 ResolvedSubjectKind(
                     artifact=effective_sk,

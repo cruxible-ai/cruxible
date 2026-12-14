@@ -514,6 +514,7 @@ def render_schema_stub(
     coordinate: AcceptedCoordinate | None = None,
     split_typed_dicts: bool = True,
     module_name: str = "schema",
+    package_relative: bool = False,
 ) -> RenderedSchemaStub:
     """Render accepted ClaimTypes and SubjectKinds as a compact ``schema.py`` module.
 
@@ -757,6 +758,7 @@ def render_schema_stub(
     import_lines.append(f"from cruxible_client import {', '.join(cx_names)}")
 
     companion_module = f"{module_name}_types"
+    import_prefix = "." if package_relative else ""
     types_text: str | None = None
     if split_typed_dicts and types_blocks:
         t_imports: list[str] = ["from __future__ import annotations", ""]
@@ -779,7 +781,7 @@ def render_schema_stub(
             type_checking_lines.append("    from cruxible_client import Ref")
         if schema_symbols:
             type_checking_lines.append(
-                f"    from .{module_name} import {', '.join(schema_symbols)}"
+                f"    from {import_prefix}{module_name} import {', '.join(schema_symbols)}"
             )
         if type_checking_lines:
             t_imports.extend(["", "if TYPE_CHECKING:", *type_checking_lines])
@@ -802,10 +804,7 @@ def render_schema_stub(
     if types_text is not None:
         body += (
             "\n\n\ntry:\n"
-            "    if __package__:\n"
-            f"        from .{companion_module} import *  # noqa: F403\n"
-            "    else:\n"
-            f"        from {companion_module} import *  # noqa: F403\n"
+            f"    from {import_prefix}{companion_module} import *  # noqa: F403\n"
             "except ImportError:\n"
             "    pass"
         )
@@ -930,16 +929,18 @@ def _rewrite_stub_module_names(
     module_stem: str,
     companion_stem: str,
     target_name: str,
+    package_relative: bool = False,
 ) -> tuple[str, str]:
-    """Adapt default ``schema``/``schema_types`` stub imports to a custom output filename."""
+    """Adapt default ``schema``/``schema_types`` stub imports to a target filename and layout."""
+    prefix = "." if package_relative else ""
     new_main = (
         rendered.replace(
-            "from .schema_types import *  # noqa: F403",
-            f"from .{companion_stem} import *  # noqa: F403",
+            "    from .schema_types import *  # noqa: F403",
+            f"    from {prefix}{companion_stem} import *  # noqa: F403",
         )
         .replace(
-            "from schema_types import *  # noqa: F403",
-            f"from {companion_stem} import *  # noqa: F403",
+            "    from schema_types import *  # noqa: F403",
+            f"    from {prefix}{companion_stem} import *  # noqa: F403",
         )
         .replace(
             "(*Patch/*Row in schema_types.py).",
@@ -947,8 +948,8 @@ def _rewrite_stub_module_names(
         )
     )
     new_types = (
-        types_text.replace("    from .schema import ", f"    from .{module_stem} import ")
-        .replace("    from schema import ", f"    from .{module_stem} import ")
+        types_text.replace("    from .schema import ", f"    from {prefix}{module_stem} import ")
+        .replace("    from schema import ", f"    from {prefix}{module_stem} import ")
         .replace(f"for {SCHEMA_PATH}.", f"for {target_name}.")
     )
     marker = "from __future__ import annotations"
@@ -973,8 +974,9 @@ def write_schema_stub_to(target: Path, rendered: str) -> tuple[Path, Path | None
 
     Matches :func:`write_schema_stub` so ``cruxible stub --out <path>`` writes
     both the ``Subject`` classes and companion ``*Patch`` / ``*Row`` TypedDicts
-    with matching module imports (never self-importing when ``--out`` uses a
-    custom filename such as ``models.py`` or ``schema_types.py``).
+    with matching static-check-clean imports (package-relative when ``target``
+    lives inside a package containing ``__init__.py``, and sibling absolute
+    imports for standalone directories, never self-importing on ``schema_types.py``).
     """
     resolved = Path(target).expanduser()
     if resolved.parent != Path("."):
@@ -991,15 +993,17 @@ def write_schema_stub_to(target: Path, rendered: str) -> tuple[Path, Path | None
         )
     companion_stem = f"{module_stem}_types"
     companion = resolved.parent / f"{companion_stem}.py"
+    is_package = (resolved.parent / "__init__.py").is_file()
     main_text = str(rendered)
     comp_text = types_text
-    if module_stem != "schema":
+    if module_stem != "schema" or is_package:
         main_text, comp_text = _rewrite_stub_module_names(
             main_text,
             comp_text,
             module_stem=module_stem,
             companion_stem=companion_stem,
             target_name=resolved.name,
+            package_relative=is_package,
         )
     _write_atomic(resolved, main_text)
     _write_atomic(companion, comp_text)

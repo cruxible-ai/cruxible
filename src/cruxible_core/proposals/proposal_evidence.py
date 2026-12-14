@@ -47,6 +47,7 @@ from cruxible_client.contracts.errors import (
 from cruxible_client.contracts.file_catalog import FileCompilationManifest
 from cruxible_client.contracts.proposal_models import ProposalItemReason, ProposalItemReasonLink
 from cruxible_core.authoring.id_prefixes import resolve_id_prefix
+from cruxible_core.errors import CoreError
 from cruxible_core.proposals.candidate_review_summary import (
     CandidateReviewSummary,
     candidate_review_summary_of,
@@ -75,6 +76,12 @@ AUTHORING_ORIGINS_BUNDLE_TAG: Literal["cruxible-proposal-authoring-origins-v1"] 
     "cruxible-proposal-authoring-origins-v1"
 )
 AuthoringOriginValue = Literal["explicit", "defaulted", "inferred", "inherited"]
+
+
+class AuthoringOriginsConflictError(CoreError):
+    """Raised when an already-admitted proposal holds different authoring origins."""
+
+    error_code = "cruxible.proposal.authoring_origins_conflict"
 
 
 class _AuthoringOriginsRecord(BaseModel):
@@ -652,13 +659,24 @@ class ProposalEvidenceStore:
             return None
         return link.operation
 
+    def has_authoring_origins(self, proposal_id: str) -> bool:
+        """Return whether an immutable authoring-origins file exists for ``proposal_id``."""
+        ProposalDigest.from_tagged(proposal_id)
+        path = self.authoring_origins / f"{proposal_id.removeprefix('sha256:')}.json"
+        return path.exists()
+
     def write_authoring_origins(
         self,
         proposal_id: str,
         candidate_digest_value: str,
         origins: Mapping[str, Mapping[str, AuthoringOriginValue]],
     ) -> Path | None:
-        """Persist candidate-bound per-member authoring origins for one admitted proposal."""
+        """Persist candidate-bound per-member authoring origins for one admitted proposal.
+
+        Idempotent retries with identical canonical bytes succeed without rewriting;
+        conflicting bytes raise :class:`AuthoringOriginsConflictError` without
+        mutating the immutable file on disk.
+        """
 
         refuse_write_while_previewing("proposal_evidence.write_authoring_origins")
         if not origins:
@@ -678,10 +696,20 @@ class ProposalEvidenceStore:
             origins=normalized,
         )
         path = self.authoring_origins / f"{proposal_id.removeprefix('sha256:')}.json"
-        _atomic_exclusive_canonical_write(
-            path,
-            canonical_bytes(record.model_dump(mode="json")) + b"\n",
-        )
+        payload = canonical_bytes(record.model_dump(mode="json")) + b"\n"
+        try:
+            _atomic_exclusive_canonical_write(path, payload)
+        except ProposalIntegrityError as exc:
+            if path.exists() and path.is_file():
+                try:
+                    existing_bytes = path.read_bytes()
+                except OSError:
+                    raise exc
+                if existing_bytes != payload:
+                    raise AuthoringOriginsConflictError(
+                        f"proposal {proposal_id} already holds different authoring origins"
+                    ) from exc
+            raise
         return path
 
     def read_authoring_origins(

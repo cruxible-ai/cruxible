@@ -71,16 +71,21 @@ from cruxible_client.contracts.policies import (
     CAPTURE_CONTRACT_REF_ROLE,
     PER_FILE_EVIDENCE_RULE_REPAIR,
     CaptureContractAdmission,
+    ClaimAdmissionPolicy,
     ClaimEvidenceAdmissionPolicy,
+    ClaimResolutionPolicy,
     added_per_file_contracts,
 )
 from cruxible_client.contracts.public_names import public_name, stored_contract_name
 from cruxible_client.contracts.shapes import (
+    EnumType,
     FieldType,
     StringType,
+    SubjectType,
     coerce_field_type,
     value_members,
 )
+from cruxible_client.contracts.subject_kinds import SubjectKind
 from cruxible_client.contracts.temporal import parse_iso_duration_microseconds
 
 
@@ -390,10 +395,35 @@ class ClaimInverseInput(_StrictClaimTypeInputModel):
     """
 
     tag: Literal["cruxible-claim-inverse-v1"] = "cruxible-claim-inverse-v1"
-    key: ClaimInverseKey | None = None
-    evidence_rules: tuple[str, ...] | None = None
+    key: ClaimInverseKey = Field(default=cast(Any, None))
+    evidence_rules: tuple[str, ...] = Field(default=(), min_length=1)
     stale_after: ClaimDurationInput | None = None
     description: str | None = None
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, schema: CoreSchema, handler: GetJsonSchemaHandler
+    ) -> JsonSchemaValue:
+        # Keep the merge-patch serializer from erasing the model schema and strip
+        # sentinel defaults on optional-on-edit fields (`key`, `evidence_rules`) so
+        # the published schema rejects `null` and `[]` while keeping both optional.
+        def declared(node: CoreSchema) -> CoreSchema:
+            result = dict(node)
+            if result.get("type") == "model":
+                result.pop("serialization", None)
+            elif isinstance(result.get("schema"), dict):
+                result["schema"] = declared(result["schema"])
+            return cast(CoreSchema, result)
+
+        json_schema = handler(declared(schema))
+        resolved = handler.resolve_ref_schema(json_schema)
+        props = resolved.get("properties")
+        if isinstance(props, dict):
+            for field_name in ("key", "evidence_rules"):
+                prop = props.get(field_name)
+                if isinstance(prop, dict):
+                    prop.pop("default", None)
+        return json_schema
 
     @model_validator(mode="before")
     @classmethod
@@ -404,29 +434,52 @@ class ClaimInverseInput(_StrictClaimTypeInputModel):
             return {k: dumped[k] for k in fields_set if k in dumped}
         return value
 
+    @field_validator("key", mode="before")
+    @classmethod
+    def _key_not_null(cls, value: Any) -> object:
+        if value is None:
+            raise ValueError("inverse.key cannot be null: name a value or leave it out")
+        return value
+
+    @field_validator("evidence_rules", mode="before")
+    @classmethod
+    def _evidence_rules_not_null(cls, value: Any) -> object:
+        if value is None:
+            raise ValueError("inverse.evidence_rules cannot be null: name a value or leave it out")
+        if isinstance(value, (list, tuple)) and not value:
+            raise ValueError("inverse.evidence_rules must name at least one evidence rule")
+        return value
+
     @model_validator(mode="after")
     def _validate_stated(self) -> ClaimInverseInput:
-        if "key" in self.model_fields_set and self.key is None:
+        if "key" in self.model_fields_set and cast(object, self.key) is None:
             raise ValueError("inverse.key cannot be null: name a value or leave it out")
-        if "evidence_rules" in self.model_fields_set:
-            if self.evidence_rules is None:
-                raise ValueError(
-                    "inverse.evidence_rules cannot be null: name a value or leave it out"
-                )
-            if not self.evidence_rules:
-                raise ValueError("inverse.evidence_rules must name at least one evidence rule")
+        if "evidence_rules" in self.model_fields_set and not self.evidence_rules:
+            raise ValueError("inverse.evidence_rules must name at least one evidence rule")
         return self
 
     @model_serializer(mode="wrap")
     def _merge_patch_wire(self, handler: Any) -> dict[str, object]:
-        payload = cast(dict[str, object], handler(self))
-        for field_name in tuple(payload):
-            if field_name not in self.model_fields_set:
-                payload.pop(field_name, None)
-        return payload
+        if "key" in self.model_fields_set:
+            payload = cast(dict[str, object], handler(self))
+            return {k: v for k, v in payload.items() if k in self.model_fields_set}
+        out: dict[str, object] = {}
+        for field_name in self.model_fields_set:
+            val = getattr(self, field_name)
+            if isinstance(val, BaseModel):
+                out[field_name] = val.model_dump(mode="json")
+            elif isinstance(val, tuple):
+                out[field_name] = list(val)
+            else:
+                out[field_name] = val
+        return out
 
     def lowered(self) -> ClaimInverse:
-        if self.key is None or not self.evidence_rules:
+        if (
+            "key" not in self.model_fields_set
+            or cast(object, self.key) is None
+            or not self.evidence_rules
+        ):
             raise ValueError("inverse requires both key and non-empty evidence_rules")
         return ClaimInverse(
             key=self.key,
@@ -523,6 +576,19 @@ class ClaimTypeInputRecord(_StrictClaimTypeInputModel):
         if isinstance(value, dict) and "evidence_freshness" in value:
             raw_fresh = value["evidence_freshness"]
             if isinstance(raw_fresh, Mapping):
+                allowed_fresh = {"tag", "stale_after"}
+                unknown_fresh = sorted(str(k) for k in raw_fresh if k not in allowed_fresh)
+                if unknown_fresh:
+                    raise ValueError(
+                        "evidence_freshness has unknown field(s): " + ", ".join(unknown_fresh)
+                    )
+                if (
+                    "tag" in raw_fresh
+                    and raw_fresh["tag"] != "playbill-claim-evidence-freshness-v1"
+                ):
+                    raise ValueError(
+                        "evidence_freshness.tag must be 'playbill-claim-evidence-freshness-v1'"
+                    )
                 non_tag = {k for k in raw_fresh if k != "tag"}
                 if not non_tag:
                     cleaned = dict(value)
@@ -1033,6 +1099,22 @@ def _check_inherited_captured_conflict(
     _check_captured_resolution_basis_conflict(predicate, resolution_policy)
 
 
+def _mark_subtree_explicit(
+    value: Mapping[str, object],
+    prefix: str,
+    attr: dict[str, ValueOrigin],
+) -> None:
+    """Mark every non-tag descendant key in a replaced nested mapping as explicit."""
+
+    for sub_key, sub_val in value.items():
+        if sub_key == "tag":
+            continue
+        full = f"{prefix}.{sub_key}"
+        attr[full] = "explicit"
+        if isinstance(sub_val, Mapping):
+            _mark_subtree_explicit(cast(Mapping[str, object], sub_val), full, attr)
+
+
 def _merge_nested_dict(
     base: Mapping[str, object],
     patch: Mapping[str, object],
@@ -1068,16 +1150,34 @@ def _merge_nested_dict(
                     if key in alias_map:
                         attr[alias_map[key]] = "explicit"
         elif isinstance(patch_val, Mapping) and isinstance(merged.get(key), Mapping):
-            sub_merged, sub_attr, sub_explicit = _merge_nested_dict(
-                cast(Mapping[str, object], merged[key]),
-                patch_val,
-                path=f"{path}.{key}",
-                omitted_origin=omitted_origin,
+            base_sub = cast(Mapping[str, object], merged[key])
+            disc_changed = any(
+                disc in patch_val and disc in base_sub and patch_val[disc] != base_sub[disc]
+                for disc in ("kind", "tag")
             )
-            merged[key] = sub_merged
-            attr.update(sub_attr)
-            if sub_explicit:
-                explicit_any = True
+            if disc_changed:
+                merged[key] = dict(patch_val)
+                if key != "tag":
+                    explicit_any = True
+                    attr[f"{path}.{key}"] = "explicit"
+                    if key in alias_map:
+                        attr[alias_map[key]] = "explicit"
+                    _mark_subtree_explicit(patch_val, f"{path}.{key}", attr)
+            else:
+                sub_merged, sub_attr, sub_explicit = _merge_nested_dict(
+                    base_sub,
+                    patch_val,
+                    path=f"{path}.{key}",
+                    omitted_origin=omitted_origin,
+                )
+                merged[key] = sub_merged
+                attr.update(sub_attr)
+                if sub_explicit:
+                    explicit_any = True
+                    if key != "tag":
+                        attr[f"{path}.{key}"] = "explicit"
+                        if key in alias_map:
+                            attr[alias_map[key]] = "explicit"
         else:
             merged[key] = patch_val
             if key != "tag":
@@ -1562,6 +1662,17 @@ def claim_type_input_defaults_with_attribution(
     ):
         if value.inverse is not None:
             attribution["inverse"] = "defaulted"
+    elif "inverse" in stated and isinstance(data.get("inverse"), Mapping):
+        inv_map = cast(Mapping[str, object], data["inverse"])
+        non_tag_inv = {k: v for k, v in inv_map.items() if k != "tag"}
+        for sub in ("key", "evidence_rules", "stale_after", "description"):
+            attribution[f"inverse.{sub}"] = "explicit" if sub in non_tag_inv else "defaulted"
+            if sub in non_tag_inv and isinstance(non_tag_inv[sub], Mapping):
+                _mark_subtree_explicit(
+                    cast(Mapping[str, object], non_tag_inv[sub]),
+                    f"inverse.{sub}",
+                    attribution,
+                )
     freshness_origin = attribution["evidence_freshness"]
     attribution["evidence_freshness.stale_after"] = freshness_origin
     attribution["evidence_stale_after"] = freshness_origin
@@ -1899,8 +2010,829 @@ class ClaimTypeProposalLint(BaseModel):
     warnings: tuple[ClaimTypeLintWarning, ...]
 
 
+def _non_self_contract_names(policy: ClaimEvidenceAdmissionPolicy) -> tuple[str, ...]:
+    own = {COORDINATOR_SELF_SOURCE_CONTRACT_ID, DIRECT_SELF_ASSERTED_CONTRACT_ID}
+    names = {
+        public_name(item.target.name)
+        for rule in policy.rules
+        for item in rule.capture_contracts
+        if item.target.name not in own
+    }
+    return tuple(sorted(names, key=lambda item: item.encode("utf-8")))
+
+
+CLAIM_TYPE_ORIGIN_FIELDS: frozenset[str] = frozenset(
+    {
+        "predicate",
+        "allowed_subject_kinds",
+        "cardinality",
+        "value",
+        "value_type",
+        "enum_members",
+        "ref_target_kind",
+        "permitted_roles",
+        "default_role",
+        "referent_sensitivity",
+        "evidence_requirement",
+        "revision_evidence",
+        "evidence_admission_policy",
+        "contracts",
+        "evidence_freshness",
+        "evidence_freshness.stale_after",
+        "evidence_stale_after",
+        "attestation_consequence_policy",
+        "unsure_hold_for",
+        "description",
+        "member_descriptions",
+        "canonical_form",
+        "inverse",
+        "inverse.key",
+        "inverse.key.kind",
+        "inverse.key.predicate",
+        "inverse.evidence_rules",
+        "inverse.stale_after",
+        "inverse.stale_after.microseconds",
+        "inverse.description",
+        "requires_complete_input",
+        "incomplete_fallback",
+        "pins",
+        "lifecycle",
+        "precedence",
+        "precedence.roles",
+        "precedence.revisable_by_procedures",
+        "resolution_policy",
+        "resolution_policy.cardinality",
+        "resolution_policy.eligible_verdicts",
+        "resolution_policy.required_basis_kinds",
+        "resolution_policy.require_current",
+        "resolution_policy.selector",
+        "resolution_policy.conflict_result",
+        "eligible_verdicts",
+        "required_basis_kinds",
+        "require_current",
+        "selector",
+        "conflict_result",
+        "admission_policy",
+        "admission_policy.corroboration_requirements",
+        "admission_policy.freeze_requirements",
+        "corroboration_requirements",
+        "freeze_requirements",
+    }
+)
+
+CLAIM_TYPE_INFERABLE_FIELDS: frozenset[str] = frozenset(
+    {
+        "predicate",
+        "allowed_subject_kinds",
+        "cardinality",
+        "value",
+        "value_type",
+        "enum_members",
+        "ref_target_kind",
+        "description",
+        "evidence_requirement",
+        "resolution_policy.cardinality",
+        "resolution_policy.selector",
+        "selector",
+    }
+)
+
+SUBJECT_KIND_ORIGIN_FIELDS: frozenset[str] = frozenset(
+    {
+        "kind",
+        "identity_rule",
+        "keys",
+        "minted",
+        "uniqueness",
+        "description",
+    }
+)
+
+SUBJECT_KIND_INFERABLE_FIELDS: frozenset[str] = frozenset(
+    {
+        "kind",
+        "identity_rule",
+        "keys",
+        "description",
+    }
+)
+
+_CLAIM_TYPE_ALIAS_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("value", "value_type"),
+    ("evidence_freshness", "evidence_freshness.stale_after", "evidence_stale_after"),
+    ("conflict_result", "resolution_policy.conflict_result"),
+    ("eligible_verdicts", "resolution_policy.eligible_verdicts"),
+    ("required_basis_kinds", "resolution_policy.required_basis_kinds"),
+    ("require_current", "resolution_policy.require_current"),
+    ("selector", "resolution_policy.selector"),
+    ("corroboration_requirements", "admission_policy.corroboration_requirements"),
+    ("freeze_requirements", "admission_policy.freeze_requirements"),
+)
+
+
+def _claim_type_origin_value(ct: ClaimType, field: str) -> object:
+    if field == "predicate":
+        return ct.predicate
+    if field == "allowed_subject_kinds":
+        return ct.allowed_subject_kinds
+    if field == "cardinality":
+        return ct.cardinality
+    if field in ("value", "value_type"):
+        return ct.value
+    if field == "enum_members":
+        return ct.value.members if isinstance(ct.value, EnumType) else None
+    if field == "ref_target_kind":
+        return ct.value.subject_kinds if isinstance(ct.value, SubjectType) else None
+    if field == "permitted_roles":
+        return ct.permitted_roles
+    if field == "default_role":
+        return ct.default_role
+    if field == "referent_sensitivity":
+        return ct.referent_sensitivity
+    if field == "evidence_requirement":
+        return ct.evidence_requirement
+    if field == "revision_evidence":
+        return ct.revision_evidence
+    if field == "evidence_admission_policy":
+        return ct.evidence_admission_policy
+    if field == "contracts":
+        return _non_self_contract_names(ct.evidence_admission_policy)
+    if field in ("evidence_freshness", "evidence_freshness.stale_after", "evidence_stale_after"):
+        return ct.evidence_freshness
+    if field == "attestation_consequence_policy":
+        return ct.attestation_consequence_policy
+    if field == "unsure_hold_for":
+        return ct.unsure_hold_for
+    if field == "description":
+        return ct.description
+    if field == "member_descriptions":
+        return ct.member_descriptions
+    if field == "canonical_form":
+        return ct.canonical_form
+    if field == "requires_complete_input":
+        return ct.requires_complete_input
+    if field == "incomplete_fallback":
+        return ct.incomplete_fallback
+    if field == "pins":
+        return ct.pins
+    if field == "lifecycle":
+        return ct.lifecycle.state
+    if field == "precedence":
+        return ct.precedence
+    if field == "precedence.roles":
+        return ct.precedence.roles
+    if field == "precedence.revisable_by_procedures":
+        return ct.precedence.revisable_by_procedures
+    if field == "resolution_policy":
+        return ct.resolution_policy
+    if field == "resolution_policy.cardinality":
+        return ct.resolution_policy.cardinality
+    if field in ("resolution_policy.eligible_verdicts", "eligible_verdicts"):
+        return ct.resolution_policy.eligible_verdicts
+    if field in ("resolution_policy.required_basis_kinds", "required_basis_kinds"):
+        return ct.resolution_policy.required_basis_kinds
+    if field in ("resolution_policy.require_current", "require_current"):
+        return ct.resolution_policy.require_current
+    if field in ("resolution_policy.selector", "selector"):
+        return ct.resolution_policy.selector
+    if field in ("resolution_policy.conflict_result", "conflict_result"):
+        return ct.resolution_policy.conflict_result
+    if field == "admission_policy":
+        return ct.admission_policy
+    if field in ("admission_policy.corroboration_requirements", "corroboration_requirements"):
+        return ct.admission_policy.corroboration_requirements
+    if field in ("admission_policy.freeze_requirements", "freeze_requirements"):
+        return ct.admission_policy.freeze_requirements
+    if field == "inverse":
+        return ct.inverse
+    if field == "inverse.key":
+        return None if ct.inverse is None else ct.inverse.key
+    if field == "inverse.key.kind":
+        return None if ct.inverse is None else ct.inverse.key.kind
+    if field == "inverse.key.predicate":
+        return None if ct.inverse is None else getattr(ct.inverse.key, "predicate", None)
+    if field == "inverse.evidence_rules":
+        return None if ct.inverse is None else ct.inverse.evidence_rules
+    if field == "inverse.stale_after":
+        return None if ct.inverse is None else ct.inverse.stale_after
+    if field == "inverse.stale_after.microseconds":
+        return (
+            None
+            if ct.inverse is None or ct.inverse.stale_after is None
+            else ct.inverse.stale_after.microseconds
+        )
+    if field == "inverse.description":
+        return None if ct.inverse is None else ct.inverse.description
+    raise ValueError(f"unknown ClaimType attribution field {field!r}")
+
+
+def _claim_type_matches_default(ct: ClaimType, field: str) -> bool:
+    if field in (
+        "predicate",
+        "allowed_subject_kinds",
+        "cardinality",
+        "enum_members",
+        "ref_target_kind",
+        "inverse.key",
+        "inverse.key.kind",
+        "inverse.key.predicate",
+        "inverse.evidence_rules",
+        "inverse.stale_after.microseconds",
+    ):
+        return False
+    if field in ("value", "value_type"):
+        return ct.value == StringType()
+    if field == "permitted_roles":
+        return ct.permitted_roles == (ct.default_role or "normative",)
+    if field == "default_role":
+        return ct.default_role is None
+    if field == "referent_sensitivity":
+        return ct.referent_sensitivity == "identity"
+    if field == "evidence_requirement":
+        default_ev_req = "captured" if set(ct.permitted_roles) == {"observation"} else "self"
+        return ct.evidence_requirement == default_ev_req
+    if field == "revision_evidence":
+        return ct.revision_evidence == "replace"
+    if field == "evidence_admission_policy":
+        try:
+            base_ev = ClaimEvidenceAdmissionPolicy.model_validate(
+                identity_evidence_policy(
+                    default_evidence_policy(
+                        active_claim_roles(ct.permitted_roles), ct.evidence_requirement, ()
+                    ),
+                    identities={},
+                )
+            )
+            return base_ev == ct.evidence_admission_policy
+        except (FormatError, ValueError):
+            return False
+    if field == "contracts":
+        return not _non_self_contract_names(ct.evidence_admission_policy)
+    if field in ("evidence_freshness", "evidence_freshness.stale_after", "evidence_stale_after"):
+        return ct.evidence_freshness is None
+    if field == "attestation_consequence_policy":
+        return ct.attestation_consequence_policy is None
+    if field == "unsure_hold_for":
+        return ct.unsure_hold_for is None
+    if field == "description":
+        return ct.description is None
+    if field == "member_descriptions":
+        return not ct.member_descriptions
+    if field == "canonical_form":
+        default_cf = ("nfc", "trim") if ct.value.kind in {"string", "enum", "enum_of"} else ()
+        return ct.canonical_form == default_cf
+    if field == "requires_complete_input":
+        return not ct.requires_complete_input
+    if field == "incomplete_fallback":
+        return ct.incomplete_fallback is None
+    if field == "pins":
+        return not ct.pins
+    if field == "lifecycle":
+        return ct.lifecycle.state == "live"
+    if field == "precedence":
+        return ct.precedence == ClaimPrecedence()
+    if field == "precedence.roles":
+        return ct.precedence.roles == ClaimPrecedence().roles
+    if field == "precedence.revisable_by_procedures":
+        return ct.precedence.revisable_by_procedures == ClaimPrecedence().revisable_by_procedures
+    default_res = ClaimResolutionPolicy.model_validate(default_resolution_policy(ct.cardinality))
+    if field == "resolution_policy":
+        return ct.resolution_policy == default_res
+    if field == "resolution_policy.cardinality":
+        return ct.resolution_policy.cardinality == default_res.cardinality
+    if field in ("resolution_policy.eligible_verdicts", "eligible_verdicts"):
+        return ct.resolution_policy.eligible_verdicts == default_res.eligible_verdicts
+    if field in ("resolution_policy.required_basis_kinds", "required_basis_kinds"):
+        return ct.resolution_policy.required_basis_kinds == default_res.required_basis_kinds
+    if field in ("resolution_policy.require_current", "require_current"):
+        return ct.resolution_policy.require_current == default_res.require_current
+    if field in ("resolution_policy.selector", "selector"):
+        return ct.resolution_policy.selector == default_res.selector
+    if field in ("resolution_policy.conflict_result", "conflict_result"):
+        return ct.resolution_policy.conflict_result == default_res.conflict_result
+    default_adm = ClaimAdmissionPolicy()
+    if field == "admission_policy":
+        return ct.admission_policy == default_adm
+    if field in ("admission_policy.corroboration_requirements", "corroboration_requirements"):
+        return (
+            ct.admission_policy.corroboration_requirements == default_adm.corroboration_requirements
+        )
+    if field in ("admission_policy.freeze_requirements", "freeze_requirements"):
+        return ct.admission_policy.freeze_requirements == default_adm.freeze_requirements
+    if field == "inverse":
+        return ct.inverse is None
+    if field == "inverse.stale_after":
+        return ct.inverse is None or ct.inverse.stale_after is None
+    if field == "inverse.description":
+        return ct.inverse is None or ct.inverse.description is None
+    return False
+
+
+def _claim_type_allows_inferred(ct: ClaimType, field: str) -> bool:
+    if field not in CLAIM_TYPE_INFERABLE_FIELDS:
+        return False
+    if field == "enum_members":
+        return isinstance(ct.value, EnumType)
+    if field == "ref_target_kind":
+        return isinstance(ct.value, SubjectType)
+    if field == "description":
+        return ct.description is not None
+    if field == "evidence_requirement":
+        return ct.predicate.endswith(".id") and ct.evidence_requirement == "none"
+    if field == "resolution_policy.cardinality":
+        return ct.resolution_policy.cardinality == ct.cardinality
+    if field in ("resolution_policy.selector", "selector"):
+        expected_selector = "all" if ct.cardinality == "many" else "only_contender"
+        return ct.resolution_policy.selector == expected_selector
+    return True
+
+
+def infer_claim_type_baseline_attribution(
+    before: ClaimType | None,
+    after: ClaimType,
+    *,
+    action: Literal["created", "revised", "unchanged", "retired"],
+) -> dict[str, ValueOrigin]:
+    """Derive complete per-field baseline attribution from canonical ClaimType artifacts."""
+    if before is not None:
+        attr: dict[str, ValueOrigin] = {
+            "predicate": "inherited",
+            "allowed_subject_kinds": (
+                "inherited"
+                if before.allowed_subject_kinds == after.allowed_subject_kinds
+                else "explicit"
+            ),
+            "cardinality": "inherited" if before.cardinality == after.cardinality else "explicit",
+            "value": "inherited" if before.value == after.value else "explicit",
+            "value_type": "inherited" if before.value == after.value else "explicit",
+            "permitted_roles": (
+                "inherited" if before.permitted_roles == after.permitted_roles else "explicit"
+            ),
+            "default_role": (
+                "inherited" if before.default_role == after.default_role else "explicit"
+            ),
+            "referent_sensitivity": (
+                "inherited"
+                if before.referent_sensitivity == after.referent_sensitivity
+                else "explicit"
+            ),
+            "evidence_requirement": (
+                "inherited"
+                if before.evidence_requirement == after.evidence_requirement
+                else "explicit"
+            ),
+            "revision_evidence": (
+                "inherited" if before.revision_evidence == after.revision_evidence else "explicit"
+            ),
+            "evidence_admission_policy": (
+                "inherited"
+                if before.evidence_admission_policy == after.evidence_admission_policy
+                else "explicit"
+            ),
+            "evidence_freshness": (
+                "inherited" if before.evidence_freshness == after.evidence_freshness else "explicit"
+            ),
+            "attestation_consequence_policy": (
+                "inherited"
+                if before.attestation_consequence_policy == after.attestation_consequence_policy
+                else "explicit"
+            ),
+            "unsure_hold_for": (
+                "inherited" if before.unsure_hold_for == after.unsure_hold_for else "explicit"
+            ),
+            "description": "inherited" if before.description == after.description else "explicit",
+            "member_descriptions": (
+                "inherited"
+                if before.member_descriptions == after.member_descriptions
+                else "explicit"
+            ),
+            "canonical_form": (
+                "inherited" if before.canonical_form == after.canonical_form else "explicit"
+            ),
+            "inverse": "inherited" if before.inverse == after.inverse else "explicit",
+            "requires_complete_input": (
+                "inherited"
+                if before.requires_complete_input == after.requires_complete_input
+                else "explicit"
+            ),
+            "incomplete_fallback": (
+                "inherited"
+                if before.incomplete_fallback == after.incomplete_fallback
+                else "explicit"
+            ),
+            "pins": "inherited" if before.pins == after.pins else "explicit",
+        }
+        if isinstance(after.value, EnumType):
+            attr["enum_members"] = attr["value"]
+        if isinstance(after.value, SubjectType):
+            attr["ref_target_kind"] = attr["value"]
+        attr["contracts"] = (
+            "inherited"
+            if _non_self_contract_names(before.evidence_admission_policy)
+            == _non_self_contract_names(after.evidence_admission_policy)
+            else "explicit"
+        )
+        attr["evidence_freshness.stale_after"] = attr["evidence_freshness"]
+        attr["evidence_stale_after"] = attr["evidence_freshness"]
+        if after.inverse is not None or before.inverse is not None:
+            for inv_sub in ("key", "evidence_rules", "stale_after", "description"):
+                b_val = None if before.inverse is None else getattr(before.inverse, inv_sub)
+                a_val = None if after.inverse is None else getattr(after.inverse, inv_sub)
+                attr[f"inverse.{inv_sub}"] = "inherited" if b_val == a_val else "explicit"
+
+        prec_roles_o: ValueOrigin = (
+            "inherited" if before.precedence.roles == after.precedence.roles else "explicit"
+        )
+        prec_rev_o: ValueOrigin = (
+            "inherited"
+            if before.precedence.revisable_by_procedures == after.precedence.revisable_by_procedures
+            else "explicit"
+        )
+        attr["precedence.roles"] = prec_roles_o
+        attr["precedence.revisable_by_procedures"] = prec_rev_o
+        attr["precedence"] = "explicit" if "explicit" in (prec_roles_o, prec_rev_o) else "inherited"
+
+        res_any_explicit = False
+        for sub in (
+            "cardinality",
+            "eligible_verdicts",
+            "required_basis_kinds",
+            "require_current",
+            "selector",
+            "conflict_result",
+        ):
+            sub_origin: ValueOrigin = (
+                "inherited"
+                if getattr(before.resolution_policy, sub) == getattr(after.resolution_policy, sub)
+                else "explicit"
+            )
+            if sub_origin == "explicit":
+                res_any_explicit = True
+            attr[f"resolution_policy.{sub}"] = sub_origin
+            if sub != "cardinality":
+                attr[sub] = sub_origin
+        attr["resolution_policy"] = "explicit" if res_any_explicit else "inherited"
+
+        corrob_o: ValueOrigin = (
+            "inherited"
+            if before.admission_policy.corroboration_requirements
+            == after.admission_policy.corroboration_requirements
+            else "explicit"
+        )
+        freeze_o: ValueOrigin = (
+            "inherited"
+            if before.admission_policy.freeze_requirements
+            == after.admission_policy.freeze_requirements
+            else "explicit"
+        )
+        attr["admission_policy.corroboration_requirements"] = corrob_o
+        attr["corroboration_requirements"] = corrob_o
+        attr["admission_policy.freeze_requirements"] = freeze_o
+        attr["freeze_requirements"] = freeze_o
+        attr["admission_policy"] = "explicit" if "explicit" in (corrob_o, freeze_o) else "inherited"
+        if action == "retired":
+            attr["lifecycle"] = "explicit"
+        return attr
+
+    inferred_kind = after.predicate.rpartition(".")[0]
+    default_roles = (after.default_role or "normative",)
+    default_ev_req = "captured" if set(after.permitted_roles) == {"observation"} else "self"
+    default_cf = ("nfc", "trim") if after.value.kind in {"string", "enum", "enum_of"} else ()
+    default_res = ClaimResolutionPolicy.model_validate(default_resolution_policy(after.cardinality))
+    default_prec = ClaimPrecedence()
+    default_adm = ClaimAdmissionPolicy()
+    ev_policy_defaulted = _claim_type_matches_default(after, "evidence_admission_policy")
+
+    attr = {
+        "predicate": "explicit",
+        "allowed_subject_kinds": (
+            "inferred" if after.allowed_subject_kinds == (inferred_kind,) else "explicit"
+        ),
+        "cardinality": "explicit",
+        "value": "explicit",
+        "value_type": "explicit",
+        "permitted_roles": "defaulted" if after.permitted_roles == default_roles else "explicit",
+        "default_role": "defaulted" if after.default_role is None else "explicit",
+        "referent_sensitivity": (
+            "defaulted" if after.referent_sensitivity == "identity" else "explicit"
+        ),
+        "evidence_requirement": (
+            "defaulted" if after.evidence_requirement == default_ev_req else "explicit"
+        ),
+        "revision_evidence": "defaulted" if after.revision_evidence == "replace" else "explicit",
+        "evidence_admission_policy": "defaulted" if ev_policy_defaulted else "explicit",
+        "evidence_freshness": "defaulted" if after.evidence_freshness is None else "explicit",
+        "attestation_consequence_policy": (
+            "defaulted" if after.attestation_consequence_policy is None else "explicit"
+        ),
+        "unsure_hold_for": "defaulted" if after.unsure_hold_for is None else "explicit",
+        "description": "defaulted" if after.description is None else "explicit",
+        "member_descriptions": "defaulted" if not after.member_descriptions else "explicit",
+        "canonical_form": "defaulted" if after.canonical_form == default_cf else "explicit",
+        "inverse": "defaulted" if after.inverse is None else "explicit",
+        "requires_complete_input": (
+            "defaulted" if not after.requires_complete_input else "explicit"
+        ),
+        "incomplete_fallback": "defaulted" if after.incomplete_fallback is None else "explicit",
+        "pins": "defaulted" if not after.pins else "explicit",
+    }
+    if isinstance(after.value, EnumType):
+        attr["enum_members"] = "explicit"
+    if isinstance(after.value, SubjectType):
+        attr["ref_target_kind"] = "explicit"
+    attr["contracts"] = (
+        "explicit" if _non_self_contract_names(after.evidence_admission_policy) else "defaulted"
+    )
+    attr["evidence_freshness.stale_after"] = attr["evidence_freshness"]
+    attr["evidence_stale_after"] = attr["evidence_freshness"]
+    if after.inverse is not None:
+        attr["inverse.key"] = "explicit"
+        attr["inverse.evidence_rules"] = "explicit"
+        attr["inverse.stale_after"] = (
+            "defaulted" if after.inverse.stale_after is None else "explicit"
+        )
+        attr["inverse.description"] = (
+            "defaulted" if after.inverse.description is None else "explicit"
+        )
+
+    prec_roles_d: ValueOrigin = (
+        "defaulted" if after.precedence.roles == default_prec.roles else "explicit"
+    )
+    prec_rev_d: ValueOrigin = (
+        "defaulted"
+        if after.precedence.revisable_by_procedures == default_prec.revisable_by_procedures
+        else "explicit"
+    )
+    attr["precedence.roles"] = prec_roles_d
+    attr["precedence.revisable_by_procedures"] = prec_rev_d
+    attr["precedence"] = "explicit" if "explicit" in (prec_roles_d, prec_rev_d) else "defaulted"
+
+    res_any_explicit = False
+    for sub in (
+        "cardinality",
+        "eligible_verdicts",
+        "required_basis_kinds",
+        "require_current",
+        "selector",
+        "conflict_result",
+    ):
+        sub_origin = (
+            "defaulted"
+            if getattr(after.resolution_policy, sub) == getattr(default_res, sub)
+            else "explicit"
+        )
+        if sub_origin == "explicit":
+            res_any_explicit = True
+        attr[f"resolution_policy.{sub}"] = sub_origin
+        if sub != "cardinality":
+            attr[sub] = sub_origin
+    attr["resolution_policy"] = "explicit" if res_any_explicit else "defaulted"
+
+    corrob_d: ValueOrigin = (
+        "defaulted"
+        if after.admission_policy.corroboration_requirements
+        == default_adm.corroboration_requirements
+        else "explicit"
+    )
+    freeze_d: ValueOrigin = (
+        "defaulted"
+        if after.admission_policy.freeze_requirements == default_adm.freeze_requirements
+        else "explicit"
+    )
+    attr["admission_policy.corroboration_requirements"] = corrob_d
+    attr["corroboration_requirements"] = corrob_d
+    attr["admission_policy.freeze_requirements"] = freeze_d
+    attr["freeze_requirements"] = freeze_d
+    attr["admission_policy"] = "explicit" if "explicit" in (corrob_d, freeze_d) else "defaulted"
+    return attr
+
+
+def validate_claim_type_authoring_origins(
+    submitted: Mapping[str, ValueOrigin],
+    *,
+    before: ClaimType | None,
+    after: ClaimType,
+    action: Literal["created", "revised", "unchanged", "retired"],
+) -> dict[str, ValueOrigin]:
+    """Validate submitted ClaimType attribution entries and merge onto complete baseline."""
+    baseline = infer_claim_type_baseline_attribution(before, after, action=action)
+    for field, origin in submitted.items():
+        if field not in CLAIM_TYPE_ORIGIN_FIELDS:
+            raise ValueError(
+                f"unknown ClaimType authoring_origins field {field!r} for {after.predicate!r}"
+            )
+        if origin == "inherited":
+            if before is None:
+                raise ValueError(
+                    f"authoring_origins field {field!r} cannot be 'inherited' when creating "
+                    f"ClaimType {after.predicate!r}"
+                )
+            if _claim_type_origin_value(before, field) != _claim_type_origin_value(after, field):
+                raise ValueError(
+                    f"authoring_origins field {field!r} cannot be 'inherited' for "
+                    f"{after.predicate!r} because its value differs from the predecessor"
+                )
+        elif origin == "defaulted":
+            if not _claim_type_matches_default(after, field):
+                raise ValueError(
+                    f"authoring_origins field {field!r} cannot be 'defaulted' for "
+                    f"{after.predicate!r} because its value does not match the canonical default"
+                )
+        elif origin == "inferred":
+            if not _claim_type_allows_inferred(after, field):
+                raise ValueError(
+                    f"authoring_origins field {field!r} cannot be 'inferred' for "
+                    f"{after.predicate!r}"
+                )
+
+    for group in _CLAIM_TYPE_ALIAS_GROUPS:
+        present = {k: submitted[k] for k in group if k in submitted}
+        if len(set(present.values())) > 1:
+            raise ValueError(
+                f"conflicting authoring_origins across aliases {sorted(present)} "
+                f"for {after.predicate!r}"
+            )
+
+    merged = dict(baseline)
+    merged.update(submitted)
+    for group in _CLAIM_TYPE_ALIAS_GROUPS:
+        present_keys = [k for k in group if k in submitted]
+        if present_keys:
+            shared_origin = submitted[present_keys[0]]
+            for k in group:
+                merged[k] = shared_origin
+    if "contracts" not in submitted and "evidence_admission_policy" in submitted:
+        if submitted["evidence_admission_policy"] == "inherited" and before is not None:
+            merged["contracts"] = "inherited"
+        elif submitted["evidence_admission_policy"] == "explicit":
+            merged["contracts"] = "explicit"
+    if "precedence" not in submitted:
+        if "explicit" in (
+            merged.get("precedence.roles"),
+            merged.get("precedence.revisable_by_procedures"),
+        ):
+            merged["precedence"] = "explicit"
+    if "resolution_policy" not in submitted:
+        if any(
+            merged.get(f"resolution_policy.{sub}") == "explicit"
+            for sub in (
+                "cardinality",
+                "eligible_verdicts",
+                "required_basis_kinds",
+                "require_current",
+                "selector",
+                "conflict_result",
+            )
+        ):
+            merged["resolution_policy"] = "explicit"
+    if "admission_policy" not in submitted:
+        if "explicit" in (
+            merged.get("admission_policy.corroboration_requirements"),
+            merged.get("admission_policy.freeze_requirements"),
+        ):
+            merged["admission_policy"] = "explicit"
+    if "inverse" not in submitted:
+        if any(
+            merged.get(k) == "explicit"
+            for k in (
+                "inverse.key",
+                "inverse.key.kind",
+                "inverse.key.predicate",
+                "inverse.evidence_rules",
+                "inverse.stale_after",
+                "inverse.stale_after.microseconds",
+                "inverse.description",
+            )
+        ):
+            merged["inverse"] = "explicit"
+    return merged
+
+
+def _subject_kind_origin_value(sk: SubjectKind, field: str) -> object:
+    if field == "kind":
+        return sk.subject_kind
+    if field == "identity_rule":
+        return sk.identity_rule
+    if field == "keys":
+        return sk.keys
+    if field == "minted":
+        return sk.minted
+    if field == "uniqueness":
+        return getattr(sk.identity_rule, "uniqueness", None)
+    if field == "description":
+        return sk.description
+    raise ValueError(f"unknown SubjectKind attribution field {field!r}")
+
+
+def _subject_kind_matches_default(sk: SubjectKind, field: str) -> bool:
+    if field in ("kind", "identity_rule"):
+        return False
+    if field == "keys":
+        return sk.minted
+    if field == "minted":
+        return not sk.minted
+    if field == "uniqueness":
+        return getattr(sk.identity_rule, "uniqueness", None) in (None, "unique")
+    if field == "description":
+        return sk.description is None
+    return False
+
+
+def _subject_kind_allows_inferred(sk: SubjectKind, field: str) -> bool:
+    if field not in SUBJECT_KIND_INFERABLE_FIELDS:
+        return False
+    if field == "kind":
+        return True
+    if field in ("identity_rule", "keys"):
+        return not sk.minted and sk.keys == (f"{sk.subject_kind}.id",)
+    if field == "description":
+        return sk.description is not None
+    return False
+
+
+def infer_subject_kind_baseline_attribution(
+    before: SubjectKind | None,
+    after: SubjectKind,
+) -> dict[str, ValueOrigin]:
+    """Derive complete per-field baseline attribution from canonical SubjectKind artifacts."""
+    if before is not None:
+        return {
+            "kind": "inherited",
+            "identity_rule": (
+                "inherited" if before.identity_rule == after.identity_rule else "explicit"
+            ),
+            "keys": "inherited" if before.keys == after.keys else "explicit",
+            "minted": "inherited" if before.minted == after.minted else "explicit",
+            "uniqueness": (
+                "inherited"
+                if getattr(before.identity_rule, "uniqueness", None)
+                == getattr(after.identity_rule, "uniqueness", None)
+                else "explicit"
+            ),
+            "description": "inherited" if before.description == after.description else "explicit",
+        }
+    implicit_id = after.keys == (f"{after.subject_kind}.id",)
+    rule_origin: ValueOrigin = "inferred" if implicit_id else "explicit"
+    uniq = getattr(after.identity_rule, "uniqueness", None)
+    return {
+        "kind": "explicit",
+        "identity_rule": rule_origin,
+        "keys": "defaulted" if after.minted else rule_origin,
+        "minted": "explicit" if after.minted else "defaulted",
+        "uniqueness": "explicit" if uniq == "hint" else "defaulted",
+        "description": "explicit" if after.description is not None else "defaulted",
+    }
+
+
+def validate_subject_kind_authoring_origins(
+    submitted: Mapping[str, ValueOrigin],
+    *,
+    before: SubjectKind | None,
+    after: SubjectKind,
+) -> dict[str, ValueOrigin]:
+    """Validate submitted SubjectKind attribution entries and merge onto complete baseline."""
+    baseline = infer_subject_kind_baseline_attribution(before, after)
+    for field, origin in submitted.items():
+        if field not in SUBJECT_KIND_ORIGIN_FIELDS:
+            raise ValueError(
+                f"unknown SubjectKind authoring_origins field {field!r} for {after.subject_kind!r}"
+            )
+        if origin == "inherited":
+            if before is None:
+                raise ValueError(
+                    f"authoring_origins field {field!r} cannot be 'inherited' when creating "
+                    f"SubjectKind {after.subject_kind!r}"
+                )
+            if _subject_kind_origin_value(before, field) != _subject_kind_origin_value(
+                after, field
+            ):
+                raise ValueError(
+                    f"authoring_origins field {field!r} cannot be 'inherited' for "
+                    f"{after.subject_kind!r} because its value differs from the predecessor"
+                )
+        elif origin == "defaulted":
+            if not _subject_kind_matches_default(after, field):
+                raise ValueError(
+                    f"authoring_origins field {field!r} cannot be 'defaulted' for "
+                    f"{after.subject_kind!r} because its value does not match the canonical default"
+                )
+        elif origin == "inferred":
+            if not _subject_kind_allows_inferred(after, field):
+                raise ValueError(
+                    f"authoring_origins field {field!r} cannot be 'inferred' for "
+                    f"{after.subject_kind!r}"
+                )
+    merged = dict(baseline)
+    merged.update(submitted)
+    return merged
+
+
 __all__ = [
+    "CLAIM_TYPE_INFERABLE_FIELDS",
     "CLAIM_TYPE_LINT_TEXT",
+    "CLAIM_TYPE_ORIGIN_FIELDS",
+    "SUBJECT_KIND_INFERABLE_FIELDS",
+    "SUBJECT_KIND_ORIGIN_FIELDS",
     "ClaimDurationInput",
     "ClaimEvidenceFreshnessInput",
     "ClaimInverseInput",
@@ -1932,6 +2864,10 @@ __all__ = [
     "default_resolution_policy",
     "format_human_iso_duration",
     "identity_evidence_policy",
+    "infer_claim_type_baseline_attribution",
+    "infer_subject_kind_baseline_attribution",
     "lower_claim_type_input",
     "lower_claim_type_input_with_attribution",
+    "validate_claim_type_authoring_origins",
+    "validate_subject_kind_authoring_origins",
 ]

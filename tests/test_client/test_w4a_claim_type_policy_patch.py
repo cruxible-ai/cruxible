@@ -1202,7 +1202,7 @@ def test_m1_custom_out_filename_companion_imports_and_collision_handling(
     main_src = written_main.read_text(encoding="utf-8")
     types_src = written_types.read_text(encoding="utf-8")
     assert "from .models_types import *" in main_src
-    assert "from models_types import *" in main_src
+    assert "from models_types import *" not in main_src
     assert "from .models import " in types_src
     assert "from schema import " not in types_src
 
@@ -1212,6 +1212,54 @@ def test_m1_custom_out_filename_companion_imports_and_collision_handling(
     mod = importlib.import_module("custom_pkg.models")
     assert hasattr(mod, "Waiver")
     assert hasattr(mod, "WaiverPatch")
+
+    # 1b. Standalone directory (no __init__.py): models.py + models_types.py
+    standalone_dir = tmp_path / "standalone_out"
+    st_main, st_types = write_schema_stub_to(standalone_dir / "models.py", stub)
+    assert st_main == standalone_dir / "models.py"
+    assert st_types == standalone_dir / "models_types.py"
+    assert st_types.is_file()
+    st_main_src = st_main.read_text(encoding="utf-8")
+    st_types_src = st_types.read_text(encoding="utf-8")
+    assert "from models_types import *" in st_main_src
+    assert "from .models_types import *" not in st_main_src
+    assert "from models import " in st_types_src
+    assert "from .models import " not in st_types_src
+
+    # 1c. Default filename inside a package (pkg/schema.py) also uses package-relative imports.
+    pkg2_dir = tmp_path / "default_pkg"
+    pkg2_dir.mkdir()
+    (pkg2_dir / "__init__.py").write_text("", encoding="utf-8")
+    pkg2_main, pkg2_types = write_schema_stub_to(pkg2_dir / "schema.py", stub)
+    assert pkg2_types == pkg2_dir / "schema_types.py"
+    assert "from .schema_types import *" in pkg2_main.read_text(encoding="utf-8")
+    assert "from .schema import " in pkg2_types.read_text(encoding="utf-8")
+
+    # 1d. Both standalone and package outputs pass mypy cleanly!
+    import subprocess
+    import sys
+
+    for target_files in (
+        [str(st_main), str(st_types)],
+        [str(written_main), str(written_types)],
+        [str(pkg2_main), str(pkg2_types)],
+    ):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "mypy",
+                "--no-error-summary",
+                "--follow-imports=silent",
+                *target_files,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, (
+            f"mypy failed for {target_files}:\n{proc.stdout}\n{proc.stderr}"
+        )
 
     # 2. Collision filename (--out schema_types.py) writes distinct companion (no self-import!).
     coll_main, coll_types = write_schema_stub_to(tmp_path / "coll" / "schema_types.py", stub)
@@ -1278,3 +1326,233 @@ def test_l1_builtin_id_guard_catches_nested_runtime_annotations() -> None:
             (Subject,),
             {"__annotations__": {"id": ClassVar[Annotated[str, Field()]], "title": str}},
         )
+
+
+def test_r2_h3a_discriminated_union_inverse_key_replacement_and_parent_attribution() -> None:
+    """R2 H3a: inverse.key discriminator switch replaces variant and propagates origins."""
+    from cruxible_client.contracts.claim_type_inputs import (
+        lower_claim_type_input_with_attribution,
+    )
+    from cruxible_client.contracts.claim_types import (
+        ClaimInverseObjectKey,
+        ClaimInverseObjectKeyPart,
+    )
+
+    seed_no_inv = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": "group.members",
+                "cardinality": "many",
+                "allowed_subject_kinds": ["group"],
+                "value": {"kind": "subject", "subject_kinds": ["user"]},
+                "evidence_requirement": "captured",
+                "evidence": ["group.directory"],
+            }
+        ),
+        tree={},
+    )
+    rule_id = seed_no_inv.evidence_admission_policy.rules[0].rule_id
+    prior_object_key = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": "group.members",
+                "cardinality": "many",
+                "allowed_subject_kinds": ["group"],
+                "value": {"kind": "subject", "subject_kinds": ["user"]},
+                "evidence_requirement": "captured",
+                "evidence": ["group.directory"],
+                "inverse": {
+                    "key": {"kind": "object_key", "predicate": "user.email"},
+                    "evidence_rules": [rule_id],
+                    "stale_after": "P7D",
+                    "description": "User absent from directory",
+                },
+            }
+        ),
+        tree={},
+    )
+    tree_obj_key = {
+        claim_type_path(prior_object_key.predicate): render_claim_type(prior_object_key)
+    }
+
+    # Direction 1: object_key -> object across raw, YAML, and SDK (stale "predicate" stripped!)
+    raw_to_obj, attr_to_obj = lower_claim_type_input_with_attribution(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": "group.members",
+                "inverse": {"key": {"kind": "object"}},
+            }
+        ),
+        tree=tree_obj_key,
+    )
+    assert raw_to_obj.inverse is not None
+    assert isinstance(raw_to_obj.inverse.key, ClaimInverseObjectKey)
+    assert raw_to_obj.inverse.description == "User absent from directory"
+    assert raw_to_obj.inverse.stale_after == prior_object_key.inverse.stale_after  # type: ignore[union-attr]
+    assert raw_to_obj.inverse.evidence_rules == (rule_id,)
+    assert attr_to_obj["inverse"] == "explicit"
+    assert attr_to_obj["inverse.key"] == "explicit"
+    assert attr_to_obj["inverse.key.kind"] == "explicit"
+    assert attr_to_obj["inverse.description"] == "inherited"
+    assert attr_to_obj["inverse.evidence_rules"] == "inherited"
+    assert attr_to_obj["inverse.stale_after"] == "inherited"
+
+    yaml_to_obj_entry = VocabularyField.model_validate({"inverse": {"key": {"kind": "object"}}})
+    yaml_to_obj = lower_entry(prior_object_key.predicate, yaml_to_obj_entry, prior_object_key)
+    assert claim_type_digest(yaml_to_obj) == claim_type_digest(raw_to_obj)
+
+    class User(Subject):
+        kind: ClassVar[str] = "user"
+        email: Annotated[str, Field(key=True)]
+
+    class GroupToObject(Subject):
+        kind: ClassVar[str] = "group"
+        members: Annotated[
+            list[Ref[User]],
+            Field(policy=ClaimPolicy(inverse={"key": {"kind": "object"}})),
+        ]
+
+    sdk_to_obj = compile_subject_schema(
+        [GroupToObject],
+        existing_kinds={"group": True, "user": True},
+        existing_claim_types={"group.members": prior_object_key},
+    )
+    sdk_ct_obj = next(c for c in sdk_to_obj.claim_types if c.predicate == "group.members")
+    assert claim_type_digest(sdk_ct_obj.claim_type) == claim_type_digest(raw_to_obj)
+    assert sdk_ct_obj.attribution["inverse"] == "explicit"
+    assert sdk_ct_obj.attribution["inverse.key"] == "explicit"
+    assert sdk_ct_obj.attribution["inverse.description"] == "inherited"
+
+    # Direction 2: object -> object_key + stale_after="P5D" propagates "explicit" upward!
+    tree_obj = {claim_type_path(raw_to_obj.predicate): render_claim_type(raw_to_obj)}
+    raw_to_part, attr_to_part = lower_claim_type_input_with_attribution(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": "group.members",
+                "inverse": {
+                    "key": {"kind": "object_key", "predicate": "user.email"},
+                    "stale_after": "P5D",
+                },
+            }
+        ),
+        tree=tree_obj,
+    )
+    assert raw_to_part.inverse is not None
+    assert isinstance(raw_to_part.inverse.key, ClaimInverseObjectKeyPart)
+    assert raw_to_part.inverse.key.predicate == "user.email"
+    assert raw_to_part.inverse.stale_after is not None
+    assert raw_to_part.inverse.stale_after.microseconds == 5 * 86_400_000_000
+    assert raw_to_part.inverse.description == "User absent from directory"
+    assert attr_to_part["inverse"] == "explicit"
+    assert attr_to_part["inverse.key"] == "explicit"
+    assert attr_to_part["inverse.key.kind"] == "explicit"
+    assert attr_to_part["inverse.key.predicate"] == "explicit"
+    assert attr_to_part["inverse.stale_after"] == "explicit"
+    assert attr_to_part["inverse.evidence_rules"] == "inherited"
+    assert attr_to_part["inverse.description"] == "inherited"
+
+    yaml_to_part_entry = VocabularyField.model_validate(
+        {
+            "inverse": {
+                "key": {"kind": "object_key", "predicate": "user.email"},
+                "stale_after": "P5D",
+            }
+        }
+    )
+    yaml_to_part = lower_entry(raw_to_obj.predicate, yaml_to_part_entry, raw_to_obj)
+    assert claim_type_digest(yaml_to_part) == claim_type_digest(raw_to_part)
+
+    class GroupToPart(Subject):
+        kind: ClassVar[str] = "group"
+        members: Annotated[
+            list[Ref[User]],
+            Field(
+                policy=ClaimPolicy(
+                    inverse={
+                        "key": {"kind": "object_key", "predicate": "user.email"},
+                        "stale_after": "P5D",
+                    }
+                )
+            ),
+        ]
+
+    sdk_to_part = compile_subject_schema(
+        [GroupToPart],
+        existing_kinds={"group": True, "user": True},
+        existing_claim_types={"group.members": raw_to_obj},
+    )
+    sdk_ct_part = next(c for c in sdk_to_part.claim_types if c.predicate == "group.members")
+    assert claim_type_digest(sdk_ct_part.claim_type) == claim_type_digest(raw_to_part)
+    assert sdk_ct_part.attribution["inverse"] == "explicit"
+    assert sdk_ct_part.attribution["inverse.key"] == "explicit"
+    assert sdk_ct_part.attribution["inverse.stale_after"] == "explicit"
+    assert sdk_ct_part.attribution["inverse.description"] == "inherited"
+
+
+def test_r2_h3b_evidence_freshness_unknown_key_refused_and_inverse_json_schema_strict() -> None:
+    """R2 H3b: unknown freshness keys refuse on all 3 paths; ClaimInverseInput schema strict."""
+    from pydantic import ValidationError
+
+    from cruxible_client.contracts.claim_type_inputs import ClaimInverseInput
+
+    prior = _rich_predecessor()
+
+    # 1. Unknown key alongside stale_after=None must refuse across raw, YAML, and SDK!
+    with pytest.raises(ValidationError, match="stalee_after"):
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": "waiver.status",
+                "evidence_freshness": {"stale_after": None, "stalee_after": "P3D"},
+            }
+        )
+    with pytest.raises(ValidationError, match="evidence_freshness.tag"):
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": "waiver.status",
+                "evidence_freshness": {"tag": "wrong-tag"},
+            }
+        )
+    with pytest.raises((ValidationError, ValueError), match="stalee_after"):
+        bad_yaml_entry = VocabularyField.model_validate(
+            {"evidence_freshness": {"stale_after": None, "stalee_after": "P3D"}}
+        )
+        lower_entry(prior.predicate, bad_yaml_entry, prior)
+
+    class BadFreshSDK(Subject):
+        kind: ClassVar[str] = "waiver"
+        status: Annotated[
+            Literal["requested", "approved", "revoked"],
+            Field(
+                policy=ClaimPolicy(evidence_freshness={"stale_after": None, "stalee_after": "P3D"})
+            ),
+        ]
+
+    with pytest.raises((SchemaDefinitionError, ValidationError, ValueError), match="stalee_after"):
+        compile_subject_schema(
+            [BadFreshSDK],
+            existing_kinds={"waiver": True},
+            existing_claim_types={"waiver.status": prior},
+        )
+
+    # 2. ClaimInverseInput JSON schema keeps key/evidence_rules optional but rejects null/[].
+    schema = ClaimInverseInput.model_json_schema()
+    assert "key" not in schema.get("required", [])
+    assert "evidence_rules" not in schema.get("required", [])
+    key_schema = schema["properties"]["key"]
+    assert "default" not in key_schema
+    assert "anyOf" not in key_schema
+    assert all(branch.get("type") != "null" for branch in key_schema.get("oneOf", []))
+    rules_schema = schema["properties"]["evidence_rules"]
+    assert "default" not in rules_schema
+    assert rules_schema["type"] == "array"
+    assert rules_schema["minItems"] == 1
+    assert "anyOf" not in rules_schema
+    # Runtime still allows empty partial inverse while rejecting explicit null / [].
+    empty_inv = ClaimInverseInput.model_validate({})
+    assert empty_inv.model_fields_set == set()
+    with pytest.raises(ValidationError):
+        ClaimInverseInput.model_validate({"key": None})
+    with pytest.raises(ValidationError):
+        ClaimInverseInput.model_validate({"evidence_rules": None})
+    with pytest.raises(ValidationError):
+        ClaimInverseInput.model_validate({"evidence_rules": []})

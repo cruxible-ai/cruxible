@@ -2746,6 +2746,19 @@ class _Planner:
         SubjectKinds and ClaimTypes inside the exact same atomic proposal.
         """
         if not self.request.definitions:
+            if self.request.authoring_origins:
+                raise _refuse(
+                    "cruxible.authoring.invalid_authoring_origins",
+                    (
+                        "authoring_origins cannot be supplied when no definitions are included "
+                        "in the write"
+                    ),
+                    field_path="$.authoring_origins",
+                    repair=(
+                        "Omit authoring_origins or include the matching ClaimType/SubjectKind "
+                        "definitions."
+                    ),
+                )
             return
         from cruxible_client.contracts.authoring.inputs import (
             AuthoringInputError,
@@ -2834,7 +2847,7 @@ class _Planner:
                         repair="Re-read the definition and rebuild against the new head",
                     )
         self.plan.definition_members.extend(lowered_set.members)
-        self._collect_definition_authoring_origins()
+        self._collect_definition_authoring_origins(lowered_set.members)
 
         predicates = dict(self.vocabulary.predicates)
         kinds = set(self.vocabulary.kinds)
@@ -2912,76 +2925,127 @@ class _Planner:
                 kind_keys=self.vocabulary.kind_keys,
             )
 
-    def _collect_definition_authoring_origins(self) -> None:
-        """Compute/validate per-member authoring origins for submitted definitions."""
-        from cruxible_client.contracts.authoring.inputs import (
-            ClaimTypeInput,
-            ClaimTypeSuccessionInput,
-            SubjectKindInput,
+    def _collect_definition_authoring_origins(self, lowered_members: Sequence[Any]) -> None:
+        """Validate submitted authoring origins and derive baselines for all definitions."""
+        from cruxible_client.contracts.authoring.models import (
+            ClaimTypeAuthoringPayload,
+            ClaimTypeSuccessionMember,
+            SubjectKindAuthoringPayload,
         )
         from cruxible_client.contracts.claim_type_inputs import (
-            ClaimTypeInputRecord,
             ValueOrigin,
-            claim_type_input_defaults_with_attribution,
+            infer_claim_type_baseline_attribution,
+            infer_subject_kind_baseline_attribution,
+            validate_claim_type_authoring_origins,
+            validate_subject_kind_authoring_origins,
         )
         from cruxible_client.contracts.claim_types import claim_type_path, parse_claim_type
-        from cruxible_client.contracts.errors import FormatError
+        from cruxible_client.contracts.subject_kinds import (
+            SubjectKindKeys,
+            SubjectKindMinted,
+            subject_kind_digest,
+        )
 
         submitted = self.request.authoring_origins
         collected: dict[str, dict[str, ValueOrigin]] = {}
-        for defn in self.request.definitions:
-            if isinstance(defn, (ClaimTypeInput, ClaimTypeSuccessionInput)):
-                ct_or_rec = defn.claim_type if isinstance(defn, ClaimTypeInput) else defn.successor
-                path = claim_type_path(ct_or_rec.predicate)
+        valid_paths: set[str] = set()
+
+        for member in lowered_members:
+            if isinstance(member, (ClaimTypeAuthoringPayload, ClaimTypeSuccessionMember)):
+                ct = (
+                    member.claim_type
+                    if isinstance(member, ClaimTypeAuthoringPayload)
+                    else member.successor
+                )
+                path = claim_type_path(ct.predicate)
+                valid_paths.add(path)
+                prev_raw = self.instance.blob_at(self.read_at.git_oid, path)
+                prev_ct = None if prev_raw is None else parse_claim_type(prev_raw, path=path)
+                action: Literal["created", "revised", "unchanged", "retired"] = (
+                    "retired"
+                    if ct.lifecycle.state == "retired"
+                    else ("created" if prev_ct is None else "revised")
+                )
                 if path in submitted:
-                    collected[path] = dict(submitted[path])
-                elif isinstance(ct_or_rec, ClaimTypeInputRecord):
-                    prev_raw = self.instance.blob_at(self.read_at.git_oid, path)
-                    prev_ct = None if prev_raw is None else parse_claim_type(prev_raw, path=path)
                     try:
-                        _, attr = claim_type_input_defaults_with_attribution(ct_or_rec, prev_ct)
-                    except (FormatError, ValueError):
-                        continue
-                    if "contracts" not in attr and "evidence_admission_policy" in attr:
-                        attr["contracts"] = attr["evidence_admission_policy"]
-                    collected[path] = attr
-            elif isinstance(defn, SubjectKindInput):
-                sk_path = subject_kind_path(defn.name)
-                if sk_path in submitted:
-                    collected[sk_path] = dict(submitted[sk_path])
+                        collected[path] = validate_claim_type_authoring_origins(
+                            submitted[path],
+                            before=prev_ct,
+                            after=ct,
+                            action=action,
+                        )
+                    except ValueError as exc:
+                        raise _refuse(
+                            "cruxible.authoring.invalid_authoring_origins",
+                            str(exc),
+                            field_path=f"$.authoring_origins[{path!r}]",
+                            repair=(
+                                "Supply valid per-field authoring_origins matching the definition, "
+                                "or omit authoring_origins to let the daemon derive the baseline."
+                            ),
+                        ) from exc
                 else:
-                    prev_raw = self.instance.blob_at(self.read_at.git_oid, sk_path)
-                    if prev_raw is None:
-                        collected[sk_path] = {
-                            "kind": "explicit",
-                            "identity_rule": "explicit",
-                            "keys": "explicit" if defn.keys else "defaulted",
-                            "minted": "explicit" if defn.minted else "defaulted",
-                            "uniqueness": (
-                                "explicit" if defn.uniqueness is not None else "defaulted"
+                    collected[path] = infer_claim_type_baseline_attribution(
+                        prev_ct, ct, action=action
+                    )
+            elif isinstance(member, SubjectKindAuthoringPayload):
+                sk_path = subject_kind_path(member.name)
+                valid_paths.add(sk_path)
+                prev_raw = self.instance.blob_at(self.read_at.git_oid, sk_path)
+                prev_sk = None if prev_raw is None else parse_subject_kind(prev_raw, path=sk_path)
+                rule: SubjectKindKeys | SubjectKindMinted = (
+                    SubjectKindMinted()
+                    if member.minted
+                    else SubjectKindKeys(
+                        parts=member.key_rules(),
+                        uniqueness=member.uniqueness or "unique",
+                    )
+                )
+                after_sk = SubjectKind(
+                    identity=ArtifactIdentity(kind="SubjectKind", name=member.name),
+                    description=member.description,
+                    identity_rule=rule,
+                    lifecycle=ArtifactLifecycle(
+                        state="retired" if member.retire else "live",
+                        predecessor_digest=(
+                            None if prev_sk is None else subject_kind_digest(prev_sk).tagged
+                        ),
+                    ),
+                )
+                if sk_path in submitted:
+                    try:
+                        collected[sk_path] = validate_subject_kind_authoring_origins(
+                            submitted[sk_path],
+                            before=prev_sk,
+                            after=after_sk,
+                        )
+                    except ValueError as exc:
+                        raise _refuse(
+                            "cruxible.authoring.invalid_authoring_origins",
+                            str(exc),
+                            field_path=f"$.authoring_origins[{sk_path!r}]",
+                            repair=(
+                                "Supply valid per-field authoring_origins matching the definition, "
+                                "or omit authoring_origins to let the daemon derive the baseline."
                             ),
-                            "description": (
-                                "explicit" if defn.description is not None else "defaulted"
-                            ),
-                        }
-                    else:
-                        collected[sk_path] = {
-                            "kind": "inherited",
-                            "identity_rule": (
-                                "explicit" if (defn.keys or defn.minted) else "inherited"
-                            ),
-                            "keys": "explicit" if defn.keys else "inherited",
-                            "minted": "explicit" if defn.minted else "inherited",
-                            "uniqueness": (
-                                "explicit" if defn.uniqueness is not None else "inherited"
-                            ),
-                            "description": (
-                                "explicit" if defn.description is not None else "inherited"
-                            ),
-                        }
-        for extra_path, extra_origins in submitted.items():
-            if extra_path not in collected:
-                collected[extra_path] = dict(extra_origins)
+                        ) from exc
+                else:
+                    collected[sk_path] = infer_subject_kind_baseline_attribution(prev_sk, after_sk)
+
+        for extra_path in submitted:
+            if extra_path not in valid_paths:
+                raise _refuse(
+                    "cruxible.authoring.invalid_authoring_origins",
+                    (
+                        f"authoring_origins path {extra_path!r} does not match any "
+                        "ClaimType or SubjectKind definition in this write"
+                    ),
+                    field_path="$.authoring_origins",
+                    repair=(
+                        "Only supply authoring_origins for ClaimType or SubjectKind "
+                        "definitions included in this write."
+                    ),
+                )
         self.plan.authoring_origins.update(collected)
 
     def _plan_sources(self) -> None:
@@ -8070,6 +8134,7 @@ def _service_write(
         reference_expectations=lowered.expectations or None,
         intent_id=operation,
     )
+    prior_proposal_id = view.intent.candidate_status.proposal_id
     # This write activates what it admits, in this request: its submission is
     # handed to that activation instead of read back.
     handoff = SettlementHandoff(instance.prepared_evaluations)
@@ -8179,13 +8244,22 @@ def _service_write(
         )
     assert status.proposal_id is not None
     proposal_id = status.proposal_id
-    if plan.authoring_origins and status.candidate_digest is not None:
-        _persist_authoring_origins(
+    reused_existing_admission = (
+        prior_proposal_id is not None and prior_proposal_id == proposal_id
+    ) or _admission_predates_timestamp(instance, proposal_id, timestamp)
+    if (
+        plan.authoring_origins or request.authoring_origins
+    ) and status.candidate_digest is not None:
+        origins_refusal = _persist_authoring_origins(
             instance,
             proposal_id=proposal_id,
             candidate_digest=status.candidate_digest,
             origins=plan.authoring_origins,
+            caller_supplied_origins=bool(request.authoring_origins),
+            reused_existing_admission=reused_existing_admission,
         )
+        if origins_refusal is not None:
+            return refuse(origins_refusal)
     if plan.repin_planners:
         instance.mark_repin_proposal_epoch(proposal_id)
     evaluated_at = _evaluated_head(instance, intent, head)
@@ -8332,13 +8406,22 @@ def _service_write(
             else:
                 # Only a Procedure's proposal recompiles to already-live; a write's names one.
                 assert receipt.proposal_id is not None
-                if plan.authoring_origins and receipt.candidate_digest is not None:
-                    _persist_authoring_origins(
+                if (
+                    plan.authoring_origins or request.authoring_origins
+                ) and receipt.candidate_digest is not None:
+                    recompiled_reused = _admission_predates_timestamp(
+                        instance, receipt.proposal_id, timestamp
+                    )
+                    recompiled_refusal = _persist_authoring_origins(
                         instance,
                         proposal_id=receipt.proposal_id,
                         candidate_digest=receipt.candidate_digest,
                         origins=plan.authoring_origins,
+                        caller_supplied_origins=bool(request.authoring_origins),
+                        reused_existing_admission=recompiled_reused,
                     )
+                    if recompiled_refusal is not None:
+                        return refuse(recompiled_refusal)
                 checked_at = instance.coordinate_for_oid(receipt.accepted_coordinate.git_oid)
                 approval = _approval(
                     instance,
@@ -8519,22 +8602,99 @@ def _service_write(
     )
 
 
+def _admission_predates_timestamp(
+    instance: PlaybillInstance,
+    proposal_id: str,
+    timestamp: str,
+) -> bool:
+    """Return True if ``proposal_id`` already had an admission recorded before ``timestamp``."""
+    from cruxible_client.contracts.errors import ProposalIntegrityError, ProposalNotFoundError
+
+    try:
+        admission = instance.proposal_evidence().read_admission(proposal_id)
+    except (ProposalNotFoundError, ProposalIntegrityError):
+        return False
+    return admission.admitted_at < timestamp
+
+
 def _persist_authoring_origins(
     instance: PlaybillInstance,
     *,
     proposal_id: str,
     candidate_digest: str,
     origins: Mapping[str, Mapping[str, Literal["explicit", "defaulted", "inferred", "inherited"]]],
-) -> None:
-    """Persist candidate-bound authoring origins restricted to this candidate's member paths."""
-    if not origins:
-        return
+    caller_supplied_origins: bool = False,
+    reused_existing_admission: bool = False,
+) -> WriteRefusal | None:
+    """Persist candidate-bound authoring origins without ever mutating an existing admission.
+
+    Returns ``None`` on fresh persistence or idempotent identical replay, and a
+    coded :class:`WriteRefusal` when a replay supplies conflicting attribution
+    against an already-admitted proposal.
+    """
+    from cruxible_core.proposals.proposal_evidence import AuthoringOriginsConflictError
+
     evidence = instance.proposal_evidence()
     candidate = evidence.read_candidate(candidate_digest)
     member_paths = {member.path for member in candidate.members}
-    filtered = {path: dict(fields) for path, fields in origins.items() if path in member_paths}
-    if filtered:
+    filtered = {
+        path: dict(fields) for path, fields in origins.items() if path in member_paths and fields
+    }
+
+    if evidence.has_authoring_origins(proposal_id):
+        existing = evidence.read_authoring_origins(proposal_id, candidate_digest)
+        if existing == filtered:
+            return None
+        if caller_supplied_origins:
+            return WriteRefusal(
+                code="cruxible.proposal.authoring_origins_conflict",
+                message=(
+                    f"Proposal {proposal_id} already exists for this candidate with different "
+                    "authoring attribution; existing immutable proposal evidence was preserved."
+                ),
+                field_path="$.authoring_origins",
+                repair=(
+                    "Inspect the existing proposal or resubmit with a distinct rationale "
+                    "(because=)."
+                ),
+            )
+        return None
+
+    if reused_existing_admission:
+        if caller_supplied_origins:
+            return WriteRefusal(
+                code="cruxible.proposal.authoring_origins_conflict",
+                message=(
+                    f"Proposal {proposal_id} was already admitted without stored authoring "
+                    "origins; immutable proposal evidence cannot be retroactively mutated."
+                ),
+                field_path="$.authoring_origins",
+                repair=(
+                    "Inspect the existing proposal or resubmit with a distinct rationale "
+                    "(because=)."
+                ),
+            )
+        return None
+
+    if not filtered:
+        return None
+    try:
         evidence.write_authoring_origins(proposal_id, candidate_digest, filtered)
+    except AuthoringOriginsConflictError:
+        if caller_supplied_origins:
+            return WriteRefusal(
+                code="cruxible.proposal.authoring_origins_conflict",
+                message=(
+                    f"Proposal {proposal_id} already exists for this candidate with different "
+                    "authoring attribution; existing immutable proposal evidence was preserved."
+                ),
+                field_path="$.authoring_origins",
+                repair=(
+                    "Inspect the existing proposal or resubmit with a distinct rationale "
+                    "(because=)."
+                ),
+            )
+    return None
 
 
 def _already_done(
