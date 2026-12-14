@@ -1925,6 +1925,14 @@
                 "title": "Candidate Digest",
                 "type": "string"
               },
+              "code_diffs": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/ReviewedProviderCodeDiff"
+                },
+                "title": "Code Diffs",
+                "type": "array"
+              },
               "compiler_upgrade": {
                 "anyOf": [
                   {
@@ -2083,6 +2091,11 @@
                 },
                 "title": "Rejection Reason Counts",
                 "type": "object"
+              },
+              "requires_admin": {
+                "default": false,
+                "title": "Requires Admin",
+                "type": "boolean"
               },
               "settlement_base": {
                 "$ref": "#/$defs/AcceptedCoordinate"
@@ -2278,6 +2291,106 @@
               "dependency_proof_refs"
             ],
             "title": "ReviewedMember",
+            "type": "object"
+          },
+          "ReviewedProviderCodeDiff": {
+            "additionalProperties": false,
+            "description": "Staged executable code summary and source/unified diff for one Provider member.",
+            "properties": {
+              "action": {
+                "enum": [
+                  "created",
+                  "revised",
+                  "retired"
+                ],
+                "title": "Action",
+                "type": "string"
+              },
+              "artifact_kind": {
+                "enum": [
+                  "cas_python",
+                  "cas_wheel",
+                  "package"
+                ],
+                "title": "Artifact Kind",
+                "type": "string"
+              },
+              "build": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Build"
+              },
+              "diff": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Diff"
+              },
+              "diff_truncated": {
+                "default": false,
+                "title": "Diff Truncated",
+                "type": "boolean"
+              },
+              "filename": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Filename"
+              },
+              "predecessor_source_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Predecessor Source Digest"
+              },
+              "provider": {
+                "title": "Provider",
+                "type": "string"
+              },
+              "source_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Digest"
+              }
+            },
+            "required": [
+              "provider",
+              "action",
+              "artifact_kind"
+            ],
+            "title": "ReviewedProviderCodeDiff",
             "type": "object"
           },
           "SemanticFieldDelta": {
@@ -5223,6 +5336,7 @@
                 "procedure": "#/$defs/ProcedureInput",
                 "procedure_mandate": "#/$defs/ProcedureMandateInput",
                 "procedure_runtime_policy": "#/$defs/ProcedureRuntimePolicyInput",
+                "provider_code": "#/$defs/ProviderCodeInput",
                 "query_definition": "#/$defs/QueryDefinitionInput",
                 "runbook": "#/$defs/RunbookInput",
                 "source": "#/$defs/SourceInput",
@@ -5281,6 +5395,9 @@
               },
               {
                 "$ref": "#/$defs/CapabilityInput"
+              },
+              {
+                "$ref": "#/$defs/ProviderCodeInput"
               },
               {
                 "$ref": "#/$defs/ChangeSetInput"
@@ -6797,6 +6914,7 @@
                       "procedure": "#/$defs/ProcedureInput",
                       "procedure_mandate": "#/$defs/ProcedureMandateInput",
                       "procedure_runtime_policy": "#/$defs/ProcedureRuntimePolicyInput",
+                      "provider_code": "#/$defs/ProviderCodeInput",
                       "query_definition": "#/$defs/QueryDefinitionInput",
                       "runbook": "#/$defs/RunbookInput",
                       "source": "#/$defs/SourceInput",
@@ -6861,6 +6979,9 @@
                     },
                     {
                       "$ref": "#/$defs/CapabilityInput"
+                    },
+                    {
+                      "$ref": "#/$defs/ProviderCodeInput"
                     },
                     {
                       "$ref": "#/$defs/ProcedureInput"
@@ -11821,6 +11942,136 @@
             "title": "Pep503Normalizer",
             "type": "object"
           },
+          "PipelineCasBindingMeta": {
+            "additionalProperties": false,
+            "description": "Deterministic pipeline-to-reducer binding metadata pinned by a CAS Python Provider.",
+            "properties": {
+              "capture_inputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Capture Inputs",
+                "type": "array"
+              },
+              "description": {
+                "default": "",
+                "title": "Description",
+                "type": "string"
+              },
+              "function_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Function Name",
+                "type": "string"
+              },
+              "input_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Input Contract",
+                "type": "string"
+              },
+              "item_holds": {
+                "default": false,
+                "title": "Item Holds",
+                "type": "boolean"
+              },
+              "observed_at_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At Field"
+              },
+              "operation_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Operation Name",
+                "type": "string"
+              },
+              "optional_files": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Optional Files",
+                "type": "array"
+              },
+              "out_capture_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": "reduced",
+                "title": "Out Capture Field"
+              },
+              "output_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Output Contract",
+                "type": "string"
+              },
+              "record_sets": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Record Sets",
+                "type": "array"
+              },
+              "refusals": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Refusals",
+                "type": "object"
+              },
+              "serves": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "title": "Serves",
+                "type": "array"
+              },
+              "steps": {
+                "default": [],
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "type": "array"
+                },
+                "title": "Steps",
+                "type": "array"
+              }
+            },
+            "required": [
+              "function_name",
+              "operation_name",
+              "serves",
+              "input_contract",
+              "output_contract"
+            ],
+            "title": "PipelineCasBindingMeta",
+            "type": "object"
+          },
           "Presence": {
             "additionalProperties": false,
             "description": "Whether the referenced value is ``present`` (or ``absent``).",
@@ -12776,6 +13027,180 @@
               "project"
             ],
             "title": "ProjectStep",
+            "type": "object"
+          },
+          "ProviderCasWheelDependencyPin": {
+            "additionalProperties": false,
+            "description": "One dependency wheel stored in instance CAS alongside a staged provider wheel.",
+            "properties": {
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "sha256": {
+                "title": "Sha256",
+                "type": "string"
+              },
+              "version": {
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "filename",
+              "sha256"
+            ],
+            "title": "ProviderCasWheelDependencyPin",
+            "type": "object"
+          },
+          "ProviderCodeInput": {
+            "additionalProperties": false,
+            "description": "Stage pipeline-private executable Provider code (CAS ``.py`` or ``.whl``) atomically.",
+            "properties": {
+              "artifact_kind": {
+                "enum": [
+                  "cas_python",
+                  "cas_wheel"
+                ],
+                "title": "Artifact Kind",
+                "type": "string"
+              },
+              "control_domain": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Control Domain"
+              },
+              "dependency_wheels": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/ProviderCasWheelDependencyPin"
+                },
+                "title": "Dependency Wheels",
+                "type": "array"
+              },
+              "extras": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Extras",
+                "type": "array"
+              },
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "inline_content_base64": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Inline Content Base64"
+              },
+              "inline_dependency_base64": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Inline Dependency Base64",
+                "type": "object"
+              },
+              "inline_lock_base64": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Inline Lock Base64"
+              },
+              "kind": {
+                "const": "provider_code",
+                "default": "provider_code",
+                "title": "Kind",
+                "type": "string"
+              },
+              "lock_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Lock Digest"
+              },
+              "offline": {
+                "default": false,
+                "title": "Offline",
+                "type": "boolean"
+              },
+              "pipeline_binding": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PipelineCasBindingMeta"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "provider_name": {
+                "title": "Provider Name",
+                "type": "string"
+              },
+              "source_digest": {
+                "title": "Source Digest",
+                "type": "string"
+              },
+              "source_sha256": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Sha256"
+              },
+              "version": {
+                "default": "0.1.0",
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider_name",
+              "artifact_kind",
+              "source_digest",
+              "filename"
+            ],
+            "title": "ProviderCodeInput",
             "type": "object"
           },
           "PurlTypeNormalizer": {
@@ -16736,6 +17161,7 @@
                 "procedure": "#/$defs/ProcedureInput",
                 "procedure_mandate": "#/$defs/ProcedureMandateInput",
                 "procedure_runtime_policy": "#/$defs/ProcedureRuntimePolicyInput",
+                "provider_code": "#/$defs/ProviderCodeInput",
                 "query_definition": "#/$defs/QueryDefinitionInput",
                 "runbook": "#/$defs/RunbookInput",
                 "source": "#/$defs/SourceInput",
@@ -16794,6 +17220,9 @@
               },
               {
                 "$ref": "#/$defs/CapabilityInput"
+              },
+              {
+                "$ref": "#/$defs/ProviderCodeInput"
               },
               {
                 "$ref": "#/$defs/ChangeSetInput"
@@ -82744,6 +83173,22 @@
             "type": "string"
           }
         },
+        "code_diffs": {
+          "default": [],
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "code_diffs",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/ReviewedProviderCodeDiff"
+            },
+            "title": "Code Diffs",
+            "type": "array"
+          }
+        },
         "compiler_upgrade": {
           "default": null,
           "default_json_serializable": true,
@@ -83039,6 +83484,19 @@
             },
             "title": "Rejection Reason Counts",
             "type": "object"
+          }
+        },
+        "requires_admin": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "requires_admin",
+          "required": false,
+          "schema": {
+            "default": false,
+            "title": "Requires Admin",
+            "type": "boolean"
           }
         },
         "settlement_base": {
@@ -83962,6 +84420,106 @@
             "title": "ReviewedMember",
             "type": "object"
           },
+          "ReviewedProviderCodeDiff": {
+            "additionalProperties": false,
+            "description": "Staged executable code summary and source/unified diff for one Provider member.",
+            "properties": {
+              "action": {
+                "enum": [
+                  "created",
+                  "revised",
+                  "retired"
+                ],
+                "title": "Action",
+                "type": "string"
+              },
+              "artifact_kind": {
+                "enum": [
+                  "cas_python",
+                  "cas_wheel",
+                  "package"
+                ],
+                "title": "Artifact Kind",
+                "type": "string"
+              },
+              "build": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Build"
+              },
+              "diff": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Diff"
+              },
+              "diff_truncated": {
+                "default": false,
+                "title": "Diff Truncated",
+                "type": "boolean"
+              },
+              "filename": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Filename"
+              },
+              "predecessor_source_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Predecessor Source Digest"
+              },
+              "provider": {
+                "title": "Provider",
+                "type": "string"
+              },
+              "source_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Digest"
+              }
+            },
+            "required": [
+              "provider",
+              "action",
+              "artifact_kind"
+            ],
+            "title": "ReviewedProviderCodeDiff",
+            "type": "object"
+          },
           "SemanticFieldDelta": {
             "additionalProperties": false,
             "properties": {
@@ -84059,6 +84617,14 @@
           "candidate_digest": {
             "title": "Candidate Digest",
             "type": "string"
+          },
+          "code_diffs": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/ReviewedProviderCodeDiff"
+            },
+            "title": "Code Diffs",
+            "type": "array"
           },
           "compiler_upgrade": {
             "anyOf": [
@@ -84218,6 +84784,11 @@
             },
             "title": "Rejection Reason Counts",
             "type": "object"
+          },
+          "requires_admin": {
+            "default": false,
+            "title": "Requires Admin",
+            "type": "boolean"
           },
           "settlement_base": {
             "$ref": "#/$defs/AcceptedCoordinate"
@@ -84437,6 +85008,22 @@
             },
             "title": "Cited Texts",
             "type": "object"
+          }
+        },
+        "code_diffs": {
+          "default": [],
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "code_diffs",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/ReviewedProviderCodeDiff"
+            },
+            "title": "Code Diffs",
+            "type": "array"
           }
         },
         "counts": {
@@ -84766,6 +85353,19 @@
             ],
             "title": "Required Tier",
             "type": "string"
+          }
+        },
+        "requires_admin": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "requires_admin",
+          "required": false,
+          "schema": {
+            "default": false,
+            "title": "Requires Admin",
+            "type": "boolean"
           }
         },
         "settlement_base": {
@@ -86627,6 +87227,18 @@
                 "title": "Capture Contracts",
                 "type": "array"
               },
+              "code_diff": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Code Diff"
+              },
               "control_domain": {
                 "title": "Control Domain",
                 "type": "string"
@@ -86642,7 +87254,9 @@
                   {
                     "enum": [
                       "registry",
-                      "local"
+                      "local",
+                      "cas_python",
+                      "cas_wheel"
                     ],
                     "type": "string"
                   },
@@ -86676,6 +87290,18 @@
               "provider": {
                 "title": "Provider",
                 "type": "string"
+              },
+              "source_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Digest"
               },
               "version": {
                 "anyOf": [
@@ -87133,6 +87759,106 @@
             "title": "ReviewTriggerDefinition",
             "type": "object"
           },
+          "ReviewedProviderCodeDiff": {
+            "additionalProperties": false,
+            "description": "Staged executable code summary and source/unified diff for one Provider member.",
+            "properties": {
+              "action": {
+                "enum": [
+                  "created",
+                  "revised",
+                  "retired"
+                ],
+                "title": "Action",
+                "type": "string"
+              },
+              "artifact_kind": {
+                "enum": [
+                  "cas_python",
+                  "cas_wheel",
+                  "package"
+                ],
+                "title": "Artifact Kind",
+                "type": "string"
+              },
+              "build": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Build"
+              },
+              "diff": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Diff"
+              },
+              "diff_truncated": {
+                "default": false,
+                "title": "Diff Truncated",
+                "type": "boolean"
+              },
+              "filename": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Filename"
+              },
+              "predecessor_source_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Predecessor Source Digest"
+              },
+              "provider": {
+                "title": "Provider",
+                "type": "string"
+              },
+              "source_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Digest"
+              }
+            },
+            "required": [
+              "provider",
+              "action",
+              "artifact_kind"
+            ],
+            "title": "ReviewedProviderCodeDiff",
+            "type": "object"
+          },
           "ShownObject": {
             "additionalProperties": false,
             "description": "An object value, shown whole: ``object`` is the value itself, never cut.\n\nThe wrapper is what keeps an object value from reading as a marker: an\nobject Claim holding ``{\"preview\": \"cover\", \"length\": 600}`` is shown as\n``{\"object\": {\"preview\": \"cover\", \"length\": 600}}`` and reads back as that\nobject. Nothing inside ``object`` is interpreted.",
@@ -87333,6 +88059,14 @@
             "title": "Cited Texts",
             "type": "object"
           },
+          "code_diffs": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/ReviewedProviderCodeDiff"
+            },
+            "title": "Code Diffs",
+            "type": "array"
+          },
           "counts": {
             "$ref": "#/$defs/ReviewSummaryCounts"
           },
@@ -87501,6 +88235,11 @@
             ],
             "title": "Required Tier",
             "type": "string"
+          },
+          "requires_admin": {
+            "default": false,
+            "title": "Requires Admin",
+            "type": "boolean"
           },
           "settlement_base": {
             "$ref": "#/$defs/AcceptedCoordinate"
@@ -113501,6 +114240,268 @@
         "path",
         "predecessor_artifact_digest",
         "semantic_delta"
+      ]
+    },
+    "ReviewedProviderCodeDiff": {
+      "fields": {
+        "action": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "action",
+          "required": true,
+          "schema": {
+            "enum": [
+              "created",
+              "revised",
+              "retired"
+            ],
+            "title": "Action",
+            "type": "string"
+          }
+        },
+        "artifact_kind": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "artifact_kind",
+          "required": true,
+          "schema": {
+            "enum": [
+              "cas_python",
+              "cas_wheel",
+              "package"
+            ],
+            "title": "Artifact Kind",
+            "type": "string"
+          }
+        },
+        "build": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "build",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Build"
+          }
+        },
+        "diff": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "diff",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Diff"
+          }
+        },
+        "diff_truncated": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "diff_truncated",
+          "required": false,
+          "schema": {
+            "default": false,
+            "title": "Diff Truncated",
+            "type": "boolean"
+          }
+        },
+        "filename": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "filename",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Filename"
+          }
+        },
+        "predecessor_source_digest": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "predecessor_source_digest",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Predecessor Source Digest"
+          }
+        },
+        "provider": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "provider",
+          "required": true,
+          "schema": {
+            "title": "Provider",
+            "type": "string"
+          }
+        },
+        "source_digest": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "source_digest",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Digest"
+          }
+        }
+      },
+      "json_schema": {
+        "additionalProperties": false,
+        "description": "Staged executable code summary and source/unified diff for one Provider member.",
+        "properties": {
+          "action": {
+            "enum": [
+              "created",
+              "revised",
+              "retired"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "artifact_kind": {
+            "enum": [
+              "cas_python",
+              "cas_wheel",
+              "package"
+            ],
+            "title": "Artifact Kind",
+            "type": "string"
+          },
+          "build": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Build"
+          },
+          "diff": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Diff"
+          },
+          "diff_truncated": {
+            "default": false,
+            "title": "Diff Truncated",
+            "type": "boolean"
+          },
+          "filename": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Filename"
+          },
+          "predecessor_source_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Predecessor Source Digest"
+          },
+          "provider": {
+            "title": "Provider",
+            "type": "string"
+          },
+          "source_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Digest"
+          }
+        },
+        "required": [
+          "provider",
+          "action",
+          "artifact_kind"
+        ],
+        "title": "ReviewedProviderCodeDiff",
+        "type": "object"
+      },
+      "required_fields": [
+        "action",
+        "artifact_kind",
+        "provider"
       ]
     },
     "RunCompleteness": {
