@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -86,6 +87,8 @@ def _load_private_key(path: Path) -> Ed25519PrivateKey:
 
 @dataclass(frozen=True)
 class LocalEd25519ClaimAttestationSigner:
+    """Client-only local Ed25519 signer for Claim attestations (distinct from approval signing)."""
+
     signer: str
     signing_key_id: str
     private_key_path: Path
@@ -115,6 +118,34 @@ class LocalEd25519ClaimAttestationSigner:
             public_key=public_key,
         )
 
+    @classmethod
+    def from_key(
+        cls,
+        *,
+        signer: str,
+        private_key_path: Path,
+        forbidden_roots: Sequence[Path],
+    ) -> "LocalEd25519ClaimAttestationSigner":
+        """Open a local Claim-attestation signer from its private key file alone.
+
+        Custody and file permissions are checked locally without reading the
+        daemon's principal registry. ``signing_key_id`` is derived from the
+        Ed25519 public key (``sha256:<hex>``); attestation preparation checks it
+        against the authenticated actor's registered principal before signing.
+        """
+
+        _outside_roots(private_key_path, forbidden_roots)
+        private_key = _load_private_key(private_key_path)
+        raw_public = private_key.public_key().public_bytes_raw()
+        public_key = raw_public.hex()
+        signing_key_id = f"sha256:{hashlib.sha256(raw_public).hexdigest()}"
+        return cls(
+            signer=signer,
+            signing_key_id=signing_key_id,
+            private_key_path=private_key_path.resolve(strict=True),
+            public_key=public_key,
+        )
+
     def sign_claim_attestation_v2(
         self,
         statement: ClaimAttestationStatement,
@@ -128,6 +159,27 @@ class LocalEd25519ClaimAttestationSigner:
             raise SigningKeyError("ClaimAttestationV1 key changed after signer initialization")
         signature = private_key.sign(claim_attestation_v2_statement_bytes(statement)).hex()
         return ClaimAttestation(statement=statement, signature=signature)
+
+
+def _assert_claim_attestation_signer(signer: Any) -> ClaimAttestationSigner:
+    """Refuse proposal approval signers or malformed objects on Claim-attestation paths."""
+
+    if (
+        hasattr(signer, "sign_claim_attestation_v2")
+        and callable(signer.sign_claim_attestation_v2)
+        and isinstance(getattr(signer, "signer", None), str)
+        and isinstance(getattr(signer, "signing_key_id", None), str)
+    ):
+        return signer  # type: ignore[no-any-return]
+    if hasattr(signer, "signer_id") and hasattr(signer, "sign"):
+        raise TypeError(
+            "Claim attestations require a ClaimAttestationSigner (from "
+            "cx.attestation_signer()), not a proposal ApprovalSigner (from cx.signer())"
+        )
+    raise TypeError(
+        "Claim attestations require a ClaimAttestationSigner (from cx.attestation_signer()), "
+        f"got {type(signer).__name__}"
+    )
 
 
 def local_attestation_signer_from_environment(
@@ -307,6 +359,7 @@ def prepare_claim_attestation(
 ) -> ClaimAttestation:
     """Bind and sign an exact accepted Claim without appending or accepting it."""
 
+    signer = _assert_claim_attestation_signer(signer)
     whoami = client.whoami(instance_id)
     principals = principal_records(client, instance_id)
     principal = next(
@@ -432,6 +485,7 @@ def attest_claim(
     Claim's own evidence.
     """
 
+    signer = _assert_claim_attestation_signer(signer)
     claim = claim_id.removeprefix("Claim:")
     pinned_referent = referent_coordinate
     captures: tuple[ClaimAttestationCaptureReference, ...] = ()

@@ -1201,25 +1201,27 @@ An observation counts at the time its Claim version was accepted, or at that ver
 
 ```text
 attest(
-    claim: ClaimRef | str,
+    claim: ClaimRef | SlotRef | Ref[Any] | str,
     *,
+    field: str | None = None,
     stance: ClaimStance,
-    signer: ClaimAttestationSigner,
+    signer: ClaimAttestationSigner | None = None,
     because: str | None = None,
     evidence: Evidence | None = None,
     valid_until: datetime | None = None,
 ) -> ClaimAttestationAppendResult
 ```
 
-Signs that the caller examined the exact Claim and appends it once. With neither `because` nor `evidence` it cites the Claim's own evidence; otherwise the daemon first makes or resolves the cited Captures from write's evidence options, at its head, and the statement signs them.
+Signs that the caller examined the exact Claim and appends it once. Accepts a `ClaimRef`, `"CLM-..."` ID, `SlotRef`, or `(Ref(Model, id), field=...)` when the slot is uncontended (contended slots refuse with `cruxible.get.ref_ambiguous` naming the `CLM-...` candidates). When `signer` is omitted, defaults to `cx.attestation_signer()` (strictly distinct from `cx.signer()`). With neither `because` nor `evidence` it cites the Claim's own evidence; otherwise the daemon first makes or resolves the cited Captures from write's evidence options, at its head, and the statement signs them.
 
 **Conditions and effects:** A signed append, never a proposal or generation; does not change the Claim's statement or sign a proposal approval. File and section evidence are read from this context's workspace; unobserved workspace evidence, or a workspace source with no accepted CaptureContract, refuses before signing.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `claim` | Required | Claim ID or typed ClaimRef; typed refs also assert their observed coordinate. |
+| `claim` | Required | Claim ID, `ClaimRef`, `SlotRef`, or `Ref(Model, id)` (paired with `field=`). |
+| `field` | `None` | Field name when `claim` is `Ref(Model, id)` or a `"kind/id"` Subject reference. |
 | `stance` | Required | Signed attestation stance admitted by ClaimStance. |
-| `signer` | Required | Caller-provisioned signing capability of the protocol required by this method. |
+| `signer` | `None` | `ClaimAttestationSigner` (defaults to `cx.attestation_signer()`; refuses `ApprovalSigner`). |
 | `because` | `None` | Your own words, cited as a self-source Capture bound to the Claim. |
 | `evidence` | `None` | One write evidence option: `SelfEvidence`, `SectionEvidence` (with `own_words`), `FileEvidence`, `CaptureEvidence` or `ContractEvidence`. |
 | `valid_until` | `None` | Optional attestation expiry instant. |
@@ -1518,6 +1520,18 @@ signer(principal_id: str | None = None, *, key: str | Path | None = None) -> Loc
 ```
 
 The local approval signer of one principal (default: who this connection acts as), for `proposal.approve(signer=cx.signer("reviewer"), reviewed=review)`. The key is found as the CLI and the MCP server find it: `key`, else `CRUXIBLE_PRINCIPAL_KEY` unless `CRUXIBLE_PRINCIPAL_ID` names another principal, else the settings `cruxible init` or `cruxible principal add` remembered for that principal on this instance, else the folder's identity record when it names it (a local socket connection only), else the default key directory `cruxible init` uses for that principal. It is never another principal's key. The key must sit outside the workspace. Opening it reads nothing from the daemon: `approve` checks it against the signer's registered principal in its challenge and refuses a key the instance does not hold for that principal, or an unknown principal, signing nothing. With no key found it raises `SigningKeyError` naming the repair (`no signing key for principal nobody here; repair: pass cx.signer('nobody', key=FILE), or start this process with its settings loaded: ...`).
+
+<a id="api-cruxible-attestation-signer"></a>
+
+### `Cruxible.attestation_signer`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
+
+```text
+attestation_signer(principal_id: str | None = None, *, key: str | Path | None = None) -> LocalEd25519ClaimAttestationSigner
+```
+
+The local Claim-attestation signer of one principal (default: who this connection acts as), for `cx.attest(...)`. Strictly distinct from `cx.signer()` (proposal approval signing): it signs `ClaimAttestationV1` statements and cannot sign proposal approvals. Uses the same local key lookup as `cx.signer()` (`key`, `CRUXIBLE_PRINCIPAL_KEY`, remembered settings, folder identity, default key directory) and checks custody outside the workspace and daemon state root without reading the principal registry.
 
 <a id="api-cruxible-kits"></a>
 

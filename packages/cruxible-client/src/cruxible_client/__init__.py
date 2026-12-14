@@ -18,6 +18,11 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from cruxible_client import advanced, contracts, errors
     from cruxible_client.authoring.approval import ReviewedProposalPage
+    from cruxible_client.authoring.attestations import (
+        ClaimAttestationSigner,
+        LocalClaimAttestationKeyUnavailable,
+        LocalEd25519ClaimAttestationSigner,
+    )
     from cruxible_client.authoring.cite import CitationSpec, cite
     from cruxible_client.authoring.claim_type_migrations import AffectedClaimDisposition
     from cruxible_client.authoring.coverage_sdk import (
@@ -65,6 +70,10 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "CLEAR": ("cruxible_client.authoring.schema", "CLEAR"),
     "CitationSpec": ("cruxible_client.authoring.cite", "CitationSpec"),
+    "ClaimAttestationSigner": (
+        "cruxible_client.authoring.attestations",
+        "ClaimAttestationSigner",
+    ),
     "ClaimPolicy": ("cruxible_client.authoring.schema", "ClaimPolicy"),
     "ContendedClaimError": ("cruxible_client.authoring.schema", "ContendedClaimError"),
     "CoverageCitedPassage": (
@@ -96,6 +105,14 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
         "FileBundleProposalResult",
     ),
     "GateOutcome": ("cruxible_client.contracts.gate_outcome", "GateOutcome"),
+    "LocalClaimAttestationKeyUnavailable": (
+        "cruxible_client.authoring.attestations",
+        "LocalClaimAttestationKeyUnavailable",
+    ),
+    "LocalEd25519ClaimAttestationSigner": (
+        "cruxible_client.authoring.attestations",
+        "LocalEd25519ClaimAttestationSigner",
+    ),
     "NextDeltaUnavailableError": ("cruxible_client.authoring.sdk", "NextDeltaUnavailableError"),
     "NextPage": ("cruxible_client.authoring.sdk", "NextPage"),
     "PolicyAuthorityDelta": ("cruxible_client.authoring.resolved_output", "PolicyAuthorityDelta"),
@@ -134,6 +151,7 @@ __all__ = [
     "AffectedClaimDisposition",
     "CLEAR",
     "CitationSpec",
+    "ClaimAttestationSigner",
     "ClaimPolicy",
     "ContendedClaimError",
     "CoverageCitedPassage",
@@ -150,6 +168,8 @@ __all__ = [
     "FileBundleCheckReport",
     "FileBundleProposalResult",
     "GateOutcome",
+    "LocalClaimAttestationKeyUnavailable",
+    "LocalEd25519ClaimAttestationSigner",
     "NextDeltaUnavailableError",
     "NextPage",
     "PolicyAuthorityDelta",

@@ -27,6 +27,8 @@ from cruxible_client.authoring.approval import (
 )
 from cruxible_client.authoring.attestations import (
     ClaimAttestationSigner,
+    LocalClaimAttestationKeyUnavailable,
+    LocalEd25519ClaimAttestationSigner,
 )
 from cruxible_client.authoring.blocks import (
     repin_projection_block,
@@ -3769,6 +3771,70 @@ class Cruxible:
             forbidden_roots=() if self._workspace is None else (self._workspace,),
         )
 
+    def attestation_signer(
+        self, principal_id: str | None = None, *, key: str | Path | None = None
+    ) -> LocalEd25519ClaimAttestationSigner:
+        """The local Claim-attestation signer of one principal (default: this connection's actor).
+
+        Strictly distinct from ``cx.signer()`` (proposal approval signing): this signer
+        signs ``ClaimAttestationV1`` statements for ``cx.attest(...)`` and cannot sign
+        proposal approvals. The key is found through the same lookup as ``cx.signer()``
+        (``key``, else ``CRUXIBLE_PRINCIPAL_KEY`` unless ``CRUXIBLE_PRINCIPAL_ID`` names
+        another principal, else remembered settings, folder identity, or default key
+        directory) and must sit outside the workspace and daemon state root. Opening it
+        reads nothing from the principal registry; ``cx.attest(...)`` verifies it against
+        the authenticated actor's registered principal before signing.
+
+        Next: ``cx.attest(Ref(Model, id), field="status", stance="support")`` or pass
+        ``signer=cx.attestation_signer()`` explicitly.
+        """
+
+        from cruxible_client.contracts.errors import SigningKeyError
+        from cruxible_client.errors import InstanceScopeError
+
+        who = principal_id if principal_id is not None else self.whoami().actor_id
+        if who is None:
+            raise LocalClaimAttestationKeyUnavailable(
+                f"{LocalClaimAttestationKeyUnavailable.error_code}: "
+                "this connection acts as no principal, so it has no attestation signer of its "
+                "own; repair: pass the principal, as cx.attestation_signer('operator')"
+            )
+        who = who.removeprefix("Principal:")
+        found = principal_key(
+            who,
+            instance_id=self._instance_id,
+            server_url=self._client.base_url,
+            server_socket=self._client.socket_path,
+            explicit=key,
+            environ=self._environ,
+            remembered=remembered_context(self._environ, path=self._context_path),
+            folder=self._workspace,
+        )
+        if found is None:
+            raise LocalClaimAttestationKeyUnavailable(
+                f"{LocalClaimAttestationKeyUnavailable.error_code}: "
+                f"no Claim attestation signing key for principal {who} here; repair: pass "
+                f"cx.attestation_signer({who!r}, key=FILE), set {PRINCIPAL_KEY_ENV}, or "
+                "connect with Cruxible.connect(env_file='DIR/cruxible.env')"
+            )
+        try:
+            daemon_state_root: Path | None = Path(self._client.server_info().state_root)
+        except (InstanceScopeError, AttributeError):
+            daemon_state_root = None
+        roots = tuple(root for root in (self._workspace, daemon_state_root) if root is not None)
+        try:
+            return LocalEd25519ClaimAttestationSigner.from_key(
+                signer=who,
+                private_key_path=found.private_key_path,
+                forbidden_roots=roots,
+            )
+        except SigningKeyError as exc:
+            if isinstance(exc, LocalClaimAttestationKeyUnavailable):
+                raise
+            raise LocalClaimAttestationKeyUnavailable(
+                f"{LocalClaimAttestationKeyUnavailable.error_code}: {exc}"
+            ) from exc
+
     def kits(self) -> KitStatus:
         """The kits installed here, their versions, providers and pending adds.
 
@@ -4717,15 +4783,22 @@ class Cruxible:
 
     def attest(
         self,
-        claim: ClaimRef | SlotRef | str,
+        claim: ClaimRef | SlotRef | Ref[Any] | str,
         *,
+        field: str | None = None,
         stance: ClaimStance,
-        signer: ClaimAttestationSigner,
+        signer: ClaimAttestationSigner | None = None,
         because: str | None = None,
         evidence: Evidence | None = None,
         valid_until: datetime | None = None,
     ) -> ClaimAttestationAppendResult:
         """Sign that the caller examined the current exact Claim and append it once.
+
+        Accepts either an explicit ``ClaimRef`` / ``"CLM-..."`` ID, a ``SlotRef`` /
+        ``"kind/id#field"`` reference, or ``(Ref(Model, id), field=...)`` when the slot
+        is uncontended (contended slots refuse and list the ``CLM-...`` IDs to
+        disambiguate). When ``signer`` is omitted, defaults to ``cx.attestation_signer()``
+        (a ``ClaimAttestationSigner``, strictly distinct from ``cx.signer()``).
 
         With neither ``because`` nor ``evidence`` it cites the Claim's own
         evidence. ``because`` cites your own words (a self-source Capture);
@@ -4739,36 +4812,108 @@ class Cruxible:
         ``detail="evidence"`` lists it.
         """
 
-        from cruxible_client.authoring.attestations import attest_claim
+        from cruxible_client.authoring.attestations import (
+            _assert_claim_attestation_signer,
+            attest_claim,
+        )
+        from cruxible_client.authoring.schema import Ref as SchemaRef
+        from cruxible_client.contracts.errors import ReadRefusalError
 
+        slot_lookup = False
         if isinstance(claim, ClaimRef):
+            if field is not None:
+                raise ValueError("field= cannot be combined with a ClaimRef")
             identity = claim.address
         elif isinstance(claim, SlotRef):
+            if field is not None:
+                raise ValueError("field= cannot be combined with a SlotRef")
             if claim.subject is None:
                 raise ValueError("SlotRef passed to attest must name a subject")
             subject_str = claim.subject if isinstance(claim.subject, str) else str(claim.subject)
             identity = f"{subject_str}#{claim.field}"
+            slot_lookup = True
+        elif isinstance(claim, SchemaRef):
+            if claim.pending:
+                raise ValueError(
+                    "cx.attest() targets an accepted Subject, not a pending uncommitted Ref"
+                )
+            if not isinstance(field, str) or not field.strip():
+                raise ValueError(
+                    "cx.attest(Ref(...), ...) requires field=<field_name> naming the Claim slot"
+                )
+            predicate = field.strip()
+            if claim._model is not None:
+                fields = claim._model.subject_fields()
+                if predicate in fields:
+                    predicate = fields[predicate].predicate
+                elif all(info.predicate != predicate for info in fields.values()):
+                    raise TypeError(f"{claim._model.__name__} has no field {field!r}")
+            identity = f"{claim.canonical}#{predicate}"
+            slot_lookup = True
+        elif isinstance(claim, str):
+            if field is not None:
+                if not isinstance(field, str) or not field.strip():
+                    raise ValueError("field= must be a non-empty field name string")
+                if "#" in claim or claim.startswith(("CLM-", "Claim:")):
+                    raise ValueError(
+                        "field= can only be passed with a Subject reference, not a Claim ID or "
+                        "slot reference"
+                    )
+                identity = f"{claim}#{field.strip()}"
+                slot_lookup = True
+            else:
+                identity = claim
+                slot_lookup = "#" in claim
         else:
-            identity = claim
-        return attest_claim(
-            self._client,
-            self._instance_id,
-            claim_id=identity,
-            stance=stance,
-            signer=signer,
-            attested_at=datetime.fromisoformat(self._evaluation_time()),
-            because=because,
-            evidence=evidence,
-            workspace=self._workspace,
-            valid_until=valid_until,
-            referent_coordinate=(
-                claim.coordinate
-                if isinstance(claim, ClaimRef)
-                else self.coordinate
-                if self._pinned
-                else None
-            ),
+            raise TypeError(
+                "cx.attest() expects a ClaimRef, SlotRef, Ref(Model, id), or Claim ID string, "
+                f"got {type(claim).__name__}"
+            )
+
+        active_signer = (
+            self.attestation_signer()
+            if signer is None
+            else _assert_claim_attestation_signer(signer)
         )
+        try:
+            return attest_claim(
+                self._client,
+                self._instance_id,
+                claim_id=identity,
+                stance=stance,
+                signer=active_signer,
+                attested_at=datetime.fromisoformat(self._evaluation_time()),
+                because=because,
+                evidence=evidence,
+                workspace=self._workspace,
+                valid_until=valid_until,
+                referent_coordinate=(
+                    claim.coordinate
+                    if isinstance(claim, ClaimRef)
+                    else self.coordinate
+                    if self._pinned
+                    else None
+                ),
+            )
+        except Exception as exc:
+            if slot_lookup and getattr(exc, "error_code", None) == "cruxible.get.ref_ambiguous":
+                candidates = tuple(getattr(exc, "candidates", ()) or ())
+                example = candidates[0] if candidates else "CLM-<id>"
+                listed = ", ".join(candidates) if candidates else "CLM-..."
+                raise ReadRefusalError(
+                    "cruxible.get.ref_ambiguous",
+                    (
+                        f"{identity} is contended ({len(candidates) or 'multiple'} live Claims: "
+                        f"{listed}); disambiguate with a specific Claim ID"
+                    ),
+                    http_status=getattr(exc, "http_status", 409),
+                    candidates=candidates,
+                    repair_line=(
+                        f"Pass the specific Claim ID: cx.attest({example!r}, stance={stance!r})"
+                    ),
+                    context=getattr(exc, "context", None),
+                ) from exc
+            raise
 
     def next(
         self,
