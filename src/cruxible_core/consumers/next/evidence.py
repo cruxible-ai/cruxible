@@ -109,6 +109,11 @@ CREATE TABLE IF NOT EXISTS findings (
  object_digest TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('missing','corrupt')),
  checked_at TEXT NOT NULL, PRIMARY KEY(capture_digest, part)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS finding_owners (
+ owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL, capture_digest TEXT NOT NULL,
+ PRIMARY KEY(owner_kind, owner_id, capture_digest)
+) STRICT;
+CREATE INDEX IF NOT EXISTS finding_owners_by_capture ON finding_owners(capture_digest);
 CREATE TABLE IF NOT EXISTS erased_claims (
  claim_identity TEXT NOT NULL, capture_digest TEXT NOT NULL, checked_by TEXT NOT NULL,
  checked_at TEXT NOT NULL, PRIMARY KEY(claim_identity, capture_digest)
@@ -390,7 +395,8 @@ class EvidencePart:
                 return
             through = min(head, cursor + GENERATION_BATCH)
             captures: set[str] = set()
-            unchanged_digests: set[str] = set()
+            added_claim_captures: set[tuple[str, str]] = set()
+            retired_claims: set[str] = set()
             touched_claims: set[str] = set()
             claims_losing_citations: set[str] = set()
             for sequence in range(cursor + 1, through + 1):
@@ -405,20 +411,35 @@ class EvidencePart:
                     if version.path.startswith("claims/"):
                         claim = parse_claim(raw, path=version.path)
                         touched_claims.add(version.identity)
+                        is_live = claim.lifecycle.state == "live"
+                        if not is_live:
+                            retired_claims.add(version.identity)
                         current_digests = {
                             ref.capture_digest for ref in claim_citation_references(claim)
                         }
                         if version.predecessor_digest is None:
                             captures.update(current_digests)
+                            if is_live:
+                                added_claim_captures.update(
+                                    (version.identity, digest) for digest in current_digests
+                                )
                         else:
                             old_digests = _predecessor_claim_digests(
                                 instance, history, version.identity, version.predecessor_digest
                             )
                             if old_digests is None:
                                 captures.update(current_digests)
+                                if is_live:
+                                    added_claim_captures.update(
+                                        (version.identity, digest) for digest in current_digests
+                                    )
                             else:
-                                captures.update(current_digests - old_digests)
-                                unchanged_digests.update(current_digests & old_digests)
+                                added = current_digests - old_digests
+                                captures.update(added)
+                                if is_live:
+                                    added_claim_captures.update(
+                                        (version.identity, digest) for digest in added
+                                    )
                                 if old_digests - current_digests:
                                     claims_losing_citations.add(version.identity)
                     elif version.path.startswith("claim-evidence/"):
@@ -429,6 +450,9 @@ class EvidencePart:
                         if attachment.lifecycle.state == "live":
                             if version.predecessor_digest is None:
                                 captures.update(att_digests)
+                                added_claim_captures.update(
+                                    (claim_id, digest) for digest in att_digests
+                                )
                             else:
                                 old_digests = _predecessor_attachment_digests(
                                     instance,
@@ -438,22 +462,25 @@ class EvidencePart:
                                 )
                                 if old_digests is None:
                                     captures.update(att_digests)
+                                    added_claim_captures.update(
+                                        (claim_id, digest) for digest in att_digests
+                                    )
                                 else:
-                                    captures.update(att_digests - old_digests)
-                                    unchanged_digests.update(att_digests & old_digests)
+                                    added = att_digests - old_digests
+                                    captures.update(added)
+                                    added_claim_captures.update(
+                                        (claim_id, digest) for digest in added
+                                    )
                                     if old_digests - att_digests:
                                         claims_losing_citations.add(claim_id)
                         elif att_digests:
                             claims_losing_citations.add(claim_id)
         erased_refresh: set[str] = set()
-        has_findings = False
         if touched_claims:
             sorted_touched = sorted(touched_claims)
+            live_touched = sorted(touched_claims - retired_claims)
             with _STATE.open(instance, create=False) as ro:
                 if ro is not None:
-                    has_findings = (
-                        ro.execute("SELECT 1 FROM findings LIMIT 1").fetchone() is not None
-                    )
                     for start in range(0, len(sorted_touched), 500):
                         chunk = sorted_touched[start : start + 500]
                         placeholders = ",".join("?" for _ in chunk)
@@ -463,45 +490,37 @@ class EvidencePart:
                             chunk,
                         ):
                             erased_refresh.add(str(claim_identity))
+                    # Indexed O(1) lookup of known-negative Captures owned by each
+                    # touched Claim: healthy Claims do zero owner_uses enumeration even
+                    # when unrelated negative findings exist elsewhere in the instance.
+                    for start in range(0, len(live_touched), 500):
+                        chunk = live_touched[start : start + 500]
+                        placeholders = ",".join("?" for _ in chunk)
+                        for (digest,) in ro.execute(
+                            "SELECT DISTINCT capture_digest FROM finding_owners "
+                            f"WHERE owner_kind='Claim' AND owner_id IN ({placeholders})",
+                            chunk,
+                        ):
+                            captures.add(str(digest))
             if claims_losing_citations and erasure_journal_present(instance):
                 erased_refresh.update(claims_losing_citations)
-        if erased_refresh or (has_findings and touched_claims):
-            # Healthy instances have 0 rows in ``findings`` so unchanged citations
-            # are skipped without binding a projection. When known-negative findings
-            # exist, selectively requeue only the revised Claim's currently negative
-            # citations so repaired evidence clears stale findings on revision.
-            candidate_negative: set[str] = set(unchanged_digests)
+        if erased_refresh:
             with instance.bind_accepted_projection(instance.accepted_coordinate()) as projection:
                 for identity in sorted(erased_refresh):
                     captures.update(
                         str(use["capture_digest"])
                         for use in projection.citations.owner_uses("Claim", identity)
                     )
-                if has_findings:
-                    for identity in sorted(touched_claims - erased_refresh):
-                        candidate_negative.update(
-                            str(use["capture_digest"])
-                            for use in projection.citations.owner_uses("Claim", identity)
-                        )
-            if has_findings and candidate_negative:
-                sorted_candidates = sorted(candidate_negative - captures)
-                if sorted_candidates:
-                    with _STATE.open(instance, create=False) as ro:
-                        if ro is not None:
-                            for start in range(0, len(sorted_candidates), 500):
-                                chunk = sorted_candidates[start : start + 500]
-                                placeholders = ",".join("?" for _ in chunk)
-                                for (digest,) in ro.execute(
-                                    "SELECT DISTINCT capture_digest FROM findings "
-                                    f"WHERE capture_digest IN ({placeholders})",
-                                    chunk,
-                                ):
-                                    captures.add(str(digest))
         evaluated_at = (
             instance.accepted_evaluation_time(instance.accepted_coordinate().git_oid)
             if captures
             else None
         )
+        live_added = [
+            (claim_id, digest)
+            for claim_id, digest in added_claim_captures
+            if claim_id not in retired_claims
+        ]
         with _STATE.open(instance) as connection:
             assert connection is not None
             if captures and evaluated_at is not None:
@@ -509,6 +528,18 @@ class EvidencePart:
                     "INSERT INTO pending VALUES (?,?) ON CONFLICT(capture_digest) "
                     "DO UPDATE SET evaluation_time=excluded.evaluation_time",
                     ((digest, format_datetime(evaluated_at)) for digest in captures),
+                )
+            if retired_claims:
+                connection.executemany(
+                    "DELETE FROM finding_owners WHERE owner_kind='Claim' AND owner_id=?",
+                    ((identity,) for identity in retired_claims),
+                )
+            if live_added:
+                connection.executemany(
+                    "INSERT OR IGNORE INTO finding_owners(owner_kind,owner_id,capture_digest) "
+                    "SELECT 'Claim', ?, capture_digest FROM findings WHERE capture_digest=? "
+                    "LIMIT 1",
+                    live_added,
                 )
             if erased_refresh:
                 # A changed Claim answers again from the Captures it cites now: those
@@ -730,6 +761,10 @@ class EvidencePart:
                         # One row per Capture part: the first damaged body it names.
                         observed.append((digest, "body", body, body_state))
                         reported = True
+            failed_owners: list[tuple[str, str, str]] = []
+            for digest in sorted({finding[0] for finding in observed}):
+                for claim_id in citing_live_claims(_projection().typed.connection, digest):
+                    failed_owners.append(("Claim", claim_id, digest))
         with _STATE.open(instance) as connection:
             assert connection is not None
             connection.executemany(
@@ -739,6 +774,15 @@ class EvidencePart:
                 "INSERT INTO findings VALUES (?,?,?,?,?)",
                 ((*finding, format_datetime(now)) for finding in observed),
             )
+            connection.executemany(
+                "DELETE FROM finding_owners WHERE capture_digest=?",
+                ((digest,) for digest in digests),
+            )
+            if failed_owners:
+                connection.executemany(
+                    "INSERT OR IGNORE INTO finding_owners VALUES (?,?,?)",
+                    failed_owners,
+                )
             # Each checked Capture answers for the rows its check found.
             connection.executemany(
                 "DELETE FROM erased_claims WHERE checked_by=?", ((digest,) for digest in digests)

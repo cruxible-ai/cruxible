@@ -231,16 +231,38 @@ def _versions_under(history: Any, sequence: int, prefixes: tuple[str, ...]) -> t
     return tuple(v for v in history.versions_at(sequence) if v.path.startswith(prefixes))
 
 
+_MAX_REWIND_RETRIES = 16
+
+
 def catch_up(instance: Any, *, through: int | None = None) -> None:
     """Fold only the Line, Runbook, and Source versions accepted after the persisted cursor."""
 
-    with instance.accepted_history_reader() as history:
-        head = history.sequence
-        end = head if through is None else min(through, head)
-        end_oid = history.generation(end).git_oid
-        with _STATE.open(instance, create=False) as ro:
-            if ro is not None:
-                cursor_raw, cursor_oid = ro.execute(
+    seen_mismatch: tuple[int, str] | None = None
+    for _ in range(_MAX_REWIND_RETRIES):
+        with instance.accepted_history_reader() as history:
+            head = history.sequence
+            end = head if through is None else min(through, head)
+            end_oid = history.generation(end).git_oid
+            with _STATE.open(instance, create=False) as ro:
+                if ro is not None:
+                    cursor_raw, cursor_oid = ro.execute(
+                        "SELECT generation,git_oid FROM progress"
+                    ).fetchone()
+                    cursor = int(cursor_raw)
+                    rewound = cursor > head or (
+                        bool(cursor_oid) and history.generation(cursor).git_oid != cursor_oid
+                    )
+                    if not rewound and cursor >= end:
+                        return
+                    if rewound and (cursor, cursor_oid) != seen_mismatch:
+                        # Revalidate with a fresh history snapshot before assuming rewind:
+                        # a concurrent writer may have advanced the instance and projection
+                        # after this reader acquired its history snapshot.
+                        seen_mismatch = (cursor, cursor_oid)
+                        continue
+            with _STATE.open(instance) as connection:
+                assert connection is not None
+                cursor_raw, cursor_oid = connection.execute(
                     "SELECT generation,git_oid FROM progress"
                 ).fetchone()
                 cursor = int(cursor_raw)
@@ -248,78 +270,75 @@ def catch_up(instance: Any, *, through: int | None = None) -> None:
                     bool(cursor_oid) and history.generation(cursor).git_oid != cursor_oid
                 )
                 if not rewound and cursor >= end:
-                    return
-        with _STATE.open(instance) as connection:
-            assert connection is not None
-            cursor_raw, cursor_oid = connection.execute(
-                "SELECT generation,git_oid FROM progress"
-            ).fetchone()
-            cursor = int(cursor_raw)
-            rewound = cursor > head or (
-                bool(cursor_oid) and history.generation(cursor).git_oid != cursor_oid
-            )
-            if not rewound and cursor >= end:
-                if not cursor_oid and end == 0:
-                    connection.execute("UPDATE progress SET generation=?,git_oid=?", (0, end_oid))
-                return
-            if rewound:
-                for table in ("inputs", "runbook_lines", "runbook_named_lines", "line_sources"):
-                    connection.execute(f"DELETE FROM {table}")
-                cursor = 0
-            for sequence in range(cursor + 1, end + 1):
-                versions = _versions_under(history, sequence, ("lines/", "runbooks/", "sources/"))
-                if not versions:
-                    continue
-                git_oid = history.generation(sequence).git_oid
-                refreshed_lines: set[str] = set()
-                changed_sources: list[str] = []
-                for version in versions:
-                    if version.path.startswith("sources/"):
-                        changed_sources.append(version.identity.removeprefix("Source:"))
-                        continue
-                    raw = instance.blob_at(git_oid, version.path)
-                    if raw is None:
-                        raise ValueError(f"accepted bytes unavailable: {version.identity}")
-                    if version.path.startswith("runbooks/"):
-                        runbook = parse_runbook(raw, path=version.path)
-                        named = (
-                            [line.qualified for line in runbook.lines]
-                            if runbook.lifecycle.state == "live"
-                            else []
+                    if not cursor_oid and end == 0:
+                        connection.execute(
+                            "UPDATE progress SET generation=?,git_oid=?", (0, end_oid)
                         )
-                        _replace_runbook_lines(connection, version.identity, named)
+                    return
+                if rewound:
+                    if (cursor, cursor_oid) != seen_mismatch:
+                        seen_mismatch = (cursor, cursor_oid)
                         continue
-                    _replace_line_inputs(
-                        connection,
-                        instance,
-                        git_oid,
-                        line_identity=version.identity,
-                        raw=raw,
-                        path=version.path,
+                    for table in ("inputs", "runbook_lines", "runbook_named_lines", "line_sources"):
+                        connection.execute(f"DELETE FROM {table}")
+                    cursor = 0
+                for sequence in range(cursor + 1, end + 1):
+                    versions = _versions_under(
+                        history, sequence, ("lines/", "runbooks/", "sources/")
                     )
-                    refreshed_lines.add(version.identity)
-                for source_id in dict.fromkeys(changed_sources):
-                    affected = [
-                        str(row[0])
-                        for row in connection.execute(
-                            "SELECT line FROM line_sources WHERE source_id=?",
-                            (source_id,),
-                        ).fetchall()
-                    ]
-                    for line_identity in affected:
-                        if line_identity in refreshed_lines:
+                    if not versions:
+                        continue
+                    git_oid = history.generation(sequence).git_oid
+                    refreshed_lines: set[str] = set()
+                    changed_sources: list[str] = []
+                    for version in versions:
+                        if version.path.startswith("sources/"):
+                            changed_sources.append(version.identity.removeprefix("Source:"))
                             continue
-                        l_path = line_spec_path(line_identity.removeprefix("Line:"))
+                        raw = instance.blob_at(git_oid, version.path)
+                        if raw is None:
+                            raise ValueError(f"accepted bytes unavailable: {version.identity}")
+                        if version.path.startswith("runbooks/"):
+                            runbook = parse_runbook(raw, path=version.path)
+                            named = (
+                                [line.qualified for line in runbook.lines]
+                                if runbook.lifecycle.state == "live"
+                                else []
+                            )
+                            _replace_runbook_lines(connection, version.identity, named)
+                            continue
                         _replace_line_inputs(
                             connection,
                             instance,
                             git_oid,
-                            line_identity=line_identity,
-                            raw=_blob(instance, git_oid, l_path),
-                            path=l_path,
+                            line_identity=version.identity,
+                            raw=raw,
+                            path=version.path,
                         )
-                        refreshed_lines.add(line_identity)
-            connection.execute("UPDATE progress SET generation=?,git_oid=?", (end, end_oid))
+                        refreshed_lines.add(version.identity)
+                    for source_id in dict.fromkeys(changed_sources):
+                        affected = [
+                            str(row[0])
+                            for row in connection.execute(
+                                "SELECT line FROM line_sources WHERE source_id=?",
+                                (source_id,),
+                            ).fetchall()
+                        ]
+                        for line_identity in affected:
+                            if line_identity in refreshed_lines:
+                                continue
+                            l_path = line_spec_path(line_identity.removeprefix("Line:"))
+                            _replace_line_inputs(
+                                connection,
+                                instance,
+                                git_oid,
+                                line_identity=line_identity,
+                                raw=_blob(instance, git_oid, l_path),
+                                path=l_path,
+                            )
+                            refreshed_lines.add(line_identity)
+                connection.execute("UPDATE progress SET generation=?,git_oid=?", (end, end_oid))
+                return
 
 
 _CHUNK = 500

@@ -51,6 +51,9 @@ def _versions_under(history: Any, sequence: int, prefixes: tuple[str, ...]) -> t
     return tuple(v for v in history.versions_at(sequence) if v.path.startswith(prefixes))
 
 
+_MAX_REWIND_RETRIES = 16
+
+
 def catch_up(instance: Any, *, through: int | None = None) -> None:
     """Fold only accepted version deltas after the persisted cursor.
 
@@ -58,13 +61,32 @@ def catch_up(instance: Any, *, through: int | None = None) -> None:
     immutable contract memo. No operational append accompanies activation.
     """
 
-    with instance.accepted_history_reader() as history:
-        head = history.sequence
-        end = head if through is None else min(through, head)
-        end_oid = history.generation(end).git_oid
-        with _STATE.open(instance, create=False) as ro:
-            if ro is not None:
-                cursor_raw, cursor_oid = ro.execute(
+    seen_mismatch: tuple[int, str] | None = None
+    for _ in range(_MAX_REWIND_RETRIES):
+        with instance.accepted_history_reader() as history:
+            head = history.sequence
+            end = head if through is None else min(through, head)
+            end_oid = history.generation(end).git_oid
+            with _STATE.open(instance, create=False) as ro:
+                if ro is not None:
+                    cursor_raw, cursor_oid = ro.execute(
+                        "SELECT generation,git_oid FROM progress"
+                    ).fetchone()
+                    cursor = int(cursor_raw)
+                    rewound = cursor > head or (
+                        bool(cursor_oid) and history.generation(cursor).git_oid != cursor_oid
+                    )
+                    if not rewound and cursor >= end:
+                        return
+                    if rewound and (cursor, cursor_oid) != seen_mismatch:
+                        # Revalidate with a fresh history snapshot before assuming rewind:
+                        # a concurrent writer may have advanced the instance and projection
+                        # after this reader acquired its history snapshot.
+                        seen_mismatch = (cursor, cursor_oid)
+                        continue
+            with _STATE.open(instance) as connection:
+                assert connection is not None
+                cursor_raw, cursor_oid = connection.execute(
                     "SELECT generation,git_oid FROM progress"
                 ).fetchone()
                 cursor = int(cursor_raw)
@@ -72,112 +94,116 @@ def catch_up(instance: Any, *, through: int | None = None) -> None:
                     bool(cursor_oid) and history.generation(cursor).git_oid != cursor_oid
                 )
                 if not rewound and cursor >= end:
+                    if not cursor_oid and end == 0:
+                        connection.execute(
+                            "UPDATE progress SET generation=?,git_oid=?", (0, end_oid)
+                        )
                     return
-        with _STATE.open(instance) as connection:
-            assert connection is not None
-            cursor_raw, cursor_oid = connection.execute(
-                "SELECT generation,git_oid FROM progress"
-            ).fetchone()
-            cursor = int(cursor_raw)
-            rewound = cursor > head or (
-                bool(cursor_oid) and history.generation(cursor).git_oid != cursor_oid
-            )
-            if not rewound and cursor >= end:
-                if not cursor_oid and end == 0:
-                    connection.execute("UPDATE progress SET generation=?,git_oid=?", (0, end_oid))
-                return
-            if rewound:
-                for table in ("lines", "disabled", "unenabled"):
-                    connection.execute(f"DELETE FROM {table}")
-                cursor = 0
-            opened: dict[str, str] = {}
+                if rewound:
+                    if (cursor, cursor_oid) != seen_mismatch:
+                        seen_mismatch = (cursor, cursor_oid)
+                        continue
+                    for table in ("lines", "disabled", "unenabled"):
+                        connection.execute(f"DELETE FROM {table}")
+                    cursor = 0
+                opened: dict[str, str] = {}
 
-            def accepted_at(git_oid: str) -> str:
-                # When the generation that opens a finding was accepted: read once
-                # per generation, and only for one that opens a finding.
-                if git_oid not in opened:
-                    opened[git_oid] = str(
-                        format_datetime(instance.accepted_evaluation_time(git_oid))
-                    )
-                return opened[git_oid]
+                def accepted_at(git_oid: str) -> str:
+                    # When the generation that opens a finding was accepted: read once
+                    # per generation, and only for one that opens a finding.
+                    if git_oid not in opened:
+                        opened[git_oid] = str(
+                            format_datetime(instance.accepted_evaluation_time(git_oid))
+                        )
+                    return opened[git_oid]
 
-            for sequence in range(cursor + 1, end + 1):
-                versions = _versions_under(history, sequence, ("lines/",))
-                if not versions:
-                    continue
-                generation = history.generation(sequence)
-                for version in versions:
-                    raw = instance.blob_at(generation.git_oid, version.path)
-                    if raw is None:
-                        raise ValueError(f"accepted Line bytes unavailable: {version.identity}")
-                    line = parse_carry_line(raw, path=version.path)
-                    # A Line pins its Procedure's exact version and binds exact builds.
-                    procedure_reference = line.procedure.artifact_digest
-                    builds = json.dumps(
-                        {slot: item.build.artifact_digest for slot, item in line.bindings.items()},
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    )
-                    old = connection.execute(
-                        "SELECT digest,procedure,builds FROM lines WHERE identity=?",
-                        (version.identity,),
-                    ).fetchone()
-                    pending = connection.execute(
-                        "SELECT line_id,digest FROM disabled WHERE identity=?", (version.identity,)
-                    ).fetchone()
-                    if pending is not None:
-                        if _was_enabled(instance, *pending):
+                for sequence in range(cursor + 1, end + 1):
+                    versions = _versions_under(history, sequence, ("lines/",))
+                    if not versions:
+                        continue
+                    generation = history.generation(sequence)
+                    for version in versions:
+                        raw = instance.blob_at(generation.git_oid, version.path)
+                        if raw is None:
+                            raise ValueError(f"accepted Line bytes unavailable: {version.identity}")
+                        line = parse_carry_line(raw, path=version.path)
+                        # A Line pins its Procedure's exact version and binds exact builds.
+                        procedure_reference = line.procedure.artifact_digest
+                        builds = json.dumps(
+                            {
+                                slot: item.build.artifact_digest
+                                for slot, item in line.bindings.items()
+                            },
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        )
+                        old = connection.execute(
+                            "SELECT digest,procedure,builds FROM lines WHERE identity=?",
+                            (version.identity,),
+                        ).fetchone()
+                        pending = connection.execute(
+                            "SELECT line_id,digest FROM disabled WHERE identity=?",
+                            (version.identity,),
+                        ).fetchone()
+                        if pending is not None:
+                            if _was_enabled(instance, *pending):
+                                connection.execute(
+                                    "DELETE FROM disabled WHERE identity=?", (version.identity,)
+                                )
+                            elif old is not None and old[0] == line.lifecycle.predecessor_digest:
+                                # An ordinary edit before enablement still owes the same
+                                # repair, now over the current version. A previously enabled
+                                # ancestor closes the row even when reads missed that arm.
+                                connection.execute(
+                                    "UPDATE disabled SET digest=? WHERE identity=?",
+                                    (version.artifact_digest, version.identity),
+                                )
+                        line_id = line_identity_digest(line.identity)
+                        if line.lifecycle.state == "retired" or _ever_enabled(instance, line_id):
+                            connection.execute(
+                                "DELETE FROM unenabled WHERE identity=?", (version.identity,)
+                            )
+                        elif old is None:
+                            # A new Line identity starts disabled: name `line enable` until
+                            # its first enablement (or retirement) closes the row.
+                            connection.execute(
+                                "INSERT OR REPLACE INTO unenabled VALUES(?,?,?)",
+                                (version.identity, line_id, accepted_at(generation.git_oid)),
+                            )
+                        if line.lifecycle.state == "retired":
                             connection.execute(
                                 "DELETE FROM disabled WHERE identity=?", (version.identity,)
                             )
-                        elif old is not None and old[0] == line.lifecycle.predecessor_digest:
-                            # An ordinary edit before enablement still owes the same
-                            # repair, now over the current version. A previously enabled
-                            # ancestor closes the row even when reads missed that arm.
+                        elif (
+                            old is not None
+                            and old[0] == line.lifecycle.predecessor_digest
+                            and (old[1], old[2]) != (procedure_reference, builds)
+                        ):
+                            # A further upgrade before enablement keeps the Line disabled
+                            # since the first: it moves the owed version, not ``since``.
                             connection.execute(
-                                "UPDATE disabled SET digest=? WHERE identity=?",
-                                (version.artifact_digest, version.identity),
+                                "INSERT INTO disabled VALUES(?,?,?,?,?) ON CONFLICT(identity) "
+                                "DO UPDATE SET line_id=excluded.line_id,digest=excluded.digest,"
+                                "procedure=excluded.procedure",
+                                (
+                                    version.identity,
+                                    line_id,
+                                    version.artifact_digest,
+                                    procedure_reference,
+                                    accepted_at(generation.git_oid),
+                                ),
                             )
-                    line_id = line_identity_digest(line.identity)
-                    if line.lifecycle.state == "retired" or _ever_enabled(instance, line_id):
                         connection.execute(
-                            "DELETE FROM unenabled WHERE identity=?", (version.identity,)
-                        )
-                    elif old is None:
-                        # A new Line identity starts disabled: name `line enable` until
-                        # its first enablement (or retirement) closes the row.
-                        connection.execute(
-                            "INSERT OR REPLACE INTO unenabled VALUES(?,?,?)",
-                            (version.identity, line_id, accepted_at(generation.git_oid)),
-                        )
-                    if line.lifecycle.state == "retired":
-                        connection.execute(
-                            "DELETE FROM disabled WHERE identity=?", (version.identity,)
-                        )
-                    elif (
-                        old is not None
-                        and old[0] == line.lifecycle.predecessor_digest
-                        and (old[1], old[2]) != (procedure_reference, builds)
-                    ):
-                        # A further upgrade before enablement keeps the Line disabled
-                        # since the first: it moves the owed version, not ``since``.
-                        connection.execute(
-                            "INSERT INTO disabled VALUES(?,?,?,?,?) ON CONFLICT(identity) "
-                            "DO UPDATE SET line_id=excluded.line_id,digest=excluded.digest,"
-                            "procedure=excluded.procedure",
+                            "INSERT OR REPLACE INTO lines VALUES(?,?,?,?)",
                             (
                                 version.identity,
-                                line_id,
                                 version.artifact_digest,
                                 procedure_reference,
-                                accepted_at(generation.git_oid),
+                                builds,
                             ),
                         )
-                    connection.execute(
-                        "INSERT OR REPLACE INTO lines VALUES(?,?,?,?)",
-                        (version.identity, version.artifact_digest, procedure_reference, builds),
-                    )
-            connection.execute("UPDATE progress SET generation=?,git_oid=?", (end, end_oid))
+                connection.execute("UPDATE progress SET generation=?,git_oid=?", (end, end_oid))
+                return
 
 
 def _ever_enabled(instance: Any, line_id: str) -> bool:

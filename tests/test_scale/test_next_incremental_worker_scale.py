@@ -412,7 +412,7 @@ def _seed_claim_with_k_citations(
     # Capture + CaptureContract + provenance pin in CAS.
     captures: list[str] = []
     pins_by_key: dict[tuple[str, str], ArtifactPin] = {}
-    batch_size = 20
+    batch_size = 100
     for start in range(0, k, batch_size):
         chunk = range(start, min(start + batch_size, k))
         sources = []
@@ -780,6 +780,182 @@ def test_h12_value_only_revision_clears_repaired_stale_negative_finding(tmp_path
         _drain_part(instance, EVIDENCE_PART, now=sweep_at + timedelta(minutes=10))
     assert evidence_findings(instance) == ()
     assert window.counts["cas_body_reads"] == 2, window.counts
+
+
+def test_h12_healthy_claim_attachment_o1_with_unrelated_negative_finding(tmp_path: Path) -> None:
+    """R2 #2: healthy Claim attachment stays O(1) with unrelated negative findings."""
+
+    from cruxible_core.consumers.next import evidence
+
+    def _measure_with_unrelated_finding(root: Path, k: int) -> dict[str, int]:
+        instance, target_claim_id, _captures, _pins = _seed_claim_with_k_citations(root, k)
+
+        # 1. Seed an UNRELATED Claim with a Capture that will become a negative finding.
+        src_bad, ev_bad = _stage_snapshot(
+            instance, source_id="snap.unrelated-bad", payload=b"unrelated bad bytes\n"
+        )
+        out_bad = service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {
+                    "because": "Seed unrelated Claim for negative finding.",
+                    "sources": [src_bad],
+                    "changes": [
+                        {
+                            "op": "set",
+                            "subject": f"{KIND}/unrelated-bad",
+                            "field": "status",
+                            "value": "ready",
+                            "evidence": ev_bad,
+                        }
+                    ],
+                    "full_ids": True,
+                }
+            ),
+            caller=caller(),
+        )
+        assert out_bad.status == "accepted"
+        bad_claim_id = out_bad.changes[0].claim
+        assert bad_claim_id is not None
+        head = instance.accepted_coordinate()
+        bad_claim = parse_claim(
+            instance.blob_at(head.git_oid, claim_path(bad_claim_id)) or b"",
+            path=claim_path(bad_claim_id),
+        )
+        bad_cap = bad_claim.backing.capture_digests[0]
+        _drain_part(instance, EVIDENCE_PART, now=_NOW + timedelta(minutes=1))
+
+        # Unlink the unrelated Capture's envelope and sweep so findings & finding_owners hold it.
+        instance.body_store()._path(bad_cap).unlink()
+        sweep_at = _NOW + timedelta(days=1, minutes=5)
+        fire_internal_triggers(instance, now=sweep_at)
+        _drain_part(instance, EVIDENCE_PART, now=sweep_at)
+        assert {(f.capture_digest, f.part, f.state) for f in evidence_findings(instance)} == {
+            (bad_cap, "envelope", "missing")
+        }
+        with evidence._STATE.open(instance, create=False) as conn:
+            assert conn is not None
+            assert conn.execute(
+                "SELECT owner_kind,owner_id,capture_digest FROM finding_owners"
+            ).fetchall() == [("Claim", bad_claim.identity.qualified, bad_cap)]
+
+        # 2. Seed 1 new healthy Capture and attach it via ClaimEvidenceAttachment to the
+        #    healthy K-citation target Claim (while the unrelated negative finding exists).
+        src_new, ev_new = _stage_snapshot(
+            instance, source_id="snap.healthy-att", payload=b"healthy attachment bytes\n"
+        )
+        out_new = service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {
+                    "because": "Seed healthy Capture for attachment.",
+                    "sources": [src_new],
+                    "changes": [
+                        {
+                            "op": "set",
+                            "subject": f"{KIND}/healthy-holder",
+                            "field": "status",
+                            "value": "ready",
+                            "evidence": ev_new,
+                        }
+                    ],
+                    "full_ids": True,
+                }
+            ),
+            caller=caller(),
+        )
+        assert out_new.status == "accepted"
+        holder_id = out_new.changes[0].claim
+        assert holder_id is not None
+        head = instance.accepted_coordinate()
+        holder_claim = parse_claim(
+            instance.blob_at(head.git_oid, claim_path(holder_id)) or b"",
+            path=claim_path(holder_id),
+        )
+        att_cap = holder_claim.backing.capture_digests[0]
+        att_pins = tuple(
+            pin
+            for pin in holder_claim.pins
+            if pin.role in {"capture-contract", "provider", "procedure", "line"}
+        )
+        _drain_part(instance, EVIDENCE_PART, now=sweep_at + timedelta(minutes=1))
+
+        target_claim = parse_claim(
+            instance.blob_at(head.git_oid, claim_path(target_claim_id)) or b"",
+            path=claim_path(target_claim_id),
+        )
+        cit = build_claim_citation(
+            target_claim.identity, capture_digest=att_cap, role="evidence", origin="independent"
+        )
+        t_digest = claim_artifact_digest(target_claim).tagged
+        t_stmt = claim_statement_digest(target_claim.statement).tagged
+        cev_name = claim_evidence_id(
+            target_claim.identity,
+            claim_artifact_digest=t_digest,
+            claim_statement_digest=t_stmt,
+            citations=(cit,),
+        )
+        attachment = ClaimEvidenceAttachment(
+            identity=ArtifactIdentity(kind="ClaimEvidence", name=cev_name),
+            claim=target_claim.identity,
+            claim_artifact_digest=t_digest,
+            claim_statement_digest=t_stmt,
+            backing=ClaimBacking(
+                referent_context=target_claim.backing.referent_context,
+                capture_digests=(att_cap,),
+                citations=(cit,),
+            ),
+            pins=tuple(
+                sorted(att_pins, key=lambda p: (p.role, p.target.qualified, p.artifact_digest))
+            ),
+        )
+        _submit_and_activate(
+            instance,
+            {claim_evidence_path(cev_name): render_claim_evidence(attachment)},
+            name=f"attach-healthy-{k}",
+            timestamp="2026-09-06T12:15:00.000000Z",
+        )
+
+        # 3. Measure EvidencePart drain: must stay strictly O(1) on Evidence DB & Citation DB!
+        with counting(instance.root) as window:
+            _drain_part(instance, EVIDENCE_PART, now=sweep_at + timedelta(minutes=2))
+
+        # Unrelated finding must remain untouched.
+        assert {(f.capture_digest, f.part, f.state) for f in evidence_findings(instance)} == {
+            (bad_cap, "envelope", "missing")
+        }
+
+        evidence_vm = 0
+        citation_vm = 0
+        for stmt, steps in window.statements.items():
+            source = window.sources.get(stmt)
+            db_path = "" if source is None else str(source[1])
+            if "next/evidence/state.sqlite3" in db_path:
+                evidence_vm += int(steps)
+            elif "citation_uses" in stmt or (
+                "/projections/" in db_path and "history" not in db_path
+            ):
+                citation_vm += int(steps)
+
+        return {
+            "cas_body_reads": int(window.counts["cas_body_reads"]),
+            "projection_binds": int(window.counts["projection_binds"]),
+            "evidence_vm_steps": evidence_vm,
+            "citation_vm_steps": citation_vm,
+            "total_vm_steps": int(window.counts["sql_vm_steps"]),
+        }
+
+    m4 = _measure_with_unrelated_finding(tmp_path / "k4", 4)
+    m40 = _measure_with_unrelated_finding(tmp_path / "k40", 40)
+    m400 = _measure_with_unrelated_finding(tmp_path / "k400", 400)
+
+    for sample in (m4, m40, m400):
+        assert sample["cas_body_reads"] == 2, (m4, m40, m400)
+        assert sample["projection_binds"] == 0, (m4, m40, m400)
+        assert sample["evidence_vm_steps"] > 0, (m4, m40, m400)
+        assert sample["citation_vm_steps"] == 0, (m4, m40, m400)
+    assert m400["evidence_vm_steps"] <= int(m4["evidence_vm_steps"] * 1.3) + 40, (m4, m40, m400)
+    assert m400["total_vm_steps"] <= int(m4["total_vm_steps"] * 1.3) + 100, (m4, m40, m400)
 
 
 def test_h12_evidence_part_attachment_and_sweep_damage_recovery_parity(tmp_path: Path) -> None:
@@ -1352,6 +1528,171 @@ def test_h15_line_projections_rebuild_on_history_rewind(tmp_path: Path) -> None:
         assert conn.execute("SELECT generation FROM progress").fetchone() == (seq2_rewound,)
 
 
+def test_h15_stale_history_reader_preserves_newer_line_projection_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 #1: a stale HistoryReader snapshot must NOT wipe a newer projection as a rewind."""
+
+    from contextlib import contextmanager
+
+    from cruxible_client.contracts.procedures.line_specs import line_spec_path, render_line_spec
+    from cruxible_client.contracts.triggers import GenerationAcceptedSchedule
+    from cruxible_core.consumers.next.line_upgrades import unenabled_lines
+    from tests.test_procedures.test_line_arming import line_world
+
+    work_dir = tmp_path / "stale-reader"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    inst, base_line, _accepted, owner = line_world(
+        work_dir, GenerationAcceptedSchedule(), with_owner=True
+    )
+    base_name = base_line.identity.qualified
+
+    def _add_line(name: str, *, ts: str, proposal: str) -> tuple[int, str]:
+        spec = base_line.model_copy(update={"identity": ArtifactIdentity(kind="Line", name=name)})
+        tree = inst.tree_at(inst.accepted_coordinate().git_oid)
+        tree[line_spec_path(name)] = render_line_spec(spec)
+        _accept_tree(inst, owner, tree, timestamp=ts, proposal_name=proposal)
+        with inst.accepted_history_reader() as h:
+            return h.sequence, h.generation(h.sequence).git_oid
+
+    seq2, _oid2 = _add_line("line-gen2", ts="2026-09-02T12:10:00.000000Z", proposal="gen2")
+    line_upgrades.catch_up(inst)
+    line_inputs.catch_up(inst)
+
+    # --- Case A: Stale reader detected during RO check (create=False) ---
+    # Reader A acquires HistoryReader at seq2; BEFORE Reader A opens _STATE(create=False),
+    # Worker B commits line-gen3 (seq3) and catches up BOTH projections to seq3.
+    seq3_holder: list[tuple[int, str]] = []
+
+    for mod, line_name, ts, prop in (
+        (line_upgrades, "line-gen3-up", "2026-09-02T12:11:00.000000Z", "gen3-up"),
+        (line_inputs, "line-gen3-in", "2026-09-02T12:12:00.000000Z", "gen3-in"),
+    ):
+        orig_open = mod._STATE.open
+        injected = False
+
+        @contextmanager
+        def _interleave_ro(
+            target: Any,
+            *,
+            create: bool = True,
+            timeout: float | None = None,
+            _orig: Any = orig_open,
+            _mod: Any = mod,
+            _line_name: str = line_name,
+            _ts: str = ts,
+            _prop: str = prop,
+        ) -> Any:
+            nonlocal injected
+            if not injected and not create:
+                injected = True
+                # Worker B commits newer generation and advances projection to it.
+                seq_new, oid_new = _add_line(_line_name, ts=_ts, proposal=_prop)
+                seq3_holder.append((seq_new, oid_new))
+                monkeypatch.setattr(_mod._STATE, "open", _orig)
+                _mod.catch_up(target)
+                monkeypatch.setattr(_mod._STATE, "open", _interleave_ro)
+            with _orig(target, create=create, timeout=timeout) as conn:
+                yield conn
+
+        monkeypatch.setattr(mod._STATE, "open", _interleave_ro)
+        try:
+            mod.catch_up(inst)
+        finally:
+            monkeypatch.setattr(mod._STATE, "open", orig_open)
+
+        assert injected
+        expected_seq, expected_oid = seq3_holder[-1]
+        with mod._STATE.open(inst, create=False) as conn:
+            assert conn is not None
+            assert conn.execute("SELECT generation,git_oid FROM progress").fetchone() == (
+                expected_seq,
+                expected_oid,
+            )
+
+    # Catch up line_upgrades once more so both projections see all lines through latest,
+    # and assert the newer Line survived untouched!
+    line_upgrades.catch_up(inst)
+    line_inputs.catch_up(inst)
+    assert set(unenabled_lines(inst)) == {
+        base_name,
+        "Line:line-gen2",
+        "Line:line-gen3-up",
+        "Line:line-gen3-in",
+    }
+
+    # --- Case B: Stale reader passes RO check, then Worker B advances before write lock ---
+    # Accept a pending generation (seq_a) without catching up yet so Reader A passes RO check,
+    # then right before Reader A acquires _STATE.open(create=True), Worker B accepts seq_b and
+    # catches up to seq_b.
+    for mod, name_a, name_b, ts_a, ts_b in (
+        (
+            line_upgrades,
+            "line-gen4-up",
+            "line-gen5-up",
+            "2026-09-02T12:13:00.000000Z",
+            "2026-09-02T12:14:00.000000Z",
+        ),
+        (
+            line_inputs,
+            "line-gen4-in",
+            "line-gen5-in",
+            "2026-09-02T12:15:00.000000Z",
+            "2026-09-02T12:16:00.000000Z",
+        ),
+    ):
+        _add_line(name_a, ts=ts_a, proposal=name_a)
+        orig_open = mod._STATE.open
+        injected = False
+        newest: list[tuple[int, str]] = []
+
+        @contextmanager
+        def _interleave_rw(
+            target: Any,
+            *,
+            create: bool = True,
+            timeout: float | None = None,
+            _orig: Any = orig_open,
+            _mod: Any = mod,
+            _name_b: str = name_b,
+            _ts_b: str = ts_b,
+        ) -> Any:
+            nonlocal injected
+            if not injected and create:
+                injected = True
+                seq_b, oid_b = _add_line(_name_b, ts=_ts_b, proposal=_name_b)
+                newest.append((seq_b, oid_b))
+                monkeypatch.setattr(_mod._STATE, "open", _orig)
+                _mod.catch_up(target)
+                monkeypatch.setattr(_mod._STATE, "open", _interleave_rw)
+            with _orig(target, create=create, timeout=timeout) as conn:
+                yield conn
+
+        monkeypatch.setattr(mod._STATE, "open", _interleave_rw)
+        try:
+            mod.catch_up(inst)
+        finally:
+            monkeypatch.setattr(mod._STATE, "open", orig_open)
+
+        assert injected
+        expected_seq, expected_oid = newest[-1]
+        with mod._STATE.open(inst, create=False) as conn:
+            assert conn is not None
+            assert conn.execute("SELECT generation,git_oid FROM progress").fetchone() == (
+                expected_seq,
+                expected_oid,
+            )
+
+    line_upgrades.catch_up(inst)
+    line_inputs.catch_up(inst)
+    assert "Line:line-gen5-up" in set(unenabled_lines(inst))
+    assert "Line:line-gen5-in" in set(unenabled_lines(inst))
+    with line_upgrades._STATE.open(inst, create=False) as conn:
+        assert conn is not None
+        rows = {str(r[0]) for r in conn.execute("SELECT identity FROM lines").fetchall()}
+        assert {"Line:line-gen3-up", "Line:line-gen5-up", "Line:line-gen5-in"} <= rows
+
+
 def test_h14_touched_under_o1_across_unrelated_members_in_generation() -> None:
     """R1 #7: HistoryReader.touched_under stays O(1) across 10/100/1000 unrelated members."""
 
@@ -1418,6 +1759,98 @@ def test_h14_touched_under_o1_across_unrelated_members_in_generation() -> None:
 
     assert any("member_revision_counts" in line for line in plan), plan
     assert s1000 <= s10 * 1.5 + 30, (s10, s100, s1000)
+
+
+def test_h14_touched_under_wide_span_o1_across_historical_matching_paths() -> None:
+    """R2 #3: wide >16-gen touched_under stays O(1) across 10/100/1000 historical matching paths."""
+
+    import sqlite3
+
+    from cruxible_core.indexes.history.history_index import _SCHEMA, HistoryReader
+
+    def _measure(historical_triggers: int) -> tuple[int, list[str]]:
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(_SCHEMA)
+        conn.execute(
+            "INSERT INTO accepted_generations VALUES "
+            "(0,'g0','s0','r0','c0',1,NULL,NULL,NULL,NULL,NULL)"
+        )
+        for seq in range(1, 19):
+            conn.execute(
+                "INSERT INTO accepted_generations VALUES (?,?,?,?,?,1,?,?,?,?,?)",
+                (
+                    seq,
+                    f"g{seq}",
+                    f"s{seq}",
+                    f"r{seq}",
+                    "c0",
+                    seq - 1,
+                    f"cand{seq}",
+                    "owner",
+                    f"changesets/cs-{seq}.json",
+                    f"d{seq}",
+                ),
+            )
+        # Generation 1 holds 10/100/1000 historical Trigger entries under "triggers/".
+        hist_members = [
+            (1, idx, f"triggers/hist-{idx:04d}.json", "trigger", None, None, 0)
+            for idx in range(historical_triggers)
+        ]
+        hist_revs = [(1, m[2], 1) for m in hist_members]
+        conn.executemany(
+            "INSERT INTO accepted_member_locations VALUES (?,?,?,?,?,?,?)", hist_members
+        )
+        conn.executemany("INSERT INTO member_revision_counts VALUES (?,?,?)", hist_revs)
+        # Generations 2..18 (17 generations > old 16 threshold) each touch 1 unrelated Claim.
+        claim_members = [
+            (seq, 0, f"claims/00/CLM-{seq:032x}.json", "claim", None, None, 0)
+            for seq in range(2, 19)
+        ]
+        claim_revs = [(m[0], m[2], 1) for m in claim_members]
+        conn.executemany(
+            "INSERT INTO accepted_member_locations VALUES (?,?,?,?,?,?,?)", claim_members
+        )
+        conn.executemany("INSERT INTO member_revision_counts VALUES (?,?,?)", claim_revs)
+        conn.execute("ANALYZE")
+
+        reader = HistoryReader(conn, sequence=18)
+        plan = [
+            str(r[3])
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT 1 FROM member_revision_counts "
+                "WHERE sequence=? AND path>=? AND path<? LIMIT 1",
+                (2, "triggers/", "triggers0"),
+            ).fetchall()
+        ]
+        steps = [0]
+
+        def tick() -> int:
+            steps[0] += 1
+            return 0
+
+        conn.set_progress_handler(tick, 1)
+        try:
+            assert reader.touched_under("triggers/", 1, 18) is False
+        finally:
+            conn.set_progress_handler(None, 0)
+
+        # Positive parity: a trigger added in generation 18 flips touched_under to True.
+        conn.execute(
+            "INSERT INTO accepted_member_locations VALUES "
+            "(18,1,'triggers/late.json','trigger',NULL,NULL,0)"
+        )
+        conn.execute("INSERT INTO member_revision_counts VALUES (18,'triggers/late.json',1)")
+        assert reader.touched_under("triggers/", 1, 18) is True
+        conn.close()
+        return steps[0], plan
+
+    s10, plan = _measure(10)
+    s100, _ = _measure(100)
+    s1000, _ = _measure(1000)
+
+    assert any("member_revision_counts USING PRIMARY KEY" in line for line in plan), plan
+    assert s1000 <= s10 * 1.2 + 20, (s10, s100, s1000)
 
 
 def test_h13_prefix_upper_bound_unicode_edge_cases() -> None:

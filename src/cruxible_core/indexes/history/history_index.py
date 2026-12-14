@@ -913,11 +913,10 @@ class HistoryReader:
     def touched_under(self, prefix: str, low: int, high: int) -> bool:
         """Whether a change record in ``(low, high]`` touched a member path under ``prefix``.
 
-        For small generation spans (up to 16 generations), seeks
-        ``member_revision_counts`` by ``PRIMARY KEY(sequence, path)`` so even a
-        generation with thousands of unrelated members costs O(1). For wider
-        spans, seeks ``accepted_member_locations`` via ``members_by_path`` over
-        only the ``prefix`` path range.
+        Seeks ``member_revision_counts`` by ``PRIMARY KEY(sequence, path)`` for each
+        generation in ``(low, high]`` (returning immediately on the first match), so
+        work scales strictly with the generations followed and never with either
+        unrelated members in a generation or historical matching paths before ``low``.
         """
 
         if not 0 <= low <= high <= self.sequence:
@@ -931,35 +930,21 @@ class HistoryReader:
             ).fetchone()
             return row is not None
         upper = _prefix_upper_bound(prefix)
-        if high - low <= 16:
-            for seq in range(low + 1, high + 1):
-                if upper is not None:
-                    row = self._connection.execute(
-                        "SELECT 1 FROM member_revision_counts "
-                        "WHERE sequence=? AND path>=? AND path<? LIMIT 1",
-                        (seq, prefix, upper),
-                    ).fetchone()
-                else:
-                    row = self._connection.execute(
-                        "SELECT 1 FROM member_revision_counts WHERE sequence=? AND path>=? LIMIT 1",
-                        (seq, prefix),
-                    ).fetchone()
-                if row is not None:
-                    return True
-            return False
-        if upper is not None:
-            row = self._connection.execute(
-                "SELECT 1 FROM accepted_member_locations INDEXED BY members_by_path "
-                "WHERE member_path>=? AND member_path<? AND sequence>? AND sequence<=? LIMIT 1",
-                (prefix, upper, low, high),
-            ).fetchone()
-        else:
-            row = self._connection.execute(
-                "SELECT 1 FROM accepted_member_locations INDEXED BY members_by_path "
-                "WHERE member_path>=? AND sequence>? AND sequence<=? LIMIT 1",
-                (prefix, low, high),
-            ).fetchone()
-        return row is not None
+        for seq in range(low + 1, high + 1):
+            if upper is not None:
+                row = self._connection.execute(
+                    "SELECT 1 FROM member_revision_counts "
+                    "WHERE sequence=? AND path>=? AND path<? LIMIT 1",
+                    (seq, prefix, upper),
+                ).fetchone()
+            else:
+                row = self._connection.execute(
+                    "SELECT 1 FROM member_revision_counts WHERE sequence=? AND path>=? LIMIT 1",
+                    (seq, prefix),
+                ).fetchone()
+            if row is not None:
+                return True
+        return False
 
     def touched_paths_under(
         self, prefixes: Sequence[str], low: int, high: int, *, sample: int = 20
