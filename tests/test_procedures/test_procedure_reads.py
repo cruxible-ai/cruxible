@@ -51,8 +51,9 @@ def test_the_procedure_card_answers_how_it_runs_and_says_how_to_run_it(tmp_path:
 
     assert card.lifecycle == "live"
     assert card.runnable == "direct" and card.unsupported_nodes == ()
-    assert (
-        card.next[0] == f'cruxible_procedure_run(name="{procedure.identity.name}", input={{...}})'
+    assert card.next[0] == (
+        f"cruxible procedure run {procedure.identity.name} -  "
+        "(on the CLI; the MCP has no form for cruxible.procedure.run)"
     )
 
 

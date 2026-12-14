@@ -291,8 +291,8 @@ def principal_key_missing(principal_id: str, *, client: PrincipalKeyClient) -> s
         f"{lead}; repair: start this MCP server with CRUXIBLE_ENV_FILE=DIR/cruxible.env "
         f"(or --env-file DIR/cruxible.env), or set {PRINCIPAL_ID_ENV} and {PRINCIPAL_KEY_ENV} "
         "(as its cruxible.env sets them) in the env block of the MCP client config, or set "
-        f"CRUXIBLE_MCP_KEY_DIR to the directory holding {principal_id}.ed25519. A remote signer "
-        "uses cruxible_proposal_approve_prepare and cruxible_proposal_approve_submit (profile full)"
+        f"CRUXIBLE_MCP_KEY_DIR to the directory holding {principal_id}.ed25519. For a remote "
+        "signer, use the CLI (`cruxible proposal approve`) or Python SDK"
     )
 
 

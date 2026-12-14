@@ -954,17 +954,19 @@ class PlaybillNextResultV2(_StrictNextModel):
 NextCallerSurface: TypeAlias = Literal["cli", "mcp", "sdk"]
 
 #: Every repair operation's served door: the tool that performs it. The tool's
-#: entry in ``TOOL_PERMISSIONS`` is the tier the repair needs on every surface,
-#: and an MCP caller must also advertise the tool. ``None`` is a repair with no
-#: served door to gate. Block repin and sync run in the client-side adapter on
-#: every surface (MCP included): repin declares the block at the instance, and
-#: sync reads its backings.
+#: entry in ``PERMISSION_REQUIREMENTS`` is the tier the repair needs on every
+#: surface. When ``tool`` is in ``TOOL_PERMISSIONS`` (one of the 16 MCP tools),
+#: an MCP caller must also advertise the tool (otherwise an allowlist exclusion
+#: withholds it). Operations whose door is not in ``TOOL_PERMISSIONS`` (retired
+#: MCP operations and CLI-only operations) render on MCP as explicit CLI
+#: fallbacks while still enforcing tier and authoring checks. ``None`` is a
+#: repair with no served door to gate.
 _REPAIR_TOOLS: Mapping[str, str | None] = {
-    "cruxible.claim.retire": "cruxible_retire",
+    "cruxible.claim.retire": "cruxible_write",
     # A re-bind is one change kind of the typed write; it has no tool of its own.
     "cruxible.rebind": "cruxible_write",
     "cruxible.get": "cruxible_get",
-    "cruxible.set": "cruxible_set",
+    "cruxible.set": "cruxible_write",
     "cruxible.write": "cruxible_write",
     "cruxible.floor.export": "cruxible_floor_export",
     "cruxible.block.depublish": "cruxible_block_depublish",
@@ -7516,13 +7518,13 @@ class _CallerView:
             # The tool's own tier is a dry-run read; enqueueing the range, or
             # running steps that retain their journals, writes.
             return _GOVERNED_WRITE_RUNG
-        if repair.operation == "cruxible.block.sync" and self.surface not in ("mcp", "sdk"):
-            # The tool's own tier is a pure check. The CLI's rendering of
-            # this repair runs `block sync --all` with no `--check`, which
-            # converges stale rendered blocks and records their pages'
-            # observations (a GOVERNED_WRITE write) by default; MCP and the
-            # SDK facade never converge or record on their own, so they stay
-            # at the tool's own read tier.
+        if repair.operation == "cruxible.block.sync" and self.surface != "sdk":
+            # The tool's own tier is a pure check. The CLI's rendering of this
+            # repair (and MCP's CLI fallback) runs `block sync --all` with no
+            # `--check`, which converges stale rendered blocks and records their
+            # pages' observations (a GOVERNED_WRITE write) by default; the SDK
+            # facade never converges or records on its own, so it stays at the
+            # tool's own read tier.
             return _GOVERNED_WRITE_RUNG
         if repair.operation != "cruxible.line.dispatch":
             return static
@@ -7548,12 +7550,19 @@ class _CallerView:
     def requirement(self, repair: PlaybillNextRepairV1) -> PlaybillNextRepairRequirementV1 | None:
         """What this caller lacks to run ``repair``, or ``None`` when it can run it."""
 
+        from cruxible_core.runtime.permissions import TOOL_PERMISSIONS
+
         tool = _REPAIR_TOOLS[repair.operation]
         if tool is None:
             return None
+        # Only operations backed by one of the 16 MCP tools can be excluded by
+        # an MCP allowlist (`CRUXIBLE_MCP_TOOLS`). Retired MCP operations and
+        # CLI-only operations have no MCP tool to advertise and instead render
+        # as CLI fallbacks, while still enforcing tier and authoring gates.
         unadvertised = (
             self.surface == "mcp"
             and self.tools is not None
+            and tool in TOOL_PERMISSIONS
             and tool not in self.tools
             and repair.operation not in _CLI_ONLY_REPAIRS
         )

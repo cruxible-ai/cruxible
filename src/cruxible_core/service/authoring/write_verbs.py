@@ -6815,20 +6815,17 @@ def _render_evidence_repair(
         return (
             f"cx.add({', '.join(arguments)}, because={json.dumps(because)}, {', '.join(options)})"
         )
-    evidence = json.dumps({"kind": "capture", "capture": placeholder})
-    if isinstance(change, SetChange):
-        return (
-            f"cruxible_set(subject={json.dumps(subject)}, "
-            f"field={json.dumps(change.field)}, value={json.dumps(value)}, "
-            f"because={json.dumps(because)}, evidence={evidence})"
-        )
-    item = {
-        "op": "add",
+    item: dict[str, object] = {
+        "op": "set" if isinstance(change, SetChange) else "add",
         "subject": subject,
         "field": change.field,
         "value": value,
         "evidence": {"kind": "capture", "capture": placeholder},
     }
+    if change.role is not None:
+        item["role"] = change.role
+    if isinstance(change, SetChange) and change.contend:
+        item["contend"] = True
     return f"cruxible_write(changes=[{json.dumps(item)}], because={json.dumps(because)})"
 
 
@@ -7582,12 +7579,11 @@ def _render_write_call(surface: ReadSurface, verb: Literal["set", "retire"], *op
         shown = ", ".join(json.dumps(item) for item in operands)
         return f"cx.{verb}({shown}, because={json.dumps(_TEXT)})"
     if verb == "retire":
-        return f"cruxible_retire(target={json.dumps(operands[0])}, because={json.dumps(_TEXT)})"
+        retire_item = {"op": "retire", "target": operands[0]}
+        return f"cruxible_write(changes=[{json.dumps(retire_item)}], because={json.dumps(_TEXT)})"
     subject, field_name, value = operands
-    return (
-        f"cruxible_set(subject={json.dumps(subject)}, field={json.dumps(field_name)}, "
-        f"value={json.dumps(value)}, because={json.dumps(_TEXT)})"
-    )
+    set_item = {"op": "set", "subject": subject, "field": field_name, "value": value}
+    return f"cruxible_write(changes=[{json.dumps(set_item)}], because={json.dumps(_TEXT)})"
 
 
 def _render_subject_retire(surface: ReadSurface, subject: str) -> str:
@@ -7603,10 +7599,13 @@ def _render_subject_retire(surface: ReadSurface, subject: str) -> str:
             f'cx.retire({json.dumps(subject)}, with_claims=True, reason="superseded", '
             f"because={json.dumps(_TEXT)})"
         )
-    return (
-        f'cruxible_retire(target={json.dumps(subject)}, with_claims=true, reason="superseded", '
-        f"because={json.dumps(_TEXT)})"
-    )
+    item = {
+        "op": "retire",
+        "target": subject,
+        "with_claims": True,
+        "reason": "superseded",
+    }
+    return f"cruxible_write(changes=[{json.dumps(item)}], because={json.dumps(_TEXT)})"
 
 
 def _refusal(error: WriteRefusalError | ReadRefusalError) -> WriteRefusal:

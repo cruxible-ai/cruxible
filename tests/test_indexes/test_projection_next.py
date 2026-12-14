@@ -870,7 +870,11 @@ def test_retired_claim_backing_requires_depublication_without_access_disclosure(
     assert row.repair.command == "cruxible block depublish corpus.runbook status"
     assert row.repair.required_change == "depublish_retired_backing_block"
     for surface, command in (
-        ("mcp", 'cruxible_block_depublish(file_id="corpus.runbook", block_id="status")'),
+        (
+            "mcp",
+            "cruxible block depublish corpus.runbook status  "
+            "(on the CLI; the MCP has no form for cruxible.block.depublish)",
+        ),
         ("sdk", 'cx.block.depublish(file_id="corpus.runbook", block_id="status")'),
     ):
         (rendered,) = _projection_rows(

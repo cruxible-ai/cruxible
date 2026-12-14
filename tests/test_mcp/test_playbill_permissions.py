@@ -198,6 +198,23 @@ def test_full_profile_is_retired_and_refused(monkeypatch: pytest.MonkeyPatch) ->
         create_server()
 
 
+def test_standalone_launcher_exits_1_with_concise_stderr_on_retired_full_profile(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from cruxible_core.mcp.server import main
+
+    monkeypatch.setenv("CRUXIBLE_MCP_PROFILE", "full")
+    with pytest.raises(SystemExit) as exited:
+        main([])
+
+    assert exited.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("Error: CRUXIBLE_MCP_PROFILE='full' has been retired")
+    assert "Traceback" not in captured.err
+
+
 @pytest.mark.parametrize("profile", ["", "expert", "all", "state_authoring", "review"])
 def test_retired_profile_names_are_refused(
     monkeypatch: pytest.MonkeyPatch,

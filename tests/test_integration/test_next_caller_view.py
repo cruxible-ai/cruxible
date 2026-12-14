@@ -193,9 +193,17 @@ def test_block_sync_repair_needs_governed_write_on_cli_but_stays_read_only_elsew
     assert kept.repair is not None and kept.repair.command == "cruxible block sync --all"
 
     mcp_row = _block_sync_row()
-    (kept,) = _view(surface="mcp", caller_rung=0).render([mcp_row])  # READ_ONLY
+    (withheld,) = _view(surface="mcp", caller_rung=0).render([mcp_row])  # READ_ONLY
+    assert withheld.repair is None and withheld.repair_requires is not None
+    assert withheld.repair_requires.tool == "cruxible_block_sync"
+    assert withheld.repair_requires.tier == "governed_write"
+    assert withheld.repair_requires.because == ("tier",)
+
+    (kept,) = _view(surface="mcp", caller_rung=1).render([mcp_row])  # GOVERNED_WRITE
     assert kept.repair is not None and kept.repair_requires is None
-    assert kept.repair.command == "cruxible_block_sync(all_files=true)"
+    assert kept.repair.command == (
+        "cruxible block sync --all  (on the CLI; the MCP has no form for cruxible.block.sync)"
+    )
 
     sdk_row = _block_sync_row()
     (kept,) = _view(surface="sdk", caller_rung=0).render([sdk_row])  # READ_ONLY
@@ -206,7 +214,12 @@ def test_block_sync_repair_needs_governed_write_on_cli_but_stays_read_only_elsew
 def test_every_repair_operation_names_its_door_in_one_table() -> None:
     from typing import get_args
 
-    from cruxible_core.runtime.permissions import PERMISSION_REQUIREMENTS, TOOL_PERMISSIONS
+    from cruxible_client.contracts.repair_spelling import _MCP_NEXT_REPAIR_OPERATIONS
+    from cruxible_core.runtime.permissions import (
+        PERMISSION_REQUIREMENTS,
+        RUNTIME_OPERATION_PERMISSIONS,
+        TOOL_PERMISSIONS,
+    )
     from cruxible_core.service.discovery.next import (
         _CLI_ONLY_REPAIRS,
         _REPAIR_TOOLS,
@@ -214,13 +227,18 @@ def test_every_repair_operation_names_its_door_in_one_table() -> None:
     )
 
     assert set(_REPAIR_TOOLS) == set(get_args(NextRepairOperation))
-    # An MCP-served repair names its tool; a CLI-only one names its runtime
-    # operation's permission entry.
+    # An MCP-served repair names one of the 16 MCP tools; a retired MCP or
+    # CLI-only repair names its runtime operation's permission entry.
     assert {
         tool
         for operation, tool in _REPAIR_TOOLS.items()
-        if tool is not None and operation not in _CLI_ONLY_REPAIRS
+        if tool is not None and operation in _MCP_NEXT_REPAIR_OPERATIONS
     } <= set(TOOL_PERMISSIONS)
+    assert {
+        tool
+        for operation, tool in _REPAIR_TOOLS.items()
+        if tool is not None and operation not in _MCP_NEXT_REPAIR_OPERATIONS
+    } <= set(RUNTIME_OPERATION_PERMISSIONS)
     assert {_REPAIR_TOOLS[operation] for operation in _CLI_ONLY_REPAIRS} <= set(
         PERMISSION_REQUIREMENTS
     )
@@ -472,7 +490,8 @@ def test_block_detach_renders_on_every_surface() -> None:
         "cruxible block detach docs/page.md"
     )
     assert _repair_command("cruxible.block.detach", arguments=arguments, surface="mcp") == (
-        'cruxible_block_detach(files=["docs/page.md"])'
+        "cruxible block detach docs/page.md  "
+        "(on the CLI; the MCP has no form for cruxible.block.detach)"
     )
     assert _repair_command("cruxible.block.detach", arguments=arguments, surface="sdk") == (
         'cx.block.detach("docs/page.md")'
@@ -487,7 +506,8 @@ def test_the_inbox_repair_renders_on_every_surface() -> None:
         "cruxible inbox list --line hourly --status unread"
     )
     assert _repair_command("cruxible.inbox.list", arguments=arguments, surface="mcp") == (
-        'cruxible_inbox_list(line="hourly", status="unread")'
+        "cruxible inbox list --line hourly --status unread  "
+        "(on the CLI; the MCP has no form for cruxible.inbox.list)"
     )
     assert _repair_command("cruxible.inbox.list", arguments=arguments, surface="sdk") == (
         'cx.inbox().list(line="hourly", status="unread")'

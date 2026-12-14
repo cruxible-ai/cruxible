@@ -271,9 +271,9 @@ def test_a_drifted_citation_with_set_arguments_offers_writing_new_value_with_new
     ).repair
     assert mcp is not None
     assert mcp.alternatives[0].command == (
-        'cruxible_set(subject="project.work_item/wi-1", field="project.work_item.measured", '
-        'value="<VALUE>", role="observation", '
-        'evidence={"kind": "file", "file": "<FILE#ANCHOR>"}, because="<TEXT>")'
+        'cruxible_write(changes=[{"op": "set", "subject": "project.work_item/wi-1", '
+        '"field": "project.work_item.measured", "value": "<VALUE>", "role": "observation", '
+        '"evidence": {"kind": "file", "file": "<FILE#ANCHOR>"}}], because="<TEXT>")'
     )
 
     sdk = _item(

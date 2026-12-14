@@ -568,7 +568,9 @@ def test_a_refused_line_recompile_names_the_lines_next_run_not_readmit(
     served = response_to_error(status, body).repair
     name = line.identity.name
     assert render_repair(served, surface="cli") == f"cruxible line run {name}"
-    assert render_repair(served, surface="mcp") == f'cruxible_line_run(line="{name}")'
+    assert render_repair(served, surface="mcp") == (
+        f"cruxible line run {name}  (on the CLI; the MCP has no form for cruxible.line.run)"
+    )
     assert render_repair(served, surface="sdk") == f'cx.line("{name}").run()'
     # Nothing is dropped: the proposal still awaits its author.
     assert service_playbill_proposal_status(instance, proposal_id=stale).status == (

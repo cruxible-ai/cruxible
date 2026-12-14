@@ -1590,10 +1590,11 @@ def _render_procedure_run(surface: ReadSurface, name: str, runnable: str) -> tup
     """How this Procedure runs, spelled for the caller's surface: itself, or as a Line."""
 
     if runnable == "direct":
+        cli_cmd = f"cruxible procedure run {shlex.quote(name)} -"
         return (
             {
-                "cli": f"cruxible procedure run {shlex.quote(name)} -",
-                "mcp": f"cruxible_procedure_run(name={json.dumps(name)}, input={{...}})",
+                "cli": cli_cmd,
+                "mcp": f"{cli_cmd}  (on the CLI; the MCP has no form for cruxible.procedure.run)",
                 "sdk": f"cx.accepted_procedure({json.dumps(name)}).run(input=...)",
             }[surface],
         )
@@ -1616,8 +1617,7 @@ def _render_procedure_run(surface: ReadSurface, name: str, runnable: str) -> tup
 def _render_backlinks(surface: ReadSurface, ref: str, *, at: ClientCoordinate | None) -> str:
     """The backlinks read of one target, spelled for the caller's surface, at ``at``.
 
-    MCP spells it as ``get`` with ``detail="backlinks"``, the same page, which
-    every tool profile serves.
+    MCP spells it as ``get`` with ``detail="backlinks"``, the same page.
     """
 
     if surface == "cli":
@@ -1664,7 +1664,10 @@ def _render_read_capture(surface: ReadSurface, digest: str) -> str:
             "client.read_capture(instance_id, "
             f"CaptureReadRequest(capture_digest={json.dumps(digest)}))"
         )
-    return f'cruxible_capture_read(request={{"capture_digest": {json.dumps(digest)}}})'
+    return (
+        f"cruxible capture read {digest}  (on the CLI; the MCP has no form for "
+        "cruxible.capture.read)"
+    )
 
 
 def _value_was_cut(
@@ -1687,11 +1690,14 @@ def _render_proposal_step(surface: ReadSurface, step: str, proposal_id: str) -> 
         return f"cruxible proposal {step} {proposal_id}"
     if surface == "sdk":
         return f"cx.proposal({json.dumps(proposal_id)}).{step}()"
-    tool = {
-        "review": "cruxible_proposal_review",
-        "readmit": "cruxible_proposal_readmit",
-    }[step]
-    return f"{tool}(proposal_id={json.dumps(proposal_id)})"
+    if step == "review":
+        return f"cruxible_proposal_review(proposal_id={json.dumps(proposal_id)})"
+    if step == "readmit":
+        return (
+            f"cruxible proposal readmit {proposal_id}  (on the CLI; the MCP has no form for "
+            "cruxible.proposal.readmit)"
+        )
+    raise KeyError(step)
 
 
 # -- per-kind builders ------------------------------------------------------------

@@ -2784,20 +2784,23 @@ def test_next_withholds_the_settle_repair_from_a_caller_who_cannot_settle(tmp_pa
     mcp = request.model_copy(
         update={
             "caller_surface": "mcp",
-            "caller_tools": ("cruxible_next", "cruxible_prediction_settle"),
+            "caller_tools": ("cruxible_next",),
         }
     )
+    # Prediction settlement is CLI/SDK-only (retired from MCP): at GOVERNED_WRITE it
+    # renders an explicit CLI fallback instead of claiming a retired `full` profile.
     (mcp_row,) = settle_rows(service_playbill_next(instance, request=mcp, caller_rung=1))
+    assert mcp_row.repair is not None and mcp_row.repair_requires is None
     assert mcp_row.repair.command == (
-        f'cruxible_prediction_settle(prediction_id="{bound}", observation="<CLAIM_ID>")'
+        f"cruxible prediction settle {bound} --observation '<CLAIM_ID>'  "
+        "(on the CLI; the MCP has no form for cruxible.prediction.settle)"
     )
 
-    default_profile = mcp.model_copy(update={"caller_tools": ("cruxible_next",)})
-    profiled = service_playbill_next(instance, request=default_profile, caller_rung=1)
-    (kept,) = settle_rows(profiled)
-    assert kept.repair is None and kept.repair_requires.because == ("profile",)
-    assert kept.repair_requires.profile == "full"
-    assert profiled.total_items == governed.total_items
+    mcp_read_only = service_playbill_next(instance, request=mcp, caller_rung=0)
+    (kept,) = settle_rows(mcp_read_only)
+    assert kept.repair is None and kept.repair_requires.because == ("tier",)
+    assert kept.repair_requires.profile is None
+    assert mcp_read_only.total_items == governed.total_items
 
 
 def test_next_applies_prediction_window_time_at_read_without_a_worker_tick(tmp_path: Path) -> None:

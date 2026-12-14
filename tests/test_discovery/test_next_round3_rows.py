@@ -79,7 +79,7 @@ def test_rebind_and_retire_repairs_show_every_required_operand() -> None:
     )
     assert _repair_command(
         "cruxible.claim.retire", arguments=retire, operands=("because",), surface="mcp"
-    ) == (f'cruxible_retire(target="{CLAIM}", because="<TEXT>")')
+    ) == (f'cruxible_write(changes=[{{"op": "retire", "target": "{CLAIM}"}}], because="<TEXT>")')
 
 
 def test_a_claim_that_cannot_resolve_reads_ineligible_not_refused() -> None:

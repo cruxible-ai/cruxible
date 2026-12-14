@@ -428,6 +428,11 @@ def main(
         server = create_server()
         validate_runtime_tools(server)
         server.run(transport="stdio")
+    except ConfigError as exc:
+        # stderr only: the MCP stdio protocol owns stdout.
+        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.flush()
+        raise SystemExit(1) from exc
     finally:
         restore_env()
 

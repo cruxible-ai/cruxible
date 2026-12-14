@@ -104,7 +104,9 @@ def test_orient_attention_matches_next_for_the_effective_caller(
 
 @pytest.mark.parametrize(
     ("tools", "expected"),
-    [((), 0), (("cruxible_prediction_settle",), 1), (("cruxible_proposal_approve",), 1)],
+    # `cruxible.prediction.settle` is retired from MCP (renders CLI fallback, not
+    # allowlist-gated), whereas `cruxible.proposal.approve` is gated by `caller_tools`.
+    [((), 1), (("cruxible_proposal_approve",), 2)],
 )
 def test_orient_attention_matches_next_for_an_mcp_profile_missing_a_tool(
     playbill_http: tuple[TestClient, str, Path],

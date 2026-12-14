@@ -665,6 +665,19 @@ def _sdk_repair_call(
 #: Served operations only the CLI performs: no MCP tool, no SDK method.
 CLI_ONLY_OPERATIONS: frozenset[str] = frozenset({"cruxible.action.run"})
 
+#: Next-queue repair operations backed by a live tool on the 16-tool MCP surface.
+_MCP_NEXT_REPAIR_OPERATIONS: frozenset[str] = frozenset(
+    {
+        "cruxible.claim.retire",
+        "cruxible.get",
+        "cruxible.proposal.activate",
+        "cruxible.proposal.approve",
+        "cruxible.rebind",
+        "cruxible.set",
+        "cruxible.write",
+    }
+)
+
 
 def next_repair_command(
     operation: str,
@@ -689,6 +702,13 @@ def next_repair_command(
             surface=surface,
         )
     if surface == "mcp":
+        if operation not in _MCP_NEXT_REPAIR_OPERATIONS:
+            cli_cmd = next_repair_command(
+                operation, arguments=arguments, surface="cli", operands=operands
+            )
+            if cli_cmd is None:
+                return None
+            return f"{cli_cmd}  (on the CLI; the MCP has no form for {operation})"
         return _mcp_repair_call(operation, arguments=arguments, operands=operands)
     if surface == "sdk":
         return _sdk_repair_call(operation, arguments=arguments, operands=operands)

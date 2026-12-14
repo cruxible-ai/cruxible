@@ -172,7 +172,9 @@ def test_approve_never_signs_as_one_principal_with_anothers_key(tmp_path, monkey
 
     message = str(refused.value)
     assert "no signing key for principal reviewer here" in message
-    assert "CRUXIBLE_MCP_KEY_DIR" in message and "cruxible_proposal_approve_prepare" in message
+    assert "CRUXIBLE_MCP_KEY_DIR" in message and "cruxible proposal approve" in message
+    assert "cruxible_proposal_approve_prepare" not in message
+    assert "profile full" not in message
     assert "cruxible context use" not in message
     assert world["calls"]["prepared"] == []
 

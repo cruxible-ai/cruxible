@@ -140,8 +140,8 @@ def test_remembered_settings_for_another_instance_or_endpoint_are_not_offered(
         ("sdk", ("cx.signer('reviewer', key=FILE)", "cruxible.env"), ("cruxible context use",)),
         (
             "mcp",
-            ("CRUXIBLE_PRINCIPAL_KEY", "CRUXIBLE_MCP_KEY_DIR", "cruxible_proposal_approve_prepare"),
-            ("cruxible context use", "--key"),
+            ("CRUXIBLE_PRINCIPAL_KEY", "CRUXIBLE_MCP_KEY_DIR", "cruxible proposal approve"),
+            ("cruxible context use", "--key", "cruxible_proposal_approve_prepare", "profile full"),
         ),
     ],
 )
