@@ -1764,6 +1764,7 @@ def test_default_production_routing_18_cold_t19_lookups_two_sizes_zero_builds_o1
             "read_tree_calls",
             "immutable_tree_at_calls",
             "cas_reads",
+            "cas_bytes",
         )
         for metric_key in exact_keys:
             assert large_counts[name][metric_key] == small_counts[name][metric_key], (
@@ -3695,4 +3696,808 @@ def test_narrow_direct_ledger_resolves_c14_access_before_reading_capture_envelop
             access=unprivileged,
         )
     assert d_ev.model_dump(mode="json") == m_ev.model_dump(mode="json")
+    inst.clear_ephemeral_projections()
+
+
+# ---------------------------------------------------------------------------
+# R2 regression suite (Findings #1–#7; Finding #8 enforced in 18-lookup test)
+# ---------------------------------------------------------------------------
+
+
+def test_narrow_direct_ledger_replay_skips_unindexed_withheld_capture_envelope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 #1: replay availability MUST NOT read unindexed withheld Capture envelopes."""
+    from cruxible_core.service.evidence import evidence as evidence_mod
+    from cruxible_core.storage import capture_metadata as cm_mod
+    from cruxible_core.storage.capture_envelope_index import CaptureEnvelopeIndex
+    from cruxible_core.storage.cas import ContentAddressedBodyStore
+
+    inst, _owner = seed_write_surface(tmp_path)
+    inst.retention = RetentionSettings(generations=2)
+    assert inst._historical_projections is None
+
+    sealed = foreign_source_capture_contract(SOURCE).model_copy(
+        update={"body_access": "restricted"}
+    )
+    accept_tree(
+        inst,
+        {capture_contract_path(sealed.identity.name): render_capture_contract(sealed)},
+        name="sealed-unindexed-replay",
+    )
+    res_write = service_playbill_write(
+        inst,
+        request=WriteRequest(
+            because="Restricted evidence for unindexed replay test.",
+            changes=(
+                SetChange(
+                    subject=WI1,
+                    field="status",
+                    value="ready",
+                    evidence=SectionEvidence(
+                        file=SOURCE,
+                        section=("Reason",),
+                        observation=observed(b"# Reason\nUnindexedRestrictedSecret\n", ("Reason",)),
+                    ),
+                ),
+            ),
+        ),
+        caller=caller(),
+    )
+    assert res_write.status == "accepted", res_write
+    evicted = inst.accepted_coordinate()
+    card = service_playbill_get(
+        inst,
+        request=GetRequest(ref=WI1, at=evicted.git_oid, full_ids=True),
+        access=BodyAccessContext(principal_id="reader", can_read_body=True),
+    ).card
+    assert isinstance(card, GetSubjectCard)
+    claim_id = next(c.claim for c in card.claims if c.predicate == "status")
+
+    for step in range(4):
+        _write(inst, _set(WI1, "title", f"post-unindexed-{step}"))
+    inst.evict_projection_pieces()
+    assert not inst.has_retained_projection(evicted)
+
+    # Simulate an unindexed restricted Capture (absent from capture_envelopes index).
+    envelope_reads: list[str] = []
+    cas_byte_reads: list[str] = []
+    orig_cm_env = cm_mod.capture_envelope
+    orig_ev_env = evidence_mod.capture_envelope
+    orig_cas_bytes = ContentAddressedBodyStore._verified_bytes
+
+    def _spy_cm_env(store: Any, digest: str, *args: Any, **kwargs: Any) -> Any:
+        envelope_reads.append(f"cm:{digest}")
+        return orig_cm_env(store, digest, *args, **kwargs)
+
+    def _spy_ev_env(store: Any, digest: str, *args: Any, **kwargs: Any) -> Any:
+        envelope_reads.append(f"ev:{digest}")
+        return orig_ev_env(store, digest, *args, **kwargs)
+
+    def _spy_cas_bytes(
+        self: ContentAddressedBodyStore, digest: str, *args: Any, **kwargs: Any
+    ) -> bytes:
+        cas_byte_reads.append(digest)
+        return orig_cas_bytes(self, digest, *args, **kwargs)
+
+    unprivileged = BodyAccessContext(
+        principal_id="reader", can_read_body=True, can_read_restricted=False
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(CaptureEnvelopeIndex, "contracts_of", lambda _self, _digests: {})
+        patch.setattr(cm_mod, "capture_envelope", _spy_cm_env)
+        patch.setattr(evidence_mod, "capture_envelope", _spy_ev_env)
+        patch.setattr(ContentAddressedBodyStore, "_verified_bytes", _spy_cas_bytes)
+        before = inst.historical_projections.stats()
+        res = service_playbill_get(
+            inst,
+            request=GetRequest(
+                ref=claim_id,
+                detail="evidence",
+                at=evicted.git_oid,
+                evaluation_time="2026-12-13T00:00:00Z",
+            ),
+            access=unprivileged,
+        )
+        after = inst.historical_projections.stats()
+
+    assert after.builds_started - before.builds_started == 0
+    assert isinstance(res.evidence, GetEvidence)
+    assert res.evidence.captures == ()
+    assert not envelope_reads, (
+        f"Unindexed withheld Capture envelope must never be read in replay: {envelope_reads}"
+    )
+    assert not cas_byte_reads, (
+        f"Unindexed withheld Capture bytes must never be read from CAS: {cas_byte_reads}"
+    )
+
+
+def test_mapped_passage_excerpt_stays_bounded_with_overlapping_large_spans_under_4mib_cap(
+    tmp_path: Path,
+) -> None:
+    """R2 #2: overlapping 1 MiB mapped spans decode incrementally without exceeding a 4 MiB cap."""
+    import hashlib
+    import tracemalloc
+
+    from cruxible_client.contracts.authoring.models import (
+        SnapshotSelectionObservation,
+        SnapshotSelectionSelector,
+    )
+    from cruxible_client.contracts.claims import claim_path, parse_claim
+    from cruxible_client.contracts.proposal_summary import REVIEW_CITED_TEXT_MAX_CHARS
+    from cruxible_client.contracts.semantic import ContentSpan, SourceMapping
+    from cruxible_client.contracts.sources import SnapshotSourceSpec
+    from cruxible_core.service.proposals.review_view import _bounded_excerpt
+
+    # Unit parity checks on edge cases against reference join/decode/strip/slice.
+    def _ref_excerpt(body: bytes, ranges: list[tuple[int, int]], limit: int) -> tuple[str, bool]:
+        text = " ... ".join(body[s:e].decode("utf-8", "replace").strip() for s, e in ranges)
+        cut = len(text) > limit
+        return (text[:limit].rstrip() if cut else text), cut
+
+    utf8_body = ("  héllo " + "🌍" * 1500 + "   world  ").encode("utf-8")
+    ws_body = b"abc" + (b" " * 10_000)
+    ws_end_body = b"abc" + (b" " * 10_000) + b"z"
+    for sample_body, sample_ranges, sample_lim in (
+        (utf8_body, [(0, len(utf8_body))], 600),
+        (utf8_body, [(0, 4096), (4090, len(utf8_body))], 600),
+        (ws_body, [(0, len(ws_body))], 600),
+        (ws_end_body, [(0, len(ws_end_body))], 600),
+        (b"01234     ", [(0, 5), (5, 10)], 10),
+        (b"01234x", [(0, 5), (5, 6)], 10),
+        (b"0123456789", [(0, 10), (10, 10)], 10),
+        (b"a     b", [(0, 1), (1, 6), (6, 7)], 20),
+    ):
+        assert _bounded_excerpt(sample_body, sample_ranges, max_chars=sample_lim) == _ref_excerpt(
+            sample_body, sample_ranges, sample_lim
+        )
+
+    # End-to-end narrow direct-ledger read on a 1 MiB body with 12 overlapping full-body spans.
+    inst, _owner = seed_write_surface(tmp_path)
+    inst.retention = RetentionSettings(generations=2)
+    payload = b"ExcerptStartMarker:" + (b"A" * (1024 * 1024 - 19))
+    body_digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+    inst.body_store().store(payload)
+    src = {
+        "source_id": "snap.overlap-1mib",
+        "spec": SnapshotSourceSpec(body_digest=body_digest, byte_length=len(payload)).model_dump(
+            mode="json"
+        ),
+    }
+    obs = SnapshotSelectionObservation(
+        source_id="snap.overlap-1mib",
+        source_content_digest=body_digest,
+        source_byte_length=len(payload),
+        selector=SnapshotSelectionSelector(mode="whole"),
+        selected_bytes_digest=body_digest,
+    )
+    w_res = service_playbill_write(
+        inst,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed 1 MiB body for overlapping span excerpt test.",
+                "sources": [src],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "title",
+                        "value": "overlap-body-claim",
+                        "evidence": {
+                            "kind": "snapshot",
+                            "source_id": "snap.overlap-1mib",
+                            "whole": True,
+                            "observation": obs.model_dump(mode="json"),
+                        },
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w_res.status == "accepted", w_res
+    claim_id = w_res.changes[0].claim
+    assert claim_id is not None
+    evicted = inst.accepted_coordinate()
+    for step in range(4):
+        _write(inst, _set(WI1, "title", f"post-overlap-{step}"))
+    inst.evict_projection_pieces()
+    assert not inst.has_retained_projection(evicted)
+
+    # Inject 12 distinct overlapping ~1 MiB spans on the Claim's source_mappings during read.
+    from cruxible_core.runtime import direct_ledger as dl_mod
+
+    overlapping_spans = tuple(
+        ContentSpan(content_digest=body_digest, start_byte=i, end_byte=len(payload) - i)
+        for i in range(12)
+    )
+    c_path = claim_path(claim_id)
+    orig_parse_claim = dl_mod.parse_claim
+
+    def _with_12_overlapping_spans(raw: bytes, *, path: str) -> Any:
+        parsed = orig_parse_claim(raw, path=path)
+        if path == c_path:
+            new_backing = parsed.backing.model_copy(
+                update={
+                    "source_mappings": (
+                        SourceMapping(
+                            subject=parsed.statement.subject,
+                            spans=overlapping_spans,
+                        ),
+                    )
+                }
+            )
+            return parsed.model_copy(update={"backing": new_backing})
+        return parsed
+
+    # Verify parse_claim helper works cleanly and measure peak RAM under a 4 MiB cap.
+    assert parse_claim is not None
+    mgr_4mib = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_build_memory_bytes=4 * 1024 * 1024,
+            cache_max_bytes=0,
+        )
+    )
+    inst.set_historical_projection_coordinator(mgr_4mib)
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+
+    orig_attr = dl_mod.parse_claim
+    dl_mod.parse_claim = _with_12_overlapping_spans
+    try:
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            res = service_playbill_get(
+                inst,
+                request=GetRequest(ref=claim_id, detail="evidence", at=evicted.git_oid),
+                access=access,
+            )
+            _cur, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+    finally:
+        dl_mod.parse_claim = orig_attr
+
+    assert mgr_4mib.stats().builds_started == 0
+    assert isinstance(res.evidence, GetEvidence)
+    assert len(res.evidence.captures) == 1
+    cap = res.evidence.captures[0]
+    assert cap.passage is not None
+    assert cap.passage_truncated is True
+    assert len(cap.passage) == REVIEW_CITED_TEXT_MAX_CHARS
+    assert cap.passage.startswith("ExcerptStartMarker:AAAA")
+    assert peak_bytes < 4 * 1024 * 1024, (
+        f"Overlapping 12x 1 MiB spans exceeded 4 MiB peak allocation: {peak_bytes} bytes"
+    )
+
+
+def test_narrow_direct_ledger_ledger_backed_replay_enforces_memory_budget_before_blob_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 #3: ledger-backed replay charges blob size against budget strictly BEFORE blob_at."""
+    from cruxible_client.contracts.projection import AcceptedCoordinate
+    from cruxible_client.contracts.semantic import SemanticAddress
+    from cruxible_client.contracts.source_references import LedgerSourceReference
+    from cruxible_core.ledger.git import GitLedger, GitTreeEntry
+    from cruxible_core.runtime import direct_ledger as dl_mod
+    from cruxible_core.storage import capture_metadata as cm_mod
+
+    inst, evicted, claim_id = _build_evicted_fixture(tmp_path)
+    tight_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_build_memory_bytes=4 * 1024 * 1024,
+            cache_max_bytes=0,
+        )
+    )
+    inst.set_historical_projection_coordinator(tight_mgr)
+
+    fake_source_path = "documents/huge-ledger-replay-source.json"
+    fake_source = LedgerSourceReference(
+        address=SemanticAddress.whole_artifact(fake_source_path),
+        coordinate=AcceptedCoordinate.from_internal(evicted),
+    )
+
+    orig_cap_env = cm_mod.capture_envelope
+    orig_list_tree = GitLedger.list_tree_with_sizes
+    orig_blob_at = PlaybillInstance.blob_at
+    blob_at_paths: list[str] = []
+
+    def _ledger_backed_envelope(store: Any, digest: str, *args: Any, **kwargs: Any) -> Any:
+        env = orig_cap_env(store, digest, *args, **kwargs)
+        return env.model_copy(update={"source": fake_source})
+
+    def _5mib_tree_entry(self: GitLedger, oid: str, *args: Any, **kwargs: Any) -> Any:
+        paths = kwargs.get("paths")
+        if paths and fake_source_path in paths:
+            return (
+                GitTreeEntry(
+                    path=fake_source_path,
+                    oid="1" * 40,
+                    mode="100644",
+                    object_type="blob",
+                    size=5 * 1024 * 1024,
+                ),
+            )
+        return orig_list_tree(self, oid, *args, **kwargs)
+
+    def _spy_blob_at(self: PlaybillInstance, oid: str, path: str) -> bytes | None:
+        blob_at_paths.append(path)
+        return orig_blob_at(self, oid, path)
+
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(cm_mod, "capture_envelope", _ledger_backed_envelope)
+        patch.setattr(GitLedger, "list_tree_with_sizes", _5mib_tree_entry)
+        patch.setattr(PlaybillInstance, "blob_at", _spy_blob_at)
+        assert dl_mod._direct_ledger_replay_available is not None
+        with pytest.raises(ReadRefusalError) as mem_exc:
+            service_playbill_get(
+                inst,
+                request=GetRequest(ref=claim_id, detail="evidence", at=evicted.git_oid),
+                access=access,
+            )
+
+    assert mem_exc.value.http_status == 503
+    assert mem_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+    assert fake_source_path not in blob_at_paths, (
+        "Oversized 5 MiB ledger replay blob MUST be refused BEFORE instance.blob_at"
+    )
+    assert tight_mgr.stats().builds_started == 0
+
+
+def test_raw_artifact_get_documents_path_succeeds_under_preferred_direct_and_temp_fallback(
+    tmp_path: Path,
+) -> None:
+    """R2 #4: `documents/guide.json` resolves on exact, preferred direct, AND temp fallback."""
+    import hashlib
+
+    from cruxible_client.contracts.documents import (
+        DocumentAuthority,
+        DocumentLifecycle,
+        DocumentShell,
+        document_path,
+        render_document,
+    )
+
+    inst, _owner = seed_write_surface(tmp_path)
+    inst.retention = RetentionSettings(generations=2)
+    doc_body = b"# Release Guide\nVerified raw document content.\n"
+    doc_digest = "sha256:" + hashlib.sha256(doc_body).hexdigest()
+    inst.body_store().store(doc_body)
+    shell = DocumentShell(
+        identity="document:guide",
+        document_kind="guide",
+        title="Release Guide",
+        media_type="text/markdown",
+        body_digest=doc_digest,
+        authority=DocumentAuthority(required_tier="governed_write"),
+        governance_scope=("document:guide",),
+        lifecycle=DocumentLifecycle(revision=1),
+    )
+    doc_path = document_path("guide")
+    assert doc_path == "documents/guide.json"
+    accept_tree(inst, {doc_path: render_document(shell)}, name="seed-guide-doc")
+    evicted = inst.accepted_coordinate()
+
+    for step in range(4):
+        _write(inst, _set(WI1, "title", f"post-doc-{step}"))
+    inst.evict_projection_pieces()
+    assert not inst.has_retained_projection(evicted)
+
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+    fixed_time = "2026-12-13T00:00:00Z"
+
+    # Reference MVCC result on evicted coordinate.
+    with inst.bind_accepted_projection(evicted):
+        mvcc_doc = service_playbill_get(
+            inst,
+            request=GetRequest(
+                ref=doc_path, detail="summary", at=evicted.git_oid, evaluation_time=fixed_time
+            ),
+            access=access,
+        )
+    assert mvcc_doc.kind == "document"
+    inst.clear_ephemeral_projections()
+
+    # (a) Default production routing.
+    default_doc = service_playbill_get(
+        inst,
+        request=GetRequest(
+            ref=doc_path, detail="summary", at=evicted.git_oid, evaluation_time=fixed_time
+        ),
+        access=access,
+    )
+    assert default_doc.model_dump(mode="json") == mvcc_doc.model_dump(mode="json")
+    inst.clear_ephemeral_projections()
+
+    # (b) Preferred direct-ledger mode (`prefer_direct_ledger=True`): 0 builds + exact parity!
+    pref_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(prefer_direct_ledger=True, cache_max_bytes=0)
+    )
+    inst.set_historical_projection_coordinator(pref_mgr)
+    pref_doc = service_playbill_get(
+        inst,
+        request=GetRequest(
+            ref=doc_path, detail="summary", at=evicted.git_oid, evaluation_time=fixed_time
+        ),
+        access=access,
+    )
+    assert pref_mgr.stats().builds_started == 0
+    assert pref_doc.kind == "document"
+    assert pref_doc.model_dump(mode="json", exclude={"notices"}) == mvcc_doc.model_dump(
+        mode="json", exclude={"notices"}
+    )
+
+    # (c) Temp-budget fallback (`max_temp_bytes=1`): falls back with notice + exact parity!
+    temp_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_temp_bytes=1,
+            max_single_build_bytes=1,
+            cache_max_bytes=0,
+        )
+    )
+    inst.set_historical_projection_coordinator(temp_mgr)
+    fb_doc = service_playbill_get(
+        inst,
+        request=GetRequest(
+            ref=doc_path, detail="summary", at=evicted.git_oid, evaluation_time=fixed_time
+        ),
+        access=access,
+    )
+    assert temp_mgr.stats().builds_refused_temp_budget >= 1
+    assert temp_mgr.stats().direct_ledger_fallbacks == 1
+    assert any("direct ledger" in note for note in fb_doc.notices)
+    assert fb_doc.kind == "document"
+    assert fb_doc.model_dump(mode="json", exclude={"notices"}) == mvcc_doc.model_dump(
+        mode="json", exclude={"notices"}
+    )
+
+
+def test_truncated_section_capture_lookup_never_silently_loses_drift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 #5: truncated section lookup falls back or refuses 503, never silently loses drift."""
+    from cruxible_core.storage.capture_envelope_index import CaptureEnvelopeIndex
+    from tests.test_service.test_notes import SOURCE as NOTE_SOURCE
+    from tests.test_service.test_notes import about as note_about
+    from tests.test_service.test_notes import observed as note_observed
+
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+    fixed_time = "2026-12-13T00:00:00Z"
+    wi2 = f"{KIND}/wi-2"
+
+    inst, _ = seed_write_surface(tmp_path)
+    inst.retention = RetentionSettings(generations=2)
+    w1 = service_playbill_write(
+        inst,
+        request=WriteRequest(
+            because="Note about WI1 at older section bytes.",
+            changes=(note_about(WI1, text=b"# Reason\nOlder section text\n"),),
+        ),
+        caller=caller(),
+    )
+    assert w1.status == "accepted", w1
+    w2 = service_playbill_write(
+        inst,
+        request=WriteRequest(
+            because="Unrelated WI2 Claim cites newer section bytes.",
+            changes=(
+                SetChange(
+                    subject=wi2,
+                    field="status",
+                    value="ready",
+                    evidence=SectionEvidence(
+                        file=NOTE_SOURCE,
+                        section=("Reason",),
+                        observation=note_observed(b"# Reason\nNewer section text\n"),
+                    ),
+                ),
+            ),
+        ),
+        caller=caller(),
+    )
+    assert w2.status == "accepted", w2
+    evicted = inst.accepted_coordinate()
+    for step in range(4):
+        _write(inst, _set(wi2, "title", f"post-trunc-{step}"))
+    inst.evict_projection_pieces()
+    assert not inst.has_retained_projection(evicted)
+
+    # Simulate `limit=4096` truncation returning an incomplete capture set `((), False)`.
+    with monkeypatch.context() as patch:
+        patch.setattr(CaptureEnvelopeIndex, "captures", lambda _self, _digs, **_kw: ((), False))
+
+        # (a) Default production routing falls back cleanly to complete ephemeral reconstruction
+        #     and preserves `drift == "changed_since_cited"`.
+        before = inst.historical_projections.stats()
+        exact_fallback = service_playbill_get(
+            inst,
+            request=GetRequest(
+                ref=WI1, detail="summary", at=evicted.git_oid, evaluation_time=fixed_time
+            ),
+            access=access,
+        )
+        after = inst.historical_projections.stats()
+        assert after.builds_started - before.builds_started == 1
+        assert isinstance(exact_fallback.card, GetSubjectCard)
+        assert exact_fallback.card.notes[0].drift == "changed_since_cited"
+        inst.clear_ephemeral_projections()
+
+        # (b) Preferred direct-ledger mode refuses 503 instead of silently returning `unknown`!
+        pref_mgr = HistoricalProjectionCoordinator(
+            budget=HistoricalProjectionBudget(prefer_direct_ledger=True, cache_max_bytes=0)
+        )
+        inst.set_historical_projection_coordinator(pref_mgr)
+        with pytest.raises(ReadRefusalError) as pref_exc:
+            service_playbill_get(
+                inst,
+                request=GetRequest(
+                    ref=WI1, detail="summary", at=evicted.git_oid, evaluation_time=fixed_time
+                ),
+                access=access,
+            )
+        assert pref_exc.value.http_status == 503
+        assert pref_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+
+        # (c) Temp-budget fallback refuses 503 instead of silently returning `unknown`!
+        temp_mgr = HistoricalProjectionCoordinator(
+            budget=HistoricalProjectionBudget(
+                max_temp_bytes=1,
+                max_single_build_bytes=1,
+                cache_max_bytes=0,
+            )
+        )
+        inst.set_historical_projection_coordinator(temp_mgr)
+        with pytest.raises(ReadRefusalError) as fb_exc:
+            service_playbill_get(
+                inst,
+                request=GetRequest(
+                    ref=WI1, detail="summary", at=evicted.git_oid, evaluation_time=fixed_time
+                ),
+                access=access,
+            )
+        assert fb_exc.value.http_status == 503
+        assert fb_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+
+
+def test_direct_ledger_hint_key_conflict_resolution_scales_linearly_across_two_sizes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 #6: hint-key conflict check parses candidate Claims in O(N), never O(N^2)."""
+    from cruxible_core.runtime import direct_ledger as dl_mod
+    from tests.core_support._pair_world import TAG, VULN, accepted, create, pair_world
+    from tests.core_support._pair_world import write as pair_write
+
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+
+    def _measure(subdir: str, holder_count: int) -> int:
+        wd = tmp_path / subdir
+        wd.mkdir()
+        inst = pair_world(wd)
+        inst.retention = RetentionSettings(generations=2)
+        accepted(
+            pair_write(
+                inst,
+                *(
+                    {
+                        "op": "create",
+                        "label": f"t{i}",
+                        "subject_kind": TAG,
+                        "key": "Shared Hint Tag",
+                        "create_new": True,
+                    }
+                    for i in range(holder_count)
+                ),
+                because=f"Create {holder_count} duplicate hint-key TAG holders.",
+            )
+        )
+        evicted = inst.accepted_coordinate()
+        for step in range(4):
+            accepted(
+                pair_write(
+                    inst,
+                    create(f"v{step}", VULN, f"CVE-2026-7{step}"),
+                    because=f"Advance {step}.",
+                )
+            )
+        inst.evict_projection_pieces()
+        assert not inst.has_retained_projection(evicted)
+        with inst.accepted_history_reader():
+            pass
+
+        orig_parse = dl_mod.parse_claim
+        parse_calls = 0
+
+        def _counting_parse(raw: bytes, *, path: str) -> Any:
+            nonlocal parse_calls
+            parse_calls += 1
+            return orig_parse(raw, path=path)
+
+        before = inst.historical_projections.stats()
+        with monkeypatch.context() as patch:
+            patch.setattr(dl_mod, "parse_claim", _counting_parse)
+            with pytest.raises(ReadRefusalError) as direct_exc:
+                service_playbill_get(
+                    inst,
+                    request=GetRequest(ref=f"{TAG}/Shared Hint Tag", at=evicted.git_oid),
+                    access=access,
+                )
+        after = inst.historical_projections.stats()
+        assert after.builds_started - before.builds_started == 0
+        with inst.bind_accepted_projection(evicted):
+            with pytest.raises(ReadRefusalError) as mvcc_exc:
+                service_playbill_get(
+                    inst,
+                    request=GetRequest(ref=f"{TAG}/Shared Hint Tag", at=evicted.git_oid),
+                    access=access,
+                )
+        assert direct_exc.value.error_code == mvcc_exc.value.error_code
+        inst.clear_ephemeral_projections()
+        return parse_calls
+
+    small_parses = _measure("hint_small", holder_count=8)
+    large_parses = _measure("hint_large", holder_count=40)
+    # 5x more holders -> linear O(N) grows ~5x; quadratic O(N^2) would grow ~25x.
+    assert large_parses <= small_parses * 7, (
+        f"Hint-key conflict check grew super-linearly: small(8)={small_parses}, "
+        f"large(40)={large_parses} (ratio={large_parses / max(1, small_parses):.2f}x)"
+    )
+
+
+def test_narrow_direct_ledger_resolves_recursive_provider_closure(
+    tmp_path: Path,
+) -> None:
+    """R2 #7: narrow direct-ledger verdict evaluation resolves transitive providers (A -> B)."""
+    from datetime import UTC, datetime
+
+    from cruxible_client.contracts.artifacts import ArtifactIdentity
+    from cruxible_client.contracts.claim_verdicts import (
+        CaptureVerdictEvidence,
+        ClaimAdjudicationRule,
+        evaluate_claim_verdict,
+    )
+    from cruxible_client.contracts.providers import (
+        NamedProviderBuild,
+        ProviderRuntimeArtifactPayload,
+        provider_build_key,
+        provider_expected_implementation_records,
+        provider_manifest_digest,
+        provider_path,
+        render_provider,
+    )
+    from cruxible_core.runtime.direct_ledger import (
+        DirectLedgerBudgetGuard,
+        _DirectLedgerClaimProviders,
+    )
+    from tests.test_providers.test_provider_v2 import _bare_v2
+
+    inst, _owner = seed_write_surface(tmp_path)
+    inst.retention = RetentionSettings(generations=2)
+
+    def _make_build(
+        prov_id: str,
+        *,
+        domain: str,
+        upstream: tuple[ArtifactIdentity, ...] = (),
+    ) -> NamedProviderBuild:
+        base = _bare_v2()
+        manifest = base.runtime_artifact.manifest.model_copy(update={"provider_id": prov_id})
+        payload = ProviderRuntimeArtifactPayload(
+            provider_id=prov_id,
+            status="accepted",
+            manifest=manifest,
+            manifest_digest=provider_manifest_digest(manifest),
+            distribution=base.runtime_artifact.distribution,
+            local_env=base.runtime_artifact.local_env,
+        )
+        bkey = provider_build_key(payload).value
+        return NamedProviderBuild(
+            identity=ArtifactIdentity(kind="Provider", name=f"{prov_id}/{bkey}"),
+            control_domain=domain,
+            upstream_provenance=upstream,
+            signing_keys=base.signing_keys,
+            runtime_artifact=payload,
+            implementations=provider_expected_implementation_records(payload),
+            operations=base.operations,
+            declares=base.declares,
+        )
+
+    prov_b = _make_build("prov.root", domain="root-domain")
+    prov_a = _make_build("prov.leaf", domain="leaf-domain", upstream=(prov_b.identity,))
+    accept_tree(
+        inst,
+        {
+            provider_path(prov_b.identity.name): render_provider(prov_b),
+            provider_path(prov_a.identity.name): render_provider(prov_a),
+        },
+        name="recursive-providers",
+    )
+    evicted = inst.accepted_coordinate()
+    for step in range(4):
+        _write(inst, _set(WI1, "title", f"post-prov-{step}"))
+    inst.evict_projection_pieces()
+    assert not inst.has_retained_projection(evicted)
+
+    before = inst.historical_projections.stats()
+    guard = DirectLedgerBudgetGuard(
+        inst,
+        evicted,
+        budget=inst.historical_projections.budget,
+        narrow=True,
+        reason="recursive_provider_closure_test",
+    )
+    direct_providers = _DirectLedgerClaimProviders(inst, evicted, guard, claim_id="CLM-" + "0" * 32)
+    # cap_leaf names ONLY prov_a in upstream_provenance (never prov_b directly);
+    # evaluate_claim_verdict must recursively load prov_a -> prov_b and collapse
+    # both captures into 1 shared root-domain control component!
+    now = datetime(2026, 12, 13, 0, 0, tzinfo=UTC)
+    rule = ClaimAdjudicationRule(
+        claim_type_digest="sha256:" + "c" * 64,
+        evidence_policy_digest="sha256:" + "d" * 64,
+        shell_sensitive=False,
+        minimum_supporting_control_domains=2,
+    )
+    cap_leaf = CaptureVerdictEvidence(
+        capture_digest="sha256:" + "1" * 64,
+        admission="direct",
+        basis_kind="replay_verified",
+        producer=prov_a.identity,
+        control_domain="leaf-domain",
+        upstream_provenance=(prov_a.identity,),
+        epistemic_grade="observed",
+        provenance_grade="provider-signed",
+        observed_at=now,
+        current_replay_available=True,
+    )
+    cap_root = CaptureVerdictEvidence(
+        capture_digest="sha256:" + "2" * 64,
+        admission="direct",
+        basis_kind="replay_verified",
+        producer=prov_b.identity,
+        control_domain="root-domain",
+        upstream_provenance=(),
+        epistemic_grade="observed",
+        provenance_grade="provider-signed",
+        observed_at=now,
+        current_replay_available=True,
+    )
+    direct_verdict = evaluate_claim_verdict(
+        claim_statement_digest="sha256:" + "a" * 64,
+        rule=rule,
+        evaluation_time=now,
+        captures=(cap_leaf, cap_root),
+        attestations=(),
+        providers=direct_providers,
+        referent_current=True,
+        resolved_authority_basis=(),
+    )
+    after = inst.historical_projections.stats()
+    assert after.builds_started - before.builds_started == 0
+    assert guard.scanned_bytes > 0
+    assert prov_a.identity.qualified in direct_providers._cache
+    assert prov_b.identity.qualified in direct_providers._cache
+
+    # Compare against MVCC's accepted_claim_providers: both collapse leaf -> root into 1 source!
+    from cruxible_core.service.evidence.evidence import accepted_claim_providers
+
+    with inst.bind_accepted_projection(evicted):
+        mvcc_providers = accepted_claim_providers(inst, coordinate=evicted)
+        mvcc_verdict = evaluate_claim_verdict(
+            claim_statement_digest="sha256:" + "a" * 64,
+            rule=rule,
+            evaluation_time=now,
+            captures=(cap_leaf, cap_root),
+            attestations=(),
+            providers=mvcc_providers,
+            referent_current=True,
+            resolved_authority_basis=(),
+        )
+    assert direct_verdict.model_dump(mode="json") == mvcc_verdict.model_dump(mode="json")
+    assert len(direct_verdict.control_components) == 1
+    assert direct_verdict.verdict == "uncovered"
     inst.clear_ephemeral_projections()

@@ -8,8 +8,9 @@ body (``CitedText``), never at build time.
 
 from __future__ import annotations
 
+import codecs
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, cast
 
 from pydantic import BaseModel, TypeAdapter
@@ -346,6 +347,129 @@ def claim_type_cardinality(read: Callable[[str], bytes | None]) -> Callable[[str
     return lookup
 
 
+_EXCERPT_DECODE_CHUNK_BYTES = 4096
+
+
+def _decode_stripped_span_bounded(
+    view: memoryview,
+    *,
+    limit: int,
+) -> tuple[str, bool]:
+    """Incrementally decode and strip one byte span, stopping once ``limit`` chars are proven."""
+    n = len(view)
+    if n == 0:
+        return "", False
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    if limit <= 0:
+        for pos in range(0, n, _EXCERPT_DECODE_CHUNK_BYTES):
+            chunk = decoder.decode(
+                view[pos : pos + _EXCERPT_DECODE_CHUNK_BYTES],
+                final=(pos + _EXCERPT_DECODE_CHUNK_BYTES >= n),
+            )
+            if chunk.strip():
+                return "", True
+        return "", False
+
+    kept: list[str] = []
+    kept_len = 0
+    pending_ws: list[str] = []
+    pending_ws_len = 0
+    pending_ws_overflow = False
+    started = False
+    need = limit + 1
+
+    for pos in range(0, n, _EXCERPT_DECODE_CHUNK_BYTES):
+        is_final = pos + _EXCERPT_DECODE_CHUNK_BYTES >= n
+        chunk = decoder.decode(view[pos : pos + _EXCERPT_DECODE_CHUNK_BYTES], final=is_final)
+        if not chunk:
+            continue
+        if not started:
+            chunk = chunk.lstrip()
+            if not chunk:
+                continue
+            started = True
+        rstripped = chunk.rstrip()
+        if not rstripped:
+            room = max(0, need - kept_len - pending_ws_len)
+            if room > 0:
+                take = chunk[:room]
+                pending_ws.append(take)
+                pending_ws_len += len(take)
+            if len(chunk) > room:
+                pending_ws_overflow = True
+            continue
+        if pending_ws:
+            room = need - kept_len
+            ws_str = "".join(pending_ws)
+            pending_ws.clear()
+            if len(ws_str) >= room:
+                kept.append(ws_str[:room])
+                return "".join(kept)[:limit], True
+            kept.append(ws_str)
+            kept_len += len(ws_str)
+            pending_ws_len = 0
+        if pending_ws_overflow:
+            return "".join(kept)[:limit], True
+        room = need - kept_len
+        if len(rstripped) >= room:
+            kept.append(rstripped[:room])
+            return "".join(kept)[:limit], True
+        kept.append(rstripped)
+        kept_len += len(rstripped)
+        trail = chunk[len(rstripped) :]
+        if trail:
+            ws_room = max(0, need - kept_len)
+            if ws_room > 0:
+                take = trail[:ws_room]
+                pending_ws.append(take)
+                pending_ws_len = len(take)
+            if len(trail) > ws_room:
+                pending_ws_overflow = True
+
+    text = "".join(kept)
+    return text[:limit], len(text) > limit
+
+
+def _bounded_excerpt(
+    body: bytes,
+    ranges: Sequence[tuple[int, int]],
+    *,
+    max_chars: int = REVIEW_CITED_TEXT_MAX_CHARS,
+) -> tuple[str, bool]:
+    """Render mapped spans incrementally into a bounded excerpt without full-span decoding."""
+    view = memoryview(body)
+    parts: list[str] = []
+    total_len = 0
+    cut = False
+    sep = " ... "
+    for idx, (start, end) in enumerate(ranges):
+        if idx > 0:
+            if total_len + len(sep) > max_chars:
+                rem = max(0, max_chars - total_len)
+                if rem > 0:
+                    parts.append(sep[:rem])
+                    total_len += rem
+                cut = True
+                break
+            parts.append(sep)
+            total_len += len(sep)
+        s_idx, e_idx, _ = slice(start, end).indices(len(body))
+        span_text, span_exceeded = _decode_stripped_span_bounded(
+            view[s_idx:e_idx],
+            limit=max_chars - total_len,
+        )
+        if span_text:
+            parts.append(span_text)
+            total_len += len(span_text)
+        if span_exceeded:
+            cut = True
+            break
+    rendered = "".join(parts)
+    if cut:
+        return rendered[:max_chars].rstrip(), True
+    return rendered, False
+
+
 class CitedText:
     """Reads the text shown changes cite: one verified body read per Capture body, per page."""
 
@@ -458,13 +582,10 @@ class CitedText:
         )
         if body is None:
             return ReviewCitation(**common, unavailable=True)
-        text = " ... ".join(
-            body[start:end].decode("utf-8", "replace").strip() for start, end in ranges
-        )
-        cut = len(text) > REVIEW_CITED_TEXT_MAX_CHARS
+        text, cut = _bounded_excerpt(body, ranges, max_chars=REVIEW_CITED_TEXT_MAX_CHARS)
         return ReviewCitation(
             **common,
-            text=text[:REVIEW_CITED_TEXT_MAX_CHARS].rstrip() if cut else text,
+            text=text,
             text_truncated=cut,
         )
 

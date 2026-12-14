@@ -27,10 +27,11 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import hashlib
 import re
 import sqlite3
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -639,6 +640,19 @@ class DirectLedgerBudgetGuard:
                 ),
             )
 
+    def refuse_incomplete_backlinks(self, *, observed_captures: int, limit_captures: int) -> None:
+        """Refuse when a truncated capture scan cannot guarantee complete drift evaluation."""
+        observed = max(self._estimate(), self._budget.max_retained_citation_bytes + 1)
+        self._refuse(
+            observed_bytes=observed,
+            limit_bytes=self._budget.max_retained_citation_bytes,
+            limit_kind="max_retained_citation_bytes",
+            detail=(
+                f"bounded section-capture lookup truncated at {observed_captures} captures "
+                f"(cap {limit_captures}); cannot guarantee complete changed_since_cited drift"
+            ),
+        )
+
 
 # -- Direct-ledger narrow helpers (zero SQLite, zero projection piece) ---------
 
@@ -1018,6 +1032,158 @@ def _direct_ledger_attachment_verdict_captures(
     return tuple(captures)
 
 
+class _DirectLedgerClaimProviders(Mapping[str, Any]):
+    """Lazy, budget-guarded Provider closure read directly from an accepted ledger tree."""
+
+    def __init__(
+        self,
+        instance: PlaybillInstance,
+        coordinate: AcceptedProjectionCoordinate,
+        guard: DirectLedgerBudgetGuard,
+        *,
+        claim_id: str,
+    ) -> None:
+        self._instance = instance
+        self._coordinate = coordinate
+        self._guard = guard
+        self._claim_id = claim_id
+        self._cache: dict[str, Any] = {}
+        self._missing: set[str] = set()
+
+    def __getitem__(self, identity: str) -> Any:
+        if identity in self._cache:
+            return self._cache[identity]
+        if identity in self._missing or not identity.startswith("Provider:"):
+            raise KeyError(identity)
+        from cruxible_client.contracts.providers import parse_provider, provider_path
+
+        name = identity.removeprefix("Provider:")
+        path = provider_path(name)
+        entries = self._instance._ledger.list_tree_with_sizes(
+            self._coordinate.git_oid, paths=(path,)
+        )
+        if not entries:
+            self._missing.add(identity)
+            raise KeyError(identity)
+        self._guard.charge_tree_bytes(
+            sum(max(0, int(e.size or 0)) for e in entries),
+            detail=f"Provider dependency {identity} for {self._claim_id}",
+        )
+        raw = self._instance.blob_at(self._coordinate.git_oid, path)
+        if raw is None:
+            self._missing.add(identity)
+            raise KeyError(identity)
+        parsed = parse_provider(raw, path=path)
+        self._cache[identity] = parsed
+        return parsed
+
+    def __iter__(self) -> Iterator[str]:
+        entries = self._instance._ledger.list_tree_with_sizes(
+            self._coordinate.git_oid, paths=("providers/",)
+        )
+        return iter(
+            "Provider:" + entry.path[len("providers/") : -len(".json")]
+            for entry in entries
+            if entry.path.startswith("providers/") and entry.path.endswith(".json")
+        )
+
+    def __len__(self) -> int:
+        entries = self._instance._ledger.list_tree_with_sizes(
+            self._coordinate.git_oid, paths=("providers/",)
+        )
+        return sum(
+            1
+            for entry in entries
+            if entry.path.startswith("providers/") and entry.path.endswith(".json")
+        )
+
+
+def _direct_ledger_replay_available(
+    instance: PlaybillInstance,
+    capture_digest_value: str,
+    *,
+    envelopes_by_digest: Mapping[str, Any],
+    withheld: Mapping[str, Any],
+    skipped_unindexed_withheld: set[str],
+    resolver: DirectLedgerCaptureAccessResolver,
+    bodies: Any,
+    guard: DirectLedgerBudgetGuard,
+) -> bool:
+    """Budget-guarded, C14-safe replay availability check for narrow direct-ledger reads.
+
+    Mirrors ``evidence._replay_available`` with two direct-ledger invariants:
+    1. Never reads Capture envelopes for unindexed withheld Captures (C14).
+    2. Checks and charges ledger-backed source blob sizes against ``guard``
+       strictly BEFORE calling ``instance.blob_at``.
+    """
+    from cruxible_client.contracts.errors import GitError
+    from cruxible_client.contracts.source_references import (
+        CasSourceReference,
+        LedgerSourceReference,
+    )
+    from cruxible_core.service.discovery.get import _SERVICE_ACCESS
+    from cruxible_core.storage.capture_metadata import capture_envelope
+    from cruxible_core.storage.read_positions import PositionedBodies
+
+    if capture_digest_value in skipped_unindexed_withheld:
+        return False
+    if capture_digest_value in withheld:
+        access_info = resolver.capture(capture_digest_value)
+        if access_info.contract_digest is None or access_info.kind is None:
+            return False
+
+    store = bodies if isinstance(bodies, PositionedBodies) else PositionedBodies(bodies)
+
+    def _cas_verified(digest: str) -> bool:
+        try:
+            return bool(store.verify(digest))
+        except CasError:
+            return False
+
+    if not _cas_verified(capture_digest_value):
+        return False
+
+    if capture_digest_value in envelopes_by_digest:
+        envelope = envelopes_by_digest[capture_digest_value]
+        if envelope is None:
+            return False
+    else:
+        guard.before_citation_envelope(capture_digest_value, bodies)
+        try:
+            envelope = capture_envelope(store, capture_digest_value, access=_SERVICE_ACCESS)
+        except CasError:
+            return False
+
+    source = envelope.source
+    if isinstance(source, CasSourceReference):
+        return _cas_verified(source.content_digest)
+    if isinstance(source, LedgerSourceReference):
+        src_oid = source.coordinate.git_oid
+        src_path = source.address.artifact_path
+        try:
+            src_entries = instance._ledger.list_tree_with_sizes(src_oid, paths=(src_path,))
+        except (KeyError, ValueError, GitError):
+            return False
+        if not src_entries:
+            return False
+        src_size = max(0, int(src_entries[0].size or 0))
+        guard.charge_tree_bytes(
+            src_size,
+            detail=f"ledger-backed replay source {src_path}",
+        )
+        try:
+            material = instance.blob_at(src_oid, src_path)
+        except (KeyError, ValueError, GitError):
+            return False
+        return (
+            material is not None
+            and "sha256:" + hashlib.sha256(material).hexdigest() == envelope.commitment.digest
+        )
+    if envelope.commitment.materialization == "cas":
+        return _cas_verified(envelope.commitment.digest)
+    return False
+
+
 def direct_ledger_claim_evidence(
     instance: PlaybillInstance,
     coordinate: AcceptedProjectionCoordinate,
@@ -1049,7 +1215,6 @@ def direct_ledger_claim_evidence(
         GetEvidence,
     )
     from cruxible_client.contracts.operational_reads import capture_handle
-    from cruxible_client.contracts.providers import parse_provider, provider_path
     from cruxible_core.evidence.capture_erasures import erased_body
     from cruxible_core.evidence.claim_reobservations import ReobservationKey, ReobservationReader
     from cruxible_core.service.claims.claims import (
@@ -1065,7 +1230,6 @@ def direct_ledger_claim_evidence(
     from cruxible_core.service.evidence.attachments import merge_verdict_captures
     from cruxible_core.service.evidence.evidence import (
         _claim_read_history_index,
-        _current_replay_available,
         _referent_digests,
         _reproduced_claim_adjudication_rule,
         accepted_claim_attestations,
@@ -1145,19 +1309,24 @@ def direct_ledger_claim_evidence(
     cited_digests = tuple(
         dict.fromkeys(c.capture_digest for c in claim_citation_references(effective_claim))
     )
+    all_access_digests = tuple(
+        dict.fromkeys((*cited_digests, *(item.capture_digest for item in all_verdict_captures)))
+    )
     resolver = DirectLedgerCaptureAccessResolver(instance, coordinate, guard)
-    withheld, _notice = resolver.withheld(cited_digests, access)
+    withheld, _notice = resolver.withheld(all_access_digests, access)
 
     # Bound and read cited Capture envelopes and resolve their CaptureContracts.
     # A withheld Capture whose kind/contract is unindexed fails closed without
     # reading its envelope.
     envelopes_by_digest: dict[str, Any] = {}
+    skipped_unindexed_withheld: set[str] = set()
     contract_digests: list[str] = []
     for digest in cited_digests:
         if digest in withheld:
             access_info = resolver.capture(digest)
             if access_info.contract_digest is None or access_info.kind is None:
                 envelopes_by_digest[digest] = None
+                skipped_unindexed_withheld.add(digest)
                 continue
         guard.before_citation_envelope(digest, bodies)
         try:
@@ -1205,11 +1374,15 @@ def direct_ledger_claim_evidence(
     verdict_captures = tuple(
         item.model_copy(
             update={
-                "current_replay_available": _current_replay_available(
+                "current_replay_available": _direct_ledger_replay_available(
                     instance,
                     item.capture_digest,
-                    readers={},
-                    store=bodies,
+                    envelopes_by_digest=envelopes_by_digest,
+                    withheld=withheld,
+                    skipped_unindexed_withheld=skipped_unindexed_withheld,
+                    resolver=resolver,
+                    bodies=bodies,
+                    guard=guard,
                 )
             }
         )
@@ -1274,29 +1447,12 @@ def direct_ledger_claim_evidence(
         ).evidence
     else:
         reobservations = ()
-    providers: dict[str, Any] = {}
-    provider_names = sorted(
-        {
-            ident.name
-            for item in verdict_captures
-            for ident in (item.producer, *item.upstream_provenance)
-            if ident.kind == "Provider"
-        }
+    providers = _DirectLedgerClaimProviders(
+        instance,
+        coordinate,
+        guard,
+        claim_id=claim_id,
     )
-    if provider_names:
-        prov_paths = tuple(provider_path(name) for name in provider_names)
-        prov_entries = instance._ledger.list_tree_with_sizes(coordinate.git_oid, paths=prov_paths)
-        if prov_entries:
-            guard.charge_tree_bytes(
-                sum(max(0, int(e.size or 0)) for e in prov_entries),
-                detail=f"Provider dependencies for {claim_id}",
-            )
-            prov_blobs = instance.blobs_at(
-                coordinate.git_oid, tuple(entry.path for entry in prov_entries)
-            )
-            for p_path, p_raw in prov_blobs.items():
-                parsed_provider = parse_provider(p_raw, path=p_path)
-                providers[parsed_provider.identity.qualified] = parsed_provider
     live_verdict = evaluate_claim_verdict(
         claim_statement_digest=claim_statement_digest(claim.statement).tagged,
         rule=rule,
@@ -2224,29 +2380,38 @@ def _build_scoped_in_memory_handle(
                                             cand_claims,
                                             detail=f"{scope.label} key holder conflict check",
                                         )
-                                        live_key_targets: list[str] = []
-                                        for sp in live_key_cands:
-                                            sp_vals: list[object] = []
-                                            for cp in cand_claims:
-                                                c_raw = sources.get(cp)
-                                                if c_raw is None:
-                                                    continue
-                                                pc = parse_claim(c_raw, path=cp)
-                                                if (
-                                                    pc.lifecycle.state == "live"
-                                                    and pc.statement.qualifier is None
-                                                    and pc.statement.predicate == sk.predicate
-                                                    and pc.statement.subject
-                                                    == SemanticAddress.whole_artifact(sp)
+                                        live_key_cand_set = set(live_key_cands)
+                                        vals_by_subject: dict[str, list[object]] = {
+                                            sp: [] for sp in live_key_cands
+                                        }
+                                        for cp in cand_claims:
+                                            c_raw = sources.get(cp)
+                                            if c_raw is None:
+                                                continue
+                                            pc = parse_claim(c_raw, path=cp)
+                                            sp = pc.statement.subject.artifact_path
+                                            if (
+                                                sp in live_key_cand_set
+                                                and pc.lifecycle.state == "live"
+                                                and pc.statement.qualifier is None
+                                                and pc.statement.predicate == sk.predicate
+                                                and pc.statement.subject
+                                                == SemanticAddress.whole_artifact(sp)
+                                            ):
+                                                if isinstance(
+                                                    pc.statement.object, LiteralClaimObject
                                                 ):
-                                                    if isinstance(
-                                                        pc.statement.object, LiteralClaimObject
-                                                    ):
-                                                        sp_vals.append(pc.statement.object.value)
-                                                    else:
-                                                        sp_vals.append(None)
-                                            if len(sp_vals) == 1 and sp_vals[0] == key_val:
-                                                live_key_targets.append(sp)
+                                                    vals_by_subject[sp].append(
+                                                        pc.statement.object.value
+                                                    )
+                                                else:
+                                                    vals_by_subject[sp].append(None)
+                                        live_key_targets = [
+                                            sp
+                                            for sp in live_key_cands
+                                            if len(vals_by_subject[sp]) == 1
+                                            and vals_by_subject[sp][0] == key_val
+                                        ]
                                         if len(live_key_targets) == 1:
                                             return live_key_targets[0]
                                         if len(live_key_targets) > 1:
@@ -2566,8 +2731,13 @@ def _build_scoped_in_memory_handle(
                         cand_caps, complete = bodies.capture_envelopes.captures(
                             section_contract_digests, limit=4096
                         )
-                        if not complete and fallback_reason == "direct_ledger_exact":
-                            raise _NeedsCompleteBacklinksError()
+                        if not complete:
+                            if fallback_reason == "direct_ledger_exact":
+                                raise _NeedsCompleteBacklinksError()
+                            guard.refuse_incomplete_backlinks(
+                                observed_captures=len(cand_caps),
+                                limit_captures=4096,
+                            )
                         if cand_caps:
                             cap_pairs = history.linked_pairs(
                                 target_keys=cand_caps,
@@ -2811,6 +2981,37 @@ def direct_ledger_projection_context(
 _T = TypeVar("_T")
 
 
+def _resolve_scope_for_coordinate(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    scope: DirectLedgerReadScope,
+) -> DirectLedgerReadScope:
+    """Resolve raw artifact-path precedence before selecting ANY direct scope.
+
+    Mirrors ``get.py:635`` across exact, preferred, and budget-refusal fallback
+    routes: if an untyped ``<prefix>/<id>.json`` ref actually names a ledger
+    artifact (such as ``documents/guide.json`` or ``subject-kinds/pkg.json``),
+    switch from Subject-scoped routing to general artifact scope so preferred
+    and fallback direct reads never drop the target artifact.
+    """
+
+    if scope.raw_artifact_path_candidate is None:
+        return scope
+    raw_hits = instance._ledger.list_tree_with_sizes(
+        coordinate.git_oid, paths=(scope.raw_artifact_path_candidate,)
+    )
+    if raw_hits:
+        return DirectLedgerReadScope(
+            tree_prefixes=_ALL_SEMANTIC_PREFIXES,
+            include_citations=scope.include_citations,
+            include_backlinks=scope.include_backlinks,
+            query_only=scope.query_only,
+            exact_lookup=False,
+            label=f"get_raw_artifact_{scope.label}",
+        )
+    return replace(scope, raw_artifact_path_candidate=None)
+
+
 def _is_eligible_exact_lookup(
     instance: PlaybillInstance,
     coordinate: AcceptedProjectionCoordinate,
@@ -2821,9 +3022,6 @@ def _is_eligible_exact_lookup(
     if not scope.exact_lookup:
         return False
     if scope.raw_artifact_path_candidate is not None:
-        # Mirror ``get.py:635`` precedence: an actual ledger artifact at the
-        # raw path (e.g. ``documents/guide.json``) is resolved as that artifact,
-        # not as a Subject under an undotted SubjectKind.
         raw_hits = instance._ledger.list_tree_with_sizes(
             coordinate.git_oid, paths=(scope.raw_artifact_path_candidate,)
         )
@@ -2875,7 +3073,7 @@ def run_with_direct_ledger_fallback(
         if not needs_historical_rebuild(instance, coordinate):
             return operation(), tuple(notices)
         budget = instance.historical_projections.budget
-        scope = scope_factory()
+        scope = _resolve_scope_for_coordinate(instance, coordinate, scope_factory())
         if budget.prefer_direct_ledger:
             with direct_ledger_projection_context(
                 instance,
