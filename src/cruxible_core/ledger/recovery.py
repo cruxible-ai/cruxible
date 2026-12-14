@@ -917,6 +917,8 @@ def _repair_serving(
     projection: AssemblerResult,
 ) -> None:
     serving_path = publication_directory / SERVING_MANIFEST_FILE
+    if serving_path.is_symlink():
+        raise ProjectionIntegrityError("canonical serving manifest is malformed")
     if serving_path.exists():
         try:
             serving = load_serving_manifest(publication_directory)
@@ -928,6 +930,11 @@ def _repair_serving(
             ):
                 raise
         else:
+            if (
+                serving.instance_id != coordinate.instance_id
+                or serving.git_object_format != coordinate.git_object_format
+            ):
+                raise ProjectionIntegrityError("serving manifest differs from accepted coordinate")
             # A storage-schema or logical-digest rebuild can publish a different
             # manifest for the same accepted coordinate, even under the same name.
             # Only a pointer to exactly this verified manifest is kept; any other

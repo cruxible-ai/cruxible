@@ -351,7 +351,8 @@ def is_obsolete_serving_manifest(
     A software upgrade across ``PROJECTION_STORAGE_SCHEMA_VERSION`` bumps leaves
     a canonical ``ServingManifestV2`` whose ``storage_schema_version`` is lower
     than the current schema. Corrupt, non-canonical, symlinked, foreign-instance,
-    or future-version pointers return False so recovery continues to fail closed.
+    defaulted, coerced, or future-version pointers return False so recovery
+    continues to fail closed.
     """
     import json
 
@@ -365,8 +366,6 @@ def is_obsolete_serving_manifest(
         return False
     if not isinstance(raw, dict):
         return False
-    if canonical_bytes(raw) + b"\n" != content:
-        return False
     if raw.get("tag") != "playbill-serving-manifest-v2":
         return False
     version = raw.get("storage_schema_version")
@@ -377,10 +376,20 @@ def is_obsolete_serving_manifest(
         or version >= PROJECTION_STORAGE_SCHEMA_VERSION
     ):
         return False
+    mvcc_gen = raw.get("mvcc_gen")
+    schema_version = raw.get("schema_version")
+    if isinstance(mvcc_gen, bool) or not isinstance(mvcc_gen, int):
+        return False
+    if isinstance(schema_version, bool) or not isinstance(schema_version, int):
+        return False
     try:
         candidate = ServingManifestV2.model_validate(
             {**raw, "storage_schema_version": PROJECTION_STORAGE_SCHEMA_VERSION}
         )
+        dumped = candidate.model_dump(mode="json")
+        dumped["storage_schema_version"] = version
+        if canonical_bytes(dumped) + b"\n" != content:
+            return False
     except Exception:
         return False
     return candidate.instance_id == instance_id and candidate.git_object_format == git_object_format
@@ -432,6 +441,11 @@ def bind_current_projection(
         ):
             handle.close()
             raise ProjectionIntegrityError("serving MVCC generation differs from manifest")
+    else:
+        piece = handle.manifest.pieces[0]
+        if isinstance(piece, MVCCProjectionPiece):
+            handle.close()
+            raise ProjectionIntegrityError("serving v1 manifest cannot bind MVCC projection")
     return handle
 
 

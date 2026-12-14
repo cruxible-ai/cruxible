@@ -68,6 +68,7 @@ from cruxible_core.indexes.projection import (
 from cruxible_core.storage import fsync_directory as _fsync_directory
 from cruxible_core.storage.cas import BodyAccessContext
 from cruxible_core.storage.file_clone import clone_file
+from cruxible_core.storage.preview_fence import is_previewing
 
 # A bound piece is verified whole — a physical SHA-256 over the file, a
 # ``PRAGMA integrity_check`` page scan and a canonical logical re-export — and
@@ -159,6 +160,21 @@ def _authentication_stamp(accepted: Any, manifest: ProjectionManifest) -> dict[s
     }
 
 
+def _is_valid_current_stamp(item: object) -> bool:
+    if not isinstance(item, dict):
+        return False
+    version = item.get("storage_schema_version")
+    if isinstance(version, bool) or version != PROJECTION_STORAGE_SCHEMA_VERSION:
+        return False
+    if item.get("authenticator") != _SOURCE_AUTHENTICATOR:
+        return False
+    try:
+        canonical_bytes(item)
+    except Exception:
+        return False
+    return True
+
+
 def _authentication_stamps(directory: Path) -> list[dict[str, object]]:
     path = directory / SOURCE_AUTHENTICATION_STAMPS
     try:
@@ -167,7 +183,11 @@ def _authentication_stamps(directory: Path) -> list[dict[str, object]]:
         loaded = json.loads(path.read_bytes())
     except (OSError, ValueError):
         return []
-    return [item for item in loaded if isinstance(item, dict)] if isinstance(loaded, list) else []
+    return (
+        [item for item in loaded if _is_valid_current_stamp(item)]
+        if isinstance(loaded, list)
+        else []
+    )
 
 
 # The records this process trusts, per projection directory: those on disk
@@ -1204,7 +1224,8 @@ class ProjectionHandle:
 
             authenticate_source_rows(self, repository=repository or self.typed.repository)
             record_verified_mvcc_gen(self._verification_identity, source_authenticated=True)
-            _record_authentication_stamp(directory, self.accepted, self.manifest)
+            if not is_previewing():
+                _record_authentication_stamp(directory, self.accepted, self.manifest)
             return
         piece = self.manifest.pieces[0]
         assert not isinstance(piece, MVCCProjectionPiece)
@@ -1231,7 +1252,8 @@ class ProjectionHandle:
 
         authenticate_source_rows(self, repository=repository or self.typed.repository)
         _record_verified_piece(self._verification_identity, source_authenticated=True)
-        _record_authentication_stamp(self.index_path.parent, self.accepted, self.manifest)
+        if not is_previewing():
+            _record_authentication_stamp(self.index_path.parent, self.accepted, self.manifest)
 
     @property
     def citations(self) -> Any:
