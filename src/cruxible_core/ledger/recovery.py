@@ -49,6 +49,7 @@ from cruxible_core.compiler.upgrades import compiler_after_record
 from cruxible_core.derived.derived_state import row_values
 from cruxible_core.indexes.mvcc import remove_legacy_v1_pieces
 from cruxible_core.indexes.projection import (
+    PROJECTION_STORAGE_SCHEMA_VERSION,
     AcceptedCoordinate,
     AcceptedProjectionCoordinate,
     AssemblerResult,
@@ -950,15 +951,33 @@ def _clean_torn_projection_files(publication_directory: Path) -> None:
         remove_legacy_v1_pieces(publication_directory)
 
 
-def _is_legacy_v1_serving_manifest(serving_path: Path) -> bool:
-    """True when ``serving_path`` is a pre-0.7 single-piece serving pointer."""
+def _is_obsolete_serving_manifest(
+    serving_path: Path,
+    *,
+    instance_id: str,
+) -> bool:
+    """True when ``serving_path`` is a pre-upgrade serving pointer to replace."""
     if serving_path.is_symlink() or not serving_path.is_file():
         return False
     try:
         raw = json.loads(serving_path.read_bytes())
     except (OSError, ValueError):
         return False
-    return isinstance(raw, dict) and raw.get("tag") == "playbill-serving-manifest-v1"
+    if not isinstance(raw, dict):
+        return False
+    tag = raw.get("tag")
+    if tag == "playbill-serving-manifest-v1":
+        return True
+    if tag == "playbill-serving-manifest-v2":
+        version = raw.get("storage_schema_version")
+        return (
+            raw.get("instance_id") == instance_id
+            and raw.get("schema_version") == 1
+            and isinstance(version, int)
+            and not isinstance(version, bool)
+            and 1 <= version < PROJECTION_STORAGE_SCHEMA_VERSION
+        )
+    return False
 
 
 def _repair_serving(
@@ -972,7 +991,10 @@ def _repair_serving(
         try:
             serving = load_serving_manifest(publication_directory)
         except ProjectionIntegrityError:
-            if not _is_legacy_v1_serving_manifest(serving_path):
+            if not _is_obsolete_serving_manifest(
+                serving_path,
+                instance_id=coordinate.instance_id,
+            ):
                 raise
         else:
             # A storage-schema or logical-digest rebuild can publish a different

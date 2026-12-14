@@ -499,6 +499,14 @@ def mvcc_schema_specs() -> tuple[
                     f"CREATE UNIQUE INDEX {backing}_uniq_{u_idx} ON {backing}({', '.join(ucols)}) "
                     "WHERE until_gen IS NULL"
                 )
+                if name == "subjects" and ucols == ("path",):
+                    # Partial retired path index: zero bytes for live rows,
+                    # O(1) historical LEFT JOIN subjects s ON s.path = c.object_path.
+                    idx_sqls.append(
+                        f"CREATE INDEX {backing}_uniq_{u_idx}_retired "
+                        f"ON {backing}({', '.join(ucols)}, since_gen, until_gen) "
+                        "WHERE until_gen IS NOT NULL"
+                    )
             for idx_name, idx_sql in indexes_by_table.get(name, ()):
                 match = _CREATE_INDEX_RE.fullmatch(" ".join(idx_sql.split()))
                 assert match is not None, f"unparsed index SQL: {idx_sql}"
@@ -520,6 +528,19 @@ def mvcc_schema_specs() -> tuple[
                         f"CREATE INDEX _mvcc_{idx_name}_retired "
                         f"ON {backing}(artifact_digest, since_gen, until_gen) "
                         "WHERE until_gen IS NOT NULL"
+                    )
+                elif idx_name in _HISTORICAL_RETIRED_INDEXES:
+                    # Partial retired companion index: zero bytes for live rows,
+                    # O(1) historical temporal-view seeks via MULTI-INDEX OR.
+                    ret_pred = (
+                        f"({where_expr.strip()}) AND until_gen IS NOT NULL"
+                        if where_expr
+                        else "until_gen IS NOT NULL"
+                    )
+                    idx_sqls.append(
+                        f"CREATE INDEX _mvcc_{idx_name}_retired "
+                        f"ON {backing}({cols_expr}, since_gen, until_gen) "
+                        f"WHERE {ret_pred}"
                     )
             # Partial retired index: zero bytes for live rows, O(retired delta) eviction.
             idx_sqls.append(
@@ -624,6 +645,24 @@ def verify_mvcc_schema(connection: sqlite3.Connection) -> None:
         raise ProjectionIntegrityError("MVCC projection SQLite schema differs from its registry")
 
 
+# Logical indexes that also carry a partial ``until_gen IS NOT NULL`` retired
+# companion index so historical ``temporal_view_sql`` seeks execute in O(1)
+# via SQLite MULTI-INDEX OR while adding zero bytes for live rows.
+_HISTORICAL_RETIRED_INDEXES: frozenset[str] = frozenset(
+    {
+        "claims_by_live_slot_identity",
+        "claims_by_live_slot_object",
+        "claims_by_live_slot_literal_digest",
+        "claims_by_live_slot_none",
+        "claims_by_literal_text",
+        "claims_by_literal_integer",
+        "claims_by_literal_boolean",
+        "claims_by_subject_predicate",
+        "claim_units_by_unit",
+        "claim_evidence_by_claim",
+    }
+)
+
 # Constant-time structural selectivity hints seeded once on empty DB creation.
 _SYNTHETIC_STAT1: tuple[tuple[str, str, str], ...] = (
     ("_str_dict", "sqlite_autoindex__str_dict_1", "10000 1"),
@@ -632,19 +671,31 @@ _SYNTHETIC_STAT1: tuple[tuple[str, str, str], ...] = (
     ("_mvcc_claims", "_mvcc_claims_by_digest", "10000 1 1"),
     ("_mvcc_claims", "_mvcc_claims_by_digest_retired", "500 1 1 1"),
     ("_mvcc_claims", "_mvcc_claims_by_subject_predicate", "10000 5 2 2 2 1"),
+    ("_mvcc_claims", "_mvcc_claims_by_subject_predicate_retired", "500 5 2 2 2 1 1 1"),
     ("_mvcc_claims", "_mvcc_claims_by_predicate", "10000 500 500 1"),
     ("_mvcc_claims", "_mvcc_claims_by_lifecycle", "10000 5000 1"),
     ("_mvcc_claims", "_mvcc_claims_by_object_subject", "2000 4 1"),
     ("_mvcc_claims", "_mvcc_claims_by_live_slot_identity", "8000 10 5 5 1"),
+    ("_mvcc_claims", "_mvcc_claims_by_live_slot_identity_retired", "500 5 2 2 1 1 1"),
     ("_mvcc_claims", "_mvcc_claims_by_live_slot_object", "2000 4 2 1 1 1"),
+    ("_mvcc_claims", "_mvcc_claims_by_live_slot_object_retired", "500 2 1 1 1 1 1 1"),
     ("_mvcc_claims", "_mvcc_claims_by_live_slot_literal_digest", "500 5 2 2 1 1 1"),
+    ("_mvcc_claims", "_mvcc_claims_by_live_slot_literal_digest_retired", "500 2 1 1 1 1 1 1 1"),
     ("_mvcc_claims", "_mvcc_claims_by_live_slot_none", "200 2 1 1 1"),
+    ("_mvcc_claims", "_mvcc_claims_by_live_slot_none_retired", "200 2 1 1 1 1 1"),
     ("_mvcc_claims", "_mvcc_claims_by_literal_text", "8000 400 400 2 2 1"),
+    ("_mvcc_claims", "_mvcc_claims_by_literal_text_retired", "500 20 20 1 1 1 1 1"),
     ("_mvcc_claims", "_mvcc_claims_by_literal_integer", "1000 200 200 2 2 1"),
+    ("_mvcc_claims", "_mvcc_claims_by_literal_integer_retired", "200 10 10 1 1 1 1 1"),
     ("_mvcc_claims", "_mvcc_claims_by_literal_boolean", "1000 200 200 100 100 1"),
+    ("_mvcc_claims", "_mvcc_claims_by_literal_boolean_retired", "200 10 10 5 1 1 1 1"),
     ("_mvcc_claims", "_mvcc_claims_retired", "500 20"),
+    ("_mvcc_claim_units", "_mvcc_claim_units_by_unit_retired", "200 2 1 1 1 1 1 1 1"),
+    ("_mvcc_claim_evidence", "_mvcc_claim_evidence_by_claim_retired", "200 2 1 1 1 1 1"),
     ("_mvcc_subjects", "_mvcc_subjects_live", "2000 1"),
     ("_mvcc_subjects", "_mvcc_subjects_uniq_0", "2000 1"),
+    ("_mvcc_subjects", "_mvcc_subjects_uniq_0_retired", "500 1 1 1"),
+    ("_mvcc_subjects", "_mvcc_subjects_retired", "500 20"),
     ("_mvcc_subjects", "_mvcc_subjects_by_digest", "2000 1 1"),
     ("_mvcc_subjects", "_mvcc_subjects_by_digest_retired", "500 1 1 1"),
     ("_mvcc_subjects", "_mvcc_subjects_by_kind_id", "2000 200 1 1"),

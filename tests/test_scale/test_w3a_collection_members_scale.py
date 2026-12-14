@@ -721,3 +721,392 @@ def test_unindexed_value_type_falls_back_cleanly(
         )
         is None
     )
+
+
+def test_historical_lookup_and_whole_slot_fallback_vm_steps_and_query_plans() -> None:
+    """Historical MVCC lookups & whole-slot fallback stay O(1) with zero TEMP B-TREE."""
+    import sqlite3
+
+    from cruxible_core.indexes.mvcc import (
+        _seed_stat1,
+        mvcc_complete_schema_sql,
+        mvcc_schema_specs,
+        rewrite_mvcc_read_sql,
+    )
+    from cruxible_core.indexes.typed_state import literal_value_digest
+
+    def _probe(n: int, *, mode: str) -> dict[str, int]:
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(mvcc_complete_schema_sql())
+        _specs, by_name, _lookup, _names = mvcc_schema_specs()
+        for table in ("claims", "subjects", "claim_units", "claim_evidence"):
+            spec = by_name[table]
+            if mode == "historical":
+                conn.execute(spec.temporal_view_sql(1))
+                conn.execute(spec.scalar_temporal_view_sql(1, f"_lj_{table}"))
+            else:
+                conn.execute(spec.head_view_sql())
+                conn.execute(spec.scalar_head_view_sql(f"_lj_{table}"))
+        _seed_stat1(conn)
+        conn.execute("ANALYZE sqlite_master")
+
+        def _intern(val: str) -> int:
+            row = conn.execute("SELECT id FROM _str_dict WHERE val=?", (val,)).fetchone()
+            if row is not None:
+                return int(row[0])
+            cur = conn.execute("INSERT INTO _str_dict(val, refs) VALUES (?, 1)", (val,))
+            assert cur.lastrowid is not None
+            return int(cur.lastrowid)
+
+        fmt_id = _intern("cruxible-claim-v6")
+        ct_id = _intern("ClaimType:scale_cm.item.reviewers")
+        ct_dig = _intern("sha256:" + "a" * 64)
+        scheme_id = _intern("whole")
+        pred_rev = _intern("scale_cm.item.reviewers")
+        pred_tags = _intern("scale_cm.item.tags")
+        pred_arr = _intern("scale_cm.item.pairs")
+        role_id = _intern("normative")
+        s0 = _intern("subjects/scale_cm.item/item-0000.json")
+        subj_fmt = _intern("cruxible-subject-v2")
+        subj_kind = _intern("scale_cm.reviewer")
+        dig0 = literal_value_digest(["k", "v-0"])
+
+        # Seed retired + live Subjects to verify LEFT JOIN uses _mvcc_subjects_uniq_0_retired.
+        subj_rows = []
+        for i in range(n):
+            until = 2 if i % 2 == 0 else None
+            subj_rows.append(
+                (
+                    1,
+                    until,
+                    f"Subject:scale_cm.reviewer/r-{i:04d}",
+                    f"subjects/scale_cm.reviewer/r-{i:04d}.json",
+                    subj_fmt,
+                    f"sha256:{i:064x}",
+                    None,
+                    1,
+                    "live",
+                    subj_kind,
+                    f"r-{i:04d}",
+                )
+            )
+        conn.executemany(
+            "INSERT INTO _mvcc_subjects VALUES (" + ",".join("?" * 11) + ")", subj_rows
+        )
+
+        claim_rows = []
+        target_obj_path = "subjects/scale_cm.reviewer/r-0000.json"
+        for i in range(n):
+            until = 2 if i % 2 == 0 else None
+            si = _intern(f"subjects/scale_cm.item/item-{i:04d}.json")
+            # High object fan-in across n subjects pointing to r-0000
+            claim_rows.append(
+                (
+                    1,
+                    until,
+                    f"Claim:CLM-{i:032d}",
+                    f"claims/CLM-{i:032d}.json",
+                    fmt_id,
+                    f"sha256:{i:064x}",
+                    None,
+                    1,
+                    "live",
+                    b"\x11" * 32,
+                    ct_id,
+                    ct_dig,
+                    si,
+                    scheme_id,
+                    "",
+                    pred_rev,
+                    None,
+                    role_id,
+                    "subject",
+                    target_obj_path,
+                    scheme_id,
+                    "",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            )
+            # n string tags on item-0000
+            claim_rows.append(
+                (
+                    1,
+                    until,
+                    f"Claim:CLM-{100_000 + i:032d}",
+                    f"claims/CLM-{100_000 + i:032d}.json",
+                    fmt_id,
+                    f"sha256:{100_000 + i:064x}",
+                    None,
+                    1,
+                    "live",
+                    b"\x22" * 32,
+                    ct_id,
+                    ct_dig,
+                    s0,
+                    scheme_id,
+                    "",
+                    pred_tags,
+                    None,
+                    role_id,
+                    "literal",
+                    None,
+                    None,
+                    None,
+                    "string",
+                    f"t-{i:04d}",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            )
+            # n retired Claims on item-0000/reviewers (retired-heavy whole-slot fallback)
+            claim_rows.append(
+                (
+                    1,
+                    None,
+                    f"Claim:CLM-{200_000 + i:032d}",
+                    f"claims/CLM-{200_000 + i:032d}.json",
+                    fmt_id,
+                    f"sha256:{200_000 + i:064x}",
+                    None,
+                    1,
+                    "retired",
+                    b"\x33" * 32,
+                    ct_id,
+                    ct_dig,
+                    s0,
+                    scheme_id,
+                    "",
+                    pred_rev,
+                    None,
+                    role_id,
+                    "subject",
+                    f"subjects/scale_cm.reviewer/r-{i:04d}.json",
+                    scheme_id,
+                    "",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            )
+            # n array literals on item-0000
+            dig = dig0 if i == 0 else literal_value_digest(["k", f"v-{i}"])
+            claim_rows.append(
+                (
+                    1,
+                    until,
+                    f"Claim:CLM-{300_000 + i:032d}",
+                    f"claims/CLM-{300_000 + i:032d}.json",
+                    fmt_id,
+                    f"sha256:{300_000 + i:064x}",
+                    None,
+                    1,
+                    "live",
+                    b"\x44" * 32,
+                    ct_id,
+                    ct_dig,
+                    s0,
+                    scheme_id,
+                    "",
+                    pred_arr,
+                    None,
+                    role_id,
+                    "literal",
+                    None,
+                    None,
+                    None,
+                    "array",
+                    None,
+                    None,
+                    None,
+                    dig,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            )
+        conn.executemany("INSERT INTO _mvcc_claims VALUES (" + ",".join("?" * 31) + ")", claim_rows)
+
+        def _measure(
+            sql: str,
+            params: tuple[Any, ...],
+            expected_indexes: tuple[str, ...],
+            *,
+            expect_nonempty: bool = True,
+        ) -> int:
+            rewritten = rewrite_mvcc_read_sql(sql, rewrite_left_join=True)
+            plan_lines = [
+                str(r[3]) for r in conn.execute("EXPLAIN QUERY PLAN " + rewritten, params)
+            ]
+            joined = "\n".join(plan_lines)
+            for idx_name in expected_indexes:
+                assert idx_name in joined, f"expected {idx_name} in {mode} plan:\n{joined}"
+            assert "TEMP B-TREE" not in joined, f"unexpected TEMP B-TREE in {mode} plan:\n{joined}"
+            assert "_mvcc_claims_retired" not in joined, (
+                f"unexpected _mvcc_claims_retired scan in {mode} plan:\n{joined}"
+            )
+            assert "_mvcc_subjects_retired" not in joined, (
+                f"unexpected _mvcc_subjects_retired scan in {mode} plan:\n{joined}"
+            )
+            assert not any(line.startswith("SCAN ") for line in plan_lines), (
+                f"unexpected full table scan in {mode} plan:\n{joined}"
+            )
+            steps = [0]
+
+            def _tick() -> int:
+                steps[0] += 1
+                return 0
+
+            conn.set_progress_handler(_tick, 1)
+            rows = conn.execute(rewritten, params).fetchall()
+            conn.set_progress_handler(None, 0)
+            if expect_nonempty:
+                assert rows, f"expected rows for {expected_indexes} in {mode}"
+            return steps[0]
+
+        try:
+            if mode == "historical":
+                return {
+                    "hist_object_lookup": _measure(
+                        "SELECT c.identity, s.subject_kind, s.subject_id "
+                        "FROM claims c LEFT JOIN subjects s ON s.path = c.object_path "
+                        "WHERE c.subject_path=? AND c.predicate=? AND c.object_kind='subject' "
+                        "AND c.object_path=? AND c.qualifier IS NULL AND c.lifecycle='live'",
+                        (
+                            "subjects/scale_cm.item/item-0000.json",
+                            "scale_cm.item.reviewers",
+                            target_obj_path,
+                        ),
+                        (
+                            "_mvcc_claims_by_live_slot_object",
+                            "_mvcc_claims_by_live_slot_object_retired",
+                            "_mvcc_subjects_uniq_0_retired",
+                        ),
+                    ),
+                    "hist_text_lookup": _measure(
+                        "SELECT c.identity FROM claims c "
+                        "WHERE c.predicate=? AND c.literal_type='string' AND c.literal_text=? "
+                        "AND c.lifecycle='live' AND c.subject_path=? "
+                        "AND c.object_kind='literal' AND c.qualifier IS NULL",
+                        (
+                            "scale_cm.item.tags",
+                            "t-0000",
+                            "subjects/scale_cm.item/item-0000.json",
+                        ),
+                        ("_mvcc_claims_by_literal_text", "_mvcc_claims_by_literal_text_retired"),
+                    ),
+                    "hist_literal_digest_lookup": _measure(
+                        "SELECT c.identity FROM claims c "
+                        "WHERE c.subject_path=? AND c.predicate=? AND c.object_kind='literal' "
+                        "AND c.literal_type='array' AND c.literal_digest=? "
+                        "AND c.qualifier IS NULL AND c.lifecycle='live'",
+                        (
+                            "subjects/scale_cm.item/item-0000.json",
+                            "scale_cm.item.pairs",
+                            dig0,
+                        ),
+                        (
+                            "_mvcc_claims_by_live_slot_literal_digest",
+                            "_mvcc_claims_by_live_slot_literal_digest_retired",
+                        ),
+                    ),
+                    "hist_unordered_sample": _measure(
+                        "SELECT c.identity FROM claims c "
+                        "WHERE c.subject_path=? AND c.predicate=? AND c.qualifier IS NULL "
+                        "AND c.lifecycle='live' LIMIT ?",
+                        (
+                            "subjects/scale_cm.item/item-0000.json",
+                            "scale_cm.item.tags",
+                            8,
+                        ),
+                        (
+                            "_mvcc_claims_by_live_slot_identity",
+                            "_mvcc_claims_by_live_slot_identity_retired",
+                        ),
+                    ),
+                    "hist_whole_slot_fallback": _measure(
+                        "SELECT c.identity, c.artifact_digest, c.role, c.object_kind, "
+                        "s.subject_kind, s.subject_id "
+                        "FROM claims c LEFT JOIN subjects s ON s.path = c.object_path "
+                        "WHERE c.subject_path=? AND c.predicate=? AND c.qualifier IS NULL "
+                        "AND c.lifecycle='live'",
+                        (
+                            "subjects/scale_cm.item/item-0000.json",
+                            "scale_cm.item.reviewers",
+                        ),
+                        (
+                            "_mvcc_claims_by_live_slot_identity",
+                            "_mvcc_claims_by_live_slot_identity_retired",
+                        ),
+                    ),
+                }
+            # Head mode: whole-slot fallback (`slot_claims` + `slot_pin`) on retired-heavy slot
+            return {
+                "head_whole_slot_fallback": _measure(
+                    "SELECT c.identity, c.artifact_digest, c.role, c.object_kind, "
+                    "s.subject_kind, s.subject_id, c.literal_type, c.literal_text, "
+                    "c.literal_boolean, c.literal_integer_text, c.none_of "
+                    "FROM claims c LEFT JOIN subjects s ON s.path = c.object_path "
+                    "WHERE c.subject_path=? AND c.predicate=? AND c.qualifier IS NULL "
+                    "AND c.lifecycle='live'",
+                    (
+                        "subjects/scale_cm.item/item-0001.json",
+                        "scale_cm.item.reviewers",
+                    ),
+                    ("_mvcc_claims_by_live_slot_identity",),
+                ),
+                "head_whole_slot_retired_heavy": _measure(
+                    "SELECT c.identity, c.artifact_digest, c.role, c.object_kind, "
+                    "s.subject_kind, s.subject_id, c.literal_type, c.literal_text, "
+                    "c.literal_boolean, c.literal_integer_text, c.none_of "
+                    "FROM claims c LEFT JOIN subjects s ON s.path = c.object_path "
+                    "WHERE c.subject_path=? AND c.predicate=? AND c.qualifier IS NULL "
+                    "AND c.lifecycle='live'",
+                    (
+                        "subjects/scale_cm.item/item-0000.json",
+                        "scale_cm.item.reviewers",
+                    ),
+                    ("_mvcc_claims_by_live_slot_identity",),
+                    expect_nonempty=False,
+                ),
+                "head_slot_pin": _measure(
+                    "SELECT identity FROM claims "
+                    "WHERE subject_path=? AND predicate=? AND qualifier IS NULL "
+                    "AND lifecycle='live'",
+                    (
+                        "subjects/scale_cm.item/item-0000.json",
+                        "scale_cm.item.reviewers",
+                    ),
+                    ("_mvcc_claims_by_live_slot_identity",),
+                    expect_nonempty=False,
+                ),
+            }
+        finally:
+            conn.close()
+
+    for mode in ("historical", "head"):
+        small = _probe(5, mode=mode)
+        large = _probe(1000, mode=mode)
+        for key in small:
+            assert large[key] <= small[key] * RATIO + 64, (
+                f"{mode}.{key} grew across 5 -> 1,000 rows: small={small[key]}, large={large[key]}"
+            )

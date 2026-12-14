@@ -284,7 +284,6 @@ from cruxible_core.indexes.subject_identity import (
     undeclared_kind_repair,
     write_create_change_shape,
 )
-from cruxible_core.indexes.typed_state import LIVE_SLOT_CLAIM_DIGESTS_SQL, LIVE_SLOT_CLAIMS_SQL
 from cruxible_core.proposals.prepared_evaluation import SettlementHandoff
 from cruxible_core.proposals.proposals import AuthenticatedActor
 from cruxible_core.runtime.instance import PlaybillInstance
@@ -295,7 +294,6 @@ from cruxible_core.service.discovery.contract_names import CaptureContractNames
 from cruxible_core.service.discovery.field_names import resolve_field_in
 from cruxible_core.service.discovery.query_values import (
     none_of_shown,
-    read_live_nones,
     read_live_values,
     subjects_of_kind,
 )
@@ -984,9 +982,11 @@ def _slot_sample_claims_at(
     qualifier: str | None = None,
     *,
     limit: int = _MAX_CANDIDATES,
+    ordered: bool = True,
 ) -> tuple[_SlotClaim, ...]:
-    """Bounded O(limit) ordered sample via ``claims_by_live_slot_identity``."""
+    """Bounded O(limit) sample via ``claims_by_live_slot_identity``."""
 
+    order_sql = " ORDER BY c.identity" if ordered else ""
     if qualifier is None:
         sql = (
             "SELECT c.identity, c.artifact_digest, c.role, c.object_kind, "
@@ -994,7 +994,7 @@ def _slot_sample_claims_at(
             "c.literal_boolean, c.literal_integer_text, c.none_of "
             "FROM claims c LEFT JOIN subjects s ON s.path = c.object_path "
             "WHERE c.subject_path=? AND c.predicate=? AND c.qualifier IS NULL "
-            "AND c.lifecycle='live' ORDER BY c.identity LIMIT ?"
+            f"AND c.lifecycle='live'{order_sql} LIMIT ?"
         )
         params: tuple[Any, ...] = (subject_path_value, predicate, limit)
     else:
@@ -1004,7 +1004,7 @@ def _slot_sample_claims_at(
             "c.literal_boolean, c.literal_integer_text, c.none_of "
             "FROM claims c LEFT JOIN subjects s ON s.path = c.object_path "
             "WHERE c.subject_path=? AND c.predicate=? AND c.qualifier=? "
-            "AND c.lifecycle='live' ORDER BY c.identity LIMIT ?"
+            f"AND c.lifecycle='live'{order_sql} LIMIT ?"
         )
         params = (subject_path_value, predicate, qualifier, limit)
     with instance.bind_accepted_projection(coordinate) as projection:
@@ -1025,14 +1025,14 @@ def _slot_none_claims_at(
         sql = (
             "SELECT c.identity, c.artifact_digest FROM claims c "
             "WHERE c.subject_path=? AND c.predicate=? AND c.object_kind='none' "
-            "AND c.qualifier IS NULL AND c.lifecycle='live' ORDER BY c.identity"
+            "AND c.qualifier IS NULL AND c.lifecycle='live'"
         )
         params: tuple[Any, ...] = (subject_path_value, predicate)
     else:
         sql = (
             "SELECT c.identity, c.artifact_digest FROM claims c "
             "WHERE c.subject_path=? AND c.predicate=? AND c.object_kind='none' "
-            "AND c.qualifier=? AND c.lifecycle='live' ORDER BY c.identity"
+            "AND c.qualifier=? AND c.lifecycle='live'"
         )
         params = (subject_path_value, predicate, qualifier)
     with instance.bind_accepted_projection(coordinate) as projection:
@@ -1060,8 +1060,7 @@ def _slot_unit_none_claims_at(
             "SELECT u.claim_identity, c.artifact_digest "
             "FROM claim_units u JOIN claims c ON c.identity = u.claim_identity "
             "WHERE u.subject_path=? AND u.predicate=? AND u.unit=? "
-            "AND u.qualifier IS NULL AND u.polarity='inverse' "
-            "ORDER BY u.claim_identity"
+            "AND u.qualifier IS NULL AND u.polarity='inverse'"
         )
         params: tuple[Any, ...] = (subject_path_value, predicate, unit)
     else:
@@ -1069,8 +1068,7 @@ def _slot_unit_none_claims_at(
             "SELECT u.claim_identity, c.artifact_digest "
             "FROM claim_units u JOIN claims c ON c.identity = u.claim_identity "
             "WHERE u.subject_path=? AND u.predicate=? AND u.unit=? "
-            "AND u.qualifier=? AND u.polarity='inverse' "
-            "ORDER BY u.claim_identity"
+            "AND u.qualifier=? AND u.polarity='inverse'"
         )
         params = (subject_path_value, predicate, unit, qualifier)
     with instance.bind_accepted_projection(coordinate) as projection:
@@ -1180,10 +1178,10 @@ def _slot_claims_for_value_type_at(
             "c.literal_boolean, c.literal_integer_text, c.none_of "
             "FROM claims c LEFT JOIN subjects s ON s.path = c.object_path "
             "WHERE c.subject_path=? AND c.predicate=? AND c.object_kind='subject' "
-            f"AND c.object_path=? AND {qual_sql} AND c.lifecycle='live' "
-            "ORDER BY c.identity"
+            f"AND c.object_path=? AND {qual_sql} AND c.lifecycle='live'"
         )
         params = (subject_path_value, predicate, obj_path, *qual_params)
+        sort_in_python = True
     elif value_kind == "literal":
         if isinstance(shown_value, bool):
             sql = (
@@ -1234,9 +1232,10 @@ def _slot_claims_for_value_type_at(
                 "FROM claims c "
                 "WHERE c.subject_path=? AND c.predicate=? AND c.object_kind='literal' "
                 f"AND c.literal_type=? AND c.literal_digest=? AND {qual_sql} "
-                "AND c.lifecycle='live' ORDER BY c.identity"
+                "AND c.lifecycle='live'"
             )
             params = (subject_path_value, predicate, lit_type, lit_digest, *qual_params)
+            sort_in_python = True
         else:
             return None
     else:
@@ -1279,11 +1278,10 @@ def _claim_live_evidence_at(
 
     with instance.bind_accepted_projection(coordinate) as projection:
         rows = projection.typed.connection.execute(
-            "SELECT path FROM claim_evidence WHERE claim_identity=? AND lifecycle='live' "
-            "ORDER BY path",
+            "SELECT path FROM claim_evidence WHERE claim_identity=? AND lifecycle='live'",
             (f"Claim:{claim_id}",),
         ).fetchall()
-    return tuple(str(row[0]) for row in rows)
+    return tuple(sorted(str(row[0]) for row in rows))
 
 
 def _targeted_slot_checks_moved(
@@ -1506,51 +1504,37 @@ class _Planner:
     def slot_claims(
         self, subject_path_value: str, predicate: str, qualifier: str | None = None
     ) -> tuple[_SlotClaim, ...]:
-        """The live Claims of one slot at the head, with their shown values."""
+        """The live Claims of one slot at the head via ``claims_by_live_slot_identity``.
 
-        with self.instance.bind_accepted_projection(self.head) as projection:
-            rows = projection.typed.connection.execute(
-                LIVE_SLOT_CLAIM_DIGESTS_SQL, (subject_path_value, predicate, qualifier)
-            ).fetchall()
-        wanted = {str(row[0]): str(row[1]) for row in rows}
-        if not wanted:
-            return ()
-        # A none states no value; it is shown as the none it is ({"none": KEY}).
-        with self.instance.bind_accepted_projection(self.head) as projection:
-            nones = {
-                item.identity: item
-                for item in read_live_nones(
-                    projection.typed.connection,
-                    subject_paths=(subject_path_value,),
-                    predicates=(predicate,),
-                )
-            }
-        values = {
-            item.identity: item
-            for item in read_live_values(
-                self.instance,
-                self.head,
-                subject_paths=(subject_path_value,),
-                predicates=(predicate,),
+        Single indexed seek with zero retired-row scans and zero ``TEMP B-TREE`` sort.
+        """
+
+        if qualifier is None:
+            sql = (
+                "SELECT c.identity, c.artifact_digest, c.role, c.object_kind, "
+                "s.subject_kind, s.subject_id, c.literal_type, c.literal_text, "
+                "c.literal_boolean, c.literal_integer_text, c.none_of "
+                "FROM claims c LEFT JOIN subjects s ON s.path = c.object_path "
+                "WHERE c.subject_path=? AND c.predicate=? AND c.qualifier IS NULL "
+                "AND c.lifecycle='live'"
             )
-        }
-        found: list[_SlotClaim] = []
-        for identity, digest in sorted(wanted.items()):
-            live = values.get(identity)
-            shown: object = None
-            if live is not None:
-                shown = live.value
-            elif identity in nones:
-                shown = {"none": nones[identity].of}
-            found.append(
-                _SlotClaim(
-                    claim_id=_bare(identity),
-                    digest=digest,
-                    value=shown,
-                    role="normative" if live is None else live.role,
-                )
+            params: tuple[Any, ...] = (subject_path_value, predicate)
+        else:
+            sql = (
+                "SELECT c.identity, c.artifact_digest, c.role, c.object_kind, "
+                "s.subject_kind, s.subject_id, c.literal_type, c.literal_text, "
+                "c.literal_boolean, c.literal_integer_text, c.none_of "
+                "FROM claims c LEFT JOIN subjects s ON s.path = c.object_path "
+                "WHERE c.subject_path=? AND c.predicate=? AND c.qualifier=? "
+                "AND c.lifecycle='live'"
             )
-        return tuple(found)
+            params = (subject_path_value, predicate, qualifier)
+        with self.instance.bind_accepted_projection(self.head) as projection:
+            rows = projection.typed.connection.execute(sql, params).fetchall()
+            decoded = _decode_slot_claim_rows(rows, projection.typed.source)
+        if len(decoded) > 1:
+            return tuple(sorted(decoded, key=lambda item: item.claim_id.encode("ascii")))
+        return decoded
 
     @staticmethod
     def _decode_slot_claim_rows(
@@ -1717,12 +1701,24 @@ class _Planner:
     def slot_pin(
         self, subject_path_value: str, predicate: str, qualifier: str | None = None
     ) -> _SlotPin:
-        """The slot's live Claim IDs at the head, however they are qualified or valued."""
+        """The slot's live Claim IDs at the head via ``claims_by_live_slot_identity``."""
 
+        if qualifier is None:
+            sql = (
+                "SELECT identity FROM claims "
+                "WHERE subject_path=? AND predicate=? AND qualifier IS NULL "
+                "AND lifecycle='live'"
+            )
+            params: tuple[Any, ...] = (subject_path_value, predicate)
+        else:
+            sql = (
+                "SELECT identity FROM claims "
+                "WHERE subject_path=? AND predicate=? AND qualifier=? "
+                "AND lifecycle='live'"
+            )
+            params = (subject_path_value, predicate, qualifier)
         with self.instance.bind_accepted_projection(self.head) as projection:
-            rows = projection.typed.connection.execute(
-                LIVE_SLOT_CLAIMS_SQL, (subject_path_value, predicate, qualifier)
-            ).fetchall()
+            rows = projection.typed.connection.execute(sql, params).fetchall()
         return _SlotPin(
             subject_path=subject_path_value,
             predicate=predicate,
@@ -9986,6 +9982,7 @@ def targeted_slot_recompile_guard(
                 slot_key[1],
                 slot_key[2],
                 limit=len(disposed) + len(retired_in_set) + 1,
+                ordered=False,
             )
             has_undispositioned_at_base = any(
                 item.claim_id not in disposed and item.claim_id not in retired_in_set
