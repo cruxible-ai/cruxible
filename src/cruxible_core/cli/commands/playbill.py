@@ -7917,6 +7917,8 @@ def _json_refusals(
             errors=_model_field_errors(exc),
             repair=invalid_repair or default_repair,
         )
+    except click.UsageError:
+        raise
     except click.ClickException as exc:
         _emit_json_refusal(
             code=invalid_code or default_code,

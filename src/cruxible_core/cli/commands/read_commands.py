@@ -2122,6 +2122,16 @@ _SQL_WHOLE_COLUMNS = frozenset(
 )
 
 
+def _is_json_int_literal(text: str) -> bool:
+    """Return True when ``text`` matches RFC 8259 JSON integer syntax."""
+    if not text:
+        return False
+    digits = text[1:] if text[0] == "-" else text
+    if not digits or not digits.isascii() or not digits.isdigit():
+        return False
+    return digits == "0" or digits[0] != "0"
+
+
 def _sql_param_value(raw: str) -> str | int | float | bool | None:
     """Parse one CLI ``--param`` scalar value for read-only SQL binding.
 
@@ -2132,6 +2142,15 @@ def _sql_param_value(raw: str) -> str | int | float | bool | None:
     string like ``--param '"true"'`` or ``--param '"42"'`` to force a string
     binding when the text would otherwise parse as a boolean, number, or null.
     """
+    stripped = raw.strip()
+    if _is_json_int_literal(stripped):
+        digits = stripped[1:] if stripped[0] == "-" else stripped
+        if len(digits) > 19:
+            preview = f"{stripped[:24]}... ({len(digits)} digits)" if len(stripped) > 32 else raw
+            raise ValueError(
+                f"--param {preview!r} is outside SQLite's signed 64-bit integer range "
+                f"[{_SQLITE_INT64_MIN}, {_SQLITE_INT64_MAX}]."
+            )
     try:
         decoded = json.loads(raw)
     except ValueError:
@@ -2191,14 +2210,11 @@ def _render_sql_table(result: contracts.SqlReadResponse, *, truncate: bool = Tru
             ]
             for row in rows
         ]
-        # Cap alignment padding width independently of content truncation so one
-        # wide untruncated value (e.g. a long `path`) never multiplies whitespace
-        # across all other rows.
+        # Cap alignment padding width independently of content truncation (for
+        # both headers and cells) so one wide column alias or untruncated value
+        # never multiplies whitespace across all other rows.
         widths = [
-            max(
-                len(col),
-                min(_SQL_MAX_PAD_WIDTH, max([len(col), *(len(line[idx]) for line in cells)])),
-            )
+            min(_SQL_MAX_PAD_WIDTH, max([len(col), *(len(line[idx]) for line in cells)]))
             for idx, col in enumerate(columns)
         ]
         last_col = len(columns) - 1

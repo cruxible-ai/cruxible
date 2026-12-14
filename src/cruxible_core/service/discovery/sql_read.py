@@ -686,10 +686,13 @@ def _validate_sql_params(params: Sequence[SqlParam]) -> None:
     for idx, value in enumerate(params):
         if isinstance(value, int) and not isinstance(value, bool):
             if not (_SQLITE_INT64_MIN <= value <= _SQLITE_INT64_MAX):
+                display = (
+                    str(value) if value.bit_length() <= 128 else f"<{value.bit_length()}-bit int>"
+                )
                 raise ReadRefusalError(
                     "cruxible.sql.invalid",
                     (
-                        f"SQL parameter {idx} ({value}) is outside SQLite's signed 64-bit "
+                        f"SQL parameter {idx} ({display}) is outside SQLite's signed 64-bit "
                         f"integer range [{_SQLITE_INT64_MIN}, {_SQLITE_INT64_MAX}]."
                     ),
                     repair_line=(

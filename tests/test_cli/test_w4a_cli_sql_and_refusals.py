@@ -1966,3 +1966,99 @@ def test_sql_table_render_caps_alignment_padding_for_wide_whole_columns() -> Non
     rendered_full = _render_sql_table(response, truncate=False)
     assert huge_path in rendered_full
     assert len(rendered_full.encode("utf-8")) < 30_000, len(rendered_full.encode("utf-8"))
+
+    # R2 M5: a 10,000-char column alias must also stay capped on padding width
+    long_alias = "col_" + ("a" * 10_000)
+    alias_rows = [{long_alias: idx, "n": idx + 1} for idx in range(200)]
+    alias_response = contracts.SqlReadResponse(
+        coordinate=coord,
+        columns=(long_alias, "n"),
+        rows=tuple(alias_rows),
+        row_count=len(alias_rows),
+        truncated=False,
+        redacted_restricted_citations=False,
+    )
+    rendered_alias = _render_sql_table(alias_response, truncate=True)
+    assert long_alias in rendered_alias
+    assert len(rendered_alias.encode("utf-8")) < 30_000, len(rendered_alias.encode("utf-8"))
+
+
+def test_r2_json_refusals_preserves_click_usage_error_exit_2(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """R2 M3: Click UsageErrors inside _json_refusals must still exit 2 (not exit 1)."""
+    from click.testing import CliRunner
+
+    from cruxible_core.cli.main import cli
+
+    runner = CliRunner()
+    monkeypatch.setenv("CRUXIBLE_CLI_CONTEXT_PATH", str(tmp_path / "missing_ctx.json"))
+    monkeypatch.chdir(tmp_path)
+
+    # provider install foo.whl --json raises UsageError (missing --name / wheel options)
+    res_install = runner.invoke(cli, ["provider", "install", "foo.whl", "--json"])
+    assert res_install.exit_code == 2, res_install.output
+
+    # proposal readmit with --server and no instance raises UsageError
+    res_readmit = runner.invoke(
+        cli, ["--server", "http://127.0.0.1:1", "proposal", "readmit", "sample", "--json"]
+    )
+    assert res_readmit.exit_code == 2, res_readmit.output
+
+
+def test_r2_sql_huge_4301_digit_integer_refused_without_value_error(
+    readonly_sql_world: tuple[TestClient, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 M4: 4,301+ digit integer literals refuse cleanly on both CLI and executor."""
+    import sqlite3
+
+    from cruxible_client.contracts.errors import ReadRefusalError
+    from cruxible_core.service.discovery.sql_read import execute_bounded_sql
+
+    http, instance_id = readonly_sql_world
+    huge_digits = "1" + ("0" * 4300)  # 4,301 digits (exceeds Python int-str limit)
+
+    # 1. Direct executor with 10**4300 raises coded ReadRefusalError (not ValueError)
+    conn = sqlite3.connect(":memory:")
+    try:
+        with pytest.raises(ReadRefusalError) as exc_info:
+            execute_bounded_sql(conn, sql="SELECT ? AS x", params=(10**4300,))
+        assert exc_info.value.error_code == "cruxible.sql.invalid"
+        assert "bit int" in str(exc_info.value)
+    finally:
+        conn.close()
+
+    # 2. Unquoted 4,301-digit CLI --param refuses with cruxible.sql.invalid (never binds as text)
+    res_unquoted = _invoke_cli(
+        http,
+        instance_id,
+        monkeypatch,
+        "sql",
+        "SELECT ? AS x, typeof(?) AS t",
+        "--param",
+        huge_digits,
+        "--param",
+        huge_digits,
+        "--json",
+    )
+    assert res_unquoted.exit_code == 1, res_unquoted.output
+    payload = json.loads(res_unquoted.stdout)
+    assert payload["error_code"] == "cruxible.sql.invalid"
+
+    # 3. Explicitly JSON-quoted 4,301-digit string still binds as SQLite text cleanly
+    res_quoted = _invoke_cli(
+        http,
+        instance_id,
+        monkeypatch,
+        "sql",
+        "SELECT length(?) AS n, typeof(?) AS t",
+        "--param",
+        f'"{huge_digits}"',
+        "--param",
+        f'"{huge_digits}"',
+        "--json",
+    )
+    assert res_quoted.exit_code == 0, res_quoted.output
+    assert json.loads(res_quoted.stdout)["rows"] == [{"n": 4301, "t": "text"}]
