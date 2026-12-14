@@ -4771,7 +4771,12 @@ def compile_pipeline_definitions(
             "or renew_mandate=True (same-identity renewal), not both."
         )
 
-    eff_mandate: PipelineMandateMode = "settle" if mandate is None else mandate
+    # Omitted mandate= on any new bound Line (or fresh replacement Mandate) ALWAYS
+    # defaults to "propose"; automatic settlement requires explicit mandate="settle".
+    # Same-identity renew_mandate=True on an existing settle grant preserves settle
+    # unless the caller explicitly demotes with mandate="propose" or retires with "none".
+    eff_mandate: PipelineMandateMode = "propose" if mandate is None else mandate
+    renew_settle = renew_mandate and mandate in (None, "settle")
     explicit_expires: str | timedelta | datetime | None = (
         expires if expires is not None else parsed_expires_at
     )
@@ -4836,7 +4841,7 @@ def compile_pipeline_definitions(
             procedure=pipe,
             coordinate=pipe.coordinate,
             carry_lines=carry_lines,
-            renew_mandate=renew_mandate and eff_mandate == "settle",
+            renew_mandate=renew_settle,
         )
         if closure.affected_lines:
             affected_names = [line_summary.name for line_summary in closure.affected_lines]
@@ -4989,6 +4994,11 @@ def compile_pipeline_definitions(
                         )
                     expires_str, expires_dt = _format_expires(explicit_expires)
                     if eff_mandate == "propose":
+                        if scope is not None:
+                            raise PipelineError(
+                                "scope= requires explicit mandate='settle' when replacing a "
+                                "Mandate."
+                            )
                         create_kinds = (
                             resolved_allow_create
                             if resolved_allow_create is not None
@@ -5081,10 +5091,9 @@ def compile_pipeline_definitions(
                     )
                 elif (
                     is_target_mandate
-                    and renew_mandate
+                    and renew_settle
                     and m_spec.grants == "settle"
                     and m_spec.scope
-                    and eff_mandate == "settle"
                 ):
                     preserved_scope = _mandate_scope_to_authoring(m_spec.scope)
                     _eff_scope_mode, scope_items = _resolve_scope_option(
@@ -5109,6 +5118,11 @@ def compile_pipeline_definitions(
                         )
                     members.append(renewed)
                 else:
+                    if is_target_mandate and scope is not None:
+                        raise PipelineError(
+                            "scope= requires explicit mandate='settle' (or renew_mandate=True "
+                            "on an active settle Mandate)."
+                        )
                     propose_ns = (
                         tuple(
                             dict.fromkeys(
@@ -5202,6 +5216,10 @@ def compile_pipeline_definitions(
                 )
             )
             if eff_mandate == "propose":
+                if scope is not None:
+                    raise PipelineError(
+                        "scope= requires explicit mandate='settle' on a bound Line."
+                    )
                 propose_namespaces = tuple(
                     dict.fromkeys(["claims", *(f"subjects/{k}" for k in create_kinds)])
                 )
