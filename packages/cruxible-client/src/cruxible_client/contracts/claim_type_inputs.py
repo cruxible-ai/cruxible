@@ -463,11 +463,8 @@ class ClaimTypeInputRecord(_StrictClaimTypeInputModel):
         return handler(declared(schema))
 
     value: FieldType | None = None
-    precedence: ClaimPrecedenceInput | None = ClaimPrecedenceInput(
-        roles=("normative", "observation", "derivation"),
-        revisable_by_procedures=("normative", "observation", "derivation"),
-    )
-    requires_complete_input: tuple[StrictStr | StrictBool, ...] | None = ()
+    precedence: ClaimPrecedence = ClaimPrecedence()
+    requires_complete_input: tuple[StrictStr | StrictBool, ...] = ()
     incomplete_fallback: StrictStr | StrictBool | None = None
 
     @model_validator(mode="before")
@@ -491,6 +488,26 @@ class ClaimTypeInputRecord(_StrictClaimTypeInputModel):
     @classmethod
     def _value_type(cls, value: Any) -> object:
         return None if value is None else coerce_field_type(value)
+
+    @field_validator("precedence", mode="before")
+    @classmethod
+    def _precedence_input(cls, value: Any) -> object:
+        if value is None:
+            raise ValueError("precedence cannot be null: name a value or leave it out")
+        if isinstance(value, Mapping):
+            for key in ("roles", "revisable_by_procedures"):
+                if key in value and value[key] is None:
+                    raise ValueError(
+                        f"precedence.{key} cannot be null: name a value or leave it out"
+                    )
+        if isinstance(value, ClaimPrecedenceInput):
+            return value.model_dump(mode="json")
+        return value
+
+    @field_validator("requires_complete_input", mode="before")
+    @classmethod
+    def _requires_complete_input_clear(cls, value: Any) -> object:
+        return () if value is None else value
 
     predicate: str
     allowed_subject_kinds: tuple[str, ...] | None = None
@@ -580,17 +597,14 @@ class ClaimTypeInputRecord(_StrictClaimTypeInputModel):
             _refuse_retired_claim_role("permitted_roles")
         if "default_role" not in inherited and self.default_role == "environment_binding":
             _refuse_retired_claim_role("default_role")
-        if (
-            "precedence" not in inherited
-            and "precedence" in self.model_fields_set
-            and self.precedence is not None
-        ):
+        if "precedence" not in inherited and "precedence" in self.model_fields_set:
+            prec_set = self.precedence.model_fields_set
             if (
-                self.precedence.roles is not None
+                "roles" in prec_set
                 and "roles" not in inherited_prec
                 and "environment_binding" in self.precedence.roles
             ) or (
-                self.precedence.revisable_by_procedures is not None
+                "revisable_by_procedures" in prec_set
                 and "revisable_by_procedures" not in inherited_prec
                 and "environment_binding" in self.precedence.revisable_by_procedures
             ):
@@ -619,6 +633,11 @@ class ClaimTypeInputRecord(_StrictClaimTypeInputModel):
         for field in tuple(payload):
             if field != "predicate" and field not in self.model_fields_set:
                 payload.pop(field, None)
+        if "precedence" in self.model_fields_set:
+            prec_payload = payload.get("precedence")
+            if isinstance(prec_payload, dict):
+                prec_fields = self.precedence.model_fields_set
+                payload["precedence"] = {k: v for k, v in prec_payload.items() if k in prec_fields}
         return payload
 
     def states(self, field: str) -> bool:
