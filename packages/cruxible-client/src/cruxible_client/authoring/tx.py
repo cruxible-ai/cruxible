@@ -1282,7 +1282,7 @@ class Tx:
             if info.predicate in skip_key_preds:
                 continue
             val = getattr(record, name)
-            raw_role = role if role is not None else info.spec.role
+            raw_role = role if role is not None else info.spec.effective_role
             effective_role: WriteRole | None = None if raw_role == "derivation" else raw_role
             if info.cardinality == "many":
                 self._emit_many_field(
@@ -1555,7 +1555,7 @@ class Tx:
             else set()
         )
         for info, coerced in coerced_fields.values():
-            raw_role = role if role is not None else info.spec.role
+            raw_role = role if role is not None else info.spec.effective_role
             effective_role: WriteRole | None = None if raw_role == "derivation" else raw_role
             if info.cardinality == "many":
                 self._emit_many_field(

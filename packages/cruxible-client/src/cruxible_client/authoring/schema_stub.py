@@ -23,7 +23,20 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from cruxible_client.authoring.floor_apply import write_workspace_file
 from cruxible_client.authoring.schema import kind_to_class_name, safe_python_field_name
-from cruxible_client.contracts.claim_types import ClaimType
+from cruxible_client.contracts.claim_type_inputs import (
+    ClaimTypeEvidenceRulesRequired,
+    default_evidence_policy,
+    default_resolution_policy,
+    format_human_iso_duration,
+    identity_evidence_policy,
+)
+from cruxible_client.contracts.claim_type_structure import active_claim_roles
+from cruxible_client.contracts.claim_types import ClaimPrecedence, ClaimType
+from cruxible_client.contracts.errors import FormatError
+from cruxible_client.contracts.policies import (
+    ClaimEvidenceAdmissionPolicy,
+    ClaimResolutionPolicy,
+)
 from cruxible_client.contracts.public_names import public_name
 from cruxible_client.contracts.shapes import (
     BoolType,
@@ -77,6 +90,7 @@ _RESERVED_STUB_NAMES = frozenset(
     {
         "Annotated",
         "Any",
+        "ClaimPolicy",
         "ClassVar",
         "Field",
         "Literal",
@@ -243,6 +257,236 @@ def _collect_ref_kinds(field_type: FieldType, out: set[str]) -> None:
         _collect_ref_kinds(field_type.item, out)
 
 
+def _py_literal(value: object) -> str:
+    """Format a canonical JSON-like Python value deterministically with double-quoted strings."""
+    if value is None or isinstance(value, bool | int):
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, tuple):
+        if not value:
+            return "()"
+        if len(value) == 1:
+            return f"({_py_literal(value[0])},)"
+        return "(" + ", ".join(_py_literal(item) for item in value) + ")"
+    if isinstance(value, list):
+        return "[" + ", ".join(_py_literal(item) for item in value) + "]"
+    if isinstance(value, Mapping):
+        parts = [f"{json.dumps(str(k))}: {_py_literal(v)}" for k, v in value.items()]
+        return "{" + ", ".join(parts) + "}"
+    return repr(value)
+
+
+def _strip_wire_tags(value: object) -> object:
+    """Drop redundant wire ``tag`` fields and map reserved contract names to public spelling."""
+    if isinstance(value, Mapping):
+        kind, name = value.get("kind"), value.get("name")
+        if kind in ("CaptureContract", "Contract") and isinstance(name, str):
+            return {**value, "name": public_name(f"{kind}:{name}").partition(":")[2]}
+        return {k: _strip_wire_tags(v) for k, v in value.items() if k != "tag"}
+    if isinstance(value, list):
+        return [_strip_wire_tags(item) for item in value]
+    return value
+
+
+def _render_policy_kwargs(ct: ClaimType) -> tuple[list[str], bool]:
+    """Return ``(kwargs_list, needs_claim_policy)`` for one accepted ClaimType.
+
+    When a ClaimType uses only basic ``Field(...)`` metadata (roles, evidence,
+    contracts, canonical_form, referent_sensitivity), ``needs_claim_policy`` is
+    False so default and simple schemas stay maximally compact. When any richer
+    ClaimPolicy setting differs from canonical defaults (freshness, resolution
+    policy, precedence, admission policy, attestation consequence policy,
+    unsure_hold_for, completeness, inverse, or custom evidence admission rules),
+    all policy settings are rendered together inside ``ClaimPolicy(...)`` so
+    re-importing the stub round-trips cleanly through ``tx.schema(...)``.
+    """
+    basic_role = (
+        ct.default_role
+        if ct.default_role is not None and ct.default_role != "environment_binding"
+        else None
+    )
+    has_retired_permitted = "environment_binding" in ct.permitted_roles
+    implicit_permitted = (ct.default_role or "normative",)
+    nondefault_permitted = (
+        tuple(ct.permitted_roles)
+        if not has_retired_permitted and tuple(ct.permitted_roles) != implicit_permitted
+        else None
+    )
+    implicit_evidence = "captured" if set(ct.permitted_roles) == {"observation"} else "self"
+    nondefault_evidence = (
+        ct.evidence_requirement if ct.evidence_requirement != implicit_evidence else None
+    )
+    nondefault_rev_evidence = ct.revision_evidence if ct.revision_evidence != "replace" else None
+    shaped_contracts = tuple(
+        sorted(
+            {
+                public_name(item.target.name)
+                for rule in ct.evidence_admission_policy.rules
+                if rule.rule_id == "evidence"
+                for item in rule.capture_contracts
+            },
+            key=lambda item: item.encode("utf-8"),
+        )
+    )
+    default_cf = ("nfc", "trim") if isinstance(ct.value, (StringType, EnumType)) else ()
+    nondefault_cf = tuple(ct.canonical_form) if tuple(ct.canonical_form) != default_cf else None
+    nondefault_sens = ct.referent_sensitivity if ct.referent_sensitivity != "identity" else None
+
+    # Check whether evidence_admission_policy matches default_evidence_policy(...)
+    custom_evidence_policy: dict[str, Any] | None = None
+    has_retired_ev_rule = any(
+        "environment_binding" in rule.claim_roles for rule in ct.evidence_admission_policy.rules
+    )
+    if not has_retired_ev_rule:
+        active_roles = active_claim_roles(ct.permitted_roles)
+        matches_default = False
+        try:
+            default_raw = default_evidence_policy(
+                active_roles, ct.evidence_requirement, shaped_contracts
+            )
+            expected_ev = ClaimEvidenceAdmissionPolicy.model_validate(
+                identity_evidence_policy(default_raw, identities={})
+            )
+            matches_default = expected_ev == ct.evidence_admission_policy
+        except (ClaimTypeEvidenceRulesRequired, FormatError, ValueError):
+            matches_default = False
+        if not matches_default:
+            rules_out: list[dict[str, Any]] = []
+            for rule in ct.evidence_admission_policy.rules:
+                rule_dict: dict[str, Any] = {
+                    "rule_id": rule.rule_id,
+                    "claim_roles": list(rule.claim_roles),
+                    "admission": rule.admission,
+                    "subject_binding": rule.subject_binding,
+                }
+                if rule.capture_contracts:
+                    contracts_out: list[Any] = []
+                    for cc in rule.capture_contracts:
+                        pub = public_name(cc.target.name)
+                        if cc.logical_sources:
+                            contracts_out.append(
+                                {"contract": pub, "logical_sources": list(cc.logical_sources)}
+                            )
+                        else:
+                            contracts_out.append(pub)
+                    rule_dict["capture_contracts"] = contracts_out
+                if rule.capture_contract_families:
+                    rule_dict["capture_contract_families"] = list(rule.capture_contract_families)
+                if rule.attestation_requirement != "none":
+                    rule_dict["attestation_requirement"] = rule.attestation_requirement
+                rules_out.append(rule_dict)
+            custom_evidence_policy = {"rules": rules_out}
+
+    # Check richer ClaimPolicy settings
+    policy_only: list[str] = []
+    if ct.evidence_freshness is not None:
+        stale = format_human_iso_duration(ct.evidence_freshness.stale_after.microseconds)
+        policy_only.append(f"evidence_stale_after={json.dumps(stale)}")
+    if ct.unsure_hold_for is not None:
+        hold = format_human_iso_duration(ct.unsure_hold_for.microseconds)
+        policy_only.append(f"unsure_hold_for={json.dumps(hold)}")
+
+    default_res = ClaimResolutionPolicy.model_validate(default_resolution_policy(ct.cardinality))
+    res = ct.resolution_policy
+    if res.conflict_result != default_res.conflict_result:
+        policy_only.append(f"conflict_result={json.dumps(res.conflict_result)}")
+    if res.eligible_verdicts != default_res.eligible_verdicts:
+        policy_only.append(f"eligible_verdicts={_py_literal(res.eligible_verdicts)}")
+    if res.required_basis_kinds != default_res.required_basis_kinds:
+        policy_only.append(f"required_basis_kinds={_py_literal(res.required_basis_kinds)}")
+    if res.require_current != default_res.require_current:
+        policy_only.append(f"require_current={_py_literal(res.require_current)}")
+    if res.selector != default_res.selector:
+        policy_only.append(f"selector={json.dumps(res.selector)}")
+
+    default_prec = ClaimPrecedence()
+    has_retired_prec = (
+        "environment_binding" in ct.precedence.roles
+        or "environment_binding" in ct.precedence.revisable_by_procedures
+    )
+    if not has_retired_prec and ct.precedence != default_prec:
+        prec_dict: dict[str, Any] = {}
+        if ct.precedence.roles != default_prec.roles:
+            prec_dict["roles"] = list(ct.precedence.roles)
+        if ct.precedence.revisable_by_procedures != default_prec.revisable_by_procedures:
+            prec_dict["revisable_by_procedures"] = list(ct.precedence.revisable_by_procedures)
+        if prec_dict:
+            policy_only.append(f"precedence={_py_literal(prec_dict)}")
+
+    if ct.admission_policy.corroboration_requirements:
+        corrobs = tuple(
+            _strip_wire_tags(req.model_dump(mode="json"))
+            for req in ct.admission_policy.corroboration_requirements
+        )
+        policy_only.append(f"corroboration_requirements={_py_literal(corrobs)}")
+    if ct.admission_policy.freeze_requirements:
+        freezes = tuple(
+            _strip_wire_tags(req.model_dump(mode="json"))
+            for req in ct.admission_policy.freeze_requirements
+        )
+        policy_only.append(f"freeze_requirements={_py_literal(freezes)}")
+
+    if ct.attestation_consequence_policy is not None:
+        acp_dict = _strip_wire_tags(ct.attestation_consequence_policy.model_dump(mode="json"))
+        policy_only.append(f"attestation_consequence_policy={_py_literal(acp_dict)}")
+
+    if ct.requires_complete_input:
+        policy_only.append(f"requires_complete_input={_py_literal(ct.requires_complete_input)}")
+    if ct.incomplete_fallback is not None:
+        policy_only.append(f"incomplete_fallback={_py_literal(ct.incomplete_fallback)}")
+
+    if ct.inverse is not None:
+        inv_dict: dict[str, Any] = {
+            "key": ct.inverse.key.model_dump(mode="json"),
+            "evidence_rules": list(ct.inverse.evidence_rules),
+        }
+        if ct.inverse.stale_after is not None:
+            inv_dict["stale_after"] = format_human_iso_duration(ct.inverse.stale_after.microseconds)
+        if ct.inverse.description is not None:
+            inv_dict["description"] = ct.inverse.description
+        policy_only.append(f"inverse={_py_literal(inv_dict)}")
+
+    if custom_evidence_policy is not None:
+        policy_only.append(f"evidence_admission_policy={_py_literal(custom_evidence_policy)}")
+
+    if not policy_only:
+        flat: list[str] = []
+        if basic_role is not None:
+            flat.append(f"role={json.dumps(basic_role)}")
+        if nondefault_permitted is not None:
+            flat.append(f"permitted_roles={_py_literal(nondefault_permitted)}")
+        if nondefault_evidence is not None:
+            flat.append(f"evidence={json.dumps(nondefault_evidence)}")
+        if nondefault_rev_evidence is not None:
+            flat.append(f"revision_evidence={json.dumps(nondefault_rev_evidence)}")
+        if shaped_contracts:
+            flat.append(f"contracts={_py_literal(shaped_contracts)}")
+        if nondefault_cf is not None:
+            flat.append(f"canonical_form={_py_literal(nondefault_cf)}")
+        if nondefault_sens is not None:
+            flat.append(f"referent_sensitivity={json.dumps(nondefault_sens)}")
+        return flat, False
+
+    cp_kwargs: list[str] = []
+    if basic_role is not None:
+        cp_kwargs.append(f"default_role={json.dumps(basic_role)}")
+    if nondefault_permitted is not None:
+        cp_kwargs.append(f"permitted_roles={_py_literal(nondefault_permitted)}")
+    if nondefault_evidence is not None:
+        cp_kwargs.append(f"evidence_requirement={json.dumps(nondefault_evidence)}")
+    if nondefault_rev_evidence is not None:
+        cp_kwargs.append(f"revision_evidence={json.dumps(nondefault_rev_evidence)}")
+    if shaped_contracts and custom_evidence_policy is None:
+        cp_kwargs.append(f"contracts={_py_literal(shaped_contracts)}")
+    cp_kwargs.extend(policy_only)
+    if nondefault_cf is not None:
+        cp_kwargs.append(f"canonical_form={_py_literal(nondefault_cf)}")
+    if nondefault_sens is not None:
+        cp_kwargs.append(f"referent_sensitivity={json.dumps(nondefault_sens)}")
+    return [f"policy=ClaimPolicy({', '.join(cp_kwargs)})"], True
+
+
 def _field_name_for_kind(kind: str, predicate: str, taken: set[str]) -> str:
     prefix = f"{kind}."
     raw = predicate[len(prefix) :] if predicate.startswith(prefix) else predicate.rpartition(".")[2]
@@ -404,41 +648,10 @@ def render_schema_stub(
             if ct.predicate in key_preds:
                 key_field_names.append(attr)
                 field_kwargs.insert(0, "key=True")
-            if ct.default_role is not None:
-                field_kwargs.append(f"role={json.dumps(ct.default_role)}")
-            implicit_permitted = (ct.default_role or "normative",)
-            if tuple(ct.permitted_roles) != implicit_permitted:
-                roles_tuple = ", ".join(json.dumps(r) for r in ct.permitted_roles)
-                if len(ct.permitted_roles) == 1:
-                    roles_tuple += ","
-                field_kwargs.append(f"permitted_roles=({roles_tuple})")
-            implicit_evidence = "captured" if set(ct.permitted_roles) == {"observation"} else "self"
-            if ct.evidence_requirement != implicit_evidence:
-                field_kwargs.append(f"evidence={json.dumps(ct.evidence_requirement)}")
-            if ct.revision_evidence != "replace":
-                field_kwargs.append(f"revision_evidence={json.dumps(ct.revision_evidence)}")
-            shaped_contracts = sorted(
-                {
-                    public_name(item.target.name)
-                    for rule in ct.evidence_admission_policy.rules
-                    if rule.rule_id == "evidence"
-                    for item in rule.capture_contracts
-                },
-                key=lambda item: item.encode("utf-8"),
-            )
-            if shaped_contracts:
-                contracts_tuple = ", ".join(json.dumps(c) for c in shaped_contracts)
-                if len(shaped_contracts) == 1:
-                    contracts_tuple += ","
-                field_kwargs.append(f"contracts=({contracts_tuple})")
-            default_cf = ("nfc", "trim") if isinstance(ct.value, (StringType, EnumType)) else ()
-            if tuple(ct.canonical_form) != default_cf:
-                cf_tuple = ", ".join(json.dumps(c) for c in ct.canonical_form)
-                if len(ct.canonical_form) == 1:
-                    cf_tuple += ","
-                field_kwargs.append(f"canonical_form=({cf_tuple})")
-            if ct.referent_sensitivity != "identity":
-                field_kwargs.append(f"referent_sensitivity={json.dumps(ct.referent_sensitivity)}")
+            policy_kwargs, uses_claim_policy = _render_policy_kwargs(ct)
+            if uses_claim_policy:
+                imports.add("ClaimPolicy")
+            field_kwargs.extend(policy_kwargs)
             if ct.predicate != f"{kind}.{attr}":
                 field_kwargs.append(f"predicate={json.dumps(ct.predicate)}")
 
@@ -532,7 +745,9 @@ def render_schema_stub(
     typing_names = sorted(name for name in schema_typing_candidates if name in imports)
     if typing_names:
         import_lines.append(f"from typing import {', '.join(typing_names)}")
-    cx_names = sorted({"Subject", *(name for name in ("Field", "Ref") if name in imports)})
+    cx_names = sorted(
+        {"Subject", *(name for name in ("ClaimPolicy", "Field", "Ref") if name in imports)}
+    )
     if dt_names or typing_names:
         import_lines.append("")
     import_lines.append(f"from cruxible_client import {', '.join(cx_names)}")
@@ -696,6 +911,24 @@ def write_schema_stub(workspace: Path, rendered: str) -> bool:
             write_workspace_file(root, SCHEMA_TYPES_PATH, types_text.encode("utf-8")) or changed
         )
     return changed
+
+
+def write_schema_stub_to(target: Path, rendered: str) -> tuple[Path, Path | None]:
+    """Write ``rendered`` to ``target`` and companion ``schema_types.py`` beside it.
+
+    Matches :func:`write_schema_stub` so ``cruxible stub --out <path>`` writes
+    both the ``Subject`` classes and companion ``*Patch`` / ``*Row`` TypedDicts.
+    """
+    resolved = Path(target).expanduser()
+    if resolved.parent != Path("."):
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+    _write_atomic(resolved, rendered)
+    types_text = getattr(rendered, "types_text", None)
+    if isinstance(types_text, str) and resolved.name != "schema_types.py":
+        companion = resolved.parent / "schema_types.py"
+        _write_atomic(companion, types_text)
+        return resolved, companion
+    return resolved, None
 
 
 #: The module name the generated schema is imported as (``from schema import ...``).
@@ -911,4 +1144,5 @@ __all__ = [
     "user_cruxible_directory",
     "vocabulary_fingerprint",
     "write_schema_stub",
+    "write_schema_stub_to",
 ]

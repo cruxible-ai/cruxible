@@ -42,6 +42,7 @@ from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.canonical_forms import CanonicalTransform
 from cruxible_client.contracts.captures import (
     COORDINATOR_SELF_SOURCE_CONTRACT_ID,
+    DIRECT_SELF_ASSERTED_CONTRACT_ID,
     capture_contract_digest,
     parse_capture_contract,
 )
@@ -138,6 +139,8 @@ _REQUIRED_NEW_FIELDS = ("cardinality",)
 _NEVER_NULL_FIELDS = (
     "allowed_subject_kinds",
     "cardinality",
+    "value",
+    "precedence",
     "permitted_roles",
     "referent_sensitivity",
     "evidence_admission_policy",
@@ -146,6 +149,66 @@ _NEVER_NULL_FIELDS = (
     "evidence_requirement",
     "revision_evidence",
 )
+
+#: Allowed keys inside ``resolution_policy`` and those that cannot be ``null``.
+_RESOLUTION_POLICY_KEYS = frozenset(
+    {
+        "tag",
+        "cardinality",
+        "eligible_verdicts",
+        "required_basis_kinds",
+        "require_current",
+        "selector",
+        "conflict_result",
+    }
+)
+_RESOLUTION_POLICY_NEVER_NULL = frozenset(
+    {
+        "tag",
+        "cardinality",
+        "eligible_verdicts",
+        "require_current",
+        "selector",
+        "conflict_result",
+    }
+)
+_RESOLUTION_POLICY_CLEARABLE_LISTS = frozenset({"required_basis_kinds"})
+
+#: Allowed keys inside ``admission_policy`` and those clearable to ``[]``.
+_ADMISSION_POLICY_KEYS = frozenset({"tag", "corroboration_requirements", "freeze_requirements"})
+_ADMISSION_POLICY_CLEARABLE_LISTS = frozenset({"corroboration_requirements", "freeze_requirements"})
+
+#: Value origin labels for per-value attribution across authoring surfaces.
+ValueOrigin: TypeAlias = Literal["explicit", "defaulted", "inferred", "inherited"]
+
+
+def format_human_iso_duration(microseconds: int) -> str:
+    """Format whole microseconds as a compact human-readable ISO-8601 duration.
+
+    Produces ``P7D`` for exact whole days, ``PT12H`` for exact whole hours,
+    ``PT30M`` for exact whole minutes, and composite ``P{d}DT{h}H{m}M{s}S``
+    otherwise; always round-trips through :func:`parse_iso_duration_microseconds`.
+    """
+
+    if microseconds < 0:
+        raise ValueError("an ISO-8601 duration is nonnegative")
+    if microseconds == 0:
+        return "PT0S"
+    days, rem = divmod(microseconds, 86_400_000_000)
+    hours, rem = divmod(rem, 3_600_000_000)
+    minutes, rem = divmod(rem, 60_000_000)
+    seconds, frac = divmod(rem, 1_000_000)
+    date_part = f"{days}D" if days else ""
+    time_parts: list[str] = []
+    if hours:
+        time_parts.append(f"{hours}H")
+    if minutes:
+        time_parts.append(f"{minutes}M")
+    if seconds or frac:
+        tail = f".{frac:06d}".rstrip("0") if frac else ""
+        time_parts.append(f"{seconds}{tail}S")
+    time_part = f"T{''.join(time_parts)}" if time_parts else ""
+    return f"P{date_part}{time_part}"
 
 
 def _duration_input(value: object) -> object:
@@ -178,6 +241,86 @@ def _refuse_retired_claim_role(field: str) -> None:
         f"{field} cannot newly author retired Claim role 'environment_binding'; "
         "use active roles (normative, observation, derivation)"
     )
+
+
+class ClaimPrecedenceInput(_StrictClaimTypeInputModel):
+    """Merge-patch input for ClaimType precedence.
+
+    Both ``roles`` and ``revisable_by_procedures`` are optional so an edit may
+    patch either sibling without resetting the other. Accepts full
+    :class:`ClaimPrecedence` instances as well.
+    """
+
+    roles: tuple[_ActiveClaimRoleInput, ...] | None = None
+    revisable_by_procedures: tuple[_ActiveClaimRoleInput, ...] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_precedence(cls, value: object) -> object:
+        if isinstance(value, ClaimPrecedence):
+            fields_set = value.model_fields_set
+            if fields_set:
+                return {
+                    name: getattr(value, name)
+                    for name in ("roles", "revisable_by_procedures")
+                    if name in fields_set
+                }
+            return value.model_dump(mode="python")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_stated(self, info: ValidationInfo) -> ClaimPrecedenceInput:
+        for field_name in ("roles", "revisable_by_procedures"):
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(
+                    f"precedence.{field_name} cannot be null: name a value or leave it out"
+                )
+        inherited_nested = frozenset(
+            info.context.get("inherited_precedence_fields", ())
+            if isinstance(info.context, Mapping)
+            else ()
+        )
+        inherited_top = frozenset(
+            info.context.get("inherited_fields", ()) if isinstance(info.context, Mapping) else ()
+        )
+        if "precedence" not in inherited_top:
+            if (
+                self.roles is not None
+                and "roles" not in inherited_nested
+                and "environment_binding" in self.roles
+            ):
+                _refuse_retired_claim_role("precedence")
+            if (
+                self.revisable_by_procedures is not None
+                and "revisable_by_procedures" not in inherited_nested
+                and "environment_binding" in self.revisable_by_procedures
+            ):
+                _refuse_retired_claim_role("precedence")
+        if self.roles is not None:
+            role_set = set(self.roles)
+            if len(role_set) != len(self.roles) or role_set not in (
+                {"normative", "observation", "derivation"},
+                {"normative", "environment_binding", "observation", "derivation"},
+            ):
+                raise ValueError("precedence.roles orders every role exactly once")
+        if self.revisable_by_procedures is not None:
+            if len(set(self.revisable_by_procedures)) != len(self.revisable_by_procedures):
+                raise ValueError("revisable_by_procedures contains distinct roles")
+            if self.roles is not None and not set(self.revisable_by_procedures).issubset(
+                set(self.roles)
+            ):
+                raise ValueError(
+                    "revisable_by_procedures must name roles declared in precedence.roles"
+                )
+        return self
+
+    @model_serializer(mode="wrap")
+    def _merge_patch_wire(self, handler: Any) -> dict[str, object]:
+        payload = cast(dict[str, object], handler(self))
+        for field_name in tuple(payload):
+            if field_name not in self.model_fields_set:
+                payload.pop(field_name, None)
+        return payload
 
 
 class ClaimEvidenceFreshnessInput(_StrictClaimTypeInputModel):
@@ -320,8 +463,11 @@ class ClaimTypeInputRecord(_StrictClaimTypeInputModel):
         return handler(declared(schema))
 
     value: FieldType | None = None
-    precedence: ClaimPrecedence = ClaimPrecedence()
-    requires_complete_input: tuple[StrictStr | StrictBool, ...] = ()
+    precedence: ClaimPrecedenceInput | None = ClaimPrecedenceInput(
+        roles=("normative", "observation", "derivation"),
+        revisable_by_procedures=("normative", "observation", "derivation"),
+    )
+    requires_complete_input: tuple[StrictStr | StrictBool, ...] | None = ()
     incomplete_fallback: StrictStr | StrictBool | None = None
 
     @model_validator(mode="before")
@@ -399,8 +545,32 @@ class ClaimTypeInputRecord(_StrictClaimTypeInputModel):
                 "state evidence (the shaped contracts) or evidence_admission_policy (the "
                 "full rules), not both"
             )
+        if self.resolution_policy is not None:
+            unknown_res = sorted(set(self.resolution_policy) - _RESOLUTION_POLICY_KEYS)
+            if unknown_res:
+                raise ValueError(
+                    f"resolution_policy has unknown field(s): {', '.join(unknown_res)}"
+                )
+            for key, raw_val in self.resolution_policy.items():
+                if key in _RESOLUTION_POLICY_NEVER_NULL and raw_val is None:
+                    raise ValueError(
+                        f"resolution_policy.{key} cannot be null: name a value or leave it out"
+                    )
+        if self.admission_policy is not None:
+            unknown_adm = sorted(set(self.admission_policy) - _ADMISSION_POLICY_KEYS)
+            if unknown_adm:
+                raise ValueError(f"admission_policy has unknown field(s): {', '.join(unknown_adm)}")
+            if "tag" in self.admission_policy and self.admission_policy["tag"] is None:
+                raise ValueError(
+                    "admission_policy.tag cannot be null: name a value or leave it out"
+                )
         inherited = frozenset(
             info.context.get("inherited_fields", ()) if isinstance(info.context, Mapping) else ()
+        )
+        inherited_prec = frozenset(
+            info.context.get("inherited_precedence_fields", ())
+            if isinstance(info.context, Mapping)
+            else ()
         )
         if (
             "permitted_roles" not in inherited
@@ -410,10 +580,19 @@ class ClaimTypeInputRecord(_StrictClaimTypeInputModel):
             _refuse_retired_claim_role("permitted_roles")
         if "default_role" not in inherited and self.default_role == "environment_binding":
             _refuse_retired_claim_role("default_role")
-        if "precedence" not in inherited and "precedence" in self.model_fields_set:
+        if (
+            "precedence" not in inherited
+            and "precedence" in self.model_fields_set
+            and self.precedence is not None
+        ):
             if (
-                "environment_binding" in self.precedence.roles
-                or "environment_binding" in self.precedence.revisable_by_procedures
+                self.precedence.roles is not None
+                and "roles" not in inherited_prec
+                and "environment_binding" in self.precedence.roles
+            ) or (
+                self.precedence.revisable_by_procedures is not None
+                and "revisable_by_procedures" not in inherited_prec
+                and "environment_binding" in self.precedence.revisable_by_procedures
             ):
                 _refuse_retired_claim_role("precedence")
         if (
@@ -686,54 +865,345 @@ def default_resolution_policy(cardinality: Literal["one", "many"]) -> dict[str, 
     }
 
 
-def claim_type_input_defaults(
-    value: ClaimTypeInputRecord, predecessor: ClaimType | None
-) -> ClaimTypeInputRecord:
-    """The same input with every structural field stated.
+_OWN_WORDS_CONTRACTS = frozenset(
+    {COORDINATOR_SELF_SOURCE_CONTRACT_ID, DIRECT_SELF_ASSERTED_CONTRACT_ID}
+)
 
-    Over a predecessor, a field left out takes the predecessor's value
-    (merge-patch); over none, it takes its default, and a field no default can
-    fill refuses ``cruxible.claim_type.input_incomplete``. A minimal input and
-    its spelled-out equivalent therefore lower to one ClaimType and one digest.
-    The description, role, canonical-form and inverse fields are merged later,
-    by lowering; a new ClaimType states its evidence requirement and revision
-    evidence here so the expanded form shows them.
+
+def _rule_contract_names(rule: Mapping[str, object]) -> list[str]:
+    names: list[str] = []
+    raw_contracts = rule.get("capture_contracts")
+    if not isinstance(raw_contracts, list | tuple):
+        return names
+    for item in raw_contracts:
+        raw_name: str | None = None
+        if isinstance(item, str):
+            raw_name = item
+        elif isinstance(item, Mapping):
+            target = item.get("target")
+            if isinstance(target, Mapping) and isinstance(target.get("name"), str):
+                raw_name = str(target["name"])
+            elif isinstance(item.get("contract"), str):
+                raw_name = str(item["contract"])
+        if raw_name is not None:
+            bare = raw_name.removeprefix("CaptureContract:")
+            names.append(stored_contract_name(bare))
+    return names
+
+
+def _check_inherited_captured_conflict(
+    predicate: str,
+    inherited_policy: Mapping[str, object],
+    resolution_policy: Mapping[str, object] | None,
+) -> None:
+    """Reject inherited self/own-words rules or origin-only requirements on a captured edit."""
+
+    raw_rules = inherited_policy.get("rules")
+    rules = (
+        [r for r in raw_rules if isinstance(r, Mapping)]
+        if isinstance(raw_rules, list | tuple)
+        else []
+    )
+    conflicting_rule_ids: list[str] = []
+    has_captured_source = False
+    for rule in rules:
+        rule_id = str(rule.get("rule_id", "<unnamed>"))
+        contracts = _rule_contract_names(rule)
+        is_self_rule = (
+            rule_id == "self"
+            or rule.get("admission") == "origin_only"
+            or any(name in _OWN_WORDS_CONTRACTS for name in contracts)
+        )
+        if is_self_rule:
+            conflicting_rule_ids.append(rule_id)
+            continue
+        families = rule.get("capture_contract_families")
+        if any(name not in _OWN_WORDS_CONTRACTS for name in contracts) or (
+            isinstance(families, list | tuple) and bool(families)
+        ):
+            has_captured_source = True
+    if conflicting_rule_ids:
+        joined = ", ".join(repr(rid) for rid in sorted(set(conflicting_rule_ids)))
+        raise ClaimTypeEvidenceRulesRequired(
+            f"{ClaimTypeEvidenceRulesRequired.error_code}: ClaimType:{predicate} cannot switch to "
+            f"evidence_requirement 'captured' while inheriting self/own-words evidence rule(s) "
+            f"({joined}); captured-only fields cannot inherit own-words admission rules. "
+            f"{_EVIDENCE_RULES_REPAIR}"
+        )
+    if not has_captured_source:
+        raise ClaimTypeEvidenceRulesRequired(
+            f"{ClaimTypeEvidenceRulesRequired.error_code}: evidence_requirement captured "
+            "admits only a shaped payload under a declared contract, and this ClaimType "
+            f"names none. {_EVIDENCE_RULES_REPAIR}"
+        )
+    if isinstance(resolution_policy, Mapping):
+        basis_kinds = resolution_policy.get("required_basis_kinds")
+        if isinstance(basis_kinds, list | tuple) and "origin_only" in basis_kinds:
+            raise ClaimTypeEvidenceRulesRequired(
+                f"{ClaimTypeEvidenceRulesRequired.error_code}: ClaimType:{predicate} cannot switch "
+                "to evidence_requirement 'captured' while inheriting "
+                "resolution_policy.required_basis_kinds containing 'origin_only'. "
+                "Clear or replace required_basis_kinds when switching to captured evidence."
+            )
+
+
+def _merge_nested_dict(
+    base: Mapping[str, object],
+    patch: Mapping[str, object],
+    *,
+    clearable_lists: frozenset[str] = frozenset(),
+    never_null: frozenset[str] = frozenset(),
+    path: str,
+    omitted_origin: ValueOrigin,
+    flat_aliases: Mapping[str, str] = (),  # type: ignore[assignment]
+) -> tuple[dict[str, object], dict[str, ValueOrigin], bool]:
+    """Recursively merge-patch a nested policy mapping and record per-key attribution."""
+
+    merged = dict(base)
+    attr: dict[str, ValueOrigin] = {}
+    alias_map = dict(flat_aliases) if flat_aliases else {}
+    explicit_any = False
+    for key, patch_val in patch.items():
+        if patch_val is None:
+            if key in clearable_lists:
+                merged[key] = []
+                if key != "tag":
+                    explicit_any = True
+                    attr[f"{path}.{key}"] = "explicit"
+                    if key in alias_map:
+                        attr[alias_map[key]] = "explicit"
+            elif key in never_null:
+                raise ValueError(f"{path}.{key} cannot be null: name a value or leave it out")
+            else:
+                merged[key] = None
+                if key != "tag":
+                    explicit_any = True
+                    attr[f"{path}.{key}"] = "explicit"
+                    if key in alias_map:
+                        attr[alias_map[key]] = "explicit"
+        elif isinstance(patch_val, Mapping) and isinstance(merged.get(key), Mapping):
+            sub_merged, sub_attr, sub_explicit = _merge_nested_dict(
+                cast(Mapping[str, object], merged[key]),
+                patch_val,
+                path=f"{path}.{key}",
+                omitted_origin=omitted_origin,
+            )
+            merged[key] = sub_merged
+            attr.update(sub_attr)
+            if sub_explicit:
+                explicit_any = True
+        else:
+            merged[key] = patch_val
+            if key != "tag":
+                explicit_any = True
+                attr[f"{path}.{key}"] = "explicit"
+                if key in alias_map:
+                    attr[alias_map[key]] = "explicit"
+    for key in merged:
+        if key == "tag":
+            continue
+        full_key = f"{path}.{key}"
+        if full_key not in attr:
+            attr[full_key] = omitted_origin
+            if key in alias_map:
+                attr[alias_map[key]] = omitted_origin
+    return merged, attr, explicit_any
+
+
+_RESOLUTION_FLAT_ALIASES: dict[str, str] = {
+    "conflict_result": "conflict_result",
+    "eligible_verdicts": "eligible_verdicts",
+    "required_basis_kinds": "required_basis_kinds",
+    "require_current": "require_current",
+    "selector": "selector",
+}
+_ADMISSION_FLAT_ALIASES: dict[str, str] = {
+    "corroboration_requirements": "corroboration_requirements",
+    "freeze_requirements": "freeze_requirements",
+}
+
+
+def claim_type_input_defaults_with_attribution(
+    value: ClaimTypeInputRecord, predecessor: ClaimType | None
+) -> tuple[ClaimTypeInputRecord, dict[str, ValueOrigin]]:
+    """Expand ``value`` via shared recursive merge-patch / defaults and return per-value origins.
+
+    Over a predecessor, every omitted top-level or nested policy sibling keeps the
+    predecessor's value (``"inherited"``), explicit values and explicit clears are
+    marked ``"explicit"``, and switching to ``evidence_requirement="captured"``
+    refuses inherited ``self``/own-words evidence rules deterministically.
+    Over none, canonical defaults fill omitted fields (``"defaulted"``) and the
+    predicate prefix supplies ``allowed_subject_kinds`` (``"inferred"``).
     """
 
     refuse_retired_sources(value)
     data = value.model_dump(mode="json")
     stated = value.model_fields_set
+    attribution: dict[str, ValueOrigin] = {"predicate": "explicit"}
+
     if predecessor is not None:
         prior = predecessor.model_dump(mode="json")
         inherited_fields: set[str] = set()
+        inherited_precedence_fields: set[str] = set()
+
+        nested_handled = frozenset({"precedence", "resolution_policy", "admission_policy"})
         for field in _STRUCTURAL_INPUT_FIELDS:
+            if field in nested_handled:
+                continue
             if field not in stated and field in prior:
                 data[field] = prior[field]
                 inherited_fields.add(field)
-            elif field in prior and data.get(field) == prior[field]:
-                inherited_fields.add(field)
+                attribution[field] = "inherited"
+            elif field not in stated:
+                attribution[field] = "inherited"
+            else:
+                if field == "requires_complete_input" and data.get(field) is None:
+                    data[field] = []
+                attribution[field] = "explicit"
+                if field in prior and data.get(field) == prior[field]:
+                    inherited_fields.add(field)
+
+        # Recursive merge-patch: precedence
+        prior_prec = cast(Mapping[str, object], prior["precedence"])
+        if "precedence" not in stated:
+            data["precedence"] = dict(prior_prec)
+            inherited_fields.add("precedence")
+            inherited_precedence_fields.update({"roles", "revisable_by_procedures"})
+            attribution["precedence"] = "inherited"
+            attribution["precedence.roles"] = "inherited"
+            attribution["precedence.revisable_by_procedures"] = "inherited"
+        else:
+            patch_prec = cast(Mapping[str, object], data.get("precedence") or {})
+            merged_prec, prec_attr, prec_explicit = _merge_nested_dict(
+                prior_prec,
+                patch_prec,
+                never_null=frozenset({"roles", "revisable_by_procedures"}),
+                path="precedence",
+                omitted_origin="inherited",
+            )
+            data["precedence"] = merged_prec
+            attribution.update(prec_attr)
+            attribution["precedence"] = "explicit" if prec_explicit else "inherited"
+            for sub in ("roles", "revisable_by_procedures"):
+                if sub not in patch_prec or merged_prec.get(sub) == prior_prec.get(sub):
+                    inherited_precedence_fields.add(sub)
+            if merged_prec == dict(prior_prec):
+                inherited_fields.add("precedence")
+
+        # Recursive merge-patch: resolution_policy
+        prior_res = cast(Mapping[str, object], prior["resolution_policy"])
+        if "resolution_policy" not in stated:
+            data["resolution_policy"] = dict(prior_res)
+            inherited_fields.add("resolution_policy")
+            attribution["resolution_policy"] = "inherited"
+            for sub in (
+                "cardinality",
+                "eligible_verdicts",
+                "required_basis_kinds",
+                "require_current",
+                "selector",
+                "conflict_result",
+            ):
+                attribution[f"resolution_policy.{sub}"] = "inherited"
+                if sub in _RESOLUTION_FLAT_ALIASES:
+                    attribution[_RESOLUTION_FLAT_ALIASES[sub]] = "inherited"
+        else:
+            patch_res = cast(Mapping[str, object], data["resolution_policy"])
+            merged_res, res_attr, res_explicit = _merge_nested_dict(
+                prior_res,
+                patch_res,
+                clearable_lists=_RESOLUTION_POLICY_CLEARABLE_LISTS,
+                never_null=_RESOLUTION_POLICY_NEVER_NULL,
+                path="resolution_policy",
+                omitted_origin="inherited",
+                flat_aliases=_RESOLUTION_FLAT_ALIASES,
+            )
+            data["resolution_policy"] = merged_res
+            attribution.update(res_attr)
+            attribution["resolution_policy"] = "explicit" if res_explicit else "inherited"
+            if merged_res == dict(prior_res):
+                inherited_fields.add("resolution_policy")
+
+        # Recursive merge-patch: admission_policy
+        prior_adm = cast(Mapping[str, object], prior["admission_policy"])
+        if "admission_policy" not in stated:
+            data["admission_policy"] = dict(prior_adm)
+            inherited_fields.add("admission_policy")
+            attribution["admission_policy"] = "inherited"
+            for sub in ("corroboration_requirements", "freeze_requirements"):
+                attribution[f"admission_policy.{sub}"] = "inherited"
+                attribution[_ADMISSION_FLAT_ALIASES[sub]] = "inherited"
+        else:
+            patch_adm = cast(Mapping[str, object], data["admission_policy"])
+            merged_adm, adm_attr, adm_explicit = _merge_nested_dict(
+                prior_adm,
+                patch_adm,
+                clearable_lists=_ADMISSION_POLICY_CLEARABLE_LISTS,
+                never_null=frozenset({"tag"}),
+                path="admission_policy",
+                omitted_origin="inherited",
+                flat_aliases=_ADMISSION_FLAT_ALIASES,
+            )
+            data["admission_policy"] = merged_adm
+            attribution.update(adm_attr)
+            attribution["admission_policy"] = "explicit" if adm_explicit else "inherited"
+            if merged_adm == dict(prior_adm):
+                inherited_fields.add("admission_policy")
+
+        # Evidence admission policy + captured-edit conflict law
+        effective_requirement = str(value.evidence_requirement or prior["evidence_requirement"])
         if value.evidence is not None:
             data["evidence_admission_policy"] = default_evidence_policy(
                 active_claim_roles(
                     cast(tuple[HistoricalClaimRole, ...], tuple(data["permitted_roles"]))
                 ),
-                str(value.evidence_requirement or prior["evidence_requirement"]),
+                effective_requirement,
                 value.evidence,
             )
             data.pop("evidence", None)
             inherited_fields.discard("evidence_admission_policy")
+            attribution["evidence_admission_policy"] = "explicit"
         elif "evidence_admission_policy" not in stated:
-            data["evidence_admission_policy"] = _inherited_policy(
+            inherited_ev = _inherited_policy(
                 cast(dict[str, object], data["evidence_admission_policy"])
             )
+            if effective_requirement == "captured" and (
+                "evidence_requirement" in stated or prior["evidence_requirement"] != "captured"
+            ):
+                _check_inherited_captured_conflict(
+                    value.predicate,
+                    inherited_ev,
+                    cast(Mapping[str, object] | None, data.get("resolution_policy")),
+                )
+            data["evidence_admission_policy"] = inherited_ev
             inherited_fields.add("evidence_admission_policy")
-        elif "evidence_admission_policy" in prior and data.get(
-            "evidence_admission_policy"
-        ) == _inherited_policy(cast(dict[str, object], prior["evidence_admission_policy"])):
-            inherited_fields.add("evidence_admission_policy")
-        return ClaimTypeInputRecord.model_validate(
-            data, context={"inherited_fields": frozenset(inherited_fields)}
-        )
+            attribution["evidence_admission_policy"] = "inherited"
+        else:
+            attribution["evidence_admission_policy"] = "explicit"
+            if "evidence_admission_policy" in prior and data.get(
+                "evidence_admission_policy"
+            ) == _inherited_policy(cast(dict[str, object], prior["evidence_admission_policy"])):
+                inherited_fields.add("evidence_admission_policy")
+
+        # Merged description / role / freshness / evidence / canonical-form / inverse attribution
+        for field in _MERGED_INPUT_FIELDS:
+            attribution[field] = "explicit" if field in stated else "inherited"
+        freshness_origin = attribution["evidence_freshness"]
+        attribution["evidence_freshness.stale_after"] = freshness_origin
+        attribution["evidence_stale_after"] = freshness_origin
+
+        try:
+            validated = ClaimTypeInputRecord.model_validate(
+                data,
+                context={
+                    "inherited_fields": frozenset(inherited_fields),
+                    "inherited_precedence_fields": frozenset(inherited_precedence_fields),
+                },
+            )
+        except ValidationError as exc:
+            raise ClaimTypeInputValidationError(exc) from exc
+        return validated, attribution
+
     missing = [field for field in _REQUIRED_NEW_FIELDS if field not in stated]
     if missing:
         raise ClaimTypeInputIncomplete(
@@ -741,39 +1211,168 @@ def claim_type_input_defaults(
             f"{', '.join(missing)}; every other field has a default "
             "(`cruxible vocabulary export` shows live fields)"
         )
+    attribution["cardinality"] = "explicit"
     if "allowed_subject_kinds" not in stated:
         data["allowed_subject_kinds"] = [value.predicate.rpartition(".")[0]]
+        attribution["allowed_subject_kinds"] = "inferred"
+    else:
+        attribution["allowed_subject_kinds"] = "explicit"
     if "value" not in stated:
         data["value"] = StringType().model_dump(mode="json")
-    if "canonical_form" not in stated and coerce_field_type(data["value"]).kind in {
-        "string",
-        "enum",
-        "enum_of",
-    }:
-        data["canonical_form"] = ["nfc", "trim"]
+        attribution["value"] = "defaulted"
+    else:
+        attribution["value"] = "explicit"
+    if "canonical_form" not in stated:
+        if coerce_field_type(data["value"]).kind in {"string", "enum", "enum_of"}:
+            data["canonical_form"] = ["nfc", "trim"]
+        attribution["canonical_form"] = "defaulted"
+    else:
+        attribution["canonical_form"] = "explicit"
     if "permitted_roles" not in stated:
         data["permitted_roles"] = [value.default_role or "normative"]
+        attribution["permitted_roles"] = "defaulted"
+    else:
+        attribution["permitted_roles"] = "explicit"
     requirement = value.evidence_requirement or (
         "captured" if set(data["permitted_roles"]) == {"observation"} else "self"
     )
     if "evidence_requirement" not in stated:
         data["evidence_requirement"] = requirement
+        attribution["evidence_requirement"] = "defaulted"
+    else:
+        attribution["evidence_requirement"] = "explicit"
     if "revision_evidence" not in stated:
         data["revision_evidence"] = "replace"
+        attribution["revision_evidence"] = "defaulted"
+    else:
+        attribution["revision_evidence"] = "explicit"
     if "evidence_admission_policy" not in stated:
         data["evidence_admission_policy"] = default_evidence_policy(
             tuple(data["permitted_roles"]),
             requirement,
             value.evidence or (),
         )
-    data.pop("evidence", None)
-    if "admission_policy" not in stated:
-        data["admission_policy"] = {"corroboration_requirements": [], "freeze_requirements": []}
-    if "resolution_policy" not in stated:
-        data["resolution_policy"] = default_resolution_policy(
-            cast(Literal["one", "many"], value.cardinality)
+        attribution["evidence_admission_policy"] = (
+            "explicit" if value.evidence is not None else "defaulted"
         )
-    return ClaimTypeInputRecord.model_validate(data)
+    else:
+        attribution["evidence_admission_policy"] = "explicit"
+    data.pop("evidence", None)
+
+    # Recursive merge onto defaults for precedence, admission_policy, resolution_policy
+    default_prec = ClaimPrecedence().model_dump(mode="json")
+    if "precedence" not in stated:
+        attribution["precedence"] = "defaulted"
+        attribution["precedence.roles"] = "defaulted"
+        attribution["precedence.revisable_by_procedures"] = "defaulted"
+    else:
+        patch_prec = cast(Mapping[str, object], data.get("precedence") or {})
+        merged_prec, prec_attr, prec_explicit = _merge_nested_dict(
+            default_prec,
+            patch_prec,
+            never_null=frozenset({"roles", "revisable_by_procedures"}),
+            path="precedence",
+            omitted_origin="defaulted",
+        )
+        data["precedence"] = merged_prec
+        attribution.update(prec_attr)
+        attribution["precedence"] = "explicit" if prec_explicit else "defaulted"
+
+    default_adm: dict[str, object] = {"corroboration_requirements": [], "freeze_requirements": []}
+    if "admission_policy" not in stated:
+        data["admission_policy"] = default_adm
+        attribution["admission_policy"] = "defaulted"
+        attribution["admission_policy.corroboration_requirements"] = "defaulted"
+        attribution["admission_policy.freeze_requirements"] = "defaulted"
+        attribution["corroboration_requirements"] = "defaulted"
+        attribution["freeze_requirements"] = "defaulted"
+    else:
+        patch_adm = cast(Mapping[str, object], data["admission_policy"])
+        merged_adm, adm_attr, adm_explicit = _merge_nested_dict(
+            default_adm,
+            patch_adm,
+            clearable_lists=_ADMISSION_POLICY_CLEARABLE_LISTS,
+            never_null=frozenset({"tag"}),
+            path="admission_policy",
+            omitted_origin="defaulted",
+            flat_aliases=_ADMISSION_FLAT_ALIASES,
+        )
+        data["admission_policy"] = merged_adm
+        attribution.update(adm_attr)
+        attribution["admission_policy"] = "explicit" if adm_explicit else "defaulted"
+
+    default_res = default_resolution_policy(cast(Literal["one", "many"], value.cardinality))
+    if "resolution_policy" not in stated:
+        data["resolution_policy"] = default_res
+        attribution["resolution_policy"] = "defaulted"
+        for sub in (
+            "cardinality",
+            "eligible_verdicts",
+            "required_basis_kinds",
+            "require_current",
+            "selector",
+            "conflict_result",
+        ):
+            attribution[f"resolution_policy.{sub}"] = "defaulted"
+            if sub in _RESOLUTION_FLAT_ALIASES:
+                attribution[_RESOLUTION_FLAT_ALIASES[sub]] = "defaulted"
+    else:
+        patch_res = cast(Mapping[str, object], data["resolution_policy"])
+        merged_res, res_attr, res_explicit = _merge_nested_dict(
+            default_res,
+            patch_res,
+            clearable_lists=_RESOLUTION_POLICY_CLEARABLE_LISTS,
+            never_null=_RESOLUTION_POLICY_NEVER_NULL,
+            path="resolution_policy",
+            omitted_origin="defaulted",
+            flat_aliases=_RESOLUTION_FLAT_ALIASES,
+        )
+        data["resolution_policy"] = merged_res
+        attribution.update(res_attr)
+        attribution["resolution_policy"] = "explicit" if res_explicit else "defaulted"
+
+    if "requires_complete_input" in stated and data.get("requires_complete_input") is None:
+        data["requires_complete_input"] = []
+
+    for field in (
+        "referent_sensitivity",
+        "evidence_freshness",
+        "attestation_consequence_policy",
+        "unsure_hold_for",
+        "requires_complete_input",
+        "incomplete_fallback",
+        "pins",
+        "description",
+        "member_descriptions",
+        "default_role",
+        "inverse",
+    ):
+        attribution[field] = "explicit" if field in stated else "defaulted"
+    freshness_origin = attribution["evidence_freshness"]
+    attribution["evidence_freshness.stale_after"] = freshness_origin
+    attribution["evidence_stale_after"] = freshness_origin
+
+    try:
+        validated = ClaimTypeInputRecord.model_validate(data)
+    except ValidationError as exc:
+        raise ClaimTypeInputValidationError(exc) from exc
+    return validated, attribution
+
+
+def claim_type_input_defaults(
+    value: ClaimTypeInputRecord, predecessor: ClaimType | None
+) -> ClaimTypeInputRecord:
+    """The same input with every structural field stated.
+
+    Over a predecessor, a field left out takes the predecessor's value
+    (recursive merge-patch); over none, it takes its default, and a field no
+    default can fill refuses ``cruxible.claim_type.input_incomplete``. A minimal
+    input and its spelled-out equivalent therefore lower to one ClaimType and
+    one digest.
+    """
+
+    expanded, _attribution = claim_type_input_defaults_with_attribution(value, predecessor)
+    return expanded
 
 
 def claim_type_input_template(*, expanded: bool = False) -> ClaimTypeInputRecord:
@@ -980,16 +1579,18 @@ def _inverse(value: ClaimTypeInputRecord, predecessor: ClaimType | None) -> Clai
     return None if predecessor is None else predecessor.inverse
 
 
-def lower_claim_type_input(
+def lower_claim_type_input_with_attribution(
     value: ClaimTypeInputRecord,
     *,
     tree: Mapping[str, bytes],
-) -> ClaimType:
+) -> tuple[ClaimType, dict[str, ValueOrigin]]:
+    """Lower ``value`` onto ``tree`` and return ``(ClaimType, per-value attribution)``."""
+
     path = claim_type_path(value.predicate)
     predecessor = None
     if path in tree:
         predecessor = parse_claim_type(tree[path], path=path)
-    value = claim_type_input_defaults(value, predecessor)
+    value, attribution = claim_type_input_defaults_with_attribution(value, predecessor)
     payload = value.model_dump(mode="json")
     payload.pop("anticipated_source_ids", None)
     payload.pop("evidence", None)
@@ -1024,9 +1625,19 @@ def lower_claim_type_input(
         predecessor_digest=(None if predecessor is None else claim_type_digest(predecessor).tagged)
     ).model_dump(mode="json")
     try:
-        return ClaimType.model_validate(payload)
+        claim_type = ClaimType.model_validate(payload)
     except ValidationError as exc:
         raise ClaimTypeInputValidationError(exc) from exc
+    return claim_type, attribution
+
+
+def lower_claim_type_input(
+    value: ClaimTypeInputRecord,
+    *,
+    tree: Mapping[str, bytes],
+) -> ClaimType:
+    claim_type, _attribution = lower_claim_type_input_with_attribution(value, tree=tree)
+    return claim_type
 
 
 ClaimTypeLintCode: TypeAlias = Literal[
@@ -1079,6 +1690,7 @@ __all__ = [
     "ClaimDurationInput",
     "ClaimEvidenceFreshnessInput",
     "ClaimInverseInput",
+    "ClaimPrecedenceInput",
     "ClaimTypeDefaultRoleNotPermitted",
     "ClaimTypeEvidenceRulesRequired",
     "ClaimTypeInputIncomplete",
@@ -1090,7 +1702,9 @@ __all__ = [
     "ClaimTypeMemberDescriptionInput",
     "ClaimTypeMemberDescriptionsStale",
     "ClaimTypeProposalLint",
+    "ValueOrigin",
     "claim_type_input_defaults",
+    "claim_type_input_defaults_with_attribution",
     "claim_type_input_template",
     "default_evidence_policy",
     "refuse_added_per_file_rules",
@@ -1102,6 +1716,8 @@ __all__ = [
     "WORKSPACE_FILE_FAMILY",
     "ClaimTypePerFileEvidenceRule",
     "default_resolution_policy",
+    "format_human_iso_duration",
     "identity_evidence_policy",
     "lower_claim_type_input",
+    "lower_claim_type_input_with_attribution",
 ]

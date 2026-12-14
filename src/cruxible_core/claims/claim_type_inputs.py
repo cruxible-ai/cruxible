@@ -28,6 +28,7 @@ from cruxible_client.contracts.claim_type_inputs import (
     ClaimDurationInput,
     ClaimEvidenceFreshnessInput,
     ClaimInverseInput,
+    ClaimPrecedenceInput,
     ClaimTypeDefaultRoleNotPermitted,
     ClaimTypeEvidenceRulesRequired,
     ClaimTypeInputIncomplete,
@@ -36,13 +37,16 @@ from cruxible_client.contracts.claim_type_inputs import (
     ClaimTypeInputValidationError,
     ClaimTypeMemberDescriptionInput,
     ClaimTypeMemberDescriptionsStale,
+    ValueOrigin,
     _admitted_roles,
     _contract_ref,
     _StrictClaimTypeInputModel,
     claim_type_input_defaults,
+    claim_type_input_defaults_with_attribution,
     claim_type_input_template,
     default_evidence_policy,
     lower_claim_type_input,
+    lower_claim_type_input_with_attribution,
 )
 from cruxible_client.contracts.claim_types import ClaimType
 from cruxible_client.contracts.codes import CurrentCode
@@ -588,6 +592,7 @@ __all__ = [
     "ClaimDurationInput",
     "ClaimEvidenceFreshnessInput",
     "ClaimInverseInput",
+    "ClaimPrecedenceInput",
     "ClaimTypeEvidenceRulesRequired",
     "ClaimTypeInputReferenceError",
     "ClaimTypeInputIncomplete",
@@ -599,13 +604,16 @@ __all__ = [
     "ClaimTypeMemberDescriptionsStale",
     "ClaimTypeLintWarningV1",
     "ClaimTypeProposalLintV1",
+    "ValueOrigin",
     "claim_type_input_defaults",
+    "claim_type_input_defaults_with_attribution",
     "claim_type_input_template",
     "default_evidence_policy",
     "lint_claim_type_input",
     "lint_description",
     "lint_modelling",
     "lower_claim_type_input",
+    "lower_claim_type_input_with_attribution",
 ]
 
 

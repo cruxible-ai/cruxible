@@ -12430,11 +12430,13 @@ def world_stub(out_path: str | None) -> None:
     if out_path is None:
         click.echo(rendered, nl=False)
         return
-    target = Path(out_path).expanduser()
-    if target.parent != Path("."):
-        target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(rendered, encoding="utf-8")
-    click.echo(f"Wrote {target}")
+    from cruxible_client.authoring.schema_stub import write_schema_stub_to
+
+    target, companion = write_schema_stub_to(Path(out_path), rendered)
+    if companion is not None:
+        click.echo(f"Wrote {target} and {companion}")
+    else:
+        click.echo(f"Wrote {target}")
 
 
 @playbill_group.group("vocabulary")

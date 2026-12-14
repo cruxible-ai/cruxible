@@ -1,0 +1,737 @@
+"""W4A-1 Part A tests: ClaimPolicy, recursive merge-patch, CLEAR, id guard, and slim stubs.
+
+Covers ``dev.roadmap_item/sdk-claim-type-policy-patch`` and
+``dev.law/claim-type-policy-patch-preserves-siblings`` plus gen-566 ergonomics:
+- ``Field(policy=ClaimPolicy(...))`` and ``CLEAR`` public exports and validation
+- Shared recursive merge-patch in ``claim_type_input_defaults()`` preserving omitted siblings
+- Deterministic rejection of inherited ``self`` rules on ``evidence_requirement="captured"`` edits
+- Byte-identical canonical ClaimType digest parity across SDK, vocabulary.yaml, and raw authoring
+- ``SchemaDefinitionError`` on ``Field(...)`` constraints over built-in ``id``
+- Slim ``cruxible stub`` omitting default ``kind: ClassVar[str]``, ``ClaimPolicy`` round-trip,
+  and ``cruxible stub --out`` writing companion ``schema_types.py``.
+"""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from pathlib import Path
+from typing import Annotated, ClassVar, Literal
+
+import pytest
+from click.testing import CliRunner
+from pydantic import ValidationError
+
+import cruxible_client
+from cruxible_client import CLEAR, ClaimPolicy, Field, Ref, SchemaDefinitionError, Subject
+from cruxible_client.authoring.schema import subject_schema_inputs
+from cruxible_client.authoring.schema_stub import render_schema_stub, write_schema_stub_to
+from cruxible_client.authoring.sdk_types import Duration
+from cruxible_client.authoring.vocabulary_file import lower_entry
+from cruxible_client.contracts.authoring.inputs import ClaimTypeInput, ClaimTypeSuccessionInput
+from cruxible_client.contracts.claim_type_inputs import (
+    ClaimTypeEvidenceRulesRequired,
+    ClaimTypeInputRecord,
+    ClaimTypeInputValidationError,
+    lower_claim_type_input,
+)
+from cruxible_client.contracts.claim_types import (
+    ClaimAttestationConsequencePolicy,
+    ClaimAttestationConsequenceRule,
+    ClaimPrecedence,
+    ClaimType,
+    claim_type_digest,
+    claim_type_path,
+    render_claim_type,
+)
+from cruxible_client.contracts.orient import OrientSubjectKind
+from cruxible_client.contracts.policies import (
+    CorroborationRequirement,
+    FreezeRequirement,
+)
+from cruxible_client.contracts.vocabulary_file import VocabularyField
+
+WaiverStatus = Literal["active", "revoked"]
+
+_QUERY_DIGEST = "sha256:" + "a" * 64
+_CORROBORATION = CorroborationRequirement(
+    requirement_id="corrob_ticket",
+    query_definition_digest=_QUERY_DIGEST,
+    min_count=1,
+)
+_FREEZE = FreezeRequirement(
+    requirement_id="freeze_closed",
+    while_predicate="waiver.status",
+    while_values=("revoked",),
+    frozen_predicates=("waiver.status",),
+)
+_CONSEQUENCE_POLICY = ClaimAttestationConsequencePolicy(
+    rules=(
+        ClaimAttestationConsequenceRule(
+            rule_id="esc_contradict",
+            stance="contradict",
+            minimum_independent_control_components=2,
+        ),
+    )
+)
+
+
+def _rich_predecessor() -> ClaimType:
+    """Build a predecessor ClaimType populated across every policy family."""
+    rec = ClaimTypeInputRecord.model_validate(
+        {
+            "predicate": "waiver.status",
+            "cardinality": "one",
+            "allowed_subject_kinds": ["waiver"],
+            "value": {"kind": "enum", "members": ["active", "revoked"]},
+            "description": "Governed waiver status.",
+            "default_role": "normative",
+            "permitted_roles": ["derivation", "normative", "observation"],
+            "evidence_requirement": "captured",
+            "revision_evidence": "accumulate",
+            "evidence": ["waiver.ticket"],
+            "evidence_freshness": {"stale_after": "P7D"},
+            "unsure_hold_for": "PT12H",
+            "precedence": {
+                "roles": ["observation", "normative", "derivation"],
+                "revisable_by_procedures": ["derivation"],
+            },
+            "resolution_policy": {
+                "cardinality": "one",
+                "eligible_verdicts": ["supported", "uncovered"],
+                "required_basis_kinds": ["direct"],
+                "require_current": False,
+                "selector": "only_contender",
+                "conflict_result": "refuse",
+            },
+            "admission_policy": {
+                "corroboration_requirements": [_CORROBORATION.model_dump(mode="json")],
+                "freeze_requirements": [_FREEZE.model_dump(mode="json")],
+            },
+            "attestation_consequence_policy": _CONSEQUENCE_POLICY.model_dump(mode="json"),
+            "requires_complete_input": ["active"],
+            "incomplete_fallback": "revoked",
+            "canonical_form": ["nfc", "trim"],
+            "referent_sensitivity": "shell",
+        }
+    )
+    return lower_claim_type_input(rec, tree={})
+
+
+def test_claim_policy_and_clear_are_exported_at_top_level() -> None:
+    assert cruxible_client.ClaimPolicy is ClaimPolicy
+    assert cruxible_client.CLEAR is CLEAR
+    assert "ClaimPolicy" in cruxible_client.__all__
+    assert "CLEAR" in cruxible_client.__all__
+    assert repr(CLEAR) == "CLEAR"
+    assert bool(CLEAR) is False
+
+
+def test_recursive_merge_patch_preserves_all_nested_policy_siblings() -> None:
+    """dev.law/claim-type-policy-patch-preserves-siblings across all nested policy families."""
+    prior = _rich_predecessor()
+    tree = {claim_type_path(prior.predicate): render_claim_type(prior)}
+
+    # 1. Patch only resolution_policy.conflict_result -> preserves all resolution & outer siblings.
+    res_edited = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {"predicate": prior.predicate, "resolution_policy": {"conflict_result": "unresolved"}}
+        ),
+        tree=tree,
+    )
+    assert res_edited.resolution_policy.conflict_result == "unresolved"
+    assert res_edited.resolution_policy.eligible_verdicts == ("supported", "uncovered")
+    assert res_edited.resolution_policy.required_basis_kinds == ("direct",)
+    assert res_edited.resolution_policy.require_current is False
+    assert res_edited.resolution_policy.selector == "only_contender"
+    assert res_edited.precedence == prior.precedence
+    assert res_edited.admission_policy == prior.admission_policy
+    assert res_edited.attestation_consequence_policy == prior.attestation_consequence_policy
+    assert res_edited.evidence_freshness == prior.evidence_freshness
+    assert res_edited.unsure_hold_for == prior.unsure_hold_for
+    assert res_edited.evidence_admission_policy == prior.evidence_admission_policy
+
+    # 2. Patch only precedence.revisable_by_procedures -> preserves custom precedence.roles.
+    prec_edited = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": prior.predicate,
+                "precedence": {"revisable_by_procedures": ["normative", "derivation"]},
+            }
+        ),
+        tree=tree,
+    )
+    assert prec_edited.precedence.roles == ("observation", "normative", "derivation")
+    assert prec_edited.precedence.revisable_by_procedures == ("normative", "derivation")
+    assert prec_edited.resolution_policy == prior.resolution_policy
+    assert prec_edited.admission_policy == prior.admission_policy
+
+    # 3. Patch only precedence.roles -> preserves custom precedence.revisable_by_procedures.
+    prec_roles_edited = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": prior.predicate,
+                "precedence": {"roles": ["normative", "observation", "derivation"]},
+            }
+        ),
+        tree=tree,
+    )
+    assert prec_roles_edited.precedence.roles == ("normative", "observation", "derivation")
+    assert prec_roles_edited.precedence.revisable_by_procedures == ("derivation",)
+
+    # 4. Patch only admission_policy.freeze_requirements -> preserves corroboration_requirements.
+    adm_edited = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {"predicate": prior.predicate, "admission_policy": {"freeze_requirements": []}}
+        ),
+        tree=tree,
+    )
+    assert adm_edited.admission_policy.freeze_requirements == ()
+    assert adm_edited.admission_policy.corroboration_requirements == (_CORROBORATION,)
+    assert adm_edited.resolution_policy == prior.resolution_policy
+    assert adm_edited.attestation_consequence_policy == prior.attestation_consequence_policy
+
+    # 5. Patch only evidence_freshness -> preserves attestation_consequence_policy & all siblings.
+    fresh_edited = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {"predicate": prior.predicate, "evidence_freshness": {"stale_after": "P1D"}}
+        ),
+        tree=tree,
+    )
+    assert fresh_edited.evidence_freshness is not None
+    assert fresh_edited.evidence_freshness.stale_after.microseconds == 86_400_000_000
+    assert fresh_edited.attestation_consequence_policy == prior.attestation_consequence_policy
+    assert fresh_edited.resolution_policy == prior.resolution_policy
+    assert fresh_edited.precedence == prior.precedence
+    assert fresh_edited.admission_policy == prior.admission_policy
+    assert fresh_edited.description == prior.description
+
+
+def test_sdk_vocabulary_yaml_and_raw_authoring_produce_byte_identical_digests() -> None:
+    """SDK tx.schema, CLI vocabulary.yaml, and raw authoring share one merge-patch engine."""
+    prior = _rich_predecessor()
+    tree = {claim_type_path(prior.predicate): render_claim_type(prior)}
+
+    # Scenario A: tighten freshness + flip conflict_result + patch precedence sibling + clear hold.
+    class WaiverEdit(Subject):
+        kind: ClassVar[str] = "waiver"
+        status: Annotated[
+            WaiverStatus | None,
+            Field(
+                policy=ClaimPolicy(
+                    evidence_stale_after="P1D",
+                    conflict_result="unresolved",
+                    precedence={"revisable_by_procedures": ("normative", "derivation")},
+                    unsure_hold_for=CLEAR,
+                    freeze_requirements=CLEAR,
+                )
+            ),
+        ] = None
+
+    sdk_members = subject_schema_inputs(
+        [WaiverEdit],
+        existing_kinds={"waiver": True},
+        existing_claim_types={prior.predicate: prior},
+    )
+    assert len(sdk_members) == 1
+    assert isinstance(sdk_members[0], ClaimTypeSuccessionInput)
+    sdk_ct = sdk_members[0].successor
+
+    yaml_entry = VocabularyField.model_validate(
+        {
+            "evidence_freshness": {"stale_after": "P1D"},
+            "resolution_policy": {"conflict_result": "unresolved"},
+            "precedence": {"revisable_by_procedures": ["normative", "derivation"]},
+            "unsure_hold_for": None,
+            "admission_policy": {"freeze_requirements": None},
+        }
+    )
+    yaml_ct = lower_entry(prior.predicate, yaml_entry, prior)
+
+    raw_ct = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": prior.predicate,
+                "evidence_freshness": {"stale_after": "P1D"},
+                "resolution_policy": {"conflict_result": "unresolved"},
+                "precedence": {"revisable_by_procedures": ["normative", "derivation"]},
+                "unsure_hold_for": None,
+                "admission_policy": {"freeze_requirements": None},
+            }
+        ),
+        tree=tree,
+    )
+
+    assert render_claim_type(sdk_ct) == render_claim_type(yaml_ct) == render_claim_type(raw_ct)
+    assert claim_type_digest(sdk_ct) == claim_type_digest(yaml_ct) == claim_type_digest(raw_ct)
+    # Preserved siblings confirmed on all three.
+    assert sdk_ct.resolution_policy.eligible_verdicts == ("supported", "uncovered")
+    assert sdk_ct.resolution_policy.require_current is False
+    assert sdk_ct.precedence.roles == ("observation", "normative", "derivation")
+    assert sdk_ct.admission_policy.corroboration_requirements == (_CORROBORATION,)
+    assert sdk_ct.admission_policy.freeze_requirements == ()
+    assert sdk_ct.attestation_consequence_policy == prior.attestation_consequence_policy
+    assert sdk_ct.unsure_hold_for is None
+    assert sdk_ct.evidence_freshness is not None
+    assert sdk_ct.evidence_freshness.stale_after.microseconds == 86_400_000_000
+
+
+def test_clear_clears_valid_fields_and_refuses_required_fields() -> None:
+    prior = _rich_predecessor()
+
+    # Valid CLEARs on clearable fields preserve all siblings.
+    class WaiverClear(Subject):
+        kind: ClassVar[str] = "waiver"
+        status: Annotated[
+            WaiverStatus | None,
+            Field(
+                policy=ClaimPolicy(
+                    evidence_stale_after=CLEAR,
+                    attestation_consequence_policy=CLEAR,
+                    unsure_hold_for=CLEAR,
+                    default_role=CLEAR,
+                    incomplete_fallback=CLEAR,
+                    requires_complete_input=CLEAR,
+                    required_basis_kinds=CLEAR,
+                    corroboration_requirements=CLEAR,
+                    canonical_form=CLEAR,
+                )
+            ),
+        ] = None
+
+    members = subject_schema_inputs(
+        [WaiverClear],
+        existing_kinds={"waiver": True},
+        existing_claim_types={prior.predicate: prior},
+    )
+    assert len(members) == 1 and isinstance(members[0], ClaimTypeSuccessionInput)
+    cleared = members[0].successor
+    assert cleared.evidence_freshness is None
+    assert cleared.attestation_consequence_policy is None
+    assert cleared.unsure_hold_for is None
+    assert cleared.default_role is None
+    assert cleared.incomplete_fallback is None
+    assert cleared.requires_complete_input == ()
+    assert cleared.resolution_policy.required_basis_kinds == ()
+    assert cleared.admission_policy.corroboration_requirements == ()
+    assert cleared.canonical_form == ()
+    # Untouched siblings stayed intact!
+    assert cleared.resolution_policy.conflict_result == "refuse"
+    assert cleared.resolution_policy.eligible_verdicts == ("supported", "uncovered")
+    assert cleared.admission_policy.freeze_requirements == (_FREEZE,)
+    assert cleared.precedence == prior.precedence
+
+    # Non-clearable fields refuse CLEAR / None cleanly at ClaimPolicy construction.
+    non_clearable_kwargs: list[dict[str, object]] = [
+        {"evidence_requirement": CLEAR},
+        {"revision_evidence": CLEAR},
+        {"conflict_result": CLEAR},
+        {"eligible_verdicts": CLEAR},
+        {"require_current": CLEAR},
+        {"selector": CLEAR},
+        {"resolution_policy": CLEAR},
+        {"resolution_policy": {"conflict_result": CLEAR}},
+        {"resolution_policy": {"require_current": None}},
+        {"precedence": CLEAR},
+        {"precedence": {"roles": CLEAR}},
+        {"precedence": {"revisable_by_procedures": None}},
+        {"admission_policy": CLEAR},
+        {"evidence_admission_policy": CLEAR},
+        {"permitted_roles": CLEAR},
+        {"referent_sensitivity": CLEAR},
+        {"contracts": CLEAR},
+    ]
+    for kwargs in non_clearable_kwargs:
+        with pytest.raises(SchemaDefinitionError, match="cannot be cleared"):
+            ClaimPolicy(**kwargs)  # type: ignore[arg-type]
+
+    # Raw ClaimTypeInputRecord also refuses null on required / non-clearable nested fields.
+    raw_bad_nulls: list[dict[str, object]] = [
+        {"predicate": "waiver.status", "value": None},
+        {"predicate": "waiver.status", "precedence": None},
+        {"predicate": "waiver.status", "precedence": {"roles": None}},
+        {"predicate": "waiver.status", "precedence": {"revisable_by_procedures": None}},
+        {"predicate": "waiver.status", "resolution_policy": {"conflict_result": None}},
+        {"predicate": "waiver.status", "resolution_policy": {"require_current": None}},
+        {"predicate": "waiver.status", "resolution_policy": {"eligible_verdicts": None}},
+    ]
+    for raw in raw_bad_nulls:
+        with pytest.raises(
+            (ValidationError, ClaimTypeInputValidationError), match="cannot be null"
+        ):
+            ClaimTypeInputRecord.model_validate(raw)
+
+
+def test_edit_to_captured_rejects_inherited_self_rules_and_accepts_contracts() -> None:
+    """Switching evidence_requirement to 'captured' refuses inherited self/own-words rules."""
+    # Predecessor 1: default self ClaimType (inherits rule_id="self").
+    self_prior = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": "waiver.status",
+                "cardinality": "one",
+                "value": "enum[active, revoked]",
+            }
+        ),
+        tree={},
+    )
+    self_tree = {claim_type_path(self_prior.predicate): render_claim_type(self_prior)}
+
+    # Editing to captured without naming contracts / evidence_admission_policy refuses!
+    with pytest.raises(ClaimTypeEvidenceRulesRequired, match="self/own-words"):
+        lower_claim_type_input(
+            ClaimTypeInputRecord.model_validate(
+                {"predicate": self_prior.predicate, "evidence_requirement": "captured"}
+            ),
+            tree=self_tree,
+        )
+
+    # Same refusal via SDK ClaimPolicy.
+    class WaiverBadCaptured(Subject):
+        kind: ClassVar[str] = "waiver"
+        status: Annotated[
+            WaiverStatus | None,
+            Field(policy=ClaimPolicy(evidence_requirement="captured")),
+        ] = None
+
+    with pytest.raises(ClaimTypeEvidenceRulesRequired, match="self/own-words"):
+        subject_schema_inputs(
+            [WaiverBadCaptured],
+            existing_kinds={"waiver": True},
+            existing_claim_types={self_prior.predicate: self_prior},
+        )
+
+    # Predecessor 2: self ClaimType that also holds a shaped contract ("self" + "evidence").
+    mixed_prior = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": "waiver.status",
+                "cardinality": "one",
+                "value": "enum[active, revoked]",
+                "evidence_requirement": "self",
+                "evidence": ["waiver.ticket"],
+            }
+        ),
+        tree={},
+    )
+    mixed_tree = {claim_type_path(mixed_prior.predicate): render_claim_type(mixed_prior)}
+    with pytest.raises(ClaimTypeEvidenceRulesRequired, match="self/own-words"):
+        lower_claim_type_input(
+            ClaimTypeInputRecord.model_validate(
+                {"predicate": mixed_prior.predicate, "evidence_requirement": "captured"}
+            ),
+            tree=mixed_tree,
+        )
+
+    # Predecessor 3: none ClaimType with required_basis_kinds=["origin_only"] + custom rule.
+    origin_prior = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": "waiver.status",
+                "cardinality": "one",
+                "value": "enum[active, revoked]",
+                "evidence_requirement": "none",
+                "evidence_admission_policy": {
+                    "rules": [
+                        {
+                            "rule_id": "ticket",
+                            "claim_roles": ["normative"],
+                            "capture_contracts": ["waiver.ticket"],
+                            "admission": "direct",
+                            "subject_binding": "exact_claim_subject",
+                        }
+                    ]
+                },
+                "resolution_policy": {"required_basis_kinds": ["origin_only"]},
+            }
+        ),
+        tree={},
+    )
+    origin_tree = {claim_type_path(origin_prior.predicate): render_claim_type(origin_prior)}
+    with pytest.raises(ClaimTypeEvidenceRulesRequired, match="origin_only"):
+        lower_claim_type_input(
+            ClaimTypeInputRecord.model_validate(
+                {"predicate": origin_prior.predicate, "evidence_requirement": "captured"}
+            ),
+            tree=origin_tree,
+        )
+
+    # Supplying contracts= replaces the self rule cleanly and succeeds.
+    class WaiverGoodCaptured(Subject):
+        kind: ClassVar[str] = "waiver"
+        status: Annotated[
+            WaiverStatus | None,
+            Field(
+                policy=ClaimPolicy(
+                    evidence_requirement="captured",
+                    contracts=("waiver.ticket",),
+                    evidence_stale_after="P7D",
+                )
+            ),
+        ] = None
+
+    ok_members = subject_schema_inputs(
+        [WaiverGoodCaptured],
+        existing_kinds={"waiver": True},
+        existing_claim_types={self_prior.predicate: self_prior},
+    )
+    assert len(ok_members) == 1 and isinstance(ok_members[0], ClaimTypeSuccessionInput)
+    ok_ct = ok_members[0].successor
+    assert ok_ct.evidence_requirement == "captured"
+    assert [r.rule_id for r in ok_ct.evidence_admission_policy.rules] == ["evidence"]
+
+    # Editing an ALREADY-captured ClaimType (no self rule) preserves its evidence policy cleanly.
+    ok_tree = {claim_type_path(ok_ct.predicate): render_claim_type(ok_ct)}
+    sibling_edit = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": ok_ct.predicate,
+                "evidence_requirement": "captured",
+                "resolution_policy": {"conflict_result": "refuse"},
+            }
+        ),
+        tree=ok_tree,
+    )
+    assert sibling_edit.evidence_admission_policy == ok_ct.evidence_admission_policy
+    assert sibling_edit.resolution_policy.conflict_result == "refuse"
+
+
+def test_new_claim_type_partial_nested_policy_applies_canonical_defaults() -> None:
+    """Partial resolution_policy / precedence / admission_policy on new ClaimTypes fill defaults."""
+
+    class Waiver(Subject):
+        status: Annotated[
+            WaiverStatus | None,
+            Field(
+                policy=ClaimPolicy(
+                    evidence_requirement="captured",
+                    contracts=("waiver.ticket",),
+                    evidence_stale_after=timedelta(days=7),
+                    unsure_hold_for=Duration.hours(count=6),
+                    conflict_result="refuse",
+                    precedence=ClaimPrecedence(revisable_by_procedures=("derivation",)),
+                    freeze_requirements=(_FREEZE,),
+                )
+            ),
+        ] = None
+
+    members = subject_schema_inputs([Waiver])
+    by_pred = {
+        m.claim_type.predicate: m.claim_type for m in members if isinstance(m, ClaimTypeInput)
+    }
+    ct = by_pred["waiver.status"]
+    assert ct.evidence_requirement == "captured"
+    assert ct.evidence_freshness is not None
+    assert ct.evidence_freshness.stale_after.microseconds == 7 * 86_400_000_000
+    assert ct.unsure_hold_for is not None
+    assert ct.unsure_hold_for.microseconds == 6 * 3_600_000_000
+    assert ct.resolution_policy.conflict_result == "refuse"
+    assert ct.resolution_policy.eligible_verdicts == ("supported",)
+    assert ct.resolution_policy.require_current is True
+    assert ct.resolution_policy.selector == "only_contender"
+    assert ct.precedence.roles == ("normative", "observation", "derivation")
+    assert ct.precedence.revisable_by_procedures == ("derivation",)
+    assert ct.admission_policy.corroboration_requirements == ()
+    assert ct.admission_policy.freeze_requirements == (_FREEZE,)
+
+
+def test_field_policy_overlap_and_merge_behavior() -> None:
+    with pytest.raises(SchemaDefinitionError, match="cannot specify both role="):
+        Field(role="normative", policy=ClaimPolicy(default_role="observation"))
+    with pytest.raises(SchemaDefinitionError, match="cannot specify both evidence="):
+        Field(evidence="self", policy=ClaimPolicy(evidence_requirement="captured"))
+    with pytest.raises(SchemaDefinitionError, match="cannot combine evidence_stale_after"):
+        ClaimPolicy(evidence_stale_after="P7D", evidence_freshness={"stale_after": "P1D"})
+    with pytest.raises(SchemaDefinitionError, match="cannot specify both conflict_result"):
+        ClaimPolicy(conflict_result="refuse", resolution_policy={"conflict_result": "unresolved"})
+
+    # Merging Annotated Field(policy=...) + default Field(policy=...) combines nested policies.
+    class Merged(Subject):
+        status: Annotated[
+            WaiverStatus | None,
+            Field(policy=ClaimPolicy(conflict_result="refuse", evidence_stale_after="P7D")),
+        ] = Field(policy=ClaimPolicy(evidence_stale_after="P1D", require_current=False))
+
+    members = subject_schema_inputs([Merged])
+    ct = next(
+        m.claim_type
+        for m in members
+        if isinstance(m, ClaimTypeInput) and m.claim_type.predicate == "merged.status"
+    )
+    assert ct.resolution_policy.conflict_result == "refuse"
+    assert ct.resolution_policy.require_current is False
+    assert ct.evidence_freshness is not None
+    assert ct.evidence_freshness.stale_after.microseconds == 86_400_000_000
+
+
+def test_field_on_builtin_id_raises_schema_definition_error() -> None:
+    """Gen-566 polish: declaring Field(...) on built-in `id` refuses loudly."""
+    with pytest.raises(SchemaDefinitionError, match=r"built-in 'id'"):
+
+        class BadAnnotatedId(Subject):
+            id: Annotated[str, Field(key=True)]
+            name: str
+
+    with pytest.raises(SchemaDefinitionError, match=r"built-in 'id'"):
+
+        class BadDefaultFieldId(Subject):
+            id: str = Field(max_len=32)
+            name: str
+
+    with pytest.raises(SchemaDefinitionError, match=r"built-in 'id'"):
+
+        class BadPolicyId(Subject):
+            id: Annotated[str, Field(policy=ClaimPolicy(conflict_result="refuse"))] = ""
+            name: str
+
+    IdAlias = Annotated[str, Field(min_len=3)]
+
+    class BadAliasedId(Subject):
+        id: IdAlias
+        name: str
+
+    with pytest.raises(SchemaDefinitionError, match=r"built-in 'id'"):
+        BadAliasedId.subject_fields(localns={"IdAlias": IdAlias})
+
+    # Plain `id: str = ""` (no Field constraints) remains permitted.
+    class PlainId(Subject):
+        id: str = ""
+        name: str
+
+    assert "name" in PlainId.subject_fields()
+    assert "id" not in PlainId.subject_fields()
+
+
+def test_slim_stub_omits_default_kind_round_trips_claim_policy_and_writes_companion(
+    tmp_path: Path,
+) -> None:
+    """Gen-566 polish: slim kind, ClaimPolicy round-trip, and --out companion schema_types.py."""
+
+    class Maintainer(Subject):
+        handle: Annotated[str, Field(key=True)]
+
+    class ReleaseDecision(Subject):
+        status: Annotated[Literal["ship", "block_release"] | None, Field(role="normative")] = None
+
+    class DottedWaiver(Subject):
+        kind: ClassVar[str] = "sec.waiver"
+        status: Annotated[
+            WaiverStatus | None,
+            Field(
+                policy=ClaimPolicy(
+                    evidence_requirement="captured",
+                    contracts=("waiver.ticket",),
+                    evidence_stale_after="P7D",
+                    unsure_hold_for="PT12H",
+                    conflict_result="refuse",
+                    eligible_verdicts=("supported", "uncovered"),
+                    require_current=False,
+                    precedence={"revisable_by_procedures": ("derivation",)},
+                    freeze_requirements=(_FREEZE,),
+                    attestation_consequence_policy=_CONSEQUENCE_POLICY,
+                )
+            ),
+        ] = None
+        reviewers: list[Ref[Maintainer]] = []
+
+    members = subject_schema_inputs([Maintainer, ReleaseDecision, DottedWaiver])
+    sks = [
+        OrientSubjectKind(kind=m.name, rule="minted" if m.minted else "keys", keys=m.keys)
+        for m in members
+        if m.kind == "subject_kind"
+    ]
+    cts = {m.claim_type.predicate: m.claim_type for m in members if isinstance(m, ClaimTypeInput)}
+
+    rendered = render_schema_stub(
+        [ct.model_dump(mode="json") for ct in cts.values()],
+        subject_kinds=sks,
+    )
+    assert rendered.types_text is not None
+
+    # Default snake_case kinds omit redundant `kind: ClassVar[str]`.
+    assert 'kind: ClassVar[str] = "maintainer"' not in rendered
+    assert 'kind: ClassVar[str] = "release_decision"' not in rendered
+    # Dotted non-default kind retains explicit `kind: ClassVar[str]`.
+    assert 'kind: ClassVar[str] = "sec.waiver"' in rendered
+    # ClaimPolicy is imported and emitted with human ISO duration.
+    assert "ClaimPolicy" in rendered
+    assert 'evidence_stale_after="P7D"' in rendered
+    assert 'conflict_result="refuse"' in rendered
+
+    # write_schema_stub_to writes both schema.py and companion schema_types.py.
+    out_file = tmp_path / "exported" / "schema.py"
+    written_schema, written_types = write_schema_stub_to(out_file, rendered)
+    assert written_schema == out_file
+    assert written_types == tmp_path / "exported" / "schema_types.py"
+    assert written_schema.read_text(encoding="utf-8") == str(rendered)
+    assert written_types.read_text(encoding="utf-8") == rendered.types_text
+
+    # Re-importing the generated stub and re-applying produces ZERO diffs.
+    ns: dict[str, object] = {}
+    exec(compile(rendered, str(out_file), "exec"), ns)
+    stub_models = [ns["Maintainer"], ns["ReleaseDecision"], ns["Waiver"]]
+    assert all(isinstance(m, type) and issubclass(m, Subject) for m in stub_models)
+    reapplied = subject_schema_inputs(
+        stub_models,  # type: ignore[arg-type]
+        existing_kinds={sk.kind: sk for sk in sks},
+        existing_claim_types=cts,
+    )
+    assert reapplied == []
+
+
+def test_cli_world_stub_out_writes_companion_schema_types(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`cruxible stub --out <path>` writes companion `schema_types.py` alongside `<path>`."""
+    from cruxible_core.cli.commands import playbill as playbill_commands
+    from cruxible_core.cli.main import cli
+
+    ct = _rich_predecessor()
+    stub = render_schema_stub(
+        [ct.model_dump(mode="json")],
+        subject_kinds=[OrientSubjectKind(kind="waiver", rule="keys", keys=("waiver.id",))],
+    )
+    assert stub.types_text is not None
+
+    monkeypatch.setattr(playbill_commands, "_server_call", lambda _fn, **_kw: stub)
+    out_path = tmp_path / "out_dir" / "schema.py"
+    result = CliRunner().invoke(cli, ["stub", "--out", str(out_path)])
+    assert result.exit_code == 0, result.output
+    assert out_path.is_file()
+    companion = out_path.parent / "schema_types.py"
+    assert companion.is_file()
+    assert out_path.read_text(encoding="utf-8") == str(stub)
+    assert companion.read_text(encoding="utf-8") == stub.types_text
+    assert "schema_types.py" in result.output
+
+
+def test_historical_4_role_precedence_edit_preserves_roles_when_patching_revisable() -> None:
+    """Editing revisable_by_procedures on a historical 4-role ClaimType keeps historical roles."""
+    from tests.support.claim_types import claim_type as build_claim_type
+
+    historical = build_claim_type(
+        predicate="legacy.item.status",
+        allowed_subject_kinds=["legacy.item"],
+        permitted_roles=["derivation", "normative", "observation"],
+        precedence=ClaimPrecedence(
+            roles=("normative", "environment_binding", "observation", "derivation"),
+            revisable_by_procedures=("environment_binding", "observation", "derivation"),
+        ),
+    )
+    tree = {claim_type_path(historical.predicate): render_claim_type(historical)}
+
+    edited = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": historical.predicate,
+                "precedence": {"revisable_by_procedures": ["derivation"]},
+            }
+        ),
+        tree=tree,
+    )
+    assert edited.precedence.roles == (
+        "normative",
+        "environment_binding",
+        "observation",
+        "derivation",
+    )
+    assert edited.precedence.revisable_by_procedures == ("derivation",)

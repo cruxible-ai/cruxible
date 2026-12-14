@@ -19,6 +19,8 @@ if TYPE_CHECKING:
     from cruxible_client import advanced, contracts, errors
     from cruxible_client.authoring.cite import CitationSpec, cite
     from cruxible_client.authoring.schema import (
+        CLEAR,
+        ClaimPolicy,
         ContendedClaimError,
         Field,
         Ref,
@@ -34,7 +36,9 @@ if TYPE_CHECKING:
     from cruxible_client.transport.http import CruxibleClient
 
 _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
+    "CLEAR": ("cruxible_client.authoring.schema", "CLEAR"),
     "CitationSpec": ("cruxible_client.authoring.cite", "CitationSpec"),
+    "ClaimPolicy": ("cruxible_client.authoring.schema", "ClaimPolicy"),
     "ContendedClaimError": ("cruxible_client.authoring.schema", "ContendedClaimError"),
     "Cruxible": ("cruxible_client.authoring.sdk", "Cruxible"),
     "CruxibleClient": ("cruxible_client.transport.http", "CruxibleClient"),
@@ -56,7 +60,9 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
 _SUBMODULES = frozenset({"advanced", "contracts", "errors"})
 
 __all__ = [
+    "CLEAR",
     "CitationSpec",
+    "ClaimPolicy",
     "ContendedClaimError",
     "Cruxible",
     "CruxibleClient",
