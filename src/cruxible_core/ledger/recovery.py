@@ -49,7 +49,6 @@ from cruxible_core.compiler.upgrades import compiler_after_record
 from cruxible_core.derived.derived_state import row_values
 from cruxible_core.indexes.mvcc import remove_legacy_v1_pieces
 from cruxible_core.indexes.projection import (
-    PROJECTION_STORAGE_SCHEMA_VERSION,
     AcceptedCoordinate,
     AcceptedProjectionCoordinate,
     AssemblerResult,
@@ -60,6 +59,7 @@ from cruxible_core.indexes.projection import (
 from cruxible_core.indexes.serving import (
     SERVING_MANIFEST_FILE,
     bind_current_projection,
+    is_obsolete_serving_manifest,
     load_serving_manifest,
     publish_serving_manifest,
     remove_exact_projection_build,
@@ -951,35 +951,6 @@ def _clean_torn_projection_files(publication_directory: Path) -> None:
         remove_legacy_v1_pieces(publication_directory)
 
 
-def _is_obsolete_serving_manifest(
-    serving_path: Path,
-    *,
-    instance_id: str,
-) -> bool:
-    """True when ``serving_path`` is a pre-upgrade serving pointer to replace."""
-    if serving_path.is_symlink() or not serving_path.is_file():
-        return False
-    try:
-        raw = json.loads(serving_path.read_bytes())
-    except (OSError, ValueError):
-        return False
-    if not isinstance(raw, dict):
-        return False
-    tag = raw.get("tag")
-    if tag == "playbill-serving-manifest-v1":
-        return True
-    if tag == "playbill-serving-manifest-v2":
-        version = raw.get("storage_schema_version")
-        return (
-            raw.get("instance_id") == instance_id
-            and raw.get("schema_version") == 1
-            and isinstance(version, int)
-            and not isinstance(version, bool)
-            and 1 <= version < PROJECTION_STORAGE_SCHEMA_VERSION
-        )
-    return False
-
-
 def _repair_serving(
     publication_directory: Path,
     *,
@@ -987,16 +958,24 @@ def _repair_serving(
     projection: AssemblerResult,
 ) -> None:
     serving_path = publication_directory / SERVING_MANIFEST_FILE
+    if serving_path.is_symlink():
+        raise ProjectionIntegrityError("canonical serving manifest is malformed")
     if serving_path.exists():
         try:
             serving = load_serving_manifest(publication_directory)
         except ProjectionIntegrityError:
-            if not _is_obsolete_serving_manifest(
-                serving_path,
+            if not is_obsolete_serving_manifest(
+                publication_directory,
                 instance_id=coordinate.instance_id,
+                git_object_format=coordinate.git_object_format,
             ):
                 raise
         else:
+            if (
+                serving.instance_id != coordinate.instance_id
+                or serving.git_object_format != coordinate.git_object_format
+            ):
+                raise ProjectionIntegrityError("serving manifest differs from accepted coordinate")
             # A storage-schema or logical-digest rebuild can publish a different
             # manifest for the same accepted coordinate, even under the same name.
             # Only a pointer to exactly this verified manifest is kept; any other

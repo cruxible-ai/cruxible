@@ -63,7 +63,7 @@ from cruxible_core.proposals.proposals import (
 )
 from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.storage.cas import dry_run_bodies
-from cruxible_core.storage.preview_fence import is_previewing, previewing
+from cruxible_core.storage.preview_fence import PreviewWriteRefused, is_previewing, previewing
 
 
 class ChangeMode:
@@ -239,11 +239,24 @@ def preview_guards(active: bool) -> Iterator[None]:
     """
 
     with ExitStack() as stack:
-        if active and not is_previewing():
+        entered = active and not is_previewing()
+        if entered:
             stack.enter_context(dry_run_bodies())
             stack.enter_context(detached_history_reads())
             stack.enter_context(previewing())
-        yield
+        try:
+            yield
+        except PreviewWriteRefused as exc:
+            if entered and exc.door == "MVCC reader pin":
+                raise ChangeRefusedError(
+                    "cruxible.preview.recovery_pending",
+                    f"previewing requires a missing derived reader pin ({exc.door}), "
+                    "which a preview may not write; run an ordinary read (`cruxible orient`) "
+                    "to establish it, then preview again",
+                    operation="cruxible.orient",
+                    repair=RepairOperation(operation="cruxible.orient", arguments={}),
+                ) from exc
+            raise
 
 
 def previews(dry_run: bool | None, kind: ChangeKind) -> bool:

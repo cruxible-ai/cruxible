@@ -7,6 +7,17 @@ that lands it; entries move under a version heading when the release is
 tagged. Work items for these changes live on the active release line in
 the project's own state instance.
 
+### Fixed
+
+- **Self-healing derived-cache upgrades across `PROJECTION_STORAGE_SCHEMA_VERSION` bumps:**
+  startup recovery (`_repair_serving`) now recognizes canonical prior-release
+  `ServingManifestV2` (and legacy v1) pointers of the same instance as obsolete
+  derived caches and republishes `serving.json` automatically without manual
+  `projections/` cleanup, while continuing to fail closed on corrupt,
+  non-canonical, symlinked, foreign-instance, or future-version pointers.
+  `prune_review_projection` and `cached_review_candidates` also skip stale
+  `proposal-review.sqlite3` schemas during startup housekeeping.
+
 ## [0.7.2] - 2026-12-09
 
 ### Added

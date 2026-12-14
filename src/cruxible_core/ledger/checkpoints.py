@@ -122,7 +122,7 @@ from cruxible_core.proposals.settlement import (
     parse_change_set_record,
     semantic_root_for_record,
 )
-from cruxible_core.storage.preview_fence import refuse_write_while_previewing
+from cruxible_core.storage.preview_fence import is_previewing, refuse_write_while_previewing
 
 CHECKPOINT_DIRECTORY: Final = "checkpoints"
 CHECKPOINT_FILE: Final = "replay-checkpoint-v3.json"
@@ -493,6 +493,8 @@ def reset_trusted_checkpoints() -> None:
 
 
 def _record_checkpoint_verified(directory: Path, digest: str) -> None:
+    if is_previewing():
+        return
     _trusted_checkpoints(directory)
     with _TRUSTED_CHECKPOINTS_LOCK:
         _TRUSTED_CHECKPOINTS[str(directory)].add(digest)
@@ -578,6 +580,8 @@ def _discard_superseded_checkpoints(directory: Path) -> None:
     into a failure.
     """
 
+    if is_previewing():
+        return
     current = checkpoint_path(directory)
     for name in _SUPERSEDED_CHECKPOINT_FILES:
         path = directory / name
