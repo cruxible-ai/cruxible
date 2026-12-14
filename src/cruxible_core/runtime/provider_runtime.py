@@ -907,6 +907,7 @@ class ProviderRuntimeOperator:
             if selected
             else {}
         )
+        body_store_fn = getattr(instance, "body_store", None)
         invoker = ProviderLocalRuntimeInvoker(
             deployments_by_digest=self.deployments,
             accepted_providers_by_digest=providers,
@@ -914,7 +915,7 @@ class ProviderRuntimeOperator:
             process_leases=self.process_leases,
             driver=self.driver,
             allowed_provider_builds=allowed_builds,
-            bodies=instance.body_store(),
+            bodies=body_store_fn() if callable(body_store_fn) else None,
             state_root=self.state_root,
         )
         return BuiltinDispatchingInvoker(_OperatorBoundProviderRuntimeInvoker(self, invoker))
