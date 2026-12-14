@@ -809,6 +809,8 @@ def _same_typed_value(a: Any, b: Any) -> bool:
         return False
     if isinstance(a, float):
         return struct.pack("!d", a) == struct.pack("!d", b)
+    if isinstance(a, re.Pattern):
+        return bool(a.pattern == b.pattern and a.flags == b.flags)
     if isinstance(a, (list, tuple)):
         return len(a) == len(b) and all(_same_typed_value(x, y) for x, y in zip(a, b, strict=True))
     if isinstance(a, (set, frozenset)):
@@ -820,20 +822,212 @@ def _same_typed_value(a: Any, b: Any) -> bool:
     return bool(a == b)
 
 
-def _eval_static_expr(
+_PURE_BUILTIN_CALLS: dict[str, Callable[..., Any]] = {
+    "abs": abs,
+    "bool": bool,
+    "bytearray": bytearray,
+    "bytes": bytes,
+    "chr": chr,
+    "complex": complex,
+    "dict": dict,
+    "float": float,
+    "frozenset": frozenset,
+    "int": int,
+    "len": len,
+    "list": list,
+    "max": max,
+    "min": min,
+    "ord": ord,
+    "range": range,
+    "round": round,
+    "set": set,
+    "slice": slice,
+    "sorted": sorted,
+    "str": str,
+    "sum": sum,
+    "tuple": tuple,
+}
+
+
+def _eval_pure_expr(
     node: ast.AST,
-    literal_assigns: Mapping[str, tuple[bool, Any]],
+    static_assigns: Mapping[str, tuple[bool, Any]],
 ) -> tuple[bool, Any]:
-    """Evaluate a literal or top-level literal-constant expression without executing code."""
+    """Evaluate a literal or pure static constant expression without executing module code."""
     try:
         return True, ast.literal_eval(node)
     except Exception:
         pass
     if isinstance(node, ast.Name):
-        known = literal_assigns.get(node.id)
+        known = static_assigns.get(node.id)
         if known is not None and known[0]:
             return True, known[1]
+        return False, None
+    if isinstance(node, ast.Tuple):
+        vals = []
+        for elt in node.elts:
+            ok, v = _eval_pure_expr(elt, static_assigns)
+            if not ok:
+                return False, None
+            vals.append(v)
+        return True, tuple(vals)
+    if isinstance(node, ast.List):
+        vals = []
+        for elt in node.elts:
+            ok, v = _eval_pure_expr(elt, static_assigns)
+            if not ok:
+                return False, None
+            vals.append(v)
+        return True, vals
+    if isinstance(node, ast.Set):
+        vals = []
+        for elt in node.elts:
+            ok, v = _eval_pure_expr(elt, static_assigns)
+            if not ok:
+                return False, None
+            vals.append(v)
+        try:
+            return True, set(vals)
+        except TypeError:
+            return False, None
+    if isinstance(node, ast.Dict):
+        out_dict: dict[Any, Any] = {}
+        for k_node, v_node in zip(node.keys, node.values, strict=True):
+            if k_node is None:
+                ok_v, v_map = _eval_pure_expr(v_node, static_assigns)
+                if not ok_v or not isinstance(v_map, Mapping):
+                    return False, None
+                out_dict.update(v_map)
+            else:
+                ok_k, k_val = _eval_pure_expr(k_node, static_assigns)
+                ok_v, v_val = _eval_pure_expr(v_node, static_assigns)
+                if not ok_k or not ok_v:
+                    return False, None
+                try:
+                    out_dict[k_val] = v_val
+                except TypeError:
+                    return False, None
+        return True, out_dict
+    if isinstance(node, ast.UnaryOp):
+        ok, operand = _eval_pure_expr(node.operand, static_assigns)
+        if not ok:
+            return False, None
+        try:
+            if isinstance(node.op, ast.UAdd):
+                return True, +operand
+            if isinstance(node.op, ast.USub):
+                return True, -operand
+            if isinstance(node.op, ast.Invert):
+                return True, ~operand
+            if isinstance(node.op, ast.Not):
+                return True, not operand
+        except Exception:
+            return False, None
+    if isinstance(node, ast.BinOp):
+        ok_l, left = _eval_pure_expr(node.left, static_assigns)
+        ok_r, right = _eval_pure_expr(node.right, static_assigns)
+        if not ok_l or not ok_r:
+            return False, None
+        try:
+            if isinstance(node.op, ast.Add):
+                return True, left + right
+            if isinstance(node.op, ast.Sub):
+                return True, left - right
+            if isinstance(node.op, ast.Mult):
+                return True, left * right
+            if isinstance(node.op, ast.Div):
+                return True, left / right
+            if isinstance(node.op, ast.FloorDiv):
+                return True, left // right
+            if isinstance(node.op, ast.Mod):
+                return True, left % right
+            if isinstance(node.op, ast.Pow):
+                if isinstance(right, (int, float)) and abs(right) > 100:
+                    return False, None
+                return True, left**right
+            if isinstance(node.op, ast.BitOr):
+                return True, left | right
+            if isinstance(node.op, ast.BitAnd):
+                return True, left & right
+            if isinstance(node.op, ast.BitXor):
+                return True, left ^ right
+            if isinstance(node.op, ast.LShift):
+                return True, left << right
+            if isinstance(node.op, ast.RShift):
+                return True, left >> right
+        except Exception:
+            return False, None
+    if isinstance(node, ast.IfExp):
+        ok_t, test_val = _eval_pure_expr(node.test, static_assigns)
+        if not ok_t:
+            return False, None
+        return _eval_pure_expr(node.body if test_val else node.orelse, static_assigns)
+    if isinstance(node, ast.Call):
+        if any(isinstance(a, ast.Starred) for a in node.args) or any(
+            kw.arg is None for kw in node.keywords
+        ):
+            return False, None
+        eval_args: list[Any] = []
+        for arg in node.args:
+            ok_a, val_a = _eval_pure_expr(arg, static_assigns)
+            if not ok_a:
+                return False, None
+            eval_args.append(val_a)
+        eval_kwargs: dict[str, Any] = {}
+        for kw in node.keywords:
+            assert kw.arg is not None
+            ok_kw, val_kw = _eval_pure_expr(kw.value, static_assigns)
+            if not ok_kw:
+                return False, None
+            eval_kwargs[kw.arg] = val_kw
+        if isinstance(node.func, ast.Name) and node.func.id in _PURE_BUILTIN_CALLS:
+            try:
+                return True, _PURE_BUILTIN_CALLS[node.func.id](*eval_args, **eval_kwargs)
+            except Exception:
+                return False, None
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "re"
+            and node.func.attr == "compile"
+        ):
+            try:
+                return True, re.compile(*eval_args, **eval_kwargs)
+            except Exception:
+                return False, None
+        if (isinstance(node.func, ast.Name) and node.func.id == "Decimal") or (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "decimal"
+            and node.func.attr == "Decimal"
+        ):
+            from decimal import Decimal
+
+            try:
+                return True, Decimal(*eval_args, **eval_kwargs)
+            except Exception:
+                return False, None
+        if (isinstance(node.func, ast.Name) and node.func.id == "timedelta") or (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "datetime"
+            and node.func.attr == "timedelta"
+        ):
+            from datetime import timedelta
+
+            try:
+                return True, timedelta(*eval_args, **eval_kwargs)
+            except Exception:
+                return False, None
     return False, None
+
+
+def _eval_static_expr(
+    node: ast.AST,
+    literal_assigns: Mapping[str, tuple[bool, Any]],
+) -> tuple[bool, Any]:
+    """Evaluate a literal or pure static constant expression without executing module code."""
+    return _eval_pure_expr(node, literal_assigns)
 
 
 def _verify_function_defaults_match_ast(
@@ -1025,11 +1219,14 @@ def _verify_callable_matches_disk_bytes(
         return False, f"source file has a syntax error on disk: {exc.msg}"
 
     top_defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    top_classes: dict[str, ast.ClassDef] = {}
     literal_assigns: dict[str, tuple[bool, Any]] = {}
     call_assigns: dict[str, ast.Call] = {}
     for stmt in tree.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             top_defs[stmt.name] = stmt
+        elif isinstance(stmt, ast.ClassDef):
+            top_classes[stmt.name] = stmt
         elif isinstance(stmt, ast.Assign):
             for target in stmt.targets:
                 if isinstance(target, ast.Name):
@@ -1038,20 +1235,16 @@ def _verify_callable_matches_disk_bytes(
                     if target.id in literal_assigns:
                         literal_assigns[target.id] = (False, None)
                     else:
-                        try:
-                            literal_assigns[target.id] = (True, ast.literal_eval(stmt.value))
-                        except Exception:
-                            literal_assigns[target.id] = (False, None)
+                        literal_assigns[target.id] = _eval_pure_expr(stmt.value, literal_assigns)
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             if isinstance(stmt.value, ast.Call):
                 call_assigns[stmt.target.id] = stmt.value
             if stmt.target.id in literal_assigns or stmt.value is None:
                 literal_assigns[stmt.target.id] = (False, None)
             else:
-                try:
-                    literal_assigns[stmt.target.id] = (True, ast.literal_eval(stmt.value))
-                except Exception:
-                    literal_assigns[stmt.target.id] = (False, None)
+                literal_assigns[stmt.target.id] = _eval_pure_expr(stmt.value, literal_assigns)
+        elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+            literal_assigns[stmt.target.id] = (False, None)
 
     fn_node = top_defs.get(fn_code.co_name)
     if fn_node is None:
@@ -1068,40 +1261,88 @@ def _verify_callable_matches_disk_bytes(
         return False, default_reason
 
     fn_globals = fn.__globals__
-    # Collect transitively referenced module names across fn and same-file helpers first
-    # so helper-chain references (fn -> helper_a -> helper_b -> CONST) are all verified.
+    # Collect transitively referenced module names across fn, same-file function helpers,
+    # AND same-file class/staticmethod/classmethod/method helpers.
     same_file_helpers: dict[str, Callable[..., Any]] = {}
-    for helper_name, helper_obj in fn_globals.items():
-        if helper_name == fn_code.co_name or not inspect.isfunction(helper_obj):
+    same_file_classes: dict[str, type[Any]] = {}
+    for sym_name, sym_obj in fn_globals.items():
+        if sym_name == fn_code.co_name:
             continue
-        try:
-            helper_file = inspect.getsourcefile(helper_obj)
-        except (TypeError, OSError):
-            continue
-        if not helper_file:
-            continue
-        try:
-            if Path(helper_file).resolve() != resolved_path:
+        if inspect.isfunction(sym_obj):
+            try:
+                helper_file = inspect.getsourcefile(sym_obj)
+            except (TypeError, OSError):
                 continue
-        except OSError:
-            continue
-        same_file_helpers[helper_name] = helper_obj
+            if not helper_file:
+                continue
+            try:
+                if Path(helper_file).resolve() != resolved_path:
+                    continue
+            except OSError:
+                continue
+            same_file_helpers[sym_name] = sym_obj
+        elif isinstance(sym_obj, type) and getattr(sym_obj, "__module__", None) == fn.__module__:
+            try:
+                cls_file = inspect.getsourcefile(sym_obj)
+            except (TypeError, OSError):
+                continue
+            if not cls_file:
+                continue
+            try:
+                if Path(cls_file).resolve() != resolved_path:
+                    continue
+            except OSError:
+                continue
+            same_file_classes[sym_name] = sym_obj
+
+    def _class_member_functions(cls_obj: type[Any]) -> list[tuple[str, Callable[..., Any], str]]:
+        members: list[tuple[str, Callable[..., Any], str]] = []
+        for attr_name, raw_attr in cls_obj.__dict__.items():
+            if isinstance(raw_attr, staticmethod) and inspect.isfunction(raw_attr.__func__):
+                members.append((attr_name, raw_attr.__func__, "staticmethod"))
+            elif isinstance(raw_attr, classmethod) and inspect.isfunction(raw_attr.__func__):
+                members.append((attr_name, raw_attr.__func__, "classmethod"))
+            elif inspect.isfunction(raw_attr):
+                members.append((attr_name, raw_attr, "method"))
+            elif isinstance(raw_attr, property):
+                for slot_name, slot_fn in (
+                    ("fget", raw_attr.fget),
+                    ("fset", raw_attr.fset),
+                    ("fdel", raw_attr.fdel),
+                ):
+                    if inspect.isfunction(slot_fn):
+                        members.append((f"{attr_name}.{slot_name}", slot_fn, "property"))
+        return members
 
     referenced_names = _collect_all_code_names(fn_code)
     queue = list(referenced_names)
-    visited_helpers: set[str] = set()
+    visited_syms: set[str] = set()
     while queue:
         sym = queue.pop()
-        if sym in visited_helpers:
+        if sym in visited_syms:
             continue
+        visited_syms.add(sym)
         h_obj = same_file_helpers.get(sym)
-        if h_obj is None:
+        if h_obj is not None:
+            for nested_sym in _collect_all_code_names(h_obj.__code__):
+                if nested_sym not in referenced_names:
+                    referenced_names.add(nested_sym)
+                    queue.append(nested_sym)
             continue
-        visited_helpers.add(sym)
-        for nested_sym in _collect_all_code_names(h_obj.__code__):
-            if nested_sym not in referenced_names:
-                referenced_names.add(nested_sym)
-                queue.append(nested_sym)
+        cls_obj = same_file_classes.get(sym)
+        if cls_obj is not None:
+            for base_cls in cls_obj.__mro__:
+                if base_cls is not cls_obj and base_cls.__name__ in same_file_classes:
+                    if base_cls.__name__ not in referenced_names:
+                        referenced_names.add(base_cls.__name__)
+                        queue.append(base_cls.__name__)
+            for _m_name, m_fn, _m_kind in _class_member_functions(cls_obj):
+                for nested_sym in _collect_all_code_names(m_fn.__code__):
+                    if nested_sym not in referenced_names:
+                        referenced_names.add(nested_sym)
+                        queue.append(nested_sym)
+
+    nested_codes = _collect_all_nested_codes(compiled)
 
     # Check every same-file helper function in fn.__globals__ (bytecode, defaults, closures).
     for helper_name, helper_obj in same_file_helpers.items():
@@ -1150,15 +1391,147 @@ def _verify_callable_matches_disk_bytes(
         if not ok_hd:
             return False, hd_reason
 
-    # Check referenced top-level literal constants on non-pytest modules.
-    if "@py_builtins" not in fn_globals:
-        for const_name, (is_lit, disk_lit) in literal_assigns.items():
-            if not is_lit or const_name not in referenced_names or const_name not in fn_globals:
-                continue
-            if not _same_typed_value(fn_globals[const_name], disk_lit):
+    # Check every same-file class helper (methods, @staticmethod, @classmethod, class attrs).
+    for cls_name, cls_obj in same_file_classes.items():
+        cls_node = top_classes.get(cls_name)
+        if cls_node is None:
+            if cls_name in referenced_names:
                 return (
                     False,
-                    f"module constant {const_name!r} in memory differs from current source on disk",
+                    f"referenced helper class {cls_name!r} was removed from disk",
+                )
+            continue
+        disk_methods: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+        cls_assigns: dict[str, tuple[bool, Any]] = {}
+        cls_env = dict(literal_assigns)
+        for c_stmt in cls_node.body:
+            if isinstance(c_stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                disk_methods[c_stmt.name] = c_stmt
+            elif isinstance(c_stmt, ast.Assign):
+                for tgt in c_stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        res = (
+                            (False, None)
+                            if tgt.id in cls_assigns
+                            else _eval_pure_expr(c_stmt.value, cls_env)
+                        )
+                        cls_assigns[tgt.id] = res
+                        cls_env[tgt.id] = res
+            elif isinstance(c_stmt, ast.AnnAssign) and isinstance(c_stmt.target, ast.Name):
+                if c_stmt.value is not None:
+                    res = (
+                        (False, None)
+                        if c_stmt.target.id in cls_assigns
+                        else _eval_pure_expr(c_stmt.value, cls_env)
+                    )
+                    cls_assigns[c_stmt.target.id] = res
+                    cls_env[c_stmt.target.id] = res
+        for m_label, m_fn, m_kind in _class_member_functions(cls_obj):
+            try:
+                m_file = inspect.getsourcefile(m_fn)
+            except (TypeError, OSError):
+                continue
+            if not m_file:
+                continue
+            try:
+                if Path(m_file).resolve() != resolved_path:
+                    continue
+            except OSError:
+                continue
+            m_code = m_fn.__code__
+            m_qname = getattr(m_code, "co_qualname", f"{cls_name}.{m_code.co_name}")
+            candidates = (
+                nested_codes.get(m_qname) or nested_codes.get(f"{cls_name}.{m_code.co_name}") or ()
+            )
+            if not _is_pytest_rewritten(m_code):
+                actual_fp = _code_fingerprint(m_code)
+                if not any(_code_fingerprint(cand) == actual_fp for cand in candidates):
+                    return (
+                        False,
+                        f"class helper {cls_name}.{m_label} in memory differs from source on disk",
+                    )
+            m_node = disk_methods.get(m_code.co_name)
+            if m_node is None:
+                if cls_name in referenced_names:
+                    return (
+                        False,
+                        f"referenced class method {cls_name}.{m_label} was removed from disk",
+                    )
+                continue
+            if m_kind in ("staticmethod", "classmethod"):
+                dec_names = {
+                    (
+                        d.id
+                        if isinstance(d, ast.Name)
+                        else d.attr
+                        if isinstance(d, ast.Attribute)
+                        else ""
+                    )
+                    for d in m_node.decorator_list
+                }
+                if m_kind not in dec_names:
+                    return (
+                        False,
+                        f"decorator @{m_kind} on {cls_name}.{m_label} changed on disk",
+                    )
+            ok_md, md_reason = _verify_function_defaults_match_ast(
+                m_fn,
+                m_node,
+                label=f"class helper {cls_name}.{m_label}",
+                literal_assigns=cls_env,
+            )
+            if not ok_md:
+                return False, md_reason
+
+        if cls_name in referenced_names and "@py_builtins" not in fn_globals:
+            pydantic_fields = getattr(cls_obj, "__pydantic_fields__", None)
+            for attr_name, (is_static, disk_val) in cls_assigns.items():
+                if isinstance(pydantic_fields, Mapping) and attr_name in pydantic_fields:
+                    continue
+                if attr_name not in cls_obj.__dict__:
+                    continue
+                runtime_attr = cls_obj.__dict__[attr_name]
+                if inspect.isfunction(runtime_attr) or isinstance(
+                    runtime_attr, (staticmethod, classmethod, property, type)
+                ):
+                    continue
+                if is_static:
+                    if not _same_typed_value(runtime_attr, disk_val):
+                        return (
+                            False,
+                            f"class attribute {cls_name}.{attr_name} in memory differs from "
+                            "current source on disk",
+                        )
+                else:
+                    return (
+                        False,
+                        f"class attribute {cls_name}.{attr_name} uses a non-static expression "
+                        "that cannot be certified against current source on disk",
+                    )
+
+    # Check referenced top-level assignments (both literal AND non-literal) on non-pytest modules.
+    if "@py_builtins" not in fn_globals:
+        for const_name, (is_static, disk_val) in literal_assigns.items():
+            if const_name not in referenced_names or const_name not in fn_globals:
+                continue
+            if const_name in same_file_helpers or const_name in same_file_classes:
+                continue
+            runtime_val = fn_globals[const_name]
+            if inspect.ismodule(runtime_val) or isinstance(runtime_val, type):
+                continue
+            if is_static:
+                if not _same_typed_value(runtime_val, disk_val):
+                    return (
+                        False,
+                        f"module constant {const_name!r} in memory differs from current source "
+                        "on disk",
+                    )
+            else:
+                return (
+                    False,
+                    f"module binding {const_name!r} uses a non-static expression that cannot "
+                    "be certified against current source on disk; use a static expression, "
+                    "reload the module, or pass code=Path(...) explicitly",
                 )
 
     return True, None

@@ -18,6 +18,7 @@ Covers:
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import json
 import sys
@@ -58,6 +59,10 @@ def _make_sdk(client: TestClient, instance_id: str, workspace: Path) -> Cruxible
 
 
 def _load_fn_from_file(path: Path, fn_name: str, module_name: str) -> Any:
+    pyc = Path(importlib.util.cache_from_source(str(path)))
+    if pyc.is_file():
+        pyc.unlink()
+    importlib.invalidate_caches()
     spec = importlib.util.spec_from_file_location(module_name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -985,4 +990,160 @@ def test_helper_default_and_closure_edits_before_pipeline_construction_refuse_ce
         assert outcome_c.settled is False
         assert rows_c is not None and next(iter(rows_c.values()))[0]["status"] == "closed"
     finally:
+        gen.close()
+
+
+def test_staticmethod_and_non_literal_assign_edits_on_steps_refuse_certification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #5: stale @staticmethod and LIMIT=int('2')->int('3') on steps= refuse."""
+    from cruxible_client import Derive
+
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer_key = next(gen)
+    try:
+        cx = _make_sdk(test_client, instance_id, tmp_path / "ws")
+        with cx.tx(
+            because="Seed schema for staticmethod and non-literal certification checks"
+        ) as s:
+            s.add_definitions(
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="demo.feed",
+                        shape="http_response",
+                        grade="observed",
+                    ),
+                )
+            )
+            s.schema(TicketV2)
+
+        # 1. Pre-construction edited @staticmethod helper on a class referenced by step 2.
+        static_file = tmp_path / "static_helper_steps.py"
+        static_file.write_text(
+            "class Rules:\n"
+            "    @staticmethod\n"
+            "    def status_for(n: int) -> str:\n"
+            "        return 'open' if n < 2 else 'closed'\n\n"
+            "def parse(feed):\n"
+            "    return {'n': int(feed.json()['n'])}\n\n"
+            "def decide(parsed):\n"
+            "    return [{'id': 't1', 'status': Rules.status_for(parsed['n'])}]\n",
+            encoding="utf-8",
+        )
+        stale_parse = _load_fn_from_file(static_file, "parse", "_w3c_static_steps_v1")
+        stale_decide = getattr(sys.modules["_w3c_static_steps_v1"], "decide")
+
+        # Edit @staticmethod BEFORE Pipeline(...) construction (memory 'open', disk 'closed').
+        static_file.write_text(
+            "class Rules:\n"
+            "    @staticmethod\n"
+            "    def status_for(n: int) -> str:\n"
+            "        return 'closed' if n < 2 else 'open'\n\n"
+            "def parse(feed):\n"
+            "    return {'n': int(feed.json()['n'])}\n\n"
+            "def decide(parsed):\n"
+            "    return [{'id': 't1', 'status': Rules.status_for(parsed['n'])}]\n",
+            encoding="utf-8",
+        )
+        pipe_static_stale = Pipeline(
+            "demo.static_steps",
+            inputs={"feed": Read.file("feed.json")},
+            steps={
+                "parsed": Derive(stale_parse, inputs=["feed"]),
+                "decision": Derive(stale_decide, inputs=["parsed"]),
+            },
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+        )
+        with pytest.raises(PipelineError, match="class helper Rules.status_for"):
+            pipe_static_stale.test(feed=b'{"n": 1}')
+        with pytest.raises(PipelineError, match="class helper Rules.status_for|modified on disk"):
+            with cx.tx(because="Must refuse stale staticmethod", dry_run=True) as tx_bad:
+                tx_bad.stage(pipe_static_stale, line_name="demo.static_steps", expires="7d")
+
+        # Reload + rebind + re-test certifies cleanly!
+        fresh_parse = _load_fn_from_file(static_file, "parse", "_w3c_static_steps_v2")
+        fresh_decide = getattr(sys.modules["_w3c_static_steps_v2"], "decide")
+        pipe_static_ok = Pipeline(
+            "demo.static_steps",
+            inputs={"feed": Read.file("feed.json")},
+            steps={
+                "parsed": Derive(fresh_parse, inputs=["feed"]),
+                "decision": Derive(fresh_decide, inputs=["parsed"]),
+            },
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+        )
+        res_ok = pipe_static_ok.test(feed=b'{"n": 1}')
+        assert res_ok.status == "would_write" and res_ok.settled is False
+        assert res_ok.writes["ticket"] == [{"id": "t1", "status": "closed"}]
+        with cx.tx(because="Reloaded staticmethod certifies cleanly", dry_run=True) as tx_ok:
+            tx_ok.stage(pipe_static_ok, line_name="demo.static_steps", expires="7d")
+        assert tx_ok.receipt is not None and tx_ok.receipt.status == "would_accept"
+
+        # 2. Pre-construction edited non-literal LIMIT = int("2") -> int("3") on step 2 of steps=.
+        limit_file = tmp_path / "non_literal_limit_steps.py"
+        limit_file.write_text(
+            'LIMIT = int("2")\n\n'
+            "def parse(feed):\n"
+            "    return {'n': int(feed.json()['n'])}\n\n"
+            "def decide(parsed):\n"
+            "    status = 'open' if parsed['n'] < LIMIT else 'closed'\n"
+            "    return [{'id': 't1', 'status': status}]\n",
+            encoding="utf-8",
+        )
+        stale_l_parse = _load_fn_from_file(limit_file, "parse", "_w3c_limit_steps_v1")
+        stale_l_decide = getattr(sys.modules["_w3c_limit_steps_v1"], "decide")
+
+        # Edit LIMIT = int("2") -> int("3") on disk BEFORE Pipeline(...) construction!
+        limit_file.write_text(
+            'LIMIT = int("3")\n\n'
+            "def parse(feed):\n"
+            "    return {'n': int(feed.json()['n'])}\n\n"
+            "def decide(parsed):\n"
+            "    status = 'open' if parsed['n'] < LIMIT else 'closed'\n"
+            "    return [{'id': 't1', 'status': status}]\n",
+            encoding="utf-8",
+        )
+        pipe_limit_stale = Pipeline(
+            "demo.limit_steps",
+            inputs={"feed": Read.file("feed.json")},
+            steps={
+                "parsed": Derive(stale_l_parse, inputs=["feed"]),
+                "decision": Derive(stale_l_decide, inputs=["parsed"]),
+            },
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+        )
+        with pytest.raises(PipelineError, match="module constant 'LIMIT'"):
+            pipe_limit_stale.test(feed=b'{"n": 2}')
+        with pytest.raises(PipelineError, match="module constant 'LIMIT'|modified on disk"):
+            with cx.tx(because="Must refuse stale LIMIT", dry_run=True) as tx_bad2:
+                tx_bad2.stage(pipe_limit_stale, line_name="demo.limit_steps", expires="7d")
+
+        # Reload + rebind + re-test certifies cleanly (n=2 < 3 -> 'open')!
+        fresh_l_parse = _load_fn_from_file(limit_file, "parse", "_w3c_limit_steps_v2")
+        fresh_l_decide = getattr(sys.modules["_w3c_limit_steps_v2"], "decide")
+        pipe_limit_ok = Pipeline(
+            "demo.limit_steps",
+            inputs={"feed": Read.file("feed.json")},
+            steps={
+                "parsed": Derive(fresh_l_parse, inputs=["feed"]),
+                "decision": Derive(fresh_l_decide, inputs=["parsed"]),
+            },
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+        )
+        res_l_ok = pipe_limit_ok.test(feed=b'{"n": 2}')
+        assert res_l_ok.status == "would_write" and res_l_ok.settled is False
+        assert res_l_ok.writes["ticket"] == [{"id": "t1", "status": "open"}]
+        with cx.tx(because="Reloaded non-literal LIMIT certifies cleanly", dry_run=True) as tx_ok2:
+            tx_ok2.stage(pipe_limit_ok, line_name="demo.limit_steps", expires="7d")
+        assert tx_ok2.receipt is not None and tx_ok2.receipt.status == "would_accept"
+    finally:
+        for m in (
+            "_w3c_static_steps_v1",
+            "_w3c_static_steps_v2",
+            "_w3c_limit_steps_v1",
+            "_w3c_limit_steps_v2",
+        ):
+            sys.modules.pop(m, None)
         gen.close()
