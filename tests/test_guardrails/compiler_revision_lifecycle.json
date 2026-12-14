@@ -41,6 +41,13 @@
       "digest": "sha256:9bcb37e65741310af018466b79072b69d98279e73daa0d6cef62e8bfdbec0af3",
       "introduced_in": "0.8.0",
       "status": "active"
+    },
+    {
+      "revision": 79,
+      "name": "pipeline-code-staging",
+      "digest": "sha256:e7955078fd63b90738733fbf78795fb08c74ba0ce15187c87c5b5477733eb1c5",
+      "introduced_in": "0.8.0",
+      "status": "active"
     }
   ]
 }

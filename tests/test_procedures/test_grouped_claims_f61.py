@@ -662,7 +662,7 @@ def test_rev_76_refuses_format_9_and_governed_upgrade_to_77_admits_it(
     )
     assert inspection.compiler_upgrade is not None
     assert inspection.compiler_upgrade.source_revision == "source-registry"
-    assert inspection.compiler_upgrade.target_revision == "merkle-node-v2"
+    assert inspection.compiler_upgrade.target_revision == "pipeline-code-staging"
     cand = inspection.proposal.candidate
     assert cand is not None
     sig = _sign(reviewer, cand.candidate_digest, cand.candidate.parent_semantic_root)

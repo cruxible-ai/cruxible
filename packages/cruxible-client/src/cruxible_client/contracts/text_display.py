@@ -914,6 +914,8 @@ def review_definition_lines(
             rows.append(("package", f"{detail.package} {detail.version}{source}"))
         if detail.build is not None:
             rows.append(("build", detail.build))
+        if detail.source_digest is not None:
+            rows.append(("source_digest", detail.source_digest))
         rows.append(("control", detail.control_domain))
         if detail.capture_contracts:
             rows.append(("captures", ", ".join(detail.capture_contracts)))
@@ -1028,7 +1030,15 @@ def render_review_summary(
         )
     if review.rationale is not None:
         lines.extend(_why_lines(review.rationale))
-    lines.append(f"Required tier: {review.required_tier}; activation: {review.activation_policy}")
+    tier_badge = " [ADMIN REQUIRED]" if review.requires_admin else ""
+    lines.append(
+        f"Required tier: {review.required_tier}{tier_badge}; activation: {review.activation_policy}"
+    )
+    if review.requires_admin:
+        lines.append(
+            "Admin gate: executable Provider code changes require ADMIN activation "
+            "(requires_admin=True)"
+        )
     for requirement in review.approval_requirements:
         lines.append(
             f"Approval: {requirement.role}, "
@@ -1144,6 +1154,20 @@ def render_review_summary(
                 lines.extend(review_definition_lines(definition, file_paths=file_paths))
         if review.definitions_next is not None:
             lines.append(f"More definitions: {run}--definitions-from {review.definitions_next}")
+    if review.code_diffs:
+        lines.append(f"Provider code changes ({len(review.code_diffs)}):")
+        for code_item in review.code_diffs:
+            header = f"  {code_item.provider} ({code_item.artifact_kind}, {code_item.action})"
+            if code_item.source_digest is not None:
+                header += f"  source_digest={code_item.source_digest}"
+            if code_item.predecessor_source_digest is not None:
+                header += f"  predecessor={code_item.predecessor_source_digest}"
+            lines.append(header)
+            if code_item.diff:
+                for diff_line in code_item.diff.splitlines():
+                    lines.append(f"    | {printable(diff_line)}")
+                if code_item.diff_truncated:
+                    lines.append("    | ... (truncated)")
     if review.item_reason_count:
         lines.append(f"Item reasons: {review.item_reason_count} (--detail to page them)")
     for group in review.groups:

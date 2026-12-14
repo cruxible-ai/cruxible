@@ -30,7 +30,13 @@ from cruxible_client.contracts._legacy.providers import (
 from cruxible_client.contracts._provider_shared import (
     _BUILD_KEY_RE,
     _PROVIDER_NAME_RE,
+    CAS_PYTHON_ENVIRONMENT_PIN_KEY,
+    CAS_WHEEL_ENVIRONMENT_PIN_KEY,
     PROVIDER_IMPLEMENTATION_DOMAIN,
+    PipelineCasBindingMeta,
+    ProviderCasSourcePin,
+    ProviderCasWheelDependencyPin,
+    ProviderCasWheelPin,
     ProviderContainerBackendPin,
     ProviderContainerMaterializationReference,
     ProviderDistributionPin,
@@ -48,8 +54,11 @@ from cruxible_client.contracts._provider_shared import (
     ProviderSigningKey,
     _ProviderBase,
     _RuntimeProviderBase,
+    _sha256,
     _StrictProviderModel,
     _validate_provider_identity,
+    cas_wheel_environment_pin_key,
+    cas_wheel_materialization_pin_digest,
     normalized_distribution_name,
     provider_build_key,
     provider_build_key_of,
@@ -82,18 +91,38 @@ from cruxible_client.contracts.semantic import SemanticAddress
 class NamedProviderBuild(_RuntimeProviderBase):
     """A provider build as this release accepts it: named references and typed operations."""
 
-    artifact_format: Literal["cruxible-provider-v6", "cruxible-provider-v7"] = (
-        "cruxible-provider-v6"
-    )
+    artifact_format: Literal[
+        "cruxible-provider-v6", "cruxible-provider-v7", "cruxible-provider-v8"
+    ] = "cruxible-provider-v6"
     runtime_artifact: ProviderRuntimeArtifactPayload
+    #: CAS SHA-256 digest of the authored source (or staged wheel) pinned by a v8 build.
+    source_digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
     capture_contracts: tuple[ArtifactNameRef, ...] = ()
     capture_contract_digests: ClassVar[tuple[str, ...]] = ()
     pins: ClassVar[tuple[ArtifactPin, ...]] = ()
+
+    @field_validator("source_digest")
+    @classmethod
+    def _validate_source_digest(cls, value: str | None) -> str | None:
+        return None if value is None else _sha256(value, label="source_digest")
 
     @model_validator(mode="before")
     @classmethod
     def _default_secret_format(cls, data: object) -> object:
         if isinstance(data, Mapping) and "artifact_format" not in data:
+            runtime = data.get("runtime_artifact")
+            dist = (
+                runtime.get("distribution")
+                if isinstance(runtime, Mapping)
+                else getattr(runtime, "distribution", None)
+            )
+            mat_src = (
+                dist.get("materialization_source")
+                if isinstance(dist, Mapping)
+                else getattr(dist, "materialization_source", None)
+            )
+            if data.get("source_digest") is not None or mat_src in ("cas_python", "cas_wheel"):
+                return {**data, "artifact_format": "cruxible-provider-v8"}
             ops = data.get("operations")
             if isinstance(ops, (list, tuple)) and any(
                 (isinstance(op, Mapping) and bool(op.get("secrets")))
@@ -121,6 +150,33 @@ class NamedProviderBuild(_RuntimeProviderBase):
             raise ValueError(
                 "build_key_mismatch: the identity's build key is not the key of the "
                 "runtime artifact it carries"
+            )
+        dist = self.runtime_artifact.distribution
+        is_cas = isinstance(dist, ProviderCasSourcePin | ProviderCasWheelPin)
+        if is_cas or self.source_digest is not None:
+            if self.artifact_format != "cruxible-provider-v8":
+                raise ValueError(
+                    "a Provider build pinning CAS code or source_digest must use "
+                    "cruxible-provider-v8"
+                )
+            if isinstance(dist, ProviderCasSourcePin):
+                if self.source_digest != dist.sha256:
+                    raise ValueError(
+                        "source_digest_mismatch: cas_python Provider source_digest must equal "
+                        "distribution.sha256"
+                    )
+            elif isinstance(dist, ProviderCasWheelPin):
+                expected_src = dist.source_sha256 or dist.sha256
+                if self.source_digest != expected_src:
+                    raise ValueError(
+                        "source_digest_mismatch: cas_wheel Provider source_digest must equal "
+                        "distribution.source_sha256 or distribution.sha256"
+                    )
+            return self
+        if self.artifact_format == "cruxible-provider-v8":
+            raise ValueError(
+                "cruxible-provider-v8 is reserved for CAS-staged Providers or builds pinning "
+                "source_digest; ordinary builds stay cruxible-provider-v6 or cruxible-provider-v7"
             )
         has_secrets = any(op.secrets for op in self.operations)
         if (self.artifact_format == "cruxible-provider-v7") != has_secrets:
@@ -464,10 +520,16 @@ def evaluate_provider_law(
         )
         if problem is not None:
             return _law_refusal(problem[0], problem[1], path=path)
+    required_tier: PermissionTier = (
+        "admin"
+        if isinstance(provider, NamedProviderBuild)
+        and provider.artifact_format == "cruxible-provider-v8"
+        else "governed_write"
+    )
     return ProviderLawResult(
         verdict="accepted",
         artifact_digest=provider_digest(provider).tagged,
-        required_tier="governed_write",
+        required_tier=required_tier,
         approval_scope=(),
     )
 
@@ -528,12 +590,20 @@ def operation_law_problem(
 __all__ = [
     "AcceptedProvider",
     "BuiltProvider",
+    "CAS_PYTHON_ENVIRONMENT_PIN_KEY",
+    "CAS_WHEEL_ENVIRONMENT_PIN_KEY",
     "NamedProviderBuild",
     "NamedProviderIdentity",
     "PROVIDER_IMPLEMENTATION_DOMAIN",
     "PackageRuntimeProvider",
+    "PipelineCasBindingMeta",
     "ProviderAny",
     "ProviderBuildName",
+    "ProviderCasSourcePin",
+    "ProviderCasWheelDependencyPin",
+    "ProviderCasWheelPin",
+    "cas_wheel_environment_pin_key",
+    "cas_wheel_materialization_pin_digest",
     "ProviderContainerBackendPin",
     "ProviderContainerMaterializationReference",
     "ProviderDistributionPin",

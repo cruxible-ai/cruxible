@@ -207,10 +207,15 @@ accepted history.
 
 ## Compilers in 0.8.0
 
-The 0.8.x line writes compiler revision 78 (`merkle-node-v2`) at genesis and
-retains earlier shipped revisions (`73`–`77`) as active upgrade sources:
+The 0.8.x line writes compiler revision 79 (`pipeline-code-staging`) at genesis and
+retains earlier shipped revisions (`73`–`78`) as active upgrade sources:
 
-- Revision 78 (`merkle-node-v2`, genesis default): switches semantic manifest
+- Revision 79 (`pipeline-code-staging`, genesis default): admits single-proposal
+  executable pipeline Provider staging (`cruxible-provider-v8`) pinning CAS
+  single-file stdlib `.py` sources (`cas_python`) or inert `.whl` packages
+  (`cas_wheel`) by `source_digest`, with static-only pre-approval validation
+  and ADMIN-gated activation before `main` advances.
+- Revision 78 (`merkle-node-v2`): switches semantic manifest
   Merkle interior hashing for accepted generations `1+` to
   `playbill-merkle-node-v2` (canonical 16-way interior chunking via
   `playbill-merkle-chunk-v2` and `playbill-merkle-root-v2`) for `O(log N)`

@@ -806,6 +806,9 @@ if TYPE_CHECKING:
         ProposalReviewSummary as ProposalReviewSummary,
     )
     from cruxible_client.contracts.proposal_summary import (
+        ReviewedProviderCodeDiff as ReviewedProviderCodeDiff,
+    )
+    from cruxible_client.contracts.proposal_summary import (
         ReviewGuidance as ReviewGuidance,
     )
     from cruxible_client.contracts.provider_installation import (
@@ -1463,6 +1466,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "cruxible_client.contracts.authoring.models",
         "ResolvedTriggerCaptureContract",
     ),
+    "ReviewedProviderCodeDiff": (
+        "cruxible_client.contracts.proposal_summary",
+        "ReviewedProviderCodeDiff",
+    ),
     "ReviewGuidance": ("cruxible_client.contracts.proposal_summary", "ReviewGuidance"),
     "ReviewedMember": ("cruxible_client.contracts._root", "ReviewedMember"),
     "RunCompleteness": ("cruxible_client.contracts.claim_evidence", "RunCompleteness"),
@@ -1793,6 +1800,7 @@ __all__ = [
     "ProposalReview",
     "ProposalReviewResponse",
     "ProposalReviewSummary",
+    "ReviewedProviderCodeDiff",
     "ProposalSelectorResult",
     "ProposalWithdrawResult",
     "ProviderBuildResolutionV1",

@@ -21,6 +21,10 @@ from pydantic import (
     model_validator,
 )
 
+from cruxible_client.contracts._provider_shared import (
+    PipelineCasBindingMeta,
+    ProviderCasWheelDependencyPin,
+)
 from cruxible_client.contracts.accepted_attestations import attestation_identity
 from cruxible_client.contracts.approval_policy import (
     APPROVAL_POLICY_IDENTITY,
@@ -1776,6 +1780,117 @@ class CapabilityAuthoringPayload(_StrictAuthoringModel):
     _name = field_validator("name")(validate_capability_name)
 
 
+class ProviderCodeAuthoringPayload(_StrictAuthoringModel):
+    """One pipeline-private executable Provider staged via CAS inside an ordinary change set.
+
+    Supports both pure-Python single-file stdlib sources (``cas_python``, executed
+    inside the daemon's shared ``cruxible-provider-runtime`` venv) and inert wheel
+    packages (``cas_wheel``, materialized atomically only at ADMIN activation).
+    Inline base64 fields are accepted exclusively during ``dry_run=True`` so dry-run
+    never writes to CAS; live proposals always reference bytes already stored in CAS.
+    """
+
+    tag: Literal["cruxible-provider-code-authoring-payload-v1"] = (
+        "cruxible-provider-code-authoring-payload-v1"
+    )
+    provider_name: str
+    control_domain: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    artifact_kind: Literal["cas_python", "cas_wheel"]
+    source_digest: str
+    filename: str
+    version: str = "0.1.0"
+    pipeline_binding: PipelineCasBindingMeta | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    lock_digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    dependency_wheels: tuple[ProviderCasWheelDependencyPin, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+    offline: bool = Field(default=False, exclude_if=lambda value: not value)
+    extras: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
+    source_sha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    inline_content_base64: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    inline_lock_base64: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    inline_dependency_base64: dict[str, str] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
+
+    @field_validator("provider_name")
+    @classmethod
+    def _provider_name(cls, value: str) -> str:
+        if not _CANONICAL_NAME_RE.fullmatch(value):
+            raise ValueError("provider_name must be a canonical identifier")
+        return value
+
+    @field_validator("control_domain")
+    @classmethod
+    def _control_domain(cls, value: str | None) -> str | None:
+        if value is not None and not _CANONICAL_NAME_RE.fullmatch(value):
+            raise ValueError("control_domain must be a canonical identifier")
+        return value
+
+    @field_validator("source_digest")
+    @classmethod
+    def _source_digest(cls, value: str) -> str:
+        return _sha256(value, label="provider code source_digest")
+
+    @field_validator("lock_digest", "source_sha256")
+    @classmethod
+    def _opt_digest(cls, value: str | None) -> str | None:
+        return None if value is None else _sha256(value, label="provider code digest")
+
+    @field_validator("filename")
+    @classmethod
+    def _filename(cls, value: str) -> str:
+        if (
+            not value
+            or value != value.strip()
+            or value in {".", ".."}
+            or any(ch in value for ch in ("/", "\\", ":", "\x00"))
+        ):
+            raise ValueError("provider code filename must be a plain filename")
+        return value
+
+    @field_validator("inline_content_base64", "inline_lock_base64")
+    @classmethod
+    def _inline_b64(cls, value: str | None) -> str | None:
+        if value is not None:
+            _canonical_base64(value, label="provider code inline content")
+        return value
+
+    @field_validator("inline_dependency_base64")
+    @classmethod
+    def _inline_deps(cls, value: dict[str, str]) -> dict[str, str]:
+        for digest, encoded in value.items():
+            _sha256(digest, label="inline dependency digest")
+            _canonical_base64(encoded, label="inline dependency content")
+        return value
+
+    @model_validator(mode="after")
+    def _shape(self) -> "ProviderCodeAuthoringPayload":
+        if self.artifact_kind == "cas_python":
+            if not self.filename.endswith(".py"):
+                raise ValueError("cas_python provider code filename must end with '.py'")
+            if self.pipeline_binding is None:
+                raise ValueError("cas_python provider code requires pipeline_binding metadata")
+            if (
+                self.lock_digest is not None
+                or self.dependency_wheels
+                or self.offline
+                or self.extras
+            ):
+                raise ValueError(
+                    "cas_python provider code cannot carry wheel lock, dependency_wheels, "
+                    "offline, or extras"
+                )
+        else:
+            if not self.filename.endswith(".whl"):
+                raise ValueError("cas_wheel provider code filename must end with '.whl'")
+            if self.pipeline_binding is not None:
+                raise ValueError("cas_wheel provider code cannot carry cas_python pipeline_binding")
+        return self
+
+
 class ProcedureAuthoringPayload(_StrictAuthoringModel):
     """A lowered Procedure: its stored graph and the boundary Contracts core co-proposes.
 
@@ -2132,6 +2247,7 @@ AuthoringChangeSetMember: TypeAlias = Annotated[
     | SubjectKindAuthoringPayload
     | ContractAuthoringPayload
     | CapabilityAuthoringPayload
+    | ProviderCodeAuthoringPayload
     | ProcedureAuthoringPayload,
     Field(discriminator="tag"),
 ]
@@ -2212,6 +2328,8 @@ def authoring_member_identity(payload: AuthoringChangeSetMember) -> str:
         return contract_identity(payload.name, payload.version).qualified
     if isinstance(payload, CapabilityAuthoringPayload):
         return capability_identity(payload.name, payload.version).qualified
+    if isinstance(payload, ProviderCodeAuthoringPayload):
+        return f"Provider:{payload.provider_name}"
     return f"Procedure:{payload.definition['name']}"
 
 
@@ -2302,6 +2420,7 @@ AuthoringPayload = Annotated[
     | SubjectKindAuthoringPayload
     | ContractAuthoringPayload
     | CapabilityAuthoringPayload
+    | ProviderCodeAuthoringPayload
     | ChangeSetAuthoringPayload,
     Field(discriminator="tag"),
 ]
@@ -3245,6 +3364,7 @@ __all__ = [
     "PreflightResult",
     "ResolvedTriggerCaptureContract",
     "ProcedureAuthoringPayload",
+    "ProviderCodeAuthoringPayload",
     "ApprovalPolicyAuthoringPayload",
     "ProcedureRuntimePolicyAuthoringPayload",
     "MandateConditionAuthoring",
