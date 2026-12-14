@@ -142,27 +142,6 @@ def _setup_world(
     return http, client, instance_id, reviewer, workspace, cx
 
 
-def _publish_offline(
-    pipe: Any,
-    reducer_file: Path,
-    wheelhouse: _OfflineWheelhouse,
-    http: Any,
-    instance_id: str,
-    reviewer: Any,
-) -> Any:
-    pub = pipe.publish_provider(
-        reducer_file,
-        runtime_wheel=wheelhouse.runtime_wheel,
-        dependency_wheels=wheelhouse.runtime_deps,
-        build_dependency_wheels=wheelhouse.build_deps,
-        offline=True,
-    )
-    assert pub.install is not None
-    if pub.install.proposal_id is not None:
-        _approve_and_activate(http, instance_id, reviewer, pub.install.proposal_id)
-    return pub
-
-
 def _register_source(
     cx: Cruxible,
     http: Any,
@@ -254,15 +233,37 @@ def test_snapshot_source_bridge_and_retirement_fail_closed(
             rationale="Author snapshot-backed pipeline.",
         )
 
+    reducer_file = tmp_path / "snap_reducer.py"
+    reducer_file.write_text(
+        """def reduce(feed):
+    data = feed.json()
+    return [{"slug": row["slug"], "status": row["status"]} for row in data["items"]]
+""",
+        encoding="utf-8",
+    )
     pipe = _build_snap_pipe()
     with cx.tx(because="Preview snapshot-backed pipeline.", dry_run=True) as prev_tx:
-        prev_tx.stage(pipe)
+        prev_tx.stage(
+            pipe,
+            code=reducer_file,
+            fn_name="reduce",
+            line_name="sec.snap_line",
+            mandate="settle",
+            allow_create=True,
+        )
     assert prev_tx.receipt is not None and prev_tx.receipt.status in (
         "would_accept",
         "would_await_approval",
     )
-    with cx.tx(because="Author snapshot-backed pipeline.", accept="never") as pipe_tx:
-        pipe_tx.stage(pipe)
+    with cx.tx(because="Stage snapshot-backed pipeline and Line.", accept="never") as pipe_tx:
+        pipe_tx.stage(
+            pipe,
+            code=reducer_file,
+            fn_name="reduce",
+            line_name="sec.snap_line",
+            mandate="settle",
+            allow_create=True,
+        )
     assert pipe_tx.receipt is not None and pipe_tx.receipt.proposal_id is not None, pipe_tx.receipt
     _approve_and_activate(http, instance_id, reviewer, pipe_tx.receipt.proposal_id)
     cx.refresh()
@@ -288,31 +289,6 @@ def test_snapshot_source_bridge_and_retirement_fail_closed(
     assert in_contract_raw is not None
     in_contract_doc = json.loads(in_contract_raw)
     assert "cruxible_observed_at" not in in_contract_doc["fields"]
-
-    reducer_file = tmp_path / "snap_reducer.py"
-    reducer_file.write_text(
-        """def reduce(feed):
-    data = feed.json()
-    return [{"slug": row["slug"], "status": row["status"]} for row in data["items"]]
-""",
-        encoding="utf-8",
-    )
-    pub = _publish_offline(
-        _build_snap_pipe(), reducer_file, offline_wheelhouse, http, instance_id, reviewer
-    )
-    cx.refresh()
-
-    with cx.tx(because="Bind snapshot Line.", accept="never") as bind_tx:
-        bind_tx.stage(
-            _build_snap_pipe(),
-            line_name="sec.snap_line",
-            provider=pub,
-            mandate="settle",
-            allow_create=True,
-        )
-    assert bind_tx.receipt is not None and bind_tx.receipt.proposal_id is not None, bind_tx.receipt
-    _approve_and_activate(http, instance_id, reviewer, bind_tx.receipt.proposal_id)
-    cx.refresh()
 
     # Non-workspace snapshot Source must NEVER trigger false line_input_missing in next.
     next_res = cx.next()
@@ -466,15 +442,37 @@ def test_remote_source_bridge_origin_freshness_budget_and_direct_capture_input(
             rationale="Author remote-backed pipeline.",
         )
 
+    reducer_file = tmp_path / "remote_reducer.py"
+    reducer_file.write_text(
+        """def reduce(feed):
+    data = feed.json()
+    return [{"slug": row["slug"], "status": row["status"]} for row in data["items"]]
+""",
+        encoding="utf-8",
+    )
     pipe = _build_remote_pipe()
     with cx.tx(because="Preview remote-backed pipeline.", dry_run=True) as prev_tx:
-        prev_tx.stage(pipe)
+        prev_tx.stage(
+            pipe,
+            code=reducer_file,
+            fn_name="reduce",
+            line_name="sec.remote_line",
+            mandate="settle",
+            allow_create=True,
+        )
     assert prev_tx.receipt is not None and prev_tx.receipt.status in (
         "would_accept",
         "would_await_approval",
     )
-    with cx.tx(because="Author remote-backed pipeline.", accept="never") as pipe_tx:
-        pipe_tx.stage(pipe)
+    with cx.tx(because="Stage remote-backed pipeline and Line.", accept="never") as pipe_tx:
+        pipe_tx.stage(
+            pipe,
+            code=reducer_file,
+            fn_name="reduce",
+            line_name="sec.remote_line",
+            mandate="settle",
+            allow_create=True,
+        )
     assert pipe_tx.receipt is not None and pipe_tx.receipt.proposal_id is not None, pipe_tx.receipt
     _approve_and_activate(http, instance_id, reviewer, pipe_tx.receipt.proposal_id)
     cx.refresh()
@@ -495,31 +493,6 @@ def test_remote_source_bridge_origin_freshness_budget_and_direct_capture_input(
         for n in rem_doc["definition"]["nodes"]
     )
     assert "source_bindings" not in rem_doc["definition"]["annotations"]["cruxible_pipeline_v1"]
-
-    reducer_file = tmp_path / "remote_reducer.py"
-    reducer_file.write_text(
-        """def reduce(feed):
-    data = feed.json()
-    return [{"slug": row["slug"], "status": row["status"]} for row in data["items"]]
-""",
-        encoding="utf-8",
-    )
-    pub = _publish_offline(
-        _build_remote_pipe(), reducer_file, offline_wheelhouse, http, instance_id, reviewer
-    )
-    cx.refresh()
-
-    with cx.tx(because="Bind remote Line.", accept="never") as bind_tx:
-        bind_tx.stage(
-            _build_remote_pipe(),
-            line_name="sec.remote_line",
-            provider=pub,
-            mandate="settle",
-            allow_create=True,
-        )
-    assert bind_tx.receipt is not None and bind_tx.receipt.proposal_id is not None, bind_tx.receipt
-    _approve_and_activate(http, instance_id, reviewer, bind_tx.receipt.proposal_id)
-    cx.refresh()
 
     # 1. Missing observation refuses cleanly.
     missing_run = cx.line("sec.remote_line").run()
@@ -565,18 +538,16 @@ def test_remote_source_bridge_origin_freshness_budget_and_direct_capture_input(
         rationale="Author direct capture-input pipeline.",
     )
     with cx.tx(because="Preview direct capture-input pipeline.", dry_run=True) as dp_prev:
-        dp_prev.stage(direct_pipe)
+        dp_prev.stage(direct_pipe, code=reducer_file, fn_name="reduce")
     assert dp_prev.receipt is not None and dp_prev.receipt.status in (
         "would_accept",
         "would_await_approval",
     )
     with cx.tx(because="Author direct capture-input pipeline.", accept="never") as dp_tx:
-        dp_tx.stage(direct_pipe)
+        dp_tx.stage(direct_pipe, code=reducer_file, fn_name="reduce")
     assert dp_tx.receipt is not None and dp_tx.receipt.proposal_id is not None, dp_tx.receipt
     _approve_and_activate(http, instance_id, reviewer, dp_tx.receipt.proposal_id)
     cx.refresh()
-
-    _publish_offline(direct_pipe, reducer_file, offline_wheelhouse, http, instance_id, reviewer)
 
     direct_admit = cx.admit_source_capture(
         "remote-advisories",
@@ -710,12 +681,6 @@ def test_state_input_baseline_reuse_without_rebuild_or_reapproval(
         "would_accept",
         "would_await_approval",
     )
-    with cx.tx(because="Author baseline-aware triage pipeline.", accept="never") as pipe_tx:
-        pipe_tx.stage(pipe)
-    assert pipe_tx.receipt is not None and pipe_tx.receipt.proposal_id is not None, pipe_tx.receipt
-    _approve_and_activate(http, instance_id, reviewer, pipe_tx.receipt.proposal_id)
-    cx.refresh()
-
     reducer_file = tmp_path / "baseline_reducer.py"
     reducer_file.write_text(
         """def reduce(feed, baselines):
@@ -730,23 +695,23 @@ def test_state_input_baseline_reuse_without_rebuild_or_reapproval(
 """,
         encoding="utf-8",
     )
-    pub = _publish_offline(
-        _build_base_pipe(), reducer_file, offline_wheelhouse, http, instance_id, reviewer
-    )
-    original_provider_id = pub.install.provider_id
-    cx.refresh()
-
-    with cx.tx(because="Bind baseline Line.", accept="never") as bind_tx:
-        bind_tx.stage(
-            _build_base_pipe(),
+    with cx.tx(because="Stage baseline-aware triage pipeline and Line.", accept="never") as pipe_tx:
+        pipe_tx.stage(
+            pipe,
+            code=reducer_file,
+            fn_name="reduce",
             line_name="sec.baseline_line",
-            provider=pub,
             mandate="settle",
             allow_create=True,
         )
-    assert bind_tx.receipt is not None and bind_tx.receipt.proposal_id is not None, bind_tx.receipt
-    _approve_and_activate(http, instance_id, reviewer, bind_tx.receipt.proposal_id)
+    assert pipe_tx.receipt is not None and pipe_tx.receipt.proposal_id is not None, pipe_tx.receipt
+    _approve_and_activate(http, instance_id, reviewer, pipe_tx.receipt.proposal_id)
     cx.refresh()
+    base_inst = get_playbill_manager().get(instance_id)
+    original_line_blob = base_inst.blob_at(
+        base_inst.accepted_coordinate().git_oid, "lines/sec.baseline_line.json"
+    )
+    assert original_line_blob is not None
 
     # Routine Input 1: observed_major=3 against baseline min_major=3 -> not_affected.
     run1 = cx.line("sec.baseline_line").run()
@@ -780,10 +745,11 @@ def test_state_input_baseline_reuse_without_rebuild_or_reapproval(
     assert statuses["ADV-OSSL-1"] == "not_affected"
     assert statuses["ADV-OSSL-2"] == "affected"
 
-    # Confirm original provider build was reused untouched.
-    catalog = client.list_provider_packages(instance_id)
-    matching = [p for p in catalog.installed if p.provider == original_provider_id]
-    assert len(matching) == 1
+    # Confirm original staged Line + code binding was reused untouched.
+    assert (
+        base_inst.blob_at(base_inst.accepted_coordinate().git_oid, "lines/sec.baseline_line.json")
+        == original_line_blob
+    )
 
     # Retiring the governed workspace Source fails closed on subsequent runs.
     _retire_source(cx, http, instance_id, reviewer, source_id="ws-current-feed")

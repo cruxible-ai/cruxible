@@ -20,10 +20,10 @@ Typed, governed state for `cruxible python SCRIPT` (`cruxible python --check SCR
 | `cx.capture` | `cx.capture(capture_ref, *, max_bytes=4194304) -> CaptureView` | Fetch raw Capture (`view.text`, `view.raw_bytes`, `view.json()`) |
 | `cx.run_source_captures` | `cx.run_source_captures(run_id, *, include_derived=False) -> list[RunSourceCapture]` | Bounded primary consumed Captures for one `ProcedureRun` |
 | `cite` / `SnapshotEvidence` | `cite(target, *, lines=None, section=None, anchor=None, whole=False, snapshot=False, source_id=None, replace=False)` | Workspace paths stay live; external `/abs/path` snapshots into CAS |
-| `cx.pipeline` | `cx.pipeline(name, *, inputs, outputs=None, fn=None, refusals=(), description=None)` | Declare deterministic reducer pipeline |
+| `Pipeline` / `Emit` / `Derive` | `Pipeline(name, inputs=..., fn=...\|steps=..., output=Emit(...)\|outputs={...})` | Reusable declaration; `pipe.plan()`, `pipe.test()`, `pipe.write_types(cx)` |
 | `cx.file_input` / `files_input` | `cx.file_input(name, *, capture_contract, logical_source, path_param="path", path=None, optional=False)` / `cx.files_input(name, *, glob, max_files=100)` | Single file or bounded path-sorted glob input (`CaptureView`) |
 | `cx.state_input` | `cx.state_input(name, *, model=None, fields=None, field=None, query=None, subject=None)` | Multi-field `model=M` -> `list[dict]` (or single `field=` / named `query=`) |
-| `pipe.publish_provider` / `test` | `pipe.publish_provider(file, *, fn=None, wheelhouse=None, offline=False)` / `pipe.test(**inputs) -> (rows, GateOutcome)` | Build/publish reducer wheel (defaults `fn`, refreshes coordinate) |
+| `pipe.test` / `cx.replay` | `pipe.test(cx, inputs=..., isolated=False, from_run=None)` / `cx.replay(run_id)` | Simulated local/isolated/from-run test (`settled=False`) & daemon pinned replay |
 
 ## Defining a vocabulary
 

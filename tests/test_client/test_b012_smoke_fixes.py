@@ -209,13 +209,11 @@ def test_live_pipeline_nullable_fields_settle_without_absent_required(
         outputs=_NullableAdvisory.emit(cx, role="normative"),
         fn=lambda feed: [],
     )
-    with cx.tx(because="Stage smoke.gate") as tx:
-        tx.stage(pipe)
-    pub = pipe.publish_provider(reducer, fn="reduce_advisories", runtime_wheel=runtime)
-    with cx.tx(because="Bind and enable smoke.gate") as tx:
+    with cx.tx(because="Stage, bind and enable smoke.gate") as tx:
         tx.stage(
             pipe,
-            provider=pub.install.build,
+            code=reducer,
+            fn_name="reduce_advisories",
             mandate="settle",
             expires_at="2028-06-01T00:00:00Z",
             enable=True,
@@ -325,13 +323,11 @@ def test_workspace_file_capture_envelope_carries_relative_path(
         outputs=_NullableAdvisory.emit(cx, role="normative"),
         fn=lambda feed: [],
     )
-    with cx.tx(because="Stage smoke.path_parity") as tx:
-        tx.stage(pipe)
-    pub = pipe.publish_provider(reducer, fn="reduce_advisories", runtime_wheel=runtime)
-    with cx.tx(because="Bind and enable smoke.path_parity using PublishResult directly") as tx:
+    with cx.tx(because="Stage, bind and enable smoke.path_parity") as tx:
         tx.stage(
             pipe,
-            provider=pub,
+            code=reducer,
+            fn_name="reduce_advisories",
             mandate="settle",
             expires_at="2028-06-01T00:00:00Z",
             enable=True,

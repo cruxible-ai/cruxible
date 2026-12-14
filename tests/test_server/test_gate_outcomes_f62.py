@@ -12,13 +12,10 @@ import pytest
 from cruxible_client import Cruxible, Field, Subject
 from cruxible_client.contracts.authoring.inputs import (
     CaptureContractInput,
-    LineInput,
-    ProcedureMandateInput,
     RunbookInput,
 )
 from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.gate_outcome import GateOutcome
-from cruxible_client.contracts.procedures.line_specs import LineFindings
 from cruxible_client.contracts.text_display import runbook_run_lines
 from cruxible_client.transport.http import CruxibleClient
 from cruxible_core.runtime import host_api
@@ -135,12 +132,6 @@ def test_pipeline_declared_domain_refusal_vs_settled_no_changes_and_operational_
         "would_await_approval",
     ), preview_tx.receipt
 
-    with cx.tx(because="Author sec.gate_triage pipeline.", accept="never") as pipe_tx:
-        pipe_tx.stage(pipe)
-    assert pipe_tx.receipt is not None and pipe_tx.receipt.proposal_id is not None, pipe_tx.receipt
-    _approve_and_activate(http, instance_id, reviewer, pipe_tx.receipt.proposal_id)
-    cx.refresh()
-
     reducer = tmp_path / "gate_triage.py"
     reducer.write_text(
         "from cruxible_provider_runtime import decline\n\n"
@@ -159,18 +150,26 @@ def test_pipeline_declared_domain_refusal_vs_settled_no_changes_and_operational_
         "    return [{'slug': r['id'], 'status': r['status']} for r in doc['items']]\n",
         encoding="utf-8",
     )
-    pub = _build_pipe().publish_provider(reducer, runtime_wheel=runtime)
-    assert pub.install.status == "awaiting_approval", pub.install
-    _approve_and_activate(http, instance_id, reviewer, pub.install.proposal_id)
-    cx.refresh()
 
-    # Bind two Lines: one settle-mandated (via tx.stage), one propose-only.
-    with cx.tx(because="Bind settle Line for sec.gate_triage.", accept="never") as settle_tx:
+    # Stage Procedure + CAS reducer code + settle and propose Lines in one proposal.
+    with cx.tx(
+        because="Stage sec.gate_triage pipeline with settle and propose Lines.", accept="never"
+    ) as settle_tx:
         settle_tx.stage(
-            _build_pipe(),
+            pipe,
+            code=reducer,
+            fn_name="reduce",
             line_name="sec.gate_triage.settle",
-            provider=pub,
             mandate="settle",
+            allow_create=True,
+            expires="P30D",
+        )
+        settle_tx.stage(
+            pipe,
+            code=reducer,
+            fn_name="reduce",
+            line_name="sec.gate_triage.propose",
+            mandate="propose",
             allow_create=True,
             expires="P30D",
         )
@@ -178,31 +177,6 @@ def test_pipeline_declared_domain_refusal_vs_settled_no_changes_and_operational_
         settle_tx.receipt
     )
     _approve_and_activate(http, instance_id, reviewer, settle_tx.receipt.proposal_id)
-    cx.refresh()
-
-    with cx.tx(because="Bind propose Line for sec.gate_triage.", accept="never") as propose_tx:
-        propose_tx.add_definitions(
-            LineInput(
-                kind="line",
-                name="sec.gate_triage.propose",
-                procedure_name="sec.gate_triage",
-                bindings={"reduce": pub.install.build},
-                findings=LineFindings(inbox=("item_held",)),
-                max_authority="propose",
-            ),
-            ProcedureMandateInput(
-                kind="procedure_mandate",
-                name="sec.gate_triage.propose.mandate",
-                line_name="sec.gate_triage.propose",
-                grants="propose",
-                namespace=("claims", "subjects/sec.advisory"),
-                expires="P30D",
-            ),
-        )
-    assert propose_tx.receipt is not None and propose_tx.receipt.proposal_id is not None, (
-        propose_tx.receipt
-    )
-    _approve_and_activate(http, instance_id, reviewer, propose_tx.receipt.proposal_id)
     cx.refresh()
 
     # 1. SETTLED
@@ -329,12 +303,6 @@ def test_runbook_gate_outcome_preserves_partial_progress_domain_refusal_and_pend
             rationale="Author sec.rb_step pipeline.",
         )
 
-    with cx.tx(because="Author sec.rb_step pipeline.", accept="never") as pipe_tx:
-        pipe_tx.stage(_build_rb_pipe())
-    assert pipe_tx.receipt is not None and pipe_tx.receipt.proposal_id is not None, pipe_tx.receipt
-    _approve_and_activate(http, instance_id, reviewer, pipe_tx.receipt.proposal_id)
-    cx.refresh()
-
     reducer = tmp_path / "rb_step.py"
     reducer.write_text(
         "from cruxible_provider_runtime import decline\n\n"
@@ -353,68 +321,28 @@ def test_runbook_gate_outcome_preserves_partial_progress_domain_refusal_and_pend
         "    return [{'slug': r['id'], 'status': r['status']} for r in doc['items']]\n",
         encoding="utf-8",
     )
-    pub = _build_rb_pipe().publish_provider(reducer, runtime_wheel=runtime)
-    assert pub.install.status == "awaiting_approval", pub.install
-    _approve_and_activate(http, instance_id, reviewer, pub.install.proposal_id)
-    cx.refresh()
 
-    # Bind Step 1 (settle), Step 2 (settle), Step 2b (propose-only), Step 3 (settle).
-    line_defs: list[Any] = []
-    for line_name, feed_rel, auth in (
-        ("sec.rb.step1", "feeds/step1.json", "settle"),
-        ("sec.rb.step2", "feeds/step2.json", "settle"),
-        ("sec.rb.step2_propose", "feeds/step2.json", "propose"),
-        ("sec.rb.step3", "feeds/step3.json", "settle"),
-    ):
-        line_defs.append(
-            LineInput(
-                kind="line",
-                name=line_name,
-                procedure_name="sec.rb_step",
-                bindings={"reduce": pub.install.build},
+    # Stage Procedure + CAS reducer code + all 4 Runbook step Lines & Mandates in one proposal.
+    with cx.tx(
+        because="Stage sec.rb_step and F6.2 Runbook step Lines.", accept="never"
+    ) as lines_tx:
+        rb_pipe = _build_rb_pipe()
+        for line_name, feed_rel, auth in (
+            ("sec.rb.step1", "feeds/step1.json", "settle"),
+            ("sec.rb.step2", "feeds/step2.json", "settle"),
+            ("sec.rb.step2_propose", "feeds/step2.json", "propose"),
+            ("sec.rb.step3", "feeds/step3.json", "settle"),
+        ):
+            lines_tx.stage(
+                rb_pipe,
+                code=reducer,
+                fn_name="reduce",
+                line_name=line_name,
                 parameters={"feed_path": feed_rel},
-                findings=LineFindings(inbox=("item_held",)),
-                max_authority=auth,
+                mandate=auth,
+                allow_create=True,
+                expires="P30D",
             )
-        )
-        if auth == "propose":
-            line_defs.append(
-                ProcedureMandateInput(
-                    kind="procedure_mandate",
-                    name=f"{line_name}.mandate",
-                    line_name=line_name,
-                    grants="propose",
-                    namespace=("claims", "subjects/sec.advisory"),
-                    expires="P30D",
-                )
-            )
-        else:
-            from cruxible_client.contracts.authoring.models import MandateScopeAuthoring
-
-            line_defs.append(
-                ProcedureMandateInput(
-                    kind="procedure_mandate",
-                    name=f"{line_name}.mandate",
-                    line_name=line_name,
-                    grants="settle",
-                    namespace=("claims",),
-                    scope=(
-                        MandateScopeAuthoring.model_validate(
-                            {
-                                "claim_type": "sec.advisory.status",
-                                "changes": {
-                                    "create": {"basis": ["extracted", "derived"]},
-                                    "revise": {"basis": ["extracted", "derived"]},
-                                },
-                            }
-                        ),
-                    ),
-                    subject_creation=("sec.advisory",),
-                    expires="P30D",
-                )
-            )
-    with cx.tx(because="Bind F6.2 Runbook step Lines and Mandates.", accept="never") as lines_tx:
-        lines_tx.add_definitions(*line_defs)
     assert lines_tx.receipt is not None and lines_tx.receipt.proposal_id is not None, (
         lines_tx.receipt
     )

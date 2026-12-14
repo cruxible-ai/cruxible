@@ -14,6 +14,7 @@ from cruxible_client.advanced import (
     PipelineError,
     PipelineStalePreviewError,
 )
+from cruxible_client.authoring.pipeline_staging import validate_client_cas_python_source
 from cruxible_client.contracts.authoring.inputs import (
     CaptureContractInput,
     ContractInput,
@@ -21,8 +22,6 @@ from cruxible_client.contracts.authoring.inputs import (
 from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.proposal_summary import ReviewProcedureDefinition
 from cruxible_client.transport.http import CruxibleClient
-from cruxible_core.cli.provider_publish import _PipelineBinding, _stage_pipeline_source
-from cruxible_core.errors import ConfigError
 
 
 class _Advisory(Subject):
@@ -259,60 +258,41 @@ def test_pipeline_idempotent_reuse_and_incompatible_capture_contract_succession(
         bad_pipe.plan()
 
 
-def test_stage_pipeline_source_validation_and_explicit_derive_refusal(tmp_path: Path) -> None:
-    """Staging enforces plain-function rules, --fn selection, and explicit @derive refusal."""
-
-    binding = _PipelineBinding(
-        pipeline="sec.triage",
-        coordinate=None,
-        slot_name="reduce",
-        operation_name="sec.triage.reduce",
-        serves="sec.triage.reduce",
-        input_contract="sec.triage.in@1",
-        output_contract="sec.triage.out@1",
-        description="Pure reducer for pipeline sec.triage.",
-        capture_inputs=("source",),
-        out_capture_field="reduced",
-        record_sets=("advisory",),
-        refusals={"unknown_package": {"contract": "sec.triage.refusal@1", "absorbable": False}},
-    )
-    py_file = tmp_path / "triage.py"
+def test_stage_pipeline_source_validation_and_explicit_derive_refusal() -> None:
+    """Single-file CAS Python staging enforces plain-function rules and @derive refusal."""
 
     # 1. Single public def (plus private helper) auto-selects cleanly.
     plain = b"def _helper(x):\n    return x\n\ndef reduce(source):\n    return []\n"
-    staged, chosen = _stage_pipeline_source(plain, file=py_file, fn=None, binding=binding)
+    chosen = validate_client_cas_python_source(plain, filename="triage.py")
     assert chosen == "reduce"
-    assert b"__cruxible_pipeline_op__" in staged
-    assert b"sec.triage.reduce" in staged
-    assert b"unknown_package" in staged
-    # Determinism: exact same bytes every time.
-    staged2, _ = _stage_pipeline_source(plain, file=py_file, fn=None, binding=binding)
-    assert staged == staged2
 
-    # 2. Multiple public defs require --fn, and --fn selects the named function.
+    # 2. Multiple public defs require fn=, and fn= selects the named function.
     multi = b"def one(source):\n    return []\n\ndef two(source):\n    return []\n"
-    with pytest.raises(ConfigError, match="multiple top-level functions.*--fn"):
-        _stage_pipeline_source(multi, file=py_file, fn=None, binding=binding)
-    _, chosen2 = _stage_pipeline_source(multi, file=py_file, fn="two", binding=binding)
+    with pytest.raises(PipelineError, match="could not unambiguously choose"):
+        validate_client_cas_python_source(multi, filename="triage.py")
+    chosen2 = validate_client_cas_python_source(multi, filename="triage.py", function_name="two")
     assert chosen2 == "two"
 
-    # 3. Explicit @derive refuses --pipeline.
+    # 3. Explicit @derive refuses single-file CAS Python staging.
     explicit = (
         b"from cruxible_provider_runtime import derive\n"
         b"@derive('x', serves='x', input_contract='a@1', output_contract='b@1')\n"
         b"def f(x):\n    return {}\n"
     )
-    with pytest.raises(ConfigError, match="already defines an explicit @derive"):
-        _stage_pipeline_source(explicit, file=py_file, fn=None, binding=binding)
+    with pytest.raises(PipelineError, match="carries `@derive`"):
+        validate_client_cas_python_source(explicit, filename="triage.py")
 
     # 4. Async / generator functions refuse cleanly.
-    with pytest.raises(ConfigError, match="async"):
-        _stage_pipeline_source(
-            b"async def reduce(source):\n    return []\n", file=py_file, fn=None, binding=binding
+    with pytest.raises(PipelineError, match="synchronous `def`, not `async def`"):
+        validate_client_cas_python_source(
+            b"async def reduce(source):\n    return []\n",
+            filename="triage.py",
+            function_name="reduce",
         )
-    with pytest.raises(ConfigError, match="generator"):
-        _stage_pipeline_source(
-            b"def reduce(source):\n    yield {}\n", file=py_file, fn=None, binding=binding
+    with pytest.raises(PipelineError, match="not yield"):
+        validate_client_cas_python_source(
+            b"def reduce(source):\n    yield {}\n",
+            filename="triage.py",
         )
 
 

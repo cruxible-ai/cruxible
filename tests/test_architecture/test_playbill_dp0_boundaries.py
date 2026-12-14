@@ -403,6 +403,8 @@ def test_public_registration_catalogs_are_playbill_only() -> None:
         "procedure_readiness",
         "run_procedure",
         "get_procedure_run",
+        "procedure_run_replay",
+        "procedure_run_replay_inputs",
         "enable_line",
         "disable_line",
         "evaluate_line",

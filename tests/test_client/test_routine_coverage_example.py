@@ -589,44 +589,13 @@ def test_routine_coverage_example_live_line_settles_replays_and_holds_with_retai
                 ),
             },
         )
-        with cx.tx(because="Stage catalog.routine_sync pipeline", accept="never") as stage_tx:
-            stage_tx.stage(pipe)
-        assert stage_tx.receipt is not None and stage_tx.receipt.proposal_id is not None
-        _approve_and_activate(http, instance_id, reviewer, stage_tx.receipt.proposal_id)
-        cx.refresh()
-
-        pub = pipe.publish_provider(reducer_file, runtime_wheel=runtime)
-        assert pub.install.proposal_id is not None
-        _approve_and_activate(http, instance_id, reviewer, pub.install.proposal_id)
-        cx.refresh()
-
-        pipe_at_head = cx.pipeline(
-            "catalog.routine_sync",
-            inputs={
-                "incoming": cx.files_input(
-                    "incoming",
-                    glob="incoming/**/*",
-                    capture_contract="catalog.incoming_raw",
-                    logical_source="catalog.incoming",
-                    max_files=20,
-                ),
-                "policy": cx.state_input(
-                    "policy", model=SyncPolicy, field="paused", subject="default"
-                ),
-            },
-            output=CatalogPart.emit(cx),
-            fn=reducer_mod.reduce_catalog_batch,
-            refusals={
-                "automation_paused": "Catalog automation is paused by governed policy.",
-                "coverage_uncertain": (
-                    "Observed inputs fall outside positively recognized routine coverage."
-                ),
-            },
-        )
-        with cx.tx(because="Bind settle-mandated catalog.routine_sync Line", accept="never") as btx:
+        with cx.tx(
+            because="Stage and bind settle-mandated catalog.routine_sync Line in one proposal",
+            accept="never",
+        ) as btx:
             btx.stage(
-                pipe_at_head,
-                provider=pub.install.build,
+                pipe,
+                code=reducer_file,
                 mandate="settle",
                 allow_create=True,
                 expires="P30D",

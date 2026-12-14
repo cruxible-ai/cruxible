@@ -2673,26 +2673,6 @@ def _echo_provider_install(result: ProviderInstallResult) -> None:
         "refuse daemon network fetches."
     ),
 )
-@click.option(
-    "--pipeline",
-    default=None,
-    help=(
-        "Bind a plain reducer file to an accepted pipeline Procedure (synthesizes the "
-        "@derive wrapper against its pure slot Contracts at one accepted coordinate)."
-    ),
-)
-@click.option(
-    "--capability",
-    metavar="NAME@N",
-    help="Publish for this accepted version of the pipeline reducer Capability.",
-)
-@click.option(
-    "--fn",
-    default=None,
-    help=(
-        "Top-level reducer function name in FILE when using --pipeline (default: sole public def)."
-    ),
-)
 @change_control_options
 @json_option
 @handle_errors
@@ -2709,33 +2689,26 @@ def publish_provider(  # noqa: PLR0913
     build_dependencies: tuple[Path, ...],
     declares: Path | None,
     offline: bool,
-    pipeline: str | None,
-    capability: str | None,
-    fn: str | None,
     dry_run: bool | None,
     at: str | None,
     output_json: bool,
 ) -> None:
-    """Build FILE's @derive operations or a --pipeline reducer into a provider and install it.
+    """Build FILE's standalone @derive operations into a provider and install it.
 
     The Contracts and CaptureKinds the operations reach come from this instance
     (and --declares); the wheel is locked and built here, then installed as
     `provider install WHEEL --lock` would. Without --version the version derives
     from the file, so an edit is a new build and an unchanged file the same one.
-    With --pipeline NAME a plain Python reducer function is bound to NAME's pure
-    slot at one accepted coordinate without writing @derive boilerplate.
     With --move the build's registration and the Lines moved to it are one
     proposal: an observation-only settle grant across a pure build keeps settle.
+    For declarative pipelines, stage reducer code directly via
+    `cruxible pipeline stage` or `tx.stage(pipe, ...)`.
     """
 
     from cruxible_core.cli.provider_publish import publish_provider_file
 
     if only and not move:
         raise click.UsageError("--only names Lines to move; it requires --move")
-    if capability is not None and pipeline is None:
-        raise click.UsageError("--capability requires --pipeline")
-    if fn is not None and pipeline is None:
-        raise click.UsageError("--fn selects a reducer function; it requires --pipeline")
     with _json_refusals(
         output_json,
         default_code="cruxible.provider.publish_refused",
@@ -2763,9 +2736,6 @@ def publish_provider(  # noqa: PLR0913
                 offline=offline,
                 dry_run=dry_run,
                 at=at,
-                pipeline=pipeline,
-                capability=capability,
-                fn=fn,
             ),
             command_name="cruxible provider publish",
         )

@@ -12,8 +12,8 @@ Covers:
 4. Safe default ``code=`` inference from ``fn=``, ``if TYPE_CHECKING:`` allowance,
    refusals for lambda / closure / nested local / non-stdlib import / local relative
    import / post-``pipe.test()`` on-disk edit / ``code=`` + ``provider=`` mutual
-   exclusion, ``enable=True`` operational separation, and non-regression of legacy
-   ``pipe.publish_provider(...)``.
+   exclusion, ``enable=True`` operational separation, and retirement of legacy
+   ``pipe.publish_provider(...)`` and ``provider publish --pipeline``.
 """
 
 from __future__ import annotations
@@ -723,12 +723,17 @@ def test_staged_claim_type_successor_excluding_target_kind_shadows_accepted(
         gen.close()
 
 
-def test_legacy_publish_provider_workflow_remains_intact(
+def test_legacy_publish_provider_and_cli_pipeline_flag_retired(
     publisher: tuple[TestClient, CruxibleClient, str, Any, Path],  # noqa: F811
     tmp_path: Path,
 ) -> None:
-    """Existing two-step tx.stage(pipe) -> pipe.publish_provider() remains 100% intact in W3C-1."""
-    test_client, _sdk_transport, instance_id, _reviewer, runtime_wheel = publisher
+    """W3C-2 retires Pipeline.publish_provider() and `provider publish --pipeline`."""
+    from click.testing import CliRunner
+
+    from cruxible_core.cli.main import cli
+    from cruxible_core.cli.provider_publish import publish_provider_file
+
+    test_client, sdk_transport, instance_id, _reviewer, runtime_wheel = publisher
     cx = _make_sdk(test_client, instance_id, tmp_path / "ws")
     with cx.tx(because="Seed TicketV2 and feed contract") as seed:
         seed.add_definitions(
@@ -756,23 +761,81 @@ def test_legacy_publish_provider_workflow_remains_intact(
         outputs=TicketV2.emit(cx, fields=("status",), role="observation"),
         fn=lambda feed: [],
     )
-    # Step 1: stage Procedure only (no line options -> does NOT trigger safe code= inference!).
-    with cx.tx(because="Stage legacy procedure") as tx1:
-        tx1.stage(pipe)
+    assert not hasattr(Pipeline, "publish_provider")
+    assert not hasattr(pipe, "publish_provider")
+
+    reducer = tmp_path / "legacy_reduce.py"
+    reducer.write_text(
+        'def reduce_feed(feed):\n    return [{"id": "t1", "status": "open"}]\n',
+        encoding="utf-8",
+    )
+
+    # CLI rejects retired --pipeline / --capability / --fn flags on `provider publish`.
+    runner = CliRunner()
+    for bad_flag in (
+        ["--pipeline", "legacy.pipe"],
+        ["--capability", "x@1"],
+        ["--fn", "reduce_feed"],
+    ):
+        res = runner.invoke(cli, ["provider", "publish", str(reducer), *bad_flag])
+        assert res.exit_code != 0
+        assert "no such option" in res.output.lower()
+
+    # Replacement single-proposal workflow stages Procedure + CAS code + Line atomically.
+    with cx.tx(because="Stage replacement single-proposal pipeline") as tx1:
+        tx1.stage(
+            pipe,
+            code=reducer,
+            fn_name="reduce_feed",
+            line_name="legacy.pipe",
+            mandate="settle",
+            allow_create=True,
+            expires="P30D",
+        )
     assert tx1.receipt is not None
     assert tx1.receipt.status == "accepted"
 
-    # Step 2: publish_provider() works identically to pre-W3C-1!
-    reducer = tmp_path / "legacy_reduce.py"
-    reducer.write_text(
-        "import json\n\n"
-        "def reduce_feed(feed: bytes) -> list[dict]:\n"
-        '    return [{"id": "t1", "status": "open"}]\n',
+    # Standalone @derive provider publish remains strictly preserved.
+    standalone = tmp_path / "standalone_derive.py"
+    standalone.write_text(
+        "from cruxible_provider_runtime import derive\n\n"
+        "@derive(\n"
+        "    'legacy.standalone_echo',\n"
+        "    serves='legacy.standalone_echo',\n"
+        "    input_contract='legacy.standalone_in@1',\n"
+        "    output_contract='legacy.standalone_out@1',\n"
+        ")\n"
+        "def echo(value: str) -> dict[str, str]:\n"
+        '    """Echo one string value."""\n'
+        "    return {'echoed': value}\n",
         encoding="utf-8",
     )
-    installed = pipe.publish_provider(
-        reducer,
-        fn="reduce_feed",
+    declares = tmp_path / "declares.json"
+    declares.write_text(
+        json.dumps(
+            {
+                "contracts": [
+                    {
+                        "name": "legacy.standalone_in",
+                        "version": 1,
+                        "fields": {"value": {"type": {"kind": "string"}}},
+                    },
+                    {
+                        "name": "legacy.standalone_out",
+                        "version": 1,
+                        "fields": {"echoed": {"type": {"kind": "string"}}},
+                    },
+                ],
+                "capture_kinds": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    installed = publish_provider_file(
+        sdk_transport,
+        instance_id,
+        standalone,
+        declares=declares,
         runtime_wheel=runtime_wheel,
     )
     assert installed.install.build

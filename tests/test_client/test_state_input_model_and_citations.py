@@ -1812,35 +1812,12 @@ def test_live_line_run_state_input_model_accumulate_and_run_source_captures(
     assert test_doc is not None
     test_echo = test_doc["summary"][0]["digest_json"]
 
-    # Register, publish, bind Line + settle Mandate, and run live!
-    with cx.tx(because="Register sym.live_pipe pipeline") as tx_reg:
-        tx_reg.stage(pipe)
-    assert tx_reg.receipt is not None and tx_reg.receipt.status == "accepted"
-    pub = pipe.publish_provider(reducer_file, fn="reduce", runtime_wheel=runtime)
-    assert pub.install.registered, pub.install
-    pipe_bound = cx.pipeline(
-        "sym.live_pipe",
-        inputs=[
-            cx.file_input(
-                "feed",
-                capture_contract="sym.live_feed",
-                logical_source="sym.live_feed",
-                path="feeds/update.json",
-            ),
-            cx.state_input("items", model=Item),
-            cx.state_input("single_item", model=Item, subject="item-a"),
-            cx.state_input("retired_item", model=Item, subject="item-b"),
-        ],
-        outputs=[
-            Item.emit(cx, fields=["status", "tags", "aliases"], role="normative"),
-            Summary.emit(cx, role="normative"),
-        ],
-        fn=ns["reduce"],
-    )
-    with cx.tx(because="Bind sym.live_pipe Line and settle Mandate") as tx_bind:
+    # Stage Procedure, reducer code, Line, and settle Mandate atomically in one proposal!
+    with cx.tx(because="Stage sym.live_pipe pipeline, Line, and settle Mandate") as tx_bind:
         tx_bind.stage(
-            pipe_bound,
-            provider=pub,
+            pipe,
+            code=reducer_file,
+            fn_name="reduce",
             mandate="settle",
             allow_create=True,
             expires="P30D",

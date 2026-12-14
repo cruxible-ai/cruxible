@@ -10,7 +10,6 @@ tx.stage(pipe, ...)``.
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import inspect
 import json
@@ -1540,88 +1539,6 @@ def _validate_preserved_scope_covers_pipeline(
         )
 
 
-def _ast_contains_yield(node: ast.FunctionDef) -> bool:
-    stack: list[ast.AST] = list(node.body)
-    while stack:
-        current = stack.pop()
-        if isinstance(current, (ast.Yield, ast.YieldFrom)):
-            return True
-        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            continue
-        stack.extend(ast.iter_child_nodes(current))
-    return False
-
-
-def _ast_has_derive_decorator(tree: ast.Module) -> bool:
-    for node in tree.body:
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        for dec in node.decorator_list:
-            target = dec.func if isinstance(dec, ast.Call) else dec
-            if isinstance(target, ast.Name) and target.id == "derive":
-                return True
-            if isinstance(target, ast.Attribute) and target.attr == "derive":
-                return True
-    return False
-
-
-def _validate_pipeline_reducer_source(file: Path, *, fn: str | None) -> str:
-    """Validate reducer Python file and target function via AST before touching daemon state."""
-
-    if not file.is_file() or file.suffix != ".py":
-        raise PipelineError(f"{file} is not a Python file")
-    try:
-        text = file.read_bytes().decode("utf-8")
-        tree = ast.parse(text, filename=str(file))
-    except (OSError, UnicodeDecodeError, SyntaxError) as exc:
-        raise PipelineError(f"{file.name}: cannot parse Python source ({exc})") from exc
-
-    if _ast_has_derive_decorator(tree):
-        raise PipelineError(
-            f"{file.name} already defines an explicit @derive operation; omit --pipeline to "
-            "publish it directly, or remove @derive to bind it to a pipeline"
-        )
-
-    top_defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {
-        node.name: node
-        for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
-    if fn is not None:
-        chosen = top_defs.get(fn)
-        if chosen is None:
-            available = ", ".join(sorted(top_defs)) or "none"
-            raise PipelineError(
-                f"{file.name}: --fn {fn!r} not found as a top-level function (found: {available})"
-            )
-    else:
-        public_defs = [node for name, node in top_defs.items() if not name.startswith("_")]
-        if len(public_defs) == 0:
-            raise PipelineError(
-                f"{file.name}: defines no top-level reducer function; define one function "
-                "or pass fn='FUNC'"
-            )
-        if len(public_defs) > 1:
-            names = ", ".join(sorted(node.name for node in public_defs))
-            raise PipelineError(
-                f"{file.name}: defines multiple top-level functions ({names}); pass fn='FUNC' "
-                "to select the reducer"
-            )
-        chosen = public_defs[0]
-
-    if isinstance(chosen, ast.AsyncFunctionDef):
-        raise PipelineError(
-            f"{file.name}: reducer {chosen.name!r} is async; pipeline reducers must be plain "
-            "synchronous functions"
-        )
-    if _ast_contains_yield(chosen):
-        raise PipelineError(
-            f"{file.name}: reducer {chosen.name!r} is a generator; pipeline reducers must return "
-            "their output directly"
-        )
-    return chosen.name
-
-
 def _validate_file_input_capture_contract(
     pipeline_name: str, cc_name: str, contract: CaptureContractAny
 ) -> None:
@@ -2176,19 +2093,6 @@ class _SynthesizedMembers:
     extra_capture_contracts_to_author: tuple[CaptureContractInputRecord, ...] = ()
     extra_capabilities_to_author: tuple[tuple[str, int, str, str, str], ...] = ()
     step_specs: tuple[_SynthesizedStepInfo, ...] = ()
-
-
-def _has_provider_definitions(synth: _SynthesizedMembers) -> bool:
-    """Return True when ``synth`` has additive reducer definitions to stage before publishing."""
-
-    return bool(
-        synth.contracts_to_author
-        or synth.input_capture_contracts_to_author
-        or synth.capture_contract_to_author is not None
-        or synth.extra_capture_contracts_to_author
-        or synth.capability_to_author is not None
-        or synth.extra_capabilities_to_author
-    )
 
 
 def _resolve_emit_specs(
@@ -5203,158 +5107,6 @@ class Pipeline:
                 current=current,
             )
 
-    def publish_provider(
-        self,
-        file: str | Path,
-        *,
-        fn: str | None = None,
-        name: str | None = None,
-        version: str | None = None,
-        move: bool = False,
-        only: Sequence[str] = (),
-        control_domain: str = "operator",
-        runtime_wheel: str | Path | None = None,
-        wheelhouse: str | Path | None = None,
-        dependency_wheels: Sequence[str | Path] = (),
-        build_dependency_wheels: Sequence[str | Path] = (),
-        declares: str | Path | None = None,
-        offline: bool = False,
-        dry_run: bool | None = None,
-        at: str | None = None,
-    ) -> Any:
-        """Build and install a plain reducer file against this pipeline via the installed publisher.
-
-        On a successor, submit its additive reducer definitions first via ``cx.tx``.
-        When approval is pending or on a dry run with pending definitions, return that
-        ``TxReceipt``. Rebuild the pipeline at the accepted head and publish again.
-
-        Discovers the ``cruxible.publisher`` ``provider_file`` entry point rather
-        than duplicating wheel packaging inside ``cruxible-client`` or importing
-        the daemon package directly.
-        """
-
-        from importlib.metadata import entry_points
-
-        eps = entry_points(group="cruxible.publisher").select(name="provider_file")
-        publisher_ep = next(iter(eps), None)
-        if publisher_ep is None:
-            raise PipelineError(
-                "publish_provider() requires the cruxible package in this environment; "
-                f"run `cruxible provider publish {file} --pipeline {self.name}` instead"
-            )
-        publish_provider_file = publisher_ep.load()
-
-        # Default fn from the bound Python function on this Pipeline when omitted.
-        effective_fn = fn
-        if effective_fn is None and self._fn is not None:
-            bound_name = getattr(self._fn, "__name__", None)
-            if isinstance(bound_name, str) and bound_name and bound_name != "<lambda>":
-                effective_fn = bound_name
-
-        # Validate the reducer file and target function via AST BEFORE touching daemon
-        # state (so an invalid fn= never commits an additive shape-definition half-generation).
-        reducer_path = Path(file)
-        _validate_pipeline_reducer_source(reducer_path, fn=effective_fn)
-
-        # Resolve caller's selector against a pinned session BEFORE branching on
-        # additive definitions, keeping internal post-acceptance receipt coordinates
-        # strictly separate from caller-supplied selectors.
-        caller_at: str | None = self._cx._resolve_source_at(at) if self._cx._pinned else at
-        publish_at: str | None = caller_at
-
-        synth = self._synthesize()
-        plan = synth.plan
-        # An initial pipeline is registered before its first publish. For a successor,
-        # establish only its new immutable vocabulary before building the new reducer.
-        # The Procedure, QueryDefinitions, evidence rules, Lines and Mandates move
-        # together in tx.stage. Check actual provider definitions rather than
-        # plan.created_artifacts so a retry when only a QueryDefinition remains to be
-        # created never prepares or submits an empty changeset.
-        if f"Procedure:{self.name}" in plan.revised_artifacts and _has_provider_definitions(synth):
-            provider_defs = _provider_definition_inputs(synth)
-            if provider_defs:
-                self._assert_coordinate_current()
-                if wheelhouse is not None and not Path(wheelhouse).is_dir():
-                    raise PipelineError(f"--wheelhouse {wheelhouse} is not a directory")
-                if self._cx._pinned:
-                    if self.coordinate != self._cx.coordinate:
-                        raise PipelineError(
-                            "Staging reducer definitions requires the pipeline publish coordinate."
-                        )
-                elif caller_at is not None:
-                    from cruxible_client.contracts.get_reads import GetRequest
-
-                    selected = self._cx._client.get(
-                        self._cx._instance_id,
-                        request=GetRequest(
-                            ref=f"Procedure:{self.name}",
-                            detail="proof",
-                            at=caller_at,
-                            surface="sdk",
-                            full_coordinate=True,
-                        ),
-                    )
-                    if (
-                        selected.accepted_coordinate is None
-                        or selected.accepted_coordinate.git_oid != self.coordinate.git_oid
-                    ):
-                        raise PipelineError(
-                            "Staging reducer definitions requires the pipeline publish coordinate."
-                        )
-                with self._cx.tx(
-                    because=f"Define reducer shapes for {plan.capability_ref}.",
-                    dry_run=bool(dry_run),
-                    at=self.coordinate,
-                ) as tx:
-                    tx.add_definitions(*provider_defs)
-                receipt = tx.receipt
-                assert receipt is not None
-                if dry_run or receipt.status not in ("accepted", "unchanged"):
-                    return receipt
-                if receipt.coordinate is not None:
-                    publish_at = receipt.coordinate.git_oid
-                    if not self._cx._pinned:
-                        self._coordinate = AcceptedCoordinate.model_validate(
-                            receipt.coordinate.model_dump(mode="json")
-                        )
-                        self._cached_synth = None
-                        self._cached_synth_strict = False
-
-        published = publish_provider_file(
-            self._cx._client,
-            self._cx._instance_id,
-            reducer_path,
-            name=name,
-            version=version,
-            move=move,
-            only=tuple(sorted(set(only))),
-            control_domain=control_domain,
-            wheelhouse=wheelhouse,
-            runtime_wheel=None if runtime_wheel is None else Path(runtime_wheel),
-            dependency_wheels=tuple(Path(p) for p in dependency_wheels),
-            build_dependency_wheels=tuple(Path(p) for p in build_dependency_wheels),
-            declares=None if declares is None else Path(declares),
-            offline=offline,
-            dry_run=dry_run,
-            at=publish_at,
-            pipeline=self.name,
-            capability=plan.capability_ref,
-            pipeline_meta=synth.reducer_metadata,
-            fn=effective_fn,
-        )
-        # Refresh this draft's coordinate and clear cached synthesis after a non-dry-run
-        # publish so a subsequent retry or tx.stage(pipe, ...) re-synthesizes at head.
-        if not dry_run and not self._cx._pinned:
-            head = self._cx._client.head(self._cx._instance_id)
-            if head.coordinate is not None:
-                self._coordinate = AcceptedCoordinate.model_validate(
-                    head.coordinate.model_dump(mode="json")
-                )
-                self._last_preview = None
-                self._cached_synth = None
-                self._cached_synth_strict = False
-        return published
-
 
 def build_pipeline_target(
     *,
@@ -6387,9 +6139,8 @@ def compile_pipeline_definitions(
         operation=operation,
         step_names=pipe._step_order,
     )
-    has_line_options = bool(
+    has_explicit_line_options = bool(
         eff_bindings
-        or code is not None
         or schedule is not None
         or line_name is not None
         or parameters is not None
@@ -6402,6 +6153,12 @@ def compile_pipeline_definitions(
         or scope is not None
         or trigger_name is not None
         or findings is not None
+    )
+    has_direct_capture_input = any(
+        isinstance(inp, SourcePipelineInput) and inp.source_id is None for inp in pipe.inputs
+    )
+    has_line_options = bool(
+        has_explicit_line_options or (code is not None and not has_direct_capture_input)
     )
 
     members: list[WriteDefinitionInput] = _synth_to_inputs(

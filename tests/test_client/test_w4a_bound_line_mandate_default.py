@@ -454,14 +454,11 @@ def test_bound_line_default_propose_vs_explicit_settle_and_renewal_e2e(
         outputs=ObsFinding.emit(cx, role="observation"),
         fn=lambda feed: [],
     )
-    with cx.tx(because="Register observation pipeline") as tx:
-        tx.stage(obs_pipe)
-    obs_pub = obs_pipe.publish_provider(obs_reducer, fn="reduce_obs", runtime_wheel=runtime)
-
-    with cx.tx(because="Bind observation Line with omitted mandate=") as tx:
+    with cx.tx(because="Stage observation pipeline and Line with omitted mandate=") as tx:
         tx.stage(
             obs_pipe,
-            provider=obs_pub.install.build,
+            code=obs_reducer,
+            fn_name="reduce_obs",
             line_name="w4a.obs_default",
             expires="P14D",
         )
@@ -495,14 +492,11 @@ def test_bound_line_default_propose_vs_explicit_settle_and_renewal_e2e(
         outputs=ReleaseGate.emit(cx, role="normative"),
         fn=lambda feed: [],
     )
-    with cx.tx(because="Register normative release gate pipeline") as tx:
-        tx.stage(gate_pipe)
-    gate_pub = gate_pipe.publish_provider(gate_reducer, fn="reduce_gate", runtime_wheel=runtime)
-
-    with cx.tx(because="Bind normative Line with omitted mandate=") as tx:
+    with cx.tx(because="Stage normative pipeline and Line with omitted mandate=") as tx:
         tx.stage(
             gate_pipe,
-            provider=gate_pub.install.build,
+            code=gate_reducer,
+            fn_name="reduce_gate",
             line_name="w4a.gate_propose",
             expires="P14D",
         )
@@ -542,15 +536,12 @@ def test_bound_line_default_propose_vs_explicit_settle_and_renewal_e2e(
         outputs=ReleaseGate.emit(cx, role="normative"),
         fn=lambda feed: [],
     )
-    with cx.tx(because="Register explicit-settle pipeline") as tx:
-        tx.stage(settle_pipe)
-    settle_pub = settle_pipe.publish_provider(gate_reducer, fn="reduce_gate", runtime_wheel=runtime)
-
     fixed_expiry = "2028-08-01T00:00:00Z"
-    with cx.tx(because="Bind Line with explicit mandate='settle'") as tx:
+    with cx.tx(because="Stage pipeline and Line with explicit mandate='settle'") as tx:
         tx.stage(
             settle_pipe,
-            provider=settle_pub.install.build,
+            code=gate_reducer,
+            fn_name="reduce_gate",
             line_name="w4a.gate_auto",
             mandate="settle",
             mandate_name="w4a.gate_auto.m1",

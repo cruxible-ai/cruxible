@@ -349,6 +349,9 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     ("NextResult", "evaluation_time"): "EVALUATION INSTANT",
     ("PlaybillNextResultV2", "evaluation_time"): "EVALUATION INSTANT",
     ("ProcedureRunState", "evaluation_time"): "EVALUATION INSTANT",
+    ("ProcedureRunReplayResult", "evaluation_time"): "EVALUATION INSTANT",
+    ("ProcedureRunReplayInputs", "evaluation_time"): "EVALUATION INSTANT",
+    ("ProcedureRunReplayFileCapture", "observed_at"): "EVALUATION INSTANT",
     # When the daemon last tried to push. An assertion about an attempt, not a
     # coordinate: the mirror is a copy of accepted state and its timing orders
     # nothing.

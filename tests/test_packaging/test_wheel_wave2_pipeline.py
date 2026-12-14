@@ -9,11 +9,9 @@ wheel:
    paths and duplicate implicit key ClaimType writes in one preview pass.
 2. Declarative single-target ``cx.pipeline(...)`` authoring (F5.1) plus
    procedure emission details in ``cruxible proposal review``.
-3. Plain Python reducer publication (zero ``@derive``, zero runtime imports) via
-   ``cruxible provider publish --pipeline ... --offline`` on unmodified
-   ``cruxible-provider-runtime==0.6.0``, idempotent unchanged republish, and
-   edited-reducer republish producing a distinct version and build with
-   unchanged schema identities.
+3. Plain Python reducer staging (zero ``@derive``, zero runtime imports) via
+   single-proposal ``tx.stage(pipe, code=...)``, followed by edited-reducer
+   succession with unchanged schema identities.
 4. Independently reviewed Line binding and Run 1 settling directly under a
    Mandate.
 5. First-class automation succession (``pipe_v2.succeed(...)``) carrying the
@@ -25,7 +23,6 @@ wheel:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
@@ -225,8 +222,12 @@ with Cruxible.connect() as cx:
 
 _SCRIPT_2_AUTHOR_PIPELINE = r"""
 import json
+import sys
+from pathlib import Path
 
 from cruxible_client import Cruxible
+
+reducer_path = Path(sys.argv[1])
 
 with Cruxible.connect() as cx:
     pipe = cx.pipeline(
@@ -246,16 +247,30 @@ with Cruxible.connect() as cx:
         rationale="Author declarative sec.triage pipeline from wheel gate.",
     )
     with cx.tx(because="Preview sec.triage pipeline.", dry_run=True) as prev_tx:
-        prev_tx.stage(pipe)
+        prev_tx.stage(
+            pipe,
+            code=reducer_path,
+            fn_name="reduce",
+            mandate="settle",
+            allow_create=True,
+            expires="P30D",
+        )
     assert prev_tx.receipt is not None and prev_tx.receipt.status in (
         "would_accept",
         "would_await_approval",
     ), prev_tx.receipt
     with cx.tx(
-        because="Author declarative sec.triage pipeline from wheel gate.",
+        because="Stage declarative sec.triage pipeline, CAS code, and Line from wheel gate.",
         accept="never",
     ) as tx:
-        tx.stage(pipe)
+        tx.stage(
+            pipe,
+            code=reducer_path,
+            fn_name="reduce",
+            mandate="settle",
+            allow_create=True,
+            expires="P30D",
+        )
     assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
     plan = pipe.plan()
     print(
@@ -331,12 +346,13 @@ with Cruxible.connect() as cx:
 _SCRIPT_5_VERIFY_SCHEMA_AND_SUCCEED = r"""
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 from cruxible_client import Cruxible
 
 expected_plan = json.loads(sys.argv[1])
-pub2_build = sys.argv[2]
+reducer_path = Path(sys.argv[2])
 
 with Cruxible.connect() as cx:
     pipe_same = cx.pipeline(
@@ -353,7 +369,7 @@ with Cruxible.connect() as cx:
             create="if_absent",
         ),
         description="Triage advisories into sec.advisory status Claims.",
-        rationale="Verify unchanged schema identities after reducer republish.",
+        rationale="Verify unchanged schema identities after reducer edit.",
     )
     plan_after = pipe_same.plan()
     assert plan_after.input_contract == expected_plan["input_contract"]
@@ -379,13 +395,14 @@ with Cruxible.connect() as cx:
         rationale="Succeed sec.triage automation onto advisories_v2 feed and v2 reducer.",
     )
     with cx.tx(
-        because="Succeed sec.triage onto v2 feed and v2 reducer build.",
+        because="Succeed sec.triage onto v2 feed and v2 reducer code.",
         dry_run=True,
     ) as prev_tx:
         prev_tx.stage(
             pipe_v2,
+            code=reducer_path,
+            fn_name="reduce",
             carry_lines=True,
-            bindings={"reduce": f"{pub2_build}#sec.triage.reduce"},
         )
     assert prev_tx.receipt is not None and prev_tx.receipt.status in (
         "would_accept",
@@ -393,13 +410,14 @@ with Cruxible.connect() as cx:
     ), prev_tx.receipt
 
     with cx.tx(
-        because="Succeed sec.triage onto v2 feed and v2 reducer build.",
+        because="Succeed sec.triage onto v2 feed and v2 reducer code.",
         accept="never",
     ) as succ_tx:
         succ_tx.stage(
             pipe_v2,
+            code=reducer_path,
+            fn_name="reduce",
             carry_lines=True,
-            bindings={"reduce": f"{pub2_build}#sec.triage.reduce"},
         )
     assert succ_tx.receipt is not None and succ_tx.receipt.proposal_id is not None, succ_tx.receipt
     print(json.dumps({"succeed_proposal_id": succ_tx.receipt.proposal_id}))
@@ -674,10 +692,6 @@ def test_installed_wheel_wave2_pipeline_publish_succeed_renew_gate(
     venv_root = installed_wheel_env.venv.resolve()
     repo_root = REPO_ROOT.resolve()
 
-    dep_flags: list[str] = []
-    for path in (*wheel_offline_wheelhouse.runtime_deps, *wheel_offline_wheelhouse.build_deps):
-        dep_flags.extend(["--dependency", str(path)])
-
     def approve_as_reviewer(reviewer_env: dict[str, str], proposal_id: str) -> None:
         approved = _run(
             [cli_bin, "proposal", "approve", proposal_id, "--yes", "--json"],
@@ -730,10 +744,14 @@ def test_installed_wheel_wave2_pipeline_publish_succeed_renew_gate(
         assert not core_file.is_relative_to(repo_root)
         approve_as_reviewer(reviewer_env, str(out1["seed_proposal_id"]))
 
-        # 3. Author declarative cx.pipeline(...) and inspect procedure review summary.
+        # 3. Stage declarative cx.pipeline(...) + plain Python reducer + Line in ONE proposal
+        #    and inspect procedure review summary.
+        reducer = workspace / "triage.py"
+        reducer.write_text(_REDUCER_V1, encoding="utf-8")
+
         script2 = workspace / "s2_pipeline.py"
         script2.write_text(_SCRIPT_2_AUTHOR_PIPELINE, encoding="utf-8")
-        res2 = _run([cli_bin, "python", str(script2)], cwd=workspace, env=base_env)
+        res2 = _run([cli_bin, "python", str(script2), str(reducer)], cwd=workspace, env=offline_env)
         out2 = _parse_last_json(res2.stdout)
         pipe_proposal_id = str(out2["proposal_id"])
         plan_before = out2["plan"]
@@ -746,7 +764,14 @@ def test_installed_wheel_wave2_pipeline_publish_succeed_renew_gate(
         review_payload = json.loads(review_res.stdout)
         definitions = review_payload.get("definitions", [])
         def_kinds = {item["kind"] for item in definitions}
-        assert {"Contract", "CaptureContract", "Capability", "Procedure"} == def_kinds
+        assert {
+            "Contract",
+            "CaptureContract",
+            "Capability",
+            "Procedure",
+            "Line",
+            "ProcedureMandate",
+        } <= def_kinds
         proc_defs = [
             item
             for item in definitions
@@ -774,69 +799,7 @@ def test_installed_wheel_wave2_pipeline_publish_succeed_renew_gate(
         assert self_approve.returncode != 0, self_approve.stdout + self_approve.stderr
         approve_as_reviewer(reviewer_env, pipe_proposal_id)
 
-        # 4. Publish plain Python reducer via --pipeline (offline, zero @derive).
-        reducer = workspace / "triage.py"
-        reducer.write_text(_REDUCER_V1, encoding="utf-8")
-        v1_digest = "sha256:" + hashlib.sha256(_REDUCER_V1.encode("utf-8")).hexdigest()
-
-        pub1_res = _run(
-            [
-                cli_bin,
-                "provider",
-                "publish",
-                str(reducer),
-                "--pipeline",
-                "sec.triage",
-                "--offline",
-                "--runtime-wheel",
-                str(wheel_offline_wheelhouse.runtime_wheel),
-                *dep_flags,
-                "--json",
-            ],
-            cwd=workspace,
-            env=offline_env,
-        )
-        pub1 = json.loads(pub1_res.stdout)
-        assert pub1["package"]["pipeline"] == "sec.triage", pub1
-        assert pub1["package"]["source_digest"] == v1_digest, pub1
-        assert pub1["package"]["operations"] == ["sec.triage.reduce"], pub1
-        assert pub1["install"]["status"] == "awaiting_approval", pub1
-        approve_as_reviewer(reviewer_env, str(pub1["install"]["proposal_id"]))
-
-        # Repeat publish unchanged -> exact same version & build, status ready.
-        pub1_repeat_res = _run(
-            [
-                cli_bin,
-                "provider",
-                "publish",
-                str(reducer),
-                "--pipeline",
-                "sec.triage",
-                "--offline",
-                "--runtime-wheel",
-                str(wheel_offline_wheelhouse.runtime_wheel),
-                *dep_flags,
-                "--json",
-            ],
-            cwd=workspace,
-            env=offline_env,
-        )
-        pub1_repeat = json.loads(pub1_repeat_res.stdout)
-        assert pub1_repeat["package"]["version"] == pub1["package"]["version"]
-        assert pub1_repeat["install"]["build"] == pub1["install"]["build"]
-        assert pub1_repeat["install"]["status"] == "ready"
-
-        # 5. Bind Line + settle Mandate, independently approve, and Run 1.
-        script3 = workspace / "s3_bind_line.py"
-        script3.write_text(_SCRIPT_3_BIND_LINE, encoding="utf-8")
-        res3 = _run(
-            [cli_bin, "python", str(script3), str(pub1["install"]["build"])],
-            cwd=workspace,
-            env=base_env,
-        )
-        out3 = _parse_last_json(res3.stdout)
-        approve_as_reviewer(reviewer_env, str(out3["line_proposal_id"]))
-
+        # 4. Run 1 settles directly under the approved Mandate.
         script4 = workspace / "s4_run1.py"
         script4.write_text(_SCRIPT_4_RUN_AND_CHECK_1, encoding="utf-8")
         _run([cli_bin, "python", str(script4)], cwd=workspace, env=base_env)
@@ -849,35 +812,9 @@ def test_installed_wheel_wave2_pipeline_publish_succeed_renew_gate(
         )
         assert open_after_run1["entries"] == [], open_after_run1
 
-        # 6. Edit reducer logic -> republish -> distinct version & build.
+        # 5. Edit reducer logic, verify unchanged schema identities, and succeed onto v2.
         reducer.write_text(_REDUCER_V2, encoding="utf-8")
-        v2_digest = "sha256:" + hashlib.sha256(_REDUCER_V2.encode("utf-8")).hexdigest()
 
-        pub2_res = _run(
-            [
-                cli_bin,
-                "provider",
-                "publish",
-                str(reducer),
-                "--pipeline",
-                "sec.triage",
-                "--offline",
-                "--runtime-wheel",
-                str(wheel_offline_wheelhouse.runtime_wheel),
-                *dep_flags,
-                "--json",
-            ],
-            cwd=workspace,
-            env=offline_env,
-        )
-        pub2 = json.loads(pub2_res.stdout)
-        assert pub2["package"]["version"] != pub1["package"]["version"]
-        assert pub2["install"]["build"] != pub1["install"]["build"]
-        assert pub2["package"]["source_digest"] == v2_digest
-        assert pub2["install"]["status"] == "awaiting_approval"
-        approve_as_reviewer(reviewer_env, str(pub2["install"]["proposal_id"]))
-
-        # 7. Verify unchanged schema identities, then succeed onto v2 feed & reducer build.
         script5 = workspace / "s5_succeed.py"
         script5.write_text(_SCRIPT_5_VERIFY_SCHEMA_AND_SUCCEED, encoding="utf-8")
         res5 = _run(
@@ -886,10 +823,10 @@ def test_installed_wheel_wave2_pipeline_publish_succeed_renew_gate(
                 "python",
                 str(script5),
                 json.dumps(plan_before),
-                str(pub2["install"]["build"]),
+                str(reducer),
             ],
             cwd=workspace,
-            env=base_env,
+            env=offline_env,
         )
         out5 = _parse_last_json(res5.stdout)
         approve_as_reviewer(reviewer_env, str(out5["succeed_proposal_id"]))

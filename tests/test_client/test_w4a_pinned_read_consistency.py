@@ -1049,14 +1049,11 @@ def test_pinned_accepted_definition_previews_refuse_historical_and_allow_live_he
             pass
 
 
-def test_pinned_publish_provider_enforces_selector_before_branching(
+def test_pinned_pipeline_staging_enforces_selector_before_branching(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """H5: Pipeline.publish_provider resolves at= against pin A before branching."""
-    import importlib.metadata
-    from types import SimpleNamespace
-
+    """H5: Pinned pipeline staging resolves at= against pin A before branching."""
     from cruxible_client.contracts.authoring.inputs import CaptureContractInput
     from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 
@@ -1101,26 +1098,7 @@ def test_pinned_publish_provider_enforces_selector_before_branching(
         reducer = tmp_path / "h5_red.py"
         reducer.write_text("def reduce(feed):\n    return []\n", encoding="utf-8")
 
-        captured_at: list[str | None] = []
-
-        def _fake_publish(*_args: object, **kwargs: object) -> object:
-            captured_at.append(kwargs.get("at") if isinstance(kwargs.get("at"), str) else None)
-            return SimpleNamespace(ok=True, at=kwargs.get("at"))
-
-        class _FakeEP:
-            name = "provider_file"
-
-            def load(self) -> object:
-                return _fake_publish
-
-        class _FakeEPs:
-            def select(self, *, name: str) -> list[_FakeEP]:
-                return [_FakeEP()] if name == "provider_file" else []
-
-        monkeypatch.setattr(importlib.metadata, "entry_points", lambda *, group: _FakeEPs())
-
-        # Branch 1 (no additive provider defs): omitted at= passes coord_a.git_oid (not None!),
-        # conflicting at=coord_b.git_oid refuses before calling publish_provider_file.
+        # Branch 1: cross-pin target refuses immediately on snap_a.pipeline(...).
         snap_a = cx.at(coord_a)
         with pytest.raises(ValueError) as exc_foreign_target:
             snap_a.pipeline(
@@ -1132,21 +1110,8 @@ def test_pinned_publish_provider_enforces_selector_before_branching(
             exc_foreign_target.value, pinned=coord_a, target_token=coord_b.git_oid
         )
 
-        pipe_no_add = snap_a.pipeline(
-            "h5.pipe",
-            inputs=[feed],
-            outputs=snap_a.target(Advisory, fields=("status",), role="normative"),
-        )
-        pipe_no_add.publish_provider(reducer, fn="reduce", dry_run=True)
-        assert captured_at == [coord_a.git_oid]
-
-        with pytest.raises(ValueError) as exc_pub_no_add:
-            pipe_no_add.publish_provider(reducer, fn="reduce", dry_run=True, at=coord_b.git_oid)
-        _assert_pinned_conflict(exc_pub_no_add.value, pinned=coord_a, target_token=coord_b.git_oid)
-        assert len(captured_at) == 1
-
-        # Branch 2 (additive provider defs required): conflicting at=coord_b.git_oid refuses
-        # immediately with gen-566 pinned conflict BEFORE issuing any B proof read.
+        # Branch 2: conflicting at=coord_b.git_oid on snap_a.tx refuses immediately
+        # BEFORE issuing any B proof read or staging calls.
         pipe_add = snap_a.pipeline(
             "h5.pipe",
             inputs=[feed],
@@ -1160,9 +1125,16 @@ def test_pinned_publish_provider_enforces_selector_before_branching(
             return real_get(inst, request=request)  # type: ignore[arg-type]
 
         monkeypatch.setattr(cx._client, "get", _spy_get)
-        with pytest.raises(ValueError) as exc_pub_add:
-            pipe_add.publish_provider(reducer, fn="reduce", dry_run=True, at=coord_b.git_oid)
-        _assert_pinned_conflict(exc_pub_add.value, pinned=coord_a, target_token=coord_b.git_oid)
+        with pytest.raises(ValueError) as exc_stage_conflict:
+            with snap_a.tx(
+                because="Conflicting pin selector on dry-run stage",
+                dry_run=True,
+                at=coord_b.git_oid,
+            ) as tx_bad:
+                tx_bad.stage(pipe_add, code=reducer, fn_name="reduce")
+        _assert_pinned_conflict(
+            exc_stage_conflict.value, pinned=coord_a, target_token=coord_b.git_oid
+        )
         assert get_calls == [], f"expected no proof read before pin conflict refusal: {get_calls}"
     finally:
         for _ in gen:

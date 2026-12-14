@@ -21,7 +21,7 @@ from cruxible_client.contracts.primitives import canonical_json
 
 AUTHORING_WIRE_CATALOG_VERSION = 1
 AUTHORING_WIRE_CONTRACT_CATALOG_DIGEST = (
-    "sha256:4e07cc521ceef23a37157c213aff62d99e64ae05c8106fb1d665e325b0e462ff"
+    "sha256:f692d0f0725506e67bbf4d7171c82de8e72eb46667e8a926c4eeff86bc1e8957"
 )
 
 AUTHORING_WIRE_MODEL_NAMES = (

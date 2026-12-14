@@ -51,17 +51,18 @@ with Cruxible.connect() as cx:
             "policy": cx.state_input("policy", model=SyncPolicy, field="paused", subject="default"),
         },
         fn=sync_batch,
+        output=Emit(Part, fields=("state", "tags")),
         refusals={"sync_paused": "Paused by policy", "coverage_uncertain": "Outside routine coverage"},
     )
-    rows, verdict = pipe.test(feed={"items": [{"id": "p1"}]}, policy={"subject": "catalog.sync_policy/default", "value": False})
+    res = pipe.test(feed={"items": [{"id": "p1"}]}, policy={"subject": "catalog.sync_policy/default", "value": False})
     with cx.tx(because="Register catalog.sync_batch pipeline", accept="never") as tx:
-        tx.stage(pipe)  # later pass provider="pkg/0.1.0", mandate="settle", expires="P30D"
+        tx.stage(pipe, mandate="settle", expires="P30D")
 ```
 
-- `cx.state_input("items", model=M)` (no `field=`) yields `list[dict]` (`subject_id` + fields, `list[T]`) in `pipe.test()` and `line run`; `field="..."` + `subject="id"` yields `{subject, value}`. `CaptureView` has `.text`, `.decode(...)`, `.raw_bytes`, `.json()`. Missing `file_input` contracts auto-synthesize.
-- Reducers return wire dicts (`list[T]` for `cardinality="many"`, including `[]`) plus optional `holds` (`[{"target", "reason"}]`) for inbox holds while settling eligible rows. Revisions clear `based_on`; use `Field(revision_evidence="accumulate")` to keep citations.
-- Publish via `pipe.publish_provider(FILE, wheelhouse=DIR)` (defaults `fn` to reducer name, refreshes `pipe`). If additive Contracts/Capabilities return `Intent`, accept it, rebuild `pipe` at head, and re-publish.
-- **Succession & mandates:** `tx.stage(pipe, provider=build, carry_lines=True)` carries Mandates as `propose` (`renew_mandate=True` ONLY for non-widening observation renewals). Replace settle Mandates via `replace_mandate="old"`, `mandate="settle"`, `mandate_name="new"`, `scope="from_pipeline"`, `expires=` / `expires_at="2028-..."` (`enable=True`, `line_name=` for multiple Lines). Advanced: `cruxible_client.advanced`.
+- `cx.state_input("items", model=M)` (no `field=`) yields `list[dict]` (`subject_id` + fields) in `pipe.test()` and `line run`; `field=` + `subject=` yields `{subject, value}`. `CaptureView` has `.text`, `.decode(...)`, `.raw_bytes`, `.json()`.
+- Reducers return wire dicts (`list[T]` for `cardinality="many"`, including `[]`) + optional `holds` (`[{"target", "reason"}]`). Revisions clear `based_on`; use `Field(revision_evidence="accumulate")` to keep citations.
+- Stage code, Procedure, Line, and Mandate in one proposal via `tx.stage(pipe, ...)` or `cruxible pipeline plan|test|stage|replay TARGET` (`code=` inferred or explicit `.py`/`.whl`). Optional row types: `pipe.write_types(cx)` / `--write-types`.
+- **Succession & mandates:** `tx.stage(pipe, carry_lines=True)` carries Mandates as `propose` (`renew_mandate=True` only for non-widening observation renewals). Replace settle Mandates via `replace_mandate="old"`, `mandate="settle"`, `mandate_name="new"`, `scope="from_pipeline"`, `expires=` / `expires_at=` (`enable=True`, `line_name=`). Advanced: `cruxible_client.advanced`.
 
 ## 3. Positive routine coverage and structured holds
 

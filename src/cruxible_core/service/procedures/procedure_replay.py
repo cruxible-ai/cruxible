@@ -928,9 +928,7 @@ def service_replay_playbill_procedure_run(
         out_payload = driver_result.envelope.output or {}
         reduced_wire = out_payload.get("reduced")
         encoded_body = (
-            reduced_wire.get("content_base64") or reduced_wire.get("body_base64")
-            if isinstance(reduced_wire, Mapping)
-            else None
+            reduced_wire.get("content_base64") if isinstance(reduced_wire, Mapping) else None
         )
         if isinstance(encoded_body, str):
             raw_body = base64.b64decode(encoded_body)

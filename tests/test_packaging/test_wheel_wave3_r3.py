@@ -271,16 +271,10 @@ with Cruxible.connect() as cx:
 _SCRIPT_4_BIND_LINES = r"""
 import json
 import sys
+from pathlib import Path
 from cruxible_client import Cruxible
-from cruxible_client.contracts.authoring.inputs import (
-    LineInput,
-    ProcedureMandateInput,
-    TriggerInput,
-)
-from cruxible_client.contracts.procedures.line_specs import LineFindings
-from cruxible_client.contracts.authoring.models import CaptureLandingByNameSchedule
 
-pub_build = sys.argv[1]
+reducer_path = Path(sys.argv[1])
 
 with Cruxible.connect() as cx:
     pipe = cx.pipeline(
@@ -304,24 +298,43 @@ with Cruxible.connect() as cx:
             "ambiguous_waiver": "Multiple active waivers conflict for one or more advisories.",
         },
     )
-    # 1. Manual/direct remote-source Line for Gate A.
+    # 1. Stage CAS reducer code + manual remote-source Line for Gate A.
     with cx.tx(
-        because="Bind direct remote-source multi-target Line.",
+        because="Stage CAS reducer and bind direct remote-source multi-target Line.",
         accept="never",
     ) as manual_tx:
         manual_tx.stage(
             pipe,
+            code=reducer_path,
+            fn_name="reduce",
             line_name="sec.multi_line",
-            provider=pub_build,
             mandate="settle",
             allow_create=True,
             expires="P30D",
         )
     assert manual_tx.receipt is not None and manual_tx.receipt.proposal_id is not None
+    print(json.dumps({"manual_line_proposal_id": manual_tx.receipt.proposal_id}))
+"""
 
-    # 2. Trigger-driven Line (same pipeline & provider) for F6.3 Crash Gates 1 & 2.
-    from cruxible_client.contracts.authoring.models import MandateScopeAuthoring
+_SCRIPT_4B_BIND_TRIG_LINE = r"""
+import json
+from cruxible_client import Cruxible
+from cruxible_client.contracts.authoring.inputs import (
+    LineInput,
+    ProcedureMandateInput,
+    TriggerInput,
+)
+from cruxible_client.contracts.authoring.models import (
+    CaptureLandingByNameSchedule,
+    MandateScopeAuthoring,
+)
+from cruxible_client.contracts.procedures.line_specs import LineFindings
 
+with Cruxible.connect() as cx:
+    pin = cx._get("Line:sec.multi_line", "proof", None, None).proof["envelope"]["bindings"][
+        "reduce"
+    ]
+    reduce_binding = f"{pin['build']['target']['name']}#{pin['operation']}"
     with cx.tx(
         because="Bind capture-landing Trigger Line for F6.3 crash gates.",
         accept="never",
@@ -331,7 +344,7 @@ with Cruxible.connect() as cx:
                 kind="line",
                 name="sec.trig_line",
                 procedure_name="sec.multi_triage",
-                bindings={"reduce": pub_build},
+                bindings={"reduce": reduce_binding},
                 findings=LineFindings(inbox=("item_held",)),
                 max_authority="settle",
                 trigger_input="fetch_feed.capture",
@@ -368,15 +381,7 @@ with Cruxible.connect() as cx:
             ),
         )
     assert trig_tx.receipt is not None and trig_tx.receipt.proposal_id is not None
-
-    print(
-        json.dumps(
-            {
-                "manual_line_proposal_id": manual_tx.receipt.proposal_id,
-                "trig_line_proposal_id": trig_tx.receipt.proposal_id,
-            }
-        )
-    )
+    print(json.dumps({"trig_line_proposal_id": trig_tx.receipt.proposal_id}))
 """
 
 _SCRIPT_5_GATE_A_RUN1_DECLINE_BASELINE_RUN2 = r"""
@@ -797,10 +802,6 @@ def test_installed_wheel_wave3_multitarget_baseline_reuse_and_crash_gates(
     venv_root = installed_wheel_env.venv.resolve()
     repo_root = REPO_ROOT.resolve()
 
-    dep_flags: list[str] = []
-    for path in (*wheel_offline_wheelhouse.runtime_deps, *wheel_offline_wheelhouse.build_deps):
-        dep_flags.extend(["--dependency", str(path)])
-
     def approve_as_reviewer(reviewer_env: dict[str, str], proposal_id: str) -> None:
         approved = _run(
             [cli_bin, "proposal", "approve", proposal_id, "--yes", "--json"],
@@ -909,42 +910,30 @@ def test_installed_wheel_wave3_multitarget_baseline_reuse_and_crash_gates(
         assert emitted_kinds == {"sec.advisory", "sec.tick"}, proc_defs[0]["detail"]
         approve_as_reviewer(reviewer_env, pipe_pid)
 
-        # 5. Publish plain multi-output reducer offline against runtime 0.6.0.
+        # 5. Stage plain multi-output reducer + manual Line (Gate A), then bind Trigger Line.
         reducer_path = workspace / "multi_triage.py"
         reducer_path.write_text(_MULTI_REDUCER, encoding="utf-8")
-        pub_res = _run(
-            [
-                cli_bin,
-                "provider",
-                "publish",
-                str(reducer_path),
-                "--pipeline",
-                "sec.multi_triage",
-                "--offline",
-                "--runtime-wheel",
-                str(wheel_offline_wheelhouse.runtime_wheel),
-                *dep_flags,
-                "--json",
-            ],
-            cwd=workspace,
-            env=offline_env,
-        )
-        pub = json.loads(pub_res.stdout)
-        assert pub["install"]["status"] == "awaiting_approval", pub
-        approve_as_reviewer(reviewer_env, str(pub["install"]["proposal_id"]))
-
-        # 6. Bind manual Line (Gate A) + capture-landing Trigger Line (Crash Gates 1 & 2).
         s4 = workspace / "s4_bind.py"
         s4.write_text(_SCRIPT_4_BIND_LINES, encoding="utf-8")
         out4 = _parse_last_json(
             _run(
-                [cli_bin, "python", str(s4), str(pub["install"]["build"])],
+                [cli_bin, "python", str(s4), str(reducer_path)],
                 cwd=workspace,
-                env=base_env,
+                env=offline_env,
             ).stdout
         )
         approve_as_reviewer(reviewer_env, str(out4["manual_line_proposal_id"]))
-        approve_as_reviewer(reviewer_env, str(out4["trig_line_proposal_id"]))
+
+        s4b = workspace / "s4b_trig_line.py"
+        s4b.write_text(_SCRIPT_4B_BIND_TRIG_LINE, encoding="utf-8")
+        out4b = _parse_last_json(
+            _run(
+                [cli_bin, "python", str(s4b)],
+                cwd=workspace,
+                env=offline_env,
+            ).stdout
+        )
+        approve_as_reviewer(reviewer_env, str(out4b["trig_line_proposal_id"]))
 
         # 7. GATE A: Run 1 settles both targets, declared refusal returns review_required,
         # data-only baseline update (3 -> 4), Run 2 settles both targets without rebuild/reapproval.

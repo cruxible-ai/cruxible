@@ -218,18 +218,12 @@ def _run_diy_journey(
     assert item1_test_row["summary"] == "Audit target"
     assert item1_test_row["tags"] == ["audit"]
 
-    with cx.tx(because="Stage initial diy.reconcile procedure and state query") as tx:
-        tx.stage(pipe_v1)
-
-    # publish_provider() defaults fn="reconcile_v1" AND refreshes pipe_v1._coordinate
-    pub1 = pipe_v1.publish_provider(reducer_v1, runtime_wheel=runtime_wheel)
-    assert pub1.install.status == "ready"
-
-    # Stage Line + settle Mandate diy_m1 with ISO expires_at and opt-in enable=True
-    with cx.tx(because="Bind diy.reconcile line + diy_m1 settle mandate + enable") as tx:
+    # Stage initial diy.reconcile Procedure + CAS reducer code + Line + settle Mandate diy_m1
+    with cx.tx(because="Stage diy.reconcile pipeline, line, diy_m1 settle mandate + enable") as tx:
         tx.stage(
             pipe_v1,
-            provider=pub1.install.build,
+            code=reducer_v1,
+            fn_name="reconcile_v1",
             mandate="settle",
             mandate_name="diy_m1",
             expires_at="2028-06-01T00:00:00Z",
@@ -306,13 +300,11 @@ def _run_diy_journey(
         outputs=DiyItemV2.emit(cx, role="normative"),
         fn=reconcile_v2,
     )
-    pub2 = pipe_v2.publish_provider(reducer_v2, runtime_wheel=runtime_wheel)
-    assert pub2.install.status == "ready"
-
     with cx.tx(because="Succeed pipeline + replace diy_m1 with diy_m2 + enable") as tx:
         tx.stage(
             pipe_v2,
-            provider=pub2.install.build,
+            code=reducer_v2,
+            fn_name="reconcile_v2",
             mandate="settle",
             replace_mandate="diy_m1",
             mandate_name="diy_m2",
