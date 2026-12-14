@@ -4308,10 +4308,22 @@ class Pipeline:
             strict_drift=True,
         )
         if not has_grant_opts:
-            return bound._synthesize(pending_definitions=eff_pending, strict_drift=True).plan
+            synth = bound._synthesize(pending_definitions=eff_pending, strict_drift=True)
+            from cruxible_client.authoring.resolved_output import resolved_from_pipeline_staging
+
+            resolved_map = resolved_from_pipeline_staging(
+                eff_cx,
+                pipe=bound,
+                compiled_defs=(),
+                grant_preview=None,
+                resolved_code=None,
+                base_coordinate=bound.coordinate,
+            )
+            return replace(synth.plan, resolved=resolved_map)
 
         grant_out: list[LineGrantPreview] = []
         resolved_pipe_out: list[Pipeline] = []
+        resolved_out: list[Any] = []
         _name, _defs = compile_pipeline_definitions(
             eff_cx,
             bound,
@@ -4343,6 +4355,7 @@ class Pipeline:
             dry_run=True,
             _grant_preview_out=grant_out,
             _resolved_pipe_out=resolved_pipe_out,
+            _resolved_out=resolved_out,
         )
         final_pipe = resolved_pipe_out[-1] if resolved_pipe_out else bound
         base_plan = (
@@ -4351,9 +4364,8 @@ class Pipeline:
             else final_pipe._synthesize(pending_definitions=eff_pending, strict_drift=True).plan
         )
         grant = grant_out[-1] if grant_out else None
-        from dataclasses import replace as _dc_replace
-
-        return _dc_replace(base_plan, grant=grant)
+        plan_resolved: Any = resolved_out[-1] if resolved_out else None
+        return replace(base_plan, grant=grant, resolved=plan_resolved)
 
     def _assert_coordinate_current(self) -> None:
         expected = self._coordinate
@@ -5430,6 +5442,7 @@ def compile_pipeline_definitions(
     _grant_preview_out: list[LineGrantPreview] | None = None,
     _resolved_pipe_out: list[Pipeline] | None = None,
     _resolved_code_out: list[ResolvedPipelineCode] | None = None,
+    _resolved_out: list[Any] | None = None,
 ) -> tuple[str, tuple[WriteDefinitionInput, ...]]:
     """Compile a new pipeline registration or atomic single-tx pipeline succession."""
     if not isinstance(pipe, Pipeline):
@@ -5555,9 +5568,11 @@ def compile_pipeline_definitions(
         members.append(prov_input)
         eff_bindings["reduce"] = f"{code_obj.provider_name}#{code_obj.operation_name}"
 
-    def _emit_grant_preview(final_defs: Sequence[WriteDefinitionInput]) -> None:
-        if _grant_preview_out is None:
-            return
+    def _emit_grant_preview(
+        final_defs: Sequence[WriteDefinitionInput],
+    ) -> LineGrantPreview | None:
+        if _grant_preview_out is None and _resolved_out is None:
+            return None
         preview = build_line_grant_preview(
             cx,
             pipe=pipe,
@@ -5570,8 +5585,37 @@ def compile_pipeline_definitions(
             resolved_code=resolved_code,
             coordinate=pipe.coordinate,
         )
-        if preview is not None:
+        if preview is not None and _grant_preview_out is not None:
             _grant_preview_out.append(preview)
+        return preview
+
+    def _emit_resolved_output(
+        final_defs: Sequence[WriteDefinitionInput],
+        *,
+        grant_preview: LineGrantPreview | None,
+    ) -> None:
+        if _resolved_out is None:
+            return
+        from cruxible_client.authoring.resolved_output import resolved_from_pipeline_staging
+
+        _resolved_out.append(
+            resolved_from_pipeline_staging(
+                cx,
+                pipe=pipe,
+                compiled_defs=final_defs,
+                grant_preview=grant_preview,
+                resolved_code=resolved_code,
+                explicit_line_name=line_name,
+                explicit_mandate=mandate,
+                explicit_expires=explicit_expires,
+                explicit_scope=scope,
+                explicit_allow_create=allow_create,
+                explicit_parameters=parameters,
+                explicit_bindings=bindings,
+                explicit_provider=provider,
+                base_coordinate=pipe.coordinate,
+            )
+        )
 
     if code is not None:
         _attach_code_member(
@@ -5608,6 +5652,7 @@ def compile_pipeline_definitions(
                     "Cannot pass Line, Mandate, or Trigger options when carry_lines=False "
                     f"while succeeding pipeline {pipe.name!r}."
                 )
+            _emit_resolved_output(members, grant_preview=None)
             return pipe.name, tuple(members)
 
         closure = _compute_succession_closure(
@@ -6037,7 +6082,8 @@ def compile_pipeline_definitions(
                         line_name=trig_line,
                     )
                 )
-            _emit_grant_preview(members)
+            preview = _emit_grant_preview(members)
+            _emit_resolved_output(members, grant_preview=preview)
             return pipe.name, tuple(members)
 
     if clean_replace_mandate is not None:
@@ -6148,7 +6194,10 @@ def compile_pipeline_definitions(
                     line_name=eff_line_name,
                 )
             )
-        _emit_grant_preview(members)
+        preview = _emit_grant_preview(members)
+        _emit_resolved_output(members, grant_preview=preview)
+    else:
+        _emit_resolved_output(members, grant_preview=None)
 
     return pipe.name, tuple(members)
 

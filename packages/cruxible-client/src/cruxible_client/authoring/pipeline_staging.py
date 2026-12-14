@@ -1114,6 +1114,17 @@ class OverlappingMandateInfo:
     overlapping_predicates: tuple[str, ...]
     same_line: bool
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mandate_name": self.mandate_name,
+            "line_name": self.line_name,
+            "grants": self.grants,
+            "state": self.state,
+            "expires_at": None if self.expires_at is None else self.expires_at.isoformat(),
+            "overlapping_predicates": list(self.overlapping_predicates),
+            "same_line": self.same_line,
+        }
+
 
 @dataclass(frozen=True)
 class LineGrantDelta:
@@ -1122,6 +1133,13 @@ class LineGrantDelta:
     field: str
     before: Any
     after: Any
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "field": self.field,
+            "before": self.before,
+            "after": self.after,
+        }
 
 
 @dataclass(frozen=True)
@@ -1149,6 +1167,47 @@ class LineGrantPreview:
     )
     overlapping_mandates: tuple[OverlappingMandateInfo, ...] = ()
     deltas: tuple[LineGrantDelta, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "line_name": self.line_name,
+            "mandate_name": self.mandate_name,
+            "action": self.action,
+            "mandate": self.mandate,
+            "max_authority": self.max_authority,
+            "targets": list(self.targets),
+            "predicates": list(self.predicates),
+            "namespace": list(self.namespace),
+            "scope": list(self.scope),
+            "subject_creation": list(self.subject_creation),
+            "expires": self.expires,
+            "expires_at": None if self.expires_at is None else self.expires_at.isoformat(),
+            "valid_from": None if self.valid_from is None else self.valid_from.isoformat(),
+            "requires_admin": self.requires_admin,
+            "code_source": self.code_source,
+            "source_digest": self.source_digest,
+            "attribution": dict(self.attribution),
+            "overlapping_mandates": [item.to_dict() for item in self.overlapping_mandates],
+            "deltas": [item.to_dict() for item in self.deltas],
+        }
+
+    def __str__(self) -> str:
+        parts = [
+            f"Line:{self.line_name}",
+            f"mandate={self.mandate}",
+            f"max_authority={self.max_authority}",
+        ]
+        if self.expires:
+            parts.append(f"expires={self.expires}")
+        elif self.expires_at is not None:
+            parts.append(f"expires_at={self.expires_at.isoformat()}")
+        if self.requires_admin:
+            parts.append("[ADMIN REQUIRED]")
+        if self.overlapping_mandates:
+            parts.append(f"overlaps={len(self.overlapping_mandates)}")
+        if self.deltas:
+            parts.append(f"deltas={len(self.deltas)}")
+        return "LineGrantPreview(" + " ".join(parts) + ")"
 
 
 def discover_overlapping_mandates(
