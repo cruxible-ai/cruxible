@@ -1616,6 +1616,62 @@ def _provider_source_text(
     return None, provider.source_digest, None
 
 
+def _render_source_unified_diff(
+    old_text: str | None,
+    new_text: str,
+    *,
+    fromfile: str,
+    tofile: str,
+) -> str:
+    """Render a newline- and line-ending-preserving unified diff.
+
+    Unlike ``str.splitlines()``, preserves trailing-newline absence and CRLF vs LF
+    differences so bytes differing only in line endings or final newline are never
+    falsely reported as ``(identical source bytes)``.
+    """
+
+    if old_text is not None and old_text == new_text:
+        return "(identical source bytes)"
+
+    def _format_lines(raw_diff: Iterator[str]) -> str:
+        out: list[str] = []
+        for entry in raw_diff:
+            if entry.startswith(("--- ", "+++ ", "@@ ")):
+                out.append(entry.rstrip("\r\n"))
+                continue
+            if entry.endswith("\r\n"):
+                out.append(entry[:-2] + "\\r")
+            elif entry.endswith("\r"):
+                out.append(entry[:-1] + "\\r")
+                out.append("\\ No newline at end of file")
+            elif entry.endswith("\n"):
+                out.append(entry[:-1])
+            else:
+                out.append(entry)
+                out.append("\\ No newline at end of file")
+        return "\n".join(out)
+
+    new_lines = new_text.splitlines(keepends=True)
+    if old_text is not None:
+        old_lines = old_text.splitlines(keepends=True)
+        return _format_lines(
+            difflib.unified_diff(
+                old_lines,
+                new_lines,
+                fromfile=fromfile,
+                tofile=tofile,
+            )
+        )
+    return _format_lines(
+        difflib.unified_diff(
+            [],
+            new_lines,
+            fromfile="/dev/null",
+            tofile=tofile,
+        )
+    )
+
+
 def _bounded_code_diff(text: str) -> tuple[str, bool]:
     if len(text) <= REVIEW_CODE_DIFF_MAX_CHARS:
         return text, False
@@ -1711,30 +1767,12 @@ def build_reviewed_provider_code_diffs(
         diff_text: str | None = None
         diff_truncated = False
         if can_read_body and new_text is not None:
-            new_lines = new_text.splitlines()
-            if old_text is not None:
-                old_lines = old_text.splitlines()
-                rendered = "\n".join(
-                    difflib.unified_diff(
-                        old_lines,
-                        new_lines,
-                        fromfile=f"a/{pred_filename or filename or parsed.provider_name}",
-                        tofile=f"b/{filename or parsed.provider_name}",
-                        lineterm="",
-                    )
-                )
-                if not rendered:
-                    rendered = "(identical source bytes)"
-            else:
-                rendered = "\n".join(
-                    difflib.unified_diff(
-                        [],
-                        new_lines,
-                        fromfile="/dev/null",
-                        tofile=f"b/{filename or parsed.provider_name}",
-                        lineterm="",
-                    )
-                )
+            rendered = _render_source_unified_diff(
+                old_text,
+                new_text,
+                fromfile=f"a/{pred_filename or filename or parsed.provider_name}",
+                tofile=f"b/{filename or parsed.provider_name}",
+            )
             diff_text, diff_truncated = _bounded_code_diff(rendered)
 
         entry = ReviewedProviderCodeDiff(

@@ -1179,3 +1179,122 @@ def test_cas_wheel_atomic_activation_rolls_back_on_batch_failure_and_lost_cas(
         else set()
     )
     assert persisted_after_batch == persisted_before
+
+
+def test_warm_review_cache_zero_candidate_reads_and_newline_preserving_source_diffs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #10: warm review pages skip candidate/blob reads; diffs preserve newlines/CRLF."""
+    from cruxible_core.providers.cas_code import _render_source_unified_diff
+    from cruxible_core.service.proposals.review import service_review_playbill_proposal
+    from cruxible_core.storage.cas import BodyAccessContext
+
+    # 1. Newline and CRLF vs LF differences NEVER collapse to "(identical source bytes)".
+    no_nl = "def reduce_tickets(feed):\n    return []"
+    with_nl = "def reduce_tickets(feed):\n    return []\n"
+    crlf = "def reduce_tickets(feed):\r\n    return []\r\n"
+
+    diff_trailing = _render_source_unified_diff(no_nl, with_nl, fromfile="a/r.py", tofile="b/r.py")
+    assert diff_trailing != "(identical source bytes)"
+    assert "\\ No newline at end of file" in diff_trailing
+    assert "-    return []" in diff_trailing
+    assert "+    return []" in diff_trailing
+
+    diff_crlf = _render_source_unified_diff(crlf, with_nl, fromfile="a/r.py", tofile="b/r.py")
+    assert diff_crlf != "(identical source bytes)"
+    assert "\\r" in diff_crlf
+
+    diff_same = _render_source_unified_diff(with_nl, with_nl, fromfile="a/r.py", tofile="b/r.py")
+    assert diff_same == "(identical source bytes)"
+
+    # 2. Warm review pages (both with and without Providers) perform ZERO candidate/blob reads!
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer_key = next(gen)
+    try:
+        transport = CruxibleClient(base_url="http://testserver")
+        transport._client._client = test_client  # noqa: SLF001
+        cx = Cruxible._from_client(transport, instance_id=instance_id, workspace=tmp_path / "ws")  # noqa: SLF001
+        with cx.tx(because="Seed schema for warm review cache test") as seed:
+            seed.add_definitions(
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="w3c.feed_raw",
+                        shape="http_response",
+                        grade="observed",
+                    ),
+                )
+            )
+            seed.schema(W3CTicket)
+
+        src = no_nl.encode("utf-8")
+        cx._client.store_body(instance_id, src)
+        with request_permission_scope(PermissionMode.GOVERNED_WRITE):
+            prop = playbill_api.playbill_write(
+                instance_id,
+                request=WriteRequest(
+                    definitions=_build_cas_python_bundle(
+                        cx,
+                        provider_name="w3c_warm_prov",
+                        proc_name="w3c.warm_pipe",
+                        line_name="w3c.warm_line",
+                        source_bytes=src,
+                    ),
+                    because="Stage provider for warm review cache test",
+                ),
+            )
+        assert prop.proposal is not None
+        proposal_id = prop.proposal.proposal_id
+        instance = get_playbill_manager().get(instance_id)
+
+        # Cold review builds the summary cache once.
+        cold = service_review_playbill_proposal(
+            instance,
+            proposal_id=proposal_id,
+            detail=False,
+            access=BodyAccessContext(principal_id="reviewer", can_read_body=True),
+        )
+        assert cold.requires_admin is True
+        assert len(cold.code_diffs) == 1
+        assert cold.code_diffs[0].diff is not None
+        assert "\\ No newline at end of file" in cold.code_diffs[0].diff
+
+        # Warm review MUST NOT call read_candidate, proposal_blobs, or blobs_at!
+        with monkeypatch.context() as warm_patch:
+            warm_patch.setattr(
+                type(instance.proposal_evidence()),
+                "read_candidate",
+                lambda *_a, **_k: pytest.fail("warm review must not read_candidate"),
+            )
+            warm_patch.setattr(
+                instance,
+                "proposal_blobs",
+                lambda *_a, **_k: pytest.fail("warm review must not call proposal_blobs"),
+            )
+            warm_patch.setattr(
+                instance,
+                "blobs_at",
+                lambda *_a, **_k: pytest.fail("warm review must not call blobs_at"),
+            )
+            warm = service_review_playbill_proposal(
+                instance,
+                proposal_id=proposal_id,
+                detail=False,
+                access=BodyAccessContext(principal_id="reviewer", can_read_body=True),
+            )
+            assert warm.requires_admin is True
+            assert warm.code_diffs == cold.code_diffs
+
+            # Warm review with can_read_body=False still avoids reads and redacts diff text!
+            warm_redacted = service_review_playbill_proposal(
+                instance,
+                proposal_id=proposal_id,
+                detail=False,
+                access=BodyAccessContext(principal_id="reader", can_read_body=False),
+            )
+            assert warm_redacted.requires_admin is True
+            assert len(warm_redacted.code_diffs) == 1
+            assert warm_redacted.code_diffs[0].diff is None
+    finally:
+        gen.close()

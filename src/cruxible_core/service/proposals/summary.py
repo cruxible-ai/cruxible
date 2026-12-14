@@ -13,7 +13,7 @@ import base64
 import hashlib
 import json
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from functools import partial
 from typing import Any
@@ -523,6 +523,13 @@ def _build(
     resolved_at_oid, resolved_blast_targets, slots_truncated = (
         resolve_proposal_slot_targets_at_head(instance, blast_radius_targets)
     )
+    provider_code_cache = _build_provider_code_cache(
+        instance,
+        candidate=candidate,
+        base_oid=base_oid,
+        tree_oid=tree_oid,
+        proposal_id=proposal_id,
+    )
     connection.execute(
         "INSERT INTO review_builds VALUES (?,?,?,?,?)",
         (
@@ -533,6 +540,7 @@ def _build(
             _json(
                 {
                     **(metadata or {}),
+                    **provider_code_cache,
                     "subject_kind_count": len(kinds),
                     "prior_refusal_member_count": prior_refusal_member_count,
                     "cited_captures": sorted(cited),
@@ -548,6 +556,123 @@ def _build(
             ),
         ),
     )
+
+
+#: Bump whenever cached provider code diff metadata in ``review_builds.metadata`` changes.
+_PROVIDER_CODE_CACHE_VERSION = 1
+
+
+def _build_provider_code_cache(
+    instance: PlaybillInstance,
+    *,
+    candidate: CandidateRecord,
+    base_oid: str,
+    tree_oid: str,
+    proposal_id: str,
+) -> dict[str, Any]:
+    """Compute provider code review metadata ONCE during cold summary build."""
+
+    provider_paths = tuple(
+        member.path
+        for member in candidate.members
+        if member.path.startswith("providers/") and member.path.endswith(".json")
+    )
+    if not provider_paths:
+        return {
+            "provider_code_cache_version": _PROVIDER_CODE_CACHE_VERSION,
+            "provider_requires_admin": False,
+            "provider_code_diffs": [],
+            "provider_code_diff_paths": {},
+        }
+    from cruxible_core.providers.cas_code import build_reviewed_provider_code_diffs
+
+    base = instance.coordinate_for_oid(base_oid)
+    base_blobs = instance.blobs_at(base_oid, provider_paths)
+    candidate_blobs = instance.proposal_blobs(tree_oid, provider_paths, proposal_id=proposal_id)
+    requires_admin, code_diffs, diff_by_path = build_reviewed_provider_code_diffs(
+        instance,
+        base=base,
+        member_paths=provider_paths,
+        base_blobs=base_blobs,
+        candidate_blobs=candidate_blobs,
+        can_read_body=True,
+    )
+    diff_list = [item.model_dump(mode="json") for item in code_diffs]
+    index_by_identity = {
+        (item.provider, item.build, item.action, item.source_digest): idx
+        for idx, item in enumerate(code_diffs)
+    }
+    diff_paths = {
+        path: index_by_identity[(item.provider, item.build, item.action, item.source_digest)]
+        for path, item in diff_by_path.items()
+    }
+    return {
+        "provider_code_cache_version": _PROVIDER_CODE_CACHE_VERSION,
+        "provider_requires_admin": requires_admin,
+        "provider_code_diffs": diff_list,
+        "provider_code_diff_paths": diff_paths,
+    }
+
+
+def _apply_cached_provider_code_diffs(
+    summary: ProposalReviewSummary,
+    *,
+    requires_admin: bool,
+    raw_diffs: Sequence[Mapping[str, Any]],
+    diff_paths: Mapping[str, int],
+    access: BodyAccessContext | None,
+) -> ProposalReviewSummary:
+    """Attach cached ``requires_admin`` and staged Provider diffs in O(|provider members|)."""
+
+    if not requires_admin and not raw_diffs:
+        return summary
+    from cruxible_client.contracts.proposal_summary import (
+        ReviewedProviderCodeDiff,
+        ReviewProviderDefinition,
+    )
+
+    can_read_body = (True if access is None else access.can_read_body) and summary.withheld is None
+    parsed_diffs = tuple(
+        ReviewedProviderCodeDiff.model_validate(item)
+        if can_read_body
+        else ReviewedProviderCodeDiff.model_validate(item).model_copy(
+            update={"diff": None, "diff_truncated": False}
+        )
+        for item in raw_diffs
+    )
+    diff_by_provider_build = {(item.provider, item.build): item for item in parsed_diffs}
+    diff_by_path = {
+        path: parsed_diffs[idx]
+        for path, idx in diff_paths.items()
+        if isinstance(idx, int) and 0 <= idx < len(parsed_diffs)
+    }
+    updated_defs = []
+    defs_changed = False
+    for definition in summary.definitions:
+        if isinstance(definition.detail, ReviewProviderDefinition):
+            matched = diff_by_provider_build.get(
+                (definition.detail.provider, definition.detail.build)
+            )
+            if matched is None:
+                matched = diff_by_path.get(f"providers/{definition.detail.provider}.json")
+            if matched is not None:
+                detail = definition.detail.model_copy(
+                    update={
+                        "source_digest": matched.source_digest or definition.detail.source_digest,
+                        "code_diff": matched.diff,
+                    }
+                )
+                updated_defs.append(definition.model_copy(update={"detail": detail}))
+                defs_changed = True
+                continue
+        updated_defs.append(definition)
+    updates: dict[str, Any] = {
+        "requires_admin": requires_admin,
+        "code_diffs": parsed_diffs,
+    }
+    if defs_changed:
+        updates["definitions"] = tuple(updated_defs)
+    return summary.model_copy(update=updates)
 
 
 def _fallback_blast_radius_targets(
@@ -801,6 +926,30 @@ def service_review_summary(
         cited_captures = metadata.pop("cited_captures", None)
         change_count = int(metadata.pop("change_count", 0))
         definition_count = int(metadata.pop("definition_count", 0))
+        provider_cache_version = metadata.pop("provider_code_cache_version", None)
+        cached_requires_admin = bool(metadata.pop("provider_requires_admin", False))
+        cached_code_diffs = metadata.pop("provider_code_diffs", ())
+        cached_code_diff_paths = metadata.pop("provider_code_diff_paths", {})
+        if provider_cache_version != _PROVIDER_CODE_CACHE_VERSION:
+            if hasattr(evidence, "read_candidate"):
+                rebuilt_cache = _build_provider_code_cache(
+                    instance,
+                    candidate=evidence.read_candidate(digest),
+                    base_oid=evaluation.evaluated_base_oid,
+                    tree_oid=evaluation.evaluated_tree_oid,
+                    proposal_id=admission.proposal_id,
+                )
+                cached_requires_admin = bool(rebuilt_cache["provider_requires_admin"])
+                cached_code_diffs = rebuilt_cache["provider_code_diffs"]
+                cached_code_diff_paths = rebuilt_cache["provider_code_diff_paths"]
+                persisted = json.loads(built[3])
+                persisted.update(rebuilt_cache)
+                built = (built[0], built[1], built[2], _json(persisted))
+                with connection:
+                    connection.execute(
+                        "UPDATE review_builds SET metadata=? WHERE candidate=?",
+                        (built[3], cache_key),
+                    )
         if changes_from < 0 or definitions_from < 0:
             raise ProposalIntegrityError(
                 "changes_from and definitions_from are positions: 0 or a page's *_next"
@@ -985,13 +1134,11 @@ def service_review_summary(
             ),
         )
     summary = withhold_summary_values(instance, summary, cited_captures, access)
-    summary = _with_provider_code_diffs(
-        instance,
-        summary=summary,
-        candidate=evidence.read_candidate(digest),
-        base_oid=evaluation.evaluated_base_oid,
-        tree_oid=evaluation.evaluated_tree_oid,
-        proposal_id=admission.proposal_id,
+    summary = _apply_cached_provider_code_diffs(
+        summary,
+        requires_admin=cached_requires_admin,
+        raw_diffs=cached_code_diffs,
+        diff_paths=cached_code_diff_paths,
         access=access,
     )
     return _with_changes(
@@ -1001,72 +1148,6 @@ def service_review_summary(
         [json.loads(data) for _, data in change_records[:changes_limit]],
         access,
     )
-
-
-def _with_provider_code_diffs(
-    instance: PlaybillInstance,
-    *,
-    summary: ProposalReviewSummary,
-    candidate: CandidateRecord,
-    base_oid: str,
-    tree_oid: str,
-    proposal_id: str,
-    access: BodyAccessContext | None,
-) -> ProposalReviewSummary:
-    """Attach ``requires_admin`` and staged Provider source/unified diffs (O(provider members))."""
-
-    provider_paths = tuple(
-        member.path
-        for member in candidate.members
-        if member.path.startswith("providers/") and member.path.endswith(".json")
-    )
-    if not provider_paths:
-        return summary
-    from cruxible_client.contracts.proposal_summary import ReviewProviderDefinition
-    from cruxible_core.providers.cas_code import build_reviewed_provider_code_diffs
-
-    base = instance.coordinate_for_oid(base_oid)
-    base_blobs = instance.blobs_at(base_oid, provider_paths)
-    candidate_blobs = instance.proposal_blobs(tree_oid, provider_paths, proposal_id=proposal_id)
-    can_read_body = (True if access is None else access.can_read_body) and summary.withheld is None
-    requires_admin, code_diffs, diff_by_path = build_reviewed_provider_code_diffs(
-        instance,
-        base=base,
-        member_paths=provider_paths,
-        base_blobs=base_blobs,
-        candidate_blobs=candidate_blobs,
-        can_read_body=can_read_body,
-    )
-    if not requires_admin and not code_diffs:
-        return summary
-    diff_by_provider_build = {(item.provider, item.build): item for item in code_diffs}
-    updated_defs = []
-    defs_changed = False
-    for definition in summary.definitions:
-        if isinstance(definition.detail, ReviewProviderDefinition):
-            matched = diff_by_provider_build.get(
-                (definition.detail.provider, definition.detail.build)
-            )
-            if matched is None:
-                matched = diff_by_path.get(f"providers/{definition.detail.provider}.json")
-            if matched is not None:
-                detail = definition.detail.model_copy(
-                    update={
-                        "source_digest": matched.source_digest or definition.detail.source_digest,
-                        "code_diff": matched.diff,
-                    }
-                )
-                updated_defs.append(definition.model_copy(update={"detail": detail}))
-                defs_changed = True
-                continue
-        updated_defs.append(definition)
-    updates: dict[str, Any] = {
-        "requires_admin": requires_admin,
-        "code_diffs": code_diffs,
-    }
-    if defs_changed:
-        updates["definitions"] = tuple(updated_defs)
-    return summary.model_copy(update=updates)
 
 
 def _with_changes(
