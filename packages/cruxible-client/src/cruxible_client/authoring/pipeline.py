@@ -4929,7 +4929,11 @@ class Pipeline:
         pending_definitions: Sequence[WriteDefinitionInput] | None = None,
         cli_target: str | None = None,
     ) -> PipelinePlan:
-        """Compute the exact non-mutating synthesis plan, grant preview, and type drift report.
+        """Compute the non-mutating synthesis plan, grant preview, and type drift report.
+
+        Local plans can show symbolic procedure and provider references. Stage with
+        ``cx.tx(dry_run=True)`` to compare the exact pins resolved by the daemon.
+        Only an accepted receipt confirms which definitions landed.
 
         Never writes or modifies files on disk and remains available for diagnosis even when
         referenced generated row types are stale or missing.

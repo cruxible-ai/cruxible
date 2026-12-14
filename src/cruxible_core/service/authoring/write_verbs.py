@@ -223,6 +223,8 @@ from cruxible_client.contracts.write import (
     FileEvidence,
     NewerCaptureNotCitableWarning,
     NoneValue,
+    PipelinePreviewPins,
+    PreviewLinePins,
     RebindChange,
     RepinChange,
     RetireChange,
@@ -10412,6 +10414,33 @@ def _dry_run_snapshot_sizes(request: WriteRequest) -> dict[str, int]:
     return sizes
 
 
+def _pipeline_preview_pins(plan: _Plan, changed: Mapping[str, bytes]) -> PipelinePreviewPins | None:
+    """Report compiler results from this preview only, without fetching state."""
+    from cruxible_client.contracts.procedures.artifacts import parse_procedure
+    from cruxible_client.contracts.procedures.line_specs import parse_line_spec
+
+    lines: dict[str, PreviewLinePins] = {}
+    digests: dict[str, str] = {}
+    has_pipeline = False
+    for label, path in plan.automation_definition_paths:
+        kind, _, name = label.partition(":")
+        if kind not in ("Procedure", "Line"):
+            continue
+        has_pipeline = True
+        raw = changed.get(path)
+        if raw is None:
+            continue
+        if kind == "Line":
+            line = parse_line_spec(raw, path=path)
+            lines[name] = PreviewLinePins(
+                procedure_digest=line.procedure.artifact_digest,
+                bindings=PreviewLinePins.binding_refs(line),
+            )
+        else:
+            digests[name] = parse_procedure(raw, path=path).definition_digest
+    return PipelinePreviewPins(lines=lines, definition_digests=digests) if has_pipeline else None
+
+
 def _dry_run(
     instance: PlaybillInstance,
     *,
@@ -10514,9 +10543,15 @@ def _dry_run(
         candidate_bytes=changed_map.get,
     )
     commit = _render_commit(request.surface, compact.git_oid, accept=request.accept)
+    preview = (
+        _pipeline_preview_pins(plan, changed_map)
+        if request.surface == "sdk" and request.full_coordinate and plan.automation_definition_paths
+        else None
+    )
     if reason is None:
         return WriteOutcome(
             status="would_accept",
+            pipeline_preview=preview,
             changes=changes,
             definitions_applied=len(plan.definition_members) or None,
             subjects_added=subjects_added,
@@ -10535,6 +10570,7 @@ def _dry_run(
     )
     return WriteOutcome(
         status="would_await_approval",
+        pipeline_preview=preview,
         changes=changes,
         definitions_applied=len(plan.definition_members) or None,
         subjects_added=subjects_added,

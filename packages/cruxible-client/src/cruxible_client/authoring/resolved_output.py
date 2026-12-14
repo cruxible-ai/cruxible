@@ -13,7 +13,7 @@ resolved definition types in ``.resolved`` without breaking W4A callers.
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
@@ -82,6 +82,7 @@ from cruxible_client.contracts.subject_kinds import (
     SubjectKindMinted,
     subject_kind_digest,
 )
+from cruxible_client.contracts.write import PreviewLinePins
 
 if TYPE_CHECKING:
     from cruxible_client.authoring.pipeline import Pipeline
@@ -93,7 +94,7 @@ if TYPE_CHECKING:
     from cruxible_client.contracts._root import ProposalReview
     from cruxible_client.contracts.artifacts import ArtifactPin
     from cruxible_client.contracts.canonical_forms import CanonicalTransform
-    from cruxible_client.contracts.write import WriteDefinitionInput
+    from cruxible_client.contracts.write import PipelinePreviewPins, WriteDefinitionInput
 
 ResolvedAuthoringAction = Literal["created", "revised", "unchanged", "retired"]
 PolicyDeltaCategory = Literal[
@@ -700,13 +701,6 @@ def _procedure_targets_and_predicates(
     return tuple(sorted(targets)), tuple(sorted(predicates))
 
 
-def _summarize_line_bindings(line: LineSpec) -> dict[str, str]:
-    return {
-        slot: f"{binding.build.target.name}#{binding.operation}"
-        for slot, binding in sorted(line.bindings.items())
-    }
-
-
 def _summarize_mandate_scope(
     mandate: ProcedureMandate | ProcedureMandateInput,
 ) -> tuple[dict[str, Any], ...]:
@@ -859,7 +853,7 @@ def _line_deltas(
         before.identity.qualified,
         ("max_authority", "authority", before.max_authority, authority),
         ("procedure", "procedure", before.procedure.artifact_digest, procedure),
-        ("bindings", "bindings", _summarize_line_bindings(before), dict(bindings)),
+        ("bindings", "bindings", PreviewLinePins.binding_refs(before), dict(bindings)),
         ("parameters", "bindings", before.parameters, parameters),
     )
 
@@ -873,7 +867,7 @@ def compute_line_policy_deltas(
         before,
         authority=after.max_authority,
         procedure=after.procedure.artifact_digest,
-        bindings=_summarize_line_bindings(after),
+        bindings=PreviewLinePins.binding_refs(after),
         parameters=after.parameters,
     )
 
@@ -1488,6 +1482,43 @@ class ResolvedAuthoringMap(Mapping[str, Any]):
             base_coordinate=eff_base,
         )
 
+    def _with_preview_pins(self, preview: PipelinePreviewPins) -> ResolvedAuthoringMap:
+        """Replace symbolic references without presenting a preview as accepted."""
+        items: list[ResolvedAuthoringDefinition] = []
+        for item in self._items:
+            if isinstance(item, ResolvedLine):
+                pins = preview.lines.get(item.name)
+                if pins is None and item.predecessor is not None:
+                    pins = PreviewLinePins(
+                        procedure_digest=item.predecessor.procedure.artifact_digest,
+                        bindings=PreviewLinePins.binding_refs(item.predecessor),
+                    )
+                if pins is not None:
+                    item = replace(
+                        item,
+                        bindings=pins.bindings,
+                        policy_deltas=_line_deltas(
+                            item.predecessor,
+                            authority=item.max_authority,
+                            procedure=pins.procedure_digest,
+                            bindings=pins.bindings,
+                            parameters=item.parameters,
+                        ),
+                    )
+            elif isinstance(item, ResolvedProcedure) and item.activation_policy is not None:
+                item = replace(
+                    item,
+                    policy_deltas=_procedure_deltas(
+                        item.predecessor,
+                        activation=item.activation_policy,
+                        targets=item.targets,
+                        predicates=item.predicates,
+                        definition_digest=preview.definition_digests.get(item.name),
+                    ),
+                )
+            items.append(item)
+        return ResolvedAuthoringMap(tuple(items), base_coordinate=self._base_coordinate)
+
     def merge(self, other: ResolvedAuthoringMap) -> ResolvedAuthoringMap:
         return ResolvedAuthoringMap(
             (*self._items, *other._items),
@@ -1710,7 +1741,7 @@ def _infer_line_review_attribution(
         ),
         "bindings": (
             "inherited"
-            if _summarize_line_bindings(before) == _summarize_line_bindings(after)
+            if PreviewLinePins.binding_refs(before) == PreviewLinePins.binding_refs(after)
             else "explicit"
         ),
         "parameters": "inherited" if before.parameters == after.parameters else "explicit",
@@ -1853,7 +1884,7 @@ def _resolved_line_from_spec(
         attribution=attribution,
         artifact=spec,
         max_authority=spec.max_authority,
-        bindings=_summarize_line_bindings(spec),
+        bindings=PreviewLinePins.binding_refs(spec),
         parameters=dict(raw_params),
         digest=line_spec_digest(spec).tagged,
         coordinate=coordinate,

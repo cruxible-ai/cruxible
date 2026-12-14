@@ -374,6 +374,10 @@ def test_line_grant_preview_via_plan_and_dry_run_tx_zero_writes_and_overlaps(
         assert scope_change.after == ()
         assert delta_by_field["scope"].before == scope_change.before
         assert delta_by_field["scope_predicates"].after == ()
+        with cx.tx(because="Preview withdrawal", dry_run=True) as dry:
+            dry.stage(pipe_a, line_name="w3c.classify_a", mandate="propose", expires="7d")
+        assert dry.receipt is not None and dry.receipt.status == "would_accept"
+        assert scope_change in dry.receipt.resolved.mandates[prior.identity.name].policy_deltas
         with cx.tx(because="Propose withdrawal of settlement", accept="never") as proposed:
             proposed.stage(pipe_a, line_name="w3c.classify_a", mandate="propose", expires="7d")
         assert proposed.receipt is not None and proposed.receipt.proposal_id is not None
@@ -382,6 +386,10 @@ def test_line_grant_preview_via_plan_and_dry_run_tx_zero_writes_and_overlaps(
             accepted.stage(pipe_a, line_name="w3c.classify_a", mandate="propose", expires="7d")
         assert accepted.receipt is not None and accepted.receipt.accepted_coordinate is not None
         for output in (review.resolved, accepted.receipt.resolved):
+            assert (
+                dry.receipt.resolved.lines["w3c.classify_a"].policy_deltas
+                == output.lines["w3c.classify_a"].policy_deltas
+            )
             revised = output.mandates[prior.identity.name]
             assert scope_change in revised.policy_deltas
             assert revised.scope == ()
@@ -530,7 +538,7 @@ def test_resolved_authoring_output_creation_review_accept_readback_and_revision_
             description="Revised gate pipeline v2.",
         )
 
-        with cx.tx(because="Preview v2", dry_run=True) as dry_revision:
+        with cx.tx(because="Preview v2", dry_run=True, accept="never") as dry_revision:
             dry_revision.stage(pipe_v2, line_name="w3c.gate", expires="21d")
         assert dry_revision.receipt is not None
         # 3a. Revision proposal review highlights code, binding, and expiry deltas!
@@ -575,6 +583,23 @@ def test_resolved_authoring_output_creation_review_accept_readback_and_revision_
 
         preview = dry_revision.receipt.resolved
         assert preview.coordinate is None
+        assert dry_revision.receipt.status == "would_await_approval"
+        assert "pipeline_preview" not in rev_accept_tx.receipt.outcome.model_dump()
+        accepted_line = rev_accept_tx.receipt.resolved.lines["w3c.gate"].artifact
+        assert accepted_line is not None
+        changed = {d.field: d.after for d in preview.lines["w3c.gate"].policy_deltas}
+        assert changed["procedure"] == accepted_line.procedure.artifact_digest
+        binding = accepted_line.bindings["reduce"]
+        assert changed["bindings"]["reduce"] == f"{binding.build.target.name}#{binding.operation}"
+        for compiled in (rev_review.resolved, rev_accept_tx.receipt.resolved):
+            assert preview.lines["w3c.gate"].bindings == compiled.lines["w3c.gate"].bindings
+            assert (
+                preview.lines["w3c.gate"].policy_deltas == compiled.lines["w3c.gate"].policy_deltas
+            )
+            assert (
+                preview.procedures["w3c.gate"].policy_deltas
+                == compiled.procedures["w3c.gate"].policy_deltas
+            )
         for view in (
             preview,
             rev_prop_tx.receipt.resolved,

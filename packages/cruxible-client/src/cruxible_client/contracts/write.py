@@ -1964,6 +1964,8 @@ class CitationsRetainedWarning(_StrictWriteModel):
 
 
 if TYPE_CHECKING:
+    from cruxible_client.contracts.procedures.line_specs import LineSpec
+
     WriteWarning: TypeAlias = (
         VerdictNotSupportedWarning | NewerCaptureNotCitableWarning | CitationsRetainedWarning
     )
@@ -2033,11 +2035,33 @@ DOCS_ONLY_HINT = (
 )
 
 
+class PreviewLinePins(_StrictWriteModel):
+    """Only the procedure and provider references resolved during preflight."""
+
+    procedure_digest: str
+    bindings: dict[str, str]
+
+    @staticmethod
+    def binding_refs(line: LineSpec) -> dict[str, str]:
+        return {
+            slot: f"{binding.build.target.name}#{binding.operation}"
+            for slot, binding in sorted(line.bindings.items())
+        }
+
+
+class PipelinePreviewPins(_StrictWriteModel):
+    """Changed pipeline pins only. Omitted definitions keep their existing pins."""
+
+    lines: dict[str, PreviewLinePins]
+    definition_digests: dict[str, str]
+
+
 class WriteOutcome(_StrictWriteModel):
     """The answer to ``set``, ``retire`` and ``write``: an outcome, not a record."""
 
     tag: Literal["playbill-write-outcome-v1"] = "playbill-write-outcome-v1"
     status: WriteStatus
+    pipeline_preview: PipelinePreviewPins | None = Field(default=None, exclude_if=_omit_none)
     changes: tuple[ChangeOutcome, ...] = ()
     definitions_applied: int | None = Field(
         default=None,

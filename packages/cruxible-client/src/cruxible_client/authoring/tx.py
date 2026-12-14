@@ -3617,6 +3617,8 @@ class Tx:
                 None,
                 base_coordinate=eff_base_coord,
             )
+            if self._dry_run and outcome.pipeline_preview is not None:
+                resolved_pinned = resolved_pinned._with_preview_pins(outcome.pipeline_preview)
         self.receipt = TxReceipt(
             status=status,
             coordinate=outcome.accepted_coordinate or outcome.coordinate,
