@@ -1591,14 +1591,14 @@ def test_accepted_provider_cas_index_atomic_and_monotonic_across_heads(
         assert set(at_head2) == {d1, d2}
         cached_index = _ACCEPTED_PROVIDER_CAS_INDEXES[instance]
         head2_tree_oid = cached_index.providers_tree_oid
-        head2_seq = cached_index.head_sequence
-        assert head2_seq is not None
+        head2_gen = cached_index.head_generation
+        assert head2_gen is not None
 
         # Interleaved older-coordinate read at head1 returns only d1 and MUST NOT rewind index.
         at_head1 = accepted_provider_paths_for_cas_digests(instance, head1, (d1, d2))
         assert set(at_head1) == {d1}
         assert cached_index.providers_tree_oid == head2_tree_oid
-        assert cached_index.head_sequence == head2_seq
+        assert cached_index.head_generation == head2_gen
 
         # Subsequent head2 read hits the un-rewound index in O(1) with ZERO blob re-reads.
         def _forbid_blob_read(*_args: Any, **_kwargs: Any) -> Any:
@@ -1869,9 +1869,12 @@ def test_cas_gc_and_bounded_env_gc_explain_query_plan_zero_scans(
                 typed_conn,
                 "sources_snapshot",
                 "SELECT snapshot_digest FROM main.sources "
-                "WHERE source_class='snapshot' AND snapshot_digest IN (?,?)",
-                (snap_digest, probe_d),
+                "WHERE source_class='snapshot' AND snapshot_digest=? LIMIT 1",
+                (snap_digest,),
             )
+            assert any(
+                "_mvcc_sources_by_snapshot_digest" in d for d in plans["sources_snapshot"]
+            ), plans["sources_snapshot"]
             plans["captures_pk"] = _check_plan(
                 cit_conn,
                 "captures_pk",
@@ -2123,17 +2126,18 @@ def test_bounded_cas_and_env_gc_stay_flat_at_two_world_sizes(
                 # Stop background consumers before opening SQLite step-counting windows.
                 get_playbill_manager().consumer_runner.close()
 
-                # Warm accepted CAS index once before measuring steady-state candidate GC.
-                probe_digest = "sha256:" + "f" * 64
+                # Warm accepted CAS index once before measuring steady-state candidate GC
+                # (use 2 candidate digests to prove multi-candidate point seeks stay flat too).
+                probe_digests = ("sha256:" + "f" * 64, "sha256:" + "d" * 64)
                 probe_lock_hex = "e" * 64
-                protected_provider_cas_digests(instance, candidate_digests=(probe_digest,))
+                protected_provider_cas_digests(instance, candidate_digests=probe_digests)
 
                 wrapped = _NoFullScanDeployments(operator.deployments)
                 operator.deployments = wrapped
 
                 with counting(instance.root) as cas_counts:
                     retained = protected_provider_cas_digests(
-                        instance, candidate_digests=(probe_digest,)
+                        instance, candidate_digests=probe_digests
                     )
                 assert retained == frozenset()
 

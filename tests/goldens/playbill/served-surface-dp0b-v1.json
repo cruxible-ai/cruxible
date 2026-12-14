@@ -3,7 +3,7 @@
   "succession": {
     "ratified_by": "maintainer",
     "register_entry": "2026-12-14:core-080-w3c-1-pipeline-staging",
-    "surface_digest": "sha256:15d877b12276184d865830667415728ad4f78cdc23d252e65328cf0e1f0c3139"
+    "surface_digest": "sha256:ff68bd129492ca4704e8a13ab531539b368057ec6270fbc70713e64c45e3a583"
   },
   "surface": {
     "cli_leaves": [
@@ -1758,7 +1758,7 @@
         "request_model": "cruxible_core.server.playbill_request_models.ApprovalChallengeRequest",
         "request_schema_digest": "sha256:168913971c90d18b61c1248f6e140325638c740fc97b8ec9739e8e05b03034f9",
         "response_model": "cruxible_client.contracts.ApprovalChallenge",
-        "response_schema_digest": "sha256:8e669303ff8027b004b3b03764f537b948cc690b170f652f21aa39a5374bd374"
+        "response_schema_digest": "sha256:72b13f426bd2c825c082b0844a350fe9c5a3509c17afeabe42a1becec1838255"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.submit_approval",
@@ -1806,7 +1806,7 @@
         "request_model": "cruxible_core.server.playbill_request_models.ReviewRequest",
         "request_schema_digest": "sha256:78c3606718e3dc7608c045ed1013599f46be0e22e4bf02ad6af0f8d3e76c99a0",
         "response_model": "typing.Annotated[types.UnionType[cruxible_client.contracts.ProposalReview,cruxible_client.contracts.proposal_summary.ProposalReviewSummary],annotation=NoneType required=True discriminator='tag']",
-        "response_schema_digest": "sha256:9a225c910f50dbec2c425019949b53c209b61a576f9416e218bc7eb9ab6a9547"
+        "response_schema_digest": "sha256:973e7a824d47c2bfda77fe6e8d8a4e3b312ebf9a45f5c6b75cbeb725d986164e"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.withdraw_proposal",
@@ -2595,7 +2595,7 @@
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_prepare_approval",
         "input_schema_digest": "sha256:0156c077678e6837a73484b0f9995d9cb2f6764c7c4d10d8547a4a99216462bd",
         "name": "cruxible_proposal_approve_prepare",
-        "output_schema_digest": "sha256:8ee7c6c74640c2aca7d4e9a73e94a8006d5ae98e1fede60c115ca712d0446c18",
+        "output_schema_digest": "sha256:de24dce107df6688e9351528c7ed7ded678a95a3ce760bae98394483e157fbea",
         "permission": "READ_ONLY"
       },
       {
@@ -2647,7 +2647,7 @@
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_review",
         "input_schema_digest": "sha256:2983706d6110e633212f9467626b7232192b8cb7d361db6d17d908675aa5aa42",
         "name": "cruxible_proposal_review",
-        "output_schema_digest": "sha256:f4da8ed3640d730bee07b5e377b2f64d505ca95d46536ea4da3df557f580f2a1",
+        "output_schema_digest": "sha256:5a9d9ddf6673c2ab78b19ff31939e8e4bb0bcab5fef7bec7107a888956bfcbd2",
         "permission": "READ_ONLY"
       },
       {

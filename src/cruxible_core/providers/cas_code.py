@@ -1943,7 +1943,7 @@ class _AcceptedProviderCasIndex:
 
     lock: threading.Lock = field(default_factory=threading.Lock)
     initialized: bool = False
-    head_sequence: int | None = None
+    head_generation: int | None = None
     providers_tree_oid: str | None = None
     by_digest: dict[str, set[str]] = field(default_factory=dict)
     by_path: dict[str, frozenset[str]] = field(default_factory=dict)
@@ -2026,15 +2026,15 @@ def _snapshot_accepted_provider_cas_index(
         cur_tree_oid = ledger.directory_tree_oid(head.git_oid, "providers")
         if index.initialized and cur_tree_oid == index.providers_tree_oid:
             if req_seq is not None and (
-                index.head_sequence is None or req_seq > index.head_sequence
+                index.head_generation is None or req_seq > index.head_generation
             ):
-                index.head_sequence = req_seq
+                index.head_generation = req_seq
             source_map = index.by_digest
         else:
             is_older = False
             if index.initialized:
-                if req_seq is not None and index.head_sequence is not None:
-                    is_older = req_seq < index.head_sequence
+                if req_seq is not None and index.head_generation is not None:
+                    is_older = req_seq < index.head_generation
                 else:
                     is_older = head.git_oid != instance.accepted_coordinate().git_oid
             if is_older:
@@ -2057,7 +2057,7 @@ def _snapshot_accepted_provider_cas_index(
                     _apply_provider_cas_changes(ledger, changes, index.by_digest, index.by_path)
                 index.providers_tree_oid = cur_tree_oid
                 if req_seq is not None:
-                    index.head_sequence = req_seq
+                    index.head_generation = req_seq
                 index.initialized = True
                 source_map = index.by_digest
 
@@ -2170,13 +2170,14 @@ def protected_provider_cas_digests(
                 ):
                     if isinstance(digest, str):
                         protected.add(digest)
-                for (digest,) in conn.execute(
-                    "SELECT snapshot_digest FROM main.sources "
-                    f"WHERE source_class='snapshot' AND snapshot_digest IN ({marks})",
-                    remaining_for_accepted,
-                ):
-                    if isinstance(digest, str):
-                        protected.add(digest)
+                for cand_digest in remaining_for_accepted:
+                    row = conn.execute(
+                        "SELECT snapshot_digest FROM main.sources "
+                        "WHERE source_class='snapshot' AND snapshot_digest=? LIMIT 1",
+                        (cand_digest,),
+                    ).fetchone()
+                    if row is not None and isinstance(row[0], str):
+                        protected.add(row[0])
                 citations = projection.citations
                 for row in citations._rows(
                     f"SELECT capture_digest FROM captures WHERE capture_digest IN ({marks})",
