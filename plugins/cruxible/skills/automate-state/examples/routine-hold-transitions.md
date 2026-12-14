@@ -65,7 +65,8 @@ def evaluate_hold_transitions(
     for svc in sorted(services, key=lambda s: str(s.get("slug", ""))):
         slug = str(svc["slug"])
         requires_waiver = bool(svc.get("requires_waiver", False))
-        has_settle_authority = bool(svc.get("has_settle_authority", True))
+        # Fail closed when settlement authority is absent or not explicitly True.
+        has_settle_authority = svc.get("has_settle_authority") is True
 
         causes: list[dict[str, Any]] = []
         if requires_waiver:

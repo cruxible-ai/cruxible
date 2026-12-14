@@ -557,3 +557,86 @@ def test_routine_hold_transitions_all_six_transitions_zero_repeat_wake(
                 cx.get(ReleaseGate, "svc-unmandated")
     finally:
         sys.modules.pop(mod_name, None)
+
+
+def test_routine_hold_example_fails_closed_when_authority_field_is_absent(
+    tmp_path: Path,
+) -> None:
+    """Finding #11: missing, None, or explicit False authority blocks safely; only True passes."""
+    reducer_file = tmp_path / "routine_hold_fail_closed.py"
+    reducer_file.write_text(_extract_reducer_source(), encoding="utf-8")
+    mod_name = "w3c2f_hold_fail_closed_mod"
+    try:
+        mod = _load_module(reducer_file, mod_name)
+        pipe = Pipeline(
+            "release.hold_fail_closed",
+            inputs={
+                "services": Read(ServiceSpec),
+                "waivers": Read(WaiverRecord),
+                "dependencies": Read(DependencyCheck),
+                "hold_ledger": Read(ReleaseGate),
+            },
+            output=Emit(
+                ReleaseGate,
+                fields=("gate_status", "hold_state", "active_fingerprint"),
+                role="normative",
+                replaces=("normative", "observation"),
+            ),
+            fn=mod.evaluate_hold_transitions,
+        )
+        res = pipe.test(
+            isolated=True,
+            inputs={
+                "services": [
+                    # Absent authority field -> MUST fail closed (blocked)!
+                    {"slug": "svc-absent-auth", "requires_waiver": False},
+                    # Explicit None -> MUST fail closed (blocked)!
+                    {
+                        "slug": "svc-none-auth",
+                        "requires_waiver": False,
+                        "has_settle_authority": None,
+                    },
+                    # Explicit False -> MUST fail closed (blocked)!
+                    {
+                        "slug": "svc-false-auth",
+                        "requires_waiver": False,
+                        "has_settle_authority": False,
+                    },
+                    # Non-boolean truthy value -> MUST fail closed (blocked)!
+                    {
+                        "slug": "svc-str-auth",
+                        "requires_waiver": False,
+                        "has_settle_authority": "yes",
+                    },
+                    # Explicit True -> permitted!
+                    {
+                        "slug": "svc-true-auth",
+                        "requires_waiver": False,
+                        "has_settle_authority": True,
+                    },
+                ],
+                "waivers": [],
+                "dependencies": [],
+                "hold_ledger": [],
+            },
+        )
+        assert res.settled is False
+        assert res.status == "held"
+        by_slug = {row["slug"]: row for row in res.writes["release_gate"]}
+        for blocked_slug in ("svc-absent-auth", "svc-none-auth", "svc-false-auth", "svc-str-auth"):
+            assert by_slug[blocked_slug]["gate_status"] == "blocked", blocked_slug
+            assert by_slug[blocked_slug]["hold_state"] == "open", blocked_slug
+        assert by_slug["svc-true-auth"]["gate_status"] == "ready"
+        assert by_slug["svc-true-auth"]["hold_state"] == "clear"
+
+        held_targets = {h["target"]: h["reason"] for h in res.holds}
+        assert set(held_targets) == {
+            "svc-absent-auth",
+            "svc-none-auth",
+            "svc-false-auth",
+            "svc-str-auth",
+        }
+        for reason in held_targets.values():
+            assert "authority_missing" in reason
+    finally:
+        sys.modules.pop(mod_name, None)

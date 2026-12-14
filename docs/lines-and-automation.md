@@ -116,57 +116,66 @@ def reduce(feed, policy) -> SyncOutputs:
     return {"parts": parts, "batches": batches}
 ~~~
 
-Validate locally with `pipe.test(...)` using the same input shapes the Line
-supplies at runtime, then register the pipeline atomically via `tx.stage(pipe)`
+Declare the reusable pipeline at module scope in `supplier_pipeline.py` (with
+explicit `Emit(...)` targets and zero network I/O on import), validate locally
+with `supplier_sync.test(...)`, and register atomically via `tx.stage(supplier_sync)`
 (with `accept="never"` so an independent reviewer approves the proposal):
 
 ~~~python
 from __future__ import annotations
 
-from cruxible_client import Cruxible
-from schema import SyncPolicy
+from cruxible_client import Cruxible, Emit, Pipeline, Read
+from cruxible_client.contracts.authoring.models import CaptureLandingByNameSchedule
+from schema import Batch, Part, SyncPolicy
 from supplier_reducer import reduce
 
-with Cruxible.connect() as cx:
-    pipe = cx.pipeline(
-        "catalog.supplier_sync",
-        inputs={
-            "feed": cx.source_input(
-                "feed",
-                source_id="acme-discontinued-feed",
-                capture_contract="catalog.acme_raw",
-            ),
-            "policy": cx.state_input(
-                "policy", model=SyncPolicy, field="freeze", subject="default"
-            ),
-        },
-        fn=reduce,
-        refusals={
-            "sync_frozen": "Catalog sync is frozen by governed policy.",
-        },
-        rationale="Sync supplier discontinuation feed under governed freeze policy.",
-    )
-    result = pipe.test(
-        cx,
-        inputs={
-            "feed": {"batch_id": "b1", "items": [{"part": "af-208"}]},
-            "policy": {"subject": "catalog.sync_policy/default", "value": False},
-        },
-    )
-    assert result.status == "would_write" and not result.settled
-    with cx.tx(because="Register and bind catalog.supplier_sync pipeline", accept="never") as tx:
-        tx.stage(
-            pipe,
-            line_name="catalog.supplier_sync",
-            mandate="settle",
-            expires="P30D",
-            trigger_name="catalog.on_acme_feed",
-            schedule=CaptureLandingByNameSchedule(
-                kind="capture_landing_by_name",
-                capture_contract="catalog.acme_raw",
-            ),
+supplier_sync = Pipeline(
+    "catalog.supplier_sync",
+    inputs={
+        "feed": Read.source(
+            "feed",
+            source_id="acme-discontinued-feed",
+            capture_contract="catalog.acme_raw",
+        ),
+        "policy": Read(SyncPolicy, field="freeze", subject="default"),
+    },
+    outputs={
+        "parts": Emit(Part),
+        "batches": Emit(Batch),
+    },
+    fn=reduce,
+    refusals={
+        "sync_frozen": "Catalog sync is frozen by governed policy.",
+    },
+    rationale="Sync supplier discontinuation feed under governed freeze policy.",
+)
+
+if __name__ == "__main__":
+    with Cruxible.connect() as cx:
+        result = supplier_sync.test(
+            cx,
+            inputs={
+                "feed": {"batch_id": "b1", "items": [{"part": "af-208"}]},
+                "policy": {"subject": "catalog.sync_policy/default", "value": False},
+            },
         )
-    # Independent reviewer approves and activates tx.receipt.proposal_id.
+        assert result.status == "would_write" and not result.settled
+        with cx.tx(
+            because="Register and bind catalog.supplier_sync pipeline",
+            accept="never",
+        ) as tx:
+            tx.stage(
+                supplier_sync,
+                line_name="catalog.supplier_sync",
+                mandate="settle",
+                expires="P30D",
+                trigger_name="catalog.on_acme_feed",
+                schedule=CaptureLandingByNameSchedule(
+                    kind="capture_landing_by_name",
+                    capture_contract="catalog.acme_raw",
+                ),
+            )
+        # Independent reviewer approves and activates tx.receipt.proposal_id.
 ~~~
 
 ### 2. Inspect, test, stage, and replay from the CLI
