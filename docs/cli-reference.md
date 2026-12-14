@@ -5963,3 +5963,26 @@ and pruning empty directories.
 Bind a Provider operation's declared secret slot to a logical `REALM/NAME`
 reference in a Line (`secrets` in `LineInput`) or on a
 direct run (`cruxible procedure run --secret SLOT.SECRET_SLOT=REALM/NAME`).
+
+## sql
+
+~~~text
+cruxible sql [QUERY] [-f|--file FILE|-] [--param VALUE]...
+    [--limit N] [--at GIT_OID|GEN] [--timeout-ms MS]
+    [--no-truncate] [--full-ids] [--json]
+~~~
+
+Run one bounded, CTE-safe read-only SQL `SELECT` (or `WITH ... SELECT`) over
+accepted logical ledger views (`claims`, `subjects`, `claim_types`,
+`subject_kinds`, `pins`, `sources`, `capture_contracts`, `citations`, and
+per-kind `v_<kind>` views). Exploratory inspection only — raw views are never
+governed pipeline inputs.
+
+`cruxible sql` shares the exact endpoint, authorizer, redaction, row/byte
+limits, and historical `--at` resolution of SDK `cx.sql(...)` and MCP
+`cruxible_sql`. Repeat `--param` for positional `?` placeholders; JSON scalar
+literals bind as typed values and other text binds as strings. Pass `-` as
+`QUERY` or `--file PATH` to read SQL from stdin or a file. Any refusal (syntax
+error, write/DDL/PRAGMA attempt, disallowed view, timeout, invalid `--at`, or
+oversized result) exits non-zero with structured JSON diagnostics under
+`--json`.

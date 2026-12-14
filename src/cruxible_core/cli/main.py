@@ -678,6 +678,7 @@ _ROOT_HELP_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "next",
             "get",
             "query",
+            "sql",
             "python",
             "stub",
             "floor",
@@ -1149,6 +1150,11 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         "read_commands",
         "query_group",
         "Query accepted state: values with flags, a spec, or a named query.",
+    ),
+    "sql": _command(
+        "read_commands",
+        "sql",
+        "Run one bounded read-only SQL query over logical ledger views.",
     ),
     "procedure": _group(
         "Run and measure accepted Procedures; read one with cruxible get Procedure:<name>.",

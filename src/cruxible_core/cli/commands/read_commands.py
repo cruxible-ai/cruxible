@@ -1,4 +1,4 @@
-"""Thin read CLI commands (``orient``, ``query``, ``get``, ``next``, ``since``, ``backlinks``).
+"""Thin read CLI commands (orient, query, sql, get, next, since, backlinks).
 
 Kept separate from ``playbill.py`` so common read invocations avoid loading
 authoring, signing, block-detach, kit, and procedure command modules.
@@ -7,6 +7,7 @@ authoring, signing, block-detach, kit, and procedure command modules.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -32,6 +33,8 @@ from cruxible_client.contracts._read_limits import (
 from cruxible_core.cli.commands._common import (
     _dispatch_cli,
     _emit_json,
+    _emit_json_refusal,
+    _emit_json_refusal_error,
     _require_instance_id,
     _root_ctx_obj,
     brief_option,
@@ -50,6 +53,7 @@ from cruxible_core.cli.payloads import PayloadFile
 from cruxible_core.cli.payloads import model_field_errors as _model_field_errors
 from cruxible_core.cli.payloads import read_mapping as _read_mapping
 from cruxible_core.cli.payloads import read_model as _read_model
+from cruxible_core.cli.payloads import read_payload_text as _read_payload_text
 
 if TYPE_CHECKING:
     from pydantic import ValidationError
@@ -2092,6 +2096,270 @@ def backlinks(
         click.echo(f"next: cruxible backlinks ... --cursor {result.next_cursor}")
 
 
+# -- sql ----------------------------------------------------------------------
+
+_SQL_CELL_WIDTH = 60
+_SQL_WHOLE_COLUMNS = frozenset(
+    {
+        "subject_id",
+        "subject_kind",
+        "ref",
+        "identity",
+        "claim_identity",
+        "predicate",
+        "object_ref",
+        "path",
+        "artifact_digest",
+        "capture_digest",
+    }
+)
+
+
+def _sql_param_value(raw: str) -> str | int | float | bool | None:
+    """Parse one CLI ``--param`` scalar value for read-only SQL binding.
+
+    JSON scalar literals (integers, finite floats, booleans, null, or
+    double-quoted strings) decode to typed SQLite bindings; any other text
+    binds verbatim as a string (e.g. ``--param waiver.status`` -> ``"waiver.status"``).
+    Pass a JSON-quoted string like ``'"42"'`` or ``'"null"'`` to force a string
+    binding when the text would otherwise parse as a number, boolean, or null.
+    """
+    try:
+        decoded = json.loads(raw)
+    except ValueError:
+        return raw
+    if decoded is None or isinstance(decoded, str | int | bool):
+        return decoded
+    if isinstance(decoded, float) and math.isfinite(decoded):
+        return decoded
+    return raw
+
+
+def _sql_cell_text(
+    value: object,
+    *,
+    max_width: int | None,
+    sanitize: Callable[[str], str],
+) -> str:
+    if value is None:
+        text = "null"
+    elif isinstance(value, bool):
+        text = "true" if value else "false"
+    elif isinstance(value, int | float):
+        text = str(value)
+    else:
+        collapsed = " ".join(str(value).replace("\r", " ").replace("\n", " ").split("\t"))
+        text = sanitize(collapsed)
+    if max_width is not None and len(text) > max_width:
+        return text[: max_width - 3] + "..."
+    return text
+
+
+def _render_sql_table(result: contracts.SqlReadResponse, *, truncate: bool = True) -> str:
+    """Render a ``SqlReadResponse`` as an aligned plain-text table plus summary."""
+    from cruxible_client._error_base import printable
+
+    columns = list(result.columns)
+    rows = list(result.rows)
+    lines: list[str] = []
+    if columns:
+        cells = [
+            [
+                _sql_cell_text(
+                    row.get(col),
+                    max_width=(
+                        None if not truncate or col in _SQL_WHOLE_COLUMNS else _SQL_CELL_WIDTH
+                    ),
+                    sanitize=printable,
+                )
+                for col in columns
+            ]
+            for row in rows
+        ]
+        widths = [
+            max([len(col), *(len(line[idx]) for line in cells)]) for idx, col in enumerate(columns)
+        ]
+        lines.append("  ".join(col.ljust(widths[i]) for i, col in enumerate(columns)).rstrip())
+        lines.extend(
+            "  ".join(val.ljust(widths[i]) for i, val in enumerate(line)).rstrip() for line in cells
+        )
+    if not rows:
+        lines.append("(no rows)")
+    coord = result.coordinate.git_oid
+    shown_coord = coord if full_ids_requested() else coord[:12]
+    plural = "" if result.row_count == 1 else "s"
+    trunc = " (truncated; pass --limit N or narrow with WHERE)" if result.truncated else ""
+    lines.append(f"{result.row_count} row{plural} at {shown_coord}{trunc}")
+    for notice in result.notices:
+        lines.append(f"note: {printable(notice)}")
+    return "\n".join(lines)
+
+
+@click.command("sql")
+@click.argument("query", required=False, default=None)
+@click.option(
+    "-f",
+    "--file",
+    "query_file",
+    type=PayloadFile(),
+    default=None,
+    help="Read SQL from FILE (or - for stdin) instead of positional QUERY.",
+)
+@click.option(
+    "--param",
+    "raw_params",
+    multiple=True,
+    help=(
+        "Positional parameter bound to '?' (repeatable). JSON scalar literals "
+        "(numbers, true, false, null, or quoted strings) bind as typed values; "
+        "other values bind as strings."
+    ),
+)
+@click.option(
+    "--limit",
+    type=int,
+    default=contracts.SQL_DEFAULT_LIMIT,
+    show_default=True,
+    help=f"Maximum rows to return (1..{contracts.SQL_MAX_LIMIT}).",
+)
+@click.option(
+    "--at",
+    "at_oid",
+    default=None,
+    help=(
+        "Read at this accepted git oid (or a unique 12+ hex prefix), or a generation "
+        "number (all digits, 11 or fewer, is always a generation)."
+    ),
+)
+@click.option(
+    "--timeout-ms",
+    "timeout_ms",
+    type=int,
+    default=contracts.SQL_DEFAULT_TIMEOUT_MS,
+    show_default=True,
+    help=f"Maximum query execution time in milliseconds (50..{contracts.SQL_MAX_TIMEOUT_MS}).",
+)
+@click.option(
+    "--no-truncate",
+    "no_truncate",
+    is_flag=True,
+    help="Show every cell whole in text output.",
+)
+@full_ids_option
+@json_option
+@handle_errors
+def sql(
+    query: str | None,
+    query_file: str | None,
+    raw_params: tuple[str, ...],
+    limit: int,
+    at_oid: str | None,
+    timeout_ms: int,
+    no_truncate: bool,
+    output_json: bool,
+) -> None:
+    """Run one bounded read-only SQL query over logical ledger views.
+
+    Exploratory inspection over raw logical views (``claims``, ``subjects``,
+    ``claim_types``, ``subject_kinds``, ``pins``, ``sources``,
+    ``capture_contracts``, ``citations``, and per-kind ``v_<kind>`` views).
+    Shares the exact CTE-safe read-only authorizer, row/byte bounds, and
+    historical ``--at`` resolution of SDK ``cx.sql(...)`` and MCP
+    ``cruxible_sql``. Pass ``-`` as QUERY or ``--file PATH`` to read SQL from
+    stdin or a file.
+    """
+    from pydantic import ValidationError
+
+    from cruxible_client.contracts.sql_read import SqlReadRequest
+    from cruxible_client.errors import CoreError as ClientCoreError
+
+    if query is not None and query_file is not None:
+        if output_json:
+            _emit_json_refusal(
+                code="cruxible.sql.invalid",
+                message="pass QUERY or --file, not both.",
+                repair=(
+                    "Pass either a positional SQL string or --file PATH "
+                    '(example: cruxible sql "SELECT 1").'
+                ),
+            )
+        raise click.UsageError("pass QUERY or --file, not both")
+    if query is None and query_file is None:
+        if output_json:
+            _emit_json_refusal(
+                code="cruxible.sql.invalid",
+                message="a SQL QUERY argument or --file PATH is required.",
+                repair=(
+                    "Pass a single read-only SELECT query "
+                    '(example: cruxible sql "SELECT * FROM subjects LIMIT 10").'
+                ),
+            )
+        raise click.UsageError(
+            "provide a SQL QUERY argument or --file PATH "
+            '(example: cruxible sql "SELECT * FROM subjects LIMIT 10")'
+        )
+    try:
+        if query_file is not None:
+            sql_text = _read_payload_text(query_file)
+        elif query == "-":
+            sql_text = _read_payload_text("-")
+        else:
+            assert query is not None
+            sql_text = query
+    except click.ClickException as exc:
+        if output_json:
+            _emit_json_refusal(
+                code="cruxible.sql.invalid",
+                message=exc.format_message(),
+                repair="Pass a readable UTF-8 SQL file or inline query string.",
+            )
+        raise
+
+    params = tuple(_sql_param_value(raw) for raw in raw_params)
+    try:
+        if not sql_text.strip():
+            raise ValueError("sql: SQL query must be a non-empty single SELECT statement")
+        request = SqlReadRequest(
+            sql=sql_text,
+            params=params,
+            limit=limit,
+            at=at_oid,
+            timeout_ms=timeout_ms,
+        )
+    except (ValidationError, ValueError) as exc:
+        errors = _model_field_errors(exc) if isinstance(exc, ValidationError) else [str(exc)]
+        summary = "; ".join(errors)
+        repair = (
+            f"Pass a single SELECT statement (1..{contracts.SQL_MAX_QUERY_CHARS} chars), "
+            f"at most {contracts.SQL_MAX_PARAMS} --param values, "
+            f"--limit 1..{contracts.SQL_MAX_LIMIT}, and "
+            f"--timeout-ms 50..{contracts.SQL_MAX_TIMEOUT_MS}."
+        )
+        if output_json:
+            _emit_json_refusal(
+                code="cruxible.sql.invalid",
+                message=summary,
+                repair=repair,
+                errors=errors,
+            )
+        raise click.UsageError(f"{summary}\nRepair: {repair}") from None
+
+    try:
+        result = _server_call(
+            lambda client, instance_id: client.sql(instance_id, request=request),
+            command_name="cruxible sql",
+        )
+    except ClientCoreError as exc:
+        if output_json:
+            _emit_json_refusal_error(exc, default_code="cruxible.sql.refused")
+        raise
+
+    if output_json:
+        _emit_json(result.model_dump(mode="json"), category="sql", slug="sql")
+        return
+    click.echo(_render_sql_table(result, truncate=not no_truncate))
+
+
 __all__ = [
     "backlinks",
     "get_by_ref",
@@ -2099,4 +2367,5 @@ __all__ = [
     "orient",
     "query_group",
     "since",
+    "sql",
 ]

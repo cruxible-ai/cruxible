@@ -2,8 +2,8 @@
   "format": "playbill-served-surface-v1",
   "succession": {
     "ratified_by": "maintainer",
-    "register_entry": "2026-12-13:core-080-w4a1-authoring-origins",
-    "surface_digest": "sha256:3785dc3f443abd18b59e89ce3084c0872bd58b1c4b6662b01790ddef6305a41a"
+    "register_entry": "2026-12-13:core-080-w4a-sdk-cli-foundation",
+    "surface_digest": "sha256:0f278e06425c70b86b4c188acbec7ec7ddbb29c86cd3fc7a30cd735c15cb58fe"
   },
   "surface": {
     "cli_leaves": [
@@ -829,6 +829,13 @@
         ],
         "command": "source show",
         "delegate": "cruxible_core.cli.commands.source_commands.source_show"
+      },
+      {
+        "client_operations": [
+          "sql"
+        ],
+        "command": "sql",
+        "delegate": "cruxible_core.cli.commands.playbill.sql"
       },
       {
         "client_operations": [],

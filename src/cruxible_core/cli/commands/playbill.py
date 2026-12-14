@@ -159,6 +159,9 @@ from cruxible_core.cli.commands.read_commands import (
 from cruxible_core.cli.commands.read_commands import (
     since as since,
 )
+from cruxible_core.cli.commands.read_commands import (
+    sql as sql,
+)
 from cruxible_core.cli.context import load_cli_context
 from cruxible_core.cli.handles import echo_human, full_ids_option, full_ids_requested
 from cruxible_core.cli.inspect_export import inline_option
@@ -1045,7 +1048,7 @@ def playbill_group() -> None:
     """Govern Documents through Cruxible's proposal and acceptance ledger."""
 
 
-for _read_command in (backlinks, get_by_ref, next_work, orient, query_group, since):
+for _read_command in (backlinks, get_by_ref, next_work, orient, query_group, since, sql):
     playbill_group.add_command(_read_command)
 
 

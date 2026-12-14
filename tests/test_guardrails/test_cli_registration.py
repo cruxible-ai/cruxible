@@ -163,9 +163,9 @@ def test_every_command_defined_in_the_commands_package_is_reachable() -> None:
     # `source ingest|add|remove|list|show|export|plan|apply` add eight while
     # `files add|remove` leave (+6 net); `repin` adds one; `line list` adds one.
     # 0.8.0 W2A retired the 8 `authoring *` commands, `capture-contract propose`,
-    # and `claim-type propose` (-10).
-    assert len(leaf_claims) == 127, (
-        f"expected 127 Cruxible/host leaf commands, found {len(leaf_claims)}"
+    # and `claim-type propose` (-10). 0.8.0 W4A-3 added `sql` (+1).
+    assert len(leaf_claims) == 128, (
+        f"expected 128 Cruxible/host leaf commands, found {len(leaf_claims)}"
     )
 
     reachable = set(leaf_claims)
