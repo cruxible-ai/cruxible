@@ -897,3 +897,228 @@ def test_migrate_claim_type_accepts_field_type_inputs_and_batches_over_256_enum_
         assert affected_subs == {"w4b.big_enum/b-260", "w4b.big_enum/b-299"}
     finally:
         _close_world(gen)
+
+
+def test_migrate_claim_type_carries_object_key_inverse_claim_live(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P1 #2: carrying a Subject-valued ClaimType with an ``object_key`` inverse succeeds."""
+    from cruxible_client.contracts.authoring.inputs import ClaimTypeInput
+    from cruxible_client.contracts.claim_type_inputs import (
+        ClaimTypeInputRecord,
+        lower_claim_type_input,
+    )
+    from cruxible_client.contracts.write import AddChange, NoneValue, WriteRequest
+
+    class ObjTarget(Subject):
+        kind = "w4b.obj_target"
+        slug: Annotated[str, Field(key=True)]
+
+    class ObjHolder(Subject):
+        kind = "w4b.obj_holder"
+        code: Annotated[str, Field(key=True)]
+
+    gen, _tc, cx, http_client, instance_id, _ws, _key = _make_world(
+        tmp_path, monkeypatch, require_independent_approval=False
+    )
+    try:
+        with cx.tx(because="Define target and holder SubjectKinds") as tx_sk:
+            tx_sk.schema(ObjTarget)
+            tx_sk.schema(ObjHolder)
+
+        links_ct = lower_claim_type_input(
+            ClaimTypeInputRecord.model_validate(
+                {
+                    "predicate": "w4b.obj_holder.links_to",
+                    "description": "Original object_key inverse ClaimType",
+                    "value": {"kind": "subject", "subject_kinds": ["w4b.obj_target"]},
+                    "cardinality": "many",
+                    "allowed_subject_kinds": ["w4b.obj_holder"],
+                    "permitted_roles": ["observation"],
+                    "evidence_requirement": "none",
+                    "inverse": {
+                        "key": {"kind": "object_key", "predicate": "w4b.obj_target.slug"},
+                        "evidence_rules": ["self"],
+                    },
+                }
+            ),
+            tree={},
+        )
+        seed_def = http_client.write(
+            instance_id,
+            request=WriteRequest(
+                because="Define object_key inverse ClaimType",
+                definitions=(ClaimTypeInput(kind="claim_type", claim_type=links_ct),),
+            ),
+        )
+        assert seed_def.status == "accepted", seed_def
+        cx.refresh()
+
+        # Seed target Subject + one positive Subject link + one object_key inverse Claim.
+        with cx.tx(because="Seed target subject") as tx_t:
+            tx_t.put(ObjTarget(slug="t-1"))
+        seed_claims = http_client.write(
+            instance_id,
+            request=WriteRequest(
+                because="Seed positive and object_key inverse Claims",
+                changes=(
+                    AddChange(
+                        subject="w4b.obj_holder/h-1",
+                        field="w4b.obj_holder.links_to",
+                        value="w4b.obj_target/t-1",
+                    ),
+                    AddChange(
+                        subject="w4b.obj_holder/h-2",
+                        field="w4b.obj_holder.links_to",
+                        value=NoneValue(none="absent-target-slug"),
+                    ),
+                ),
+            ),
+        )
+        assert seed_claims.status == "accepted", seed_claims
+        cx.refresh()
+
+        # Description-only migration with explicit carry (carry_unspecified=False) MUST accept
+        # the object_key inverse Claim whose literal `of` validates against w4b.obj_target.slug!
+        with cx.tx(because="Migrate object_key inverse ClaimType with explicit carry") as tx_mig:
+            tx_mig.migrate_claim_type(
+                "w4b.obj_holder.links_to",
+                description="Updated object_key inverse ClaimType",
+                dispositions={"*": "carry"},
+                carry_unspecified=False,
+            )
+        assert tx_mig.receipt is not None and tx_mig.receipt.status == "accepted"
+        by_sub = {item.subject: item for item in tx_mig.receipt.affected_claims}
+        assert set(by_sub) == {"w4b.obj_holder/h-1", "w4b.obj_holder/h-2"}
+        assert by_sub["w4b.obj_holder/h-2"].disposition == "carry"
+        assert by_sub["w4b.obj_holder/h-2"].current_value is None
+
+        migrated_ct = _read_claim_type(http_client, instance_id, "w4b.obj_holder.links_to")
+        assert migrated_ct.description == "Updated object_key inverse ClaimType"
+        assert migrated_ct.inverse is not None
+        assert migrated_ct.inverse.key.kind == "object_key"
+    finally:
+        _close_world(gen)
+
+
+def test_migrate_and_retire_list_valued_claim_type_with_unhashable_values(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P2 #5: migrating (widening/carry) and retiring a list-valued ClaimType handles lists."""
+    from cruxible_client.contracts.authoring.inputs import ClaimTypeInput
+    from cruxible_client.contracts.claim_type_inputs import (
+        ClaimTypeInputRecord,
+        lower_claim_type_input,
+    )
+    from cruxible_client.contracts.write import SetChange, WriteRequest
+
+    class TagItem(Subject):
+        kind = "w4b.tag_item"
+        code: Annotated[str, Field(key=True)]
+
+    gen, _tc, cx, http_client, instance_id, _ws, _key = _make_world(
+        tmp_path, monkeypatch, require_independent_approval=False
+    )
+    try:
+        with cx.tx(because="Define TagItem SubjectKind") as tx_sk:
+            tx_sk.schema(TagItem)
+
+        tags_ct = lower_claim_type_input(
+            ClaimTypeInputRecord.model_validate(
+                {
+                    "predicate": "w4b.tag_item.tags",
+                    "description": "Original list-valued ClaimType",
+                    "value": {
+                        "kind": "list",
+                        "item": {"kind": "string", "min_len": 1, "max_len": 32},
+                        "max_items": 4,
+                    },
+                    "cardinality": "one",
+                    "allowed_subject_kinds": ["w4b.tag_item"],
+                    "permitted_roles": ["observation"],
+                    "evidence_requirement": "none",
+                }
+            ),
+            tree={},
+        )
+        seed_def = http_client.write(
+            instance_id,
+            request=WriteRequest(
+                because="Define list-valued ClaimType",
+                definitions=(ClaimTypeInput(kind="claim_type", claim_type=tags_ct),),
+            ),
+        )
+        assert seed_def.status == "accepted", seed_def
+
+        seed_vals = http_client.write(
+            instance_id,
+            request=WriteRequest(
+                because="Seed live list-valued Claims",
+                changes=(
+                    SetChange(
+                        subject="w4b.tag_item/t-1",
+                        field="w4b.tag_item.tags",
+                        value=["alpha", "beta"],
+                    ),
+                    SetChange(
+                        subject="w4b.tag_item/t-2",
+                        field="w4b.tag_item.tags",
+                        value=["gamma"],
+                    ),
+                ),
+            ),
+        )
+        assert seed_vals.status == "accepted", seed_vals
+        cx.refresh()
+
+        # 1. Widen list max_items (4 -> 8) with wildcard carry — previously raised
+        #    TypeError: unhashable type: 'list'!
+        with cx.tx(because="Widen list-valued ClaimType max_items") as tx_widen:
+            tx_widen.migrate_claim_type(
+                "w4b.tag_item.tags",
+                value={
+                    "kind": "list",
+                    "item": {"kind": "string", "min_len": 1, "max_len": 32},
+                    "max_items": 8,
+                },
+                dispositions={"*": "carry"},
+                carry_unspecified=False,
+            )
+        assert tx_widen.receipt is not None and tx_widen.receipt.status == "accepted"
+        assert {item.subject for item in tx_widen.receipt.affected_claims} == {
+            "w4b.tag_item/t-1",
+            "w4b.tag_item/t-2",
+        }
+
+        # 2. Preview retiring with a tuple-keyed list value disposition AND live retirement with
+        #    wildcard mapping — neither raises TypeError on unhashable list values!
+        with cx.tx(because="Preview tuple-keyed list retirement", dry_run=True) as tx_prev:
+            tx_prev.retire_claim_type(
+                "w4b.tag_item.tags",
+                dispositions={
+                    ("alpha", "beta"): "retire:was-wrong",
+                    "*": "retire:superseded",
+                },
+            )
+        assert tx_prev.receipt is not None
+        prev_by_sub = {item.subject: item for item in tx_prev.receipt.affected_claims}
+        assert prev_by_sub["w4b.tag_item/t-1"].reason == "was-wrong"
+        assert prev_by_sub["w4b.tag_item/t-2"].reason == "superseded"
+
+        with cx.tx(because="Retire list-valued ClaimType live") as tx_ret:
+            tx_ret.retire_claim_type(
+                "w4b.tag_item.tags",
+                dispositions={"*": "retire:superseded"},
+            )
+        assert tx_ret.receipt is not None and tx_ret.receipt.status == "accepted"
+        assert {item.subject for item in tx_ret.receipt.affected_claims} == {
+            "w4b.tag_item/t-1",
+            "w4b.tag_item/t-2",
+        }
+        assert _read_claim_type(http_client, instance_id, "w4b.tag_item.tags").lifecycle.state == (
+            "retired"
+        )
+    finally:
+        _close_world(gen)

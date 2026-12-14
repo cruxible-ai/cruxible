@@ -43,6 +43,7 @@ from cruxible_client.contracts.authoring.inputs import (
     SubjectObjectInput,
 )
 from cruxible_client.contracts.authoring.models import ClaimTypeSuccessionDependent
+from cruxible_client.contracts.canonical_forms import is_canonical_literal
 from cruxible_client.contracts.claim_type_inputs import (
     ClaimTypeInputRecord,
     ValueOrigin,
@@ -50,6 +51,8 @@ from cruxible_client.contracts.claim_type_inputs import (
 )
 from cruxible_client.contracts.claim_type_structure import ClaimRole
 from cruxible_client.contracts.claim_types import (
+    ClaimInverseObjectKey,
+    ClaimInverseObjectKeyPart,
     ClaimType,
     claim_type_digest,
     claim_type_path,
@@ -71,6 +74,7 @@ from cruxible_client.contracts.compact_query import (
 )
 from cruxible_client.contracts.errors import FormatError
 from cruxible_client.contracts.get_reads import GET_BATCH_MAX_REFS, GetBatchRequest
+from cruxible_client.contracts.primitives import canonical_json
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.shapes import (
     EnumType,
@@ -535,7 +539,28 @@ def _ensure_not_already_staged(tx: Tx, pred: str) -> None:
         )
 
 
-def _claim_compatible_with_successor(claim: ClaimArtifact, successor: ClaimType) -> bool:
+def _value_lookup_key(value: Any) -> tuple[Any, ...]:
+    """Return a hashable, type-safe lookup key for any Claim value (including lists/dicts)."""
+    if isinstance(value, (list, tuple, dict)):
+        try:
+            return ("json", canonical_json(value))
+        except TypeError:
+            return ("repr", repr(value))
+    try:
+        hash(value)
+    except TypeError:
+        return ("json", canonical_json(value))
+    if isinstance(value, (bool, int)):
+        return ("scalar", type(value), value)
+    return ("scalar", value)
+
+
+def _claim_compatible_with_successor(
+    claim: ClaimArtifact,
+    successor: ClaimType,
+    *,
+    inverse_key_claim_type: ClaimType | None = None,
+) -> bool:
     """Return True if ``claim`` stays structurally valid under ``successor``."""
     if _claim_subject_kind(claim) not in successor.allowed_subject_kinds:
         return False
@@ -545,23 +570,50 @@ def _claim_compatible_with_successor(claim: ClaimArtifact, successor: ClaimType)
     if isinstance(obj, NoneClaimObject):
         if successor.inverse is None:
             return False
-        if obj.of is None:
-            return True
-        if isinstance(obj.of, SubjectClaimObject):
-            if not isinstance(successor.value, SubjectType):
+        inv_key = successor.inverse.key
+        if isinstance(inv_key, ClaimInverseObjectKeyPart):
+            if not isinstance(obj.of, LiteralClaimObject):
                 return False
-            target_kind = _subject_text_from_path(obj.of.address.artifact_path).partition("/")[0]
-            if successor.value.subject_kinds and target_kind not in successor.value.subject_kinds:
-                return False
-            return True
-        if isinstance(obj.of, LiteralClaimObject):
-            if isinstance(successor.value, SubjectType):
+            if inverse_key_claim_type is None:
                 return False
             result = check_value(
-                obj.of.value, successor.value, at="object.of.value", _problem_only=True
+                obj.of.value,
+                inverse_key_claim_type.value,
+                at="object.of.value",
+                _problem_only=True,
             )
-            return not isinstance(result, FieldInvalid)
-        return True
+            if isinstance(result, FieldInvalid):
+                return False
+            return is_canonical_literal(
+                obj.of.value,
+                inverse_key_claim_type.canonical_form or (),
+            )
+        if isinstance(inv_key, ClaimInverseObjectKey):
+            if obj.of is None:
+                return False
+            if isinstance(obj.of, SubjectClaimObject):
+                if not isinstance(successor.value, SubjectType):
+                    return False
+                target_kind = _subject_text_from_path(obj.of.address.artifact_path).partition("/")[
+                    0
+                ]
+                if (
+                    successor.value.subject_kinds
+                    and target_kind not in successor.value.subject_kinds
+                ):
+                    return False
+                return True
+            if isinstance(obj.of, LiteralClaimObject):
+                if isinstance(successor.value, SubjectType):
+                    return False
+                result = check_value(
+                    obj.of.value, successor.value, at="object.of.value", _problem_only=True
+                )
+                if isinstance(result, FieldInvalid):
+                    return False
+                return is_canonical_literal(obj.of.value, successor.canonical_form or ())
+            return False
+        return obj.of is None
     if isinstance(obj, SubjectClaimObject):
         if not isinstance(successor.value, SubjectType):
             return False
@@ -573,7 +625,9 @@ def _claim_compatible_with_successor(claim: ClaimArtifact, successor: ClaimType)
         if isinstance(successor.value, SubjectType):
             return False
         result = check_value(obj.value, successor.value, at="object.value", _problem_only=True)
-        return not isinstance(result, FieldInvalid)
+        if isinstance(result, FieldInvalid):
+            return False
+        return is_canonical_literal(obj.value, successor.canonical_form or ())
     return True
 
 
@@ -866,7 +920,8 @@ def stage_claim_type_migration(
 
     # Parse and validate caller-supplied dispositions.
     by_claim_id: dict[str, _ParsedDisposition] = {}
-    by_value: dict[Any, _ParsedDisposition] = {}
+    by_value: dict[tuple[Any, ...], _ParsedDisposition] = {}
+    by_value_enum_keys: set[str] = set()
     wildcard: _ParsedDisposition | None = None
     old_members = value_members(current.value)
     new_members_set = set(value_members(successor.value))
@@ -900,7 +955,9 @@ def stage_claim_type_migration(
                             "or Claim IDs."
                         ),
                     )
-                by_value[raw_key] = parsed
+                if isinstance(current.value, EnumType) and raw_key is not None:
+                    by_value_enum_keys.add(str(raw_key))
+                by_value[_value_lookup_key(raw_key)] = parsed
 
     # Determine which live Claims must be inspected without over-scanning.
     dropped_enum_members = [m for m in old_members if m not in new_members_set]
@@ -932,12 +989,7 @@ def stage_claim_type_migration(
             )
         )
     else:
-        enum_targets = sorted(
-            {
-                *(str(m) for m in dropped_enum_members),
-                *(str(k) for k in by_value if k is not None),
-            }
-        )
+        enum_targets = sorted({*(str(m) for m in dropped_enum_members), *by_value_enum_keys})
         if enum_targets:
             candidate_ids.update(
                 _query_claim_ids(
@@ -1001,6 +1053,15 @@ def stage_claim_type_migration(
             repair_line=f"Name only live Claims of ClaimType:{pred}.",
         )
 
+    inverse_key_claim_type: ClaimType | None = None
+    if successor.inverse is not None and isinstance(
+        successor.inverse.key, ClaimInverseObjectKeyPart
+    ):
+        key_pred = successor.inverse.key.predicate
+        inverse_key_claim_type = tx._staged_claim_types.get(key_pred)
+        if inverse_key_claim_type is None:
+            inverse_key_claim_type = tx._load_accepted_claim_types((key_pred,)).get(key_pred)
+
     affected: list[AffectedClaimDisposition] = []
     dependents: list[ClaimTypeSuccessionDependent] = []
     siblings: list[ClaimInput] = []
@@ -1010,13 +1071,18 @@ def stage_claim_type_migration(
         claim_id = claim.identity.name
         subject = _claim_subject_text(claim)
         cur_val = _claim_current_value(claim)
-        compatible = _claim_compatible_with_successor(claim, successor)
+        cur_val_key = _value_lookup_key(cur_val)
+        compatible = _claim_compatible_with_successor(
+            claim,
+            successor,
+            inverse_key_claim_type=inverse_key_claim_type,
+        )
 
         spec: _ParsedDisposition | None = None
         if claim_id in by_claim_id:
             spec = by_claim_id[claim_id]
-        elif cur_val in by_value:
-            spec = by_value[cur_val]
+        elif cur_val_key in by_value:
+            spec = by_value[cur_val_key]
         elif wildcard is not None and not compatible:
             spec = wildcard
         elif wildcard is not None and not carry_unspecified:
@@ -1271,7 +1337,7 @@ def stage_claim_type_retirement(
             )
     elif isinstance(dispositions, Mapping):
         by_claim_id: dict[str, ClaimRetirementReason] = {}
-        by_value: dict[Any, ClaimRetirementReason] = {}
+        by_value: dict[tuple[Any, ...], ClaimRetirementReason] = {}
         wildcard_reason: ClaimRetirementReason | None = None
         for raw_key, raw_spec in dispositions.items():
             parsed = _parse_disposition_spec(raw_spec, key_label=str(raw_key))
@@ -1290,7 +1356,7 @@ def stage_claim_type_retirement(
             elif (cid_key := _extract_claim_id_key(raw_key)) is not None:
                 by_claim_id[cid_key] = parsed.reason
             else:
-                by_value[raw_key] = parsed.reason
+                by_value[_value_lookup_key(raw_key)] = parsed.reason
 
         live_by_id = {c.identity.name: c for c in live_claims}
         # Support both full Claim IDs and unambiguous prefixes in retirement dispositions.
@@ -1323,7 +1389,11 @@ def stage_claim_type_retirement(
         for claim in live_claims:
             claim_id = claim.identity.name
             cur_val = _claim_current_value(claim)
-            matched_reason = by_claim_id.get(claim_id) or by_value.get(cur_val) or wildcard_reason
+            matched_reason = (
+                by_claim_id.get(claim_id)
+                or by_value.get(_value_lookup_key(cur_val))
+                or wildcard_reason
+            )
             if matched_reason is None:
                 uncovered.append(claim_id)
                 continue
