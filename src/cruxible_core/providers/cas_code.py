@@ -1254,12 +1254,17 @@ def bind_cas_python_provider(
     dist = provider.runtime_artifact.distribution
     assert isinstance(dist, ProviderCasSourcePin)
 
+    from cruxible_core.storage.preview_fence import is_previewing
+
     if bodies is None:
         raise ProviderLocalRuntimeRefused(
             "environment_divergence", "CAS body store is unavailable for CAS Python execution"
         )
     try:
-        raw = bytes(bodies.read(dist.sha256, access=_CAS_CODE_ACCESS))
+        if is_previewing() and hasattr(bodies, "read_readonly"):
+            raw = bytes(bodies.read_readonly(dist.sha256, access=_CAS_CODE_ACCESS))
+        else:
+            raw = bytes(bodies.read(dist.sha256, access=_CAS_CODE_ACCESS))
     except Exception as exc:
         raise ProviderLocalRuntimeRefused(
             "artifact_hash_mismatch",
@@ -1291,7 +1296,6 @@ def bind_cas_python_provider(
     staged_hex = staged_digest.removeprefix("sha256:")
     module_name = cas_python_module_name(dist.sha256)
     cache_root = state_root / "daemon" / "cas-python-cache"
-    cache_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     target_dir = cache_root / staged_hex
     module_path = target_dir / f"{module_name}.py"
 
@@ -1300,7 +1304,44 @@ def bind_cas_python_provider(
             raise ProviderLocalRuntimeRefused(
                 "cache_integrity", "cached CAS Python shim digest does not reproduce"
             )
+    elif is_previewing():
+        preview_dir = (
+            Path(tempfile.gettempdir()) / f"cruxible-preview-cas-{os.getpid()}-{staged_hex}"
+        )
+        preview_module = preview_dir / f"{module_name}.py"
+        if preview_module.is_file():
+            if _sha256_bytes(preview_module.read_bytes()) != staged_digest:
+                raise ProviderLocalRuntimeRefused(
+                    "cache_integrity", "preview CAS Python shim digest does not reproduce"
+                )
+            target_dir = preview_dir
+        else:
+            tmp_dir = Path(tempfile.mkdtemp(prefix=f"cruxible-preview-cas-{staged_hex[:12]}-"))
+            try:
+                tmp_file = tmp_dir / f"{module_name}.py"
+                tmp_file.write_bytes(staged_bytes)
+                os.chmod(tmp_file, 0o400)
+                os.chmod(tmp_dir, 0o500)
+                try:
+                    os.replace(tmp_dir, preview_dir)
+                except OSError:
+                    os.chmod(tmp_dir, 0o700)
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    if (
+                        not preview_module.is_file()
+                        or _sha256_bytes(preview_module.read_bytes()) != staged_digest
+                    ):
+                        raise ProviderLocalRuntimeRefused(
+                            "cache_integrity", "failed to materialize preview CAS Python shim"
+                        ) from None
+                target_dir = preview_dir
+            except Exception:
+                if tmp_dir.exists():
+                    os.chmod(tmp_dir, 0o700)
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                raise
     else:
+        cache_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         tmp_dir = Path(tempfile.mkdtemp(prefix=f".cas-{staged_hex[:12]}-", dir=cache_root))
         try:
             tmp_file = tmp_dir / f"{module_name}.py"

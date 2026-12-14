@@ -37,6 +37,7 @@ from cruxible_core.storage.landing_log import (
     damage_seen,
     parent_linked,
 )
+from cruxible_core.storage.preview_fence import is_previewing
 
 # Objects already hashed against their address, with the file identity observed
 # when they were: (device, inode, size, mtime, ctime). Bytes are reused without
@@ -682,6 +683,8 @@ class ContentAddressedBodyStore:
         # Bytes are only ever returned from one open descriptor whose identity
         # is checked before and after the read, so what is returned is exactly
         # the file that was hashed (or is hashed here), unwritten in between.
+        if is_previewing():
+            note_landings = False
         shard, name = self._names(digest)
         key = self._memo_key(digest)
 
@@ -782,6 +785,8 @@ class ContentAddressedBodyStore:
         """
 
         self._durable.discard(digest)
+        if is_previewing():
+            return
         try:
             self.landings.note(digest, state, recheck=lambda: self._hashed_state(digest))
         except (CasError, OSError):
@@ -808,7 +813,8 @@ class ContentAddressedBodyStore:
         """
 
         state = self._hashed_state(digest)
-        self.landings.note(digest, state, recheck=lambda: self._hashed_state(digest))
+        if not is_previewing():
+            self.landings.note(digest, state, recheck=lambda: self._hashed_state(digest))
         return state
 
     def read_availability(
@@ -832,7 +838,8 @@ class ContentAddressedBodyStore:
             if str(exc) not in _OBJECT_UNAVAILABLE_ERRORS:
                 raise
             state = "missing" if str(exc) == "CAS object is missing" else "corrupt"
-        self.landings.note(digest, state, recheck=lambda: self._hashed_state(digest))
+        if not is_previewing():
+            self.landings.note(digest, state, recheck=lambda: self._hashed_state(digest))
         return state, content
 
     def _hashed_state(self, digest: str) -> BodyState:
@@ -875,6 +882,14 @@ class ContentAddressedBodyStore:
             self._damaged(digest, "missing")
             raise CasError("CAS object is missing")
         return self._verified_bytes(digest)
+
+    def read_readonly(self, digest: str, *, access: BodyAccessContext) -> bytes:
+        """Read and verify one CAS object without recording landing-log mutations."""
+        if not access.can_read_body:
+            raise CasError("body access is denied")
+        if self._object_status(digest) is None:
+            raise CasError("CAS object is missing")
+        return self._verified_bytes(digest, note_landings=False)
 
     def read_range(
         self, digest: str, start: int, end: int, *, access: BodyAccessContext
