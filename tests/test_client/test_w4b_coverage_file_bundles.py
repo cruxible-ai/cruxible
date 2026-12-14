@@ -562,3 +562,328 @@ def test_file_bundles_compile_check_propose_and_cli_parity(
         assert cx.files.check().by_name["guide"].state == "aligned"
     finally:
         _close_world(gen)
+
+
+def test_stale_selection_refused_on_post_preflight_mutation_and_same_tx_edit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 P1 #1: locked selection refuses silent retargeting on mid-commit and same-tx edits."""
+    from cruxible_client.authoring import doc_writes as _doc_writes
+    from cruxible_client.authoring import selectors as _selectors
+
+    gen, _tc, cx, _hc, _iid, workspace, _key = _make_world(tmp_path, monkeypatch)
+    try:
+        with cx.tx(because="Define schema for mid-commit stale-selection regression") as tx:
+            tx.schema(Control)
+
+        sec = workspace / "docs" / "security.md"
+        sec.parent.mkdir(parents=True, exist_ok=True)
+        original_text = (
+            "# Security Policy\n\n"
+            "## Controls\n\n"
+            "Line five enforces signed artifacts.\n"
+            "Line six enforces key rotation.\n"
+        )
+        sec.write_text(original_text, encoding="utf-8")
+        cx.sources.add("docs/security.md", because="Register security doc")
+
+        # Case 1: File mutates AFTER verify_request_selection_observations preflight and BEFORE
+        # doc_writes.py re-reads the file during commit!
+        passage1 = cx.file("docs/security.md").lines(5, 6)
+        real_verify = _selectors.verify_request_selection_observations
+        mutated_once = False
+
+        def _mutate_after_preflight(*args: Any, **kwargs: Any) -> None:
+            nonlocal mutated_once
+            real_verify(*args, **kwargs)
+            if not mutated_once:
+                mutated_once = True
+                sec.write_text(
+                    original_text.replace("signed artifacts", "MUTATED artifacts"),
+                    encoding="utf-8",
+                )
+
+        monkeypatch.setattr(
+            _selectors, "verify_request_selection_observations", _mutate_after_preflight
+        )
+        with pytest.raises(StaleFileSelectionError):
+            with cx.tx(because="Must refuse post-preflight file drift") as tx:
+                tx.put(Control(id="race-1", status="active"), cite=passage1)
+        assert mutated_once is True
+        assert not cx.query("sec.control").rows
+
+        # Case 2: File mutates AFTER doc_writes.py builds observations and RIGHT BEFORE
+        # client.write(...) executes!
+        monkeypatch.setattr(_selectors, "verify_request_selection_observations", real_verify)
+        sec.write_text(original_text, encoding="utf-8")
+        passage2 = cx.file("docs/security.md").lines(5, 6)
+        real_lines = _doc_writes.FileSelector.lines
+        mutated_after_obs = False
+
+        def _mutate_after_doc_obs(self_sel: Any, start: int, end: int) -> Any:
+            nonlocal mutated_after_obs
+            selected = real_lines(self_sel, start, end)
+            if not mutated_after_obs and self_sel.path.resolve() == sec.resolve():
+                mutated_after_obs = True
+                sec.write_text(
+                    original_text.replace("key rotation", "TAMPERED rotation"),
+                    encoding="utf-8",
+                )
+            return selected
+
+        monkeypatch.setattr(_doc_writes.FileSelector, "lines", _mutate_after_doc_obs)
+        with pytest.raises(StaleFileSelectionError):
+            with cx.tx(because="Must refuse post-observation pre-submit drift") as tx:
+                tx.put(Control(id="race-2", status="active"), cite=passage2)
+        assert mutated_after_obs is True
+        assert not cx.query("sec.control").rows
+
+        # Case 3: Same-transaction doc edit mutates the file a locked selection came from.
+        monkeypatch.setattr(_doc_writes.FileSelector, "lines", real_lines)
+        sec.write_text(original_text, encoding="utf-8")
+        passage3 = cx.file("docs/security.md").lines(5, 6)
+        with pytest.raises(StaleFileSelectionError):
+            with cx.tx(because="Must refuse same-tx mutation of locked selection") as tx:
+                created = tx.put(Control(id="race-3", status="active"), cite=passage3)
+                tx.note(
+                    "docs/security.md",
+                    heading="Appended Note",
+                    text="Edits the same file inside this tx.",
+                    about=[created],
+                )
+        assert not cx.query("sec.control").rows
+    finally:
+        _close_world(gen)
+
+
+def test_coverage_completeness_all_facets_and_match_provenance_promotion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 P2 #3: completeness reflects omitted cards/spans; promotion updates source and path."""
+    from cruxible_client.authoring.coverage_sdk import _build_coverage_report
+    from cruxible_client.contracts._root import CoverageResult
+
+    gen, _tc, cx, _hc, _iid, _workspace, _key = _make_world(tmp_path, monkeypatch)
+    try:
+        coord = cx.coordinate
+        base_payload: dict[str, Any] = {
+            "health": "complete",
+            "global_scan_complete": True,
+            "truncation_reason_codes": [],
+            "watcher_health": "fresh",
+            "coverage": {
+                "requested_facets": ["coverage"],
+                "available_facets": ["coverage"],
+                "omitted_for_access": [],
+                "truncated_facets": [],
+                "reason_codes": [],
+            },
+            "summary": {
+                "exact": 1,
+                "drifted": 0,
+                "candidate": 0,
+                "none": 0,
+                "returned_spans": 1,
+                "omitted_card_count": 0,
+            },
+            "spans": [
+                {
+                    "request": {"source": {"plane": "external", "identity": "src-b"}},
+                    "match_state": "candidate",
+                    "health": "complete",
+                    "absence_is_factual": False,
+                    "omitted_card_count": 0,
+                    "coverage": {
+                        "requested_facets": ["coverage"],
+                        "available_facets": ["coverage"],
+                        "omitted_for_access": [],
+                        "truncated_facets": [],
+                        "reason_codes": [],
+                    },
+                    "cards": [
+                        {
+                            "observed_source": {"plane": "external", "identity": "src-b"},
+                            "match_state": "candidate",
+                            "claim_addresses": [{"artifact_path": "claims/CLM-111111111111.json"}],
+                            "capture_digests": ["sha256:" + "b" * 64],
+                            "expected_commitment_digest": "sha256:" + "1" * 64,
+                            "line_overlay": {
+                                "start_byte": 0,
+                                "end_byte": 10,
+                                "start_line": 1,
+                                "end_line": 1,
+                            },
+                        }
+                    ],
+                },
+                {
+                    "request": {"source": {"plane": "external", "identity": "src-a"}},
+                    "match_state": "exact",
+                    "health": "complete",
+                    "absence_is_factual": False,
+                    "omitted_card_count": 0,
+                    "coverage": {
+                        "requested_facets": ["coverage"],
+                        "available_facets": ["coverage"],
+                        "omitted_for_access": [],
+                        "truncated_facets": [],
+                        "reason_codes": [],
+                    },
+                    "cards": [
+                        {
+                            "observed_source": {"plane": "external", "identity": "src-a"},
+                            "match_state": "exact",
+                            "claim_addresses": [{"artifact_path": "claims/CLM-111111111111.json"}],
+                            "capture_digests": ["sha256:" + "a" * 64],
+                            "expected_commitment_digest": "sha256:" + "2" * 64,
+                            "line_overlay": {
+                                "start_byte": 12,
+                                "end_byte": 24,
+                                "start_line": 2,
+                                "end_line": 2,
+                            },
+                        }
+                    ],
+                },
+            ],
+        }
+        paths_by_source = {
+            ("external", "src-a"): "docs/a.md",
+            ("external", "src-b"): "docs/b.md",
+        }
+
+        # 1. Match promotion from candidate (src-b) -> exact (src-a) updates source_id & path too!
+        raw_ok = CoverageResult(coordinate=coord, result=base_payload, claims=())
+        report_ok = _build_coverage_report(
+            raw_ok,
+            paths_by_source=paths_by_source,
+            only_observed_sources=False,
+        )
+        assert report_ok.completeness.complete is True
+        assert len(report_ok.affected_claims) == 1
+        promoted = report_ok.affected_claims[0]
+        assert promoted.match_state == "exact"
+        assert promoted.source_id == "src-a"
+        assert promoted.path == "docs/a.md"
+        assert promoted.start_line == 2 and promoted.end_line == 2
+
+        # 2. Omitted cards must mark BOTH complete and observed_sources_complete False!
+        omitted_payload = json.loads(json.dumps(base_payload))
+        omitted_payload["summary"]["omitted_card_count"] = 2
+        omitted_payload["spans"][0]["omitted_card_count"] = 2
+        omitted_payload["spans"][0]["coverage"]["truncated_facets"] = ["coverage"]
+        omitted_report = _build_coverage_report(
+            CoverageResult(coordinate=coord, result=omitted_payload, claims=()),
+            paths_by_source=paths_by_source,
+            only_observed_sources=True,
+        )
+        assert omitted_report.completeness.complete is False
+        assert omitted_report.completeness.observed_sources_complete is False
+        assert omitted_report.completeness.omitted_card_count == 2
+        assert omitted_report.completeness.absence_is_factual is False
+
+        # 3. Partial/denied span health (beyond foreign evidence_index_truncated) marks incomplete!
+        partial_payload = json.loads(json.dumps(base_payload))
+        partial_payload["health"] = "partial"
+        partial_payload["global_scan_complete"] = False
+        partial_payload["truncation_reason_codes"] = ["evidence_index_truncated"]
+        partial_payload["spans"][0]["health"] = "partial"
+        partial_payload["spans"][0]["coverage"]["reason_codes"] = [
+            "evidence_index_truncated",
+            "unscanned_selection",
+        ]
+        partial_report = _build_coverage_report(
+            CoverageResult(coordinate=coord, result=partial_payload, claims=()),
+            paths_by_source=paths_by_source,
+            only_observed_sources=True,
+        )
+        assert partial_report.completeness.complete is False
+        assert partial_report.completeness.observed_sources_complete is False
+    finally:
+        _close_world(gen)
+
+
+def test_file_bundles_unify_workspace_relative_paths_and_enforce_pinned_sessions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 P2 #4: relative bundle paths resolve against workspace (not CWD) and pinned sessions."""
+    from cruxible_client.authoring.files import WorkspaceFileError
+
+    gen, _tc, cx, _hc, _iid, workspace, _key = _make_world(
+        tmp_path, monkeypatch, require_independent_approval=False
+    )
+    try:
+        (workspace / "docs").mkdir(parents=True, exist_ok=True)
+        (workspace / "docs" / "guide.md").write_text(
+            "# Guide\n\nInitial version.\n", encoding="utf-8"
+        )
+        cx.files.add(
+            "guide",
+            "docs/guide.md",
+            document_id="sec-guide",
+            document_kind="policy",
+            title="Security Guide",
+            media_type="text/markdown",
+            governance_scope=("security",),
+        )
+
+        # Switch CWD to an unrelated directory to prove bundle paths never resolve against CWD!
+        unrelated_cwd = tmp_path / "elsewhere"
+        unrelated_cwd.mkdir()
+        monkeypatch.chdir(unrelated_cwd)
+
+        # 1. compile(output="bundles/frozen.json") writes under workspace, refuses overwrite.
+        compiled = cx.files.compile(output="bundles/frozen.json")
+        assert (workspace / "bundles" / "frozen.json").is_file()
+        assert not (unrelated_cwd / "bundles" / "frozen.json").exists()
+        with pytest.raises(WorkspaceFileError, match="already exists"):
+            cx.files.compile(output="bundles/frozen.json")
+
+        # 2. check(bundle="bundles/frozen.json") and propose(bundle="bundles/frozen.json")
+        #    resolve relative to workspace even when CWD is unrelated_cwd!
+        checked = cx.files.check(bundle="bundles/frozen.json")
+        assert checked.bundle == compiled
+        assert checked.by_name["guide"].state == "untracked"
+
+        proposed = cx.files.propose(
+            "guide",
+            proposal_name="guide-rel-bundle",
+            bundle="bundles/frozen.json",
+            dry_run=True,
+        )
+        assert proposed.status == "would_propose"
+        assert proposed.refused is False
+
+        # 3. Pinned-session enforcement: advance head from coord_a -> coord_b.
+        coord_a = cx.coordinate
+        live_prop = cx.files.propose(
+            "guide", proposal_name="guide-land", bundle="bundles/frozen.json"
+        )
+        assert live_prop.status == "landed"
+        cx.refresh()
+        coord_b = cx.coordinate
+        assert coord_b != coord_a
+
+        stale_pin = cx.at(coord_a)
+        for op_name, fn in (
+            ("compile", lambda: stale_pin.files.compile()),
+            ("check", lambda: stale_pin.files.check()),
+            ("propose", lambda: stale_pin.files.propose("guide", proposal_name="stale-p")),
+        ):
+            with pytest.raises(ValueError, match="only reads the live head") as exc:
+                fn()
+            assert coord_a.git_oid in str(exc.value), op_name
+
+        # Explicit conflicting at= on a pinned session also refuses cleanly.
+        with pytest.raises(ValueError) as bad_at_exc:
+            stale_pin.files.propose("guide", proposal_name="bad-at", at=coord_b)
+        assert coord_a.git_oid in str(bad_at_exc.value)
+
+        # Session pinned AT the live head succeeds cleanly.
+        live_pin = cx.at(coord_b)
+        assert live_pin.files.check().by_name["guide"].state == "aligned"
+    finally:
+        _close_world(gen)

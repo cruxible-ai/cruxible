@@ -1079,6 +1079,78 @@ def verify_request_selection_observations(
                 )
 
 
+def verify_observed_locked_selections(
+    original_request: Any,
+    observed_request: Any,
+    *,
+    workspace: Path,
+    client: Any = None,
+    instance_id: str | None = None,
+) -> None:
+    """Verify final staged observations against both originally locked selections and live disk.
+
+    Runs immediately before submission (and before any workspace-observation retry) so a
+    file mutation between preflight and ``client.write(...)`` can never silently retarget
+    a locked selection's source identity, digest, or excerpt bytes.
+    """
+    from cruxible_client.contracts.write import FileEvidence, SectionEvidence
+
+    orig_changes = tuple(getattr(original_request, "changes", ()))
+    obs_changes = tuple(getattr(observed_request, "changes", ()))
+    has_locked = False
+
+    for change_idx, orig_change in enumerate(orig_changes):
+        orig_ev = getattr(orig_change, "evidence", None)
+        if orig_ev is None:
+            continue
+        orig_items = orig_ev if isinstance(orig_ev, tuple) else (orig_ev,)
+        obs_change = obs_changes[change_idx] if change_idx < len(obs_changes) else None
+        obs_ev = getattr(obs_change, "evidence", None) if obs_change is not None else None
+        obs_items = obs_ev if isinstance(obs_ev, tuple) else (() if obs_ev is None else (obs_ev,))
+        for ev_idx, ev in enumerate(orig_items):
+            if not isinstance(ev, (FileEvidence, SectionEvidence)):
+                continue
+            prior_obs = ev.observation
+            if prior_obs is None or not isinstance(prior_obs.coordinate, WorkingDigestCoordinate):
+                continue
+            has_locked = True
+            cited = ev.file if isinstance(ev, SectionEvidence) else ev.path
+            expected_digest = prior_obs.coordinate.source_content_digest
+            final_ev = obs_items[ev_idx] if ev_idx < len(obs_items) else None
+            final_obs = getattr(final_ev, "observation", None) if final_ev is not None else None
+            if (
+                final_obs is None
+                or final_obs.source_id != prior_obs.source_id
+                or final_obs.coordinate != prior_obs.coordinate
+                or final_obs.selected_bytes_digest != prior_obs.selected_bytes_digest
+                or final_obs.selector != prior_obs.selector
+                or final_obs.selected_content_base64 != prior_obs.selected_content_base64
+            ):
+                actual_digest = (
+                    final_obs.coordinate.source_content_digest
+                    if final_obs is not None
+                    and isinstance(final_obs.coordinate, WorkingDigestCoordinate)
+                    else None
+                )
+                raise StaleFileSelectionError(
+                    path=cited,
+                    expected_digest=expected_digest,
+                    current_digest=actual_digest,
+                    reason=(
+                        "staged citation observation changed before submission; refusing silent "
+                        "retargeting"
+                    ),
+                )
+
+    if has_locked:
+        verify_request_selection_observations(
+            original_request,
+            workspace=workspace,
+            client=client,
+            instance_id=instance_id,
+        )
+
+
 __all__ = [
     "EvidenceSelection",
     "FileSelector",
@@ -1086,5 +1158,6 @@ __all__ = [
     "WorkspaceFiles",
     "catalog_file_paths",
     "catalogued_path",
+    "verify_observed_locked_selections",
     "verify_request_selection_observations",
 ]

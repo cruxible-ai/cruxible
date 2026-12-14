@@ -457,3 +457,66 @@ def test_sdk_vs_cli_next_delta_parity(
         }
     finally:
         _close_world(gen)
+
+
+def test_next_unavailable_delta_fallback_preserves_metadata_across_continuation_pages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 P2 #2: unavailable-delta fallback continuation preserves metadata across every page."""
+    gen, cx, _hc, _iid, _ws = _make_world(tmp_path, monkeypatch)
+    try:
+        _seed_items(cx, "fb-1", "fb-2", "fb-3")
+        _add_conflict(cx, "fb-1")
+        _add_conflict(cx, "fb-2")
+        _add_conflict(cx, "fb-3")
+        _await_consumers(cx)
+
+        missing = "sha256:" + "d" * 64
+
+        # Pattern A: caller repeats the original unavailable since_result_digest on every page.
+        p1 = cx.next(since_result_digest=missing, limit=1)
+        assert p1.delta_unavailable is True
+        assert p1.delta_since is None
+        assert p1.requested_since_result_digest == missing
+        assert p1.delta_unavailable_reason is not None
+        assert p1.next_cursor is not None
+
+        # Conflicting digest against fallback cursor refuses loudly.
+        with pytest.raises(ValueError, match="disagrees with since_result_digest"):
+            cx.next(since_result_digest="sha256:" + "e" * 64, cursor=p1.next_cursor, limit=1)
+
+        collected_repeat = [item.subject_identity for item in p1.items]
+        cur = p1.next_cursor
+        pages_repeat = 1
+        while cur is not None:
+            nxt = cx.next(since_result_digest=missing, cursor=cur, limit=1)
+            pages_repeat += 1
+            assert nxt.delta_unavailable is True
+            assert nxt.delta_since is None
+            assert nxt.requested_since_result_digest == missing
+            assert nxt.delta_unavailable_reason is not None
+            collected_repeat.extend(item.subject_identity for item in nxt.items)
+            cur = nxt.next_cursor
+        assert pages_repeat >= 3
+        assert len(set(collected_repeat)) >= 3
+
+        # Pattern B: caller continues with cursor-only (omitting since_result_digest).
+        q1 = cx.next(since_result_digest=missing, limit=1)
+        assert q1.delta_unavailable is True and q1.next_cursor is not None
+        collected_cursor_only = [item.subject_identity for item in q1.items]
+        cur2 = q1.next_cursor
+        pages_cursor_only = 1
+        while cur2 is not None:
+            nxt2 = cx.next(cursor=cur2, limit=1)
+            pages_cursor_only += 1
+            assert nxt2.delta_unavailable is True
+            assert nxt2.delta_since is None
+            assert nxt2.requested_since_result_digest == missing
+            assert nxt2.delta_unavailable_reason is not None
+            collected_cursor_only.extend(item.subject_identity for item in nxt2.items)
+            cur2 = nxt2.next_cursor
+        assert pages_cursor_only == pages_repeat
+        assert collected_cursor_only == collected_repeat
+    finally:
+        _close_world(gen)

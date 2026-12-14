@@ -2752,7 +2752,10 @@ class Cruxible:
 
     def _write(self, request: WriteRequest) -> WriteOutcome:
         """Send one write and answer its outcome, or raise its refusal."""
-        from cruxible_client.authoring.selectors import verify_request_selection_observations
+        from cruxible_client.authoring.selectors import (
+            verify_observed_locked_selections,
+            verify_request_selection_observations,
+        )
 
         verify_request_selection_observations(
             request,
@@ -2762,6 +2765,13 @@ class Cruxible:
         )
 
         def _submit(observed: WriteRequest) -> WriteOutcome:
+            verify_observed_locked_selections(
+                request,
+                observed,
+                workspace=self._workspace_root,
+                client=self._client,
+                instance_id=self._instance_id,
+            )
             outcome = self._client.write(self._instance_id, request=observed)
             if (
                 outcome.refused
@@ -2774,6 +2784,13 @@ class Cruxible:
                     self._workspace_root,
                     only_source_ids=frozenset(outcome.required_workspace_sources),
                     resolve_coordinate=lambda: self._client.whoami(self._instance_id).coordinate,
+                )
+                verify_observed_locked_selections(
+                    request,
+                    observed,
+                    workspace=self._workspace_root,
+                    client=self._client,
+                    instance_id=self._instance_id,
                 )
                 outcome = self._client.write(
                     self._instance_id,
@@ -4754,6 +4771,11 @@ class Cruxible:
                 ) from exc
 
         self._assert_pinned_cursor(cursor, kind="next")
+        fallback_registry: dict[str, str] | None = getattr(self, "_next_unavailable_cursors", None)
+        if fallback_registry is None:
+            fallback_registry = {}
+            self._next_unavailable_cursors = fallback_registry
+        fallback_since = fallback_registry.get(cursor) if cursor is not None else None
         if cursor is not None and cleaned_since is not None:
             import base64
             import binascii
@@ -4765,12 +4787,23 @@ class Cruxible:
                 decoded = None
             if isinstance(decoded, dict) and "delta_since" in decoded:
                 cursor_since = decoded.get("delta_since")
-                if cursor_since != cleaned_since:
+                if cursor_since is None and fallback_since is not None:
+                    if fallback_since != cleaned_since:
+                        raise ValueError(
+                            f"next fallback cursor requested since_result_digest "
+                            f"({fallback_since!r}), which disagrees with since_result_digest "
+                            f"({cleaned_since!r}); continue with the same digest or omit "
+                            "since_result_digest."
+                        )
+                elif cursor_since != cleaned_since:
                     raise ValueError(
                         f"next cursor delta_since ({cursor_since!r}) disagrees with "
                         f"since_result_digest ({cleaned_since!r}); continue with the cursor's "
                         "own delta base or restart without cursor."
                     )
+
+        effective_requested_since = cleaned_since if cleaned_since is not None else fallback_since
+        wire_since = None if fallback_since is not None else cleaned_since
 
         if expiring_within is None:
             expiring_within = Duration.days(count=7)
@@ -4814,17 +4847,17 @@ class Cruxible:
                 # Repairs render as SDK calls, not CLI commands.
                 "caller_surface": "sdk",
             }
-            if cleaned_since is not None:
-                kwargs["since_result_digest"] = cleaned_since
+            if wire_since is not None:
+                kwargs["since_result_digest"] = wire_since
             return self._client.next(self._instance_id, **kwargs)
 
         first_result = fetch_page(cursor)
         delta_since = first_result.delta_since
         removed_ids = tuple(first_result.removed_item_ids)
-        if cleaned_since is not None and delta_since is not None and delta_since != cleaned_since:
+        if wire_since is not None and delta_since is not None and delta_since != wire_since:
             raise ValueError(
                 f"daemon returned delta_since={delta_since!r} instead of requested "
-                f"since_result_digest={cleaned_since!r}"
+                f"since_result_digest={wire_since!r}"
             )
 
         if paged_mode:
@@ -4846,13 +4879,20 @@ class Cruxible:
             _coordinate(result.coordinate), expected=scanned_coordinate or requested_coordinate
         )
         unavailable_reason: str | None = None
-        if cleaned_since is not None and cursor is None and delta_since is None:
+        if delta_since is None and (
+            (cleaned_since is not None and cursor is None) or fallback_since is not None
+        ):
+            assert effective_requested_since is not None
             unavailable_reason = (
-                f"Prior next result_digest {cleaned_since!r} is no longer available on the "
-                "daemon (expired, evicted, unknown, daemon restarted, or different caller "
+                f"Prior next result_digest {effective_requested_since!r} is no longer available "
+                "on the daemon (expired, evicted, unknown, daemon restarted, or different caller "
                 "scope); returning the full queue in items. Pass this page's result_digest "
                 "as since_result_digest on subsequent calls."
             )
+            if next_cursor is not None:
+                if len(fallback_registry) >= 256:
+                    fallback_registry.pop(next(iter(fallback_registry)))
+                fallback_registry[next_cursor] = effective_requested_since
         next_page = NextPage(
             coordinate=_coordinate(result.coordinate),
             evaluation_time=result.evaluation_time,
@@ -4870,12 +4910,12 @@ class Cruxible:
             removed_item_ids=removed_ids,
             total_items=total_items,
             next_cursor=next_cursor,
-            requested_since_result_digest=cleaned_since,
+            requested_since_result_digest=effective_requested_since,
             delta_unavailable_reason=unavailable_reason,
         )
         if next_page.delta_unavailable and on_unavailable_delta == "raise":
-            assert cleaned_since is not None
-            raise NextDeltaUnavailableError(cleaned_since, next_page)
+            assert effective_requested_since is not None
+            raise NextDeltaUnavailableError(effective_requested_since, next_page)
         return next_page
 
     def since(

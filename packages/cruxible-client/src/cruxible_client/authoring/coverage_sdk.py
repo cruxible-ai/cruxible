@@ -79,26 +79,51 @@ class CoverageSdkError(CruxibleError, ValueError):
 
 @dataclass(frozen=True)
 class CoverageCompleteness:
-    """Global scan completeness and watcher health for one coverage answer."""
+    """Global scan completeness, span/card budget, access omission, and watcher health."""
 
     global_scan_complete: bool
     truncation_reason_codes: tuple[str, ...]
     watcher_health: str
     absence_is_factual: bool
     only_observed_sources: bool = True
+    health: str = "complete"
+    omitted_card_count: int = 0
+    truncated_facets: tuple[str, ...] = ()
+    omitted_for_access: tuple[str, ...] = ()
+    span_healths: tuple[str, ...] = ()
+    span_truncated_facets: tuple[str, ...] = ()
+    span_reason_codes: tuple[str, ...] = ()
 
     @property
     def complete(self) -> bool:
-        return self.global_scan_complete and not self.truncation_reason_codes
+        return (
+            self.global_scan_complete
+            and self.health == "complete"
+            and not self.truncation_reason_codes
+            and not self.truncated_facets
+            and not self.omitted_for_access
+            and self.omitted_card_count == 0
+            and all(h == "complete" for h in self.span_healths)
+            and not self.span_truncated_facets
+            and not self.span_reason_codes
+        )
 
     @property
     def observed_sources_complete(self) -> bool:
-        """True when all observed sources scanned completely (ignoring foreign scoping)."""
+        """True when observed sources scanned completely with no omitted cards or degradation."""
         if self.complete:
             return True
-        return self.only_observed_sources and self.truncation_reason_codes == (
-            "evidence_index_truncated",
-        )
+        if (
+            not self.only_observed_sources
+            or self.omitted_card_count > 0
+            or bool(self.omitted_for_access)
+            or bool(self.span_truncated_facets)
+            or self.health not in ("complete", "partial")
+            or any(h not in ("complete", "partial") for h in self.span_healths)
+        ):
+            return False
+        all_reasons = set(self.truncation_reason_codes) | set(self.span_reason_codes)
+        return all_reasons == {"evidence_index_truncated"}
 
     def __bool__(self) -> bool:
         return self.complete
@@ -108,7 +133,14 @@ class CoverageCompleteness:
             "complete": self.complete,
             "observed_sources_complete": self.observed_sources_complete,
             "global_scan_complete": self.global_scan_complete,
+            "health": self.health,
+            "omitted_card_count": self.omitted_card_count,
             "truncation_reason_codes": list(self.truncation_reason_codes),
+            "truncated_facets": list(self.truncated_facets),
+            "omitted_for_access": list(self.omitted_for_access),
+            "span_healths": list(self.span_healths),
+            "span_truncated_facets": list(self.span_truncated_facets),
+            "span_reason_codes": list(self.span_reason_codes),
             "watcher_health": self.watcher_health,
             "absence_is_factual": self.absence_is_factual,
             "only_observed_sources": self.only_observed_sources,
@@ -601,6 +633,8 @@ def _build_coverage_report(
                 else:
                     if _MATCH_STATE_ORDER[card_state] < _MATCH_STATE_ORDER[entry["match_state"]]:
                         entry["match_state"] = card_state
+                        entry["source_id"] = card_source_id
+                        entry["path"] = card_path
                         entry["start_line"] = start_line
                         entry["end_line"] = end_line
                     entry["captures"].update(caps_by_claim.get(cid) or capture_digests)
@@ -641,12 +675,54 @@ def _build_coverage_report(
         )
     )
 
+    raw_top_cov = payload.get("coverage")
+    top_coverage: Mapping[str, Any] = raw_top_cov if isinstance(raw_top_cov, Mapping) else {}
+    top_truncated_facets = tuple(str(f) for f in (top_coverage.get("truncated_facets") or ()))
+    top_omitted_for_access = tuple(str(f) for f in (top_coverage.get("omitted_for_access") or ()))
+    top_cov_reasons = tuple(str(r) for r in (top_coverage.get("reason_codes") or ()))
+    all_truncation_reasons = tuple(sorted(set(truncation_reasons) | set(top_cov_reasons)))
+
+    span_healths: list[str] = []
+    span_truncated_facets_set: set[str] = set()
+    span_omitted_for_access_set: set[str] = set(top_omitted_for_access)
+    span_reason_codes_set: set[str] = set()
+    total_span_omitted = 0
+    for raw_span in payload.get("spans") or ():
+        if not isinstance(raw_span, Mapping):
+            continue
+        span_healths.append(str(raw_span.get("health", "complete")))
+        total_span_omitted += int(raw_span.get("omitted_card_count", 0))
+        raw_span_cov = raw_span.get("coverage")
+        span_cov: Mapping[str, Any] = raw_span_cov if isinstance(raw_span_cov, Mapping) else {}
+        span_truncated_facets_set.update(str(f) for f in (span_cov.get("truncated_facets") or ()))
+        span_omitted_for_access_set.update(
+            str(f) for f in (span_cov.get("omitted_for_access") or ())
+        )
+        span_reason_codes_set.update(str(r) for r in (span_cov.get("reason_codes") or ()))
+
+    total_omitted_cards = max(summary.omitted_card_count, total_span_omitted)
+    all_spans_complete = all(h == "complete" for h in span_healths)
+
     completeness = CoverageCompleteness(
         global_scan_complete=global_scan_complete,
-        truncation_reason_codes=truncation_reasons,
+        truncation_reason_codes=all_truncation_reasons,
         watcher_health=watcher_health,
-        absence_is_factual=all_absence_factual and health == "complete",
+        absence_is_factual=(
+            all_absence_factual
+            and health == "complete"
+            and total_omitted_cards == 0
+            and all_spans_complete
+            and not top_truncated_facets
+            and not span_omitted_for_access_set
+        ),
         only_observed_sources=only_observed_sources,
+        health=health,
+        omitted_card_count=total_omitted_cards,
+        truncated_facets=top_truncated_facets,
+        omitted_for_access=tuple(sorted(span_omitted_for_access_set)),
+        span_healths=tuple(span_healths),
+        span_truncated_facets=tuple(sorted(span_truncated_facets_set)),
+        span_reason_codes=tuple(sorted(span_reason_codes_set)),
     )
 
     return CoverageReport(
@@ -1030,10 +1106,16 @@ def _load_catalog_and_aliases(
     return catalog, root, merged_aliases
 
 
-def _load_frozen_bundle(bundle: FileCompilationBundle | str | Path) -> FileCompilationBundle:
+def _load_frozen_bundle(
+    bundle: FileCompilationBundle | str | Path,
+    *,
+    root: Path,
+) -> FileCompilationBundle:
     if isinstance(bundle, FileCompilationBundle):
         return bundle
     path = Path(bundle).expanduser()
+    if not path.is_absolute():
+        path = root / path
     raw = json.loads(read_regular_file(path).decode("utf-8"))
     return FileCompilationBundle.model_validate(raw)
 
@@ -1050,6 +1132,8 @@ def compile_file_bundle(
     output: str | Path | None = None,
 ) -> FileCompilationBundle:
     """Compile catalogued Documents against accepted head into a deterministic bundle."""
+    if cx._pinned:
+        cx._assert_pinned_is_live_head("cx.files.compile()")
     catalog, root, aliases = _load_catalog_and_aliases(
         workspace_root,
         portable_catalog=portable_catalog,
@@ -1069,15 +1153,15 @@ def compile_file_bundle(
         out_path = Path(output).expanduser()
         if not out_path.is_absolute():
             out_path = root / out_path
-        if out_path.exists():
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        payload_text = json.dumps(bundle.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
+        try:
+            with out_path.open("x", encoding="utf-8") as handle:
+                handle.write(payload_text)
+        except FileExistsError as exc:
             raise WorkspaceFileError(
                 f"bundle output path already exists: {out_path}; pass a new path"
-            )
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(
-            json.dumps(bundle.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+            ) from exc
     return bundle
 
 
@@ -1092,12 +1176,19 @@ def check_file_bundle(
     repository_root: str | Path | None = None,
 ) -> FileBundleCheckReport:
     """Compare catalogued Documents with accepted and pending state (writes nothing)."""
+    if cx._pinned:
+        cx._assert_pinned_is_live_head("cx.files.check()")
+    bundle_root = (
+        Path(repository_root).expanduser().resolve()
+        if repository_root is not None
+        else workspace_root.expanduser().resolve()
+    )
     if bundle is not None:
         if portable_catalog is not None or local_catalog is not None or root_aliases is not None:
             raise WorkspaceFileError(
                 "a frozen bundle is checked as written; do not combine bundle= with catalog options"
             )
-        compiled = _load_frozen_bundle(bundle)
+        compiled = _load_frozen_bundle(bundle, root=bundle_root)
     else:
         compiled = compile_file_bundle(
             cx,
@@ -1157,6 +1248,12 @@ def propose_file_bundle(
     repository_root: str | Path | None = None,
 ) -> FileBundleProposalResult:
     """Propose one catalogued file (by name or workspace path) as its Document's next revision."""
+    if cx._pinned:
+        if at is not None:
+            cx._resolve_read_selector(at, source="request")
+        pinned_live = cx._assert_pinned_is_live_head("cx.files.propose()")
+    else:
+        pinned_live = None
     if bundle is not None and (
         portable_catalog is not None
         or local_catalog is not None
@@ -1169,8 +1266,9 @@ def propose_file_bundle(
     catalog: FileCatalog | None = None
     root: Path | None = None
     aliases: dict[str, Path] = {}
+    bundle_root = workspace_root.expanduser().resolve()
     if bundle is not None:
-        compiled = _load_frozen_bundle(bundle)
+        compiled = _load_frozen_bundle(bundle, root=bundle_root)
     else:
         catalog, root, aliases = _load_catalog_and_aliases(
             workspace_root,
@@ -1191,12 +1289,15 @@ def propose_file_bundle(
         str(file),
         bundle=compiled,
         catalog=catalog,
-        repository_root=root,
+        repository_root=root if root is not None else bundle_root,
         aliases=aliases,
         client=cx._client,
         instance_id=cx._instance_id,
     )
-    at_str = at.git_oid if isinstance(at, AcceptedCoordinate) else at
+    if pinned_live is not None:
+        at_str: str | None = pinned_live.git_oid
+    else:
+        at_str = at.git_oid if isinstance(at, AcceptedCoordinate) else at
     inspection = cx._client.propose_file_bundle(
         cx._instance_id,
         bundle=compiled.model_dump(mode="json"),
