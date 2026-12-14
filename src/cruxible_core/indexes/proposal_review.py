@@ -40,6 +40,8 @@ def prune_review_projection(path: Path, candidate_digest: str) -> None:
     if not path.exists():
         return
     with closing(sqlite3.connect(path, timeout=60)) as connection, connection:
+        if connection.execute("PRAGMA user_version").fetchone()[0] != REVIEW_PROJECTION_VERSION:
+            return
         for table in REVIEW_TABLES:
             connection.execute(
                 f"DELETE FROM {table} WHERE candidate=? OR (candidate>=? AND candidate<?)",
@@ -52,6 +54,8 @@ def cached_review_candidates(path: Path) -> tuple[str, ...]:
     if not path.exists():
         return ()
     with closing(sqlite3.connect(path, timeout=60)) as connection:
+        if connection.execute("PRAGMA user_version").fetchone()[0] != REVIEW_PROJECTION_VERSION:
+            return ()
         return tuple(
             row[0].split(";", 1)[0]
             for row in connection.execute("SELECT candidate FROM review_builds")

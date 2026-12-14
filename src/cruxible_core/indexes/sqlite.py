@@ -49,6 +49,7 @@ from cruxible_core.indexes.projection import (
 )
 from cruxible_core.storage import fsync_directory as _fsync_directory
 from cruxible_core.storage.cas import BodyAccessContext
+from cruxible_core.storage.preview_fence import is_previewing
 
 # Source authentication re-derives every typed row from accepted sources. An
 # MVCC generation that passed it -- or that the assembler built from verified
@@ -132,15 +133,40 @@ def _authentication_stamp(
     return stamp
 
 
+def _is_valid_current_stamp(item: object) -> bool:
+    if not isinstance(item, dict):
+        return False
+    version = item.get("storage_schema_version")
+    if isinstance(version, bool) or version != PROJECTION_STORAGE_SCHEMA_VERSION:
+        return False
+    if item.get("authenticator") != _SOURCE_AUTHENTICATOR:
+        return False
+    try:
+        canonical_bytes(item)
+    except Exception:
+        return False
+    return True
+
+
 def _authentication_stamps(directory: Path) -> list[dict[str, object]]:
     path = directory / SOURCE_AUTHENTICATION_STAMPS
     try:
         if path.is_symlink() or not path.is_file():
             return []
         loaded = json.loads(path.read_bytes())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return []
-    return [item for item in loaded if isinstance(item, dict)] if isinstance(loaded, list) else []
+    return (
+        [item for item in loaded if _is_valid_current_stamp(item)]
+        if isinstance(loaded, list)
+        else []
+    )
+
+
+def _stamp_is_trusted(directory: Path, stamp: dict[str, object]) -> bool:
+    """Match persisted stamps by canonical JSON bytes so bool/int values never alias."""
+    expected = canonical_bytes(stamp)
+    return any(canonical_bytes(item) == expected for item in _trusted_stamps(directory))
 
 
 # The records this process trusts, per projection directory: those on disk
@@ -259,9 +285,10 @@ def _trust_stamp(
     head: tuple[list[object], str] | None = None,
 ) -> None:
     _trusted_stamps(directory)
+    expected = canonical_bytes(stamp)
     with _TRUSTED_STAMPS_LOCK:
         trusted = _TRUSTED_STAMPS[_stamp_key(directory)]
-        if stamp not in trusted:
+        if not any(canonical_bytes(item) == expected for item in trusted):
             trusted[:] = _retain_stamps([stamp, *trusted], _TRUSTED_STAMPS_RETAINED, head)
 
 
@@ -327,7 +354,8 @@ def retain_serving_head_stamp_locked(
         return
     _trust_stamp(directory, head_stamp, head=head)
     on_disk = _authentication_stamps(directory)
-    if head_stamp in on_disk:
+    expected = canonical_bytes(head_stamp)
+    if any(canonical_bytes(item) == expected for item in on_disk):
         return
     _write_stamp_ring_locked(
         directory,
@@ -844,16 +872,20 @@ class ProjectionHandle:
         if mvcc_is_source_authenticated(self._verification_identity):
             return
         inventory = projection_tree_inventory(self)
-        if _authentication_stamp(
-            self.accepted, self.manifest, inventory=inventory
-        ) in _trusted_stamps(directory):
+        if _stamp_is_trusted(
+            directory,
+            _authentication_stamp(self.accepted, self.manifest, inventory=inventory),
+        ):
             record_verified_mvcc_gen(self._verification_identity, source_authenticated=True)
             return
         from cruxible_core.indexes.typed_sqlite import authenticate_source_rows
 
         authenticate_source_rows(self, repository=repository or self.typed.repository)
         record_verified_mvcc_gen(self._verification_identity, source_authenticated=True)
-        _record_authentication_stamp(directory, self.accepted, self.manifest, inventory=inventory)
+        if not is_previewing():
+            _record_authentication_stamp(
+                directory, self.accepted, self.manifest, inventory=inventory
+            )
 
     @property
     def citations(self) -> Any:

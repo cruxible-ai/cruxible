@@ -256,6 +256,138 @@ def load_serving_manifest(publication_directory: Path) -> ServingManifestV2:
     return manifest
 
 
+_LEGACY_V1_SERVING_KEYS: frozenset[str] = frozenset(
+    {
+        "tag",
+        "instance_id",
+        "git_object_format",
+        "git_oid",
+        "semantic_root",
+        "generation_root",
+        "compiler_digest",
+        "schema_version",
+        "projection_manifest_name",
+        "projection_manifest_digest",
+        "logical_digest",
+    }
+)
+
+
+def _is_valid_legacy_v1_serving_payload(
+    raw: dict[str, object],
+    *,
+    instance_id: str,
+    git_object_format: GitObjectFormat,
+) -> bool:
+    if set(raw.keys()) != _LEGACY_V1_SERVING_KEYS:
+        return False
+    if raw.get("instance_id") != instance_id or raw.get("git_object_format") != git_object_format:
+        return False
+    schema_version = raw.get("schema_version")
+    if isinstance(schema_version, bool) or schema_version != 1:
+        return False
+    git_oid = raw.get("git_oid")
+    expected_oid_len = 40 if git_object_format == "sha1" else 64
+    if (
+        not isinstance(git_oid, str)
+        or len(git_oid) != expected_oid_len
+        or not _OID_RE.fullmatch(git_oid)
+    ):
+        return False
+    manifest_name = raw.get("projection_manifest_name")
+    if not isinstance(manifest_name, str) or not _MANIFEST_RE.fullmatch(manifest_name):
+        return False
+    try:
+        semantic_root = raw.get("semantic_root")
+        generation_root = raw.get("generation_root")
+        compiler_digest = raw.get("compiler_digest")
+        manifest_digest = raw.get("projection_manifest_digest")
+        logical_digest = raw.get("logical_digest")
+        if not all(
+            isinstance(v, str)
+            for v in (
+                semantic_root,
+                generation_root,
+                compiler_digest,
+                manifest_digest,
+                logical_digest,
+            )
+        ):
+            return False
+        SemanticRoot.from_tagged(str(semantic_root))
+        GenerationRoot.from_tagged(str(generation_root))
+        Sha256Value.from_tagged(str(compiler_digest))
+        Sha256Value.from_tagged(str(manifest_digest))
+        LogicalDigest.from_tagged(str(logical_digest))
+    except Exception:
+        return False
+    return True
+
+
+def is_obsolete_serving_manifest(
+    publication_directory: Path,
+    *,
+    instance_id: str,
+    git_object_format: GitObjectFormat,
+) -> bool:
+    """Return True only for a canonical prior-release serving pointer of this instance.
+
+    Accepts a pre-0.7 canonical v1 pointer or a canonical ``ServingManifestV2``
+    whose ``storage_schema_version`` is lower than the current schema. Corrupt,
+    non-canonical, symlinked, foreign-instance, defaulted, coerced, or
+    future-version pointers return False so recovery continues to fail closed.
+    """
+    import json
+
+    path = publication_directory / SERVING_MANIFEST_FILE
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        content = path.read_bytes()
+        raw = json.loads(content)
+    except (OSError, ValueError, RecursionError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    tag = raw.get("tag")
+    if tag == "playbill-serving-manifest-v1":
+        if not _is_valid_legacy_v1_serving_payload(
+            raw, instance_id=instance_id, git_object_format=git_object_format
+        ):
+            return False
+        try:
+            return canonical_bytes(raw) + b"\n" == content
+        except Exception:
+            return False
+    if tag != "playbill-serving-manifest-v2":
+        return False
+    version = raw.get("storage_schema_version")
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int)
+        or version <= 0
+        or version >= PROJECTION_STORAGE_SCHEMA_VERSION
+    ):
+        return False
+    mvcc_gen = raw.get("mvcc_gen")
+    schema_version = raw.get("schema_version")
+    if isinstance(mvcc_gen, bool) or not isinstance(mvcc_gen, int):
+        return False
+    if isinstance(schema_version, bool) or not isinstance(schema_version, int):
+        return False
+    try:
+        candidate = ServingManifestV2.model_validate(
+            {**raw, "storage_schema_version": PROJECTION_STORAGE_SCHEMA_VERSION}
+        )
+        dumped = candidate.model_dump(mode="json")
+        dumped["storage_schema_version"] = version
+        if canonical_bytes(dumped) + b"\n" != content:
+            return False
+    except Exception:
+        return False
+    return candidate.instance_id == instance_id and candidate.git_object_format == git_object_format
+
+
 def _serving_matches_coordinate(
     manifest: ServingManifestV2,
     expected: AcceptedProjectionCoordinate,
@@ -331,6 +463,7 @@ __all__ = [
     "ServingManifestV2",
     "ServingPointerMoved",
     "bind_current_projection",
+    "is_obsolete_serving_manifest",
     "load_serving_manifest",
     "publish_serving_manifest",
     "remove_exact_projection_build",

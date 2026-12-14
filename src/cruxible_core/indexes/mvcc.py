@@ -75,6 +75,7 @@ from cruxible_core.indexes.projection import (
 )
 from cruxible_core.indexes.sql_batch import execute_in, execute_values, insert_rows, select_in
 from cruxible_core.storage import fsync_directory as _fsync_directory
+from cruxible_core.storage.preview_fence import is_previewing, refuse_write_while_previewing
 
 MVCC_DATABASE_FILE = "projection.sqlite3"
 MVCC_FORMAT_VERSION = 2
@@ -1805,8 +1806,15 @@ class _MVCCPinRegistry:
                 self._counts[key] = existing + 1
                 return key
         pin_path = _pin_file(directory, mvcc_gen)
+        preview = is_previewing()
+        open_flags = _PIN_PROBE_FLAGS if preview else _PIN_OPEN_FLAGS
         for _attempt in range(32):
-            fd = os.open(pin_path, _PIN_OPEN_FLAGS, 0o600)
+            try:
+                fd = os.open(pin_path, open_flags, 0o600)
+            except FileNotFoundError:
+                if preview:
+                    refuse_write_while_previewing("MVCC reader pin")
+                raise
             try:
                 fcntl.flock(fd, fcntl.LOCK_SH)
                 held = os.fstat(fd)

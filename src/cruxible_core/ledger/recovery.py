@@ -58,6 +58,7 @@ from cruxible_core.indexes.projection import (
 from cruxible_core.indexes.serving import (
     SERVING_MANIFEST_FILE,
     bind_current_projection,
+    is_obsolete_serving_manifest,
     load_serving_manifest,
     publish_serving_manifest,
     remove_exact_projection_build,
@@ -937,17 +938,6 @@ def _clean_torn_projection_files(publication_directory: Path) -> None:
         remove_legacy_v1_pieces(publication_directory)
 
 
-def _is_legacy_v1_serving_manifest(serving_path: Path) -> bool:
-    """True when ``serving_path`` is a pre-0.7 single-piece serving pointer."""
-    if serving_path.is_symlink() or not serving_path.is_file():
-        return False
-    try:
-        raw = json.loads(serving_path.read_bytes())
-    except (OSError, ValueError):
-        return False
-    return isinstance(raw, dict) and raw.get("tag") == "playbill-serving-manifest-v1"
-
-
 def _repair_serving(
     publication_directory: Path,
     *,
@@ -955,13 +945,24 @@ def _repair_serving(
     projection: AssemblerResult,
 ) -> None:
     serving_path = publication_directory / SERVING_MANIFEST_FILE
+    if serving_path.is_symlink():
+        raise ProjectionIntegrityError("canonical serving manifest is malformed")
     if serving_path.exists():
         try:
             serving = load_serving_manifest(publication_directory)
         except ProjectionIntegrityError:
-            if not _is_legacy_v1_serving_manifest(serving_path):
+            if not is_obsolete_serving_manifest(
+                publication_directory,
+                instance_id=coordinate.instance_id,
+                git_object_format=coordinate.git_object_format,
+            ):
                 raise
         else:
+            if (
+                serving.instance_id != coordinate.instance_id
+                or serving.git_object_format != coordinate.git_object_format
+            ):
+                raise ProjectionIntegrityError("serving manifest differs from accepted coordinate")
             # A storage-schema or logical-digest rebuild can publish a different
             # manifest for the same accepted coordinate, even under the same name.
             # Only a pointer to exactly this verified manifest is kept; any other
