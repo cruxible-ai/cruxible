@@ -1266,9 +1266,17 @@ def test_case_c_standalone_optional_accumulate_and_mismatched_retirements_refuse
         assert sel_exc.value.code == "settle_mandate_missing"
         assert expected_path_in_message in str(sel_exc.value)
         uncovered = sel_exc.value.details.get("uncovered_attachments")
-        assert isinstance(uncovered, list) and any(
-            item["path"] == expected_path_in_message for item in uncovered
-        ), sel_exc.value.details
+        assert isinstance(uncovered, list)
+        matched = [item for item in uncovered if item["path"] == expected_path_in_message]
+        assert len(matched) == 1, sel_exc.value.details
+        assert matched[0]["reason"] and expected_path_in_message in str(matched[0]["reason"])
+        if expected_path_in_message in base_tree:
+            expected_owner = parse_claim_evidence(
+                base_tree[expected_path_in_message], path=expected_path_in_message
+            ).claim.name
+            assert matched[0]["owner_claim_path"] == (
+                f"claims/{expected_owner[4:6]}/{expected_owner}.json"
+            )
         with pytest.raises(TerminalAuthorityRefusal) as adapter_exc:
             adapter.submit(
                 request=base_request.model_copy(
@@ -1604,7 +1612,7 @@ def test_serialized_backing_mutation_refused_in_member_law_and_authority_proof(
     mutated_tree = {**replace_1day_tree, world.att_1day_path: mutated_retired_bytes}
     scope = tuple(sorted((world.claim_1day_path, world.att_1day_path)))
 
-    # 1. Pure compiler proof refuses the serialized backing mutation.
+    # 1. Pure compiler proof refuses the serialized backing mutation and preserves owner_claim_path.
     proof = prove_required_attachment_retirement(
         world.att_1day_path,
         scope=scope,
@@ -1612,6 +1620,7 @@ def test_serialized_backing_mutation_refused_in_member_law_and_authority_proof(
         candidate_tree=mutated_tree,
     )
     assert proof.required is False
+    assert proof.owner_claim_path == world.claim_1day_path
     assert "mutates fields" in proof.reason
 
     # 2. Member acceptance law refuses under ordinary authority too.
@@ -1645,6 +1654,11 @@ def test_serialized_backing_mutation_refused_in_member_law_and_authority_proof(
             candidate_tree=mutated_tree,
         )
     assert world.att_1day_path in str(sel_exc.value)
+    uncovered_mut = sel_exc.value.details.get("uncovered_attachments")
+    assert isinstance(uncovered_mut, list) and len(uncovered_mut) == 1
+    assert uncovered_mut[0]["path"] == world.att_1day_path
+    assert uncovered_mut[0]["owner_claim_path"] == world.claim_1day_path
+    assert "mutates fields" in str(uncovered_mut[0]["reason"])
     adapter = ProposalTerminalAdapter(
         service=world.instance.proposal_service(),
         bind_projection=world.instance.bind_accepted_projection,

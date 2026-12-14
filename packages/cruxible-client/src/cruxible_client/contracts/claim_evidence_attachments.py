@@ -1058,16 +1058,19 @@ def prove_required_attachment_retirement(
             required=False,
             reason=f"Accepted ClaimEvidenceAttachment {attachment_path!r} is not parseable.",
         )
+    owner_path = claim_path(prev_att.claim.name)
     try:
         cand_att = parse_claim_evidence(cand_raw, path=attachment_path)
     except ClaimFormatError:
         return RequiredAttachmentRetirementProof(
             required=False,
+            owner_claim_path=owner_path,
             reason=f"Candidate ClaimEvidenceAttachment {attachment_path!r} is not parseable.",
         )
     if prev_att.lifecycle.state != "live":
         return RequiredAttachmentRetirementProof(
             required=False,
+            owner_claim_path=owner_path,
             reason=(
                 f"ClaimEvidenceAttachment {attachment_path!r} is not live at the accepted parent."
             ),
@@ -1075,6 +1078,7 @@ def prove_required_attachment_retirement(
     if cand_att.lifecycle.state != "retired":
         return RequiredAttachmentRetirementProof(
             required=False,
+            owner_claim_path=owner_path,
             reason=(
                 f"ClaimEvidenceAttachment {attachment_path!r} is not retired "
                 f"(candidate state is {cand_att.lifecycle.state!r})."
@@ -1083,6 +1087,7 @@ def prove_required_attachment_retirement(
     if cand_att.lifecycle.predecessor_digest != claim_evidence_digest(prev_att).tagged:
         return RequiredAttachmentRetirementProof(
             required=False,
+            owner_claim_path=owner_path,
             reason=(
                 f"ClaimEvidenceAttachment {attachment_path!r} retirement does not pin "
                 "its exact accepted predecessor digest."
@@ -1091,13 +1096,13 @@ def prove_required_attachment_retirement(
     if not _retirement_preserves_accepted_bytes(prev_att, cand_att):
         return RequiredAttachmentRetirementProof(
             required=False,
+            owner_claim_path=owner_path,
             reason=(
                 f"ClaimEvidenceAttachment {attachment_path!r} retirement mutates fields "
                 "other than lifecycle state."
             ),
         )
 
-    owner_path = claim_path(prev_att.claim.name)
     if owner_path not in scope:
         return RequiredAttachmentRetirementProof(
             required=False,

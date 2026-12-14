@@ -1464,13 +1464,14 @@ def select_settle_mandate(
     if partial:
         _count, digest, gaps = min(partial, key=lambda item: (item[0], item[1]))
         return SettleMandateSelection(digest=digest, outside_scope=gaps)
+    scope_set = frozenset(target_paths)
     uncovered_attachments: list[dict[str, str | None]] = []
     for path in target_paths:
         if not path.startswith(CLAIM_EVIDENCE_PREFIX):
             continue
         proof = prove_required_attachment_retirement(
             path,
-            scope=target_paths,
+            scope=scope_set,
             current_tree=base_tree,
             candidate_tree=candidate_tree,
         )
