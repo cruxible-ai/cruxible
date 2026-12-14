@@ -3184,19 +3184,21 @@ class Pipeline:
                         )
                     ]
                     if strict_drift:
+                        selected_predicates = tuple(
+                            model_fields[fn_name].predicate for fn_name in selected_names
+                        )
                         in_sk, in_cts = _fetch_kind_and_types(
                             self._cx,
                             model_kind,
                             coordinate=self._coordinate,
                             pending_definitions=pending_definitions,
+                            known_predicates=selected_predicates,
                         )
                         validate_model_vs_effective_schema_drift(
                             model_cls,
                             sk_info=in_sk,
                             claim_types=in_cts,
-                            target_predicates=tuple(
-                                model_fields[fn_name].predicate for fn_name in selected_names
-                            ),
+                            target_predicates=selected_predicates,
                             label=f"pipeline {self.name!r} state_input {inp.name!r}",
                         )
                     for fname in selected_names:

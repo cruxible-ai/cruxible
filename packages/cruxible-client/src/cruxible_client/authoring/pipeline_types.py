@@ -276,6 +276,20 @@ def _expected_pipeline_type_specs(
     )
     kind_cache: dict[str, tuple[OrientSubjectKind | None, dict[str, ClaimType]]] = {}
 
+    known_preds_by_kind: dict[str, set[str]] = {}
+    for _rs_name, target in bound.outputs:
+        preds = known_preds_by_kind.setdefault(target.subject_kind, set())
+        preds.update(kp.predicate for kp in target.key_parts)
+        preds.update(f.predicate for f in target.fields)
+    for inp in bound.inputs:
+        if isinstance(inp, StatePipelineInput) and inp.model is not None:
+            model_fields = inp.model.subject_fields()
+            sel = inp.fields if inp.fields is not None else tuple(model_fields.keys())
+            preds = known_preds_by_kind.setdefault(inp.model.subject_kind(), set())
+            preds.update(
+                model_fields[fn_name].predicate for fn_name in sel if fn_name in model_fields
+            )
+
     def _get_kind(kind: str) -> tuple[OrientSubjectKind | None, dict[str, ClaimType]]:
         cached = kind_cache.get(kind)
         if cached is not None:
@@ -285,6 +299,7 @@ def _expected_pipeline_type_specs(
             kind,
             coordinate=bound.coordinate,
             pending_definitions=eff_pending,
+            known_predicates=known_preds_by_kind.get(kind),
         )
         kind_cache[kind] = res
         return res

@@ -982,3 +982,159 @@ def test_file_model_multiple_of_local_and_live_and_query_pagination(
         assert live_bad.gate_outcome.code == "file_input_validation_failed"
     finally:
         sys.modules.pop(mod_name, None)
+
+
+def test_file_model_title_description_numeric_enums_and_neg_huge_multiple_of_parity(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 Medium #6: File-model schema preserves real title/description fields under extra=forbid,
+    numeric enum types, and negative/zero/10**30 multipleOf identically local and live.
+    """
+    from enum import Enum, IntEnum
+
+    from pydantic import BaseModel, ConfigDict
+    from pydantic import Field as PydanticField
+
+    from cruxible_client.contracts._file_model_schema import (
+        compile_file_input_model_schema,
+        validate_json_against_schema,
+    )
+
+    class Priority(IntEnum):
+        LOW = 1
+        HIGH = 2
+
+    class Factor(float, Enum):
+        HALF = 0.5
+        FULL = 1.0
+
+    class ReleaseDoc(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+
+        title: str
+        description: str
+        priority: Priority
+        factor: Factor
+        neg_even: int = PydanticField(multiple_of=-2)
+        huge_even: int = PydanticField(multiple_of=2)
+
+    # Zero multipleOf must NEVER silently disable validation!
+    assert validate_json_against_schema(4, {"type": "integer", "multipleOf": 0})
+    compiled = compile_file_input_model_schema(ReleaseDoc, label="release_doc")
+    assert "title" in compiled["properties"]
+    assert "description" in compiled["properties"]
+    assert compiled["properties"]["priority"]["enum"] == [1, 2]
+
+    client, instance_id, _key = playbill_http
+    workspace = tmp_path / "ws_r2_m6"
+    workspace.mkdir(parents=True, exist_ok=True)
+    host_api.attach_workspace(instance_id, str(workspace))
+    manager = get_playbill_manager()
+    operator = manager.provider_runtime_operator()
+    monkeypatch.setattr(
+        operator,
+        "config",
+        operator.config.model_copy(update={"workspace_allowed_roots": (str(workspace.resolve()),)}),
+    )
+    cx = _make_sdk(client, instance_id, workspace)
+
+    mod_name = "w3c2b_r2_m6_file_model_mod"
+    reducer_file = tmp_path / "r2_m6_reducer.py"
+    reducer_file.write_text(
+        "import json\n\n"
+        "def reduce_doc(doc):\n"
+        "    d = doc.json()\n"
+        "    return [{\n"
+        "        'id': 'm6-1',\n"
+        "        'verdict': 'clear',\n"
+        "        'seen_json': json.dumps({\n"
+        "            'title': d['title'],\n"
+        "            'description': d['description'],\n"
+        "            'priority': d['priority'],\n"
+        "            'factor': d['factor'],\n"
+        "            'neg_even': d['neg_even'],\n"
+        "            'huge_even': d['huge_even'],\n"
+        "        }, sort_keys=True),\n"
+        "    }]\n",
+        encoding="utf-8",
+    )
+    mod = _load_module(reducer_file, mod_name)
+
+    try:
+        with cx.tx(because="Seed AuditResult for R2 Medium #6") as tx:
+            tx.schema(AuditResult)
+        assert tx.receipt is not None and tx.receipt.status == "accepted"
+        cx.refresh()
+
+        pipe = Pipeline(
+            "w3c2b.r2_m6_file_model",
+            inputs={"doc": Read.file("release.json", model=ReleaseDoc)},
+            output=Emit(AuditResult),
+            fn=mod.reduce_doc,
+        )
+
+        valid_payload = {
+            "title": "v0.8.0",
+            "description": "Production release",
+            "priority": 2,
+            "factor": 0.5,
+            "neg_even": 4,
+            "huge_even": 10**30,
+        }
+        # Local valid payload succeeds with exact title, description, enums, neg_even, 10**30!
+        ok_local = pipe.test(isolated=True, inputs={"doc": valid_payload})
+        assert ok_local.status == "would_write" and ok_local.settled is False
+        assert json.loads(ok_local.writes["audit_result"][0]["seen_json"]) == valid_payload
+
+        # Local invalid payloads MUST all refuse with file_input_validation_failed!
+        invalid_cases = [
+            ("neg_even_odd", {**valid_payload, "neg_even": 3}),
+            ("huge_even_odd", {**valid_payload, "huge_even": 10**30 + 1}),
+            ("int_enum_stringified", {**valid_payload, "priority": "2"}),
+            ("float_enum_stringified", {**valid_payload, "factor": "0.5"}),
+            ("bool_as_int_enum", {**valid_payload, "priority": True}),
+            ("extra_field_forbid", {**valid_payload, "extra": 1}),
+            ("missing_title", {k: v for k, v in valid_payload.items() if k != "title"}),
+        ]
+        for label, bad_doc in invalid_cases:
+            res_bad = pipe.test(isolated=True, inputs={"doc": bad_doc})
+            assert res_bad.status == "refused", (label, res_bad)
+            assert res_bad.refusal is not None
+            assert res_bad.refusal.code == "file_input_validation_failed", (
+                label,
+                res_bad.refusal,
+            )
+
+        # Stage and verify IDENTICAL live behavior (valid passes, neg_even=3 & 10**30+1 refuse)!
+        with cx.tx(because="Stage R2 Medium #6 pipeline") as tx_p:
+            tx_p.stage(
+                pipe,
+                line_name="w3c2b.r2_m6_file_model",
+                mandate="settle",
+                expires="P7D",
+            )
+        assert tx_p.receipt is not None and tx_p.receipt.status == "accepted"
+        cx.refresh()
+        cx.line("w3c2b.r2_m6_file_model").enable()
+
+        (workspace / "release.json").write_text(json.dumps(valid_payload), encoding="utf-8")
+        live_ok = cx.line("w3c2b.r2_m6_file_model").run()
+        assert live_ok.status == "succeeded", (live_ok.status, live_ok.outcome.terminal)
+        cx.refresh()
+        assert json.loads(cx.get(AuditResult, "m6-1").seen_json) == valid_payload
+
+        for bad_doc in (
+            {**valid_payload, "neg_even": 3},
+            {**valid_payload, "huge_even": 10**30 + 1},
+            {**valid_payload, "priority": "2"},
+            {**valid_payload, "factor": "0.5"},
+        ):
+            (workspace / "release.json").write_text(json.dumps(bad_doc), encoding="utf-8")
+            live_bad = cx.line("w3c2b.r2_m6_file_model").run()
+            assert live_bad.status == "node_refused", (bad_doc, live_bad.status)
+            assert live_bad.gate_outcome is not None
+            assert live_bad.gate_outcome.code == "file_input_validation_failed"
+    finally:
+        sys.modules.pop(mod_name, None)

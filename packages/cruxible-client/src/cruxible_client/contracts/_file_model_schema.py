@@ -8,16 +8,19 @@ runtime dependencies inside the child process.
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Mapping
 from copy import deepcopy
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
+from fractions import Fraction
 from typing import Any
 
 from pydantic import TypeAdapter
 
 FILE_INPUT_VALIDATION_REFUSAL_CODE = "file_input_validation_failed"
+_FLOAT_LITERAL_TAG = "__cruxible_float__"
 
 
 def _inline_json_schema_refs(
@@ -70,26 +73,93 @@ _NUMERIC_CONSTRAINT_KEYS = frozenset(
     {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"}
 )
 _IGNORED_SCHEMA_METADATA_KEYS = frozenset({"default", "title", "description", "examples"})
+_SCHEMA_MAP_KEYS = frozenset(
+    {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
+)
+_SCHEMA_LIST_KEYS = frozenset({"anyOf", "oneOf", "allOf", "prefixItems"})
+_SCHEMA_OBJ_KEYS = frozenset(
+    {
+        "items",
+        "additionalProperties",
+        "additionalItems",
+        "contains",
+        "not",
+        "if",
+        "then",
+        "else",
+        "propertyNames",
+    }
+)
+
+
+def _canonicalize_literal_value(value: Any) -> Any:
+    """Make a literal JSON value (enum/const) Canonical-JSON safe while preserving types."""
+    if isinstance(value, bool) or value is None or isinstance(value, (int, str)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite float {value!r} is not allowed in file-input schema")
+        return {_FLOAT_LITERAL_TAG: str(Decimal(str(value)))}
+    if isinstance(value, list):
+        return [_canonicalize_literal_value(item) for item in value]
+    if isinstance(value, Mapping):
+        return {str(k): _canonicalize_literal_value(v) for k, v in value.items()}
+    return value
 
 
 def _canonicalize_compiled_schema(node: Any) -> Any:
-    """Make compiled schema strictly Canonical-JSON safe (no IEEE floats)."""
+    """Make a JSON Schema object strictly Canonical-JSON safe (no raw IEEE floats).
+
+    Strips descriptive metadata keys (``title``, ``description``, ``default``,
+    ``examples``) ONLY at schema-object level — NEVER inside property-name maps
+    such as ``properties``, ``patternProperties``, or ``$defs``.
+    """
     if isinstance(node, list):
         return [_canonicalize_compiled_schema(item) for item in node]
-    if isinstance(node, dict):
-        out: dict[str, Any] = {}
-        for k, v in node.items():
-            key = str(k)
-            if key in _IGNORED_SCHEMA_METADATA_KEYS:
-                continue
-            if key in _NUMERIC_CONSTRAINT_KEYS and isinstance(v, float) and not isinstance(v, bool):
+    if not isinstance(node, Mapping):
+        return _canonicalize_literal_value(node)
+    out: dict[str, Any] = {}
+    for k, v in node.items():
+        key = str(k)
+        if key in _IGNORED_SCHEMA_METADATA_KEYS:
+            continue
+        if key in _SCHEMA_MAP_KEYS and isinstance(v, Mapping):
+            # Preserve EVERY member key (including fields literally named 'title'/'description')!
+            out[key] = {
+                str(prop_name): (
+                    _canonicalize_compiled_schema(prop_schema)
+                    if isinstance(prop_schema, Mapping)
+                    else _canonicalize_literal_value(prop_schema)
+                )
+                for prop_name, prop_schema in v.items()
+            }
+        elif key in _SCHEMA_LIST_KEYS and isinstance(v, list):
+            out[key] = [
+                _canonicalize_compiled_schema(sub)
+                if isinstance(sub, Mapping)
+                else _canonicalize_literal_value(sub)
+                for sub in v
+            ]
+        elif key in _SCHEMA_OBJ_KEYS:
+            out[key] = (
+                _canonicalize_compiled_schema(v)
+                if isinstance(v, Mapping)
+                else _canonicalize_literal_value(v)
+            )
+        elif key in _NUMERIC_CONSTRAINT_KEYS:
+            if isinstance(v, float) and not isinstance(v, bool):
+                if not math.isfinite(v):
+                    raise ValueError(f"non-finite numeric constraint {key}={v!r}")
                 out[key] = str(Decimal(str(v)))
             else:
-                out[key] = _canonicalize_compiled_schema(v)
-        return out
-    if isinstance(node, float) and not isinstance(node, bool):
-        return str(Decimal(str(node)))
-    return node
+                out[key] = v
+        elif key == "const":
+            out[key] = _canonicalize_literal_value(v)
+        elif key == "enum" and isinstance(v, list):
+            out[key] = [_canonicalize_literal_value(item) for item in v]
+        else:
+            out[key] = _canonicalize_literal_value(v)
+    return out
 
 
 def compile_file_input_model_schema(model: Any, *, label: str = "file_input") -> dict[str, Any]:
@@ -114,15 +184,56 @@ def compile_file_input_model_schema(model: Any, *, label: str = "file_input") ->
     return canonical
 
 
-def _as_decimal_bound(raw: Any) -> Decimal | None:
+def _as_fraction(raw: Any) -> Fraction | None:
     if isinstance(raw, bool):
         return None
-    if isinstance(raw, (int, float, str)):
+    if isinstance(raw, int):
+        return Fraction(raw)
+    if isinstance(raw, float):
+        if not math.isfinite(raw):
+            return None
+        return Fraction(str(raw))
+    if isinstance(raw, str):
         try:
-            return Decimal(str(raw))
-        except (InvalidOperation, ValueError):
+            return Fraction(raw)
+        except (ValueError, ZeroDivisionError):
             return None
     return None
+
+
+def _matches_schema_literal(value: Any, expected: Any) -> bool:
+    """Compare JSON runtime value against a canonicalized schema literal (enum/const)."""
+    if isinstance(expected, Mapping) and len(expected) == 1 and _FLOAT_LITERAL_TAG in expected:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        v_frac = _as_fraction(value)
+        e_frac = _as_fraction(expected[_FLOAT_LITERAL_TAG])
+        return v_frac is not None and e_frac is not None and v_frac == e_frac
+    if isinstance(expected, bool):
+        return isinstance(value, bool) and value is expected
+    if expected is None:
+        return value is None
+    if isinstance(expected, (int, float)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        v_frac = _as_fraction(value)
+        e_frac = _as_fraction(expected)
+        return v_frac is not None and e_frac is not None and v_frac == e_frac
+    if isinstance(expected, str):
+        return isinstance(value, str) and value == expected
+    if isinstance(expected, list):
+        return (
+            isinstance(value, list)
+            and len(value) == len(expected)
+            and all(_matches_schema_literal(a, b) for a, b in zip(value, expected, strict=True))
+        )
+    if isinstance(expected, Mapping):
+        return (
+            isinstance(value, Mapping)
+            and set(value.keys()) == set(expected.keys())
+            and all(_matches_schema_literal(value[k], expected[k]) for k in expected)
+        )
+    return bool(value == expected)
 
 
 def _check_type_tag(value: Any, expected: str) -> bool:
@@ -181,11 +292,11 @@ def validate_json_against_schema(
             ]
         return []
 
-    if "const" in schema and value != schema["const"]:
+    if "const" in schema and not _matches_schema_literal(value, schema["const"]):
         return [f"{path}: expected constant {schema['const']!r}, got {value!r}"]
 
     if "enum" in schema and isinstance(schema["enum"], list):
-        if value not in schema["enum"]:
+        if not any(_matches_schema_literal(value, item) for item in schema["enum"]):
             return [f"{path}: value {value!r} not in allowed enum {schema['enum']!r}"]
 
     expected_type = schema.get("type")
@@ -219,26 +330,24 @@ def validate_json_against_schema(
                 errors.append(f"{path}: invalid ISO date-time {value!r}")
 
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        val_dec = _as_decimal_bound(value)
-        minimum = _as_decimal_bound(schema.get("minimum"))
-        if val_dec is not None and minimum is not None and val_dec < minimum:
+        val_frac = _as_fraction(value)
+        minimum = _as_fraction(schema.get("minimum"))
+        if val_frac is not None and minimum is not None and val_frac < minimum:
             errors.append(f"{path}: value {value} < minimum {schema['minimum']}")
-        maximum = _as_decimal_bound(schema.get("maximum"))
-        if val_dec is not None and maximum is not None and val_dec > maximum:
+        maximum = _as_fraction(schema.get("maximum"))
+        if val_frac is not None and maximum is not None and val_frac > maximum:
             errors.append(f"{path}: value {value} > maximum {schema['maximum']}")
-        exc_min = _as_decimal_bound(schema.get("exclusiveMinimum"))
-        if val_dec is not None and exc_min is not None and val_dec <= exc_min:
+        exc_min = _as_fraction(schema.get("exclusiveMinimum"))
+        if val_frac is not None and exc_min is not None and val_frac <= exc_min:
             errors.append(f"{path}: value {value} <= exclusiveMinimum {schema['exclusiveMinimum']}")
-        exc_max = _as_decimal_bound(schema.get("exclusiveMaximum"))
-        if val_dec is not None and exc_max is not None and val_dec >= exc_max:
+        exc_max = _as_fraction(schema.get("exclusiveMaximum"))
+        if val_frac is not None and exc_max is not None and val_frac >= exc_max:
             errors.append(f"{path}: value {value} >= exclusiveMaximum {schema['exclusiveMaximum']}")
-        multiple_of = _as_decimal_bound(schema.get("multipleOf"))
-        if val_dec is not None and multiple_of is not None and multiple_of > 0:
-            try:
-                rem = val_dec % multiple_of
-            except (InvalidOperation, ValueError, ZeroDivisionError):
-                rem = Decimal(1)
-            if rem != 0:
+        if "multipleOf" in schema and schema["multipleOf"] is not None:
+            multiple_of = _as_fraction(schema.get("multipleOf"))
+            if val_frac is None or multiple_of is None or multiple_of == 0:
+                errors.append(f"{path}: value {value} is not a multiple of {schema['multipleOf']}")
+            elif (val_frac % multiple_of) != 0:
                 errors.append(f"{path}: value {value} is not a multiple of {schema['multipleOf']}")
 
     if isinstance(value, list):
@@ -311,20 +420,59 @@ def validate_file_input_payload(
 # Pure-stdlib runtime source embedded into cas_python shims only when file_input_schemas is set.
 FILE_MODEL_VALIDATOR_RUNTIME_SOURCE = """
 import json as _cruxible_json
+import math as _cruxible_math
 import re as _cruxible_re
 from datetime import date as _cruxible_date
-from decimal import Decimal as _cruxible_Decimal
-from decimal import InvalidOperation as _cruxible_InvalidOperation
+from fractions import Fraction as _cruxible_Fraction
 
-def __cruxible_as_decimal__(_raw):
+def __cruxible_as_fraction__(_raw):
     if isinstance(_raw, bool):
         return None
-    if isinstance(_raw, (int, float, str)):
+    if isinstance(_raw, int):
+        return _cruxible_Fraction(_raw)
+    if isinstance(_raw, float):
+        if not _cruxible_math.isfinite(_raw):
+            return None
+        return _cruxible_Fraction(str(_raw))
+    if isinstance(_raw, str):
         try:
-            return _cruxible_Decimal(str(_raw))
-        except (_cruxible_InvalidOperation, ValueError):
+            return _cruxible_Fraction(_raw)
+        except (ValueError, ZeroDivisionError):
             return None
     return None
+
+def __cruxible_matches_literal__(_val, _exp):
+    if isinstance(_exp, _cruxible_Mapping) and len(_exp) == 1 and '__cruxible_float__' in _exp:
+        if isinstance(_val, bool) or not isinstance(_val, (int, float)):
+            return False
+        _vf = __cruxible_as_fraction__(_val)
+        _ef = __cruxible_as_fraction__(_exp['__cruxible_float__'])
+        return _vf is not None and _ef is not None and _vf == _ef
+    if isinstance(_exp, bool):
+        return isinstance(_val, bool) and _val is _exp
+    if _exp is None:
+        return _val is None
+    if isinstance(_exp, (int, float)):
+        if isinstance(_val, bool) or not isinstance(_val, (int, float)):
+            return False
+        _vf = __cruxible_as_fraction__(_val)
+        _ef = __cruxible_as_fraction__(_exp)
+        return _vf is not None and _ef is not None and _vf == _ef
+    if isinstance(_exp, str):
+        return isinstance(_val, str) and _val == _exp
+    if isinstance(_exp, list):
+        return (
+            isinstance(_val, list)
+            and len(_val) == len(_exp)
+            and all(__cruxible_matches_literal__(_a, _b) for _a, _b in zip(_val, _exp))
+        )
+    if isinstance(_exp, _cruxible_Mapping):
+        return (
+            isinstance(_val, _cruxible_Mapping)
+            and set(_val.keys()) == set(_exp.keys())
+            and all(__cruxible_matches_literal__(_val[_k], _exp[_k]) for _k in _exp)
+        )
+    return bool(_val == _exp)
 
 def __cruxible_check_type__(_val, _exp):
     if _exp == 'null':
@@ -369,10 +517,10 @@ def __cruxible_validate_json_schema__(_val, _sch, _path='$'):
             _m_msg = _first or 'ambiguous'
             return [f'{_path}: value must match exactly one schema variant ({_m_msg})']
         return []
-    if 'const' in _sch and _val != _sch['const']:
+    if 'const' in _sch and not __cruxible_matches_literal__(_val, _sch['const']):
         return [f'{_path}: expected constant {_sch["const"]!r}, got {_val!r}']
     if 'enum' in _sch and isinstance(_sch['enum'], list):
-        if _val not in _sch['enum']:
+        if not any(__cruxible_matches_literal__(_val, _item) for _item in _sch['enum']):
             return [f'{_path}: value {_val!r} not in allowed enum {_sch["enum"]!r}']
     _et = _sch.get('type')
     if isinstance(_et, str):
@@ -403,26 +551,22 @@ def __cruxible_validate_json_schema__(_val, _sch, _path='$'):
             except ValueError:
                 _errs.append(f'{_path}: invalid ISO date-time {_val!r}')
     if isinstance(_val, (int, float)) and not isinstance(_val, bool):
-        _vdec = __cruxible_as_decimal__(_val)
-        _mn = __cruxible_as_decimal__(_sch.get('minimum'))
-        if _vdec is not None and _mn is not None and _vdec < _mn:
+        _vfrac = __cruxible_as_fraction__(_val)
+        _mn = __cruxible_as_fraction__(_sch.get('minimum'))
+        if _vfrac is not None and _mn is not None and _vfrac < _mn:
             _errs.append(f'{_path}: value {_val} < minimum {_sch["minimum"]}')
-        _mx = __cruxible_as_decimal__(_sch.get('maximum'))
-        if _vdec is not None and _mx is not None and _vdec > _mx:
+        _mx = __cruxible_as_fraction__(_sch.get('maximum'))
+        if _vfrac is not None and _mx is not None and _vfrac > _mx:
             _errs.append(f'{_path}: value {_val} > maximum {_sch["maximum"]}')
-        _emn = __cruxible_as_decimal__(_sch.get('exclusiveMinimum'))
-        if _vdec is not None and _emn is not None and _vdec <= _emn:
+        _emn = __cruxible_as_fraction__(_sch.get('exclusiveMinimum'))
+        if _vfrac is not None and _emn is not None and _vfrac <= _emn:
             _errs.append(f'{_path}: value {_val} <= exclusiveMinimum {_sch["exclusiveMinimum"]}')
-        _emx = __cruxible_as_decimal__(_sch.get('exclusiveMaximum'))
-        if _vdec is not None and _emx is not None and _vdec >= _emx:
+        _emx = __cruxible_as_fraction__(_sch.get('exclusiveMaximum'))
+        if _vfrac is not None and _emx is not None and _vfrac >= _emx:
             _errs.append(f'{_path}: value {_val} >= exclusiveMaximum {_sch["exclusiveMaximum"]}')
-        _mof = __cruxible_as_decimal__(_sch.get('multipleOf'))
-        if _vdec is not None and _mof is not None and _mof > 0:
-            try:
-                _rem = _vdec % _mof
-            except (_cruxible_InvalidOperation, ValueError, ZeroDivisionError):
-                _rem = _cruxible_Decimal(1)
-            if _rem != 0:
+        if 'multipleOf' in _sch and _sch['multipleOf'] is not None:
+            _mof = __cruxible_as_fraction__(_sch.get('multipleOf'))
+            if _vfrac is None or _mof is None or _mof == 0 or (_vfrac % _mof) != 0:
                 _errs.append(f'{_path}: value {_val} is not a multiple of {_sch["multipleOf"]}')
     if isinstance(_val, list):
         _mi = _sch.get('minItems')

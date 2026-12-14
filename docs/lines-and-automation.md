@@ -76,8 +76,8 @@ in the same proposal; existing compatible `CaptureContract`s are reused intact.
 
 A pipeline reducer is a plain synchronous Python function (no `@derive`
 decorator). Each `CaptureView` parameter reads `.json()` / `.text` /
-`.raw_bytes`, each `state_input(model=..., field=...)` receives a Claim view
-dict containing `"subject"` and `"value"` (or a list of rows for `query=`), and
+`.raw_bytes`, each `Read(Model, ...)` / `Read.query(...)` receives a list of
+projected rows (or a Claim view dict for a single ClaimType predicate), and
 the return value is a list of plain wire dicts (single-target) or a dict keyed
 by the output `TypedDict` fields (multi-target). Keep `.cruxible/schema.py`
 imports under `if TYPE_CHECKING:` with `from __future__ import annotations` so
@@ -102,11 +102,12 @@ class SyncOutputs(TypedDict):
 
 def reduce(feed, policy) -> SyncOutputs:
     data = feed.json() if hasattr(feed, "json") else feed
-    if policy.get("value"):
+    frozen = next((row for row in policy if row.get("freeze")), None)
+    if frozen is not None:
         raise decline(
             "sync_frozen",
             "Catalog sync is frozen by governed policy.",
-            affected_identities=[policy["subject"]],
+            affected_identities=[f"catalog.sync_policy/{frozen['subject_id']}"],
             repair="Clear catalog.sync_policy/default#freeze before re-running.",
         )
     parts: list[PartRow] = [
@@ -137,7 +138,7 @@ supplier_sync = Pipeline(
             source_id="acme-discontinued-feed",
             capture_contract="catalog.acme_raw",
         ),
-        "policy": Read(SyncPolicy, field="freeze", subject="default"),
+        "policy": Read(SyncPolicy, fields=("freeze",), subject="default"),
     },
     outputs={
         "parts": Emit(Part),
@@ -156,7 +157,7 @@ if __name__ == "__main__":
             cx,
             inputs={
                 "feed": {"batch_id": "b1", "items": [{"part": "af-208"}]},
-                "policy": {"subject": "catalog.sync_policy/default", "value": False},
+                "policy": [{"subject_id": "default", "freeze": False}],
             },
         )
         assert result.status == "would_write" and not result.settled
@@ -171,7 +172,7 @@ if __name__ == "__main__":
                 expires="P30D",
                 trigger_name="catalog.on_acme_feed",
                 schedule=CaptureLandingByNameSchedule(
-                    kind="capture_landing_by_name",
+                    kind="capture_landing",
                     capture_contract="catalog.acme_raw",
                 ),
             )

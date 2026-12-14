@@ -544,3 +544,100 @@ def test_transitive_nested_enum_drift_relative_imports_and_zero_pagination_short
         sys.modules.pop(mod_multi, None)
         sys.modules.pop(mod_rel, None)
         sys.modules.pop(mod_unann, None)
+
+
+def test_read_model_strict_synthesis_constant_claim_type_requests_across_vocabulary_sizes(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 Medium #7: Strict Read(Model) synthesis uses known_predicates in O(|model fields|),
+    making ZERO orient(section='claim_types') pages at both small and 10x larger vocabularies.
+    """
+    import cruxible_client.contracts._read_limits as read_limits
+
+    client, instance_id, _ = playbill_http
+    workspace = tmp_path / "ws_r2_m7"
+    workspace.mkdir()
+    cx = _connect(client, instance_id, workspace)
+
+    mod_name = "w3c2c_r2_m7_read_model_mod"
+    reducer_file = tmp_path / "r2_m7_read_model.py"
+    reducer_file.write_text(
+        "def reduce_tickets(tickets):\n"
+        "    return [\n"
+        "        {'slug': row['subject_id'], 'status': row['status']}\n"
+        "        for row in tickets\n"
+        "    ]\n",
+        encoding="utf-8",
+    )
+    mod = _load_module(reducer_file, mod_name)
+
+    def _add_noise_predicates(start_idx: int, count: int, *, include_ticket: bool) -> None:
+        annotations: dict[str, Any] = {
+            f"field_{idx:03d}": str for idx in range(start_idx, start_idx + count)
+        }
+        noise_model = type(
+            f"NoiseKind{start_idx}",
+            (Subject,),
+            {
+                "__subject_kind__": f"noise.item_{start_idx}",
+                "__annotations__": annotations,
+            },
+        )
+        with cx.tx(because=f"Seed {count} unrelated ClaimTypes ({start_idx}..)") as tx:
+            if include_ticket:
+                tx.schema(TicketV1, noise_model)
+            else:
+                tx.schema(noise_model)
+        assert tx.receipt is not None and tx.receipt.status == "accepted"
+        cx.refresh()
+
+    def _measure_staging_reads() -> tuple[int, int]:
+        pipe = Pipeline(
+            "w3c2c.r2_m7_read_model",
+            inputs={"tickets": Read(TicketV1)},
+            output=Emit(TicketV1),
+            fn=mod.reduce_tickets,
+        )
+        orient_ct_calls = 0
+        get_ct_calls = 0
+        orig_orient = cx._client.orient  # noqa: SLF001
+        orig_get = cx._client.get  # noqa: SLF001
+
+        def _spy_orient(*args: Any, **kwargs: Any) -> Any:
+            nonlocal orient_ct_calls
+            if kwargs.get("section") == "claim_types":
+                orient_ct_calls += 1
+            return orig_orient(*args, **kwargs)
+
+        def _spy_get(*args: Any, **kwargs: Any) -> Any:
+            nonlocal get_ct_calls
+            req = kwargs.get("request")
+            if req is not None and str(getattr(req, "ref", "")).startswith("ClaimType:"):
+                get_ct_calls += 1
+            return orig_get(*args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(read_limits, "ORIENT_MAX_LIMIT", 10)
+            mp.setattr(cx._client, "orient", _spy_orient)  # noqa: SLF001
+            mp.setattr(cx._client, "get", _spy_get)  # noqa: SLF001
+            with cx.tx(because="Measure strict Read(Model) synthesis", dry_run=True) as tx_s:
+                tx_s.stage(pipe, line_name="w3c2c.r2_m7_read_model", expires="P7D")
+            assert tx_s.receipt is not None and tx_s.receipt.status == "would_accept"
+        return orient_ct_calls, get_ct_calls
+
+    try:
+        _add_noise_predicates(0, 20, include_ticket=True)
+        small_orient, small_gets = _measure_staging_reads()
+
+        _add_noise_predicates(20, 180, include_ticket=False)
+        large_orient, large_gets = _measure_staging_reads()
+
+        assert small_orient == 0, f"Small vocab paginated claim_types: {small_orient}"
+        assert large_orient == 0, f"Large vocab paginated claim_types: {large_orient}"
+        assert small_gets == large_gets, (
+            f"ClaimType get() count grew with unrelated vocabulary: {small_gets} -> {large_gets}"
+        )
+    finally:
+        sys.modules.pop(mod_name, None)
