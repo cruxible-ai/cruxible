@@ -1718,7 +1718,7 @@ card lists its `ends`, and an end's card the pairs naming it (`pairs`, paged by
 ~~~text
 cruxible claim-type retire PREDICATE... --because TEXT [--reason superseded|was-wrong|was-rescinded]
   [--dry-run] [--no-accept] [--json]
-cruxible claim-type migrate REQUEST_FILE|- [--no-accept] [--json]
+cruxible claim-type migrate REQUEST_FILE|- [--dry-run] [--no-accept] [--json]
 ~~~
 
 Read the accepted ClaimTypes with `cruxible orient --section

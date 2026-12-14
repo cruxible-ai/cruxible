@@ -47,6 +47,8 @@ from cruxible_core.cli.commands._common import (
     _echo_creation_write_target,
     _emit_brief,
     _emit_json,
+    _emit_json_refusal,
+    _emit_json_refusal_error,
     _interactive_terminal,
     _remember_principal_settings,
     _require_instance_id,
@@ -2581,6 +2583,8 @@ def install_provider(
         _emit_json(result.model_dump(mode="json"))
     else:
         _echo_provider_install(result)
+    if result.status == "blocked":
+        raise SystemExit(1)
 
 
 def _echo_provider_install(result: ProviderInstallResult) -> None:
@@ -2751,6 +2755,8 @@ def publish_provider(  # noqa: PLR0913
     )
     if output_json:
         _emit_json(result.as_json())
+        if result.install.status == "blocked":
+            raise SystemExit(1)
         return
     package = result.package
     click.echo(
@@ -2758,6 +2764,8 @@ def publish_provider(  # noqa: PLR0913
         + ", ".join(package.operations)
     )
     _echo_provider_install(result.install)
+    if result.install.status == "blocked":
+        raise SystemExit(1)
 
 
 @provider_group.command("retire")
@@ -2786,6 +2794,8 @@ def retire_provider(build: str, dry_run: bool | None, at: str | None, output_jso
         if result.proposal_id:
             click.echo(f"Proposal: {result.proposal_id}")
         echo_preview_next(result.status, result.coordinate)
+    if result.status == "blocked":
+        raise SystemExit(1)
 
 
 @provider_group.command("move")
@@ -2833,6 +2843,8 @@ def move_provider(
         if result.proposal_id:
             click.echo(f"Proposal: {result.proposal_id}")
         echo_preview_next(result.status, result.coordinate)
+    if result.status == "blocked":
+        raise SystemExit(1)
 
 
 def _echo_provider_repins(repins: Any, stops: Any, carries: Any = ()) -> None:
@@ -4259,6 +4271,8 @@ def propose_document(
         _emit_json(result.model_dump(mode="json"))
     else:
         _echo_proposal(result, result.lint)
+    if _proposal_inspection_refused(result):
+        raise SystemExit(1)
 
 
 @playbill_group.group("capture")
@@ -4590,11 +4604,14 @@ def readmit_proposal(
         ),
         command_name="cruxible proposal readmit",
     )
+    refused = result.proposal is not None and _proposal_inspection_refused(result.proposal)
     if output_json:
         if full_output or result.proposal is None:
             _emit_json(result.model_dump(mode="json"))
         else:
             _emit_json(_compact_readmit_json(result))
+        if refused:
+            raise SystemExit(1)
         return
     if result.proposal is None:
         echo_human(
@@ -4610,12 +4627,18 @@ def readmit_proposal(
             digests=(result.source_proposal_id,),
         )
         echo_preview_next(result.proposal.status, result.proposal.accepted_coordinate)
+        if refused:
+            _echo_proposal_diagnostics(result.proposal)
+            raise SystemExit(1)
         return
     admitted_id = admission.get("proposal_id")
     echo_human(
         f"{evaluation.get('verdict')}  {admitted_id}  from {result.source_proposal_id}",
         digests=(result.source_proposal_id, admitted_id if isinstance(admitted_id, str) else None),
     )
+    if refused:
+        _echo_proposal_diagnostics(result.proposal)
+        raise SystemExit(1)
 
 
 @proposal_group.command("withdraw")
@@ -6167,8 +6190,11 @@ def propose_files(
         )
 
     result = _server_call(call, command_name="cruxible files propose")
+    refused = _proposal_inspection_refused(result)
     if output_json:
         _emit_json(result.model_dump(mode="json"))
+        if refused:
+            raise SystemExit(1)
         return
     admission = result.proposal.get("admission")
     proposal_id = admission.get("proposal_id") if isinstance(admission, dict) else None
@@ -6177,6 +6203,9 @@ def propose_files(
     if proposal_id:
         click.echo(f"Proposal: {proposal_id}")
     _echo_landing(result.outcome)
+    if refused:
+        _echo_proposal_diagnostics(result)
+        raise SystemExit(1)
     echo_preview_next(result.status, result.accepted_coordinate)
 
 
@@ -6437,6 +6466,8 @@ def add_principal(
             _emit_principal_preview(webauthn_result, output_json=False)
         else:
             _echo_proposal(webauthn_result, webauthn_result.lint, principal_change=True)
+        if _proposal_inspection_refused(webauthn_result):
+            raise SystemExit(1)
         return
 
     if (
@@ -6557,11 +6588,12 @@ def add_principal(
     # Known to this CLI's context, not acted as: `context use --principal` switches.
     _remember_principal_settings(outcome.instance_id, principal_id, settings, activate=False)
     next_steps = _principal_add_next_steps(outcome, principal_id, custody, permission_mode)
+    refused = _proposal_inspection_refused(outcome.proposal)
     if output_json:
         _emit_json(
             {
                 "principal_id": principal_id,
-                "status": "active" if outcome.activated else "proposed",
+                "status": "refused" if refused else ("active" if outcome.activated else "proposed"),
                 "proposal_id": outcome.proposal_id,
                 "private_key_path": str(outcome.material.private_key_path),
                 "settings_path": str(settings),
@@ -6574,11 +6606,20 @@ def add_principal(
                 "proposal": outcome.proposal.model_dump(mode="json"),
             }
         )
+        if refused:
+            raise SystemExit(1)
         return
-    state = "registered and active" if outcome.activated else "proposed, not yet active"
+    state = (
+        "refused"
+        if refused
+        else ("registered and active" if outcome.activated else "proposed, not yet active")
+    )
     click.echo(f"Principal {principal_id}: {state}")
     if outcome.proposal_id is not None:
         click.echo(f"Proposal: {outcome.proposal_id}")
+    if refused:
+        _echo_proposal_diagnostics(outcome.proposal)
+        raise SystemExit(1)
     click.echo(f"Private key retained locally at: {outcome.material.private_key_path}")
     if outcome.credential is not None:
         credential = outcome.credential.credential
@@ -7417,13 +7458,18 @@ def _principal_successor(
         if generated
         else None
     )
+    refused = _proposal_inspection_refused(result)
     if output_json:
         payload = result.model_dump(mode="json")
         if settings is not None:
             payload["settings_path"] = str(settings)
         _emit_json(payload)
+        if refused:
+            raise SystemExit(1)
         return
     _echo_proposal(result, result.lint, principal_change=True)
+    if refused:
+        raise SystemExit(1)
     if settings is not None:
         click.echo(f"Settings for the new key: {settings}")
         click.echo(f"Once the change is active, load them with: set -a; . {settings}; set +a")
@@ -7520,6 +7566,8 @@ def rotate_principal(
             _emit_principal_preview(result, output_json=False)
         else:
             _echo_proposal(result, result.lint, principal_change=True)
+        if _proposal_inspection_refused(result):
+            raise SystemExit(1)
         return
 
     if key_dir is None:
@@ -7601,6 +7649,8 @@ def revoke_principal(
         _emit_json(result.model_dump(mode="json"))
     else:
         _echo_proposal(result, result.lint, principal_change=True)
+    if _proposal_inspection_refused(result):
+        raise SystemExit(1)
 
 
 @playbill_group.group("claim-type")
@@ -7683,6 +7733,91 @@ def _echo_landing(outcome: contracts.AuthoringLanding | None, warnings: Sequence
         click.echo(line)
 
 
+def _proposal_inspection_refused(inspection: contracts.ProposalInspection) -> bool:
+    """Whether a live proposal inspection ended in refusal (never preview ``would_block``)."""
+    if inspection.outcome is not None and inspection.outcome.status == "refused":
+        return True
+    if inspection.status != "admitted":
+        return False
+    evaluation = inspection.proposal.get("evaluation")
+    return isinstance(evaluation, Mapping) and evaluation.get("verdict") == "refused"
+
+
+def _echo_proposal_diagnostics(inspection: contracts.ProposalInspection) -> None:
+    """Render evaluation diagnostics from a refused ProposalInspection to stderr."""
+    _ensure("printable")
+
+    evaluation = inspection.proposal.get("evaluation")
+    diagnostics = evaluation.get("diagnostics", ()) if isinstance(evaluation, Mapping) else ()
+    for item in diagnostics:
+        if not isinstance(item, Mapping):
+            continue
+        code = item.get("code") or "cruxible.proposal.refused"
+        message = printable(str(item.get("message", "")))
+        where_raw = item.get("offending_element") or item.get("path")
+        where = f" at {printable(str(where_raw))}" if where_raw else ""
+        click.echo(f"  {code}{where}: {message}", err=True)
+        repair = item.get("repair")
+        if isinstance(repair, str) and repair.strip():
+            click.echo(f"    repair: {printable(repair.strip())}", err=True)
+
+
+def _echo_frontier_repairs(
+    frontier: Any,
+    *,
+    already_shown_next: str | None = None,
+) -> None:
+    """Print actionable repair alternatives from a DiagnosticFrontier to stderr."""
+    _ensure("printable")
+
+    if frontier is None:
+        return
+    diagnostics = getattr(frontier, "diagnostics", ()) or ()
+    seen: set[str] = set()
+    if already_shown_next:
+        seen.add(already_shown_next.strip())
+    for item in diagnostics:
+        for alt in getattr(item, "repairs", ()) or ():
+            desc = getattr(alt, "description", None)
+            if isinstance(desc, str):
+                cleaned = desc.strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    click.echo(f"  repair: {printable(cleaned)}", err=True)
+            example = getattr(alt, "example", None)
+            if isinstance(example, str) and example.strip():
+                click.echo(f"    example: {printable(example.strip())}", err=True)
+
+
+def _echo_write_refusal_details(result: Any) -> None:
+    """Render full refusal diagnostics (frontier + refusal + repair) for a WriteOutcome."""
+    _ensure("printable")
+
+    frontier = getattr(result, "frontier", None)
+    diagnostics = () if frontier is None else (getattr(frontier, "diagnostics", ()) or ())
+    if diagnostics:
+        for item in diagnostics:
+            where = f" at {printable(item.offending_element)}" if item.offending_element else ""
+            click.echo(f"  {item.code}{where}: {printable(item.message)}", err=True)
+            for alt in item.repairs:
+                if alt.description:
+                    click.echo(f"    repair: {printable(alt.description)}", err=True)
+                if alt.example:
+                    click.echo(f"    example: {printable(alt.example)}", err=True)
+    elif result.refusal is not None:
+        where = "" if result.refusal.change is None else f" (change {result.refusal.change})"
+        click.echo(
+            f"  {result.refusal.code}{where}: {printable(result.refusal.message)}",
+            err=True,
+        )
+        if result.refusal.candidates:
+            click.echo(f"    nearest: {', '.join(result.refusal.candidates)}", err=True)
+        if result.refusal.repair:
+            click.echo(f"    repair: {printable(result.refusal.repair)}", err=True)
+    if getattr(result, "next", None):
+        click.echo(f"  next: {printable(result.next)}", err=True)
+
+
 @claim_type_group.command("retire")
 @click.argument("predicates", nargs=-1, required=True, metavar="PREDICATE...")
 @click.option("--because", required=True, help="Why the field is retired; the change's rationale.")
@@ -7710,13 +7845,13 @@ def retire_claim_type(
     Each field's live Claims retire with it (--reason); it lands when policy
     and your tier allow, like any change set.
     """
-    _ensure("printable")
-
     from cruxible_client.contracts.authoring.inputs import ClaimTypeSuccessionInput
     from cruxible_client.contracts.authoring_landing import landing_from_write_outcome
     from cruxible_client.contracts.claim_types import ClaimType, retired_successor
+    from cruxible_client.contracts.errors import ReadRefusalError
     from cruxible_client.contracts.get_reads import GetRequest
     from cruxible_client.contracts.write import WriteRequest
+    from cruxible_client.errors import CoreError as ClientCoreError
 
     def call(client: CruxibleClient, instance_id: str) -> Any:
         members = []
@@ -7724,7 +7859,12 @@ def retire_claim_type(
             proof = client.get(
                 instance_id, request=GetRequest(ref=f"ClaimType:{predicate}", detail="proof")
             ).proof
-            assert proof is not None
+            if not isinstance(proof, Mapping) or "envelope" not in proof:
+                raise ReadRefusalError(
+                    "cruxible.claim_type.not_found",
+                    f"ClaimType:{predicate} has no accepted definition envelope.",
+                    repair_line="List live ClaimTypes with `cruxible query ClaimType`.",
+                )
             members.append(
                 ClaimTypeSuccessionInput(
                     kind="claim_type_succession",
@@ -7744,58 +7884,131 @@ def retire_claim_type(
             ),
         )
 
-    result = _server_call(call, command_name="cruxible claim-type retire")
+    try:
+        result = _server_call(call, command_name="cruxible claim-type retire")
+    except ClientCoreError as exc:
+        if output_json:
+            _emit_json_refusal_error(
+                exc,
+                default_code="cruxible.claim_type.retire_refused",
+                default_repair="Check live ClaimTypes with `cruxible query ClaimType`.",
+            )
+        raise
+
     if output_json:
         _emit_json(result.model_dump(mode="json"))
+        if result.refused:
+            raise SystemExit(1)
         return
     if dry_run:
         click.echo(f"would {'refuse' if result.refused else 'pass'}")
-        if result.frontier is not None:
-            for item in result.frontier.diagnostics:
-                click.echo(f"  {item.code}: {printable(item.message)}")
-        elif result.refusal is not None:
-            click.echo(f"  {result.refusal.code}: {printable(result.refusal.message)}")
+        if result.refused:
+            _echo_write_refusal_details(result)
+            raise SystemExit(1)
         return
     if result.refused:
-        if result.refusal is not None:
-            click.echo(f"refused: {result.refusal.code}: {printable(result.refusal.message)}")
-        else:
-            click.echo("refused")
-        return
+        click.echo("refused", err=True)
+        _echo_write_refusal_details(result)
+        raise SystemExit(1)
     _echo_landing(landing_from_write_outcome(result))
 
 
 @claim_type_group.command("migrate")
 @click.argument("request_file", type=PayloadFile())
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="Preflight the migration without creating a proposal or writing state.",
+)
 @click.option("--no-accept", is_flag=True, help="Propose only; do not land the change.")
 @json_option
 @handle_errors
-def migrate_claim_type(request_file: str, no_accept: bool, output_json: bool) -> None:
+def migrate_claim_type(
+    request_file: str,
+    dry_run: bool,
+    no_accept: bool,
+    output_json: bool,
+) -> None:
     """Propose one ClaimType successor and every dependent disposition atomically.
 
     A submitted migration lands when policy and your tier allow, like a change
     set; --no-accept (or "accept": "never" in the request) keeps the proposal.
-    To retire fields, ``cruxible claim-type retire`` needs no request file.
+    Pass --dry-run to preflight the migration and inspect dependents without
+    creating a proposal or writing state. To retire fields, ``cruxible
+    claim-type retire`` needs no request file.
     """
-    _ensure("ValidationError", "validation_summary")
+    _ensure("ValidationError", "printable", "validation_summary")
+    from cruxible_client.errors import CoreError as ClientCoreError
 
     try:
-        request = _claim_type_migration_adapter().validate_python(_read_mapping(request_file))
+        raw_request = _read_mapping(request_file)
+    except click.ClickException as exc:
+        if output_json:
+            _emit_json_refusal(
+                code="cruxible.claim_type.migration_invalid",
+                message=exc.format_message(),
+                repair=(
+                    "Supply a JSON or YAML ClaimTypeMigrationRequest mapping "
+                    "with mode, successor, and dependents."
+                ),
+            )
+        raise
+
+    if dry_run and raw_request.get("mode") in (None, "submit", "preflight"):
+        raw_request = {**raw_request, "mode": "preflight"}
+
+    try:
+        request = _claim_type_migration_adapter().validate_python(raw_request)
     except ValidationError as exc:
-        raise click.ClickException(
-            f"Invalid ClaimType migration: {validation_summary(exc)}"
-        ) from exc
+        summary = validation_summary(exc)
+        if output_json:
+            _emit_json_refusal(
+                code="cruxible.claim_type.migration_invalid",
+                message=f"Invalid ClaimType migration: {summary}",
+                errors=_model_field_errors(exc),
+                repair=(
+                    "Fix the migration request fields (mode, successor, dependents) and retry "
+                    "with `--dry-run`."
+                ),
+            )
+        raise click.ClickException(f"Invalid ClaimType migration: {summary}") from exc
+
+    if dry_run:
+        request = request.model_copy(update={"mode": "preflight"})
     if no_accept:
         request = request.model_copy(update={"accept": "never"})
-    result = _server_call(
-        lambda client, instance_id: client.migrate_claim_type(
-            instance_id,
-            request=request.model_dump(mode="json"),
-        ),
-        command_name="cruxible claim-type migrate",
-    )
+
+    try:
+        result = _server_call(
+            lambda client, instance_id: client.migrate_claim_type(
+                instance_id,
+                request=request.model_dump(mode="json"),
+            ),
+            command_name="cruxible claim-type migrate",
+        )
+    except ClientCoreError as exc:
+        if output_json:
+            _emit_json_refusal_error(
+                exc,
+                default_code="cruxible.claim_type.migration_refused",
+                default_repair=(
+                    "Inspect live dependents with `cruxible claim-type migrate FILE --dry-run` "
+                    "and provide valid dispositions for every dependent."
+                ),
+            )
+        raise
+
+    if result.tag == "playbill-claim-type-migration-preflight-v1":
+        refused = any(
+            bool(dep.get("diagnostics")) for dep in result.dependents if isinstance(dep, Mapping)
+        )
+    else:
+        refused = _proposal_inspection_refused(result.proposal)
+
     if output_json:
         _emit_json(result.model_dump(mode="json"))
+        if refused:
+            raise SystemExit(1)
         return
     if result.tag == "playbill-claim-type-migration-preflight-v1":
         click.echo("ClaimType migration preflight")
@@ -7809,6 +8022,8 @@ def migrate_claim_type(request_file: str, no_accept: bool, output_json: bool) ->
                 f"  {identity.get('kind', 'Claim')}:{identity_name}"
                 f" ({dependent.get('artifact_kind', 'claim')})"
             )
+            for diag in dependent.get("diagnostics", ()):
+                click.echo(f"    diagnostic: {printable(str(diag))}", err=True)
     else:
         click.echo("ClaimType migration proposal")
         click.echo(f"Operation: {result.operation_digest}")
@@ -7818,8 +8033,10 @@ def migrate_claim_type(request_file: str, no_accept: bool, output_json: bool) ->
         click.echo(f"Proposal: {proposal_id}")
         if result.proposal.outcome is not None:
             _echo_landing(result.proposal.outcome, result.proposal.warnings)
-        else:
+        elif not refused:
             click.echo(f"Next: cruxible proposal approve {proposal_id}")
+        if refused:
+            _echo_proposal_diagnostics(result.proposal)
     click.echo("Semantic delta:")
     if not result.semantic_delta:
         click.echo("  (no semantic field changes)")
@@ -7843,6 +8060,8 @@ def migrate_claim_type(request_file: str, no_accept: bool, output_json: bool) ->
             click.echo(
                 f"  {warning.field_path}: {warning.code}" + _claim_type_lint_meaning(warning.code)
             )
+    if refused:
+        raise SystemExit(1)
 
 
 @playbill_group.group("claim")
@@ -10089,10 +10308,15 @@ def propose_compiler_upgrade(
         )
 
     result = _server_call(call, command_name="cruxible compiler upgrade")
+    refused = _proposal_inspection_refused(result.proposal) or (
+        result.outcome is not None and getattr(result.outcome, "reason", None) == "refused"
+    )
     if output_json:
         _emit_json(result.model_dump(mode="json"))
     else:
         _echo_compiler_upgrade(result)
+    if refused:
+        raise SystemExit(1)
 
 
 def _signing_key(
@@ -12506,18 +12730,37 @@ def plan_vocabulary(file: str | None, output_json: bool) -> None:
     as they are.
     """
     _ensure("vocabulary_plan_for")
+    from cruxible_client.errors import CoreError as ClientCoreError
 
     workspace = _vocabulary_workspace("cruxible vocabulary plan")
-    plan = _server_call(
-        lambda client, instance_id: vocabulary_plan_for(
-            client, instance_id, workspace=workspace, path=_vocabulary_path(file)
-        ),
-        command_name="cruxible vocabulary plan",
-    )
+    try:
+        plan = _server_call(
+            lambda client, instance_id: vocabulary_plan_for(
+                client, instance_id, workspace=workspace, path=_vocabulary_path(file)
+            ),
+            command_name="cruxible vocabulary plan",
+        )
+    except ClientCoreError as exc:
+        if output_json:
+            _emit_json_refusal_error(
+                exc,
+                default_code="cruxible.vocabulary.refused",
+                default_repair=(
+                    "Fix the vocabulary file or refresh it with "
+                    "`cruxible vocabulary export --force`."
+                ),
+            )
+        raise
+    refused = plan.preflight.verdict == "refused"
     if output_json:
         _emit_json(plan.model_dump(mode="json"))
+        if refused:
+            raise SystemExit(1)
         return
     click.echo(str(plan))
+    if refused:
+        _echo_frontier_repairs(plan.preflight.frontier)
+        raise SystemExit(1)
 
 
 @vocabulary_group.command("apply")
@@ -12531,23 +12774,45 @@ def apply_vocabulary(
 ) -> None:
     """Submit the vocabulary file's changes as one change set; lands when policy allows."""
     _ensure("vocabulary_apply_for")
+    from cruxible_client.errors import CoreError as ClientCoreError
 
     workspace = _vocabulary_workspace("cruxible vocabulary apply")
-    result = _server_call(
-        lambda client, instance_id: vocabulary_apply_for(
-            client,
-            instance_id,
-            workspace=workspace,
-            path=_vocabulary_path(file),
-            rationale=rationale,
-            accept="never" if no_accept else "if_allowed",
-        ),
-        command_name="cruxible vocabulary apply",
-    )
+    try:
+        result = _server_call(
+            lambda client, instance_id: vocabulary_apply_for(
+                client,
+                instance_id,
+                workspace=workspace,
+                path=_vocabulary_path(file),
+                rationale=rationale,
+                accept="never" if no_accept else "if_allowed",
+            ),
+            command_name="cruxible vocabulary apply",
+        )
+    except ClientCoreError as exc:
+        if output_json:
+            _emit_json_refusal_error(
+                exc,
+                default_code="cruxible.vocabulary.refused",
+                default_repair=(
+                    "Fix the vocabulary file, check it with `cruxible vocabulary plan`, "
+                    "then retry `cruxible vocabulary apply`."
+                ),
+            )
+        raise
+    refused = result.status == "refused"
     if output_json:
         _emit_json(result.model_dump(mode="json"))
+        if refused:
+            raise SystemExit(1)
         return
     click.echo(str(result))
+    if refused:
+        _echo_frontier_repairs(
+            result.frontier or result.plan.preflight.frontier,
+            already_shown_next=result.next,
+        )
+        raise SystemExit(1)
 
 
 @playbill_group.group("floor")
