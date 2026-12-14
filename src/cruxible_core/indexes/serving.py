@@ -340,6 +340,52 @@ def load_serving_manifest(publication_directory: Path) -> AnyServingManifest:
     return manifest
 
 
+def is_obsolete_serving_manifest(
+    publication_directory: Path,
+    *,
+    instance_id: str,
+    git_object_format: GitObjectFormat,
+) -> bool:
+    """Return True only for a canonical prior-release serving pointer of this instance.
+
+    A software upgrade across ``PROJECTION_STORAGE_SCHEMA_VERSION`` bumps leaves
+    a canonical ``ServingManifestV2`` whose ``storage_schema_version`` is lower
+    than the current schema. Corrupt, non-canonical, symlinked, foreign-instance,
+    or future-version pointers return False so recovery continues to fail closed.
+    """
+    import json
+
+    path = publication_directory / SERVING_MANIFEST_FILE
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        content = path.read_bytes()
+        raw = json.loads(content)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    if canonical_bytes(raw) + b"\n" != content:
+        return False
+    if raw.get("tag") != "playbill-serving-manifest-v2":
+        return False
+    version = raw.get("storage_schema_version")
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int)
+        or version <= 0
+        or version >= PROJECTION_STORAGE_SCHEMA_VERSION
+    ):
+        return False
+    try:
+        candidate = ServingManifestV2.model_validate(
+            {**raw, "storage_schema_version": PROJECTION_STORAGE_SCHEMA_VERSION}
+        )
+    except Exception:
+        return False
+    return candidate.instance_id == instance_id and candidate.git_object_format == git_object_format
+
+
 def _serving_matches_coordinate(
     manifest: AnyServingManifest,
     expected: AcceptedProjectionCoordinate,
@@ -428,6 +474,7 @@ __all__ = [
     "ServingManifestV2",
     "ServingPointerMoved",
     "bind_current_projection",
+    "is_obsolete_serving_manifest",
     "load_serving_manifest",
     "publish_serving_manifest",
     "remove_exact_projection_build",

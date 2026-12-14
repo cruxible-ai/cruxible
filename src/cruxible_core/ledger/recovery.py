@@ -58,6 +58,7 @@ from cruxible_core.indexes.projection import (
 from cruxible_core.indexes.serving import (
     SERVING_MANIFEST_FILE,
     bind_current_projection,
+    is_obsolete_serving_manifest,
     load_serving_manifest,
     publish_serving_manifest,
     remove_exact_projection_build,
@@ -920,14 +921,20 @@ def _repair_serving(
         try:
             serving = load_serving_manifest(publication_directory)
         except ProjectionIntegrityError:
-            raise
-        # A storage-schema or logical-digest rebuild can publish a different
-        # manifest for the same accepted coordinate, even under the same name.
-        # Only a pointer to exactly this verified manifest is kept; any other
-        # is republished rather than reopening the retired projection.
-        if serving == serving_manifest_for(projection):
-            with bind_current_projection(publication_directory, expected=coordinate):
-                return
+            if not is_obsolete_serving_manifest(
+                publication_directory,
+                instance_id=coordinate.instance_id,
+                git_object_format=coordinate.git_object_format,
+            ):
+                raise
+        else:
+            # A storage-schema or logical-digest rebuild can publish a different
+            # manifest for the same accepted coordinate, even under the same name.
+            # Only a pointer to exactly this verified manifest is kept; any other
+            # is republished rather than reopening the retired projection.
+            if serving == serving_manifest_for(projection):
+                with bind_current_projection(publication_directory, expected=coordinate):
+                    return
     publish_serving_manifest(publication_directory, projection)
     with bind_current_projection(publication_directory, expected=coordinate):
         pass

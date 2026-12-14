@@ -20,9 +20,15 @@ unavailable in the sandbox rather than failing spuriously.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import shutil
+import sqlite3
 import subprocess
 import sys
+import tempfile
+import time
 import tomllib
 from pathlib import Path
 
@@ -241,3 +247,228 @@ def test_installed_wheel_ships_the_uv_provider_installs_need(installed_venv: Pat
         ]
     )
     assert completed.stdout.split() == ["True", "True"]
+
+
+def test_installed_wheel_server_recovers_obsolete_derived_cache(
+    installed_venv: Path, tmp_path: Path
+) -> None:
+    """Installed daemon heals obsolete derived projections/serving.json without manual cleanup."""
+    if sys.platform == "win32":
+        pytest.skip("Unix-socket daemon lifecycle test requires POSIX")
+
+    cruxible = _script_path(installed_venv, "cruxible")
+    python = _venv_bin(installed_venv) / "python"
+    current_schema = int(
+        _run(
+            [
+                str(python),
+                "-c",
+                "from cruxible_core.indexes.projection import PROJECTION_STORAGE_SCHEMA_VERSION; "
+                "print(PROJECTION_STORAGE_SCHEMA_VERSION)",
+            ]
+        ).stdout.strip()
+    )
+    prior_schema = current_schema - 1
+
+    state_root = tmp_path / "state"
+    workspace = tmp_path / "workspace"
+    custody = tmp_path / "custody"
+    xdg_config = tmp_path / "xdg-config"
+    workspace.mkdir()
+    xdg_config.mkdir()
+
+    # Keep the Unix socket path under macOS's 104-byte sun_path limit.
+    sock_dir = Path(tempfile.mkdtemp(prefix="cx-whl-"))
+    sock_path = sock_dir / "d.sock"
+    env = {
+        **os.environ,
+        "CRUXIBLE_STATE_ROOT": str(state_root),
+        "CRUXIBLE_SERVER_SOCKET": str(sock_path),
+        "CRUXIBLE_NO_AUTOSTART": "1",
+        "XDG_CONFIG_HOME": str(xdg_config),
+    }
+
+    def _start_daemon() -> subprocess.Popen[str]:
+        proc = subprocess.Popen(
+            [
+                str(cruxible),
+                "server",
+                "start",
+                "--state-root",
+                str(state_root),
+                "--socket",
+                str(sock_path),
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                out = proc.stdout.read() if proc.stdout else ""
+                raise AssertionError(f"daemon exited early ({proc.returncode}):\n{out}")
+            probe = subprocess.run(
+                [str(cruxible), "--server-socket", str(sock_path), "server", "status", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if probe.returncode == 0:
+                return proc
+            time.sleep(0.15)
+        proc.terminate()
+        out = proc.stdout.read() if proc.stdout else ""
+        raise AssertionError(f"daemon did not become ready within 30s:\n{out}")
+
+    def _stop_daemon(proc: subprocess.Popen[str]) -> None:
+        if proc.poll() is not None:
+            return
+        stop = subprocess.run(
+            [
+                str(cruxible),
+                "--server-socket",
+                str(sock_path),
+                "server",
+                "stop",
+                "--state-root",
+                str(state_root),
+                "--timeout",
+                "30",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        assert stop.returncode == 0, f"server stop failed:\n{stop.stdout}\n{stop.stderr}"
+
+    proc1: subprocess.Popen[str] | None = None
+    proc2: subprocess.Popen[str] | None = None
+    try:
+        proc1 = _start_daemon()
+        init_res = subprocess.run(
+            [
+                str(cruxible),
+                "--server-socket",
+                str(sock_path),
+                "init",
+                "--workspace",
+                str(workspace),
+                "--key-dir",
+                str(custody),
+                "--principal-id",
+                "operator",
+                "--json",
+            ],
+            cwd=workspace,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert init_res.returncode == 0, f"init failed:\n{init_res.stdout}\n{init_res.stderr}"
+        instance_id = json.loads(init_res.stdout)["instance_id"]
+        _stop_daemon(proc1)
+        proc1 = None
+
+        projections = state_root / "instances" / instance_id / "projections"
+        serving_path = projections / "serving.json"
+        serving_raw = json.loads(serving_path.read_bytes())
+        head_manifest_name = serving_raw["projection_manifest_name"]
+        head_digest: str | None = None
+        for manifest_path in sorted(projections.glob("projection-*.json")):
+            raw = json.loads(manifest_path.read_bytes())
+            raw["storage_schema_version"] = prior_schema
+            rendered = (
+                json.dumps(raw, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+                    "utf-8"
+                )
+                + b"\n"
+            )
+            manifest_path.chmod(0o600)
+            manifest_path.write_bytes(rendered)
+            if manifest_path.name == head_manifest_name:
+                head_digest = "sha256:" + hashlib.sha256(rendered).hexdigest()
+        assert head_digest is not None
+
+        db_path = projections / "projection.sqlite3"
+        db_path.chmod(0o600)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(f"PRAGMA user_version = {prior_schema}")
+            conn.execute(
+                "UPDATE mvcc_state SET storage_schema_version = ? WHERE singleton = 1",
+                (prior_schema,),
+            )
+            conn.execute(
+                "UPDATE generations SET storage_schema_version = ?",
+                (prior_schema,),
+            )
+            conn.commit()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            conn.close()
+
+        serving_raw["storage_schema_version"] = prior_schema
+        serving_raw["projection_manifest_digest"] = head_digest
+        serving_path.unlink()
+        serving_path.write_bytes(
+            json.dumps(
+                serving_raw, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+            + b"\n"
+        )
+        serving_path.chmod(0o400)
+
+        # Restart the installed daemon directly over the downgraded derived caches.
+        proc2 = _start_daemon()
+        orient = subprocess.run(
+            [
+                str(cruxible),
+                "--server-socket",
+                str(sock_path),
+                "--instance-id",
+                instance_id,
+                "orient",
+                "--json",
+            ],
+            cwd=workspace,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert orient.returncode == 0, f"orient failed:\n{orient.stdout}\n{orient.stderr}"
+        nxt = subprocess.run(
+            [
+                str(cruxible),
+                "--server-socket",
+                str(sock_path),
+                "--instance-id",
+                instance_id,
+                "next",
+                "--json",
+            ],
+            cwd=workspace,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert nxt.returncode == 0, f"next failed:\n{nxt.stdout}\n{nxt.stderr}"
+        healed_serving = json.loads(serving_path.read_bytes())
+        assert healed_serving["storage_schema_version"] == current_schema
+    finally:
+        if proc2 is not None:
+            _stop_daemon(proc2)
+        if proc1 is not None:
+            _stop_daemon(proc1)
+        shutil.rmtree(sock_dir, ignore_errors=True)
