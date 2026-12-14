@@ -268,7 +268,8 @@ def test_installed_wheel_server_recovers_obsolete_derived_cache(
             ]
         ).stdout.strip()
     )
-    prior_schema = current_schema - 1
+    # Exercise the actual shipped 0.7.3/0.7.4 schema (49) -> current (50) upgrade.
+    prior_schema = 49 if current_schema > 49 else current_schema - 1
 
     state_root = tmp_path / "state"
     workspace = tmp_path / "workspace"
@@ -277,8 +278,9 @@ def test_installed_wheel_server_recovers_obsolete_derived_cache(
     workspace.mkdir()
     xdg_config.mkdir()
 
-    # Keep the Unix socket path under macOS's 104-byte sun_path limit.
-    sock_dir = Path(tempfile.mkdtemp(prefix="cx-whl-"))
+    # Keep the Unix socket path under macOS's 104-byte sun_path limit regardless of TMPDIR.
+    short_root = "/tmp" if Path("/tmp").is_dir() else None
+    sock_dir = Path(tempfile.mkdtemp(prefix="cx-whl-", dir=short_root))
     sock_path = sock_dir / "d.sock"
     env = {
         **os.environ,
@@ -288,72 +290,102 @@ def test_installed_wheel_server_recovers_obsolete_derived_cache(
         "XDG_CONFIG_HOME": str(xdg_config),
     }
 
-    def _start_daemon() -> subprocess.Popen[str]:
-        proc = subprocess.Popen(
-            [
-                str(cruxible),
-                "server",
-                "start",
-                "--state-root",
-                str(state_root),
-                "--socket",
-                str(sock_path),
-            ],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                out = proc.stdout.read() if proc.stdout else ""
-                raise AssertionError(f"daemon exited early ({proc.returncode}):\n{out}")
-            probe = subprocess.run(
-                [str(cruxible), "--server-socket", str(sock_path), "server", "status", "--json"],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if probe.returncode == 0:
-                return proc
-            time.sleep(0.15)
-        proc.terminate()
-        out = proc.stdout.read() if proc.stdout else ""
-        raise AssertionError(f"daemon did not become ready within 30s:\n{out}")
-
-    def _stop_daemon(proc: subprocess.Popen[str]) -> None:
+    def _terminate_and_reap(proc: subprocess.Popen[bytes]) -> None:
         if proc.poll() is not None:
             return
-        stop = subprocess.run(
-            [
-                str(cruxible),
-                "--server-socket",
-                str(sock_path),
-                "server",
-                "stop",
-                "--state-root",
-                str(state_root),
-                "--timeout",
-                "30",
-            ],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        proc.terminate()
         try:
-            proc.wait(timeout=15)
+            proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+
+    def _start_daemon(log_path: Path) -> subprocess.Popen[bytes]:
+        with log_path.open("wb") as log_file:
+            proc = subprocess.Popen(
+                [
+                    str(cruxible),
+                    "server",
+                    "start",
+                    "--state-root",
+                    str(state_root),
+                    "--socket",
+                    str(sock_path),
+                ],
+                env=env,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+            )
+        try:
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    out = log_path.read_text(encoding="utf-8", errors="replace")
+                    raise AssertionError(f"daemon exited early ({proc.returncode}):\n{out}")
+                remaining = max(1.0, deadline - time.monotonic())
+                try:
+                    probe = subprocess.run(
+                        [
+                            str(cruxible),
+                            "--server-socket",
+                            str(sock_path),
+                            "server",
+                            "status",
+                            "--json",
+                        ],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=min(5.0, remaining),
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    probe = None
+                if probe is not None and probe.returncode == 0:
+                    return proc
+                time.sleep(0.15)
+            _terminate_and_reap(proc)
+            out = log_path.read_text(encoding="utf-8", errors="replace")
+            raise AssertionError(f"daemon did not become ready within 30s:\n{out}")
+        except BaseException:
+            _terminate_and_reap(proc)
+            raise
+
+    def _stop_daemon(proc: subprocess.Popen[bytes]) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            stop = subprocess.run(
+                [
+                    str(cruxible),
+                    "--server-socket",
+                    str(sock_path),
+                    "server",
+                    "stop",
+                    "--state-root",
+                    str(state_root),
+                    "--timeout",
+                    "30",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=35,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            _terminate_and_reap(proc)
+            raise AssertionError("server stop timed out") from exc
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            _terminate_and_reap(proc)
         assert stop.returncode == 0, f"server stop failed:\n{stop.stdout}\n{stop.stderr}"
 
-    proc1: subprocess.Popen[str] | None = None
-    proc2: subprocess.Popen[str] | None = None
+    proc1: subprocess.Popen[bytes] | None = None
+    proc2: subprocess.Popen[bytes] | None = None
     try:
-        proc1 = _start_daemon()
+        proc1 = _start_daemon(tmp_path / "daemon-1.log")
         init_res = subprocess.run(
             [
                 str(cruxible),
@@ -372,6 +404,7 @@ def test_installed_wheel_server_recovers_obsolete_derived_cache(
             env=env,
             capture_output=True,
             text=True,
+            timeout=30,
             check=False,
         )
         assert init_res.returncode == 0, f"init failed:\n{init_res.stdout}\n{init_res.stderr}"
@@ -383,6 +416,7 @@ def test_installed_wheel_server_recovers_obsolete_derived_cache(
         serving_path = projections / "serving.json"
         serving_raw = json.loads(serving_path.read_bytes())
         head_manifest_name = serving_raw["projection_manifest_name"]
+        new_head_name: str | None = None
         head_digest: str | None = None
         for manifest_path in sorted(projections.glob("projection-*.json")):
             raw = json.loads(manifest_path.read_bytes())
@@ -393,11 +427,15 @@ def test_installed_wheel_server_recovers_obsolete_derived_cache(
                 )
                 + b"\n"
             )
+            historical_name = f"projection-{hashlib.sha256(rendered).hexdigest()}.json"
             manifest_path.chmod(0o600)
-            manifest_path.write_bytes(rendered)
+            manifest_path.unlink()
+            (projections / historical_name).write_bytes(rendered)
             if manifest_path.name == head_manifest_name:
+                new_head_name = historical_name
                 head_digest = "sha256:" + hashlib.sha256(rendered).hexdigest()
-        assert head_digest is not None
+        assert new_head_name is not None and head_digest is not None
+        assert new_head_name != head_manifest_name
 
         db_path = projections / "projection.sqlite3"
         db_path.chmod(0o600)
@@ -417,7 +455,18 @@ def test_installed_wheel_server_recovers_obsolete_derived_cache(
         finally:
             conn.close()
 
+        stamps_path = projections / "source-authenticated.json"
+        if stamps_path.exists():
+            stamps_path.chmod(0o600)
+        stamps_path.write_bytes(
+            json.dumps([{"storage_schema_version": float(prior_schema), "bad": 1.5}]).encode(
+                "utf-8"
+            )
+            + b"\n"
+        )
+
         serving_raw["storage_schema_version"] = prior_schema
+        serving_raw["projection_manifest_name"] = new_head_name
         serving_raw["projection_manifest_digest"] = head_digest
         serving_path.unlink()
         serving_path.write_bytes(
@@ -429,7 +478,7 @@ def test_installed_wheel_server_recovers_obsolete_derived_cache(
         serving_path.chmod(0o400)
 
         # Restart the installed daemon directly over the downgraded derived caches.
-        proc2 = _start_daemon()
+        proc2 = _start_daemon(tmp_path / "daemon-2.log")
         orient = subprocess.run(
             [
                 str(cruxible),
@@ -444,6 +493,7 @@ def test_installed_wheel_server_recovers_obsolete_derived_cache(
             env=env,
             capture_output=True,
             text=True,
+            timeout=30,
             check=False,
         )
         assert orient.returncode == 0, f"orient failed:\n{orient.stdout}\n{orient.stderr}"
@@ -461,11 +511,13 @@ def test_installed_wheel_server_recovers_obsolete_derived_cache(
             env=env,
             capture_output=True,
             text=True,
+            timeout=30,
             check=False,
         )
         assert nxt.returncode == 0, f"next failed:\n{nxt.stdout}\n{nxt.stderr}"
         healed_serving = json.loads(serving_path.read_bytes())
         assert healed_serving["storage_schema_version"] == current_schema
+        assert healed_serving["projection_manifest_name"] != new_head_name
     finally:
         if proc2 is not None:
             _stop_daemon(proc2)

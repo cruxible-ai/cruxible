@@ -334,8 +334,8 @@ def is_obsolete_serving_manifest(
 
     Accepts a pre-0.7 canonical v1 pointer or a canonical ``ServingManifestV2``
     whose ``storage_schema_version`` is lower than the current schema. Corrupt,
-    non-canonical, symlinked, foreign-instance, or future-version pointers
-    return False so recovery continues to fail closed.
+    non-canonical, symlinked, foreign-instance, defaulted, coerced, or
+    future-version pointers return False so recovery continues to fail closed.
     """
     import json
 
@@ -349,13 +349,16 @@ def is_obsolete_serving_manifest(
         return False
     if not isinstance(raw, dict):
         return False
-    if canonical_bytes(raw) + b"\n" != content:
-        return False
     tag = raw.get("tag")
     if tag == "playbill-serving-manifest-v1":
-        return _is_valid_legacy_v1_serving_payload(
+        if not _is_valid_legacy_v1_serving_payload(
             raw, instance_id=instance_id, git_object_format=git_object_format
-        )
+        ):
+            return False
+        try:
+            return canonical_bytes(raw) + b"\n" == content
+        except Exception:
+            return False
     if tag != "playbill-serving-manifest-v2":
         return False
     version = raw.get("storage_schema_version")
@@ -366,10 +369,20 @@ def is_obsolete_serving_manifest(
         or version >= PROJECTION_STORAGE_SCHEMA_VERSION
     ):
         return False
+    mvcc_gen = raw.get("mvcc_gen")
+    schema_version = raw.get("schema_version")
+    if isinstance(mvcc_gen, bool) or not isinstance(mvcc_gen, int):
+        return False
+    if isinstance(schema_version, bool) or not isinstance(schema_version, int):
+        return False
     try:
         candidate = ServingManifestV2.model_validate(
             {**raw, "storage_schema_version": PROJECTION_STORAGE_SCHEMA_VERSION}
         )
+        dumped = candidate.model_dump(mode="json")
+        dumped["storage_schema_version"] = version
+        if canonical_bytes(dumped) + b"\n" != content:
+            return False
     except Exception:
         return False
     return candidate.instance_id == instance_id and candidate.git_object_format == git_object_format
