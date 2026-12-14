@@ -37,6 +37,13 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel_filename
 
+from cruxible_client.contracts._cas_python_ast import (
+    ALLOWED_CAS_PYTHON_ROOT_MODULES,
+    CAS_PYTHON_MAX_BYTES,
+    CAS_WHEEL_MAX_BYTES,
+    inspect_cas_python_dependencies,
+    wheel_staging_repair_hint,
+)
 from cruxible_client.contracts._provider_shared import (
     CAS_PYTHON_ENVIRONMENT_PIN_KEY,
     PipelineCasBindingMeta,
@@ -116,19 +123,10 @@ if TYPE_CHECKING:
     from cruxible_core.runtime.instance import PlaybillInstance
     from cruxible_core.runtime.provider_runtime import ProviderRuntimeOperator
 
-#: Maximum raw size of one single-file CAS Python reducer (1 MiB).
-CAS_PYTHON_MAX_BYTES = 1 * 1024 * 1024
-#: Maximum raw size of one staged wheel or dependency wheel (64 MiB).
-CAS_WHEEL_MAX_BYTES = 64 * 1024 * 1024
 #: Maximum raw size of one staged lockfile (8 MiB).
 CAS_LOCK_MAX_BYTES = 8 * 1024 * 1024
 #: Environment variable selecting the shared cruxible-provider-runtime interpreter.
 CAS_RUNTIME_PYTHON_ENV = "CRUXIBLE_PROVIDER_RUNTIME_PYTHON"
-#: Allowed top-level runtime imports for the single-file stdlib fast path.
-ALLOWED_CAS_PYTHON_ROOT_MODULES: frozenset[str] = frozenset(sys.stdlib_module_names) | {
-    "__future__",
-    "cruxible_provider_runtime",
-}
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -141,16 +139,6 @@ def _refuse(code: str, message: str, *, target: str, repair: str) -> RequestRefu
         message,
         repair=HandEditRepair(hand_edit=HandEditInstruction(target=target, required_change=repair)),
     )
-
-
-def _is_type_checking_guard(test: ast.expr) -> bool:
-    """True for ``if TYPE_CHECKING:`` or ``if typing.TYPE_CHECKING:`` (or aliased attr)."""
-
-    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
-        return True
-    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
-        return True
-    return False
 
 
 def _is_derive_decorator(dec: ast.expr) -> bool:
@@ -191,46 +179,6 @@ def _contains_direct_yield(func: ast.FunctionDef) -> bool:
         return False
 
     return _walk(func.body)
-
-
-def _collect_disallowed_runtime_imports(
-    tree: ast.Module,
-) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
-    """Return ``(relative_imports, non_stdlib_imports)`` outside ``if TYPE_CHECKING:``."""
-
-    relative: list[tuple[int, str]] = []
-    disallowed: list[tuple[int, str]] = []
-
-    def _visit(node: ast.AST, *, in_type_checking: bool) -> None:
-        if isinstance(node, ast.If):
-            guard = _is_type_checking_guard(node.test)
-            for stmt in node.body:
-                _visit(stmt, in_type_checking=in_type_checking or guard)
-            for stmt in node.orelse:
-                _visit(stmt, in_type_checking=in_type_checking)
-            return
-        if not in_type_checking:
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    root = alias.name.split(".", 1)[0]
-                    if root not in ALLOWED_CAS_PYTHON_ROOT_MODULES:
-                        disallowed.append((node.lineno, alias.name))
-                return
-            if isinstance(node, ast.ImportFrom):
-                if node.level > 0:
-                    mod = ("." * node.level) + (node.module or "")
-                    relative.append((node.lineno, mod))
-                    return
-                if node.module:
-                    root = node.module.split(".", 1)[0]
-                    if root not in ALLOWED_CAS_PYTHON_ROOT_MODULES:
-                        disallowed.append((node.lineno, node.module))
-                return
-        for child in ast.iter_child_nodes(node):
-            _visit(child, in_type_checking=in_type_checking)
-
-    _visit(tree, in_type_checking=False)
-    return relative, disallowed
 
 
 def validate_cas_python_source(
@@ -297,33 +245,42 @@ def validate_cas_python_source(
             repair="Fix the Python syntax error and re-stage the pipeline.",
         ) from exc
 
-    relative_imports, disallowed_imports = _collect_disallowed_runtime_imports(parsed)
-    if relative_imports:
-        rendered = ", ".join(f"{mod!r} (line {line})" for line, mod in relative_imports[:5])
+    dep_check = inspect_cas_python_dependencies(parsed)
+    if dep_check.relative_imports:
+        rendered = ", ".join(
+            f"{issue.symbol!r} (line {issue.lineno})" for issue in dep_check.relative_imports[:5]
+        )
         raise _refuse(
             "cruxible.provider.relative_import_disallowed",
             f"CAS single-file Python source {filename!r} uses relative import(s) {rendered}; "
             "multi-file local helper imports are not permitted on the single-file fast path.",
             target=filename,
-            repair=(
-                "Inline pure-Python helpers into this single file, guard type-only imports under "
-                "'if TYPE_CHECKING:', or package the modules into a '.whl' and pass "
-                "code=Path('...whl')."
-            ),
+            repair=wheel_staging_repair_hint(),
         )
-    if disallowed_imports:
-        rendered = ", ".join(f"{mod!r} (line {line})" for line, mod in disallowed_imports[:5])
+    if dep_check.non_stdlib_imports:
+        rendered = ", ".join(
+            f"{issue.symbol!r} (line {issue.lineno})" for issue in dep_check.non_stdlib_imports[:5]
+        )
         raise _refuse(
             "cruxible.provider.non_stdlib_import",
             f"CAS single-file Python source {filename!r} imports non-stdlib runtime module(s) "
             f"{rendered}; the single-file fast path allows only Python stdlib and "
-            "cruxible_provider_runtime (plus type-only imports inside 'if TYPE_CHECKING:').",
+            "cruxible_provider_runtime (plus type-only imports inside a verified "
+            "'if TYPE_CHECKING:' block).",
             target=filename,
-            repair=(
-                "Remove non-stdlib runtime imports, guard type-only imports under "
-                "'if TYPE_CHECKING:', or package third-party dependencies into a '.whl' and pass "
-                "code=Path('...whl')."
-            ),
+            repair=wheel_staging_repair_hint(),
+        )
+    if dep_check.dynamic_loading:
+        rendered = ", ".join(
+            f"{issue.symbol!r} (line {issue.lineno})" for issue in dep_check.dynamic_loading[:5]
+        )
+        raise _refuse(
+            "cruxible.provider.dynamic_loading_disallowed",
+            f"CAS single-file Python source {filename!r} uses unsupported dynamic loading or "
+            f"runtime code execution ({rendered}); single-file CAS Python requires static "
+            "stdlib imports only.",
+            target=filename,
+            repair=wheel_staging_repair_hint(),
         )
 
     top_funcs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}

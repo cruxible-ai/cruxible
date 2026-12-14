@@ -21,7 +21,6 @@ import hashlib
 import inspect
 import json
 import re
-import sys
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar, Token
@@ -30,6 +29,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from cruxible_client.contracts._cas_python_ast import (
+    ALLOWED_CAS_PYTHON_ROOT_MODULES,
+    CAS_PYTHON_MAX_BYTES,
+    CAS_WHEEL_MAX_BYTES,
+    inspect_cas_python_dependencies,
+    wheel_staging_repair_hint,
+)
 from cruxible_client.contracts._provider_shared import (
     PipelineCasBindingMeta,
     ProviderCasWheelDependencyPin,
@@ -482,13 +488,6 @@ def validate_model_vs_effective_schema_drift(
 
 # -- safe code= inference & client-side stdlib AST gate --------------------------------------
 
-CAS_PYTHON_MAX_BYTES = 1024 * 1024  # 1 MiB
-CAS_WHEEL_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB
-
-ALLOWED_CAS_PYTHON_ROOT_MODULES: frozenset[str] = frozenset(
-    set(sys.stdlib_module_names) | {"__future__", "cruxible_provider_runtime"}
-)
-
 _WHEEL_FILENAME_RE = re.compile(
     r"^(?P<dist>[A-Za-z0-9](?:[A-Za-z0-9._]*[A-Za-z0-9])?)"
     r"-(?P<ver>[A-Za-z0-9_.!+]+)"
@@ -499,33 +498,6 @@ _WHEEL_FILENAME_RE = re.compile(
 
 def sha256_bytes(raw: bytes) -> str:
     return "sha256:" + hashlib.sha256(raw).hexdigest()
-
-
-def _is_type_checking_guard(test: ast.expr) -> bool:
-    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
-        return True
-    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
-        return True
-    return False
-
-
-def _iter_runtime_import_nodes(tree: ast.Module) -> list[ast.Import | ast.ImportFrom]:
-    found: list[ast.Import | ast.ImportFrom] = []
-
-    def _visit(node: ast.AST) -> None:
-        if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
-            for stmt in node.orelse:
-                _visit(stmt)
-            return
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            found.append(node)
-            return
-        for child in ast.iter_child_nodes(node):
-            _visit(child)
-
-    for stmt in tree.body:
-        _visit(stmt)
-    return found
 
 
 def _contains_direct_yield(fn: ast.FunctionDef) -> bool:
@@ -584,27 +556,31 @@ def validate_client_cas_python_source(
     except SyntaxError as exc:
         raise PipelineError(f"{filename!r}: Python syntax error: {exc}.") from exc
 
-    disallowed: list[str] = []
-    for node in _iter_runtime_import_nodes(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                root = alias.name.partition(".")[0]
-                if root not in ALLOWED_CAS_PYTHON_ROOT_MODULES:
-                    disallowed.append(alias.name)
-        else:
-            if node.level and node.level > 0:
-                disallowed.append("." * node.level + (node.module or ""))
-                continue
-            root = (node.module or "").partition(".")[0]
-            if root not in ALLOWED_CAS_PYTHON_ROOT_MODULES:
-                disallowed.append(node.module or root)
-    if disallowed:
-        listed = ", ".join(sorted(set(disallowed)))
+    dep_check = inspect_cas_python_dependencies(tree)
+    if dep_check.relative_imports:
+        listed = ", ".join(
+            f"{issue.symbol!r} (line {issue.lineno})" for issue in dep_check.relative_imports[:5]
+        )
+        raise PipelineError(
+            f"{filename!r}: relative import(s) disallowed on single-file CAS Python ({listed}). "
+            f"{wheel_staging_repair_hint()}"
+        )
+    if dep_check.non_stdlib_imports:
+        listed = ", ".join(
+            f"{issue.symbol!r} (line {issue.lineno})" for issue in dep_check.non_stdlib_imports[:5]
+        )
         raise PipelineError(
             f"{filename!r}: single-file CAS Python staging allows only Python stdlib and "
             f"cruxible_provider_runtime at runtime (disallowed runtime import(s): {listed}). "
-            "Move type-only imports under `if TYPE_CHECKING:`, inline single-file stdlib helpers, "
-            "or package dependencies into a wheel and pass code=Path('...whl')."
+            f"{wheel_staging_repair_hint()}"
+        )
+    if dep_check.dynamic_loading:
+        listed = ", ".join(
+            f"{issue.symbol!r} (line {issue.lineno})" for issue in dep_check.dynamic_loading[:5]
+        )
+        raise PipelineError(
+            f"{filename!r}: unsupported dynamic loading or runtime code execution ({listed}) "
+            f"in single-file CAS Python. {wheel_staging_repair_hint()}"
         )
 
     top_sync: dict[str, ast.FunctionDef] = {}

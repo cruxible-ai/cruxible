@@ -378,3 +378,358 @@ def test_cas_python_zero_pre_approval_execution_and_shared_runtime_invocation(
         bodies.read(clean_digest, access=BodyAccessContext(principal_id="test", can_read_body=True))
         == clean_source
     )
+
+
+def test_v8_build_key_distinguishes_bindings_and_wheel_deps_while_preserving_v1_v7(
+    tmp_path: Path,
+) -> None:
+    """Finding #5: v8 build keys cover Python binding metadata & wheel dep selections."""
+
+    from cruxible_client.contracts._provider_shared import (
+        ProviderCasWheelDependencyPin,
+        ProviderCasWheelPin,
+        ProviderLocalDistributionPin,
+        ProviderLocalEnvBackendPin,
+        ProviderRuntimeArtifactPayload,
+        provider_build_key,
+        provider_build_key_of,
+        provider_manifest_digest,
+    )
+    from cruxible_client.contracts.providers import evaluate_provider_law
+    from cruxible_core.providers.cas_code import build_cas_python_provider
+
+    cas_dir = tmp_path / "cas"
+    cas_dir.mkdir()
+    bodies = ContentAddressedBodyStore(cas_dir)
+    shared_src = (
+        b"def fn_a(rows):\n"
+        b"    return [{'id': r['id'], 'label': 'A'} for r in rows]\n\n"
+        b"def fn_b(rows):\n"
+        b"    return [{'id': r['id'], 'label': 'B'} for r in rows]\n"
+    )
+    shared_digest = _sha256(shared_src)
+    bodies.store(shared_src)
+
+    row_contract = Contract(
+        name="demo.row",
+        version=1,
+        fields={
+            "id": ContractField(type=StringType()),
+            "label": ContractField(type=StringType()),
+        },
+    )
+    row_digest = contract_digest(row_contract).tagged
+    cap_contract = lower_capture_contract_input(
+        CaptureContractInputRecord(
+            name="demo.reduced",
+            shape="procedure_output",
+            grade="derived",
+            decoding=CaptureDecoding.model_validate(
+                {
+                    "format": "json",
+                    "limits": {"decoded_bytes": 1048576, "depth": 16, "records": 1000},
+                }
+            ),
+            layout=CaptureLayout(
+                records={
+                    "rows": LayoutRecordSet(
+                        at="rows",
+                        row=ContractRef(
+                            name="demo.row",
+                            version=1,
+                            digest=row_digest,
+                        ),
+                        fields={
+                            "id": ExtractField(at="id", type="string"),
+                            "label": ExtractField(at="label", type="string"),
+                        },
+                    )
+                }
+            ),
+        ),
+        named=True,
+    )
+    in_contract = Contract(
+        name="demo.in",
+        version=1,
+        fields={
+            "rows": ContractField(
+                type=ListType(
+                    item=RecordType(
+                        contract=ContractRef(name="demo.row", version=1, digest=row_digest)
+                    ),
+                    max_items=50,
+                )
+            ),
+        },
+    )
+    out_contract = Contract(
+        name="demo.out",
+        version=1,
+        fields={"reduced": ContractField(type=CaptureType(capture_kind="demo.reduced"))},
+    )
+    tree: dict[str, bytes] = {
+        contract_path("demo.row", 1): render_contract(row_contract),
+        contract_path("demo.in", 1): render_contract(in_contract),
+        contract_path("demo.out", 1): render_contract(out_contract),
+        capture_contract_path("demo.reduced"): render_capture_contract(cap_contract),
+    }
+
+    binding_a = PipelineCasBindingMeta(
+        function_name="fn_a",
+        operation_name="reduce",
+        serves=("demo.cap",),
+        input_contract="demo.in@1",
+        output_contract="demo.out@1",
+        out_capture_field="reduced",
+        record_sets=("rows",),
+    )
+    binding_b = binding_a.model_copy(update={"function_name": "fn_b"})
+
+    prov_a = build_cas_python_provider(
+        ProviderCodeAuthoringPayload(
+            provider_name="demo.shared",
+            artifact_kind="cas_python",
+            source_digest=shared_digest,
+            filename="shared.py",
+            pipeline_binding=binding_a,
+        ),
+        bodies=bodies,
+        tree=tree,
+    )
+    prov_b = build_cas_python_provider(
+        ProviderCodeAuthoringPayload(
+            provider_name="demo.shared",
+            artifact_kind="cas_python",
+            source_digest=shared_digest,
+            filename="shared.py",
+            pipeline_binding=binding_b,
+        ),
+        bodies=bodies,
+        tree=tree,
+    )
+    # Distinct functions in the SAME file MUST get distinct build keys and coexist cleanly.
+    assert prov_a.source_digest == prov_b.source_digest == shared_digest
+    assert prov_a.build_key != prov_b.build_key
+    assert prov_a.identity != prov_b.identity
+    law_a = evaluate_provider_law(
+        prov_a, path=provider_path(prov_a.identity.name), predecessor=None
+    )
+    law_b = evaluate_provider_law(
+        prov_b,
+        path=provider_path(prov_b.identity.name),
+        predecessor=None,
+        sibling_control_domains=frozenset({prov_a.control_domain}),
+    )
+    assert law_a.verdict == "accepted"
+    assert law_b.verdict == "accepted"
+
+    # Distinct wheel dependency selections / extras / offline flags MUST get distinct build keys.
+    manifest = prov_a.runtime_artifact.manifest.model_copy(update={"provider_id": "demo.wheel"})
+    m_digest = provider_manifest_digest(manifest)
+    wheel_sha = _sha256(b"wheel-bytes")
+    dep1 = ProviderCasWheelDependencyPin(
+        name="dep-a",
+        version="1.0.0",
+        filename="dep_a-1.0.0-py3-none-any.whl",
+        sha256=_sha256(b"dep1"),
+    )
+    dep2 = ProviderCasWheelDependencyPin(
+        name="dep-b",
+        version="2.0.0",
+        filename="dep_b-2.0.0-py3-none-any.whl",
+        sha256=_sha256(b"dep2"),
+    )
+    rt_wheel_a = ProviderRuntimeArtifactPayload(
+        provider_id="demo.wheel",
+        manifest=manifest,
+        manifest_digest=m_digest,
+        distribution=ProviderCasWheelPin(
+            name="demo-wheel",
+            version="0.1.0",
+            filename="demo_wheel-0.1.0-py3-none-any.whl",
+            sha256=wheel_sha,
+            dependency_wheels=(dep1,),
+            extras=("fast",),
+            offline=True,
+        ),
+    )
+    rt_wheel_b = rt_wheel_a.model_copy(
+        update={
+            "distribution": rt_wheel_a.distribution.model_copy(
+                update={"dependency_wheels": (dep1, dep2)}
+            )
+        }
+    )
+    rt_wheel_c = rt_wheel_a.model_copy(
+        update={
+            "distribution": rt_wheel_a.distribution.model_copy(update={"extras": ("fast", "gpu")})
+        }
+    )
+    rt_wheel_d = rt_wheel_a.model_copy(
+        update={"distribution": rt_wheel_a.distribution.model_copy(update={"offline": False})}
+    )
+    keys = {
+        provider_build_key(rt_wheel_a).value,
+        provider_build_key(rt_wheel_b).value,
+        provider_build_key(rt_wheel_c).value,
+        provider_build_key(rt_wheel_d).value,
+    }
+    assert len(keys) == 4
+
+    # Historical pre-v8 build keys stay byte-for-byte identical to frozen v1 formula.
+    lock_sha = _sha256(b"lock-bytes")
+    mat_sha = _sha256(b"mat-bytes")
+    legacy_manifest = prov_a.runtime_artifact.manifest.model_copy(
+        update={"provider_id": "demo.legacy"}
+    )
+    legacy_rt = ProviderRuntimeArtifactPayload(
+        provider_id="demo.legacy",
+        manifest=legacy_manifest,
+        manifest_digest=provider_manifest_digest(legacy_manifest),
+        distribution=ProviderLocalDistributionPin(
+            name="demo-legacy",
+            version="1.2.3",
+            filename="demo_legacy-1.2.3-py3-none-any.whl",
+            sha256=wheel_sha,
+        ),
+        local_env=ProviderLocalEnvBackendPin(
+            lock_sha256=lock_sha,
+            materialization_digests={"linux-cp312": mat_sha},
+        ),
+    )
+    expected_v1 = provider_build_key_of(
+        provider_id="demo.legacy",
+        distribution_name="demo-legacy",
+        distribution_version="1.2.3",
+        distribution_sha256=wheel_sha,
+        lock_sha256=lock_sha,
+        image_digest=None,
+    )
+    assert provider_build_key(legacy_rt) == expected_v1
+
+
+def test_shared_ast_validator_resolves_type_checking_and_refuses_dynamic_loading() -> None:
+    """Finding #7: client and daemon share TYPE_CHECKING & dynamic-loading AST rules."""
+
+    from cruxible_client.authoring.pipeline import PipelineError
+    from cruxible_client.authoring.pipeline_staging import validate_client_cas_python_source
+
+    # Verified TYPE_CHECKING aliases (typing & typing_extensions) pass on BOTH client & daemon.
+    allowed_sources = [
+        (
+            b"from typing import TYPE_CHECKING as TC\n"
+            b"if TC:\n"
+            b"    import generated_types\n"
+            b"def reduce_rows(rows):\n"
+            b"    return rows\n"
+        ),
+        (
+            b"import typing as t\n"
+            b"if t.TYPE_CHECKING:\n"
+            b"    from local_pkg import RowType\n"
+            b"def reduce_rows(rows):\n"
+            b"    return rows\n"
+        ),
+        (
+            b"from typing_extensions import TYPE_CHECKING\n"
+            b"if TYPE_CHECKING:\n"
+            b"    import third_party_stub\n"
+            b"def reduce_rows(rows):\n"
+            b"    return rows\n"
+        ),
+    ]
+    for src in allowed_sources:
+        validate_cas_python_source(
+            src,
+            expected_digest=_sha256(src),
+            filename="ok.py",
+            function_name="reduce_rows",
+        )
+        assert (
+            validate_client_cas_python_source(src, filename="ok.py", function_name="reduce_rows")
+            == "reduce_rows"
+        )
+
+    # Spoofed/rebound TYPE_CHECKING and else-branch non-stdlib imports refuse on BOTH sides.
+    spoofed_sources = [
+        (
+            b"TYPE_CHECKING = True\n"
+            b"if TYPE_CHECKING:\n"
+            b"    import requests\n"
+            b"def reduce_rows(rows):\n"
+            b"    return rows\n"
+        ),
+        (
+            b"from typing import TYPE_CHECKING\n"
+            b"TYPE_CHECKING = True\n"
+            b"if TYPE_CHECKING:\n"
+            b"    import requests\n"
+            b"def reduce_rows(rows):\n"
+            b"    return rows\n"
+        ),
+        (
+            b"from typing import TYPE_CHECKING\n"
+            b"for _ in range(2):\n"
+            b"    if TYPE_CHECKING:\n"
+            b"        import requests\n"
+            b"    TYPE_CHECKING = True\n"
+            b"def reduce_rows(rows):\n"
+            b"    return rows\n"
+        ),
+        (
+            b"from typing import TYPE_CHECKING\n"
+            b"if TYPE_CHECKING:\n"
+            b"    pass\n"
+            b"else:\n"
+            b"    import requests\n"
+            b"def reduce_rows(rows):\n"
+            b"    return rows\n"
+        ),
+    ]
+    for src in spoofed_sources:
+        with pytest.raises(RequestRefusedError) as daemon_exc:
+            validate_cas_python_source(
+                src,
+                expected_digest=_sha256(src),
+                filename="spoof.py",
+                function_name="reduce_rows",
+            )
+        assert daemon_exc.value.error_code == "cruxible.provider.non_stdlib_import"
+        assert ".whl" in str(daemon_exc.value.repair)
+        with pytest.raises(PipelineError, match=r"\.whl"):
+            validate_client_cas_python_source(src, filename="spoof.py", function_name="reduce_rows")
+
+    # Dynamic loading / code execution refuses identically on BOTH client & daemon with .whl repair.
+    dynamic_sources = [
+        b"def reduce_rows(rows):\n    __import__('requests')\n    return rows\n",
+        (
+            b"import importlib\n"
+            b"def reduce_rows(rows):\n"
+            b"    importlib.import_module('requests')\n"
+            b"    return rows\n"
+        ),
+        (
+            b"from importlib.util import spec_from_file_location\n"
+            b"def reduce_rows(rows):\n"
+            b"    return rows\n"
+        ),
+        b"def reduce_rows(rows):\n    exec('import requests')\n    return rows\n",
+        b"def reduce_rows(rows):\n    eval('1 + 1')\n    return rows\n",
+        b"def reduce_rows(rows):\n    compile('1 + 1', '<x>', 'eval')\n    return rows\n",
+        b"import builtins\ndef reduce_rows(rows):\n    return rows\n",
+        b"import runpy\ndef reduce_rows(rows):\n    return rows\n",
+        b"def reduce_rows(rows):\n    fn = getattr(rows, '__import__', None)\n    return rows\n",
+    ]
+    for src in dynamic_sources:
+        with pytest.raises(RequestRefusedError) as daemon_exc:
+            validate_cas_python_source(
+                src,
+                expected_digest=_sha256(src),
+                filename="dyn.py",
+                function_name="reduce_rows",
+            )
+        assert daemon_exc.value.error_code == "cruxible.provider.dynamic_loading_disallowed"
+        assert ".whl" in str(daemon_exc.value.repair)
+        with pytest.raises(PipelineError, match=r"\.whl"):
+            validate_client_cas_python_source(src, filename="dyn.py", function_name="reduce_rows")

@@ -797,24 +797,98 @@ def provider_build_key_of(
     )
 
 
-def provider_build_key(runtime: _ProviderRuntimeArtifactBase) -> ArtifactDigest:
-    """The build key of one runtime artifact (``provider_build_key_of``)."""
+def provider_cas_build_key(runtime: _ProviderRuntimeArtifactBase) -> ArtifactDigest:
+    """v8-specific build key for CAS-staged Python or wheel runtime artifacts.
 
-    lock_sha256 = (
-        runtime.local_env.lock_sha256
-        if runtime.local_env is not None
-        else (
-            runtime.distribution.lock_sha256
-            if isinstance(runtime.distribution, ProviderCasWheelPin)
-            else None
+    Unlike historical v1-v7 builds (whose key covers only distribution + lock/image
+    under ``cruxible-provider-build-key-v1``), v8 CAS builds cover runtime-defining
+    Python binding metadata (so distinct functions or bindings in the same source
+    file never collide under ``cruxible.provider.build_immutable``) and wheel
+    dependency/extras/offline selections.
+    """
+
+    dist = runtime.distribution
+    image_digest = None if runtime.container is None else runtime.container.image_digest
+    if isinstance(dist, ProviderCasSourcePin):
+        return typed_digest(
+            ArtifactDigest,
+            "cruxible-provider-v8-build-key-v1",
+            {
+                "provider_id": runtime.provider_id,
+                "materialization_source": "cas_python",
+                "distribution": {
+                    "name": normalized_distribution_name(dist.name),
+                    "version": dist.version,
+                    "filename": dist.filename,
+                    "sha256": dist.sha256,
+                },
+                "binding": dist.binding.model_dump(mode="json"),
+                "manifest_digest": runtime.manifest_digest,
+                "image_digest": image_digest,
+            },
         )
-    )
+    if isinstance(dist, ProviderCasWheelPin):
+        effective_lock = (
+            runtime.local_env.lock_sha256 if runtime.local_env is not None else dist.lock_sha256
+        )
+        dep_wheels = sorted(
+            (
+                {
+                    "name": normalized_distribution_name(dep.name),
+                    "version": dep.version,
+                    "filename": dep.filename,
+                    "sha256": dep.sha256,
+                }
+                for dep in dist.dependency_wheels
+            ),
+            key=lambda item: (
+                item["name"],
+                item["version"],
+                item["filename"],
+                item["sha256"],
+            ),
+        )
+        extras = sorted(set(dist.extras), key=lambda item: item.encode("utf-8"))
+        return typed_digest(
+            ArtifactDigest,
+            "cruxible-provider-v8-build-key-v1",
+            {
+                "provider_id": runtime.provider_id,
+                "materialization_source": "cas_wheel",
+                "distribution": {
+                    "name": normalized_distribution_name(dist.name),
+                    "version": dist.version,
+                    "filename": dist.filename,
+                    "sha256": dist.sha256,
+                },
+                "lock_sha256": effective_lock,
+                "dependency_wheels": dep_wheels,
+                "offline": dist.offline,
+                "extras": extras,
+                "source_sha256": dist.source_sha256,
+                "manifest_digest": runtime.manifest_digest,
+                "image_digest": image_digest,
+            },
+        )
+    raise TypeError(f"provider_cas_build_key requires a CAS distribution pin, got {type(dist)!r}")
+
+
+def provider_build_key(runtime: _ProviderRuntimeArtifactBase) -> ArtifactDigest:
+    """The build key of one runtime artifact.
+
+    Preserves the frozen ``cruxible-provider-build-key-v1`` identity for all
+    historical v1-v7 distributions and uses the v8-specific CAS build key for
+    ``ProviderCasSourcePin`` and ``ProviderCasWheelPin``.
+    """
+
+    if isinstance(runtime.distribution, ProviderCasSourcePin | ProviderCasWheelPin):
+        return provider_cas_build_key(runtime)
     return provider_build_key_of(
         provider_id=runtime.provider_id,
         distribution_name=runtime.distribution.name,
         distribution_version=runtime.distribution.version,
         distribution_sha256=runtime.distribution.sha256,
-        lock_sha256=lock_sha256,
+        lock_sha256=None if runtime.local_env is None else runtime.local_env.lock_sha256,
         image_digest=None if runtime.container is None else runtime.container.image_digest,
     )
 
@@ -990,6 +1064,7 @@ __all__ = [
     "normalized_distribution_name",
     "provider_build_key",
     "provider_build_key_of",
+    "provider_cas_build_key",
     "provider_expected_implementation_records",
     "provider_implementation_digest",
     "provider_manifest_digest",
