@@ -520,3 +520,87 @@ def test_next_unavailable_delta_fallback_preserves_metadata_across_continuation_
         assert collected_cursor_only == collected_repeat
     finally:
         _close_world(gen)
+
+
+def test_next_fallback_cursors_isolate_concurrent_streams_ordinary_pages_and_fresh_clients(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P2 #3: opaque fallback cursors prevent collisions, leakage, and client-restart loss."""
+    gen, cx, http_client, instance_id, workspace = _make_world(tmp_path, monkeypatch)
+    try:
+        _seed_items(cx, "iso-1", "iso-2", "iso-3")
+        _add_conflict(cx, "iso-1")
+        _add_conflict(cx, "iso-2")
+        _await_consumers(cx)
+        coord_a = cx.coordinate
+
+        _add_conflict(cx, "iso-3")
+        _await_consumers(cx)
+        coord_b = cx.coordinate
+        assert coord_b != coord_a
+
+        missing_a = "sha256:" + "a" * 64
+        missing_b = "sha256:" + "b" * 64
+
+        # 1. Two concurrent unavailable-digest streams produce distinct opaque fallback cursors.
+        pa1 = cx.next(since_result_digest=missing_a, limit=1)
+        pb1 = cx.next(since_result_digest=missing_b, limit=1)
+        assert pa1.delta_unavailable is True and pb1.delta_unavailable is True
+        assert pa1.next_cursor is not None and pb1.next_cursor is not None
+        assert pa1.next_cursor != pb1.next_cursor
+        assert pa1.next_cursor.startswith("cxnfb1.")
+        assert pb1.next_cursor.startswith("cxnfb1.")
+
+        # 2. Ordinary full-queue pagination is NEVER contaminated by fallback streams.
+        ord1 = cx.next(limit=1)
+        assert ord1.delta_unavailable is False
+        assert ord1.next_cursor is not None
+        assert not ord1.next_cursor.startswith("cxnfb1.")
+        ord2 = cx.next(cursor=ord1.next_cursor, limit=1)
+        assert ord2.delta_unavailable is False
+        assert ord2.requested_since_result_digest is None
+        assert ord2.delta_unavailable_reason is None
+
+        # 3. Interleaved continuation keeps exact requested digest for each stream.
+        pb2 = cx.next(cursor=pb1.next_cursor, limit=1)
+        pa2 = cx.next(cursor=pa1.next_cursor, limit=1)
+        assert pb2.delta_unavailable is True
+        assert pb2.requested_since_result_digest == missing_b
+        assert pb2.delta_unavailable_reason is not None
+        assert missing_b in pb2.delta_unavailable_reason
+        assert pa2.delta_unavailable is True
+        assert pa2.requested_since_result_digest == missing_a
+        assert pa2.delta_unavailable_reason is not None
+        assert missing_a in pa2.delta_unavailable_reason
+
+        # 4. A brand-new client instance preserves fallback identity across continuation pages.
+        fresh_cx = Cruxible._from_client(  # noqa: SLF001
+            http_client,
+            instance_id=instance_id,
+            workspace=workspace,
+        )
+        fresh_p2 = fresh_cx.next(cursor=pa1.next_cursor, limit=1)
+        assert fresh_p2.delta_unavailable is True
+        assert fresh_p2.requested_since_result_digest == missing_a
+        assert fresh_p2.delta_unavailable_reason is not None
+        assert fresh_p2.next_cursor is not None
+        fresh_p3 = fresh_cx.next(
+            since_result_digest=missing_a,
+            cursor=fresh_p2.next_cursor,
+            limit=1,
+        )
+        assert fresh_p3.delta_unavailable is True
+        assert fresh_p3.requested_since_result_digest == missing_a
+
+        # 5. Malformed prefixed fallback cursor refuses loudly.
+        with pytest.raises(ValueError, match="invalid next fallback continuation cursor"):
+            fresh_cx.next(cursor="cxnfb1.not-valid-base64!!!", limit=1)
+
+        # 6. Pinned session still enforces coordinate binding on unwrapped fallback cursors!
+        snap_a = cx.at(coord_a)
+        with pytest.raises(ValueError) as pin_conflict:
+            snap_a.next(cursor=pa1.next_cursor, limit=1)
+        assert coord_a.git_oid in str(pin_conflict.value)
+    finally:
+        _close_world(gen)

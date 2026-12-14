@@ -643,6 +643,69 @@ class NextDeltaUnavailableError(SdkError):
         )
 
 
+_NEXT_FALLBACK_CURSOR_PREFIX = "cxnfb1."
+
+
+def _encode_next_fallback_cursor(
+    *,
+    raw_cursor: str,
+    requested_since_result_digest: str,
+    reason: str,
+) -> str:
+    """Wrap a daemon continuation cursor with stateless unavailable-delta fallback identity."""
+    import base64
+
+    payload = json.dumps(
+        {
+            "v": 1,
+            "c": raw_cursor,
+            "s": requested_since_result_digest,
+            "r": reason,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    token = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    return f"{_NEXT_FALLBACK_CURSOR_PREFIX}{token}"
+
+
+def _decode_next_fallback_cursor(cursor: str) -> tuple[str, str, str] | None:
+    """Decode an SDK fallback continuation cursor into ``(raw_cursor, requested_since, reason)``.
+
+    Ordinary daemon cursors (without the SDK prefix) return ``None`` untouched.
+    Malformed prefixed cursors raise ``ValueError``.
+    """
+    if not cursor.startswith(_NEXT_FALLBACK_CURSOR_PREFIX):
+        return None
+    import base64
+    import binascii
+
+    encoded = cursor[len(_NEXT_FALLBACK_CURSOR_PREFIX) :]
+    try:
+        padded = encoded + "=" * (-len(encoded) % 4)
+        decoded = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    except (UnicodeError, ValueError, binascii.Error) as exc:
+        raise ValueError("invalid next fallback continuation cursor") from exc
+    if not isinstance(decoded, dict) or decoded.get("v") != 1:
+        raise ValueError("invalid next fallback continuation cursor")
+    raw_cursor = decoded.get("c")
+    requested_since = decoded.get("s")
+    reason = decoded.get("r")
+    if (
+        not isinstance(raw_cursor, str)
+        or not raw_cursor
+        or not isinstance(requested_since, str)
+        or not isinstance(reason, str)
+        or not reason
+    ):
+        raise ValueError("invalid next fallback continuation cursor")
+    try:
+        Sha256Value.from_tagged(requested_since)
+    except ValueError as exc:
+        raise ValueError("invalid next fallback continuation cursor") from exc
+    return raw_cursor, requested_since, reason
+
+
 @dataclass(frozen=True)
 class NextPage:
     """One page (or the whole queue) from ``cx.next(...)``: iterate it for the items.
@@ -4770,32 +4833,35 @@ class Cruxible:
                     "(for history since a generation or git OID, use cx.since(...))."
                 ) from exc
 
-        self._assert_pinned_cursor(cursor, kind="next")
-        fallback_registry: dict[str, str] | None = getattr(self, "_next_unavailable_cursors", None)
-        if fallback_registry is None:
-            fallback_registry = {}
-            self._next_unavailable_cursors = fallback_registry
-        fallback_since = fallback_registry.get(cursor) if cursor is not None else None
-        if cursor is not None and cleaned_since is not None:
+        wire_cursor: str | None = cursor
+        fallback_since: str | None = None
+        fallback_reason: str | None = None
+        if cursor is not None:
+            unwrapped = _decode_next_fallback_cursor(cursor)
+            if unwrapped is not None:
+                wire_cursor, fallback_since, fallback_reason = unwrapped
+
+        self._assert_pinned_cursor(wire_cursor, kind="next")
+        if fallback_since is not None:
+            if cleaned_since is not None and cleaned_since != fallback_since:
+                raise ValueError(
+                    f"next fallback cursor requested since_result_digest "
+                    f"({fallback_since!r}), which disagrees with since_result_digest "
+                    f"({cleaned_since!r}); continue with the same digest or omit "
+                    "since_result_digest."
+                )
+        elif wire_cursor is not None and cleaned_since is not None:
             import base64
             import binascii
 
             try:
-                padded = cursor + "=" * (-len(cursor) % 4)
+                padded = wire_cursor + "=" * (-len(wire_cursor) % 4)
                 decoded = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
             except (UnicodeError, ValueError, binascii.Error):
                 decoded = None
             if isinstance(decoded, dict) and "delta_since" in decoded:
                 cursor_since = decoded.get("delta_since")
-                if cursor_since is None and fallback_since is not None:
-                    if fallback_since != cleaned_since:
-                        raise ValueError(
-                            f"next fallback cursor requested since_result_digest "
-                            f"({fallback_since!r}), which disagrees with since_result_digest "
-                            f"({cleaned_since!r}); continue with the same digest or omit "
-                            "since_result_digest."
-                        )
-                elif cursor_since != cleaned_since:
+                if cursor_since != cleaned_since:
                     raise ValueError(
                         f"next cursor delta_since ({cursor_since!r}) disagrees with "
                         f"since_result_digest ({cleaned_since!r}); continue with the cursor's "
@@ -4851,7 +4917,7 @@ class Cruxible:
                 kwargs["since_result_digest"] = wire_since
             return self._client.next(self._instance_id, **kwargs)
 
-        first_result = fetch_page(cursor)
+        first_result = fetch_page(wire_cursor)
         delta_since = first_result.delta_since
         removed_ids = tuple(first_result.removed_item_ids)
         if wire_since is not None and delta_since is not None and delta_since != wire_since:
@@ -4880,19 +4946,21 @@ class Cruxible:
         )
         unavailable_reason: str | None = None
         if delta_since is None and (
-            (cleaned_since is not None and cursor is None) or fallback_since is not None
+            (cleaned_since is not None and wire_cursor is None) or fallback_since is not None
         ):
             assert effective_requested_since is not None
-            unavailable_reason = (
+            unavailable_reason = fallback_reason or (
                 f"Prior next result_digest {effective_requested_since!r} is no longer available "
                 "on the daemon (expired, evicted, unknown, daemon restarted, or different caller "
                 "scope); returning the full queue in items. Pass this page's result_digest "
                 "as since_result_digest on subsequent calls."
             )
             if next_cursor is not None:
-                if len(fallback_registry) >= 256:
-                    fallback_registry.pop(next(iter(fallback_registry)))
-                fallback_registry[next_cursor] = effective_requested_since
+                next_cursor = _encode_next_fallback_cursor(
+                    raw_cursor=next_cursor,
+                    requested_since_result_digest=effective_requested_since,
+                    reason=unavailable_reason,
+                )
         next_page = NextPage(
             coordinate=_coordinate(result.coordinate),
             evaluation_time=result.evaluation_time,

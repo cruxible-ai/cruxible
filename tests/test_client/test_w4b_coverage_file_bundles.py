@@ -887,3 +887,83 @@ def test_file_bundles_unify_workspace_relative_paths_and_enforce_pinned_sessions
         assert live_pin.files.check().by_name["guide"].state == "aligned"
     finally:
         _close_world(gen)
+
+
+def test_pinned_file_bundle_compile_and_check_refuse_head_advance_race(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P2 #4: pinned compile() and check() refuse if head advances A -> B after preflight."""
+    from cruxible_client.authoring import coverage_sdk as _coverage_sdk
+
+    gen, _tc, cx, http_client, _iid, workspace, _key = _make_world(
+        tmp_path, monkeypatch, require_independent_approval=False
+    )
+    try:
+        with cx.tx(because="Define Control schema for advancing head") as tx:
+            tx.schema(Control)
+
+        (workspace / "docs").mkdir(parents=True, exist_ok=True)
+        (workspace / "docs" / "guide.md").write_text(
+            "# Guide\n\nRace test document.\n", encoding="utf-8"
+        )
+        cx.files.add(
+            "guide",
+            "docs/guide.md",
+            document_id="race-guide",
+            document_kind="policy",
+            title="Race Guide",
+            media_type="text/markdown",
+            governance_scope=("security",),
+        )
+
+        # Case 1: head advances A -> B after compile() preflight, before daemon returns bundle.
+        coord_a = cx.coordinate
+        pinned_a = cx.at(coord_a)
+        real_compile = _coverage_sdk.compile_client_file_context
+        raced_compile = False
+
+        def _raced_compile(*args: Any, **kwargs: Any) -> Any:
+            nonlocal raced_compile
+            if not raced_compile:
+                raced_compile = True
+                with cx.tx(because="Advance head A -> B during compile") as tx_adv:
+                    tx_adv.put(Control(id="race-compile-1", status="active"))
+            return real_compile(*args, **kwargs)
+
+        monkeypatch.setattr(_coverage_sdk, "compile_client_file_context", _raced_compile)
+        raced_out = workspace / "bundles" / "must-not-exist.json"
+        with pytest.raises(ValueError, match="only reads the live head") as compile_exc:
+            pinned_a.files.compile(output="bundles/must-not-exist.json")
+        assert raced_compile is True
+        assert coord_a.git_oid in str(compile_exc.value)
+        assert cx.coordinate.git_oid in str(compile_exc.value)
+        assert not raced_out.exists()
+
+        # Restore real compile helper for Case 2.
+        monkeypatch.setattr(_coverage_sdk, "compile_client_file_context", real_compile)
+
+        # Case 2: head advances B -> C after check() preflight, before daemon returns check result.
+        coord_b = cx.coordinate
+        assert coord_b != coord_a
+        pinned_b = cx.at(coord_b)
+        frozen_b = pinned_b.files.compile()
+        real_check = http_client.check_file_bundle
+        raced_check = False
+
+        def _raced_check(*args: Any, **kwargs: Any) -> Any:
+            nonlocal raced_check
+            if not raced_check:
+                raced_check = True
+                with cx.tx(because="Advance head B -> C during check") as tx_adv2:
+                    tx_adv2.put(Control(id="race-check-1", status="active"))
+            return real_check(*args, **kwargs)
+
+        monkeypatch.setattr(http_client, "check_file_bundle", _raced_check)
+        with pytest.raises(ValueError, match="only reads the live head") as check_exc:
+            pinned_b.files.check(bundle=frozen_b)
+        assert raced_check is True
+        assert coord_b.git_oid in str(check_exc.value)
+        assert cx.coordinate.git_oid in str(check_exc.value)
+    finally:
+        _close_world(gen)

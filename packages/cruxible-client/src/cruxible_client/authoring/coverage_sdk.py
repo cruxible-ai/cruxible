@@ -1120,6 +1120,29 @@ def _load_frozen_bundle(
     return FileCompilationBundle.model_validate(raw)
 
 
+def _assert_pinned_response_coordinate(
+    cx: Cruxible,
+    pinned_coord: AcceptedCoordinate | None,
+    returned_coord: AcceptedCoordinate,
+    *,
+    operation: str,
+) -> None:
+    """Refuse a response from a newer head if the live head moved after pinned preflight."""
+    if pinned_coord is None:
+        return
+    if (
+        returned_coord.git_oid != pinned_coord.git_oid
+        or returned_coord.semantic_root != pinned_coord.semantic_root
+        or returned_coord.generation_root != pinned_coord.generation_root
+        or returned_coord.compiler_digest != pinned_coord.compiler_digest
+    ):
+        raise cx._pinned_conflict_error(
+            returned_coord.git_oid,
+            source="live_only",
+            operation=operation,
+        )
+
+
 def compile_file_bundle(
     cx: Cruxible,
     *,
@@ -1132,8 +1155,7 @@ def compile_file_bundle(
     output: str | Path | None = None,
 ) -> FileCompilationBundle:
     """Compile catalogued Documents against accepted head into a deterministic bundle."""
-    if cx._pinned:
-        cx._assert_pinned_is_live_head("cx.files.compile()")
+    pinned_coord = cx._assert_pinned_is_live_head("cx.files.compile()") if cx._pinned else None
     catalog, root, aliases = _load_catalog_and_aliases(
         workspace_root,
         portable_catalog=portable_catalog,
@@ -1148,6 +1170,12 @@ def compile_file_bundle(
         repository_root=root,
         aliases=aliases,
         documents=documents,
+    )
+    _assert_pinned_response_coordinate(
+        cx,
+        pinned_coord,
+        bundle.manifest.accepted_base,
+        operation="cx.files.compile()",
     )
     if output is not None:
         out_path = Path(output).expanduser()
@@ -1176,8 +1204,7 @@ def check_file_bundle(
     repository_root: str | Path | None = None,
 ) -> FileBundleCheckReport:
     """Compare catalogued Documents with accepted and pending state (writes nothing)."""
-    if cx._pinned:
-        cx._assert_pinned_is_live_head("cx.files.check()")
+    pinned_coord = cx._assert_pinned_is_live_head("cx.files.check()") if cx._pinned else None
     bundle_root = (
         Path(repository_root).expanduser().resolve()
         if repository_root is not None
@@ -1201,6 +1228,12 @@ def check_file_bundle(
     raw = cx._client.check_file_bundle(
         cx._instance_id,
         bundle=compiled.model_dump(mode="json"),
+    )
+    _assert_pinned_response_coordinate(
+        cx,
+        pinned_coord,
+        raw.accepted_coordinate,
+        operation="cx.files.check()",
     )
     alignments = tuple(
         FileBundleAlignment(
