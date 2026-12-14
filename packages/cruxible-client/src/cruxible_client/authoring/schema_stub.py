@@ -821,9 +821,10 @@ def render_schema_stub(
             f"(*Patch/*Row in {companion_module}.py).",
             f"{_DIGEST_PREFIX}{digest}",
             '"""Quickstart: `with Cruxible.connect() as cx:` / `with cx.tx(because="...") as tx:`.',
-            "Verbs: `tx.put(rec, cite=...)`, `tx.update(Model, id, **fields)`, `tx.rebind(...)`,",
+            "Verbs: `tx.put(rec, cite=...)`, `tx.update(Ref(Model, id), **fields)`, "
+            "`tx.rebind(...)`,",
             '`tx.repin(all_stale=True)`, `tx.retire(Model, id, reason="superseded")`.',
-            'Reads: `cx.get(Model, id)`, `cx.list(Model)`; `Ref(kind, id)`, `cite("path:1-5")`.',
+            'Reads: `cx.get(Model, id)`, `cx.list(Model)`; `Ref(Model, id)`, `cite("path:1-5")`.',
             '"""',
         )
     )

@@ -13,7 +13,7 @@ from __future__ import annotations
 import secrets
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, overload
 
 from cruxible_client.authoring.cite import CiteInput, resolve_evidence_arg
 from cruxible_client.authoring.resolved_output import (
@@ -1688,19 +1688,19 @@ class Tx:
                 self._created_labels[(kind, existing_sid)] = label
                 self._existing_label_targets[label] = f"{kind}/{existing_sid}"
                 returned_ref = Ref(
-                    kind, existing_sid, target=created_target, owner_tx_id=self._tx_id
+                    model, existing_sid, target=created_target, owner_tx_id=self._tx_id
                 )
                 self._minted_ref_objects.append((label, returned_ref))
             else:
                 self._pending_refs[label] = created_target
                 returned_ref = Ref(
-                    kind, label, pending_key=label, target=created_target, owner_tx_id=self._tx_id
+                    model, label, pending_key=label, target=created_target, owner_tx_id=self._tx_id
                 )
                 self._minted_ref_objects.append((label, returned_ref))
         elif is_minted and resolved_sid is not None:
             existing_sid = self._resolve_existing_subject_id(kind, resolved_sid, ())
             target = f"{kind}/{resolved_sid}"
-            returned_ref = Ref(kind, resolved_sid)
+            returned_ref = Ref(model, resolved_sid)
         elif not is_minted and (default_key is not None or resolved_sid is not None):
             key_value: str | int | bool = (
                 default_key if default_key is not None else str(resolved_sid)
@@ -1750,11 +1750,11 @@ class Tx:
             skip_key_preds.add(key_pred)
             if existing_sid is not None:
                 returned_ref = Ref(
-                    kind, existing_sid, target=created_target, owner_tx_id=self._tx_id
+                    model, existing_sid, target=created_target, owner_tx_id=self._tx_id
                 )
             else:
                 returned_ref = Ref(
-                    kind, label, pending_key=label, target=created_target, owner_tx_id=self._tx_id
+                    model, label, pending_key=label, target=created_target, owner_tx_id=self._tx_id
                 )
             self._minted_ref_objects.append((label, returned_ref))
         else:
@@ -1764,7 +1764,7 @@ class Tx:
             self._pending_refs[label] = created_target
             target = created_target
             returned_ref = Ref(
-                kind, label, pending_key=label, target=created_target, owner_tx_id=self._tx_id
+                model, label, pending_key=label, target=created_target, owner_tx_id=self._tx_id
             )
             self._minted_ref_objects.append((label, returned_ref))
 
@@ -1820,10 +1820,41 @@ class Tx:
         )
         return returned_ref
 
+    if TYPE_CHECKING:
+
+        @overload
+        def update(
+            self,
+            model_or_ref: Ref[S],
+            patch: Mapping[str, Any] | None = None,
+            /,
+            *,
+            cite: CiteInput | Sequence[CiteInput] | None = None,
+            based_on: Any = None,
+            role: WriteRole | None = None,
+            keep_citations: bool = False,
+            **fields: Any,
+        ) -> Ref[S]: ...
+
+        @overload
+        def update(
+            self,
+            model_or_ref: type[S],
+            subject_id: str | Ref[S],
+            patch: Mapping[str, Any] | None = None,
+            /,
+            *,
+            cite: CiteInput | Sequence[CiteInput] | None = None,
+            based_on: Any = None,
+            role: WriteRole | None = None,
+            keep_citations: bool = False,
+            **fields: Any,
+        ) -> Ref[S]: ...
+
     def update(
         self,
-        model: type[S],
-        subject_id: str | Ref[S],
+        model_or_ref: type[S] | Ref[S],
+        subject_id_or_patch: str | Ref[S] | Mapping[str, Any] | None = None,
         patch: Mapping[str, Any] | None = None,
         /,
         *,
@@ -1833,16 +1864,73 @@ class Tx:
         keep_citations: bool = False,
         **fields: Any,
     ) -> Ref[S]:
-        """Partially patch only the supplied fields on an existing (or same-tx) Subject."""
+        """Partially patch only the supplied fields on an existing (or same-tx) Subject.
+
+        Accepts either ``tx.update(typed_ref, ModelPatch(...), ...)`` /
+        ``tx.update(typed_ref, status="active", ...)`` when ``typed_ref`` carries a
+        ``Subject`` model (from ``Ref(Model, id)``, ``tx.put(...)``, or typed reads),
+        or ``tx.update(Model, subject_id, patch=None, **fields)`` for bare IDs and
+        untyped string ``Ref("kind", "id")``.
+        """
         self._ensure_open()
         start_len = len(self._changes)
         docs_len = len(self._docs)
         active_labels_snapshot = set(self._active_labels)
-        if not (isinstance(model, type) and issubclass(model, Subject) and model is not Subject):
-            raise TypeError(f"tx.update() expects a Subject subclass, got {model!r}")
+
+        model: type[S]
+        subject_id: str | Ref[S]
+        effective_patch: Mapping[str, Any] | None
+        if isinstance(model_or_ref, Ref):
+            if patch is not None:
+                raise TypeError(
+                    "tx.update(ref, patch=None, **fields) takes at most two positional arguments"
+                )
+            if subject_id_or_patch is not None and not isinstance(subject_id_or_patch, Mapping):
+                raise TypeError(
+                    "tx.update(ref, patch, ...) expects a patch Mapping as the second positional "
+                    f"argument, got {type(subject_id_or_patch).__name__}"
+                )
+            if model_or_ref._model is None:
+                raise TypeError(
+                    f"tx.update({model_or_ref!r}, ...) requires a typed Ref carrying a Subject "
+                    f"class (construct Ref(Model, {model_or_ref.id!r}) or use a Ref from "
+                    "tx.put(...)); for an untyped Ref pass tx.update(Model, ref, ...)"
+                )
+            model = cast(type[S], model_or_ref._model)
+            subject_id = model_or_ref
+            effective_patch = subject_id_or_patch
+        elif (
+            isinstance(model_or_ref, type)
+            and issubclass(model_or_ref, Subject)
+            and model_or_ref is not Subject
+        ):
+            if subject_id_or_patch is None or isinstance(subject_id_or_patch, Mapping):
+                raise TypeError(
+                    f"tx.update({model_or_ref.__name__}, id, ...) requires a subject_id or Ref "
+                    "as the second positional argument"
+                )
+            if patch is not None and not isinstance(patch, Mapping):
+                raise TypeError(
+                    f"tx.update({model_or_ref.__name__}, id, patch, ...) expects a patch Mapping, "
+                    f"got {type(patch).__name__}"
+                )
+            model = model_or_ref
+            subject_id = subject_id_or_patch
+            effective_patch = patch
+        elif isinstance(model_or_ref, Subject):
+            raise TypeError(
+                f"tx.update() expects a Subject subclass or typed Ref, got "
+                f"{type(model_or_ref).__name__} instance (use tx.put(record) or "
+                "tx.update(record.ref, ...))"
+            )
+        else:
+            raise TypeError(
+                f"tx.update() expects a Subject subclass or typed Ref, got {model_or_ref!r}"
+            )
+
         merged: dict[str, Any] = {}
-        if patch is not None:
-            merged.update(patch)
+        if effective_patch is not None:
+            merged.update(effective_patch)
         merged.update(fields)
         if not merged:
             raise ValueError(f"tx.update({model.__name__}, ...) requires at least one field")
@@ -1898,7 +1986,7 @@ class Tx:
             if (kind, raw_sid) in self._freshly_created and (kind, raw_sid) in self._created_labels:
                 target = CreatedSubject(created=self._created_labels[(kind, raw_sid)])
                 sid = raw_sid
-                out_ref = Ref(kind, raw_sid)
+                out_ref = Ref(model, raw_sid)
             elif all(
                 info.cardinality != "many" and value is not None
                 for info, value in coerced_fields.values()
@@ -1907,7 +1995,7 @@ class Tx:
                 # in the daemon, including its ambiguity and stale-write checks.
                 label = self._created_labels.get((kind, raw_sid))
                 target = CreatedSubject(created=label) if label else f"{kind}/{raw_sid}"
-                out_ref = Ref(kind, raw_sid)
+                out_ref = Ref(model, raw_sid)
             else:
                 needs_target_resolution = True
 
@@ -1966,7 +2054,7 @@ class Tx:
                     target = (
                         CreatedSubject(created=created_label) if created_label else f"{kind}/{sid}"
                     )
-                    out_ref = Ref(kind, sid)
+                    out_ref = Ref(model, sid)
                 else:
                     sid = raw_sid
                     target_exists = False
@@ -1976,7 +2064,7 @@ class Tx:
                         if created_label
                         else f"{kind}/{raw_sid}"
                     )
-                    out_ref = Ref(kind, raw_sid)
+                    out_ref = Ref(model, raw_sid)
             for (rk, rid), canon_id in resolved_map.items():
                 resolved_ref_targets[(rk, rid)] = f"{rk}/{canon_id}"
 

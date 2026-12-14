@@ -31,6 +31,7 @@ from typing import (
     get_args,
     get_origin,
     get_type_hints,
+    overload,
 )
 
 from pydantic import ValidationError
@@ -207,53 +208,149 @@ class ContendedClaimError(CruxibleError, ValueError):
 class Ref(Generic[K_co]):
     """Typed bare canonical Subject reference (``kind/id``).
 
+    Accepts either a concrete ``Subject`` subclass (``Ref(Waiver, "adv-1")`` ->
+    ``Ref[Waiver]``, attaching ``_model`` so ``tx.update(ref, ...)`` infers the
+    model automatically) or a bare kind/canonical string (``Ref("waiver", "adv-1")``
+    or ``Ref("waiver/adv-1")``).
+
     Covariant in ``K`` so ``Ref[Premise]`` is assignable to
     ``Ref[Premise | Mitigation]``. Compares equal to both another ``Ref`` with
     the same canonical ``kind/id`` and the bare string ``"kind/id"``.
     """
 
-    __slots__ = ("_id", "_kind", "_owner_tx_id", "_pending_key", "_target")
+    __slots__ = ("_id", "_kind", "_model", "_owner_tx_id", "_pending_key", "_target")
 
-    def __init__(
-        self,
-        ref_or_kind: str,
-        subject_id: str | None = None,
-        *,
-        pending_key: str | None = None,
-        target: Any | None = None,
-        owner_tx_id: str | None = None,
-    ) -> None:
-        if subject_id is None:
-            kind, sid = normalize_subject_ref(ref_or_kind)
-        else:
-            kind = ref_or_kind.strip()
-            sid = subject_id.strip()
-            if "/" in kind:
-                raise ValueError(
-                    f"invalid subject reference ({ref_or_kind!r}, {subject_id!r}): "
-                    f"first argument already contains '/' — pass either single-argument "
-                    f"Ref({kind!r}) or two-argument Ref(kind, id) with a bare kind"
-                )
-            if "/" in sid:
-                if sid.startswith(f"{kind}/"):
-                    bare = sid[len(kind) + 1 :]
-                    raise ValueError(
-                        f"invalid subject reference ({ref_or_kind!r}, {subject_id!r}): "
-                        f"subject_id must not contain '/' — pass bare id Ref({kind!r}, {bare!r}) "
-                        f"or single-argument Ref({sid!r})"
+    if TYPE_CHECKING:
+        _kind: str
+        _id: str
+        _model: type[Subject] | None
+        _pending_key: str | None
+        _target: Any | None
+        _owner_tx_id: str | None
+
+        @overload
+        def __new__(
+            cls,
+            ref_or_kind: type[S],
+            subject_id: str,
+            *,
+            pending_key: str | None = None,
+            target: Any | None = None,
+            owner_tx_id: str | None = None,
+        ) -> Ref[S]: ...
+
+        @overload
+        def __new__(
+            cls,
+            ref_or_kind: str,
+            subject_id: str | None = None,
+            *,
+            pending_key: str | None = None,
+            target: Any | None = None,
+            owner_tx_id: str | None = None,
+        ) -> Ref[Any]: ...
+
+        def __new__(
+            cls,
+            ref_or_kind: type[Any] | str,
+            subject_id: str | None = None,
+            *,
+            pending_key: str | None = None,
+            target: Any | None = None,
+            owner_tx_id: str | None = None,
+        ) -> Ref[Any]: ...
+
+    else:
+
+        def __init__(
+            self,
+            ref_or_kind: type[Subject] | str,
+            subject_id: str | None = None,
+            *,
+            pending_key: str | None = None,
+            target: Any | None = None,
+            owner_tx_id: str | None = None,
+        ) -> None:
+            resolved_model: type[Subject] | None = None
+            if isinstance(ref_or_kind, type):
+                if not issubclass(ref_or_kind, Subject) or ref_or_kind is Subject:
+                    raise TypeError(
+                        f"Ref(model, id) requires a concrete Subject subclass, got {ref_or_kind!r}"
                     )
-                raise ValueError(
-                    f"invalid subject reference ({ref_or_kind!r}, {subject_id!r}): "
-                    f"subject_id must not contain '/' — if passing a full 'kind/id' reference, "
-                    f"use single-argument Ref({sid!r}) instead of Ref(kind, subject_id)"
+                if subject_id is None:
+                    raise TypeError(f"Ref({ref_or_kind.__name__}, id) requires a subject_id string")
+                if not isinstance(subject_id, str):
+                    raise TypeError(
+                        f"Ref({ref_or_kind.__name__}, id) requires a str subject_id, "
+                        f"got {type(subject_id).__name__}"
+                    )
+                kind = ref_or_kind.subject_kind()
+                sid = subject_id.strip()
+                if "/" in sid:
+                    if sid.startswith(f"{kind}/"):
+                        bare = sid[len(kind) + 1 :]
+                        raise ValueError(
+                            f"invalid subject reference ({ref_or_kind.__name__}, {subject_id!r}): "
+                            f"subject_id must not contain '/' — pass bare id "
+                            f"Ref({ref_or_kind.__name__}, {bare!r}) or single-argument Ref({sid!r})"
+                        )
+                    raise ValueError(
+                        f"invalid subject reference ({ref_or_kind.__name__}, {subject_id!r}): "
+                        f"subject_id must not contain '/' — if passing a full 'kind/id' reference, "
+                        f"use single-argument Ref({sid!r}) instead of "
+                        f"Ref({ref_or_kind.__name__}, subject_id)"
+                    )
+                if not sid:
+                    raise ValueError(
+                        f"invalid subject reference ({ref_or_kind.__name__}, {subject_id!r})"
+                    )
+                resolved_model = ref_or_kind
+            elif isinstance(ref_or_kind, str):
+                if subject_id is None:
+                    kind, sid = normalize_subject_ref(ref_or_kind)
+                else:
+                    if not isinstance(subject_id, str):
+                        raise TypeError(
+                            f"Ref(kind, id) requires a str subject_id, "
+                            f"got {type(subject_id).__name__}"
+                        )
+                    kind = ref_or_kind.strip()
+                    sid = subject_id.strip()
+                    if "/" in kind:
+                        raise ValueError(
+                            f"invalid subject reference ({ref_or_kind!r}, {subject_id!r}): "
+                            f"first argument already contains '/' — pass either single-argument "
+                            f"Ref({kind!r}) or two-argument Ref(kind, id) with a bare kind"
+                        )
+                    if "/" in sid:
+                        if sid.startswith(f"{kind}/"):
+                            bare = sid[len(kind) + 1 :]
+                            raise ValueError(
+                                f"invalid subject reference ({ref_or_kind!r}, {subject_id!r}): "
+                                f"subject_id must not contain '/' — pass bare id "
+                                f"Ref({kind!r}, {bare!r}) or single-argument Ref({sid!r})"
+                            )
+                        raise ValueError(
+                            f"invalid subject reference ({ref_or_kind!r}, {subject_id!r}): "
+                            f"subject_id must not contain '/' — if passing a full 'kind/id' "
+                            f"reference, use single-argument Ref({sid!r}) instead of "
+                            f"Ref(kind, subject_id)"
+                        )
+                    if not _KIND_RE.fullmatch(kind) or not sid:
+                        raise ValueError(
+                            f"invalid subject reference ({ref_or_kind!r}, {subject_id!r})"
+                        )
+            else:
+                raise TypeError(
+                    f"Ref() expects a concrete Subject subclass or kind/ref string, "
+                    f"got {type(ref_or_kind).__name__}"
                 )
-            if not _KIND_RE.fullmatch(kind) or not sid:
-                raise ValueError(f"invalid subject reference ({ref_or_kind!r}, {subject_id!r})")
-        self._kind = kind
-        self._id = sid
-        self._pending_key = pending_key
-        self._target = target
-        self._owner_tx_id = owner_tx_id
+            self._kind = kind
+            self._id = sid
+            self._model = resolved_model
+            self._pending_key = pending_key
+            self._target = target
+            self._owner_tx_id = owner_tx_id
 
     @classmethod
     def parse(cls, raw: str) -> Ref[Any]:
@@ -316,7 +413,7 @@ class Ref(Generic[K_co]):
 
 def ref(model: type[S], subject_id: str) -> Ref[S]:
     """Build a typed ``Ref[S]`` for ``model`` and bare ``subject_id``."""
-    return Ref(model.subject_kind(), subject_id)
+    return Ref(model, subject_id)
 
 
 def _check_contract_entry(item: object) -> str:
@@ -1412,6 +1509,7 @@ class SubjectFieldInfo:
     spec: FieldSpec
     default: Any = _MISSING
     default_factory: Callable[[], Any] | None = None
+    ref_models: tuple[type[Subject], ...] = ()
 
     @property
     def is_key(self) -> bool:
@@ -1522,14 +1620,14 @@ def _unwrap_optional(annotation: Any) -> tuple[Any, bool, FieldSpec]:
 
 def _resolve_ref_target_kinds(
     arg: Any, *, field_name: str, owner: type[Subject]
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, ...], tuple[type[Subject], ...]]:
     origin = get_origin(arg)
     parts = get_args(arg) if _is_union_origin(origin) else (arg,)
-    kinds: list[str] = []
+    by_kind: dict[str, type[Subject]] = {}
     for part in parts:
         part, _ = _unwrap_annotated(part)
         if isinstance(part, type) and issubclass(part, Subject) and part is not Subject:
-            kinds.append(part.subject_kind())
+            by_kind.setdefault(part.subject_kind(), part)
         elif part is Any:
             raise SchemaDefinitionError(
                 f"{owner.__name__}.{field_name}: Ref[...] requires explicit Subject subclass(es), "
@@ -1540,12 +1638,12 @@ def _resolve_ref_target_kinds(
                 f"{owner.__name__}.{field_name}: Ref[...] target {part!r} "
                 "must be a Subject subclass"
             )
-    unique = tuple(sorted(set(kinds), key=lambda k: k.encode("utf-8")))
+    unique = tuple(sorted(by_kind, key=lambda k: k.encode("utf-8")))
     if not unique:
         raise SchemaDefinitionError(
             f"{owner.__name__}.{field_name}: Ref[...] must name at least one Subject subclass"
         )
-    return unique
+    return unique, tuple(by_kind[k] for k in unique)
 
 
 def _annotation_to_field_type(
@@ -1554,7 +1652,7 @@ def _annotation_to_field_type(
     *,
     field_name: str,
     owner: type[Subject],
-) -> tuple[FieldType, bool, tuple[str, ...]]:
+) -> tuple[FieldType, bool, tuple[str, ...], tuple[type[Subject], ...]]:
     current, extra = _unwrap_annotated(annotation)
     spec = spec.merge(extra)
     origin = get_origin(current)
@@ -1564,9 +1662,10 @@ def _annotation_to_field_type(
             StringType(min_len=spec.min_len, max_len=spec.max_len, pattern=spec.pattern),
             False,
             (),
+            (),
         )
     if current is bool:
-        return BoolType(), False, ()
+        return BoolType(), False, (), ()
     if current is int:
         return (
             IntType(
@@ -1574,6 +1673,7 @@ def _annotation_to_field_type(
                 max=int(spec.max) if spec.max is not None else None,
             ),
             False,
+            (),
             (),
         )
     if current is float or current is Decimal:
@@ -1584,11 +1684,12 @@ def _annotation_to_field_type(
             ),
             False,
             (),
+            (),
         )
     if current is datetime:
-        return DateTimeType(), False, ()
+        return DateTimeType(), False, (), ()
     if current is date:
-        return DateType(), False, ()
+        return DateType(), False, (), ()
     if origin is Literal:
         members = get_args(current)
         if not members or not all(isinstance(m, str) for m in members):
@@ -1596,26 +1697,26 @@ def _annotation_to_field_type(
                 f"{owner.__name__}.{field_name}: Literal[...] enum members "
                 "must be non-empty strings"
             )
-        return EnumType(members=tuple(members), ordered=spec.ordered), False, ()
+        return EnumType(members=tuple(members), ordered=spec.ordered), False, (), ()
     if origin is Ref or current is Ref:
         args = get_args(current)
         if len(args) != 1:
             raise SchemaDefinitionError(
                 f"{owner.__name__}.{field_name}: bare Ref must be parameterized as Ref[TargetKind]"
             )
-        kinds = _resolve_ref_target_kinds(args[0], field_name=field_name, owner=owner)
-        return SubjectType(subject_kinds=kinds), True, kinds
+        kinds, models = _resolve_ref_target_kinds(args[0], field_name=field_name, owner=owner)
+        return SubjectType(subject_kinds=kinds), True, kinds, models
     if origin is list:
         args = get_args(current)
         if len(args) != 1:
             raise SchemaDefinitionError(
                 f"{owner.__name__}.{field_name}: list must be parameterized as list[T]"
             )
-        item_type, is_ref, ref_kinds = _annotation_to_field_type(
+        item_type, is_ref, ref_kinds, ref_models = _annotation_to_field_type(
             args[0], FieldSpec(), field_name=field_name, owner=owner
         )
         max_items = spec.max_items or _DEFAULT_LIST_VALUE_MAX_ITEMS
-        return ListType(item=item_type, max_items=max_items), is_ref, ref_kinds
+        return ListType(item=item_type, max_items=max_items), is_ref, ref_kinds, ref_models
     raise SchemaDefinitionError(
         f"{owner.__name__}.{field_name}: unsupported field annotation {annotation!r}; "
         "supported types are str, int, float, bool, date, datetime, Literal[...], "
@@ -1926,13 +2027,13 @@ class Subject(metaclass=_SubjectMeta):
                     raise SchemaDefinitionError(
                         f"{cls.__name__}.{name}: list must be parameterized as list[T]"
                     )
-                item_type, is_ref, ref_kinds = _annotation_to_field_type(
+                item_type, is_ref, ref_kinds, ref_models = _annotation_to_field_type(
                     args[0], spec, field_name=name, owner=cls
                 )
                 cardinality: Literal["one", "many"] = "many"
                 field_type = item_type
             else:
-                field_type, is_ref, ref_kinds = _annotation_to_field_type(
+                field_type, is_ref, ref_kinds, ref_models = _annotation_to_field_type(
                     unwrapped, spec, field_name=name, owner=cls
                 )
                 cardinality = "one"
@@ -1954,6 +2055,7 @@ class Subject(metaclass=_SubjectMeta):
                 spec=spec,
                 default=default,
                 default_factory=default_factory,
+                ref_models=ref_models,
             )
 
         unknown_keys = declared_keys - set(fields)
@@ -1976,7 +2078,7 @@ class Subject(metaclass=_SubjectMeta):
     @classmethod
     def ref_for(cls, subject_id: str) -> Ref[Self]:
         """Return a typed bare canonical ``Ref`` for ``subject_id`` of this kind."""
-        return Ref(cls.subject_kind(), subject_id)
+        return Ref(cls, subject_id)
 
     @classmethod
     def emit(
@@ -2138,7 +2240,7 @@ class Subject(metaclass=_SubjectMeta):
         """Bare canonical ``Ref[Self]`` for this Subject (requires non-empty ``id``)."""
         if not self.id:
             raise ValueError(f"{type(self).__name__} has no id yet")
-        return Ref(type(self).subject_kind(), self.id)
+        return Ref(type(self), self.id)
 
     @property
     def conflicts(self) -> dict[str, tuple[Any, ...]]:
@@ -2326,19 +2428,37 @@ def to_wire_claim_value(info: SubjectFieldInfo, value: Any) -> ClaimValue:
     return value  # type: ignore[no-any-return]
 
 
+def _typed_ref_from_raw(info: SubjectFieldInfo, raw: str) -> Ref[Any]:
+    parsed = Ref.parse(raw)
+    for model_cls in info.ref_models:
+        if model_cls.subject_kind() == parsed.kind:
+            return Ref(model_cls, parsed.id)
+    return parsed
+
+
 def from_wire_claim_value(info: SubjectFieldInfo, value: Any) -> Any:
     """Convert a decoded Claim literal/subject value into its typed Python runtime value."""
     if value is None:
         return None
     if info.is_ref:
         if isinstance(value, Ref):
+            if value._model is None:
+                for model_cls in info.ref_models:
+                    if model_cls.subject_kind() == value.kind:
+                        return Ref(
+                            model_cls,
+                            value.id,
+                            pending_key=value._pending_key,
+                            target=value._target,
+                            owner_tx_id=value._owner_tx_id,
+                        )
             return value
         if isinstance(value, list):
-            return [Ref.parse(str(item)) for item in value]
+            return [_typed_ref_from_raw(info, str(item)) for item in value]
         if isinstance(value, str):
-            return Ref.parse(value)
+            return _typed_ref_from_raw(info, value)
         if isinstance(value, Mapping) and "subject_path" in value:
-            return Ref.parse(str(value["subject_path"]))
+            return _typed_ref_from_raw(info, str(value["subject_path"]))
     if isinstance(info.field_type, DateTimeType) and isinstance(value, str):
         try:
             return datetime.fromisoformat(value.replace("Z", "+00:00"))
