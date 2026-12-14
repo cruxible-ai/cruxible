@@ -55,9 +55,9 @@ from cruxible_client.contracts.temporal import parse_datetime
 from cruxible_client.contracts.triggers import CaptureLandingSchedule, GenerationAcceptedSchedule
 from cruxible_client.contracts.write import FileEvidence, WriteRequest
 from cruxible_core.authoring.registrations import _declaration_root
-from cruxible_core.consumers.next import NEXT_QUEUE
+from cruxible_core.consumers.next import NEXT_QUEUE, line_upgrades
 from cruxible_core.consumers.next.facts import served_claim_rows
-from cruxible_core.consumers.next.line_upgrades import unenabled_lines
+from cruxible_core.consumers.next.line_upgrades import disabled_upgrades, unenabled_lines
 from cruxible_core.coverage.contracts import (
     CitationWindowObservation,
     CoverageAccessProfile,
@@ -1375,32 +1375,46 @@ def test_h11_fail_closed_when_declaration_root_or_file_unreadable(tmp_path: Path
     inst, obs, read_at = _build_declared_blocks_world(tmp_path / "fail-closed", 5)
     decl_root = _declaration_root(inst)
 
-    # Case 1: unreadable declaration root directory (chmod 0o000) -> fail-closed None:
-    # with an empty-markers observation on the observed source, neither declared block
-    # is falsely reported as ``registered_marker_missing`` when declarations cannot be read.
-    assert obs.source_observations is not None
-    markerless_obs = obs.model_copy(
-        update={
-            "source_observations": (
-                obs.source_observations[0].model_copy(update={"marker_summaries": ()}),
-            )
-        }
-    )
+    # Case 1a: unreadable & untraversable declaration root (chmod 0o000) -> fail-closed None:
+    # tested WITH an actual observed projection marker on source A so ``None`` (fail-closed,
+    # no false ``unregistered_projection_block``) is strictly distinguished from ``{}``
+    # (which WOULD falsely emit ``unregistered_projection_block`` for the observed marker!).
     os.chmod(decl_root, 0o000)
     try:
-        items_unreadable = _projection_items(
+        assert next_module._registered_blocks_for_sources(inst, (_H11_OBSERVED_SOURCE,)) is None
+        items_000 = _projection_items(
             inst,
             coordinate=inst.accepted_coordinate(),
             evaluation_time=read_at,
             access_profile=_PROFILE,
-            observation=markerless_obs,
+            observation=obs,
         )
     finally:
         os.chmod(decl_root, 0o700)
-    assert items_unreadable == ()
+    reasons_000 = {i.reason for i in items_000}
+    assert "unregistered_projection_block" not in reasons_000, items_000
+    assert "projection_marker_invalid" not in reasons_000, items_000
+
+    # Case 1b: execute-only (non-enumerable, chmod 0o100) declaration root -> fail-closed None.
+    os.chmod(decl_root, 0o100)
+    try:
+        assert next_module._registered_blocks_for_sources(inst, (_H11_OBSERVED_SOURCE,)) is None
+        items_100 = _projection_items(
+            inst,
+            coordinate=inst.accepted_coordinate(),
+            evaluation_time=read_at,
+            access_profile=_PROFILE,
+            observation=obs,
+        )
+    finally:
+        os.chmod(decl_root, 0o700)
+    reasons_100 = {i.reason for i in items_100}
+    assert "unregistered_projection_block" not in reasons_100, items_100
+    assert "projection_marker_invalid" not in reasons_100, items_100
 
     # Case 2: corrupt declaration JSON inside the observed source -> fail-closed None.
     (decl_root / _H11_OBSERVED_SOURCE / "kept-block.json").write_text("{corrupt", encoding="utf-8")
+    assert next_module._registered_blocks_for_sources(inst, (_H11_OBSERVED_SOURCE,)) is None
     items_corrupt = _projection_items(
         inst,
         coordinate=inst.accepted_coordinate(),
@@ -1411,3 +1425,176 @@ def test_h11_fail_closed_when_declaration_root_or_file_unreadable(tmp_path: Path
     reasons_corrupt = {i.reason for i in items_corrupt}
     assert "unregistered_projection_block" not in reasons_corrupt
     assert "projection_marker_invalid" not in reasons_corrupt
+
+
+def test_h8_disabled_upgrades_concurrent_successor_survives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1 #1: concurrent reader observing enabled digest A must never delete newer successor B."""
+
+    from cruxible_client.contracts.artifacts import ArtifactIdentity
+    from cruxible_client.contracts.procedures.line_specs import line_identity_digest
+
+    work_dir = tmp_path / "concurrent-disabled"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    inst, _ = seed_write_surface(work_dir)
+    line_identity = "Line:race-line"
+    line_id = line_identity_digest(ArtifactIdentity(kind="Line", name="race-line"))
+    digest_a = "sha256:" + "a" * 64
+    digest_b = "sha256:" + "b" * 64
+    proc_a = "sha256:" + "1" * 64
+    proc_b = "sha256:" + "2" * 64
+    since_ts = "2026-09-05T12:00:00.000000Z"
+
+    # Seed line-upgrades state at head with disabled row for digest A.
+    line_upgrades.catch_up(inst)
+    with line_upgrades._STATE.open(inst) as conn:
+        assert conn is not None
+        conn.execute(
+            "INSERT INTO disabled VALUES(?,?,?,?,?)",
+            (line_identity, line_id, digest_a, proc_a, since_ts),
+        )
+
+    # Seed dispatch projection with a session proving digest A was enabled.
+    with LineDispatchStore(inst).locked() as dispatch:
+        session_payload = json.dumps(
+            {
+                "session_id": "ses-a",
+                "line_id": line_id,
+                "line_artifact_digest": digest_a,
+                "occurrence_epoch": 1,
+            }
+        )
+        dispatch.execute(
+            "INSERT INTO sessions VALUES('ses-a',?,1,1,?)",
+            (line_id, session_payload),
+        )
+        dispatch.commit()
+
+    # Simulate a concurrent worker advancing disabled from digest A -> newer successor digest B
+    # right after disabled_upgrades checks dispatch sessions for digest A, before its DELETE.
+    orig_locked = LineDispatchStore.locked
+    interleaved = False
+
+    @contextmanager
+    def interleaving_locked(self: LineDispatchStore) -> Iterator[Any]:
+        nonlocal interleaved
+        with orig_locked(self) as conn:
+            yield conn
+        if not interleaved:
+            interleaved = True
+            with line_upgrades._STATE.open(inst) as upgrade_conn:
+                assert upgrade_conn is not None
+                upgrade_conn.execute(
+                    "UPDATE disabled SET digest=?,procedure=? WHERE identity=?",
+                    (digest_b, proc_b, line_identity),
+                )
+
+    monkeypatch.setattr(LineDispatchStore, "locked", interleaving_locked)
+    disabled_upgrades(inst)
+    assert interleaved
+
+    # Successor B must survive untouched and still be reported by disabled_upgrades!
+    monkeypatch.setattr(LineDispatchStore, "locked", orig_locked)
+    assert disabled_upgrades(inst) == ((line_identity, proc_b),)
+
+
+def test_h1_cover_gaps_disjoint_evaluation_o1_across_unrelated_gaps(tmp_path: Path) -> None:
+    """R1 #7: _cover_gaps uses indexed disjoint-interval seeks (O(1) across 10/100/1000 gaps)."""
+
+    import sqlite3
+
+    from cruxible_client.contracts.temporal import format_datetime
+    from cruxible_core.exhaust.line_dispatch import _SCHEMA, _utc_microseconds
+
+    def _measure_gaps(gap_count: int) -> tuple[int, int, list[str]]:
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(_SCHEMA)
+        base = datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
+        line_id = "sha256:" + "c" * 64
+        # Insert gap_count pairwise-disjoint 10-minute gaps spaced 1 hour apart.
+        rows = []
+        for idx in range(gap_count):
+            low = base + timedelta(hours=idx)
+            high = low + timedelta(minutes=10)
+            rows.append(
+                (
+                    line_id,
+                    1,
+                    format_datetime(low),
+                    format_datetime(high),
+                    _utc_microseconds(low),
+                    _utc_microseconds(high),
+                )
+            )
+        conn.executemany("INSERT INTO coverage_gaps VALUES(?,?,?,?,?,?)", rows)
+        conn.execute("ANALYZE")
+
+        # Verify EXPLAIN QUERY PLAN uses coverage_gaps_by_line index for both seeks.
+        plan = [
+            str(r[3])
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT rowid,since,until,since_us,until_us FROM coverage_gaps "
+                "INDEXED BY coverage_gaps_by_line "
+                "WHERE line_id=? AND epoch=? AND since_us<? ORDER BY since_us DESC LIMIT 1",
+                (line_id, 1, _utc_microseconds(base + timedelta(hours=gap_count + 5))),
+            ).fetchall()
+        ]
+
+        def _count_cover(since: datetime, until: datetime) -> int:
+            steps = [0]
+
+            def tick() -> int:
+                steps[0] += 1
+                return 0
+
+            conn.set_progress_handler(tick, 1)
+            try:
+                LineDispatchStore._cover_gaps(conn, line_id, 1, since, until)
+            finally:
+                conn.set_progress_handler(None, 0)
+            return steps[0]
+
+        # Disjoint evaluation AFTER all gaps + disjoint evaluation BEFORE all gaps.
+        after_steps = _count_cover(
+            base + timedelta(hours=gap_count + 5),
+            base + timedelta(hours=gap_count + 6),
+        )
+        before_steps = _count_cover(
+            base - timedelta(hours=2),
+            base - timedelta(hours=1),
+        )
+        assert conn.execute("SELECT count(*) FROM coverage_gaps").fetchone() == (gap_count,)
+
+        # Correctness parity: partially covering gap 0 splits it into [00:00,00:03) & [00:07,00:10).
+        LineDispatchStore._cover_gaps(
+            conn,
+            line_id,
+            1,
+            base + timedelta(minutes=3),
+            base + timedelta(minutes=7),
+        )
+        assert conn.execute("SELECT count(*) FROM coverage_gaps").fetchone() == (gap_count + 1,)
+        first_two = conn.execute(
+            "SELECT since,until FROM coverage_gaps INDEXED BY coverage_gaps_by_line "
+            "WHERE line_id=? AND epoch=? ORDER BY since_us LIMIT 2",
+            (line_id, 1),
+        ).fetchall()
+        assert first_two == [
+            (format_datetime(base), format_datetime(base + timedelta(minutes=3))),
+            (
+                format_datetime(base + timedelta(minutes=7)),
+                format_datetime(base + timedelta(minutes=10)),
+            ),
+        ]
+        conn.close()
+        return after_steps, before_steps, plan
+
+    after_10, before_10, plan = _measure_gaps(10)
+    after_100, before_100, _ = _measure_gaps(100)
+    after_1000, before_1000, _ = _measure_gaps(1000)
+
+    assert any("coverage_gaps_by_line" in line for line in plan), plan
+    assert after_1000 <= after_10 * 1.5 + 30, (after_10, after_100, after_1000)
+    assert before_1000 <= before_10 * 1.5 + 30, (before_10, before_100, before_1000)

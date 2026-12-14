@@ -49,8 +49,9 @@ from cruxible_core.providers.automation_carry import parse_carry_line
 _STATE = DisposableState(
     "next/line-inputs",
     """
-CREATE TABLE progress (singleton INTEGER PRIMARY KEY, generation INTEGER NOT NULL) STRICT;
-INSERT INTO progress VALUES(1,0);
+CREATE TABLE progress (singleton INTEGER PRIMARY KEY, generation INTEGER NOT NULL,
+ git_oid TEXT NOT NULL DEFAULT '') STRICT;
+INSERT INTO progress VALUES(1,0,'');
 CREATE TABLE inputs (line TEXT NOT NULL, node_id TEXT NOT NULL, line_id TEXT NOT NULL,
  relative_path TEXT NOT NULL, workspace TEXT, parameter TEXT, description TEXT,
  max_bytes INTEGER, PRIMARY KEY(line,node_id)) STRICT;
@@ -234,17 +235,37 @@ def catch_up(instance: Any, *, through: int | None = None) -> None:
     """Fold only the Line, Runbook, and Source versions accepted after the persisted cursor."""
 
     with instance.accepted_history_reader() as history:
-        end = history.sequence if through is None else min(through, history.sequence)
+        head = history.sequence
+        end = head if through is None else min(through, head)
+        end_oid = history.generation(end).git_oid
         with _STATE.open(instance, create=False) as ro:
             if ro is not None:
-                (cursor,) = ro.execute("SELECT generation FROM progress").fetchone()
-                if int(cursor) >= end:
+                cursor_raw, cursor_oid = ro.execute(
+                    "SELECT generation,git_oid FROM progress"
+                ).fetchone()
+                cursor = int(cursor_raw)
+                rewound = cursor > head or (
+                    bool(cursor_oid) and history.generation(cursor).git_oid != cursor_oid
+                )
+                if not rewound and cursor >= end:
                     return
         with _STATE.open(instance) as connection:
             assert connection is not None
-            (cursor,) = connection.execute("SELECT generation FROM progress").fetchone()
-            if int(cursor) >= end:
+            cursor_raw, cursor_oid = connection.execute(
+                "SELECT generation,git_oid FROM progress"
+            ).fetchone()
+            cursor = int(cursor_raw)
+            rewound = cursor > head or (
+                bool(cursor_oid) and history.generation(cursor).git_oid != cursor_oid
+            )
+            if not rewound and cursor >= end:
+                if not cursor_oid and end == 0:
+                    connection.execute("UPDATE progress SET generation=?,git_oid=?", (0, end_oid))
                 return
+            if rewound:
+                for table in ("inputs", "runbook_lines", "runbook_named_lines", "line_sources"):
+                    connection.execute(f"DELETE FROM {table}")
+                cursor = 0
             for sequence in range(cursor + 1, end + 1):
                 versions = _versions_under(history, sequence, ("lines/", "runbooks/", "sources/"))
                 if not versions:
@@ -298,7 +319,7 @@ def catch_up(instance: Any, *, through: int | None = None) -> None:
                             path=l_path,
                         )
                         refreshed_lines.add(line_identity)
-            connection.execute("UPDATE progress SET generation=?", (end,))
+            connection.execute("UPDATE progress SET generation=?,git_oid=?", (end, end_oid))
 
 
 _CHUNK = 500

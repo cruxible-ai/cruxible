@@ -136,6 +136,16 @@ def _sync_filesystem(descriptor: int) -> bool:
     return True
 
 
+_OBJECT_UNAVAILABLE_ERRORS = frozenset(
+    {
+        "CAS object is missing",
+        "CAS object must be a regular file",
+        "CAS object cannot be read",
+        "CAS object bytes do not match their content address",
+    }
+)
+
+
 class ContentAddressedBodyStore:
     """Managed SHA-256 body store; storing bytes grants no canonical authority.
 
@@ -662,7 +672,12 @@ class ContentAddressedBodyStore:
         return known == _file_identity(status)
 
     def _verified_bytes(
-        self, digest: str, *, rehash: bool = False, nonblock: bool = False
+        self,
+        digest: str,
+        *,
+        rehash: bool = False,
+        nonblock: bool = False,
+        note_landings: bool = True,
     ) -> bytes:
         # Bytes are only ever returned from one open descriptor whose identity
         # is checked before and after the read, so what is returned is exactly
@@ -673,7 +688,9 @@ class ContentAddressedBodyStore:
         def _note_unavailable(state: BodyState) -> None:
             with _VERIFIED_LOCK:
                 _VERIFIED.pop(key, None)
-            if rehash:
+            if not note_landings:
+                self._durable.discard(digest)
+            elif rehash:
                 self._durable.discard(digest)
                 self.landings.note(digest, state, recheck=lambda: self._hashed_state(digest))
             else:
@@ -703,7 +720,8 @@ class ContentAddressedBodyStore:
         finally:
             os.close(directory)
         if known is not None and _file_identity(before) == known == _file_identity(after):
-            self._whole(digest)
+            if note_landings:
+                self._whole(digest)
             return content
         if self.digest_bytes(content).tagged != digest:
             _note_unavailable("corrupt")
@@ -714,10 +732,11 @@ class ContentAddressedBodyStore:
                 _VERIFIED.move_to_end(key)
                 while len(_VERIFIED) > _VERIFIED_CAPACITY:
                     _VERIFIED.popitem(last=False)
-        if rehash:
-            self.landings.note(digest, "present", recheck=lambda: self._hashed_state(digest))
-        else:
-            self._whole(digest)
+        if note_landings:
+            if rehash:
+                self.landings.note(digest, "present", recheck=lambda: self._hashed_state(digest))
+            else:
+                self._whole(digest)
         return content
 
     def _verified_bytes_without_damage(self, digest: str) -> bytes | None:
@@ -798,17 +817,23 @@ class ContentAddressedBodyStore:
         """Re-hash one stored object from disk and return ``(state, bytes)`` in one read.
 
         Equivalent to ``availability(digest)`` followed by ``read(digest, access=access)``,
-        without opening, reading, or hashing the file twice.
+        without opening, reading, or hashing the file twice. Operational landing-log
+        failures propagate rather than being reclassified as object corruption.
         """
 
         if not access.can_read_body:
             raise CasError("body access is denied")
+        state: BodyState
+        content: bytes | None = None
         try:
-            content = self._verified_bytes(digest, rehash=True, nonblock=True)
+            content = self._verified_bytes(digest, rehash=True, nonblock=True, note_landings=False)
+            state = "present"
         except CasError as exc:
-            state: BodyState = "missing" if str(exc) == "CAS object is missing" else "corrupt"
-            return state, None
-        return "present", content
+            if str(exc) not in _OBJECT_UNAVAILABLE_ERRORS:
+                raise
+            state = "missing" if str(exc) == "CAS object is missing" else "corrupt"
+        self.landings.note(digest, state, recheck=lambda: self._hashed_state(digest))
+        return state, content
 
     def _hashed_state(self, digest: str) -> BodyState:
         """What one stored object is now, re-hashed from disk."""

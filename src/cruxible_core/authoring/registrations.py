@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -90,19 +91,27 @@ def source_projection_blocks(instance: PlaybillInstance, source_id: str) -> tupl
         return ()
     root = _declaration_root(instance) / source_id
     try:
-        if not root.exists():
+        try:
+            root_stat = os.stat(root)
+        except FileNotFoundError:
             return ()
-        blocks = []
-        for path in root.glob("*.json"):
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if data["source_id"] != source_id or data["block_id"] != path.stem:
-                return None
-            int(data["declared_generation"])
-            AcceptedCoordinate.model_validate(data["declared_coordinate"])
-            for key in ("declared_by", "declared_at", "stamp_digest"):
-                if not isinstance(data[key], str):
+        if not stat.S_ISDIR(root_stat.st_mode):
+            return None
+        blocks: list[str] = []
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".json"):
+                    continue
+                path = Path(entry.path)
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if data["source_id"] != source_id or data["block_id"] != path.stem:
                     return None
-            blocks.append(path.stem)
+                int(data["declared_generation"])
+                AcceptedCoordinate.model_validate(data["declared_coordinate"])
+                for key in ("declared_by", "declared_at", "stamp_digest"):
+                    if not isinstance(data[key], str):
+                        return None
+                blocks.append(path.stem)
         return tuple(sorted(blocks))
     except (OSError, KeyError, ValueError, TypeError):
         return None

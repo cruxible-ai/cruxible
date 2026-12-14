@@ -32,8 +32,9 @@ from cruxible_core.providers.automation_carry import parse_carry_line
 _STATE = DisposableState(
     "next/line-upgrades",
     """
-CREATE TABLE progress (singleton INTEGER PRIMARY KEY, generation INTEGER NOT NULL) STRICT;
-INSERT INTO progress VALUES(1,0);
+CREATE TABLE progress (singleton INTEGER PRIMARY KEY, generation INTEGER NOT NULL,
+ git_oid TEXT NOT NULL DEFAULT '') STRICT;
+INSERT INTO progress VALUES(1,0,'');
 CREATE TABLE lines (identity TEXT PRIMARY KEY, digest TEXT NOT NULL,
  procedure TEXT NOT NULL, builds TEXT NOT NULL) STRICT;
 CREATE TABLE disabled (identity TEXT PRIMARY KEY, line_id TEXT NOT NULL,
@@ -58,17 +59,37 @@ def catch_up(instance: Any, *, through: int | None = None) -> None:
     """
 
     with instance.accepted_history_reader() as history:
-        end = history.sequence if through is None else min(through, history.sequence)
+        head = history.sequence
+        end = head if through is None else min(through, head)
+        end_oid = history.generation(end).git_oid
         with _STATE.open(instance, create=False) as ro:
             if ro is not None:
-                (cursor,) = ro.execute("SELECT generation FROM progress").fetchone()
-                if int(cursor) >= end:
+                cursor_raw, cursor_oid = ro.execute(
+                    "SELECT generation,git_oid FROM progress"
+                ).fetchone()
+                cursor = int(cursor_raw)
+                rewound = cursor > head or (
+                    bool(cursor_oid) and history.generation(cursor).git_oid != cursor_oid
+                )
+                if not rewound and cursor >= end:
                     return
         with _STATE.open(instance) as connection:
             assert connection is not None
-            (cursor,) = connection.execute("SELECT generation FROM progress").fetchone()
-            if int(cursor) >= end:
+            cursor_raw, cursor_oid = connection.execute(
+                "SELECT generation,git_oid FROM progress"
+            ).fetchone()
+            cursor = int(cursor_raw)
+            rewound = cursor > head or (
+                bool(cursor_oid) and history.generation(cursor).git_oid != cursor_oid
+            )
+            if not rewound and cursor >= end:
+                if not cursor_oid and end == 0:
+                    connection.execute("UPDATE progress SET generation=?,git_oid=?", (0, end_oid))
                 return
+            if rewound:
+                for table in ("lines", "disabled", "unenabled"):
+                    connection.execute(f"DELETE FROM {table}")
+                cursor = 0
             opened: dict[str, str] = {}
 
             def accepted_at(git_oid: str) -> str:
@@ -156,7 +177,7 @@ def catch_up(instance: Any, *, through: int | None = None) -> None:
                         "INSERT OR REPLACE INTO lines VALUES(?,?,?,?)",
                         (version.identity, version.artifact_digest, procedure_reference, builds),
                     )
-            connection.execute("UPDATE progress SET generation=?", (end,))
+            connection.execute("UPDATE progress SET generation=?,git_oid=?", (end, end_oid))
 
 
 def _ever_enabled(instance: Any, line_id: str) -> bool:
@@ -262,7 +283,7 @@ def disabled_upgrades(instance: Any) -> tuple[tuple[str, str], ...]:
     if not dispatch_root(instance).exists():
         return tuple((str(identity), str(procedure)) for identity, _lid, _dig, procedure in rows)
     result: list[tuple[str, str]] = []
-    to_delete: list[str] = []
+    to_delete: list[tuple[str, str]] = []
     with LineDispatchStore(instance).locked() as dispatch:
         for identity, line_id, digest, procedure in rows:
             enabled = dispatch.execute(
@@ -271,14 +292,15 @@ def disabled_upgrades(instance: Any) -> tuple[tuple[str, str], ...]:
                 (line_id, digest),
             ).fetchone()
             if enabled is not None:
-                to_delete.append(str(identity))
+                to_delete.append((str(identity), str(digest)))
             else:
                 result.append((str(identity), str(procedure)))
     if to_delete:
         with _STATE.open(instance) as connection:
             assert connection is not None
             connection.executemany(
-                "DELETE FROM disabled WHERE identity=?", ((identity,) for identity in to_delete)
+                "DELETE FROM disabled WHERE identity=? AND digest=?",
+                to_delete,
             )
     return tuple(result)
 

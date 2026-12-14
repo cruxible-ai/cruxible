@@ -1187,8 +1187,8 @@ def line_triggers(
     return tuple(triggers)
 
 
-# Per instance root and Trigger version: the instant that version was accepted.
-_TRIGGER_ACCEPTED_AT: OrderedDict[tuple[str, str], datetime] = OrderedDict()
+# Per instance root, accepted generation oid, and Trigger version: acceptance instant.
+_TRIGGER_ACCEPTED_AT: OrderedDict[tuple[str, str, str], datetime] = OrderedDict()
 _TRIGGER_ACCEPTED_AT_CAPACITY = 4096
 
 
@@ -1196,14 +1196,11 @@ def trigger_accepted_at(instance: PlaybillInstance, trigger: AcceptedTrigger) ->
     """When this exact Trigger version was accepted: the floor of every instant it fires.
 
     No Trigger fires retroactively, so its timer starts here and a successor's
-    starts again from its own acceptance. Accepted history is immutable, so the
-    instant is read once per version.
+    starts again from its own acceptance. Keying by the accepted occurrence's
+    ``git_oid`` prevents an instance recreated at the same root with identical
+    Trigger bytes from inheriting the previous instance's acceptance instant.
     """
 
-    key = (str(instance.root), trigger.artifact_digest)
-    cached = memo_get(_TRIGGER_ACCEPTED_AT, key)
-    if cached is not None:
-        return cached
     with instance.accepted_history_reader() as history:
         occurrence = history.artifact(
             trigger.artifact_digest, identity=trigger.trigger.identity.qualified
@@ -1211,6 +1208,10 @@ def trigger_accepted_at(instance: PlaybillInstance, trigger: AcceptedTrigger) ->
         if occurrence is None:
             raise ExecutionError("Trigger version has no accepted occurrence")
         generation = history.generation(occurrence.occurrence_sequence)
+    key = (str(instance.root), generation.git_oid, trigger.artifact_digest)
+    cached = memo_get(_TRIGGER_ACCEPTED_AT, key)
+    if cached is not None:
+        return cached
     accepted_at = instance.accepted_evaluation_time(generation.git_oid)
     memo_put(_TRIGGER_ACCEPTED_AT, key, accepted_at, capacity=_TRIGGER_ACCEPTED_AT_CAPACITY)
     return accepted_at

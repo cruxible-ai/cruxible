@@ -588,6 +588,24 @@ class _ReleasedSnapshot:
 _RELEASED = _ReleasedSnapshot()
 
 
+def _prefix_upper_bound(prefix: str) -> str | None:
+    """Smallest valid Unicode scalar string strictly above every ``prefix`` match.
+
+    Carries backward across ``U+10FFFF`` and skips UTF-16 surrogates
+    (``U+D800..U+DFFF``) so the bound is always valid UTF-8 for SQLite range
+    queries. Returns ``None`` only when every character in ``prefix`` is
+    ``U+10FFFF`` (in which case ``>= prefix`` has no upper bound).
+    """
+
+    for idx in range(len(prefix) - 1, -1, -1):
+        code = ord(prefix[idx])
+        if code == 0x10FFFF:
+            continue
+        next_code = 0xE000 if 0xD7FF <= code <= 0xDFFF else code + 1
+        return prefix[:idx] + chr(next_code)
+    return None
+
+
 class HistoryReader:
     """A transaction-scoped reader. Locations identify retained bytes, not liveness."""
 
@@ -895,17 +913,52 @@ class HistoryReader:
     def touched_under(self, prefix: str, low: int, high: int) -> bool:
         """Whether a change record in ``(low, high]`` touched a member path under ``prefix``.
 
-        Reads only the change records of that range (the primary key orders them
-        by generation), stopping at the first match.
+        For small generation spans (up to 16 generations), seeks
+        ``member_revision_counts`` by ``PRIMARY KEY(sequence, path)`` so even a
+        generation with thousands of unrelated members costs O(1). For wider
+        spans, seeks ``accepted_member_locations`` via ``members_by_path`` over
+        only the ``prefix`` path range.
         """
 
         if not 0 <= low <= high <= self.sequence:
             raise FormatError("generation is outside requested accepted history")
-        row = self._connection.execute(
-            "SELECT 1 FROM accepted_member_locations WHERE sequence>? AND sequence<=? "
-            "AND substr(member_path,1,?)=? LIMIT 1",
-            (low, high, len(prefix), prefix),
-        ).fetchone()
+        if low == high:
+            return False
+        if not prefix:
+            row = self._connection.execute(
+                "SELECT 1 FROM accepted_member_locations WHERE sequence>? AND sequence<=? LIMIT 1",
+                (low, high),
+            ).fetchone()
+            return row is not None
+        upper = _prefix_upper_bound(prefix)
+        if high - low <= 16:
+            for seq in range(low + 1, high + 1):
+                if upper is not None:
+                    row = self._connection.execute(
+                        "SELECT 1 FROM member_revision_counts "
+                        "WHERE sequence=? AND path>=? AND path<? LIMIT 1",
+                        (seq, prefix, upper),
+                    ).fetchone()
+                else:
+                    row = self._connection.execute(
+                        "SELECT 1 FROM member_revision_counts WHERE sequence=? AND path>=? LIMIT 1",
+                        (seq, prefix),
+                    ).fetchone()
+                if row is not None:
+                    return True
+            return False
+        if upper is not None:
+            row = self._connection.execute(
+                "SELECT 1 FROM accepted_member_locations INDEXED BY members_by_path "
+                "WHERE member_path>=? AND member_path<? AND sequence>? AND sequence<=? LIMIT 1",
+                (prefix, upper, low, high),
+            ).fetchone()
+        else:
+            row = self._connection.execute(
+                "SELECT 1 FROM accepted_member_locations INDEXED BY members_by_path "
+                "WHERE member_path>=? AND sequence>? AND sequence<=? LIMIT 1",
+                (prefix, low, high),
+            ).fetchone()
         return row is not None
 
     def touched_paths_under(
@@ -1215,9 +1268,8 @@ class HistoryReader:
             return tuple(v for v in self.versions_at(0) if v.path.startswith(unique))
         found: dict[tuple[str, str], ArtifactVersionLocation] = {}
         for prefix in unique:
-            last_ord = ord(prefix[-1])
-            if last_ord < 0x10FFFF:
-                upper = prefix[:-1] + chr(last_ord + 1)
+            upper = _prefix_upper_bound(prefix)
+            if upper is not None:
                 rows = self._connection.execute(
                     "SELECT v.identity,v.artifact_digest,v.occurrence_sequence,"
                     "v.path,v.predecessor_digest,v.artifact_revision "

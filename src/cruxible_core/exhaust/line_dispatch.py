@@ -37,7 +37,7 @@ _LOCK = threading.RLock()
 _FENCE = "line-dispatch-local-v1"
 #: Disposable SQLite projection schema version; bumped whenever tables, indexes,
 #: or tally triggers change so older projections rebuild cleanly from the journal.
-_PROJECTION_VERSION = 4
+_PROJECTION_VERSION = 5
 OUTSTANDING_OBLIGATION_STATES: tuple[str, ...] = (
     "pending",
     "proposal_open",
@@ -147,11 +147,14 @@ CREATE TABLE IF NOT EXISTS evaluated (
  since_us INTEGER NOT NULL, until_us INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS evaluated_by_line ON evaluated(line_id,epoch);
 CREATE INDEX IF NOT EXISTS evaluated_by_line_until ON evaluated(line_id,epoch,until_us);
--- Maintained uncovered restart gaps per (Line, epoch): line_attention reads only
--- active uncovered gaps instead of re-parsing historical session/evaluated rows.
+-- Maintained uncovered restart gaps per (Line, epoch): strictly pairwise disjoint
+-- half-open intervals [since_us, until_us) indexed by (line_id, epoch, since_us, until_us)
+-- so both line_attention and _cover_gaps overlap lookups stay O(log G + matches).
 CREATE TABLE IF NOT EXISTS coverage_gaps (
- line_id TEXT NOT NULL, epoch INTEGER NOT NULL, since TEXT NOT NULL, until TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS coverage_gaps_by_line ON coverage_gaps(line_id,epoch);
+ line_id TEXT NOT NULL, epoch INTEGER NOT NULL, since TEXT NOT NULL, until TEXT NOT NULL,
+ since_us INTEGER NOT NULL, until_us INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS coverage_gaps_by_line
+ ON coverage_gaps(line_id,epoch,since_us,until_us);
 CREATE TABLE IF NOT EXISTS open_proposals (
  line_id TEXT NOT NULL, node_id TEXT NOT NULL, proposal_id TEXT NOT NULL,
  signature TEXT NOT NULL, superseded TEXT, PRIMARY KEY(line_id,node_id));
@@ -776,6 +779,44 @@ class LineDispatchStore:
         )
 
     @staticmethod
+    def _overlapping_gaps(
+        conn: sqlite3.Connection,
+        line_id: str,
+        epoch: int,
+        start_us: int,
+        end_us: int,
+    ) -> list[tuple[int, str, str, int, int]]:
+        """All pairwise-disjoint coverage gaps overlapping ``[start_us, end_us)``.
+
+        Because stored gaps for ``(line_id, epoch)`` are pairwise disjoint, at most
+        one gap with ``since_us < start_us`` can extend past ``start_us`` (the one
+        with maximum ``since_us < start_us``), and every other overlapping gap lies
+        in ``start_us <= since_us < end_us``. Both seeks use ``coverage_gaps_by_line``
+        so disjoint evaluations cost O(log G) regardless of unrelated gap count.
+        """
+        if start_us >= end_us:
+            return []
+        found: list[tuple[int, str, str, int, int]] = []
+        prior = conn.execute(
+            "SELECT rowid,since,until,since_us,until_us FROM coverage_gaps "
+            "INDEXED BY coverage_gaps_by_line "
+            "WHERE line_id=? AND epoch=? AND since_us<? ORDER BY since_us DESC LIMIT 1",
+            (line_id, epoch, start_us),
+        ).fetchone()
+        if prior is not None and int(prior[4]) > start_us:
+            found.append(
+                (int(prior[0]), str(prior[1]), str(prior[2]), int(prior[3]), int(prior[4]))
+            )
+        for row in conn.execute(
+            "SELECT rowid,since,until,since_us,until_us FROM coverage_gaps "
+            "INDEXED BY coverage_gaps_by_line "
+            "WHERE line_id=? AND epoch=? AND since_us>=? AND since_us<?",
+            (line_id, epoch, start_us, end_us),
+        ):
+            found.append((int(row[0]), str(row[1]), str(row[2]), int(row[3]), int(row[4])))
+        return found
+
+    @staticmethod
     def _record_rollover_gap(
         conn: sqlite3.Connection, stopped: dict[str, Any], opened: dict[str, Any]
     ) -> None:
@@ -807,10 +848,38 @@ class LineDispatchStore:
             if not remaining:
                 return
         for low, high in remaining:
-            conn.execute(
-                "INSERT INTO coverage_gaps VALUES(?,?,?,?)",
-                (line_id, epoch, format_datetime(low), format_datetime(high)),
-            )
+            # Subtract any existing overlapping gaps so coverage_gaps stays strictly
+            # pairwise disjoint even under non-monotonic session timestamps.
+            pieces = [(low, high)]
+            for _rowid, raw_since, raw_until, _s_us, _u_us in LineDispatchStore._overlapping_gaps(
+                conn, line_id, epoch, _utc_microseconds(low), _utc_microseconds(high)
+            ):
+                existing_since = parse_datetime(raw_since)
+                existing_until = parse_datetime(raw_until)
+                assert existing_since is not None and existing_until is not None
+                pieces = [
+                    part
+                    for p_low, p_high in pieces
+                    for part in (
+                        (p_low, min(p_high, existing_since)),
+                        (max(p_low, existing_until), p_high),
+                    )
+                    if part[0] < part[1]
+                ]
+                if not pieces:
+                    break
+            for p_low, p_high in pieces:
+                conn.execute(
+                    "INSERT INTO coverage_gaps VALUES(?,?,?,?,?,?)",
+                    (
+                        line_id,
+                        epoch,
+                        format_datetime(p_low),
+                        format_datetime(p_high),
+                        _utc_microseconds(p_low),
+                        _utc_microseconds(p_high),
+                    ),
+                )
 
     @staticmethod
     def _cover_gaps(
@@ -822,11 +891,10 @@ class LineDispatchStore:
     ) -> None:
         if eval_since >= eval_until:
             return
-        rows = conn.execute(
-            "SELECT rowid,since,until FROM coverage_gaps WHERE line_id=? AND epoch=?",
-            (line_id, epoch),
-        ).fetchall()
-        for rowid, raw_since, raw_until in rows:
+        rows = LineDispatchStore._overlapping_gaps(
+            conn, line_id, epoch, _utc_microseconds(eval_since), _utc_microseconds(eval_until)
+        )
+        for rowid, raw_since, raw_until, _s_us, _u_us in rows:
             gap_since = parse_datetime(raw_since)
             gap_until = parse_datetime(raw_until)
             assert gap_since is not None and gap_until is not None
@@ -839,8 +907,15 @@ class LineDispatchStore:
             ):
                 if low < high:
                     conn.execute(
-                        "INSERT INTO coverage_gaps VALUES(?,?,?,?)",
-                        (line_id, epoch, format_datetime(low), format_datetime(high)),
+                        "INSERT INTO coverage_gaps VALUES(?,?,?,?,?,?)",
+                        (
+                            line_id,
+                            epoch,
+                            format_datetime(low),
+                            format_datetime(high),
+                            _utc_microseconds(low),
+                            _utc_microseconds(high),
+                        ),
                     )
 
     def append(

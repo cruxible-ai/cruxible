@@ -390,6 +390,7 @@ class EvidencePart:
                 return
             through = min(head, cursor + GENERATION_BATCH)
             captures: set[str] = set()
+            unchanged_digests: set[str] = set()
             touched_claims: set[str] = set()
             claims_losing_citations: set[str] = set()
             for sequence in range(cursor + 1, through + 1):
@@ -417,6 +418,7 @@ class EvidencePart:
                                 captures.update(current_digests)
                             else:
                                 captures.update(current_digests - old_digests)
+                                unchanged_digests.update(current_digests & old_digests)
                                 if old_digests - current_digests:
                                     claims_losing_citations.add(version.identity)
                     elif version.path.startswith("claim-evidence/"):
@@ -438,15 +440,20 @@ class EvidencePart:
                                     captures.update(att_digests)
                                 else:
                                     captures.update(att_digests - old_digests)
+                                    unchanged_digests.update(att_digests & old_digests)
                                     if old_digests - att_digests:
                                         claims_losing_citations.add(claim_id)
                         elif att_digests:
                             claims_losing_citations.add(claim_id)
         erased_refresh: set[str] = set()
+        has_findings = False
         if touched_claims:
             sorted_touched = sorted(touched_claims)
             with _STATE.open(instance, create=False) as ro:
                 if ro is not None:
+                    has_findings = (
+                        ro.execute("SELECT 1 FROM findings LIMIT 1").fetchone() is not None
+                    )
                     for start in range(0, len(sorted_touched), 500):
                         chunk = sorted_touched[start : start + 500]
                         placeholders = ",".join("?" for _ in chunk)
@@ -458,13 +465,38 @@ class EvidencePart:
                             erased_refresh.add(str(claim_identity))
             if claims_losing_citations and erasure_journal_present(instance):
                 erased_refresh.update(claims_losing_citations)
-        if erased_refresh:
+        if erased_refresh or (has_findings and touched_claims):
+            # Healthy instances have 0 rows in ``findings`` so unchanged citations
+            # are skipped without binding a projection. When known-negative findings
+            # exist, selectively requeue only the revised Claim's currently negative
+            # citations so repaired evidence clears stale findings on revision.
+            candidate_negative: set[str] = set(unchanged_digests)
             with instance.bind_accepted_projection(instance.accepted_coordinate()) as projection:
                 for identity in sorted(erased_refresh):
                     captures.update(
                         str(use["capture_digest"])
                         for use in projection.citations.owner_uses("Claim", identity)
                     )
+                if has_findings:
+                    for identity in sorted(touched_claims - erased_refresh):
+                        candidate_negative.update(
+                            str(use["capture_digest"])
+                            for use in projection.citations.owner_uses("Claim", identity)
+                        )
+            if has_findings and candidate_negative:
+                sorted_candidates = sorted(candidate_negative - captures)
+                if sorted_candidates:
+                    with _STATE.open(instance, create=False) as ro:
+                        if ro is not None:
+                            for start in range(0, len(sorted_candidates), 500):
+                                chunk = sorted_candidates[start : start + 500]
+                                placeholders = ",".join("?" for _ in chunk)
+                                for (digest,) in ro.execute(
+                                    "SELECT DISTINCT capture_digest FROM findings "
+                                    f"WHERE capture_digest IN ({placeholders})",
+                                    chunk,
+                                ):
+                                    captures.add(str(digest))
         evaluated_at = (
             instance.accepted_evaluation_time(instance.accepted_coordinate().git_oid)
             if captures

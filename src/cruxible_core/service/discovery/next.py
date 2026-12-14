@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import stat
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -7070,13 +7072,28 @@ _DEFAULT_REGISTERED_BLOCKS = _registered_blocks
 def _registered_blocks_for_sources(
     instance: PlaybillInstance, source_ids: Sequence[str]
 ) -> frozenset[tuple[str, str]] | None:
-    """Resolve registered block identities only for ``source_ids`` (fail-closed ``None``)."""
+    """Resolve registered block identities only for ``source_ids`` (fail-closed ``None``).
+
+    Verifies that the declaration root itself is accessible and enumerable in O(1)
+    (without scanning all ``B_total`` unrelated source directories) before reading
+    declarations only for the observed ``source_ids``.
+    """
 
     decl_root = _declaration_root(instance)
     try:
-        if not decl_root.is_dir():
-            return frozenset()
+        root_stat = os.stat(decl_root)
+    except FileNotFoundError:
+        return frozenset()
     except OSError:
+        return None
+    if not stat.S_ISDIR(root_stat.st_mode):
+        return None
+    try:
+        fd = os.open(decl_root, os.O_RDONLY | os.O_DIRECTORY)
+        os.close(fd)
+    except OSError:
+        return None
+    if not os.access(decl_root, os.R_OK | os.X_OK):
         return None
     pairs: set[tuple[str, str]] = set()
     for source_id in dict.fromkeys(source_ids):
@@ -7214,6 +7231,7 @@ def _projection_items(
         verdicts_by_identity=verdicts_by_identity,
         resolution_statuses=resolution_statuses,
         backed_states=None if served is None else served.backed,
+        registered_blocks=registrations,
     )
     for source in sources:
         for marker in source.marker_summaries:

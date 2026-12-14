@@ -637,10 +637,149 @@ def test_h12_evidence_part_skips_unchanged_citations_on_claim_revision(tmp_path:
     small = _measure_h12(tmp_path / "k4", 4)
     large = _measure_h12(tmp_path / "k40", 40)
 
-    # 1 new Capture => at most 2 CAS reads (1 envelope via read_availability + 1 body).
-    assert small["cas_body_reads"] <= 2, small
-    assert large["cas_body_reads"] == small["cas_body_reads"], (small, large)
+    # 1 new Capture => exactly 2 CAS reads (1 envelope via read_availability + 1 body):
+    # strictly verifying the newly added digest was actually read (never 0) and unchanged
+    # citations were skipped across K=4 vs K=40.
+    assert small["cas_body_reads"] == 2, small
+    assert large["cas_body_reads"] == 2, (small, large)
     assert large["sql_vm_steps"] <= int(small["sql_vm_steps"] * 1.5) + 500, (small, large)
+
+
+def test_h6_unsubscribed_unavailable_capture_backfill_cold_parity(tmp_path: Path) -> None:
+    """R1 #2: 0 subscribers must not eagerly project unavailable landings into unattributed."""
+
+    from cruxible_core.service.procedures.procedure_runs import _journal, _stream
+
+    instance, owner, capture = served._world(tmp_path)
+    # 1. Drain with 0 event contracts.
+    _drain_part(instance, PREDICTION_PART, now=served.PREDICTED_AT)
+
+    # 2. Land a Capture matching _SELECTOR_A, then make its payload unavailable.
+    ev_a = _land_produced_capture(
+        instance,
+        contract_digest=_SELECTOR_A.capture_contract_digest,
+        at=served.PREDICTED_AT + timedelta(minutes=2),
+        run="unsubscribed-unavailable",
+    )
+    journal, _ = _journal(instance)
+    (stored,) = journal.select_records(
+        _stream(instance), partition_id=ev_a.partition_id, first_sequence=ev_a.sequence
+    )
+    payload_path = instance.body_store()._path(stored.record.payload_digest)
+    original_payload = payload_path.read_bytes()
+    payload_path.unlink()
+
+    # 3. With 0 event contracts, match + due must not eagerly project the unavailable record.
+    PREDICTION_PART.match(
+        instance, now=served.PREDICTED_AT + timedelta(minutes=3), daemon_id="daemon"
+    )
+    assert (
+        tuple(PREDICTION_PART.due(instance, now=served.PREDICTED_AT + timedelta(minutes=3))) == ()
+    )
+
+    # 4. Restore the payload, then add the first matching event contract and drain.
+    payload_path.write_bytes(original_payload)
+    _accept_event_contracts(
+        instance,
+        owner,
+        capture,
+        specs=[("first-subscriber", _SELECTOR_A)],
+        timestamp="2026-09-02T12:04:00.000000Z",
+        proposal_name="first-subscriber",
+    )
+    _drain_part(instance, PREDICTION_PART, now=served.PREDICTED_AT + timedelta(minutes=5))
+    incremental = settleable_windows(
+        instance, evaluation_time=served.PREDICTED_AT + timedelta(days=1)
+    )
+    assert [(w.contract.identity.name, w.window.event) for w in incremental] == [
+        ("first-subscriber", ev_a)
+    ]
+
+    # 5. Cold rebuild parity: deleting both predictions state and journal index matches exactly.
+    predictions._STATE.path(instance).unlink(missing_ok=True)
+    journal.index.path.unlink(missing_ok=True)
+    _drain_part(instance, PREDICTION_PART, now=served.PREDICTED_AT + timedelta(minutes=6))
+    cold = settleable_windows(instance, evaluation_time=served.PREDICTED_AT + timedelta(days=1))
+    assert [(w.contract.identity.name, w.window.event) for w in cold] == [
+        (w.contract.identity.name, w.window.event) for w in incremental
+    ]
+
+
+def test_h12_read_availability_propagates_landing_log_cas_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1 #3: operational CasError from landings.note must propagate, not return 'corrupt'."""
+
+    from cruxible_client.contracts.errors import CasError
+    from cruxible_core.storage.landing_log import LandingLog
+
+    instance, _target_claim_id, captures, _pins = _seed_claim_with_k_citations(tmp_path, 2)
+    store = instance.body_store()
+    valid_digest = captures[0]
+
+    def fail_note(*_args: Any, **_kwargs: Any) -> bool:
+        raise CasError("landing log header missing")
+
+    monkeypatch.setattr(LandingLog, "note", fail_note)
+    with pytest.raises(CasError, match="landing log header missing"):
+        store.read_availability(valid_digest, access=_READ)
+
+    # Through EvidencePart._check, operational failure propagates and writes no false finding.
+    with pytest.raises(CasError, match="landing log header missing"):
+        EVIDENCE_PART._check(instance, [valid_digest], now=_NOW + timedelta(minutes=5))
+    assert evidence_findings(instance) == ()
+
+
+def test_h12_value_only_revision_clears_repaired_stale_negative_finding(tmp_path: Path) -> None:
+    """R1 #4: repairing a negative citation + value-only Claim revision clears stale finding."""
+
+    instance, target_claim_id, captures, _pins = _seed_claim_with_k_citations(tmp_path, 4)
+    store = instance.body_store()
+    target_cap = captures[0]
+    env_path = store._path(target_cap)
+    original_env = env_path.read_bytes()
+
+    # 1. Record a missing finding via daily sweep.
+    env_path.unlink()
+    sweep_at = _NOW + timedelta(days=1, minutes=5)
+    fire_internal_triggers(instance, now=sweep_at)
+    _drain_part(instance, EVIDENCE_PART, now=sweep_at)
+    assert {(f.capture_digest, f.part, f.state) for f in evidence_findings(instance)} == {
+        (target_cap, "envelope", "missing")
+    }
+
+    # 2. Repair the missing envelope on disk, then submit a value-only Claim revision
+    #    (all citations unchanged).
+    env_path.write_bytes(original_env)
+    head = instance.accepted_coordinate()
+    cur_claim = parse_claim(
+        instance.blob_at(head.git_oid, claim_path(target_claim_id)) or b"",
+        path=claim_path(target_claim_id),
+    )
+    rev_claim = cur_claim.model_copy(
+        update={
+            "statement": cur_claim.statement.model_copy(
+                update={"object": cur_claim.statement.object.model_copy(update={"value": "done"})}
+            ),
+            "lifecycle": ArtifactLifecycle(
+                state="live",
+                predecessor_digest=claim_artifact_digest(cur_claim).tagged,
+            ),
+        }
+    )
+    _submit_and_activate(
+        instance,
+        {claim_path(target_claim_id): render_claim(rev_claim)},
+        name="revise-after-repair",
+        timestamp="2026-09-06T12:10:00.000000Z",
+    )
+
+    # 3. Draining EvidencePart (without waiting for another sweep) re-verifies ONLY the
+    #    1 previously negative Capture (2 CAS reads: envelope + body) and clears the finding.
+    with counting(instance.root) as window:
+        _drain_part(instance, EVIDENCE_PART, now=sweep_at + timedelta(minutes=10))
+    assert evidence_findings(instance) == ()
+    assert window.counts["cas_body_reads"] == 2, window.counts
 
 
 def test_h12_evidence_part_attachment_and_sweep_damage_recovery_parity(tmp_path: Path) -> None:
@@ -1073,3 +1212,253 @@ def test_h15_zero_dml_on_idle_match_due_and_caught_up_next_read(tmp_path: Path) 
         )
     next_dml = _dml_statements(next_window.statements)
     assert next_dml == {}, f"Unexpected DML on caught-up service_playbill_next: {next_dml}"
+
+
+def test_h14_recreated_instance_identical_trigger_bytes_refreshes_accepted_at(
+    tmp_path: Path,
+) -> None:
+    """R1 #6a: recreating at the same root with identical Trigger bytes uses the new timestamp."""
+
+    import shutil
+
+    from cruxible_client.contracts.triggers import AcceptedTrigger
+    from cruxible_core.service.procedures.procedure_runs import trigger_accepted_at
+
+    inst_dir = tmp_path / "same-root-trigger"
+    inst_dir.mkdir(parents=True, exist_ok=True)
+    trig = _action_trigger("identical-bytes-trigger", interval_seconds=1800)
+    trig_bytes = render_trigger(trig)
+    accepted_trig = AcceptedTrigger(
+        path=trigger_path(trig.identity.name),
+        trigger=trig,
+        artifact_digest=trigger_digest(trig).tagged,
+    )
+
+    # Instance 1: accept Trigger at t1.
+    inst1, owner1 = initialize_local(inst_dir)
+    tree1 = inst1.tree_at(inst1.accepted_coordinate().git_oid)
+    tree1[trigger_path(trig.identity.name)] = trig_bytes
+    _accept_tree(
+        inst1,
+        owner1,
+        tree1,
+        timestamp="2026-09-02T12:01:00.000000Z",
+        proposal_name="accept-t1",
+    )
+    t1 = datetime(2026, 9, 2, 12, 1, tzinfo=UTC)
+    found1 = {t.trigger: t.accepted_at for t in internal_triggers(inst1)}
+    assert found1[trig.identity.qualified] == t1
+    assert trigger_accepted_at(inst1, accepted_trig) == t1
+
+    # Recreate brand-new instance at the EXACT same directory with IDENTICAL Trigger bytes at t2.
+    shutil.rmtree(inst_dir)
+    inst_dir.mkdir(parents=True, exist_ok=True)
+    inst2, owner2 = initialize_local(inst_dir)
+    tree2 = inst2.tree_at(inst2.accepted_coordinate().git_oid)
+    tree2[trigger_path(trig.identity.name)] = trig_bytes
+    _accept_tree(
+        inst2,
+        owner2,
+        tree2,
+        timestamp="2026-09-03T18:30:00.000000Z",
+        proposal_name="accept-t2",
+    )
+    t2 = datetime(2026, 9, 3, 18, 30, tzinfo=UTC)
+    # Without clearing _TRIGGERS or _TRIGGER_ACCEPTED_AT, both must report t2!
+    found2 = {t.trigger: t.accepted_at for t in internal_triggers(inst2)}
+    assert found2[trig.identity.qualified] == t2
+    assert trigger_accepted_at(inst2, accepted_trig) == t2
+
+
+def test_h15_line_projections_rebuild_on_history_rewind(tmp_path: Path) -> None:
+    """R1 #6b: history rewind 3 -> 1 -> 2 rebuilds line_upgrades & line_inputs cleanly."""
+
+    import shutil
+
+    from cruxible_client.contracts.procedures.line_specs import line_spec_path, render_line_spec
+    from cruxible_client.contracts.triggers import GenerationAcceptedSchedule
+    from cruxible_core.consumers.next.line_upgrades import unenabled_lines
+    from tests.test_procedures.test_line_arming import line_world
+
+    # 1. Seed a base Line world (seq >= 1), snapshot a clean copy at that sequence,
+    #    then accept two additional Line generations (+1, +2) on top.
+    dir_a = tmp_path / "inst"
+    dir_a.mkdir(parents=True, exist_ok=True)
+    inst_a, base_line, _accepted, owner_a = line_world(
+        dir_a, GenerationAcceptedSchedule(), with_owner=True
+    )
+    base_name = base_line.identity.qualified
+    with inst_a.accepted_history_reader() as h:
+        seq_base = h.sequence
+    snap_dir = tmp_path / "snap-base"
+    shutil.copytree(dir_a, snap_dir)
+
+    def _add_line(inst: PlaybillInstance, name: str, *, ts: str, proposal: str) -> None:
+        spec = base_line.model_copy(update={"identity": ArtifactIdentity(kind="Line", name=name)})
+        tree = inst.tree_at(inst.accepted_coordinate().git_oid)
+        tree[line_spec_path(name)] = render_line_spec(spec)
+        _accept_tree(inst, owner_a, tree, timestamp=ts, proposal_name=proposal)
+
+    _add_line(inst_a, "line-gen2-old", ts="2026-09-02T12:10:00.000000Z", proposal="gen2-old")
+    _add_line(inst_a, "line-gen3-old", ts="2026-09-02T12:11:00.000000Z", proposal="gen3-old")
+    with inst_a.accepted_history_reader() as h:
+        seq3 = h.sequence
+        assert seq3 == seq_base + 2
+
+    line_upgrades.catch_up(inst_a)
+    line_inputs.catch_up(inst_a)
+    assert set(unenabled_lines(inst_a)) == {
+        base_name,
+        "Line:line-gen2-old",
+        "Line:line-gen3-old",
+    }
+
+    # Explicit bounded through < head on the SAME lineage must NOT wipe derived state.
+    line_upgrades.catch_up(inst_a, through=seq_base)
+    line_inputs.catch_up(inst_a, through=seq_base)
+    assert set(unenabled_lines(inst_a)) == {
+        base_name,
+        "Line:line-gen2-old",
+        "Line:line-gen3-old",
+    }
+
+    # 2. Simulate history rewind (seq_base+2 -> seq_base -> new seq_base+1) while retaining
+    #    disposable next/line-upgrades and next/line-inputs SQLite projections from seq_base+2!
+    upgrades_db = line_upgrades._STATE.path(inst_a).read_bytes()
+    inputs_db = line_inputs._STATE.path(inst_a).read_bytes()
+    rel_root = inst_a.root.relative_to(dir_a)
+    rewound = PlaybillInstance.open(snap_dir / rel_root, trust_root=inst_a.trust_root)
+    up_dst = line_upgrades._STATE.path(rewound)
+    up_dst.parent.mkdir(parents=True, exist_ok=True)
+    up_dst.write_bytes(upgrades_db)
+    in_dst = line_inputs._STATE.path(rewound)
+    in_dst.parent.mkdir(parents=True, exist_ok=True)
+    in_dst.write_bytes(inputs_db)
+
+    # Accept a brand-new Line at seq_base+1 on the rewound lineage.
+    _add_line(
+        rewound, "line-gen2-rewound", ts="2026-09-02T12:12:00.000000Z", proposal="gen2-rewound"
+    )
+    with rewound.accepted_history_reader() as h:
+        seq2_rewound = h.sequence
+        assert seq2_rewound == seq_base + 1 < seq3
+
+    # Catch-up must detect cursor > head, wipe stale seq3 rows, and fold new seq2_rewound!
+    line_upgrades.catch_up(rewound)
+    line_inputs.catch_up(rewound)
+    assert set(unenabled_lines(rewound)) == {base_name, "Line:line-gen2-rewound"}
+    with line_inputs._STATE.open(rewound, create=False) as conn:
+        assert conn is not None
+        assert conn.execute("SELECT generation FROM progress").fetchone() == (seq2_rewound,)
+
+
+def test_h14_touched_under_o1_across_unrelated_members_in_generation() -> None:
+    """R1 #7: HistoryReader.touched_under stays O(1) across 10/100/1000 unrelated members."""
+
+    import sqlite3
+
+    from cruxible_core.indexes.history.history_index import _SCHEMA, HistoryReader
+
+    def _measure(member_count: int) -> tuple[int, list[str]]:
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(_SCHEMA)
+        conn.execute(
+            "INSERT INTO accepted_generations VALUES "
+            "(0,'g0','s0','r0','c0',1,NULL,NULL,NULL,NULL,NULL)"
+        )
+        conn.execute(
+            "INSERT INTO accepted_generations VALUES "
+            "(1,'g1','s1','r1','c0',1,0,'cand1','owner','changesets/cs-1.json','d1')"
+        )
+        members = [
+            (1, idx, f"claims/{idx % 256:02x}/CLM-{idx:032x}.json", "claim", None, None, 0)
+            for idx in range(member_count)
+        ]
+        revs = [(1, m[2], 1) for m in members]
+        conn.executemany("INSERT INTO accepted_member_locations VALUES (?,?,?,?,?,?,?)", members)
+        conn.executemany("INSERT INTO member_revision_counts VALUES (?,?,?)", revs)
+        conn.execute("ANALYZE")
+
+        reader = HistoryReader(conn, sequence=1)
+        plan = [
+            str(r[3])
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT 1 FROM member_revision_counts "
+                "WHERE sequence=? AND path>=? AND path<? LIMIT 1",
+                (1, "triggers/", "triggers0"),
+            ).fetchall()
+        ]
+        steps = [0]
+
+        def tick() -> int:
+            steps[0] += 1
+            return 0
+
+        conn.set_progress_handler(tick, 1)
+        try:
+            assert reader.touched_under("triggers/", 0, 1) is False
+        finally:
+            conn.set_progress_handler(None, 0)
+
+        # Positive parity: adding a trigger path makes touched_under return True.
+        conn.execute(
+            "INSERT INTO accepted_member_locations VALUES "
+            "(1,?,'triggers/sweep.json','trigger',NULL,NULL,0)",
+            (member_count,),
+        )
+        conn.execute("INSERT INTO member_revision_counts VALUES (1,'triggers/sweep.json',1)")
+        assert reader.touched_under("triggers/", 0, 1) is True
+        conn.close()
+        return steps[0], plan
+
+    s10, plan = _measure(10)
+    s100, _ = _measure(100)
+    s1000, _ = _measure(1000)
+
+    assert any("member_revision_counts" in line for line in plan), plan
+    assert s1000 <= s10 * 1.5 + 30, (s10, s100, s1000)
+
+
+def test_h13_prefix_upper_bound_unicode_edge_cases() -> None:
+    """R1 #8: _prefix_upper_bound carries across U+10FFFF and skips UTF-16 surrogates."""
+
+    import sqlite3
+
+    from cruxible_core.indexes.history.history_index import _prefix_upper_bound
+
+    assert _prefix_upper_bound("triggers/") == "triggers0"
+    assert _prefix_upper_bound("a\U0010ffff") == "b"
+    assert _prefix_upper_bound("ab\U0010ffff\U0010ffff") == "ac"
+    assert _prefix_upper_bound("\U0010ffff") is None
+    assert _prefix_upper_bound("\U0010ffff\U0010ffff") is None
+    assert _prefix_upper_bound("a\ud7ff") == "a\ue000"
+    assert _prefix_upper_bound("\ud7ff\U0010ffff") == "\ue000"
+
+    # Verify SQLite UTF-8 range queries accept every generated bound and exclude non-matches.
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE t (p TEXT PRIMARY KEY) WITHOUT ROWID")
+    samples = [
+        "a\U0010ffff",
+        "a\U0010ffff/sub",
+        "b",
+        "a\ud7ff",
+        "a\ud7ff/sub",
+        "a\ue000",
+        "\U0010ffff/end",
+    ]
+    conn.executemany("INSERT INTO t VALUES (?)", ((s,) for s in samples))
+    for prefix in ("a\U0010ffff", "a\ud7ff", "\U0010ffff"):
+        upper = _prefix_upper_bound(prefix)
+        if upper is not None:
+            got = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT p FROM t WHERE p>=? AND p<? ORDER BY p", (prefix, upper)
+                )
+            ]
+        else:
+            got = [r[0] for r in conn.execute("SELECT p FROM t WHERE p>=? ORDER BY p", (prefix,))]
+        expected = sorted(s for s in samples if s.startswith(prefix))
+        assert got == expected, (prefix, upper, got, expected)
+    conn.close()

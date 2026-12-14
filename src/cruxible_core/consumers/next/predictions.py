@@ -629,8 +629,16 @@ class PredictionPart:
                 backfill_after is not None
                 or connection.execute("SELECT 1 FROM pending LIMIT 1").fetchone()
             )
-            captures = (
+            has_caught_up = (
                 capture_dispatched < capture_head
+                and connection.execute(
+                    "SELECT 1 FROM contracts INDEXED BY contracts_by_selector_identity "
+                    "WHERE selector_identity IS NOT NULL AND caught_up=1 LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+            captures = (
+                has_caught_up
                 or connection.execute(
                     "SELECT 1 FROM contracts INDEXED BY contracts_catching_up "
                     "WHERE selector_digest IS NOT NULL AND caught_up=0 LIMIT 1"
@@ -829,11 +837,40 @@ class PredictionPart:
             row = connection.execute(
                 "SELECT index_generation,capture_head,capture_dispatched FROM progress"
             ).fetchone()
-        if row is None:
-            return
-        generation, head, dispatched = row
-        if dispatched >= head:
-            return
+            if row is None:
+                return
+            generation, head, dispatched = row
+            if dispatched >= head:
+                return
+            has_caught_up = (
+                connection.execute(
+                    "SELECT 1 FROM contracts INDEXED BY contracts_by_selector_identity "
+                    "WHERE selector_identity IS NOT NULL AND caught_up=1 LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+        if not has_caught_up:
+            # No caught-up event contract depends on global dispatch for (dispatched, head].
+            # Advance the global cursor without eagerly projecting unsubscribed landings
+            # (an unavailable payload would otherwise land in capture_unattributed before
+            # its first subscriber exists); newly added contracts scan through head on catch-up.
+            with _STATE.open(instance) as connection:
+                assert connection is not None
+                current_gen, current_dispatched = connection.execute(
+                    "SELECT index_generation,capture_dispatched FROM progress"
+                ).fetchone()
+                if current_gen != generation or current_dispatched != dispatched:
+                    return
+                still_none = (
+                    connection.execute(
+                        "SELECT 1 FROM contracts INDEXED BY contracts_by_selector_identity "
+                        "WHERE selector_identity IS NOT NULL AND caught_up=1 LIMIT 1"
+                    ).fetchone()
+                    is None
+                )
+                if still_none:
+                    connection.execute("UPDATE progress SET capture_dispatched=?", (head,))
+                    return
         items, reached, complete = journal.index.landed_captures(
             stream,
             bodies=instance.body_store(),

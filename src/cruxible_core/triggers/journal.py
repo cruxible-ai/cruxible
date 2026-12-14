@@ -177,44 +177,59 @@ def journal_path(instance: Any) -> Path:
     return Path(instance.root) / str(instance.descriptor.storage.exhaust) / "triggers.sqlite3"
 
 
-# Per instance root: (accepted sequence, generation root, live internal Triggers).
-_TRIGGERS: OrderedDict[str, tuple[int, str, tuple[InternalTrigger, ...]]] = OrderedDict()
+# Per instance root: (accepted sequence, git oid, generation root, live internal Triggers).
+_TRIGGERS: OrderedDict[str, tuple[int, str, str, tuple[InternalTrigger, ...]]] = OrderedDict()
 _TRIGGERS_CAPACITY = 64
 
 
 def internal_triggers(instance: Any) -> tuple[InternalTrigger, ...]:
     """Every live Trigger aimed at an internal action or a Runbook at the accepted head.
 
-    Cached by ``(sequence, generation_root)`` per instance root. On an unchanged
-    generation root this returns without touching SQLite; when the head moves,
-    an O(1) ``history.touched_under("triggers/", cached_seq, head_seq)`` check
-    reuses the cached tuple across unrelated generations without binding a
-    projection or reading Trigger blobs.
+    Cached by ``(sequence, git_oid, generation_root)`` per instance root. On an
+    unchanged head coordinate this returns without touching SQLite; when the head
+    moves within the same lineage, an O(1) ``history.touched_under("triggers/",
+    cached_seq, head_seq)`` check reuses the cached tuple across unrelated
+    generations without binding a projection or reading Trigger blobs.
     """
 
     coordinate = instance.accepted_coordinate()
     key = str(instance.root)
     cached = memo_get(_TRIGGERS, key)
-    if cached is not None and cached[1] == coordinate.generation_root:
-        return cached[2]
+    if (
+        cached is not None
+        and cached[1] == coordinate.git_oid
+        and cached[2] == coordinate.generation_root
+    ):
+        return cached[3]
     head_seq: int | None = None
     with instance.accepted_history_reader() as history:
-        if history.generation(history.sequence).generation_root == coordinate.generation_root:
+        head_gen = history.generation(history.sequence)
+        if (
+            head_gen.git_oid == coordinate.git_oid
+            and head_gen.generation_root == coordinate.generation_root
+        ):
             head_seq = history.sequence
             if cached is not None:
-                cached_seq, cached_root, cached_triggers = cached
-                if (
-                    0 <= cached_seq < head_seq
-                    and history.generation(cached_seq).generation_root == cached_root
-                    and not history.touched_under("triggers/", cached_seq, head_seq)
-                ):
-                    memo_put(
-                        _TRIGGERS,
-                        key,
-                        (head_seq, coordinate.generation_root, cached_triggers),
-                        capacity=_TRIGGERS_CAPACITY,
-                    )
-                    return cached_triggers
+                cached_seq, cached_oid, cached_root, cached_triggers = cached
+                if 0 <= cached_seq < head_seq:
+                    prior_gen = history.generation(cached_seq)
+                    if (
+                        prior_gen.git_oid == cached_oid
+                        and prior_gen.generation_root == cached_root
+                        and not history.touched_under("triggers/", cached_seq, head_seq)
+                    ):
+                        memo_put(
+                            _TRIGGERS,
+                            key,
+                            (
+                                head_seq,
+                                coordinate.git_oid,
+                                coordinate.generation_root,
+                                cached_triggers,
+                            ),
+                            capacity=_TRIGGERS_CAPACITY,
+                        )
+                        return cached_triggers
     if head_seq is None:
         with instance.accepted_history_reader(
             at=AcceptedCoordinate.from_internal(coordinate)
@@ -246,7 +261,7 @@ def internal_triggers(instance: Any) -> tuple[InternalTrigger, ...]:
     memo_put(
         _TRIGGERS,
         key,
-        (head_seq, coordinate.generation_root, triggers),
+        (head_seq, coordinate.git_oid, coordinate.generation_root, triggers),
         capacity=_TRIGGERS_CAPACITY,
     )
     return triggers
