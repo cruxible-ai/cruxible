@@ -1512,3 +1512,659 @@ def test_staged_activation_rollback_preserves_concurrent_reuse_and_post_main_adv
         assert any(d.deployment_digest == dep_digest for d in operator._load_config().deployments)  # noqa: SLF001
     finally:
         gen.close()
+
+
+def test_accepted_provider_cas_index_atomic_and_monotonic_across_heads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 High #4a: older-coordinate reads never rewind the monotonic head index."""
+    from cruxible_core.providers.cas_code import (
+        _ACCEPTED_PROVIDER_CAS_INDEXES,
+        accepted_provider_paths_for_cas_digests,
+    )
+
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer_key = next(gen)
+    try:
+        transport = CruxibleClient(base_url="http://testserver")
+        transport._client._client = test_client  # noqa: SLF001
+        cx = Cruxible._from_client(transport, instance_id=instance_id, workspace=tmp_path / "ws")  # noqa: SLF001
+        with cx.tx(because="Seed schema for monotonic CAS index test") as seed:
+            seed.add_definitions(
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="w3c.feed_raw",
+                        shape="http_response",
+                        grade="observed",
+                    ),
+                )
+            )
+            seed.schema(W3CTicket)
+
+        src1 = b"def reduce_tickets(feed):\n    return [{'id': 'm1', 'status': 'open'}]\n"
+        src2 = b"def reduce_tickets(feed):\n    return [{'id': 'm2', 'status': 'closed'}]\n"
+        d1 = _sha256(src1)
+        d2 = _sha256(src2)
+        cx._client.store_body(instance_id, src1)
+        cx._client.store_body(instance_id, src2)
+
+        with request_permission_scope(PermissionMode.ADMIN):
+            r1 = playbill_api.playbill_write(
+                instance_id,
+                request=WriteRequest(
+                    definitions=_build_cas_python_bundle(
+                        cx,
+                        provider_name="w3c_mono_one",
+                        proc_name="w3c.mono_one_pipe",
+                        line_name="w3c.mono_one_line",
+                        source_bytes=src1,
+                    ),
+                    because="Accept provider 1",
+                ),
+            )
+        assert r1.status == "accepted"
+        instance = get_playbill_manager().get(instance_id)
+        head1 = instance.accepted_coordinate()
+
+        with request_permission_scope(PermissionMode.ADMIN):
+            r2 = playbill_api.playbill_write(
+                instance_id,
+                request=WriteRequest(
+                    definitions=_build_cas_python_bundle(
+                        cx,
+                        provider_name="w3c_mono_two",
+                        proc_name="w3c.mono_two_pipe",
+                        line_name="w3c.mono_two_line",
+                        source_bytes=src2,
+                    ),
+                    because="Accept provider 2",
+                ),
+            )
+        assert r2.status == "accepted"
+        head2 = instance.accepted_coordinate()
+        assert head2.git_oid != head1.git_oid
+
+        # Warm index at head2: sees both d1 and d2.
+        at_head2 = accepted_provider_paths_for_cas_digests(instance, head2, (d1, d2))
+        assert set(at_head2) == {d1, d2}
+        cached_index = _ACCEPTED_PROVIDER_CAS_INDEXES[instance]
+        head2_tree_oid = cached_index.providers_tree_oid
+        head2_seq = cached_index.head_sequence
+        assert head2_seq is not None
+
+        # Interleaved older-coordinate read at head1 returns only d1 and MUST NOT rewind index.
+        at_head1 = accepted_provider_paths_for_cas_digests(instance, head1, (d1, d2))
+        assert set(at_head1) == {d1}
+        assert cached_index.providers_tree_oid == head2_tree_oid
+        assert cached_index.head_sequence == head2_seq
+
+        # Subsequent head2 read hits the un-rewound index in O(1) with ZERO blob re-reads.
+        def _forbid_blob_read(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("head2 cache hit must not re-read blobs after head1 query")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(instance._ledger, "read_blob", _forbid_blob_read)  # noqa: SLF001
+            at_head2_again = accepted_provider_paths_for_cas_digests(instance, head2, (d1, d2))
+        assert set(at_head2_again) == {d1, d2}
+    finally:
+        gen.close()
+
+
+def test_withdrawing_provider_proposal_preserves_open_document_shared_cas_body(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 High #4b: withdrawing a Provider proposal keeps shared CAS bytes for open Docs/Sources."""
+    from cruxible_client.contracts.authoring.inputs import SourceInput
+    from cruxible_client.contracts.documents import DocumentLifecycle, DocumentShell
+    from cruxible_client.contracts.sources import SnapshotSourceSpec
+    from cruxible_core.providers.cas_code import sweep_unreferenced_proposal_code_blobs
+
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer_key = next(gen)
+    try:
+        transport = CruxibleClient(base_url="http://testserver")
+        transport._client._client = test_client  # noqa: SLF001
+        cx = Cruxible._from_client(transport, instance_id=instance_id, workspace=tmp_path / "ws")  # noqa: SLF001
+        with cx.tx(because="Seed schema for shared CAS body test") as seed:
+            seed.add_definitions(
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="w3c.feed_raw",
+                        shape="http_response",
+                        grade="observed",
+                    ),
+                )
+            )
+            seed.schema(W3CTicket)
+
+        # Shared bytes valid as both UTF-8 Document/Snapshot body AND stdlib Python reducer!
+        shared_doc_bytes = (
+            b"def reduce_tickets(feed):\n    return [{'id': 'doc1', 'status': 'open'}]\n"
+        )
+        shared_doc_digest = _sha256(shared_doc_bytes)
+        cx._client.store_body(instance_id, shared_doc_bytes)
+
+        shared_snap_bytes = (
+            b"def reduce_tickets(feed):\n    return [{'id': 'snap1', 'status': 'closed'}]\n"
+        )
+        shared_snap_digest = _sha256(shared_snap_bytes)
+        cx._client.store_body(instance_id, shared_snap_bytes)
+
+        # 1. Open Document proposal & open Snapshot Source proposal holding shared CAS bodies.
+        with request_permission_scope(PermissionMode.GOVERNED_WRITE):
+            doc_prop = playbill_api.playbill_propose_document(
+                instance_id,
+                shell=DocumentShell(
+                    identity="document:shared-doc",
+                    document_kind="note",
+                    title="Shared Body Doc",
+                    media_type="text/plain",
+                    body_digest=shared_doc_digest,
+                    governance_scope=("default",),
+                    lifecycle=DocumentLifecycle(revision=1),
+                ),
+                proposal_name="shared-doc-proposal",
+                accept="never",
+            )
+            snap_prop = playbill_api.playbill_write(
+                instance_id,
+                request=WriteRequest(
+                    definitions=(
+                        SourceInput(
+                            kind="source",
+                            source_id="shared-snap",
+                            spec=SnapshotSourceSpec(
+                                body_digest=shared_snap_digest,
+                                byte_length=len(shared_snap_bytes),
+                                label="shared.py",
+                            ),
+                        ),
+                    ),
+                    because="Open Snapshot Source proposal holding shared CAS body",
+                    accept="never",
+                ),
+            )
+            prov_doc_prop = playbill_api.playbill_write(
+                instance_id,
+                request=WriteRequest(
+                    definitions=_build_cas_python_bundle(
+                        cx,
+                        provider_name="w3c_shared_doc_prov",
+                        proc_name="w3c.shared_doc_pipe",
+                        line_name="w3c.shared_doc_line",
+                        source_bytes=shared_doc_bytes,
+                    ),
+                    because="Provider proposal sharing bytes with open Document proposal",
+                    accept="never",
+                ),
+            )
+            prov_snap_prop = playbill_api.playbill_write(
+                instance_id,
+                request=WriteRequest(
+                    definitions=_build_cas_python_bundle(
+                        cx,
+                        provider_name="w3c_shared_snap_prov",
+                        proc_name="w3c.shared_snap_pipe",
+                        line_name="w3c.shared_snap_line",
+                        source_bytes=shared_snap_bytes,
+                    ),
+                    because="Provider proposal sharing bytes with open Snapshot Source proposal",
+                    accept="never",
+                ),
+            )
+        assert doc_prop.proposal is not None and snap_prop.proposal is not None
+        doc_proposal_id = (
+            doc_prop.proposal["admission"]["proposal_id"]
+            if isinstance(doc_prop.proposal, dict)
+            else doc_prop.proposal.admission.proposal_id
+        )
+        assert prov_doc_prop.proposal is not None and prov_snap_prop.proposal is not None
+
+        instance = get_playbill_manager().get(instance_id)
+
+        # Withdraw both Provider proposals: shared bodies MUST remain present for open Doc & Source!
+        playbill_api.playbill_withdraw_proposal(
+            instance_id, prov_doc_prop.proposal.proposal_id, reason="withdraw doc-sharing provider"
+        )
+        playbill_api.playbill_withdraw_proposal(
+            instance_id,
+            prov_snap_prop.proposal.proposal_id,
+            reason="withdraw snap-sharing provider",
+        )
+        assert instance.body_store().availability(shared_doc_digest) == "present"
+        assert instance.body_store().availability(shared_snap_digest) == "present"
+
+        # Now withdraw the Document and Snapshot Source proposals -> sweep erases both cleanly!
+        playbill_api.playbill_withdraw_proposal(instance_id, doc_proposal_id, reason="withdraw doc")
+        playbill_api.playbill_withdraw_proposal(
+            instance_id, snap_prop.proposal.proposal_id, reason="withdraw snap"
+        )
+        erased = sweep_unreferenced_proposal_code_blobs(
+            instance,
+            candidate_digests=(shared_doc_digest, shared_snap_digest),
+        )
+        assert set(erased) == {shared_doc_digest, shared_snap_digest}
+        assert instance.body_store().availability(shared_doc_digest) == "missing"
+        assert instance.body_store().availability(shared_snap_digest) == "missing"
+    finally:
+        gen.close()
+
+
+def test_cas_gc_and_bounded_env_gc_explain_query_plan_zero_scans(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 High #5a: every SQL query in CAS GC and bounded env GC uses SEARCH (zero SCAN)."""
+    from cruxible_client.contracts.authoring.inputs import SourceInput
+    from cruxible_client.contracts.documents import DocumentLifecycle, DocumentShell
+    from cruxible_client.contracts.projection import AcceptedCoordinate
+    from cruxible_client.contracts.sources import SnapshotSourceSpec
+    from cruxible_core.service.proposals.proposals import _bound_inventory
+
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer_key = next(gen)
+    try:
+        transport = CruxibleClient(base_url="http://testserver")
+        transport._client._client = test_client  # noqa: SLF001
+        cx = Cruxible._from_client(transport, instance_id=instance_id, workspace=tmp_path / "ws")  # noqa: SLF001
+
+        doc_bytes = b"# accepted doc body\n"
+        snap_bytes = b"snapshot content\n"
+        doc_digest = _sha256(doc_bytes)
+        snap_digest = _sha256(snap_bytes)
+        cx._client.store_body(instance_id, doc_bytes)
+        cx._client.store_body(instance_id, snap_bytes)
+
+        with request_permission_scope(PermissionMode.ADMIN):
+            playbill_api.playbill_propose_document(
+                instance_id,
+                shell=DocumentShell(
+                    identity="document:eqp-doc",
+                    document_kind="note",
+                    title="EQP Doc",
+                    media_type="text/markdown",
+                    body_digest=doc_digest,
+                    governance_scope=("default",),
+                    lifecycle=DocumentLifecycle(revision=1),
+                ),
+                proposal_name="eqp-doc-proposal",
+                accept="if_allowed",
+            )
+            playbill_api.playbill_write(
+                instance_id,
+                request=WriteRequest(
+                    definitions=(
+                        CaptureContractInput(
+                            kind="capture_contract",
+                            capture_contract=CaptureContractInputRecord(
+                                name="w3c.feed_raw",
+                                shape="http_response",
+                                grade="observed",
+                            ),
+                        ),
+                        SourceInput(
+                            kind="source",
+                            source_id="eqp-snap",
+                            spec=SnapshotSourceSpec(
+                                body_digest=snap_digest,
+                                byte_length=len(snap_bytes),
+                                label="eqp.txt",
+                            ),
+                        ),
+                    ),
+                    because="Seed accepted snapshot source for EXPLAIN QUERY PLAN",
+                ),
+            )
+        with cx.tx(because="Seed ticket schema") as seed:
+            seed.schema(W3CTicket)
+
+        src = b"def reduce_tickets(feed):\n    return [{'id': 'e1', 'status': 'open'}]\n"
+        src_digest = _sha256(src)
+        cx._client.store_body(instance_id, src)
+        with request_permission_scope(PermissionMode.ADMIN):
+            playbill_api.playbill_write(
+                instance_id,
+                request=WriteRequest(
+                    definitions=_build_cas_python_bundle(
+                        cx,
+                        provider_name="w3c_eqp_prov",
+                        proc_name="w3c.eqp_pipe",
+                        line_name="w3c.eqp_line",
+                        source_bytes=src,
+                    ),
+                    because="Accept CAS provider for EXPLAIN QUERY PLAN",
+                ),
+            )
+
+        instance = get_playbill_manager().get(instance_id)
+        head = instance.accepted_coordinate()
+        probe_d = "sha256:" + "a" * 64
+        probe_id = "Provider:w3c_eqp_prov/" + "b" * 64
+
+        def _check_plan(conn: Any, label: str, sql: str, params: tuple[Any, ...]) -> list[str]:
+            rows = conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()
+            details = [str(row[-1]) for row in rows]
+            for detail in details:
+                assert not detail.startswith("SCAN "), (
+                    f"{label} produced table/index SCAN: {details}"
+                )
+                assert " SCAN " not in detail, f"{label} produced table/index SCAN: {details}"
+            return details
+
+        plans: dict[str, list[str]] = {}
+        with instance.bind_accepted_projection(head) as projection:
+            typed_conn = projection.typed.connection
+            cit_conn = projection.citations.connection
+            plans["documents_body"] = _check_plan(
+                typed_conn,
+                "documents_body",
+                "SELECT body_digest FROM main.documents WHERE body_digest IN (?,?)",
+                (doc_digest, probe_d),
+            )
+            plans["sources_snapshot"] = _check_plan(
+                typed_conn,
+                "sources_snapshot",
+                "SELECT snapshot_digest FROM main.sources "
+                "WHERE source_class='snapshot' AND snapshot_digest IN (?,?)",
+                (snap_digest, probe_d),
+            )
+            plans["captures_pk"] = _check_plan(
+                cit_conn,
+                "captures_pk",
+                "SELECT capture_digest FROM captures WHERE capture_digest IN (?,?)",
+                (probe_d, src_digest),
+            )
+            plans["citation_uses_capture"] = _check_plan(
+                cit_conn,
+                "citation_uses_capture",
+                "SELECT capture_digest FROM citation_uses WHERE capture_digest IN (?,?)",
+                (probe_d, src_digest),
+            )
+            plans["captures_commitment"] = _check_plan(
+                cit_conn,
+                "captures_commitment",
+                "SELECT evidence_commitment_digest FROM captures "
+                "WHERE evidence_commitment_digest IN (?,?)",
+                (probe_d, src_digest),
+            )
+            plans["captures_observed"] = _check_plan(
+                cit_conn,
+                "captures_observed",
+                "SELECT observed_content_digest FROM captures "
+                "WHERE observed_content_digest IN (?,?)",
+                (probe_d, src_digest),
+            )
+            plans["env_gc_providers_head_or_pin"] = _check_plan(
+                typed_conn,
+                "env_gc_providers_head_or_pin",
+                "SELECT p.path FROM main.providers p "
+                "WHERE p.identity IN (?) AND ("
+                " EXISTS (SELECT 1 FROM main.provider_heads h "
+                "  WHERE h.provider_name=p.provider_name "
+                "  AND h.identity=p.identity AND p.lifecycle='live') "
+                " OR EXISTS (SELECT 1 FROM main.provider_pinners pin "
+                "  WHERE pin.target_identity=p.identity)"
+                ")",
+                (probe_id,),
+            )
+            plans["env_gc_providers_ambiguous"] = _check_plan(
+                typed_conn,
+                "env_gc_providers_ambiguous",
+                "SELECT DISTINCT p.provider_name FROM main.providers p "
+                "JOIN main.provider_heads h ON h.provider_name=p.provider_name "
+                "WHERE p.identity IN (?) AND h.ambiguous=1",
+                (probe_id,),
+            )
+
+        with _bound_inventory(instance, AcceptedCoordinate.from_internal(head)) as bound:
+            assert bound is not None
+            pconn, _seq = bound
+            # Partial-index existence check (LIMIT 1 over sparse incomplete-evaluation index).
+            partial_rows = pconn.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT 1 FROM proposals INDEXED BY proposals_by_incomplete_evaluation "
+                "WHERE (evaluation_status='missing' "
+                "OR (evaluation_status='candidate' AND admission_path IS NULL)) "
+                "AND withdrawal_path IS NULL LIMIT 1"
+            ).fetchall()
+            partial_details = [str(row[-1]) for row in partial_rows]
+            assert any("proposals_by_incomplete_evaluation" in d for d in partial_details), (
+                partial_details
+            )
+            plans["proposals_incomplete_eval"] = partial_details
+            plans["proposals_incomplete_refs"] = _check_plan(
+                pconn,
+                "proposals_incomplete_refs",
+                "SELECT 1 FROM proposal_provider_refs WHERE ref_kind='incomplete' LIMIT 1",
+                (),
+            )
+            plans["proposals_cas_refs"] = _check_plan(
+                pconn,
+                "proposals_cas_refs",
+                "SELECT DISTINCT r.ref_key "
+                "FROM proposal_provider_refs r "
+                "JOIN proposals p ON p.proposal_id=r.proposal_id "
+                "WHERE r.ref_kind='cas' AND r.ref_key IN (?,?) "
+                "AND p.withdrawal_path IS NULL",
+                (probe_d, src_digest),
+            )
+            plans["proposals_cas_provider_refs"] = _check_plan(
+                pconn,
+                "proposals_cas_provider_refs",
+                "SELECT r.proposal_id, p.evaluated_tree_oid, r.provider_path "
+                "FROM proposal_provider_refs r "
+                "JOIN proposals p ON p.proposal_id=r.proposal_id "
+                "WHERE r.ref_kind='cas' AND r.ref_key IN (?,?) "
+                "AND r.provider_path LIKE 'providers/%'",
+                (probe_d, src_digest),
+            )
+        assert len(plans) == 12
+    finally:
+        gen.close()
+
+
+def test_bounded_cas_and_env_gc_stay_flat_at_two_world_sizes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 High #5b: two-size GC counters prove flat O(candidate) SQL steps and zero dep scans."""
+    from cruxible_client.contracts.authoring.inputs import SourceInput
+    from cruxible_client.contracts.documents import DocumentLifecycle, DocumentShell
+    from cruxible_client.contracts.sources import SnapshotSourceSpec
+    from cruxible_client.contracts.write import FileEvidence
+    from cruxible_core.providers.provider_local_runtime import (
+        ProviderInstallationVerificationV2,
+    )
+    from cruxible_core.runtime.provider_runtime import (
+        ProviderDeploymentConfigV1,
+        ProviderRuntimeOperator,
+    )
+    from cruxible_core.service.procedures.provider_installation import (
+        service_gc_provider_custody,
+    )
+    from tests.test_scale._counters import counting, trace_sqlite
+
+    class _NoFullScanDeployments(dict[str, Any]):
+        """Dict wrapper that counts any O(N) whole-dict iteration."""
+
+        def __init__(self, initial: dict[str, Any]) -> None:
+            super().__init__(initial)
+            self.full_scans = 0
+
+        def values(self) -> Any:
+            self.full_scans += 1
+            return super().values()
+
+        def items(self) -> Any:
+            self.full_scans += 1
+            return super().items()
+
+        def __iter__(self) -> Any:
+            self.full_scans += 1
+            return super().__iter__()
+
+    def _measure_world(world_dir: Path, *, unrelated_count: int) -> dict[str, int]:
+        with trace_sqlite(world_dir):
+            gen = _fresh_playbill_http(
+                world_dir / "server", monkeypatch, require_independent_approval=False
+            )
+            test_client, instance_id, _reviewer_key = next(gen)
+            try:
+                transport = CruxibleClient(base_url="http://testserver")
+                transport._client._client = test_client  # noqa: SLF001
+                ws = world_dir / "ws"
+                ws.mkdir(parents=True, exist_ok=True)
+                cx = Cruxible._from_client(  # noqa: SLF001
+                    transport, instance_id=instance_id, workspace=ws
+                )
+                defs: list[Any] = [
+                    CaptureContractInput(
+                        kind="capture_contract",
+                        capture_contract=CaptureContractInputRecord(
+                            name="w3c.feed_raw",
+                            shape="http_response",
+                            grade="observed",
+                        ),
+                    )
+                ]
+                for idx in range(unrelated_count):
+                    snap_body = f"unrelated snapshot body {idx}\n".encode()
+                    snap_d = _sha256(snap_body)
+                    cx._client.store_body(instance_id, snap_body)
+                    defs.append(
+                        SourceInput(
+                            kind="source",
+                            source_id=f"gc-snap-{idx:03d}",
+                            spec=SnapshotSourceSpec(
+                                body_digest=snap_d,
+                                byte_length=len(snap_body),
+                                label=f"snap-{idx:03d}.txt",
+                            ),
+                        )
+                    )
+                with request_permission_scope(PermissionMode.ADMIN):
+                    playbill_api.playbill_write(
+                        instance_id,
+                        request=WriteRequest(
+                            definitions=tuple(defs),
+                            because=f"Seed {unrelated_count} unrelated snapshot sources",
+                        ),
+                    )
+                    for idx in range(unrelated_count):
+                        doc_body = f"unrelated document body {idx}\n".encode()
+                        doc_d = _sha256(doc_body)
+                        cx._client.store_body(instance_id, doc_body)
+                        playbill_api.playbill_propose_document(
+                            instance_id,
+                            shell=DocumentShell(
+                                identity=f"document:gc-doc-{idx:03d}",
+                                document_kind="note",
+                                title=f"Doc {idx}",
+                                media_type="text/plain",
+                                body_digest=doc_d,
+                                governance_scope=("default",),
+                                lifecycle=DocumentLifecycle(revision=1),
+                            ),
+                            proposal_name=f"gc-doc-{idx:03d}",
+                            accept="if_allowed",
+                        )
+                with cx.tx(because="Seed ticket schema") as seed:
+                    seed.schema(W3CTicket)
+
+                # Seed 10x unrelated captures + claims + citations to scale captures/citation_uses.
+                with cx.tx(because=f"Seed {unrelated_count} cited tickets") as tx:
+                    for idx in range(unrelated_count):
+                        f = ws / f"cap_{idx:03d}.txt"
+                        f.write_text(f"ticket line {idx}\n", encoding="utf-8")
+                        tx.put(
+                            W3CTicket(id=f"t-{idx:03d}", status="open"),
+                            cite=FileEvidence.parse(f"cap_{idx:03d}.txt#ticket line {idx}"),
+                        )
+
+                instance = get_playbill_manager().get(instance_id)
+                operator = ProviderRuntimeOperator(world_dir / "server" / "state")
+                for idx in range(unrelated_count):
+                    lock_hex = f"{idx + 1:064x}"
+                    mat_hex = f"{idx + 10001:064x}"
+                    dist_hex = f"{idx + 20001:064x}"
+                    dep_digest = f"sha256:{idx + 30001:064x}"
+                    env_rel = f"provider-environments/raw-locks/{lock_hex}/sha256-{mat_hex}"
+                    env_dir = operator.state_root / env_rel
+                    (env_dir / "bin").mkdir(parents=True, exist_ok=True)
+                    (env_dir / "bin" / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+                    (env_dir / "dist.whl").write_bytes(b"w")
+                    (env_dir / "lock.txt").write_text("l\n", encoding="utf-8")
+                    (env_dir / "manifest.json").write_text("{}", encoding="utf-8")
+                    dep_cfg = ProviderDeploymentConfigV1(
+                        deployment_digest=dep_digest,
+                        distribution_path=f"{env_rel}/dist.whl",
+                        lock_path=f"{env_rel}/lock.txt",
+                        environment_path=env_rel,
+                        environment_manifest_path=f"{env_rel}/manifest.json",
+                        environment_pin_key=f"cas-wheel-{idx:024x}+default",
+                        interpreter_path=f"{env_rel}/bin/python",
+                        provider_runtime_version="0.1.0",
+                        installation_verification=ProviderInstallationVerificationV2(
+                            deployment_identity_digest=dep_digest,
+                            distribution_digest=f"sha256:{dist_hex}",
+                            lock_digest=f"sha256:{lock_hex}",
+                            materialization_digest=f"sha256:{mat_hex}",
+                            environment_manifest_digest="sha256:" + "0" * 64,
+                            provider_runtime_version="0.1.0",
+                            entrypoints=("demo:run",),
+                        ),
+                    )
+                    operator.register_deployment(dep_cfg)
+
+                # Stop background consumers before opening SQLite step-counting windows.
+                get_playbill_manager().consumer_runner.close()
+
+                # Warm accepted CAS index once before measuring steady-state candidate GC.
+                probe_digest = "sha256:" + "f" * 64
+                probe_lock_hex = "e" * 64
+                protected_provider_cas_digests(instance, candidate_digests=(probe_digest,))
+
+                wrapped = _NoFullScanDeployments(operator.deployments)
+                operator.deployments = wrapped
+
+                with counting(instance.root) as cas_counts:
+                    retained = protected_provider_cas_digests(
+                        instance, candidate_digests=(probe_digest,)
+                    )
+                assert retained == frozenset()
+
+                with counting(instance.root) as env_counts:
+                    report = service_gc_provider_custody(
+                        instance,
+                        operator=operator,
+                        candidate_lock_hashes=(probe_lock_hex,),
+                    )
+                assert report.skipped_reason is None
+                return {
+                    "cas_sql_statements": int(cas_counts.counts["sql_statements"]),
+                    "cas_sql_vm_steps": int(cas_counts.counts["sql_vm_steps"]),
+                    "env_sql_statements": int(env_counts.counts["sql_statements"]),
+                    "env_sql_vm_steps": int(env_counts.counts["sql_vm_steps"]),
+                    "deployment_full_scans": wrapped.full_scans,
+                }
+            finally:
+                gen.close()
+
+    small = _measure_world(tmp_path / "small", unrelated_count=5)
+    large = _measure_world(tmp_path / "large", unrelated_count=50)
+
+    assert small["deployment_full_scans"] == 0, small
+    assert large["deployment_full_scans"] == 0, large
+    assert small["cas_sql_statements"] == large["cas_sql_statements"], (small, large)
+    assert small["env_sql_statements"] == large["env_sql_statements"], (small, large)
+    # 10x unrelated docs/sources/captures/deployments MUST NOT grow SQL VM steps linearly.
+    assert large["cas_sql_vm_steps"] <= max(
+        small["cas_sql_vm_steps"] * 1.6, small["cas_sql_vm_steps"] + 50
+    ), (small, large)
+    assert large["env_sql_vm_steps"] <= max(
+        small["env_sql_vm_steps"] * 1.6, small["env_sql_vm_steps"] + 50
+    ), (small, large)

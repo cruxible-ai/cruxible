@@ -9,7 +9,7 @@ import re
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -451,6 +451,9 @@ class ProviderRuntimeOperator:
         self._secret_resolvers = self._build_secret_resolver_registry_locked()
         self.driver = LocalProviderExecutionDriver()
         self.deployments: dict[str, LocalProviderDeploymentV1] = {}
+        self._cas_wheel_deployments_by_lock_hex: dict[str, set[str]] = {}
+        self._cas_wheel_deployments_by_pin_key: dict[str, set[str]] = {}
+        self._cas_wheel_index_keys_by_digest: dict[str, tuple[str | None, str]] = {}
         self._active_staging_claims: dict[str, int] = {}
         self._committed_deployments: set[str] = set()
 
@@ -564,8 +567,10 @@ class ProviderRuntimeOperator:
                     item.deployment_digest: self._deployment(item)
                     for item in self.config.deployments
                 }
-                self.deployments = loaded_deployments
-                self._committed_deployments.update(loaded_deployments)
+                with self._lock:
+                    self.deployments = loaded_deployments
+                    self._committed_deployments.update(loaded_deployments)
+                    self._rebuild_cas_wheel_deployment_indexes_locked()
             except (OSError, ProviderLocalRuntimeRefused) as exc:
                 self._mark_construction_failure("deployment", exc)
             else:
@@ -1133,7 +1138,9 @@ class ProviderRuntimeOperator:
                     if os.path.exists(temporary):
                         os.unlink(temporary)
                 self.config = updated
-                self.deployments[deployment.deployment_digest] = self._deployment(deployment)
+                loaded_deployment = self._deployment(deployment)
+                self.deployments[deployment.deployment_digest] = loaded_deployment
+                self._index_cas_wheel_deployment_locked(loaded_deployment)
                 digest = deployment.deployment_digest
                 if staged:
                     if not was_new and digest not in self._active_staging_claims:
@@ -1235,6 +1242,7 @@ class ProviderRuntimeOperator:
                         del deployments[digest]
                         removed.append(digest)
                     self.deployments.pop(digest, None)
+                    self._unindex_cas_wheel_deployment_locked(digest)
                     self._committed_deployments.discard(digest)
                 if not removed:
                     return ()
@@ -1271,6 +1279,88 @@ class ProviderRuntimeOperator:
         refuse_write_while_previewing("provider runtime configuration")
         with self._lock:
             return self._unregister_deployments_locked(targets)
+
+    @staticmethod
+    def _cas_wheel_lock_hex(deployment: LocalProviderDeploymentV1) -> str | None:
+        verification = deployment.installation_verification
+        lock_hex: str | None = None
+        if verification is not None:
+            lock_hex = str(verification.lock_digest).removeprefix("sha256:")
+        parts = deployment.environment_path.parts
+        if len(parts) >= 3 and parts[-3] == "raw-locks":
+            lock_hex = lock_hex or parts[-2]
+        return lock_hex
+
+    def _index_cas_wheel_deployment_locked(self, deployment: LocalProviderDeploymentV1) -> None:
+        digest = deployment.deployment_digest
+        self._unindex_cas_wheel_deployment_locked(digest)
+        if not deployment.environment_pin_key.startswith("cas-wheel-"):
+            return
+        lock_hex = self._cas_wheel_lock_hex(deployment)
+        pin_key = deployment.environment_pin_key
+        self._cas_wheel_index_keys_by_digest[digest] = (lock_hex, pin_key)
+        self._cas_wheel_deployments_by_pin_key.setdefault(pin_key, set()).add(digest)
+        if lock_hex:
+            self._cas_wheel_deployments_by_lock_hex.setdefault(lock_hex, set()).add(digest)
+
+    def _unindex_cas_wheel_deployment_locked(self, digest: str) -> None:
+        prior = self._cas_wheel_index_keys_by_digest.pop(digest, None)
+        if prior is None:
+            return
+        lock_hex, pin_key = prior
+        pin_bucket = self._cas_wheel_deployments_by_pin_key.get(pin_key)
+        if pin_bucket is not None:
+            pin_bucket.discard(digest)
+            if not pin_bucket:
+                del self._cas_wheel_deployments_by_pin_key[pin_key]
+        if lock_hex:
+            lock_bucket = self._cas_wheel_deployments_by_lock_hex.get(lock_hex)
+            if lock_bucket is not None:
+                lock_bucket.discard(digest)
+                if not lock_bucket:
+                    del self._cas_wheel_deployments_by_lock_hex[lock_hex]
+
+    def _rebuild_cas_wheel_deployment_indexes_locked(self) -> None:
+        self._cas_wheel_deployments_by_lock_hex.clear()
+        self._cas_wheel_deployments_by_pin_key.clear()
+        self._cas_wheel_index_keys_by_digest.clear()
+        for deployment in self.deployments.values():
+            self._index_cas_wheel_deployment_locked(deployment)
+
+    def cas_wheel_deployments_for_lock_hexes(
+        self, lock_hexes: Collection[str]
+    ) -> tuple[LocalProviderDeploymentV1, ...]:
+        """Return CAS-wheel deployments matching ``lock_hexes`` in O(|lock_hexes| + |matches|)."""
+
+        if not lock_hexes:
+            return ()
+        with self._lock:
+            digests: set[str] = set()
+            for raw_hex in lock_hexes:
+                lock_hex = raw_hex.removeprefix("sha256:")
+                bucket = self._cas_wheel_deployments_by_lock_hex.get(lock_hex)
+                if bucket:
+                    digests.update(bucket)
+            return tuple(
+                self.deployments[digest] for digest in sorted(digests) if digest in self.deployments
+            )
+
+    def cas_wheel_deployments_for_pin_keys(
+        self, pin_keys: Collection[str]
+    ) -> tuple[LocalProviderDeploymentV1, ...]:
+        """Return CAS-wheel deployments matching ``pin_keys`` in O(|pin_keys| + |matches|)."""
+
+        if not pin_keys:
+            return ()
+        with self._lock:
+            digests: set[str] = set()
+            for pin_key in pin_keys:
+                bucket = self._cas_wheel_deployments_by_pin_key.get(pin_key)
+                if bucket:
+                    digests.update(bucket)
+            return tuple(
+                self.deployments[digest] for digest in sorted(digests) if digest in self.deployments
+            )
 
     def _deployment(self, item: ProviderDeploymentConfigV1) -> LocalProviderDeploymentV1:
         def resolve(value: str) -> Path:

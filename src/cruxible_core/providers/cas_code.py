@@ -1910,6 +1910,7 @@ class _AcceptedProviderCasIndex:
 
     lock: threading.Lock = field(default_factory=threading.Lock)
     initialized: bool = False
+    head_sequence: int | None = None
     providers_tree_oid: str | None = None
     by_digest: dict[str, set[str]] = field(default_factory=dict)
     by_path: dict[str, frozenset[str]] = field(default_factory=dict)
@@ -1921,11 +1922,65 @@ _ACCEPTED_PROVIDER_CAS_INDEXES: weakref.WeakKeyDictionary[Any, _AcceptedProvider
 )
 
 
-def _sync_accepted_provider_cas_index(
+def _generation_sequence_for_oid(instance: PlaybillInstance, git_oid: str) -> int | None:
+    """Resolve accepted generation sequence for ``git_oid`` (O(1) on the current tip)."""
+
+    recovered = getattr(instance, "_recovered", None)
+    history = getattr(recovered, "history", None)
+    if not history:
+        return None
+    if history[-1].oid == git_oid:
+        return int(history[-1].sequence)
+    for generation in reversed(history):
+        if generation.oid == git_oid:
+            return int(generation.sequence)
+    return None
+
+
+def _apply_provider_cas_changes(
+    ledger: Any,
+    changes: Sequence[Any],
+    by_digest: dict[str, set[str]],
+    by_path: dict[str, frozenset[str]],
+) -> None:
+    """Apply ``providers/`` tree diff entries onto ``by_digest`` and ``by_path``."""
+
+    for change in changes:
+        old_digests = by_path.pop(change.path, None)
+        if old_digests:
+            for old_d in old_digests:
+                holders = by_digest.get(old_d)
+                if holders is not None:
+                    holders.discard(change.path)
+                    if not holders:
+                        del by_digest[old_d]
+        if change.status == "D" or not change.path.endswith(".json") or change.oid is None:
+            continue
+        raw = ledger.read_blob(change.oid)
+        try:
+            provider = parse_provider(raw, path=change.path)
+        except Exception:
+            continue
+        digests = provider_cas_digests(provider)
+        if digests:
+            by_path[change.path] = digests
+            for digest in digests:
+                by_digest.setdefault(digest, set()).add(change.path)
+
+
+def _snapshot_accepted_provider_cas_index(
     instance: PlaybillInstance,
     head: Any,
-) -> _AcceptedProviderCasIndex:
-    """Advance the per-instance digest index using only ``providers/`` tree diffs."""
+    *,
+    wanted: Sequence[str] | None = None,
+) -> dict[str, frozenset[str]]:
+    """Atomically sync the head index and copy an immutable snapshot under one lock.
+
+    Historical/older coordinates never mutate or rewind the monotonic head index:
+    when ``head`` precedes the cached head sequence (or differs from the current
+    accepted head when sequence metadata is absent), an isolated snapshot is built
+    from the ``providers/`` tree diff without modifying the shared cache.
+    """
 
     with _ACCEPTED_PROVIDER_CAS_INDEXES_LOCK:
         index = _ACCEPTED_PROVIDER_CAS_INDEXES.get(instance)
@@ -1933,42 +1988,51 @@ def _sync_accepted_provider_cas_index(
             index = _AcceptedProviderCasIndex()
             _ACCEPTED_PROVIDER_CAS_INDEXES[instance] = index
     ledger = instance._ledger  # noqa: SLF001
+    req_seq = _generation_sequence_for_oid(instance, head.git_oid)
     with index.lock:
         cur_tree_oid = ledger.directory_tree_oid(head.git_oid, "providers")
         if index.initialized and cur_tree_oid == index.providers_tree_oid:
-            return index
-        if cur_tree_oid is None:
-            index.by_digest.clear()
-            index.by_path.clear()
-            index.providers_tree_oid = None
-            index.initialized = True
-            return index
-        prev_tree_oid = index.providers_tree_oid if index.initialized else None
-        changes = ledger.directory_changes("providers", prev_tree_oid, cur_tree_oid)
-        for change in changes:
-            old_digests = index.by_path.pop(change.path, None)
-            if old_digests:
-                for old_d in old_digests:
-                    holders = index.by_digest.get(old_d)
-                    if holders is not None:
-                        holders.discard(change.path)
-                        if not holders:
-                            del index.by_digest[old_d]
-            if change.status == "D" or not change.path.endswith(".json") or change.oid is None:
-                continue
-            raw = ledger.read_blob(change.oid)
-            try:
-                provider = parse_provider(raw, path=change.path)
-            except Exception:
-                continue
-            digests = provider_cas_digests(provider)
-            if digests:
-                index.by_path[change.path] = digests
-                for digest in digests:
-                    index.by_digest.setdefault(digest, set()).add(change.path)
-        index.providers_tree_oid = cur_tree_oid
-        index.initialized = True
-        return index
+            if req_seq is not None and (
+                index.head_sequence is None or req_seq > index.head_sequence
+            ):
+                index.head_sequence = req_seq
+            source_map = index.by_digest
+        else:
+            is_older = False
+            if index.initialized:
+                if req_seq is not None and index.head_sequence is not None:
+                    is_older = req_seq < index.head_sequence
+                else:
+                    is_older = head.git_oid != instance.accepted_coordinate().git_oid
+            if is_older:
+                if cur_tree_oid is None:
+                    return {}
+                isolated_by_path = dict(index.by_path)
+                isolated_by_digest = {d: set(ps) for d, ps in index.by_digest.items()}
+                changes = ledger.directory_changes(
+                    "providers", index.providers_tree_oid, cur_tree_oid
+                )
+                _apply_provider_cas_changes(ledger, changes, isolated_by_digest, isolated_by_path)
+                source_map = isolated_by_digest
+            else:
+                if cur_tree_oid is None:
+                    index.by_digest.clear()
+                    index.by_path.clear()
+                else:
+                    prev_tree_oid = index.providers_tree_oid if index.initialized else None
+                    changes = ledger.directory_changes("providers", prev_tree_oid, cur_tree_oid)
+                    _apply_provider_cas_changes(ledger, changes, index.by_digest, index.by_path)
+                index.providers_tree_oid = cur_tree_oid
+                if req_seq is not None:
+                    index.head_sequence = req_seq
+                index.initialized = True
+                source_map = index.by_digest
+
+        if wanted is not None:
+            return {
+                digest: frozenset(source_map[digest]) for digest in wanted if digest in source_map
+            }
+        return {digest: frozenset(paths) for digest, paths in source_map.items()}
 
 
 def accepted_provider_paths_for_cas_digests(
@@ -1981,13 +2045,7 @@ def accepted_provider_paths_for_cas_digests(
     wanted = tuple(dict.fromkeys(digests))
     if not wanted:
         return {}
-    index = _sync_accepted_provider_cas_index(instance, head)
-    with index.lock:
-        return {
-            digest: frozenset(index.by_digest[digest])
-            for digest in wanted
-            if digest in index.by_digest
-        }
+    return _snapshot_accepted_provider_cas_index(instance, head, wanted=wanted)
 
 
 def protected_provider_cas_digests(
@@ -2010,16 +2068,12 @@ def protected_provider_cas_digests(
     head = instance.accepted_coordinate()
     wanted = tuple(sorted(set(candidate_digests), key=str.encode)) if candidate_digests else ()
 
-    # 1. Accepted Providers via incremental digest-indexed providers/ lookup (zero full-tree scan).
+    # 1. Accepted Providers via atomic incremental digest-indexed providers/ snapshot.
     try:
-        index = _sync_accepted_provider_cas_index(instance, head)
-        with index.lock:
-            if wanted:
-                for digest in wanted:
-                    if digest in index.by_digest:
-                        protected.add(digest)
-            else:
-                protected.update(index.by_digest.keys())
+        snapshot = _snapshot_accepted_provider_cas_index(
+            instance, head, wanted=wanted if wanted else None
+        )
+        protected.update(snapshot.keys())
     except Exception:
         return None
 
@@ -2070,6 +2124,7 @@ def protected_provider_cas_digests(
         return None
 
     # 3. Protect any remaining candidate blob that backs an accepted Document, Source, or Capture.
+    # Every query below uses an indexed SEARCH (zero SCANs against the MVCC schema).
     remaining_for_accepted = tuple(d for d in wanted if d not in protected)
     if remaining_for_accepted:
         marks = ",".join("?" for _ in remaining_for_accepted)
@@ -2083,19 +2138,27 @@ def protected_provider_cas_digests(
                     if isinstance(digest, str):
                         protected.add(digest)
                 for (digest,) in conn.execute(
-                    f"SELECT snapshot_digest FROM main.sources WHERE snapshot_digest IN ({marks})",
-                    remaining_for_accepted,
-                ):
-                    if isinstance(digest, str):
-                        protected.add(digest)
-                for (digest,) in conn.execute(
-                    "SELECT capture_digest FROM main.claim_evidence_uses "
-                    f"WHERE capture_digest IN ({marks})",
+                    "SELECT snapshot_digest FROM main.sources "
+                    f"WHERE source_class='snapshot' AND snapshot_digest IN ({marks})",
                     remaining_for_accepted,
                 ):
                     if isinstance(digest, str):
                         protected.add(digest)
                 citations = projection.citations
+                for row in citations._rows(
+                    f"SELECT capture_digest FROM captures WHERE capture_digest IN ({marks})",
+                    remaining_for_accepted,
+                ):
+                    digest = row["capture_digest"]
+                    if isinstance(digest, str):
+                        protected.add(digest)
+                for row in citations._rows(
+                    f"SELECT capture_digest FROM citation_uses WHERE capture_digest IN ({marks})",
+                    remaining_for_accepted,
+                ):
+                    digest = row["capture_digest"]
+                    if isinstance(digest, str):
+                        protected.add(digest)
                 for row in citations._rows(
                     "SELECT evidence_commitment_digest FROM captures "
                     f"WHERE evidence_commitment_digest IN ({marks})",

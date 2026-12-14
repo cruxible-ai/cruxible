@@ -1147,10 +1147,12 @@ def _provider_ref_rows(
     """
 
     from cruxible_client.contracts.dependencies import dependency_pins
+    from cruxible_client.contracts.documents import parse_document
     from cruxible_client.contracts.errors import CruxibleError
     from cruxible_client.contracts.procedures.artifacts import parse_procedure
     from cruxible_client.contracts.procedures.line_specs import parse_line_spec
     from cruxible_client.contracts.providers import parse_provider, provider_path
+    from cruxible_client.contracts.sources import SnapshotSourceSpec, parse_source
     from cruxible_core.proposals.candidate_review_summary import read_candidate_review_summary
 
     if candidate_digest is None or tree_oid is None:
@@ -1160,7 +1162,8 @@ def _provider_ref_rows(
         summary is not None
         and summary.member_roll
         and not any(
-            prefix in summary.member_roll for prefix in ("providers/", "lines/", "procedures/")
+            prefix in summary.member_roll
+            for prefix in ("providers/", "lines/", "procedures/", "documents/", "sources/")
         )
     ):
         return set()
@@ -1178,11 +1181,23 @@ def _provider_ref_rows(
         for member in candidate.members
         if member.path.startswith(("lines/", "procedures/")) and member.disposition != "delete"
     )
-    if not provider_paths and not pinner_paths:
+    document_paths = tuple(
+        member.path
+        for member in candidate.members
+        if member.path.startswith("documents/") and member.disposition != "delete"
+    )
+    source_paths = tuple(
+        member.path
+        for member in candidate.members
+        if member.path.startswith("sources/") and member.disposition != "delete"
+    )
+    if not provider_paths and not pinner_paths and not document_paths and not source_paths:
         return set()
     if evidence.transport is None:
         return {("incomplete", proposal_id, "")}
-    needed_paths = tuple(dict.fromkeys((*provider_paths, *pinner_paths)))
+    needed_paths = tuple(
+        dict.fromkeys((*provider_paths, *pinner_paths, *document_paths, *source_paths))
+    )
     try:
         blobs = evidence.transport.blobs_at(tree_oid, needed_paths)
         provider_blobs: dict[str, bytes] = {}
@@ -1218,6 +1233,19 @@ def _provider_ref_rows(
         from cruxible_core.providers.cas_code import provider_cas_digests
 
         refs: set[tuple[str, str, str]] = set()
+        for path in document_paths:
+            raw = blobs.get(path)
+            if raw is None:
+                return {("incomplete", proposal_id, "")}
+            doc = parse_document(raw, path=path)
+            refs.add(("cas", doc.body_digest, path))
+        for path in source_paths:
+            raw = blobs.get(path)
+            if raw is None:
+                return {("incomplete", proposal_id, "")}
+            src = parse_source(raw, path=path)
+            if isinstance(src.spec, SnapshotSourceSpec):
+                refs.add(("cas", src.spec.body_digest, path))
         for path, raw in provider_blobs.items():
             provider = parse_provider(raw, path=path)
             refs.add(("build", provider.identity.name, path))
