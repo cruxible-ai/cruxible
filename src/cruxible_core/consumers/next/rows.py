@@ -54,15 +54,17 @@ if TYPE_CHECKING:
 
 THRESHOLD = "threshold"
 SLOT = "slot"
+#: One live Claim's slot rows when its ClaimType has ``cardinality == "many"``.
+SLOT_CLAIM = "slot_claim"
 DOOR = "door"
 SOURCE = "source"
 DEPENDENCY = "dependency"
-#: A governed snapshot SourceRegistration's citing-Claim drift rows.
+#: A governed snapshot SourceRegistration's citing-Claim drift rows, keyed per (source_id, Claim).
 SNAPSHOT_SOURCE = "snapshot_source"
 #: A (subject end, Subject keyed by it) link: its pair's subject-end entries.
 END = "end"
 #: The order the fold emits its families in; within one, ``emit_order`` decides.
-FAMILY_RANK = {THRESHOLD: 0, SLOT: 1, DOOR: 2, DEPENDENCY: 3, SNAPSHOT_SOURCE: 4}
+FAMILY_RANK = {THRESHOLD: 0, SLOT: 1, SLOT_CLAIM: 1, DOOR: 2, DEPENDENCY: 3, SNAPSHOT_SOURCE: 4}
 
 SCHEMA = """
 CREATE TABLE row_keys (
@@ -489,8 +491,18 @@ def slot_rows(
 ) -> KeyRows | None:
     """One (predicate, qualifier, Subject) slot's rows: its conflict, else its members'."""
 
+    from cruxible_client.contracts.claim_types import claim_type_path
+    from cruxible_client.contracts.errors import CruxibleError
     from cruxible_core.service.discovery.next import _claim_slot_rows
 
+    parsed_slot = json.loads(conflict_slot)
+    predicate = str(parsed_slot["predicate"])
+    try:
+        claim_type = context.reads.claim_type(claim_type_path(predicate))
+    except CruxibleError:
+        claim_type = None
+    if claim_type is not None and claim_type.cardinality == "many":
+        return None
     res_slot = res_slot_of(conflict_slot)
     contenders = context.slot_members(res_slot)
     members = [claim for claim in contenders if slot_key(claim, qualifier=True) == conflict_slot]
@@ -543,6 +555,74 @@ def slot_rows(
             *(context.interval(fact) for fact in facts.values()),
         )
     )
+    return result
+
+
+def slot_claim_rows(
+    context: RowContext, claim_id: str, *, expiring_within: CanonicalDuration
+) -> KeyRows | None:
+    """One live Claim's rows in a ``cardinality == "many"`` slot, isolated from siblings.
+
+    Many-valued ClaimTypes always use ``selector == "all"`` and never emit cross-Claim
+    ``claim_conflicted`` rows, so each Claim's slot rows depend solely on its own fact,
+    verdict, and ClaimType.
+    """
+
+    from cruxible_core.service.discovery.next import _claim_slot_rows
+
+    fact = context.fact(claim_id)
+    if fact is None or fact["lifecycle"] != "live" or fact.get("cardinality") != "many":
+        return None
+    result = KeyRows(SLOT_CLAIM, claim_id)
+    boundaries: set[datetime] = set()
+    verdict = context.verdict_for_slot(
+        fact,
+        expiring_within=expiring_within,
+        boundaries=boundaries,
+    )
+    if (
+        verdict is not None
+        and fact["error_code"] is None
+        and verdict.verdict not in {"stale_evidence", "uncovered"}
+        and not verdict.freshness_expirations
+    ):
+        lower, upper = _intersect(
+            (_boundary_interval(boundaries, context.at), context.interval(fact))
+        )
+        if lower is None and upper is None:
+            return None
+        result.lower, result.upper = lower, upper
+        return result
+    claim = context.claim(claim_id)
+    if claim is None or claim.lifecycle.state != "live":
+        return None
+    verdicts = {} if verdict is None else {claim_id: verdict}
+    statuses = {} if fact["status"] is None else {claim.identity.name: fact["status"]}
+    try:
+        derived = _claim_slot_rows(
+            context.instance,
+            coordinate=context.public,
+            internal=context.coordinate,
+            group=[claim],
+            resolution_statuses=statuses,
+            verdicts_by_identity=verdicts,
+            evaluation_time=context.at,
+            expiring_within=expiring_within,
+            time_boundaries=boundaries,
+            claim_types=context.set_types,
+        )
+    except Exception as exc:  # noqa: BLE001 - recorded, and raised again on read
+        if context.strict:
+            raise
+        result.error = (_error_code(exc), str(exc))
+        return result
+    lower, upper = _intersect((_boundary_interval(boundaries, context.at), context.interval(fact)))
+    if not derived and lower is None and upper is None:
+        return None
+    result.rows = [
+        ((FAMILY_RANK[SLOT_CLAIM], claim_id, ordinal), row) for ordinal, row in enumerate(derived)
+    ]
+    result.lower, result.upper = lower, upper
     return result
 
 
@@ -945,13 +1025,38 @@ def _boundary_interval(boundaries: set[datetime], at: datetime) -> tuple[int | N
     return utc_microseconds(lower), utc_microseconds(upper)
 
 
-def snapshot_source_key(context: RowContext, source_id: str) -> KeyRows | None:
-    """One governed snapshot SourceRegistration's citation-drift rows.
+def snapshot_source_claim_key(source_id: str, claim_id: str) -> str:
+    """The snapshot-source drift key of one ``(source_id, Claim)`` pair."""
 
-    Reads only the snapshot commitments indexing ``source_id`` (via
-    ``citation_commitments_by_snapshot_source``) and, only when at least one
-    citing Claim was bound to an older snapshot digest, reads the new CAS body
-    once and evaluates each selector.
+    return _json([source_id, claim_id])
+
+
+def _snapshot_needs_old_bytes(commitment: Any) -> bool:
+    if commitment.selector_json is None:
+        return False
+    parsed = json.loads(commitment.selector_json)
+    return (
+        isinstance(parsed, Mapping)
+        and parsed.get("mode") == "span"
+        and parsed.get("selector_kind") == "anchor"
+        and not isinstance(parsed.get("anchor"), str)
+    )
+
+
+def snapshot_source_key(context: RowContext, key: str) -> KeyRows | None:
+    """One ``(source_id, Claim)`` snapshot-source drift key."""
+
+    return snapshot_source_keys(context, (key,))[key]
+
+
+def snapshot_source_keys(context: RowContext, keys: Iterable[str]) -> dict[str, KeyRows | None]:
+    """Derive ``(source_id, Claim)`` snapshot-source drift keys, batched by ``source_id``.
+
+    Repairing or retiring one drifted Claim derives only that Claim's key without reading
+    sibling drifted Claims. When the ``SnapshotSourceSpec`` itself changes (dirtying all
+    ``N`` citing Claims), grouping by ``source_id`` evaluates all dirty Claims in one
+    ``snapshot_source_drift_rows`` call so the new target CAS body is loaded once rather
+    than ``N`` times.
     """
 
     from cruxible_client.contracts.sources import (
@@ -965,102 +1070,187 @@ def snapshot_source_key(context: RowContext, source_id: str) -> KeyRows | None:
         snapshot_source_drift_rows,
     )
 
-    found = context.connection.execute(
-        "SELECT f.claim_id, c.citation_id, c.commitment_digest, c.byte_length, "
-        "c.source_id, sd.digest, c.original_start, c.original_end, "
-        "c.lineage_note, CASE WHEN c.restatable THEN f.set_args_json END, "
-        "c.section, c.source_kind, c.selector_json, c.whole, "
-        "f.subject_path, f.predicate "
-        "FROM citation_commitments c INDEXED BY citation_commitments_by_snapshot_source "
-        "LEFT JOIN claim_facts f ON f.id = c.claim_rowid "
-        "LEFT JOIN intern_digests sd ON sd.id = c.source_digest_id "
-        "WHERE c.source_id=? AND c.source_kind='snapshot' "
-        "ORDER BY f.claim_id, c.citation_id",
-        (source_id,),
-    ).fetchall()
-    if not found:
-        return None
-    path = source_path(source_id)
-    raw = context.reads.tree.get(path)
-    if raw is None:
-        return None
-    result = KeyRows(SNAPSHOT_SOURCE, source_id)
-    try:
-        registration = parse_source(raw, path=path)
+    found: dict[str, KeyRows | None] = {}
+    by_source: dict[str, list[tuple[str, str]]] = {}
+    for key in sorted(set(keys)):
+        found[key] = None
+        parsed_key = json.loads(key)
+        if not isinstance(parsed_key, list) or len(parsed_key) != 2:
+            continue
+        source_id, claim_id = str(parsed_key[0]), str(parsed_key[1])
+        by_source.setdefault(source_id, []).append((key, claim_id))
+    if not by_source:
+        return found
+
+    def _build_commitment(row: tuple[Any, ...]) -> _CitationCommitment:
+        (
+            claim_id,
+            citation_id,
+            digest,
+            length,
+            row_source_id,
+            row_source_digest,
+            start,
+            end,
+            note,
+            arguments,
+            section,
+            source_kind,
+            selector_json,
+            whole,
+            subject_path,
+            predicate,
+        ) = row
+        return _CitationCommitment(
+            citation_id=str(citation_id),
+            commitment_digest=next_facts._unpack_digest(digest),
+            byte_length=int(length),
+            claim_identity=str(claim_id),
+            source_id=None if row_source_id is None else str(row_source_id),
+            source_digest=(
+                None if row_source_digest is None else next_facts._unpack_digest(row_source_digest)
+            ),
+            original_start=start,
+            original_end=end,
+            lineage_note=note,
+            set_arguments=(
+                None if arguments is None else tuple(sorted(json.loads(arguments).items()))
+            ),
+            section=None if section is None else tuple(str(item) for item in json.loads(section)),
+            subject_path=None if subject_path is None else str(subject_path),
+            predicate=None if predicate is None else str(predicate),
+            source_kind=source_kind,
+            selector_json=None if selector_json is None else str(selector_json),
+            whole=bool(whole),
+        )
+
+    for source_id, items in sorted(by_source.items()):
+        path = source_path(source_id)
+        raw = context.reads.tree.get(path)
+        if raw is None:
+            continue
+        try:
+            registration = parse_source(raw, path=path)
+        except Exception as exc:  # noqa: BLE001 - recorded, and raised again on read
+            if context.strict:
+                raise
+            err = (_error_code(exc), str(exc))
+            for key, _claim_id in items:
+                found[key] = KeyRows(SNAPSHOT_SOURCE, key, error=err)
+            continue
         if registration.lifecycle.state != "live" or not isinstance(
             registration.spec, SnapshotSourceSpec
         ):
-            return None
-        commitments: list[_CitationCommitment] = []
-        for row in found:
-            (
-                claim_id,
-                citation_id,
-                digest,
-                length,
-                row_source_id,
-                row_source_digest,
-                start,
-                end,
-                note,
-                arguments,
-                section,
-                source_kind,
-                selector_json,
-                whole,
-                subject_path,
-                predicate,
-            ) = row
-            commitments.append(
-                _CitationCommitment(
-                    citation_id=str(citation_id),
-                    commitment_digest=next_facts._unpack_digest(digest),
-                    byte_length=int(length),
-                    claim_identity=str(claim_id),
-                    source_id=None if row_source_id is None else str(row_source_id),
-                    source_digest=(
-                        None
-                        if row_source_digest is None
-                        else next_facts._unpack_digest(row_source_digest)
-                    ),
-                    original_start=start,
-                    original_end=end,
-                    lineage_note=note,
-                    set_arguments=(
-                        None if arguments is None else tuple(sorted(json.loads(arguments).items()))
-                    ),
-                    section=(
-                        None
-                        if section is None
-                        else tuple(str(item) for item in json.loads(section))
-                    ),
-                    subject_path=None if subject_path is None else str(subject_path),
-                    predicate=None if predicate is None else str(predicate),
-                    source_kind=source_kind,
-                    selector_json=None if selector_json is None else str(selector_json),
-                    whole=bool(whole),
-                )
+            continue
+        claim_ids = tuple(sorted({claim_id for _key, claim_id in items}))
+        commitments_by_claim: dict[str, list[_CitationCommitment]] = {}
+        for start in range(0, len(claim_ids), 400):
+            chunk = claim_ids[start : start + 400]
+            marks = ",".join("?" for _ in chunk)
+            for row in context.connection.execute(
+                "SELECT f.claim_id, c.citation_id, c.commitment_digest, c.byte_length, "
+                "c.source_id, sd.digest, c.original_start, c.original_end, "
+                "c.lineage_note, CASE WHEN c.restatable THEN f.set_args_json END, "
+                "c.section, c.source_kind, c.selector_json, c.whole, "
+                "f.subject_path, f.predicate "
+                "FROM claim_facts f "
+                "JOIN citation_commitments c ON c.claim_rowid = f.id "
+                "LEFT JOIN intern_digests sd ON sd.id = c.source_digest_id "
+                f"WHERE f.claim_id IN ({marks}) AND c.source_id = ? AND c.source_kind = 'snapshot' "
+                "ORDER BY f.claim_id, c.citation_id",
+                (*chunk, source_id),
+            ):
+                commitment = _build_commitment(row)
+                commitments_by_claim.setdefault(commitment.claim_identity, []).append(commitment)
+        if not commitments_by_claim:
+            continue
+        target_digest = registration.spec.body_digest
+        all_commitments = [
+            commitment
+            for claim_id in claim_ids
+            for commitment in commitments_by_claim.get(claim_id, ())
+        ]
+        try:
+            all_items, all_reads = snapshot_source_drift_rows(
+                context.instance,
+                coordinate=context.public,
+                source_id=source_id,
+                registration=registration,
+                commitments=all_commitments,
             )
-        items, reads = snapshot_source_drift_rows(
-            context.instance,
-            coordinate=context.public,
-            source_id=source_id,
-            registration=registration,
-            commitments=commitments,
-        )
-    except Exception as exc:  # noqa: BLE001 - recorded, and raised again on read
-        if context.strict:
-            raise
-        result.error = (_error_code(exc), str(exc))
-        return result
-    if not items and not reads:
-        return None
-    result.reads.update(reads)
-    result.rows = [
-        ((FAMILY_RANK[SNAPSHOT_SOURCE], source_id, ordinal), item)
-        for ordinal, item in enumerate(items)
-    ]
-    return result
+        except Exception as exc:  # noqa: BLE001 - isolate failing Claim(s)
+            if len(items) == 1:
+                if context.strict:
+                    raise
+                found[items[0][0]] = KeyRows(
+                    SNAPSHOT_SOURCE, items[0][0], error=(_error_code(exc), str(exc))
+                )
+                continue
+            for key, claim_id in sorted(items, key=lambda pair: pair[1]):
+                mine = commitments_by_claim.get(claim_id, ())
+                if not mine:
+                    continue
+                try:
+                    c_items, c_reads = snapshot_source_drift_rows(
+                        context.instance,
+                        coordinate=context.public,
+                        source_id=source_id,
+                        registration=registration,
+                        commitments=mine,
+                    )
+                except Exception as inner:  # noqa: BLE001 - recorded, and raised again on read
+                    if context.strict:
+                        raise
+                    found[key] = KeyRows(
+                        SNAPSHOT_SOURCE, key, error=(_error_code(inner), str(inner))
+                    )
+                    continue
+                if c_items or c_reads:
+                    found[key] = KeyRows(
+                        SNAPSHOT_SOURCE,
+                        key,
+                        rows=[
+                            ((FAMILY_RANK[SNAPSHOT_SOURCE], source_id, claim_id, ordinal), item)
+                            for ordinal, item in enumerate(c_items)
+                        ],
+                        reads=set(c_reads),
+                    )
+            continue
+
+        all_reads_set = set(all_reads)
+        items_by_claim: dict[str, list[PlaybillNextItemV1]] = {}
+        for item in all_items:
+            items_by_claim.setdefault(item.subject_identity, []).append(item)
+        for key, claim_id in items:
+            mine = commitments_by_claim.get(claim_id, ())
+            if not mine:
+                continue
+            candidates = [
+                c for c in mine if c.source_digest is not None and c.source_digest != target_digest
+            ]
+            claim_items = items_by_claim.get(claim_id, [])
+            claim_reads: set[str] = set()
+            if candidates:
+                target_read = f"capture:{target_digest}"
+                if target_read in all_reads_set:
+                    claim_reads.add(target_read)
+                for c in candidates:
+                    if _snapshot_needs_old_bytes(c):
+                        old_read = f"capture:{c.commitment_digest}"
+                        if old_read in all_reads_set:
+                            claim_reads.add(old_read)
+            if not claim_items and not claim_reads:
+                continue
+            found[key] = KeyRows(
+                SNAPSHOT_SOURCE,
+                key,
+                rows=[
+                    ((FAMILY_RANK[SNAPSHOT_SOURCE], source_id, claim_id, ordinal), item)
+                    for ordinal, item in enumerate(claim_items)
+                ],
+                reads=claim_reads,
+            )
+    return found
 
 
 def derive_one(context: RowContext, family: str, key: str) -> KeyRows | None:
@@ -1070,6 +1260,8 @@ def derive_one(context: RowContext, family: str, key: str) -> KeyRows | None:
         return threshold_key(context, key)
     if family == SLOT:
         return slot_rows(context, key, expiring_within=context.expiring_within)
+    if family == SLOT_CLAIM:
+        return slot_claim_rows(context, key, expiring_within=context.expiring_within)
     if family == DOOR:
         return door_key(context, key)
     if family == SOURCE:
@@ -1090,7 +1282,7 @@ def derive(context: RowContext, keys: Iterable[tuple[str, str]], delta: RowsDelt
 
     wanted = sorted(set(keys))
     for family, key in wanted:
-        if family not in (DEPENDENCY, END, SOURCE):
+        if family not in (DEPENDENCY, END, SOURCE, SNAPSHOT_SOURCE):
             delta.keys[(family, key)] = derive_one(context, family, key)
     for key, result in source_keys(
         context, (key for family, key in wanted if family == SOURCE)
@@ -1098,6 +1290,10 @@ def derive(context: RowContext, keys: Iterable[tuple[str, str]], delta: RowsDelt
         delta.keys[(SOURCE, key)] = result
     for key, result in end_keys(context, (key for family, key in wanted if family == END)).items():
         delta.keys[(END, key)] = result
+    for key, result in snapshot_source_keys(
+        context, (key for family, key in wanted if family == SNAPSHOT_SOURCE)
+    ).items():
+        delta.keys[(SNAPSHOT_SOURCE, key)] = result
 
 
 def apply(connection: sqlite3.Connection, delta: RowsDelta) -> set[str]:
@@ -1229,6 +1425,7 @@ __all__ = [
     "FAMILY_RANK",
     "SCHEMA",
     "SLOT",
+    "SLOT_CLAIM",
     "SNAPSHOT_SOURCE",
     "SOURCE",
     "TABLES",
@@ -1244,8 +1441,11 @@ __all__ = [
     "end_key",
     "end_keys",
     "res_slot_of",
+    "slot_claim_rows",
     "slot_key",
+    "snapshot_source_claim_key",
     "snapshot_source_key",
+    "snapshot_source_keys",
     "source_edge_key",
     "source_key",
     "source_keys",

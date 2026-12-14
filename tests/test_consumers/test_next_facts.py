@@ -66,6 +66,7 @@ _STATUS = facts._FACT_COLUMNS.index("status")
 _VERDICT = facts._FACT_COLUMNS.index("verdict")
 _UPPER = facts._FACT_COLUMNS.index("upper_us")
 _LOWER = facts._FACT_COLUMNS.index("lower_us")
+_CARDINALITY = facts._FACT_COLUMNS.index("cardinality")
 _SLOT_INPUTS = tuple(
     facts._FACT_COLUMNS.index(column)
     for column in (
@@ -211,11 +212,11 @@ def _expected_claims(instance, before: _Snapshot, at: datetime) -> Counter[str]:
 def _expected_slots(
     before: dict[str, list[tuple[Any, ...]]], after: dict[str, list[tuple[Any, ...]]]
 ) -> Counter[str]:
-    """Each slot whose membership or a member's resolution inputs moved, once."""
+    """Each single-valued slot whose membership or a member's resolution inputs moved, once."""
 
     def inputs(tables: dict[str, list[tuple[Any, ...]]]) -> dict[str, tuple[Any, ...]]:
         return {
-            str(row[0]): tuple(row[index] for index in _SLOT_INPUTS)
+            str(row[0]): (*tuple(row[index] for index in _SLOT_INPUTS), row[_CARDINALITY])
             for row in tables["claim_facts"]
         }
 
@@ -225,11 +226,13 @@ def _expected_slots(
         if old.get(claim_id) == new.get(claim_id):
             continue
         for side in (old.get(claim_id), new.get(claim_id)):
-            if side is not None and side[0] == "live":
+            if side is not None and side[0] == "live" and side[-1] != "many":
                 slots.add(str(side[1]))
-    # A slot left with no live member is dropped, not resolved.
-    occupied = {str(side[1]) for side in new.values() if side[0] == "live"}
-    return Counter(slots & occupied)
+    # A slot left with no live member, or now many-valued, is not resolved via _resolve_slot.
+    occupied_single = {
+        str(side[1]) for side in new.values() if side[0] == "live" and side[-1] != "many"
+    }
+    return Counter(slots & occupied_single)
 
 
 def _step(instance, at: datetime, change, *, expect: Counter[str] | None = None):  # type: ignore[no-untyped-def]

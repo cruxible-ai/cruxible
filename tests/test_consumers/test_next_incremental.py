@@ -305,6 +305,7 @@ _READS = {
         "error_code",
         "lower_us",
         "upper_us",
+        "cardinality",
     ),
     rows.SOURCE: (
         "path",
@@ -548,17 +549,25 @@ def _expected_keys(
         ) != new_fresh.get(claim_id):
             for side in (was, now):
                 if side is not None and side[_FACT["lifecycle"]] == "live":
-                    res_slots.add(str(side[_FACT["res_slot"]]))
-                    keys.add((rows.SLOT, str(side[_FACT["conflict_slot"]])))
+                    if side[_FACT["cardinality"]] == "many":
+                        keys.add((rows.SLOT_CLAIM, claim_id))
+                    else:
+                        res_slots.add(str(side[_FACT["res_slot"]]))
+                        keys.add((rows.SLOT, str(side[_FACT["conflict_slot"]])))
     for claim_id in (set(old) & set(new)) - claims:
         # A status moved by a slot's resolution, without the Claim itself replaced.
         if old[claim_id][_FACT["status"]] != new[claim_id][_FACT["status"]]:
             if new[claim_id][_FACT["lifecycle"]] == "live":
-                res_slots.add(str(new[claim_id][_FACT["res_slot"]]))
+                if new[claim_id][_FACT["cardinality"]] == "many":
+                    keys.add((rows.SLOT_CLAIM, claim_id))
+                else:
+                    res_slots.add(str(new[claim_id][_FACT["res_slot"]]))
     keys |= {
         (rows.SLOT, str(row[_FACT["conflict_slot"]]))
         for row in after["claim_facts"]
-        if row[_FACT["lifecycle"]] == "live" and row[_FACT["res_slot"]] in res_slots
+        if row[_FACT["lifecycle"]] == "live"
+        and row[_FACT["cardinality"]] != "many"
+        and row[_FACT["res_slot"]] in res_slots
     }
     keys |= _subscribed_keys(state, before)
     # Landed, erased or rewritten objects, with the Captures that consulted them.

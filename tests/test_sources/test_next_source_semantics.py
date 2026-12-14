@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -448,7 +449,11 @@ def test_snapshot_replace_drift_semantics_and_unrelated_generation_refresh(
 
     with patch.object(rows, "derive", _recording_derive):
         facts.catch_up(instance, now=_EVAL_TIME)
-    assert all((rows.SNAPSHOT_SOURCE, "spec-md") not in batch for batch in derived_keys)
+    assert all(
+        not (family == rows.SNAPSHOT_SOURCE and json.loads(key)[0] == "spec-md")
+        for batch in derived_keys
+        for family, key in batch
+    )
     _assert_warm_matches_oracle(instance)
 
     # Step 4: Replace binary spec-pdf -> drifts with "changed"; supersede Claim -> clears drift
@@ -634,12 +639,13 @@ def test_snapshot_replace_drift_is_o_citing_claims_across_two_instance_sizes(
 
         result = _assert_warm_matches_oracle(instance)
         drifted = [i for i in result.items if i.reason == "citation_drifted"]
-        measurements.append((derived_keys, cas_reads[0], len(drifted)))
+        derived_sources = sorted((family, json.loads(key)[0]) for family, key in derived_keys)
+        measurements.append((derived_sources, cas_reads[0], len(drifted)))
 
     # Identical O(citing claims of target-snap) work at both 5 and 50 unrelated sources:
     assert measurements == [
-        ({(rows.SNAPSHOT_SOURCE, "target-snap")}, 1, 1),
-        ({(rows.SNAPSHOT_SOURCE, "target-snap")}, 1, 1),
+        ([(rows.SNAPSHOT_SOURCE, "target-snap"), (rows.SNAPSHOT_SOURCE, "target-snap")], 1, 1),
+        ([(rows.SNAPSHOT_SOURCE, "target-snap"), (rows.SNAPSHOT_SOURCE, "target-snap")], 1, 1),
     ]
 
 

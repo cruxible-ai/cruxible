@@ -137,7 +137,11 @@ if TYPE_CHECKING:
 #: O(1) verdict summary in ``claim_facts.verdict_json``, incremental
 #: ``claim_freshness`` expiration rows, and ``claim_reobs_sync`` watermarks for
 #: O(1) citation/attachment maintenance.
-FORMAT = 32
+#: 33: ``claim_type_cardinality`` metadata table, per-Claim ``SLOT_CLAIM`` row
+#: keys isolating ``cardinality == "many"`` Claims from siblings, and per-
+#: ``(source_id, claim_id)`` ``SNAPSHOT_SOURCE`` keys isolating single-Claim
+#: snapshot drift repairs from sibling drifted Claims.
+FORMAT = 33
 #: (<TEXT>, <CLAIM_ID>), and a due dispatch names its Line. A state built at 15 stores
 #: rows with the old commands and ids, so it must rebuild once. (15: subject-end entries
 #: per (end, pair) key; live key-object index.)
@@ -234,6 +238,9 @@ CREATE INDEX claim_freshness_by_expiry ON claim_freshness(claim_rowid,expires_at
 CREATE INDEX claim_freshness_by_lead ON claim_freshness(claim_rowid,lead_start_us);
 CREATE TABLE claim_reobs_sync (
  claim_rowid INTEGER PRIMARY KEY, reobs_seq INTEGER NOT NULL, evaluated_at_us INTEGER NOT NULL
+) STRICT;
+CREATE TABLE claim_type_cardinality (
+ claim_type_id INTEGER PRIMARY KEY, cardinality TEXT NOT NULL
 ) STRICT;
 CREATE TABLE door_events (
  event_digest TEXT PRIMARY KEY, chain_pos INTEGER NOT NULL UNIQUE,
@@ -378,6 +385,8 @@ CREATE TRIGGER claim_freshness_intern_removed AFTER DELETE ON claim_freshness BE
   WHERE old.reobserved_by_id IS NOT NULL AND id=old.reobserved_by_id AND ref_count<=0; END;
 CREATE TRIGGER claim_reobs_sync_removed AFTER DELETE ON claim_facts BEGIN
  DELETE FROM claim_reobs_sync WHERE claim_rowid=old.id; END;
+CREATE TRIGGER intern_digests_cardinality_removed AFTER DELETE ON intern_digests BEGIN
+ DELETE FROM claim_type_cardinality WHERE claim_type_id=old.id; END;
 """
     + rows.SCHEMA
 )
@@ -438,6 +447,7 @@ _FACT_COLUMNS = (
     "account_captures",
     "pin_targets",
     "is_key",
+    "cardinality",
 )
 _CLAIM_FACTS_COLUMNS = (
     "claim_id",
@@ -1180,6 +1190,31 @@ def _key_part(
     return declared is not None and predicate in declared.keys, kind_path
 
 
+def _many_claim_status(claim_type: Any, verdict: ClaimVerdictResult | None) -> str | None:
+    """Resolve one live Claim's status in O(1) when its ClaimType has ``cardinality == 'many'``.
+
+    Many-valued ClaimTypes enforce ``resolution_policy.selector == 'all'`` and never
+    conflict across sibling Claims, so each Claim's status depends solely on its own
+    verdict and ClaimType resolution policy (matching ``resolve_playbill_claim_group`` +
+    ``_apply_resolution_statuses`` identically).
+    """
+
+    if verdict is None:
+        return None
+    if verdict.verdict not in {"supported", "uncovered"}:
+        return "ineligible"
+    policy = claim_type.resolution_policy
+    contender_verdict = "stale" if verdict.verdict == "stale_evidence" else verdict.verdict
+    current = verdict.currency != "stale"
+    if (
+        contender_verdict in policy.eligible_verdicts
+        and (not policy.require_current or current)
+        and set(policy.required_basis_kinds).issubset(verdict.basis_kinds)
+    ):
+        return "accepted"
+    return "ineligible"
+
+
 def _try_incremental_attachment_facts(
     instance: Any,
     context: ClaimVerdictReadContext,
@@ -1761,7 +1796,10 @@ def _try_incremental_attachment_facts(
     row["verdict_json"] = new_verdict_json
     row["verdict"] = "supported"
     row["currency"] = "current"
-    row["status"] = None
+    row["cardinality"] = claim_type.cardinality
+    row["status"] = (
+        _many_claim_status(claim_type, new_summary) if claim_type.cardinality == "many" else None
+    )
     row["visible"] = 1
     row["max_support_expiry_us"] = max_support_expiry_us
     row["lower_us"] = lower_us
@@ -1911,13 +1949,19 @@ def _claim_facts(
     raised: list[BaseException] = []
     boundaries: set[datetime] = set()
     verdict: ClaimVerdictResult | None = None
+    claim_type_obj: Any = None
     type_digest: str | None = None
+    type_cardinality: str | None = None
     recording = context.record()
     try:
         try:
-            type_digest = claim_type_digest(context.claim_type(type_path)).tagged
+            claim_type_obj = context.claim_type(type_path)
+            type_digest = claim_type_digest(claim_type_obj).tagged
+            type_cardinality = claim_type_obj.cardinality
         except CruxibleError:
+            claim_type_obj = None
             type_digest = None
+            type_cardinality = None
         verdict = service_evaluate_playbill_claim_verdict(
             instance,
             claim_identity=identity,
@@ -2054,6 +2098,12 @@ def _claim_facts(
     # Self-claim path/law/reobserved keys are always reached directly from the
     # generation path and reobservation lineage without occupying fact_reads.
     reads.difference_update((f"path:{path}", f"law:{path}", f"reobserved:{claim.identity.name}"))
+    if claim.lifecycle.state == "retired":
+        fact_status: str | None = "retired"
+    elif type_cardinality == "many" and claim_type_obj is not None:
+        fact_status = _many_claim_status(claim_type_obj, verdict)
+    else:
+        fact_status = None
     row = {
         "claim_id": identity,
         "path": path,
@@ -2072,7 +2122,7 @@ def _claim_facts(
         "verdict_json": verdict_json,
         "verdict": None if verdict is None else verdict.verdict,
         "currency": None if verdict is None else verdict.currency,
-        "status": "retired" if claim.lifecycle.state == "retired" else None,
+        "status": fact_status,
         "visible": visible,
         "max_support_expiry_us": None if verdict is None else _max_support_expiry(verdict, at),
         "set_args_json": set_args_json,
@@ -2084,6 +2134,7 @@ def _claim_facts(
         "account_captures": None if account_captures is None else _json(account_captures),
         "pin_targets": _json(sorted({pin.target.qualified for pin in claim.pins})),
         "is_key": int(is_key),
+        "cardinality": type_cardinality,
     }
     capture_bodies = dict(recording.capture_bodies)
     store = context.body_store()
@@ -2316,6 +2367,8 @@ class _Delta:
     referents: set[str] = field(default_factory=set)
     #: Governed SourceRegistration source_ids changed in the accepted generations.
     sources: set[str] = field(default_factory=set)
+    #: ``(source_id, claim_id)`` snapshot drift keys dirtied by Claim citation changes.
+    snapshot_source_claims: set[tuple[str, str]] = field(default_factory=set)
     #: Governed SourceRegistration non-workspace status by source_id (True = live remote/snapshot).
     non_workspace_sources: dict[str, bool] = field(default_factory=dict)
     #: Live Subjects by path (their kind), None for one no longer live (R9).
@@ -2350,11 +2403,12 @@ def _stored_facts(
         "f.subject_path,f.object_path,rs.slot,ct.digest,f.lineage_complete,"
         "f.verdict_json,f.verdict,f.currency,f.status,f.visible,f.max_support_expiry_us,"
         "f.set_args_json,f.lower_us,f.upper_us,f.error_code,f.error_detail,"
-        "f.citation_error,f.account_captures,f.is_key "
+        "f.citation_error,f.account_captures,f.is_key,ctc.cardinality "
         "FROM claim_facts f "
         "JOIN intern_digests ad ON ad.id=f.artifact_digest_id "
         "JOIN intern_slots rs ON rs.id=f.res_slot_id "
         "LEFT JOIN intern_digests ct ON ct.id=f.claim_type_id "
+        "LEFT JOIN claim_type_cardinality ctc ON ctc.claim_type_id=f.claim_type_id "
         "WHERE f.claim_id IN ({marks})",
         wanted,
     )
@@ -2423,6 +2477,7 @@ def _stored_facts(
             "account_captures": row[24],
             "pin_targets": _json(sorted(pins_by_rowid.get(rowid, ()))),
             "is_key": row[25],
+            "cardinality": None if row[26] is None else str(row[26]),
         }
     return result
 
@@ -3176,6 +3231,7 @@ def _derive(
                 prev_evaluated_at=prev_evaluated_at,
             )
         slots: set[str] = set()
+        many_res_slots: set[str] = set()
         for identity in sorted(delta.removed | set(delta.facts)):
             before = stored.get(identity)
             after = delta.facts.get(identity)
@@ -3185,16 +3241,26 @@ def _derive(
                 or after is None
                 or _slot_inputs(before) != _slot_inputs(after.row)
             )
+            before_many = before is not None and before.get("cardinality") == "many"
+            after_many = after is not None and after.row.get("cardinality") == "many"
+            if after is not None and after.row["lifecycle"] == "live" and after_many:
+                delta.statuses[identity] = after.row["status"]
+                many_res_slots.add(str(after.row["res_slot"]))
+                if before is not None and not before_many:
+                    delta.emptied_slots.add(str(after.row["res_slot"]))
             if before is not None and before["lifecycle"] == "live":
                 if moved:
-                    slots.add(str(before["res_slot"]))
-                elif (before["lower_us"], before["upper_us"]) != (
+                    if not before_many:
+                        slots.add(str(before["res_slot"]))
+                elif not before_many and (before["lower_us"], before["upper_us"]) != (
                     after.row["lower_us"] if after else None,
                     after.row["upper_us"] if after else None,
                 ):
                     delta.interval_slots.add(str(before["res_slot"]))
-            if after is not None and after.row["lifecycle"] == "live" and moved:
+            if after is not None and after.row["lifecycle"] == "live" and moved and not after_many:
                 slots.add(str(after.row["res_slot"]))
+        slots -= many_res_slots
+        delta.interval_slots -= many_res_slots
         _resolve_slots(
             instance,
             context,
@@ -3288,7 +3354,9 @@ def _apply_facts(
     snapshot digest can be confirmed).
     """
 
-    def _maybe_dirty_snapshot(source_id: Any, source_digest: str | None, source_kind: Any) -> None:
+    def _maybe_dirty_snapshot(
+        claim_id: str, source_id: Any, source_digest: str | None, source_kind: Any
+    ) -> None:
         if source_id is None or source_kind != "snapshot":
             return
         sid = str(source_id)
@@ -3297,7 +3365,7 @@ def _apply_facts(
             or source_digest is None
             or snapshot_digest(sid) != source_digest
         ):
-            delta.sources.add(sid)
+            delta.snapshot_source_claims.add((sid, claim_id))
 
     moved: set[str] = set()
     replaced = sorted(delta.removed | set(delta.facts))
@@ -3362,15 +3430,17 @@ def _apply_facts(
     if full_delete_rowids:
         for snap_row in _int_rows(
             connection,
-            "SELECT c.source_id,sd.digest FROM citation_commitments c "
+            "SELECT f.claim_id,c.source_id,sd.digest FROM citation_commitments c "
+            "JOIN claim_facts f ON f.id=c.claim_rowid "
             "LEFT JOIN intern_digests sd ON sd.id=c.source_digest_id "
             "WHERE c.claim_rowid IN ({marks}) AND c.source_kind='snapshot' "
             "AND c.source_id IS NOT NULL",
             full_delete_rowids,
         ):
             _maybe_dirty_snapshot(
-                snap_row[0],
-                None if snap_row[1] is None else _unpack_digest(snap_row[1]),
+                str(snap_row[0]),
+                snap_row[1],
+                None if snap_row[2] is None else _unpack_digest(snap_row[2]),
                 "snapshot",
             )
         for table in (
@@ -3409,6 +3479,7 @@ def _apply_facts(
             ).fetchone()
             if snap_row is not None:
                 _maybe_dirty_snapshot(
+                    identity,
                     snap_row[0],
                     None if snap_row[1] is None else _unpack_digest(snap_row[1]),
                     "snapshot",
@@ -3499,6 +3570,7 @@ def _apply_facts(
         for cit_id, old_cit in existing_cits.items():
             if desired_cits.get(cit_id) != old_cit:
                 _maybe_dirty_snapshot(
+                    identity,
                     old_cit[3],
                     None if old_cit[4] is None else str(old_cit[4]),
                     old_cit[10],
@@ -3648,6 +3720,7 @@ def _apply_facts(
     ] = []
     reobs_sync_upserts: list[tuple[int, int, int]] = []
     reobs_sync_deletes: list[tuple[int]] = []
+    claim_type_cardinalities: dict[int, str] = {}
 
     def _stage_freshness(claim_rowid: int, item: _FreshnessRow) -> None:
         cap_d, obs_us, exp_us, lead_us, reobs_by, reobs_at_us, obs_tz_s, reobs_tz_s = item
@@ -3703,6 +3776,8 @@ def _apply_facts(
                 claim_rowid,
             ),
         )
+        if stored_meta[identity][4] is not None and row.get("cardinality") is not None:
+            claim_type_cardinalities[int(stored_meta[identity][4])] = str(row["cardinality"])
         for key in patch.add_reads:
             fact_read_rows.append(
                 (
@@ -3734,6 +3809,7 @@ def _apply_facts(
                 )
             )
             _maybe_dirty_snapshot(
+                identity,
                 citation[4],
                 None if citation[5] is None else str(citation[5]),
                 citation[11],
@@ -3789,6 +3865,8 @@ def _apply_facts(
                 claim_rowid,
             ),
         )
+        if stored_meta[identity][4] is not None and row.get("cardinality") is not None:
+            claim_type_cardinalities[int(stored_meta[identity][4])] = str(row["cardinality"])
         if facts.reobs_sync is None:
             reobs_sync_deletes.append((claim_rowid,))
         else:
@@ -3821,6 +3899,7 @@ def _apply_facts(
             )
         )
         _maybe_dirty_snapshot(
+            str(citation[0]),
             citation[4],
             None if citation[5] is None else str(citation[5]),
             citation[11],
@@ -3850,6 +3929,8 @@ def _apply_facts(
             if row["claim_type_digest"] is None
             else _intern_digest(connection, str(row["claim_type_digest"]), digest_cache)
         )
+        if claim_type_id is not None and row.get("cardinality") is not None:
+            claim_type_cardinalities[claim_type_id] = str(row["cardinality"])
         cursor = connection.execute(
             insert_fact_sql,
             (
@@ -3914,6 +3995,7 @@ def _apply_facts(
                 )
             )
             _maybe_dirty_snapshot(
+                identity,
                 citation[4],
                 None if citation[5] is None else str(citation[5]),
                 citation[11],
@@ -3979,6 +4061,11 @@ def _apply_facts(
             "ON CONFLICT(claim_rowid) DO UPDATE SET "
             "reobs_seq=excluded.reobs_seq,evaluated_at_us=excluded.evaluated_at_us",
             reobs_sync_upserts,
+        )
+    if claim_type_cardinalities:
+        connection.executemany(
+            "INSERT OR REPLACE INTO claim_type_cardinality VALUES (?,?)",
+            sorted(claim_type_cardinalities.items()),
         )
     for identity, status in delta.statuses.items():
         if identity not in delta.facts:
@@ -4075,7 +4162,13 @@ def _write_cursors(
 
 
 def _clear(connection: sqlite3.Connection) -> None:
-    for table in (*TABLES, *_INTERN_TABLES, "claim_reobs_sync", "cursors"):
+    for table in (
+        *TABLES,
+        *_INTERN_TABLES,
+        "claim_reobs_sync",
+        "claim_type_cardinality",
+        "cursors",
+    ):
         if table != "tally":
             connection.execute(f"DELETE FROM {table}")
     connection.execute("UPDATE tally SET count=0")
@@ -4101,6 +4194,7 @@ _SLOT_READS = (
     "error_code",
     "lower_us",
     "upper_us",
+    "cardinality",
 )
 _SOURCE_READS = (
     "path",
@@ -4185,8 +4279,11 @@ def _dirty_keys(
         if _moved(old, new, _SLOT_READS) or identity in delta.freshness_changed:
             for side in (old, new):
                 if side is not None and side["lifecycle"] == "live":
-                    res_slots.add(str(side["res_slot"]))
-                    conflict_slots.add(str(side["conflict_slot"]))
+                    if side.get("cardinality") == "many":
+                        keys.add((rows.SLOT_CLAIM, identity))
+                    else:
+                        res_slots.add(str(side["res_slot"]))
+                        conflict_slots.add(str(side["conflict_slot"]))
         if _moved(old, new, _DEPENDENT_READS):
             for side in (old, new):
                 if side is not None:
@@ -4200,7 +4297,10 @@ def _dirty_keys(
                     old_dep_digests[digest].add(identity)
     for row in _stored_facts(connection, moved - replaced).values():
         if row["lifecycle"] == "live":
-            res_slots.add(str(row["res_slot"]))
+            if row.get("cardinality") == "many":
+                keys.add((rows.SLOT_CLAIM, str(row["claim_id"])))
+            else:
+                res_slots.add(str(row["res_slot"]))
     keys.update((rows.SLOT, slot) for slot in conflict_slots)
     res_slot_ids = tuple(
         sorted(_lookup_ids(connection, "intern_slots", "slot", tuple(sorted(res_slots))).values())
@@ -4212,7 +4312,9 @@ def _dirty_keys(
                 connection,
                 "SELECT DISTINCT s.slot,f.qualifier FROM claim_facts f "
                 "JOIN intern_slots s ON s.id=f.res_slot_id "
-                "WHERE f.lifecycle='live' AND f.res_slot_id IN ({marks})",
+                "LEFT JOIN claim_type_cardinality ctc ON ctc.claim_type_id=f.claim_type_id "
+                "WHERE f.lifecycle='live' AND coalesce(ctc.cardinality,'')!='many' "
+                "AND f.res_slot_id IN ({marks})",
                 res_slot_ids,
             )
         )
@@ -4295,7 +4397,22 @@ def _dirty_keys(
             connection, [(delta.before.get(identity), after.get(identity)) for identity in replaced]
         )
     )
-    keys.update((rows.SNAPSHOT_SOURCE, source_id) for source_id in delta.sources)
+    if delta.sources:
+        keys.update(
+            (rows.SNAPSHOT_SOURCE, rows.snapshot_source_claim_key(str(row[0]), str(row[1])))
+            for row in _rows(
+                connection,
+                "SELECT DISTINCT c.source_id,f.claim_id "
+                "FROM citation_commitments c INDEXED BY citation_commitments_by_snapshot_source "
+                "JOIN claim_facts f ON f.id=c.claim_rowid "
+                "WHERE c.source_id IN ({marks}) AND c.source_kind='snapshot'",
+                tuple(sorted(delta.sources)),
+            )
+        )
+    keys.update(
+        (rows.SNAPSHOT_SOURCE, rows.snapshot_source_claim_key(source_id, claim_id))
+        for source_id, claim_id in delta.snapshot_source_claims
+    )
     return keys
 
 
@@ -4409,17 +4526,18 @@ def _all_keys(
             "AND lifecycle='live' AND object_path IS NOT NULL"
         )
     }
-    for claim_id, lifecycle, res_slot, qualifier in connection.execute(
-        "SELECT f.claim_id,f.lifecycle,s.slot,f.qualifier FROM claim_facts f "
-        "JOIN intern_slots s ON s.id=f.res_slot_id"
+    for claim_id, lifecycle, res_slot, qualifier, cardinality in connection.execute(
+        "SELECT f.claim_id,f.lifecycle,s.slot,f.qualifier,ctc.cardinality FROM claim_facts f "
+        "JOIN intern_slots s ON s.id=f.res_slot_id "
+        "LEFT JOIN claim_type_cardinality ctc ON ctc.claim_type_id=f.claim_type_id"
     ):
         if lifecycle == "live":
-            keys.update(
-                (
-                    (rows.THRESHOLD, str(claim_id)),
-                    (rows.SLOT, _conflict_slot(str(res_slot), qualifier)),
-                )
-            )
+            cid = str(claim_id)
+            keys.add((rows.THRESHOLD, cid))
+            if cardinality == "many":
+                keys.add((rows.SLOT_CLAIM, cid))
+            else:
+                keys.add((rows.SLOT, _conflict_slot(str(res_slot), qualifier)))
     keys.update(
         (rows.SOURCE, rows.source_edge_key(str(row[0]), str(row[1])))
         for row in connection.execute(
@@ -4446,11 +4564,12 @@ def _all_keys(
             for envelope in projection.typed.claim_attestations(basis="new_capture")
         )
     keys.update(
-        (rows.SNAPSHOT_SOURCE, str(row[0]))
+        (rows.SNAPSHOT_SOURCE, rows.snapshot_source_claim_key(str(row[0]), str(row[1])))
         for row in connection.execute(
-            "SELECT DISTINCT source_id FROM citation_commitments "
-            "INDEXED BY citation_commitments_by_snapshot_source "
-            "WHERE source_id IS NOT NULL AND source_kind='snapshot'"
+            "SELECT DISTINCT c.source_id,f.claim_id "
+            "FROM citation_commitments c INDEXED BY citation_commitments_by_snapshot_source "
+            "JOIN claim_facts f ON f.id=c.claim_rowid "
+            "WHERE c.source_id IS NOT NULL AND c.source_kind='snapshot'"
         )
     )
     return keys
@@ -4561,8 +4680,10 @@ _BROKEN_RETIRED = (
     "ORDER BY path LIMIT 1"
 )
 _EXPIRING_SLOTS = (
-    "SELECT s.slot,f.qualifier FROM claim_facts f INDEXED BY claim_facts_by_support_expiry "
+    "SELECT s.slot,f.qualifier,f.claim_id,ctc.cardinality "
+    "FROM claim_facts f INDEXED BY claim_facts_by_support_expiry "
     "JOIN intern_slots s ON s.id=f.res_slot_id "
+    "LEFT JOIN claim_type_cardinality ctc ON ctc.claim_type_id=f.claim_type_id "
     "WHERE f.max_support_expiry_us IS NOT NULL "
     "AND f.max_support_expiry_us>? AND f.max_support_expiry_us<=? AND f.lifecycle='live'"
 )
@@ -5073,21 +5194,23 @@ def _selected_keys(connection: sqlite3.Connection, claims: Sequence[str]) -> set
             ((rows.THRESHOLD, claim_id), (rows.DOOR, claim_id), (rows.DEPENDENCY, claim_id))
         )
     wanted = tuple(sorted(set(claims)))
+    for row in _rows(
+        connection,
+        "SELECT f.claim_id,s.slot,f.qualifier,ctc.cardinality FROM claim_facts f "
+        "JOIN intern_slots s ON s.id=f.res_slot_id "
+        "LEFT JOIN claim_type_cardinality ctc ON ctc.claim_type_id=f.claim_type_id "
+        "WHERE f.lifecycle='live' AND f.claim_id IN ({marks})",
+        wanted,
+    ):
+        if row[3] == "many":
+            keys.add((rows.SLOT_CLAIM, str(row[0])))
+        else:
+            keys.add((rows.SLOT, _conflict_slot(str(row[1]), row[2])))
     keys.update(
-        (rows.SLOT, _conflict_slot(str(row[0]), row[1]))
+        (rows.SNAPSHOT_SOURCE, rows.snapshot_source_claim_key(str(row[0]), str(row[1])))
         for row in _rows(
             connection,
-            "SELECT s.slot,f.qualifier FROM claim_facts f "
-            "JOIN intern_slots s ON s.id=f.res_slot_id "
-            "WHERE f.lifecycle='live' AND f.claim_id IN ({marks})",
-            wanted,
-        )
-    )
-    keys.update(
-        (rows.SNAPSHOT_SOURCE, str(row[0]))
-        for row in _rows(
-            connection,
-            "SELECT DISTINCT c.source_id FROM citation_commitments c "
+            "SELECT DISTINCT c.source_id,f.claim_id FROM citation_commitments c "
             "JOIN claim_facts f ON f.id=c.claim_rowid "
             "WHERE f.claim_id IN ({marks}) AND c.source_kind='snapshot' "
             "AND c.source_id IS NOT NULL",
@@ -5175,14 +5298,17 @@ def _refuse_errors(
 
         for key in of(rows.THRESHOLD):
             derived.keys[(rows.THRESHOLD, key)] = rows.threshold_key(context, key)
-        for key in sorted(of(rows.SLOT), key=lambda slot: _slot_order(connection, slot)):
-            derived.keys[(rows.SLOT, key)] = rows.derive_one(context, rows.SLOT, key)
+        slot_and_claim = [
+            (_slot_order(connection, key), rows.SLOT, key) for key in of(rows.SLOT)
+        ] + [(key.encode(), rows.SLOT_CLAIM, key) for key in of(rows.SLOT_CLAIM)]
+        for _order, family, key in sorted(slot_and_claim):
+            derived.keys[(family, key)] = rows.derive_one(context, family, key)
         for key, result in rows.door_keys(context, of(rows.DOOR)).items():
             derived.keys[(rows.DOOR, key)] = result
         for key, result in rows.source_keys(context, of(rows.SOURCE)).items():
             derived.keys[(rows.SOURCE, key)] = result
-        for key in of(rows.SNAPSHOT_SOURCE):
-            derived.keys[(rows.SNAPSHOT_SOURCE, key)] = rows.snapshot_source_key(context, key)
+        for key, result in rows.snapshot_source_keys(context, of(rows.SNAPSHOT_SOURCE)).items():
+            derived.keys[(rows.SNAPSHOT_SOURCE, key)] = result
         rows.apply_dependents(connection, rows.apply(connection, derived))
     if keys is not None:
         return
@@ -5514,13 +5640,17 @@ def _recomposed(
     at_us = utc_microseconds(evaluation_time)
     assert at_us is not None
     reach = max(expiring_within.microseconds, DEFAULT_EXPIRING_WITHIN_MICROSECONDS)
-    slots = {
-        _conflict_slot(str(row[0]), row[1])
-        for row in connection.execute(_EXPIRING_SLOTS, (at_us, at_us + reach))
-    }
+    slots: set[str] = set()
+    slot_claims: set[str] = set()
+    for row in connection.execute(_EXPIRING_SLOTS, (at_us, at_us + reach)):
+        if row[3] == "many":
+            slot_claims.add(str(row[2]))
+        else:
+            slots.add(_conflict_slot(str(row[0]), row[1]))
     if keys is not None:
         slots &= {key for family, key in keys if family == rows.SLOT}
-    if not slots:
+        slot_claims &= {key for family, key in keys if family == rows.SLOT_CLAIM}
+    if not slots and not slot_claims:
         return found
     context = rows.RowContext(
         instance, coordinate, connection, at=evaluation_time, expiring_within=expiring_within
@@ -5535,6 +5665,11 @@ def _recomposed(
             )
         )
         result = rows.slot_rows(context, slot, expiring_within=expiring_within)
+        if result is not None:
+            replaced.extend(result.rows)
+    for claim_id in sorted(slot_claims):
+        firsts.add(claim_id)
+        result = rows.slot_claim_rows(context, claim_id, expiring_within=expiring_within)
         if result is not None:
             replaced.extend(result.rows)
     slot_rank = rows.FAMILY_RANK[rows.SLOT]
@@ -5558,7 +5693,7 @@ def _named_in(items: Iterable[PlaybillNextItemV1]) -> set[str]:
 
 
 def _with_contenders(connection: sqlite3.Connection, claims: Sequence[str]) -> set[str]:
-    """These Claims and every live Claim of their (predicate, Subject) slots: one seek each."""
+    """These Claims and every live Claim of their single-valued (predicate, Subject) slots."""
 
     found = set(claims)
     found.update(
@@ -5566,7 +5701,9 @@ def _with_contenders(connection: sqlite3.Connection, claims: Sequence[str]) -> s
         for row in _rows(
             connection,
             "SELECT claim_id FROM claim_facts WHERE lifecycle='live' AND res_slot_id IN "
-            "(SELECT res_slot_id FROM claim_facts WHERE claim_id IN ({marks}))",
+            "(SELECT f.res_slot_id FROM claim_facts f "
+            "LEFT JOIN claim_type_cardinality ctc ON ctc.claim_type_id=f.claim_type_id "
+            "WHERE f.claim_id IN ({marks}) AND coalesce(ctc.cardinality,'')!='many')",
             tuple(sorted(set(claims))),
         )
     )
