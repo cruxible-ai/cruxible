@@ -30,7 +30,10 @@ from typing import TYPE_CHECKING, Any
 from pydantic import TypeAdapter
 
 from cruxible_client.contracts.canonical import canonical_bytes
-from cruxible_client.contracts.claim_verdicts import ClaimVerdictResult
+from cruxible_client.contracts.claim_verdicts import (
+    ClaimVerdictResult,
+    EvidenceFreshnessExpiration,
+)
 from cruxible_client.contracts.claims import (
     ClaimArtifact,
     claim_artifact_digest,
@@ -211,6 +214,124 @@ class RowContext:
             return None
         return next_facts.decode_verdict(fact["verdict_json"], evaluation_time=self.at)
 
+    def verdict_for_slot(
+        self,
+        fact: Mapping[str, Any] | None,
+        *,
+        expiring_within: CanonicalDuration,
+        boundaries: set[datetime],
+    ) -> ClaimVerdictResult | None:
+        """Return a Claim's verdict for ``slot_rows`` in O(1) when not emitting freshness rows.
+
+        Horizon-free Claims and non-expiring freshness Claims under the default lead use
+        only the O(1) verdict summary plus up to 4 ``LIMIT 1`` index seeks on
+        ``claim_freshness`` to preserve exact time boundaries. Full hydration from
+        ``claim_freshness`` runs only when emitting ``evidence_expiring`` or
+        ``claim_stale_evidence`` rows, or when serving a custom ``expiring_within``.
+        """
+
+        from cruxible_core.consumers.next import facts as next_facts
+        from cruxible_core.service.discovery.next import DEFAULT_EXPIRING_WITHIN_MICROSECONDS
+
+        if fact is None or fact["verdict_json"] is None:
+            return None
+        raw = str(fact["verdict_json"])
+        parsed = json.loads(raw)
+        if parsed.get("fmt") != next_facts._VERDICT_SUMMARY_FORMAT:
+            return next_facts.decode_verdict(raw, evaluation_time=self.at)
+        if not parsed.get("fe"):
+            return next_facts._summary_to_verdict(parsed, evaluation_time=self.at)
+        claim_rowid = fact.get("_rowid")
+        if claim_rowid is None:
+            row = self.connection.execute(
+                "SELECT id FROM claim_facts WHERE claim_id=?", (str(fact["claim_id"]),)
+            ).fetchone()
+            if row is None:
+                return next_facts._summary_to_verdict(parsed, evaluation_time=self.at)
+            claim_rowid = int(row[0])
+        else:
+            claim_rowid = int(claim_rowid)
+
+        verdict_val = parsed["v"]
+        at_us = self.at_us
+        if (
+            at_us is not None
+            and expiring_within.microseconds == DEFAULT_EXPIRING_WITHIN_MICROSECONDS
+            and verdict_val != "stale_evidence"
+        ):
+            next_lead_row = self.connection.execute(
+                "SELECT lead_start_us FROM claim_freshness "
+                "INDEXED BY claim_freshness_by_lead "
+                "WHERE claim_rowid=? AND lead_start_us>? "
+                "ORDER BY lead_start_us ASC LIMIT 1",
+                (claim_rowid, at_us),
+            ).fetchone()
+            next_exp_row = self.connection.execute(
+                "SELECT expires_at_us FROM claim_freshness "
+                "INDEXED BY claim_freshness_by_expiry "
+                "WHERE claim_rowid=? AND expires_at_us>? "
+                "ORDER BY expires_at_us ASC LIMIT 1",
+                (claim_rowid, at_us),
+            ).fetchone()
+            if (
+                verdict_val not in {"supported", "contradicted", "unresolved"}
+                or next_lead_row is not None
+                or next_exp_row is None
+            ):
+                prev_lead_row = self.connection.execute(
+                    "SELECT lead_start_us FROM claim_freshness "
+                    "INDEXED BY claim_freshness_by_lead "
+                    "WHERE claim_rowid=? AND lead_start_us<=? "
+                    "ORDER BY lead_start_us DESC LIMIT 1",
+                    (claim_rowid, at_us),
+                ).fetchone()
+                prev_exp_row = self.connection.execute(
+                    "SELECT expires_at_us FROM claim_freshness "
+                    "INDEXED BY claim_freshness_by_expiry "
+                    "WHERE claim_rowid=? AND expires_at_us<=? "
+                    "ORDER BY expires_at_us DESC LIMIT 1",
+                    (claim_rowid, at_us),
+                ).fetchone()
+                for found_row in (prev_lead_row, next_lead_row, prev_exp_row, next_exp_row):
+                    if found_row is not None:
+                        boundaries.add(next_facts._us_to_datetime(int(found_row[0])))
+                return next_facts._summary_to_verdict(parsed, evaluation_time=self.at)
+
+        fresh_rows = self.connection.execute(
+            "SELECT cd.digest,cf.observed_at_us,cf.expires_at_us,rd.digest,cf.reobserved_at_us "
+            "FROM claim_freshness cf "
+            "JOIN intern_digests cd ON cd.id=cf.capture_id "
+            "LEFT JOIN intern_digests rd ON rd.id=cf.reobserved_by_id "
+            "WHERE cf.claim_rowid=?",
+            (claim_rowid,),
+        ).fetchall()
+        expirations = tuple(
+            sorted(
+                (
+                    EvidenceFreshnessExpiration(
+                        capture_digest=next_facts._unpack_digest(f_row[0]),
+                        observed_at=next_facts._us_to_datetime(int(f_row[1])),
+                        expires_at=next_facts._us_to_datetime(int(f_row[2])),
+                        reobserved_by=(
+                            None if f_row[3] is None else next_facts._unpack_digest(f_row[3])
+                        ),
+                        reobserved_at=(
+                            None if f_row[4] is None else next_facts._us_to_datetime(int(f_row[4]))
+                        ),
+                    )
+                    for f_row in fresh_rows
+                ),
+                key=lambda item: item.capture_digest.encode("ascii"),
+            )
+        )
+        supporting = tuple(item.capture_digest for item in expirations)
+        return next_facts._summary_to_verdict(
+            parsed,
+            evaluation_time=self.at,
+            freshness_expirations=expirations,
+            supporting_evidence_digests=supporting,
+        )
+
     def claim(self, claim_id: str) -> ClaimArtifact | None:
         try:
             return self.reads.claim(claim_id)
@@ -363,17 +484,24 @@ def slot_rows(
         return None
     facts = context.facts(claim.identity.qualified for claim in contenders)
     result = KeyRows(SLOT, conflict_slot)
+    boundaries: set[datetime] = set()
     verdicts = {
         claim.identity.qualified: verdict
         for claim in members
-        if (verdict := context.verdict(facts[claim.identity.qualified])) is not None
+        if (
+            verdict := context.verdict_for_slot(
+                facts[claim.identity.qualified],
+                expiring_within=expiring_within,
+                boundaries=boundaries,
+            )
+        )
+        is not None
     }
     statuses = {
         claim.identity.name: fact["status"]
         for claim in members
         if (fact := facts[claim.identity.qualified]) is not None
     }
-    boundaries: set[datetime] = set()
     try:
         rows = _claim_slot_rows(
             context.instance,

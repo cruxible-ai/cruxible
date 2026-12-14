@@ -530,6 +530,12 @@ def _expected_keys(
 
     old = {str(row[0]): row for row in before.tables["claim_facts"]}
     new = {str(row[0]): row for row in after["claim_facts"]}
+    old_fresh: dict[str, list[tuple[Any, ...]]] = defaultdict(list)
+    for row in before.tables["claim_freshness"]:
+        old_fresh[str(row[0])].append(row)
+    new_fresh: dict[str, list[tuple[Any, ...]]] = defaultdict(list)
+    for row in after["claim_freshness"]:
+        new_fresh[str(row[0])].append(row)
     keys: set[tuple[str, str]] = set()
     res_slots: set[str] = set()
     for claim_id in claims:
@@ -537,7 +543,9 @@ def _expected_keys(
         for family in (rows.THRESHOLD, rows.DOOR):
             if _columns(was, family) != _columns(now, family):
                 keys.add((family, claim_id))
-        if _columns(was, rows.SLOT) != _columns(now, rows.SLOT):
+        if _columns(was, rows.SLOT) != _columns(now, rows.SLOT) or old_fresh.get(
+            claim_id
+        ) != new_fresh.get(claim_id):
             for side in (was, now):
                 if side is not None and side[_FACT["lifecycle"]] == "live":
                     res_slots.add(str(side[_FACT["res_slot"]]))
