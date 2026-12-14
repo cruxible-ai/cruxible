@@ -20,14 +20,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import os
 import re
-import shutil
-import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
@@ -43,11 +39,14 @@ from cruxible_client.contracts.canonical import (
 )
 from cruxible_client.contracts.captures import (
     CaptureContract,
+    CaptureContractAny,
+    CaptureContractV1,
     CaptureEnvelopeAny,
+    NamedCaptureContract,
     ProviderResultToExternalCapture,
     parse_capture_envelope,
 )
-from cruxible_client.contracts.errors import CasError, ReadRefusalError
+from cruxible_client.contracts.errors import CasError, ExecutionError, ReadRefusalError
 from cruxible_client.contracts.procedure_replay import (
     ProcedureRunReplayFileCapture,
     ProcedureRunReplayInputs,
@@ -68,6 +67,7 @@ from cruxible_client.contracts.provider_execution import (
     ProviderInvocationCompleted,
 )
 from cruxible_client.contracts.provider_operations import (
+    OperationItemBudgetExceeded,
     OperationValueRefused,
     capture_list_fields,
     closure_lookup,
@@ -91,12 +91,20 @@ from cruxible_core.procedures.execution import (
     ProcedureRunAdmission,
     StateTapMaterialV2,
     StateTapMaterialV3,
+    _effective_max_items,
     _resolve_template,
     parse_admission_payload,
     run_value_digest,
 )
-from cruxible_core.procedures.extract import ExtractRefused, extract_specs, run_extract
+from cruxible_core.procedures.extract import (
+    ExtractRefused,
+    extract_capture_ref,
+    extract_specs,
+    merge_outcomes,
+    run_extract,
+)
 from cruxible_core.procedures.input_planes import AcceptedStateRunInputV2
+from cruxible_core.providers.cas_code import preview_cas_shim_scope
 from cruxible_core.providers.provider_local_runtime import (
     ProviderLocalRuntimeRefused,
     ProviderSpawnDeadline,
@@ -167,11 +175,13 @@ class _HistoricalRunBundle:
     bound_payload: ProcedureAdmissionBoundPayload
     definition: ProcedureDefinition
     occurrences_by_node: dict[str, ProviderExternalOccurrencePlan]
-    capture_contracts_by_digest: dict[str, CaptureContract]
-    capture_contracts_by_qualified: dict[str, CaptureContract]
+    capture_contracts_by_digest: dict[str, CaptureContractAny]
+    capture_contracts_by_qualified: dict[str, CaptureContractAny]
     historical_captures: dict[str, _VerifiedHistoricalCapture]
     # node.as_ -> historical output dict (state taps & source/file acquisitions)
     input_node_outputs: dict[str, CanonicalValue]
+    # node_id -> descriptive reason for input/acquisition nodes that failed without a manifest
+    missing_input_nodes: dict[str, str]
     # Pure derive CallNodes in execution order
     derive_nodes: tuple[CallNode, ...]
     # derive node_id -> recorded derived capture JSON doc
@@ -635,6 +645,19 @@ def _parse_list_field(field: str) -> tuple[str, int] | None:
     return match.group("field"), int(raw_idx)
 
 
+def _replay_semantic_refusal_payload(refusal: ProcedureRunReplayRefusal) -> CanonicalValue:
+    """Match execution semantic refusal comparison across code, node, detail, and budget."""
+    return normalize_canonical(
+        {
+            "code": refusal.code,
+            "node_id": refusal.node_id,
+            "detail_code": refusal.detail_code,
+            "details": refusal.details,
+            "budget": refusal.budget,
+        }
+    )
+
+
 def _extract_recorded_refusal(
     final_payload: Mapping[str, Any] | None,
     completed_refusals: Sequence[ProcedureRunReplayRefusal],
@@ -645,39 +668,65 @@ def _extract_recorded_refusal(
         ref = final_payload.get("refusal")
         if isinstance(ref, Mapping):
             raw_code = str(ref.get("code") or raw_status or "refused")
-            detail_code = ref.get("detail_code")
-            eff_code = (
-                str(detail_code)
-                if raw_code == "operation_refused" and isinstance(detail_code, str) and detail_code
-                else raw_code
+            raw_detail_code = ref.get("detail_code")
+            detail_code = (
+                str(raw_detail_code)
+                if isinstance(raw_detail_code, str) and raw_detail_code
+                else None
             )
-            msg = str(ref.get("message") or eff_code)
+            msg = str(ref.get("message") or detail_code or raw_code)
             ref_nid = ref.get("node_id")
+            raw_details = ref.get("details")
+            details = normalize_canonical({} if raw_details is None else raw_details)
+            raw_budget = ref.get("budget")
+            norm_budget = (
+                normalize_canonical(raw_budget) if isinstance(raw_budget, Mapping) else None
+            )
+            budget = dict(norm_budget) if isinstance(norm_budget, Mapping) else None
             return ProcedureRunReplayRefusal(
-                code=eff_code,
+                code=raw_code,
                 message=msg,
                 node_id=str(ref_nid) if isinstance(ref_nid, str) else None,
+                detail_code=detail_code,
+                details=details,
+                budget=budget,
             )
         term = final_payload.get("terminal")
         if isinstance(term, Mapping):
             raw_code = str(term.get("code") or raw_status or "refused")
-            detail_code = term.get("detail_code")
-            eff_code = (
-                str(detail_code)
-                if raw_code == "operation_refused" and isinstance(detail_code, str) and detail_code
-                else raw_code
+            raw_detail_code = term.get("detail_code")
+            detail_code = (
+                str(raw_detail_code)
+                if isinstance(raw_detail_code, str) and raw_detail_code
+                else None
             )
-            msg = str(term.get("message") or eff_code)
+            msg = str(term.get("message") or detail_code or raw_code)
             term_nid = term.get("node_id")
+            raw_details = term.get("details")
+            details = normalize_canonical({} if raw_details is None else raw_details)
+            raw_budget = term.get("budget")
+            norm_budget = (
+                normalize_canonical(raw_budget) if isinstance(raw_budget, Mapping) else None
+            )
+            budget = dict(norm_budget) if isinstance(norm_budget, Mapping) else None
             return ProcedureRunReplayRefusal(
-                code=eff_code,
+                code=raw_code,
                 message=msg,
                 node_id=str(term_nid) if isinstance(term_nid, str) else None,
+                detail_code=detail_code,
+                details=details,
+                budget=budget,
             )
         if raw_status == "failed":
             fcode = str(final_payload.get("failure_code") or "run_failed")
             fmsg = str(final_payload.get("failure") or fcode)
-            return ProcedureRunReplayRefusal(code=fcode, message=fmsg, node_id=None)
+            raw_fdetails = final_payload.get("failure_details")
+            return ProcedureRunReplayRefusal(
+                code=fcode,
+                message=fmsg,
+                node_id=None,
+                details=normalize_canonical({} if raw_fdetails is None else raw_fdetails),
+            )
         if raw_status in ("refused", "node_refused", "budget_exhausted") and completed_refusals:
             return completed_refusals[-1]
         return None
@@ -798,6 +847,7 @@ def _load_historical_run_bundle(
                         code=outc.code,
                         message=outc.message or outc.code,
                         node_id=completed.receipt.occurrence_path,
+                        details=normalize_canonical({} if outc.detail is None else outc.detail),
                     )
                 )
         elif kind == "attempt_finalized":
@@ -844,14 +894,14 @@ def _load_historical_run_bundle(
             raise _restricted_evidence_error(run_id)
 
     # 2. Load the pinned historical Procedure definition & CaptureContracts at bound_coordinate
-    capture_contracts_by_digest: dict[str, CaptureContract] = {}
-    capture_contracts_by_qualified: dict[str, CaptureContract] = {}
+    capture_contracts_by_digest: dict[str, CaptureContractAny] = {}
+    capture_contracts_by_qualified: dict[str, CaptureContractAny] = {}
     with instance.bind_accepted_projection(bound_internal) as projection:
         accepted_proc = projection.typed.source(admission.procedure_identity.qualified)
         for pin in admission.full_pins:
             if pin.target.kind == "CaptureContract":
                 cc_obj = projection.typed.source(pin.target.qualified)
-                if isinstance(cc_obj, CaptureContract):
+                if isinstance(cc_obj, (CaptureContractV1, CaptureContract, NamedCaptureContract)):
                     capture_contracts_by_digest[pin.artifact_digest] = cc_obj
                     capture_contracts_by_qualified[pin.target.qualified] = cc_obj
     definition = getattr(accepted_proc, "definition", None)
@@ -895,6 +945,7 @@ def _load_historical_run_bundle(
     # 4. Identify pure Derive CallNodes vs external/source acquisition nodes
     derive_nodes: list[CallNode] = []
     derive_capture_digests: dict[str, str] = {}
+    missing_input_nodes: dict[str, str] = {}
 
     for node in definition.nodes:
         if isinstance(node, ReadNode):
@@ -912,6 +963,12 @@ def _load_historical_run_bundle(
                         run_id,
                         f"historical governed source binding for node {node.node_id!r} "
                         f"({node.as_!r}) is missing.",
+                    )
+                else:
+                    missing_input_nodes[node.node_id] = (
+                        f"historical governed source binding for node {node.node_id!r} "
+                        f"({node.as_!r}) was not acquired because the run refused before or "
+                        "during acquisition."
                     )
             continue
         if isinstance(node, CallNode):
@@ -990,6 +1047,11 @@ def _load_historical_run_bundle(
                             f"historical glob acquisition manifest for node {node.node_id!r} "
                             f"({cap_field!r}) is missing or unverified.",
                         )
+                    else:
+                        missing_input_nodes[node.node_id] = (
+                            f"historical glob acquisition manifest for node {node.node_id!r} "
+                            f"({cap_field!r}) was not recorded because acquisition refused."
+                        )
                 elif cap_field in node_singles:
                     val = node_singles[cap_field]
                     out_map[cap_field] = val
@@ -1001,7 +1063,12 @@ def _load_historical_run_bundle(
                         f"historical acquisition for node {node.node_id!r} ({cap_field!r}) "
                         "is missing.",
                     )
-            if out_map or node.as_ not in input_node_outputs:
+                else:
+                    missing_input_nodes[node.node_id] = (
+                        f"historical acquisition for node {node.node_id!r} ({cap_field!r}) "
+                        "was not recorded because acquisition refused."
+                    )
+            if out_map:
                 input_node_outputs[node.as_] = normalize_canonical(out_map)
         else:
             # SourceNode or other capture-producing node
@@ -1036,9 +1103,10 @@ def _load_historical_run_bundle(
         try:
             recorded_step_docs[nid] = normalize_canonical(json.loads(verified.body))
         except Exception as exc:
-            raise _unavailable_material_error(
-                run_id, f"historical derived output ({nid}) is not valid JSON: {exc}."
-            ) from exc
+            if recorded_refusal is None:
+                raise _unavailable_material_error(
+                    run_id, f"historical derived output ({nid}) is not valid JSON: {exc}."
+                ) from exc
 
     recorded_output, recorded_holds = _merge_terminal_step_outputs(
         definition, derive_nodes, recorded_step_docs
@@ -1057,6 +1125,7 @@ def _load_historical_run_bundle(
         capture_contracts_by_qualified=capture_contracts_by_qualified,
         historical_captures=historical_captures,
         input_node_outputs=input_node_outputs,
+        missing_input_nodes=missing_input_nodes,
         derive_nodes=tuple(derive_nodes),
         recorded_step_docs=recorded_step_docs,
         recorded_refusal=recorded_refusal,
@@ -1131,22 +1200,6 @@ def _replay_refusal_detail_check(
     return check
 
 
-def _cleanup_preview_shim_dir(extra_pythonpath: Path | None) -> None:
-    if extra_pythonpath is None:
-        return
-    if not extra_pythonpath.name.startswith("cruxible-preview-cas-"):
-        return
-    try:
-        extra_pythonpath.resolve().relative_to(Path(tempfile.gettempdir()).resolve())
-    except ValueError:
-        return
-    try:
-        os.chmod(extra_pythonpath, 0o700)
-        shutil.rmtree(extra_pythonpath, ignore_errors=True)
-    except OSError:
-        pass
-
-
 def service_replay_playbill_procedure_run(
     instance: PlaybillInstance,
     *,
@@ -1159,7 +1212,7 @@ def service_replay_playbill_procedure_run(
     Strictly read-only: writes zero records to the ledger, journal, CAS, landing log,
     or projections.
     """
-    with previewing():
+    with previewing(), preview_cas_shim_scope():
         return _replay_playbill_procedure_run_readonly(
             instance, run_id=run_id, access=access, operator=operator
         )
@@ -1183,75 +1236,148 @@ def _replay_playbill_procedure_run_readonly(
     enum_resolver = accepted_enum_resolver(instance, bundle.bound_internal)
     contract_resolver = accepted_contract_resolver(instance, bundle.bound_internal)
     key_rules = accepted_key_rules(instance, bundle.bound_internal)
+    pin_digest_by_qualified = {
+        pin.target.qualified: pin.artifact_digest
+        for pin in admission.full_pins
+        if pin.target.kind == "CaptureContract"
+    }
+
+    def _replay_kind_lookup(ref: Any) -> CaptureContractAny | None:
+        qual = ref.target.qualified
+        pinned_digest = pin_digest_by_qualified.get(qual)
+        if pinned_digest is not None and pinned_digest in bundle.capture_contracts_by_digest:
+            return bundle.capture_contracts_by_digest[pinned_digest]
+        return bundle.capture_contracts_by_qualified.get(qual)
+
     layout_spec_of = extract_specs(
         bundle.definition.nodes,
-        lambda ref: bundle.capture_contracts_by_qualified.get(ref.target.qualified),
+        _replay_kind_lookup,
         contract_resolver,
     )
+    node_aliases = {getattr(item, "as_", None): item for item in bundle.definition.nodes}
 
-    invoker = operator.invoker_for(
-        instance,
-        accepted_oid=admission.bound_coordinate.git_oid,
-        pins=bundle.provider_pins,
-    )
+    try:
+        invoker = operator.invoker_for(
+            instance,
+            accepted_oid=admission.bound_coordinate.git_oid,
+            pins=bundle.provider_pins,
+        )
+    except CoreError:
+        raise
+    except Exception as exc:
+        raise _provider_runtime_failed_error(
+            run_id, f"could not construct pinned provider invoker ({type(exc).__name__}): {exc}"
+        ) from exc
 
+    derive_node_ids = {node.node_id for node in bundle.derive_nodes}
     replay_node_outputs: dict[str, CanonicalValue] = dict(bundle.input_node_outputs)
     in_memory_derived: dict[str, bytes] = {}
+    capture_contract_digests: dict[str, str] = {
+        cap_digest: cap.envelope.capture_contract_digest
+        for cap_digest, cap in bundle.historical_captures.items()
+    }
     replayed_step_docs: dict[str, Any] = {}
     provider_digests: dict[str, str] = {}
     replayed_refusal: ProcedureRunReplayRefusal | None = None
+    derive_ordinal = 0
 
-    for idx, node in enumerate(bundle.derive_nodes, start=1):
-        occ = bundle.occurrences_by_node.get(node.node_id)
-        if occ is None:
+    def _resolve_extract_capture_and_contract(
+        ext_node: LayoutExtractNode | ExtractNode, cap_digest: str
+    ) -> tuple[bytes, CaptureContractAny]:
+        if cap_digest in in_memory_derived:
+            raw_body = in_memory_derived[cap_digest]
+        elif cap_digest in bundle.historical_captures:
+            raw_body = bundle.historical_captures[cap_digest].body
+        else:
             raise _unavailable_material_error(
-                run_id, f"missing pinned Provider occurrence plan for node {node.node_id!r}."
+                run_id,
+                f"historical Capture {cap_digest!r} required by extract node "
+                f"{ext_node.node_id!r} is unavailable.",
             )
-        provider_digests[node.node_id] = occ.provider_artifact_digest
-
-        raw_input = normalize_canonical(
-            _resolve_template(
-                node.input,
-                input_payload=normalize_canonical(admission.invocation_input),
-                parameters=normalize_canonical(admission.parameters),
-                outputs=replay_node_outputs,
-            )
-        )
-        if not isinstance(raw_input, Mapping):
+        cc_digest = capture_contract_digests.get(cap_digest)
+        cc = bundle.capture_contracts_by_digest.get(cc_digest) if cc_digest else None
+        if cc is None:
+            if isinstance(ext_node, LayoutExtractNode):
+                ref = extract_capture_ref(ext_node, node_aliases)
+                if ref is not None:
+                    cc = _replay_kind_lookup(ref)
+            else:
+                producer = node_aliases.get(ext_node.capture_alias)
+                caps = getattr(producer, "captures", None)
+                if isinstance(caps, Mapping):
+                    ref = caps.get(ext_node.capture_field)
+                    if ref is not None:
+                        cc = _replay_kind_lookup(ref)
+        if cc is None:
             raise _unavailable_material_error(
-                run_id, f"resolved input for node {node.node_id!r} is not an object."
+                run_id,
+                f"pinned CaptureContract for extract node {ext_node.node_id!r} is unavailable.",
             )
-        provider_input = _dereference_replay_input(
-            raw_input,
-            historical_captures=bundle.historical_captures,
-            in_memory_derived=in_memory_derived,
-            evaluation_time=admission.occurrence_evaluation_time,
-        )
+        return raw_body, cc
 
-        invocation_id = typed_digest(
-            Sha256Value,
-            "cruxible-procedure-replay-invocation-v1",
-            {
-                "run_id": admission.run_id,
-                "occurrence_path": occ.occurrence_path,
-                "replay_ordinal": idx,
-                "admission_binding_digest": admission.admission_binding_digest,
-            },
-        ).tagged
+    # Walk nodes in exact ProcedureDefinition execution order so multi-step derives
+    # and extractions execute and refuse in identical order to live execution.
+    for node in bundle.definition.nodes:
+        node_id = getattr(node, "node_id", None)
+        if isinstance(node_id, str) and node_id in bundle.missing_input_nodes:
+            raise _unavailable_material_error(run_id, bundle.missing_input_nodes[node_id])
 
-        wall_clock_seconds = float(
-            min(
-                occ.budget_translation.runtime_wall_clock_seconds,
-                _DEFAULT_REPLAY_WALL_CLOCK_SECONDS,
+        if isinstance(node, CallNode) and node.node_id in derive_node_ids:
+            derive_ordinal += 1
+            occ = bundle.occurrences_by_node.get(node.node_id)
+            if occ is None:
+                raise _unavailable_material_error(
+                    run_id, f"missing pinned Provider occurrence plan for node {node.node_id!r}."
+                )
+            provider_digests[node.node_id] = occ.provider_artifact_digest
+
+            try:
+                raw_input = normalize_canonical(
+                    _resolve_template(
+                        node.input,
+                        input_payload=normalize_canonical(admission.invocation_input),
+                        parameters=normalize_canonical(admission.parameters),
+                        outputs=replay_node_outputs,
+                    )
+                )
+            except ExecutionError as exc:
+                raise _unavailable_material_error(
+                    run_id,
+                    f"historical inputs for node {node.node_id!r} could not be resolved: {exc}.",
+                ) from exc
+            if not isinstance(raw_input, Mapping):
+                raise _unavailable_material_error(
+                    run_id, f"resolved input for node {node.node_id!r} is not an object."
+                )
+            provider_input = _dereference_replay_input(
+                raw_input,
+                historical_captures=bundle.historical_captures,
+                in_memory_derived=in_memory_derived,
+                evaluation_time=admission.occurrence_evaluation_time,
             )
-        )
-        deadline = ProviderSpawnDeadline(
-            deadline_ns=time.monotonic_ns() + int(wall_clock_seconds * 1_000_000_000),
-            monotonic_ns=time.monotonic_ns,
-        )
 
-        bound_provider: Any = None
-        try:
+            invocation_id = typed_digest(
+                Sha256Value,
+                "cruxible-procedure-replay-invocation-v1",
+                {
+                    "run_id": admission.run_id,
+                    "occurrence_path": occ.occurrence_path,
+                    "replay_ordinal": derive_ordinal,
+                    "admission_binding_digest": admission.admission_binding_digest,
+                },
+            ).tagged
+
+            wall_clock_seconds = float(
+                min(
+                    occ.budget_translation.runtime_wall_clock_seconds,
+                    _DEFAULT_REPLAY_WALL_CLOCK_SECONDS,
+                )
+            )
+            deadline = ProviderSpawnDeadline(
+                deadline_ns=time.monotonic_ns() + int(wall_clock_seconds * 1_000_000_000),
+                monotonic_ns=time.monotonic_ns,
+            )
+
             try:
                 bound_provider = invoker.bind_provider(occurrence=occ)
                 context = ProviderRuntimeRunContext(
@@ -1320,155 +1446,247 @@ def _replay_playbill_procedure_run_readonly(
                 raise _provider_runtime_failed_error(
                     run_id, f"node {node.node_id!r} wire failure ({exc.code}): {exc}"
                 ) from exc
-        finally:
-            if bound_provider is not None:
-                _cleanup_preview_shim_dir(getattr(bound_provider, "extra_pythonpath", None))
-
-        if outcome.outcome_class == "node_refusal":
-            replayed_refusal = ProcedureRunReplayRefusal(
-                code=outcome.code or "operation_refused",
-                message=outcome.message or (outcome.code or "Provider replay refused."),
-                node_id=node.node_id,
-            )
-            break
-        if outcome.outcome_class != "ok" or driver_result is None:
-            raise _provider_runtime_failed_error(
-                run_id,
-                f"node {node.node_id!r} returned {outcome.outcome_class} "
-                f"({outcome.code or 'provider_execution_error'}): "
-                f"{outcome.message or 'unexpected provider failure'}",
-            )
-
-        out_payload = driver_result.envelope.output
-        if not isinstance(out_payload, Mapping):
-            replayed_refusal = ProcedureRunReplayRefusal(
-                code="contract_output_refused",
-                message=f"Provider output for node {node.node_id!r} is not an object.",
-                node_id=node.node_id,
-            )
-            break
-
-        # Validate the provider output against occ.operation.out (converting capture wires to
-        # synthetic digests exactly like execution.py does before committing captures).
-        record_for_validation: dict[str, Any] = dict(out_payload)
-        decoded_captures: dict[str, tuple[str, bytes]] = {}
-        invalid_capture_wire: str | None = None
-        for cap_field in node.captures:
-            wire_obj = out_payload.get(cap_field)
-            if wire_obj is None:
-                continue
-            if not isinstance(wire_obj, Mapping):
-                invalid_capture_wire = f"capture field {cap_field!r} is not a Capture wire object"
-                break
-            try:
-                validated_wire = ProviderResultToExternalCapture.model_validate(wire_obj)
-                raw_body = base64.b64decode(validated_wire.content_base64, validate=True)
+            except CoreError:
+                raise
             except Exception as exc:
-                invalid_capture_wire = f"capture field {cap_field!r} is invalid: {exc}"
-                break
-            syn_digest = typed_digest(
-                ArtifactDigest,
-                "cruxible-replay-in-memory-derived-v1",
-                {
-                    "node_id": node.node_id,
-                    "field": cap_field,
-                    "body_sha256": hashlib.sha256(raw_body).hexdigest(),
-                },
-            ).tagged
-            decoded_captures[cap_field] = (syn_digest, raw_body)
-            record_for_validation[cap_field] = syn_digest
+                raise _provider_runtime_failed_error(
+                    run_id,
+                    f"node {node.node_id!r} failed unexpectedly ({type(exc).__name__}): {exc}",
+                ) from exc
 
-        if invalid_capture_wire is not None:
-            replayed_refusal = ProcedureRunReplayRefusal(
-                code="contract_output_refused",
-                message=f"{occ.operation.out.spelling}: {invalid_capture_wire}",
-                node_id=node.node_id,
-            )
-            break
-
-        resolve_occ = closure_lookup(occ.contracts)
-        out_contract = resolve_occ(occ.operation.out)
-        if out_contract is not None:
-            try:
-                validate_operation_value(
-                    normalize_canonical(record_for_validation),
-                    out_contract,
-                    resolve=resolve_occ,
-                    enum_members=enum_resolver,
-                    keys=key_rules,
+            if outcome.outcome_class == "node_refusal":
+                raw_code = outcome.code or "operation_refused"
+                declared = raw_code in occ.operation.refusals
+                replayed_refusal = ProcedureRunReplayRefusal(
+                    code="operation_refused" if declared else raw_code,
+                    message=outcome.message or "Provider invocation refused.",
+                    node_id=node.node_id,
+                    detail_code=raw_code if declared else None,
+                    details=normalize_canonical({} if outcome.detail is None else outcome.detail),
+                    budget=None,
                 )
-            except OperationValueRefused as exc:
+                break
+            if outcome.outcome_class != "ok" or driver_result is None:
+                raise _provider_runtime_failed_error(
+                    run_id,
+                    f"node {node.node_id!r} returned {outcome.outcome_class} "
+                    f"({outcome.code or 'provider_execution_error'}): "
+                    f"{outcome.message or 'unexpected provider failure'}",
+                )
+
+            out_payload = driver_result.envelope.output
+            if not isinstance(out_payload, Mapping):
                 replayed_refusal = ProcedureRunReplayRefusal(
                     code="contract_output_refused",
-                    message=f"{occ.operation.out.spelling}: {exc}",
+                    message=f"Provider output for node {node.node_id!r} is not an object.",
                     node_id=node.node_id,
                 )
                 break
 
-        # Commit in-memory step outputs for downstream Derive nodes and extract validation.
-        if decoded_captures:
-            node_out_map: dict[str, Any] = dict(record_for_validation)
-            for cap_field, (syn_digest, raw_body) in decoded_captures.items():
-                in_memory_derived[syn_digest] = raw_body
-                node_out_map[cap_field] = syn_digest
-            replay_node_outputs[node.as_] = normalize_canonical(node_out_map)
-            primary_field = (
-                "reduced" if "reduced" in decoded_captures else next(iter(decoded_captures))
-            )
-            primary_body = decoded_captures[primary_field][1]
-            try:
-                replayed_step_docs[node.node_id] = normalize_canonical(json.loads(primary_body))
-            except Exception:
-                pass
-        else:
-            replayed_step_docs[node.node_id] = normalize_canonical(out_payload)
-            replay_node_outputs[node.as_] = normalize_canonical(out_payload)
+            # Validate the provider output against occ.operation.out (converting capture wires to
+            # synthetic digests exactly like execution.py does before committing captures).
+            record_for_validation: dict[str, Any] = dict(out_payload)
+            decoded_captures: dict[str, tuple[str, bytes]] = {}
+            invalid_capture_wire: str | None = None
+            for cap_field in node.captures:
+                wire_obj = out_payload.get(cap_field)
+                if wire_obj is None:
+                    continue
+                if not isinstance(wire_obj, Mapping):
+                    invalid_capture_wire = (
+                        f"capture field {cap_field!r} is not a Capture wire object"
+                    )
+                    break
+                try:
+                    validated_wire = ProviderResultToExternalCapture.model_validate(wire_obj)
+                    raw_body = base64.b64decode(validated_wire.content_base64, validate=True)
+                except Exception as exc:
+                    invalid_capture_wire = f"capture field {cap_field!r} is invalid: {exc}"
+                    break
+                syn_digest = typed_digest(
+                    ArtifactDigest,
+                    "cruxible-replay-in-memory-derived-v1",
+                    {
+                        "node_id": node.node_id,
+                        "field": cap_field,
+                        "body_sha256": hashlib.sha256(raw_body).hexdigest(),
+                    },
+                ).tagged
+                decoded_captures[cap_field] = (syn_digest, raw_body)
+                record_for_validation[cap_field] = syn_digest
 
-        # Validate any ExtractNode / LayoutExtractNode consuming this Derive node's Capture.
-        extract_refused = False
-        for ext_node in bundle.definition.nodes:
-            if not isinstance(ext_node, (LayoutExtractNode, ExtractNode)):
-                continue
-            if ext_node.capture_alias != node.as_:
-                continue
-            cap_pair = decoded_captures.get(ext_node.capture_field)
-            if cap_pair is None:
-                continue
-            syn_digest, raw_body = cap_pair
-            try:
-                spec = (
-                    layout_spec_of(ext_node)
-                    if isinstance(ext_node, LayoutExtractNode)
-                    else ext_node
-                )
-            except LayoutExtractRefused:
-                continue
-            row_contract = contract_resolver(spec.row)
-            cc_digest = occ.capture_contracts.get(ext_node.capture_field)
-            cc = bundle.capture_contracts_by_digest.get(cc_digest) if cc_digest else None
-            if row_contract is None or cc is None:
-                continue
-            try:
-                run_extract(
-                    spec,
-                    capture_digest=syn_digest,
-                    content=raw_body,
-                    decoding=getattr(cc, "decoding", None),
-                    row=row_contract,
-                    resolve=contract_resolver,
-                    enums=enum_resolver,
-                    keys=key_rules,
-                )
-            except ExtractRefused as exc:
+            if invalid_capture_wire is not None:
                 replayed_refusal = ProcedureRunReplayRefusal(
-                    code=str(exc.code),
-                    message=str(exc),
-                    node_id=ext_node.node_id,
+                    code="contract_output_refused",
+                    message=f"{occ.operation.out.spelling}: {invalid_capture_wire}",
+                    node_id=node.node_id,
                 )
-                extract_refused = True
                 break
-        if extract_refused:
-            break
+
+            resolve_occ = closure_lookup(occ.contracts)
+            out_contract = resolve_occ(occ.operation.out)
+            if out_contract is not None:
+                try:
+                    validate_operation_value(
+                        normalize_canonical(record_for_validation),
+                        out_contract,
+                        resolve=resolve_occ,
+                        enum_members=enum_resolver,
+                        max_items=_effective_max_items(admission),
+                        keys=key_rules,
+                    )
+                except OperationItemBudgetExceeded as exc:
+                    replayed_refusal = ProcedureRunReplayRefusal(
+                        code="budget_exhausted",
+                        message="Procedure execution exhausted its declared budget.",
+                        node_id=node.node_id,
+                        budget={
+                            "budget_kind": "max_items",
+                            "limit": exc.limit,
+                            "observed": exc.observed,
+                        },
+                    )
+                    break
+                except OperationValueRefused as exc:
+                    replayed_refusal = ProcedureRunReplayRefusal(
+                        code="contract_output_refused",
+                        message=f"{occ.operation.out.spelling}: {exc}",
+                        node_id=node.node_id,
+                    )
+                    break
+
+            # Commit in-memory step outputs for downstream Derive nodes and extract validation.
+            if decoded_captures:
+                node_out_map: dict[str, Any] = dict(record_for_validation)
+                for cap_field, (syn_digest, raw_body) in decoded_captures.items():
+                    in_memory_derived[syn_digest] = raw_body
+                    node_out_map[cap_field] = syn_digest
+                    cc_digest = occ.capture_contracts.get(cap_field)
+                    if cc_digest:
+                        capture_contract_digests[syn_digest] = cc_digest
+                replay_node_outputs[node.as_] = normalize_canonical(node_out_map)
+                primary_field = (
+                    "reduced" if "reduced" in decoded_captures else next(iter(decoded_captures))
+                )
+                primary_body = decoded_captures[primary_field][1]
+                try:
+                    replayed_step_docs[node.node_id] = normalize_canonical(json.loads(primary_body))
+                except Exception:
+                    pass
+            else:
+                replayed_step_docs[node.node_id] = normalize_canonical(out_payload)
+                replay_node_outputs[node.as_] = normalize_canonical(out_payload)
+            continue
+
+        if isinstance(node, (LayoutExtractNode, ExtractNode)):
+            call_out = replay_node_outputs.get(node.capture_alias)
+            cap_val = call_out.get(node.capture_field) if isinstance(call_out, Mapping) else None
+            try:
+                spec = layout_spec_of(node) if isinstance(node, LayoutExtractNode) else node
+            except LayoutExtractRefused as exc:
+                raise _unavailable_material_error(
+                    run_id,
+                    f"historical extraction layout for node {node.node_id!r} is unavailable: "
+                    f"{exc.message}.",
+                ) from exc
+            row_contract = contract_resolver(spec.row)
+            if row_contract is None:
+                raise _unavailable_material_error(
+                    run_id,
+                    f"historical extraction row Contract {spec.row.spelling!r} for node "
+                    f"{node.node_id!r} is unavailable.",
+                )
+            if isinstance(cap_val, list):
+                if spec.header or spec.complete_when is not None:
+                    replayed_refusal = ProcedureRunReplayRefusal(
+                        code="extract_format_unsupported",
+                        message=(
+                            f"extract {node.node_id!r} reads a list of Captures: it declares "
+                            "no header or complete_when"
+                        ),
+                        node_id=node.node_id,
+                    )
+                    break
+                list_outcomes = []
+                list_failed = False
+                for member in cap_val:
+                    if not isinstance(member, str):
+                        replayed_refusal = ProcedureRunReplayRefusal(
+                            code="runtime_reference_unresolved",
+                            message=(
+                                f"extract {node.node_id!r}: {spec.capture!r} holds a "
+                                "non-Capture member"
+                            ),
+                            node_id=node.node_id,
+                        )
+                        list_failed = True
+                        break
+                    raw_body, cc = _resolve_extract_capture_and_contract(node, member)
+                    try:
+                        list_outcomes.append(
+                            run_extract(
+                                spec,
+                                capture_digest=member,
+                                content=raw_body,
+                                decoding=getattr(cc, "decoding", None),
+                                row=row_contract,
+                                resolve=contract_resolver,
+                                enums=enum_resolver,
+                                keys=key_rules,
+                            )
+                        )
+                    except ExtractRefused as exc:
+                        replayed_refusal = ProcedureRunReplayRefusal(
+                            code=str(exc.code),
+                            message=str(exc),
+                            node_id=node.node_id,
+                            details=normalize_canonical(exc.details or {}),
+                        )
+                        list_failed = True
+                        break
+                if list_failed:
+                    break
+                try:
+                    merge_outcomes(list_outcomes, duplicates=spec.duplicates, keyed=bool(spec.key))
+                except ExtractRefused as exc:
+                    replayed_refusal = ProcedureRunReplayRefusal(
+                        code=str(exc.code),
+                        message=str(exc),
+                        node_id=node.node_id,
+                        details=normalize_canonical(exc.details or {}),
+                    )
+                    break
+            elif isinstance(cap_val, str):
+                raw_body, cc = _resolve_extract_capture_and_contract(node, cap_val)
+                try:
+                    run_extract(
+                        spec,
+                        capture_digest=cap_val,
+                        content=raw_body,
+                        decoding=getattr(cc, "decoding", None),
+                        row=row_contract,
+                        resolve=contract_resolver,
+                        enums=enum_resolver,
+                        keys=key_rules,
+                    )
+                except ExtractRefused as exc:
+                    replayed_refusal = ProcedureRunReplayRefusal(
+                        code=str(exc.code),
+                        message=str(exc),
+                        node_id=node.node_id,
+                        details=normalize_canonical(exc.details or {}),
+                    )
+                    break
+            else:
+                replayed_refusal = ProcedureRunReplayRefusal(
+                    code="runtime_reference_unresolved",
+                    message=(
+                        f"extract {node.node_id!r}: {spec.capture!r} holds no Capture this "
+                        "run made or was admitted"
+                    ),
+                    node_id=node.node_id,
+                )
+                break
 
     replayed_output, replayed_holds = _merge_terminal_step_outputs(
         bundle.definition, bundle.derive_nodes, replayed_step_docs
@@ -1492,11 +1710,9 @@ def _replay_playbill_procedure_run_readonly(
     )
 
     if bundle.recorded_refusal is not None and replayed_refusal is not None:
-        ref_matched = bundle.recorded_refusal.code == replayed_refusal.code and (
-            bundle.recorded_refusal.node_id is None
-            or replayed_refusal.node_id is None
-            or bundle.recorded_refusal.node_id == replayed_refusal.node_id
-        )
+        ref_matched = canonical_bytes(
+            _replay_semantic_refusal_payload(bundle.recorded_refusal)
+        ) == canonical_bytes(_replay_semantic_refusal_payload(replayed_refusal))
     else:
         ref_matched = bundle.recorded_refusal is None and replayed_refusal is None
 
@@ -1549,6 +1765,9 @@ def _playbill_procedure_run_replay_inputs_readonly(
 ) -> ProcedureRunReplayInputs:
     bundle = _load_historical_run_bundle(instance, run_id=run_id, access=access)
     admission = bundle.admission
+    if bundle.missing_input_nodes:
+        first_reason = next(iter(bundle.missing_input_nodes.values()))
+        raise _unavailable_material_error(run_id, first_reason)
     meta = (
         bundle.definition.annotations.get("cruxible_pipeline_v1")
         if isinstance(bundle.definition.annotations, Mapping)
@@ -1560,6 +1779,12 @@ def _playbill_procedure_run_replay_inputs_readonly(
     optional_files: set[str] = set()
     if isinstance(meta, Mapping) and isinstance(meta.get("optional_files"), (list, tuple)):
         optional_files.update(str(item) for item in meta["optional_files"])
+    direct_input_map: dict[str, str] = {}
+    if isinstance(meta, Mapping) and isinstance(meta.get("direct_capture_inputs"), Mapping):
+        for proc_param, declared_name in meta["direct_capture_inputs"].items():
+            if isinstance(proc_param, str) and isinstance(declared_name, str):
+                direct_input_map[proc_param] = declared_name
+    is_multi_step = isinstance(meta, Mapping) and bool(meta.get("steps"))
 
     # Collect ONLY declared pipeline input values (never parameter aliases or internal
     # cruxible_observed_at bindings).
@@ -1617,8 +1842,13 @@ def _playbill_procedure_run_replay_inputs_readonly(
                     run_id,
                     f"optional file input {inp_name!r} matched {len(raw_caps)} files.",
                 )
+        if "capture" not in out_map:
+            raise _unavailable_material_error(
+                run_id,
+                f"optional file input {inp_name!r} has no verified historical acquisition record.",
+            )
         extracted_inputs[inp_name] = _classify_resolved_input(
-            out_map.get("capture"),
+            out_map["capture"],
             is_capture_slot=True,
             is_list_capture_slot=False,
         )
@@ -1635,12 +1865,16 @@ def _playbill_procedure_run_replay_inputs_readonly(
                 else:
                     inp_name = node.as_
                 out_map = bundle.input_node_outputs.get(node.as_)
-                if isinstance(out_map, Mapping):
-                    extracted_inputs[inp_name] = _classify_resolved_input(
-                        out_map.get("capture"),
-                        is_capture_slot=True,
-                        is_list_capture_slot=False,
+                if not isinstance(out_map, Mapping) or "capture" not in out_map:
+                    raise _unavailable_material_error(
+                        run_id,
+                        f"governed source input {inp_name!r} has no verified historical capture.",
                     )
+                extracted_inputs[inp_name] = _classify_resolved_input(
+                    out_map["capture"],
+                    is_capture_slot=True,
+                    is_list_capture_slot=False,
+                )
             elif node.as_.startswith("read_"):
                 inp_name = node.as_[len("read_") :]
                 state_val = bundle.input_node_outputs.get(node.as_)
@@ -1664,43 +1898,72 @@ def _playbill_procedure_run_replay_inputs_readonly(
                     else node.as_[len("source_") :]
                 )
                 out_map = bundle.input_node_outputs.get(node.as_)
-                if isinstance(out_map, Mapping):
-                    if inp_name in optional_files:
-                        _extract_optional_file(inp_name, out_map)
-                    elif node.slot == "read_files" or "captures" in out_map:
-                        extracted_inputs[inp_name] = _classify_resolved_input(
-                            out_map.get("captures", []),
-                            is_capture_slot=True,
-                            is_list_capture_slot=True,
+                if not isinstance(out_map, Mapping):
+                    raise _unavailable_material_error(
+                        run_id,
+                        f"historical input {inp_name!r} ({node.node_id!r}) was not acquired.",
+                    )
+                if inp_name in optional_files:
+                    _extract_optional_file(inp_name, out_map)
+                elif node.slot == "read_files" or "captures" in out_map:
+                    if "captures" not in out_map or not isinstance(out_map["captures"], list):
+                        raise _unavailable_material_error(
+                            run_id,
+                            f"historical glob input {inp_name!r} ({node.node_id!r}) has no "
+                            "verified acquisition manifest.",
                         )
-                    else:
-                        extracted_inputs[inp_name] = _classify_resolved_input(
-                            out_map.get("capture"),
-                            is_capture_slot=True,
-                            is_list_capture_slot=False,
+                    extracted_inputs[inp_name] = _classify_resolved_input(
+                        out_map["captures"],
+                        is_capture_slot=True,
+                        is_list_capture_slot=True,
+                    )
+                else:
+                    if "capture" not in out_map:
+                        raise _unavailable_material_error(
+                            run_id,
+                            f"historical file input {inp_name!r} ({node.node_id!r}) has no "
+                            "verified capture.",
                         )
+                    extracted_inputs[inp_name] = _classify_resolved_input(
+                        out_map["capture"],
+                        is_capture_slot=True,
+                        is_list_capture_slot=False,
+                    )
         else:
             node_as = getattr(node, "as_", None)
             if isinstance(node_as, str) and node_as.startswith("source_"):
                 inp_name = node_as[len("source_") :]
                 out_map = bundle.input_node_outputs.get(node_as)
-                if isinstance(out_map, Mapping):
+                if isinstance(out_map, Mapping) and "capture" in out_map:
                     extracted_inputs[inp_name] = _classify_resolved_input(
-                        out_map.get("capture"),
+                        out_map["capture"],
                         is_capture_slot=True,
                         is_list_capture_slot=False,
                     )
 
-    # Also capture ONLY direct top-level $input.<name> bindings (keyed by the declared input name,
-    # never by reducer parameter aliases or internal $params / cruxible_observed_at).
+    # Also capture ONLY direct top-level $input.<name> bindings, mapped back to their
+    # declared pipeline input name (never reducer parameter aliases or cruxible_observed_at).
     for dnode in bundle.derive_nodes:
         if not isinstance(dnode.input, Mapping):
             continue
-        for _param_name, expr in dnode.input.items():
+        for param_name, expr in dnode.input.items():
             if not (isinstance(expr, str) and expr.startswith("$input.")):
                 continue
             input_key = expr[len("$input.") :].split(".", 1)[0]
-            if not input_key or input_key in obs_fields or input_key in extracted_inputs:
+            if not input_key or input_key in obs_fields:
+                continue
+            if input_key in direct_input_map:
+                declared_key = direct_input_map[input_key]
+            elif (
+                not is_multi_step
+                and dnode.node_id == "reduce"
+                and isinstance(param_name, str)
+                and param_name not in obs_fields
+            ):
+                declared_key = param_name
+            else:
+                declared_key = input_key
+            if declared_key in obs_fields or declared_key in extracted_inputs:
                 continue
             try:
                 resolved = normalize_canonical(
@@ -1713,7 +1976,7 @@ def _playbill_procedure_run_replay_inputs_readonly(
                 )
             except Exception:
                 continue
-            extracted_inputs[input_key] = _classify_resolved_input(
+            extracted_inputs[declared_key] = _classify_resolved_input(
                 resolved,
                 is_capture_slot=(
                     isinstance(resolved, str) and resolved in bundle.historical_captures

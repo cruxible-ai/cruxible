@@ -17,13 +17,17 @@ class _StrictReplayModel(BaseModel):
 class ProcedureRunReplayRefusal(_StrictReplayModel):
     """Typed refusal observed either in the recorded run or during pinned replay.
 
-    Next: Inspect ``code``, ``message``, and ``node_id``; compare recorded vs replayed refusals
-    or run ``pipe.test(cx, from_run=run_id)`` against a candidate reducer.
+    Next: Inspect ``code``, ``detail_code``, ``details``, ``budget``, ``message``, and
+    ``node_id``; compare recorded vs replayed refusals or run
+    ``pipe.test(cx, from_run=run_id)`` against a candidate reducer.
     """
 
     code: str
     message: str
     node_id: str | None = None
+    detail_code: str | None = None
+    details: Any = Field(default_factory=dict)
+    budget: dict[str, Any] | None = None
 
 
 class ProcedureRunReplayRequest(_StrictReplayModel):

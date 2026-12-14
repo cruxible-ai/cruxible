@@ -3813,6 +3813,10 @@ class Pipeline:
             pipeline_binding_meta["source_bindings"] = source_bindings_meta
         if direct_source_rules_meta:
             pipeline_binding_meta["direct_source_rules"] = direct_source_rules_meta
+        if direct_capture_inputs:
+            pipeline_binding_meta["direct_capture_inputs"] = {
+                param_name: inp_name for inp_name, param_name in direct_capture_inputs
+            }
         seq = ProcedureSequence(
             self.name,
             input=proc_input_fields or None,

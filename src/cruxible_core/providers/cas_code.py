@@ -35,6 +35,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -1228,6 +1229,41 @@ def cas_python_provider_binding(
     )
 
 
+_PREVIEW_CAS_SHIM_DIRS: ContextVar[list[Path] | None] = ContextVar(
+    "cruxible_preview_cas_shim_dirs", default=None
+)
+
+
+def cleanup_preview_cas_shim_dir(extra_pythonpath: Path | None) -> None:
+    """Best-effort cleanup of one ephemeral preview CAS shim directory under tempdir."""
+    if extra_pythonpath is None:
+        return
+    if not extra_pythonpath.name.startswith("cruxible-preview-cas-"):
+        return
+    try:
+        extra_pythonpath.resolve().relative_to(Path(tempfile.gettempdir()).resolve())
+    except ValueError:
+        return
+    try:
+        os.chmod(extra_pythonpath, 0o700)
+        shutil.rmtree(extra_pythonpath, ignore_errors=True)
+    except OSError:
+        pass
+
+
+@contextmanager
+def preview_cas_shim_scope() -> Iterator[None]:
+    """Track every preview CAS shim dir materialized in scope and remove all on exit."""
+    tracked: list[Path] = []
+    token = _PREVIEW_CAS_SHIM_DIRS.set(tracked)
+    try:
+        yield
+    finally:
+        _PREVIEW_CAS_SHIM_DIRS.reset(token)
+        for path in tracked:
+            cleanup_preview_cas_shim_dir(path)
+
+
 def bind_cas_python_provider(
     accepted_provider: AcceptedProvider,
     operation: DeclaredOperation,
@@ -1340,6 +1376,9 @@ def bind_cas_python_provider(
                     os.chmod(tmp_dir, 0o700)
                     shutil.rmtree(tmp_dir, ignore_errors=True)
                 raise
+        tracked_preview = _PREVIEW_CAS_SHIM_DIRS.get()
+        if tracked_preview is not None and target_dir not in tracked_preview:
+            tracked_preview.append(target_dir)
     else:
         cache_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         tmp_dir = Path(tempfile.mkdtemp(prefix=f".cas-{staged_hex[:12]}-", dir=cache_root))

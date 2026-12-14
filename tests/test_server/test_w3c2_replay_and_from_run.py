@@ -1351,3 +1351,651 @@ def test_replay_and_from_run_write_nothing_including_landing_log_on_missing_cas(
         assert _snapshot_tree(state_root) == snap_before_missing
     finally:
         sys.modules.pop(mod_name, None)
+
+
+def test_replay_named_capture_contract_v4_extraction_decoded_limit_and_unavailable_409(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 High #1: Replay parses NamedCaptureContract v4, reproduces decoded_limit_exceeded,
+    and refuses HTTP 409 when extraction dependencies are unavailable.
+    """
+    from cruxible_client.contracts.captures import NamedCaptureContract
+    from cruxible_core.service.procedures import procedure_replay as replay_mod
+    from cruxible_core.storage.cas import BodyAccessContext
+
+    instance_id, workspace, owner = _setup_world(
+        tmp_path, monkeypatch, instance_name="inst_w3c2_r2_h1"
+    )
+    mod_name = "w3c2_r2_h1_big_mod"
+    try:
+        with TestClient(create_app()) as http_client:
+            init_resp = http_client.post(
+                f"/api/v1/{instance_id}/init",
+                json={
+                    "require_independent_approval": False,
+                    "principals": [owner.principal.model_dump(mode="json")],
+                },
+            )
+            assert init_resp.status_code == 200, init_resp.text
+
+            manager = get_playbill_manager()
+            operator = manager.provider_runtime_operator()
+            monkeypatch.setattr(
+                operator,
+                "config",
+                operator.config.model_copy(
+                    update={"workspace_allowed_roots": (str(workspace.resolve()),)}
+                ),
+            )
+
+            cx = _make_sdk(http_client, instance_id, workspace)
+            with cx.tx(because="Seed ScoreReport for R2 High #1") as tx:
+                tx.schema(ScoreReport)
+            assert tx.receipt is not None and tx.receipt.status == "accepted"
+            cx.refresh()
+
+            from cruxible_client.authoring import pipeline as pipeline_mod
+
+            (workspace / "big.json").write_text(json.dumps({"size": 300}), encoding="utf-8")
+            reducer_file = tmp_path / "r2_h1_big.py"
+            reducer_file.write_text(
+                "def reduce_big(doc):\n"
+                "    n = doc.json()['size']\n"
+                "    return [{'slug': 'big', 'status': 'pass', 'note': 'x' * n}]\n",
+                encoding="utf-8",
+            )
+            mod = _load_module(reducer_file, mod_name)
+            with monkeypatch.context() as mp:
+                mp.setitem(pipeline_mod.DEFAULT_DERIVED_DECODING_LIMITS, "decoded_bytes", 128)
+                pipe = Pipeline(
+                    "w3c2r2.h1_extract_limit",
+                    inputs={"doc": Read.file("big.json")},
+                    output=Emit(ScoreReport),
+                    fn=mod.reduce_big,
+                )
+                with cx.tx(because="Stage R2 High #1 pipeline") as tx_p:
+                    tx_p.stage(
+                        pipe,
+                        line_name="w3c2r2.h1_extract_limit",
+                        mandate="settle",
+                        valid_from=datetime.now(UTC) - timedelta(minutes=1),
+                        expires="P30D",
+                    )
+            assert tx_p.receipt is not None and tx_p.receipt.status == "accepted"
+            cx.refresh()
+            cx.line("w3c2r2.h1_extract_limit").enable()
+
+            # Confirm the derived CaptureContract written by lowering is NamedCaptureContract v4!
+            inst = manager.get(instance_id)
+            run_res = cx.line("w3c2r2.h1_extract_limit").run()
+            assert run_res.status in ("refused", "node_refused"), (run_res.status, run_res.outcome)
+
+            bundle = replay_mod._load_historical_run_bundle(  # noqa: SLF001
+                inst,
+                run_id=run_res.run_id,
+                access=BodyAccessContext(principal_id="test", can_read_body=True),
+            )
+            assert any(
+                isinstance(cc, NamedCaptureContract)
+                for cc in bundle.capture_contracts_by_digest.values()
+            )
+            assert bundle.recorded_refusal is not None
+            assert bundle.recorded_refusal.code == "decoded_limit_exceeded"
+
+            # Replaying MUST execute NamedCaptureContract v4 extraction and match refusal!
+            rep = cx.replay(run_res.run_id)
+            assert rep.recorded_refusal is not None
+            assert rep.recorded_refusal.code == "decoded_limit_exceeded"
+            assert rep.replayed_refusal is not None
+            assert rep.replayed_refusal.code == "decoded_limit_exceeded"
+            assert rep.replayed_refusal.details == rep.recorded_refusal.details
+            assert rep.matched is True
+
+            # Unavailable extraction dependency MUST refuse HTTP 409 (never silently skip!).
+            monkeypatch.setattr(
+                replay_mod,
+                "accepted_contract_resolver",
+                lambda *_a, **_kw: lambda _ref: None,
+            )
+            resp_409 = http_client.post(
+                f"/api/v1/{instance_id}/procedure-runs/{run_res.run_id}/replay",
+                json={"tag": "cruxible-procedure-run-replay-request-v1"},
+            )
+            assert resp_409.status_code == 409, resp_409.text
+            assert (
+                resp_409.json()["error_code"] == "cruxible.replay.historical_material_unavailable"
+            )
+    finally:
+        sys.modules.pop(mod_name, None)
+
+
+def test_replay_semantic_refusal_details_comparison_and_unexpected_runtime_error_502(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 High #2: Semantic refusal comparison compares details/detail_code/budget/node,
+    and unexpected Python RuntimeError returns typed HTTP 502.
+    """
+    instance_id, workspace, owner = _setup_world(
+        tmp_path, monkeypatch, instance_name="inst_w3c2_r2_h2"
+    )
+    mod_name = "w3c2_r2_h2_refusal_mod"
+    try:
+        with TestClient(create_app()) as http_client:
+            init_resp = http_client.post(
+                f"/api/v1/{instance_id}/init",
+                json={
+                    "require_independent_approval": False,
+                    "principals": [owner.principal.model_dump(mode="json")],
+                },
+            )
+            assert init_resp.status_code == 200, init_resp.text
+
+            manager = get_playbill_manager()
+            operator = manager.provider_runtime_operator()
+            monkeypatch.setattr(
+                operator,
+                "config",
+                operator.config.model_copy(
+                    update={"workspace_allowed_roots": (str(workspace.resolve()),)}
+                ),
+            )
+
+            cx = _make_sdk(http_client, instance_id, workspace)
+            with cx.tx(because="Seed ScoreReport for R2 High #2") as tx:
+                tx.schema(ScoreReport)
+            assert tx.receipt is not None and tx.receipt.status == "accepted"
+            cx.refresh()
+
+            (workspace / "item.json").write_text(json.dumps({"id": "A"}), encoding="utf-8")
+            reducer_file = tmp_path / "r2_h2_refusal.py"
+            reducer_file.write_text(
+                "from cruxible_provider_runtime import decline\n\n"
+                "def reduce_block(doc):\n"
+                "    d = doc.json()\n"
+                "    raise decline(\n"
+                "        'blocked',\n"
+                "        'Blocked on target.',\n"
+                "        affected_identities=[d['id']],\n"
+                "    )\n",
+                encoding="utf-8",
+            )
+            mod = _load_module(reducer_file, mod_name)
+            pipe = Pipeline(
+                "w3c2r2.h2_refusal_details",
+                inputs={"doc": Read.file("item.json")},
+                output=Emit(ScoreReport),
+                fn=mod.reduce_block,
+                refusals={"blocked": "Release blocked."},
+            )
+            with cx.tx(because="Stage R2 High #2 pipeline") as tx_p:
+                tx_p.stage(
+                    pipe,
+                    line_name="w3c2r2.h2_refusal_details",
+                    mandate="settle",
+                    valid_from=datetime.now(UTC) - timedelta(minutes=1),
+                    expires="P30D",
+                )
+            assert tx_p.receipt is not None and tx_p.receipt.status == "accepted"
+            cx.refresh()
+            cx.line("w3c2r2.h2_refusal_details").enable()
+
+            run_res = cx.line("w3c2r2.h2_refusal_details").run()
+            assert run_res.status in ("refused", "node_refused"), (run_res.status, run_res.outcome)
+
+            # (a) Identical refusal code + detail_code + details => matched=True
+            rep_same = cx.replay(run_res.run_id)
+            assert rep_same.matched is True
+            assert rep_same.recorded_refusal is not None
+            assert rep_same.replayed_refusal is not None
+            assert rep_same.recorded_refusal.code == "operation_refused"
+            assert rep_same.recorded_refusal.detail_code == "blocked"
+            assert rep_same.recorded_refusal.details.get("affected_identities") == ["A"]
+            assert rep_same.replayed_refusal.details.get("affected_identities") == ["A"]
+
+            # (b) Same code 'blocked', DIFFERENT details ['B'] => matched=False!
+            orig_invoker_for = operator.invoker_for
+
+            class _MutatedDetailInvoker:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+
+                def bind_provider(self, *, occurrence: Any) -> Any:
+                    return self._inner.bind_provider(occurrence=occurrence)
+
+                def invoke_provider(self, **kwargs: Any) -> Any:
+                    from dataclasses import replace
+
+                    res = self._inner.invoke_provider(**kwargs)
+                    assert res.envelope.refusal is not None
+                    mutated_env = res.envelope.model_copy(
+                        update={
+                            "refusal": res.envelope.refusal.model_copy(
+                                update={
+                                    "detail": {
+                                        "affected_identities": ["B"],
+                                    }
+                                }
+                            )
+                        }
+                    )
+                    return replace(res, envelope=mutated_env)
+
+            monkeypatch.setattr(
+                operator,
+                "invoker_for",
+                lambda *a, **kw: _MutatedDetailInvoker(orig_invoker_for(*a, **kw)),
+            )
+            rep_diff = cx.replay(run_res.run_id)
+            assert rep_diff.recorded_refusal is not None
+            assert rep_diff.replayed_refusal is not None
+            assert rep_diff.recorded_refusal.detail_code == "blocked"
+            assert rep_diff.replayed_refusal.detail_code == "blocked"
+            assert rep_diff.recorded_refusal.details.get("affected_identities") == ["A"]
+            assert rep_diff.replayed_refusal.details.get("affected_identities") == ["B"]
+            assert rep_diff.matched is False
+
+            # (c) Unexpected Python RuntimeError during replay => typed HTTP 502!
+            class _BoomInvoker:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+
+                def bind_provider(self, *, occurrence: Any) -> Any:
+                    return self._inner.bind_provider(occurrence=occurrence)
+
+                def invoke_provider(self, **kwargs: Any) -> Any:
+                    raise RuntimeError("unexpected replay transport crash")
+
+            monkeypatch.setattr(
+                operator,
+                "invoker_for",
+                lambda *a, **kw: _BoomInvoker(orig_invoker_for(*a, **kw)),
+            )
+            resp_502 = http_client.post(
+                f"/api/v1/{instance_id}/procedure-runs/{run_res.run_id}/replay",
+                json={"tag": "cruxible-procedure-run-replay-request-v1"},
+            )
+            assert resp_502.status_code == 502, resp_502.text
+            assert resp_502.json()["error_code"] == "cruxible.replay.provider_runtime_failed"
+    finally:
+        sys.modules.pop(mod_name, None)
+
+
+def test_replay_refused_fetch_without_manifest_and_read_source_param_alias(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 High #4: Refused fetch without manifest returns 409 (never fabricates [] or
+    crashes with ExecutionError), and Read.source('feed', param='incoming') emits 'feed'.
+    """
+    from cruxible_client.contracts.authoring.inputs import CaptureContractInput, SourceInput
+    from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
+    from cruxible_client.contracts.sources import RemoteSourceSpec
+
+    instance_id, workspace, owner = _setup_world(
+        tmp_path, monkeypatch, instance_name="inst_w3c2_r2_h4"
+    )
+    mod_fetch_name = "w3c2_r2_h4_fetch_mod"
+    mod_param_name = "w3c2_r2_h4_param_mod"
+    try:
+        with TestClient(create_app()) as http_client:
+            init_resp = http_client.post(
+                f"/api/v1/{instance_id}/init",
+                json={
+                    "require_independent_approval": False,
+                    "principals": [owner.principal.model_dump(mode="json")],
+                },
+            )
+            assert init_resp.status_code == 200, init_resp.text
+
+            manager = get_playbill_manager()
+            operator = manager.provider_runtime_operator()
+            monkeypatch.setattr(
+                operator,
+                "config",
+                operator.config.model_copy(
+                    update={"workspace_allowed_roots": (str(workspace.resolve()),)}
+                ),
+            )
+
+            cx = _make_sdk(http_client, instance_id, workspace)
+            with cx.tx(because="Seed ScoreReport and input CaptureContract for R2 High #4") as tx:
+                tx.schema(ScoreReport)
+                tx._definitions.append(  # noqa: SLF001
+                    CaptureContractInput(
+                        kind="capture_contract",
+                        capture_contract=CaptureContractInputRecord(
+                            name="w3c2r2.direct_feed_cc",
+                            shape="foreign_span",
+                            grade="observed",
+                            max_bytes=4096,
+                        ),
+                    )
+                )
+                tx._definitions.append(  # noqa: SLF001
+                    SourceInput(
+                        kind="source",
+                        source_id="direct-feed-src",
+                        spec=RemoteSourceSpec(uri="https://example.invalid/direct-feed"),
+                    )
+                )
+            assert tx.receipt is not None and tx.receipt.status == "accepted"
+            cx.refresh()
+
+            # --- Part A: Refused fetch (missing required file, NO acquisition manifest) ---
+            fetch_file = tmp_path / "r2_h4_fetch.py"
+            fetch_file.write_text(
+                "def reduce_missing(doc):\n"
+                "    return [{'slug': 's', 'status': 'pass', 'note': str(len(doc.raw_bytes))}]\n",
+                encoding="utf-8",
+            )
+            mod_fetch = _load_module(fetch_file, mod_fetch_name)
+            pipe_missing = Pipeline(
+                "w3c2r2.h4_missing_fetch",
+                inputs={"doc": Read.file("does_not_exist.json")},
+                output=Emit(ScoreReport),
+                fn=mod_fetch.reduce_missing,
+            )
+
+            # --- Part B: Read.source("feed", param="incoming", capture_contract=...) ---
+            param_file = tmp_path / "r2_h4_param.py"
+            param_file.write_text(
+                "def reduce_feed(feed):\n"
+                "    d = feed.json()\n"
+                "    return [{'slug': d['slug'], 'status': 'pass', 'note': d['note']}]\n",
+                encoding="utf-8",
+            )
+            mod_param = _load_module(param_file, mod_param_name)
+            pipe_param = Pipeline(
+                "w3c2r2.h4_source_param",
+                inputs={
+                    "feed": Read.source(
+                        "feed",
+                        param="incoming",
+                        capture_contract="w3c2r2.direct_feed_cc",
+                    )
+                },
+                output=Emit(ScoreReport),
+                fn=mod_param.reduce_feed,
+            )
+
+            with cx.tx(because="Stage R2 High #4 pipelines") as tx_p:
+                tx_p.stage(
+                    pipe_missing,
+                    line_name="w3c2r2.h4_missing_fetch",
+                    mandate="settle",
+                    valid_from=datetime.now(UTC) - timedelta(minutes=1),
+                    expires="P30D",
+                )
+                tx_p.stage(pipe_param, code=param_file, fn_name="reduce_feed")
+            assert tx_p.receipt is not None and tx_p.receipt.status == "accepted"
+            cx.refresh()
+            cx.line("w3c2r2.h4_missing_fetch").enable()
+
+            # Part A: live run refuses at fetch_doc with NO manifest
+            run_missing = cx.line("w3c2r2.h4_missing_fetch").run()
+            assert run_missing.status in ("refused", "node_refused"), (
+                run_missing.status,
+                run_missing.outcome,
+            )
+
+            resp_inputs_409 = http_client.get(
+                f"/api/v1/{instance_id}/procedure-runs/{run_missing.run_id}/replay-inputs"
+            )
+            assert resp_inputs_409.status_code == 409, resp_inputs_409.text
+            assert (
+                resp_inputs_409.json()["error_code"]
+                == "cruxible.replay.historical_material_unavailable"
+            )
+
+            resp_replay_409 = http_client.post(
+                f"/api/v1/{instance_id}/procedure-runs/{run_missing.run_id}/replay",
+                json={"tag": "cruxible-procedure-run-replay-request-v1"},
+            )
+            assert resp_replay_409.status_code == 409, resp_replay_409.text
+            assert (
+                resp_replay_409.json()["error_code"]
+                == "cruxible.replay.historical_material_unavailable"
+            )
+
+            # Part B: admit a Capture for w3c2r2.direct_feed_cc and invoke Procedure with
+            # input={"incoming": cap_digest}
+            admitted = cx.admit_source_capture(
+                "direct-feed-src",
+                capture_contract="w3c2r2.direct_feed_cc",
+                content=json.dumps({"slug": "svc-p", "note": "via-param"}),
+            )
+            run_param = cx._client.run_procedure(  # noqa: SLF001
+                instance_id,
+                "w3c2r2.h4_source_param",
+                input={"incoming": admitted.capture_digest},
+                evaluation_time=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            )
+            assert run_param.status == "succeeded", run_param
+
+            hist_param = cx._client.procedure_run_replay_inputs(  # noqa: SLF001
+                instance_id, run_param.run_id
+            )
+            assert set(hist_param.inputs.keys()) == {"feed"}
+            assert "incoming" not in hist_param.inputs
+
+            sim_param = pipe_param.test(cx, from_run=run_param.run_id)
+            assert sim_param.matched is True and sim_param.settled is False
+            assert sim_param.writes["score_report"] == [
+                {"note": "via-param", "slug": "svc-p", "status": "pass"}
+            ]
+            rep_param = cx.replay(run_param.run_id)
+            assert rep_param.matched is True
+    finally:
+        sys.modules.pop(mod_fetch_name, None)
+        sys.modules.pop(mod_param_name, None)
+
+
+def test_replay_zero_state_root_writes_dirty_markers_leases_and_divergent_shim_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 High #5: Replay & replay-inputs perform ZERO mkdir/chmod/unlink/dirty-index-sync/
+    wrapper/lease writes under state_root, and clean up preview shim dirs even on 409 divergence.
+    """
+    import os
+    import shutil
+    import tempfile
+
+    from cruxible_core.providers.provider_process_leases import ProviderProcessLeaseStore
+    from cruxible_core.service.discovery.runs import procedure_run_journal, procedure_run_stream
+    from cruxible_core.service.procedures.procedure_replay import (
+        service_playbill_procedure_run_replay_inputs,
+        service_replay_playbill_procedure_run,
+    )
+    from cruxible_core.storage.cas import BodyAccessContext
+
+    instance_id, workspace, owner = _setup_world(
+        tmp_path, monkeypatch, instance_name="inst_w3c2_r2_h5"
+    )
+    state_root = (tmp_path / "state_inst_w3c2_r2_h5").resolve()
+    mod_name = "w3c2_r2_h5_mod"
+    try:
+        with TestClient(create_app()) as http_client:
+            init_resp = http_client.post(
+                f"/api/v1/{instance_id}/init",
+                json={
+                    "require_independent_approval": False,
+                    "principals": [owner.principal.model_dump(mode="json")],
+                },
+            )
+            assert init_resp.status_code == 200, init_resp.text
+
+            manager = get_playbill_manager()
+            operator = manager.provider_runtime_operator()
+            monkeypatch.setattr(
+                operator,
+                "config",
+                operator.config.model_copy(
+                    update={"workspace_allowed_roots": (str(workspace.resolve()),)}
+                ),
+            )
+
+            cx = _make_sdk(http_client, instance_id, workspace)
+            with cx.tx(because="Seed ScoreReport for R2 High #5") as tx:
+                tx.schema(ScoreReport)
+            assert tx.receipt is not None and tx.receipt.status == "accepted"
+            cx.refresh()
+
+            (workspace / "in.json").write_text(
+                json.dumps({"slug": "h5", "note": "zero-write"}), encoding="utf-8"
+            )
+            reducer_file = tmp_path / "r2_h5_reducer.py"
+            reducer_file.write_text(
+                "def reduce_h5(doc):\n"
+                "    d = doc.json()\n"
+                "    return [{'slug': d['slug'], 'status': 'pass', 'note': d['note']}]\n",
+                encoding="utf-8",
+            )
+            mod = _load_module(reducer_file, mod_name)
+            pipe = Pipeline(
+                "w3c2r2.h5_zero_write",
+                inputs={"doc": Read.file("in.json")},
+                output=Emit(ScoreReport),
+                fn=mod.reduce_h5,
+            )
+            with cx.tx(because="Stage R2 High #5 pipeline") as tx_p:
+                tx_p.stage(
+                    pipe,
+                    line_name="w3c2r2.h5_zero_write",
+                    mandate="settle",
+                    valid_from=datetime.now(UTC) - timedelta(minutes=1),
+                    expires="P30D",
+                )
+            assert tx_p.receipt is not None and tx_p.receipt.status == "accepted"
+            cx.refresh()
+            cx.line("w3c2r2.h5_zero_write").enable()
+
+            run_res = cx.line("w3c2r2.h5_zero_write").run()
+            assert run_res.status == "succeeded"
+
+        # TestClient closed: zero background threads running.
+        inst = manager.get(instance_id)
+        admin_acc = BodyAccessContext(principal_id="test", can_read_body=True)
+
+        # Clear cas-python-cache so replay must materialize preview shim outside state_root.
+        cache_dir = state_root / "daemon" / "cas-python-cache"
+        if cache_dir.exists():
+            for child in cache_dir.rglob("*"):
+                try:
+                    child.chmod(0o700)
+                except OSError:
+                    pass
+            shutil.rmtree(cache_dir)
+
+        # Plant a real dirty marker in index-dirty/ to prove replay never syncs or unlinks it!
+        journal = procedure_run_journal(inst)
+        assert journal is not None
+        stream = procedure_run_stream(inst)
+        run_recs = journal.index.select(stream, run_id=run_res.run_id)
+        assert run_recs
+        journal.index.mark_dirty(stream, run_recs[0].record.partition_id)
+        dirty_files_before = sorted(p.name for p in journal.index.dirty.iterdir())
+        assert dirty_files_before
+
+        # Spy on mkdir / chmod / unlink / lease publish / prepare_control_path under state_root!
+        state_root_mutations: list[tuple[str, str]] = []
+
+        def _inside_state_root(path_like: Any) -> bool:
+            try:
+                Path(path_like).resolve(strict=False).relative_to(state_root)
+                return True
+            except Exception:
+                return False
+
+        orig_mkdir = Path.mkdir
+        orig_chmod = os.chmod
+        orig_unlink = Path.unlink
+        orig_publish = ProviderProcessLeaseStore.publish
+        orig_prepare = ProviderProcessLeaseStore.prepare_control_path
+
+        def _spy_mkdir(self_p: Path, *a: Any, **kw: Any) -> Any:
+            if _inside_state_root(self_p):
+                state_root_mutations.append(("mkdir", str(self_p)))
+            return orig_mkdir(self_p, *a, **kw)
+
+        def _spy_chmod(p: Any, mode: int, *a: Any, **kw: Any) -> Any:
+            if _inside_state_root(p):
+                state_root_mutations.append(("chmod", str(p)))
+            return orig_chmod(p, mode, *a, **kw)
+
+        def _spy_unlink(self_p: Path, *a: Any, **kw: Any) -> Any:
+            if _inside_state_root(self_p):
+                state_root_mutations.append(("unlink", str(self_p)))
+            return orig_unlink(self_p, *a, **kw)
+
+        def _spy_publish(self_s: ProviderProcessLeaseStore, *a: Any, **kw: Any) -> Any:
+            if _inside_state_root(self_s.root):
+                state_root_mutations.append(("lease_publish", str(self_s.root)))
+            return orig_publish(self_s, *a, **kw)
+
+        def _spy_prepare(self_s: ProviderProcessLeaseStore, *a: Any, **kw: Any) -> Any:
+            if _inside_state_root(self_s.control_root):
+                state_root_mutations.append(("lease_control", str(self_s.control_root)))
+            return orig_prepare(self_s, *a, **kw)
+
+        tmp_root = Path(tempfile.gettempdir())
+        shims_before = {p.name for p in tmp_root.glob("cruxible-preview-cas-*")}
+        snap_before = _snapshot_tree(state_root)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "mkdir", _spy_mkdir)
+            mp.setattr(os, "chmod", _spy_chmod)
+            mp.setattr(Path, "unlink", _spy_unlink)
+            mp.setattr(ProviderProcessLeaseStore, "publish", _spy_publish)
+            mp.setattr(ProviderProcessLeaseStore, "prepare_control_path", _spy_prepare)
+
+            rep = service_replay_playbill_procedure_run(
+                inst, run_id=run_res.run_id, access=admin_acc, operator=operator
+            )
+            assert rep.matched is True
+            inp = service_playbill_procedure_run_replay_inputs(
+                inst, run_id=run_res.run_id, access=admin_acc
+            )
+            assert inp.recorded is not None
+
+        assert state_root_mutations == [], f"Unexpected state_root writes: {state_root_mutations}"
+        assert sorted(p.name for p in journal.index.dirty.iterdir()) == dirty_files_before
+        assert _snapshot_tree(state_root) == snap_before
+        assert {p.name for p in tmp_root.glob("cruxible-preview-cas-*")} == shims_before
+
+        # Divergent binding AFTER bind_cas_python_provider materializes shim => 409 + ZERO leak!
+        orig_invoker_for = operator.invoker_for
+
+        class _DivergentBindInvoker:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def bind_provider(self, *, occurrence: Any) -> Any:
+                bad_occ = occurrence.model_copy(
+                    update={
+                        "local_execution": occurrence.local_execution.model_copy(
+                            update={"deployment_digest": "sha256:" + "0" * 64}
+                        )
+                    }
+                )
+                return self._inner.bind_provider(occurrence=bad_occ)
+
+            def invoke_provider(self, **kwargs: Any) -> Any:
+                return self._inner.invoke_provider(**kwargs)
+
+        monkeypatch.setattr(
+            operator,
+            "invoker_for",
+            lambda *a, **kw: _DivergentBindInvoker(orig_invoker_for(*a, **kw)),
+        )
+        with pytest.raises(ReadRefusalError) as div_exc:
+            service_replay_playbill_procedure_run(
+                inst, run_id=run_res.run_id, access=admin_acc, operator=operator
+            )
+        assert div_exc.value.error_code == "cruxible.replay.historical_material_unavailable"
+        assert {p.name for p in tmp_root.glob("cruxible-preview-cas-*")} == shims_before
+        assert _snapshot_tree(state_root) == snap_before
+    finally:
+        sys.modules.pop(mod_name, None)

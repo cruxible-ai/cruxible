@@ -71238,11 +71238,39 @@
           },
           "ProcedureRunReplayRefusal": {
             "additionalProperties": false,
-            "description": "Typed refusal observed either in the recorded run or during pinned replay.\n\nNext: Inspect ``code``, ``message``, and ``node_id``; compare recorded vs replayed refusals\nor run ``pipe.test(cx, from_run=run_id)`` against a candidate reducer.",
+            "description": "Typed refusal observed either in the recorded run or during pinned replay.\n\nNext: Inspect ``code``, ``detail_code``, ``details``, ``budget``, ``message``, and\n``node_id``; compare recorded vs replayed refusals or run\n``pipe.test(cx, from_run=run_id)`` against a candidate reducer.",
             "properties": {
+              "budget": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Budget"
+              },
               "code": {
                 "title": "Code",
                 "type": "string"
+              },
+              "detail_code": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Detail Code"
+              },
+              "details": {
+                "title": "Details"
               },
               "message": {
                 "title": "Message",
@@ -71357,6 +71385,27 @@
     },
     "ProcedureRunReplayRefusal": {
       "fields": {
+        "budget": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "budget",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Budget"
+          }
+        },
         "code": {
           "has_default": false,
           "has_default_factory": false,
@@ -71365,6 +71414,35 @@
           "schema": {
             "title": "Code",
             "type": "string"
+          }
+        },
+        "detail_code": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "detail_code",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Detail Code"
+          }
+        },
+        "details": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "details",
+          "required": false,
+          "schema": {
+            "title": "Details"
           }
         },
         "message": {
@@ -71400,11 +71478,39 @@
       },
       "json_schema": {
         "additionalProperties": false,
-        "description": "Typed refusal observed either in the recorded run or during pinned replay.\n\nNext: Inspect ``code``, ``message``, and ``node_id``; compare recorded vs replayed refusals\nor run ``pipe.test(cx, from_run=run_id)`` against a candidate reducer.",
+        "description": "Typed refusal observed either in the recorded run or during pinned replay.\n\nNext: Inspect ``code``, ``detail_code``, ``details``, ``budget``, ``message``, and\n``node_id``; compare recorded vs replayed refusals or run\n``pipe.test(cx, from_run=run_id)`` against a candidate reducer.",
         "properties": {
+          "budget": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Budget"
+          },
           "code": {
             "title": "Code",
             "type": "string"
+          },
+          "detail_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Detail Code"
+          },
+          "details": {
+            "title": "Details"
           },
           "message": {
             "title": "Message",
@@ -71661,11 +71767,39 @@
           },
           "ProcedureRunReplayRefusal": {
             "additionalProperties": false,
-            "description": "Typed refusal observed either in the recorded run or during pinned replay.\n\nNext: Inspect ``code``, ``message``, and ``node_id``; compare recorded vs replayed refusals\nor run ``pipe.test(cx, from_run=run_id)`` against a candidate reducer.",
+            "description": "Typed refusal observed either in the recorded run or during pinned replay.\n\nNext: Inspect ``code``, ``detail_code``, ``details``, ``budget``, ``message``, and\n``node_id``; compare recorded vs replayed refusals or run\n``pipe.test(cx, from_run=run_id)`` against a candidate reducer.",
             "properties": {
+              "budget": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Budget"
+              },
               "code": {
                 "title": "Code",
                 "type": "string"
+              },
+              "detail_code": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Detail Code"
+              },
+              "details": {
+                "title": "Details"
               },
               "message": {
                 "title": "Message",
