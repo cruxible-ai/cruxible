@@ -12432,7 +12432,10 @@ def world_stub(out_path: str | None) -> None:
         return
     from cruxible_client.authoring.schema_stub import write_schema_stub_to
 
-    target, companion = write_schema_stub_to(Path(out_path), rendered)
+    try:
+        target, companion = write_schema_stub_to(Path(out_path), rendered)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     if companion is not None:
         click.echo(f"Wrote {target} and {companion}")
     else:

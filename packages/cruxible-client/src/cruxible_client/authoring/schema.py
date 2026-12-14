@@ -48,7 +48,6 @@ from cruxible_client.contracts.claim_type_inputs import (
     ClaimPrecedenceInput,
     ClaimTypeInputRecord,
     ValueOrigin,
-    claim_type_input_defaults,
     lower_claim_type_input_with_attribution,
 )
 from cruxible_client.contracts.claim_type_structure import ClaimRole
@@ -65,7 +64,7 @@ from cruxible_client.contracts.claim_types import (
     claim_type_path,
     render_claim_type,
 )
-from cruxible_client.contracts.errors import CruxibleError, FormatError
+from cruxible_client.contracts.errors import CruxibleError
 from cruxible_client.contracts.policies import (
     ClaimAdmissionPolicy,
     ClaimEvidenceAdmissionPolicy,
@@ -475,20 +474,16 @@ def _normalize_policy_permitted_roles(value: object) -> tuple[ClaimRole, ...]:
     return tuple(sorted(roles, key=lambda r: r.encode("utf-8")))
 
 
-def _normalize_policy_precedence(value: object) -> dict[str, Any]:
+def _normalize_policy_precedence(value: object) -> dict[str, Any] | _UnsetType:
     if _is_clear(value):
         _reject_clear("precedence")
     if isinstance(value, ClaimPrecedence):
         fields_set = value.model_fields_set
-        raw: dict[str, Any] = (
-            {
-                name: getattr(value, name)
-                for name in ("roles", "revisable_by_procedures")
-                if name in fields_set
-            }
-            if fields_set
-            else value.model_dump(mode="json")
-        )
+        raw: dict[str, Any] = {
+            name: getattr(value, name)
+            for name in ("roles", "revisable_by_procedures")
+            if name in fields_set
+        }
     elif isinstance(value, ClaimPrecedenceInput):
         raw = value.model_dump(mode="json")
     elif isinstance(value, Mapping):
@@ -504,6 +499,8 @@ def _normalize_policy_precedence(value: object) -> dict[str, Any]:
             "ClaimPolicy(precedence=...) expects ClaimPrecedence or mapping, "
             f"got {type(value).__name__}"
         )
+    if not raw:
+        return _UNSET
     try:
         parsed = ClaimPrecedenceInput.model_validate(raw)
     except ValidationError as exc:
@@ -527,10 +524,7 @@ def _normalize_policy_resolution(
         if isinstance(resolution_policy, ClaimResolutionPolicy):
             fields_set = resolution_policy.model_fields_set
             dumped = resolution_policy.model_dump(mode="json")
-            if fields_set:
-                raw_res = {k: dumped[k] for k in fields_set if k in dumped}
-            else:
-                raw_res = {k: v for k, v in dumped.items() if k != "tag"}
+            raw_res = {k: dumped[k] for k in fields_set if k in dumped}
         elif isinstance(resolution_policy, Mapping):
             raw_res = dict(resolution_policy)
         else:
@@ -683,10 +677,7 @@ def _normalize_policy_admission(
         if isinstance(admission_policy, ClaimAdmissionPolicy):
             fields_set = admission_policy.model_fields_set
             dumped = admission_policy.model_dump(mode="json")
-            if fields_set:
-                raw_adm = {k: dumped[k] for k in fields_set if k in dumped}
-            else:
-                raw_adm = {k: v for k, v in dumped.items() if k != "tag"}
+            raw_adm = {k: dumped[k] for k in fields_set if k in dumped}
         elif isinstance(admission_policy, Mapping):
             raw_adm = dict(admission_policy)
         else:
@@ -851,14 +842,19 @@ class ClaimPolicy:
                     "supply one or the other"
                 )
             if isinstance(self.evidence_admission_policy, ClaimEvidenceAdmissionPolicy):
+                fields_set = self.evidence_admission_policy.model_fields_set
+                dumped = self.evidence_admission_policy.model_dump(mode="json")
+                ev_patch = {k: dumped[k] for k in fields_set if k in dumped}
                 object.__setattr__(
-                    self,
-                    "evidence_admission_policy",
-                    self.evidence_admission_policy.model_dump(mode="json"),
+                    self, "evidence_admission_policy", ev_patch if ev_patch else _UNSET
                 )
             elif isinstance(self.evidence_admission_policy, Mapping):
+                ev_dict = dict(self.evidence_admission_policy)
+                if "rules" in ev_dict and _is_clear(ev_dict["rules"]):
+                    _reject_clear("evidence_admission_policy.rules")
+                non_tag_ev = {k: v for k, v in ev_dict.items() if k != "tag"}
                 object.__setattr__(
-                    self, "evidence_admission_policy", dict(self.evidence_admission_policy)
+                    self, "evidence_admission_policy", ev_dict if non_tag_ev else _UNSET
                 )
             else:
                 raise SchemaDefinitionError(
@@ -913,15 +909,21 @@ class ClaimPolicy:
                 )
             elif isinstance(self.evidence_freshness, Mapping):
                 raw_fresh = dict(self.evidence_freshness)
-                if "stale_after" not in raw_fresh or _is_clear(raw_fresh["stale_after"]):
+                unknown_fresh = sorted(set(raw_fresh) - {"tag", "stale_after"})
+                if unknown_fresh:
                     raise SchemaDefinitionError(
-                        "ClaimPolicy(evidence_freshness=...) requires a positive stale_after; "
-                        "pass evidence_freshness=CLEAR to clear freshness"
+                        f"ClaimPolicy(evidence_freshness=...): unknown field(s): "
+                        f"{', '.join(unknown_fresh)}"
                     )
-                norm_stale = _normalize_policy_duration(
-                    raw_fresh["stale_after"], label="evidence_freshness.stale_after"
-                )
-                object.__setattr__(self, "evidence_freshness", {"stale_after": norm_stale})
+                if "stale_after" not in raw_fresh:
+                    object.__setattr__(self, "evidence_freshness", _UNSET)
+                elif _is_clear(raw_fresh["stale_after"]):
+                    object.__setattr__(self, "evidence_freshness", CLEAR)
+                else:
+                    norm_stale = _normalize_policy_duration(
+                        raw_fresh["stale_after"], label="evidence_freshness.stale_after"
+                    )
+                    object.__setattr__(self, "evidence_freshness", {"stale_after": norm_stale})
             else:
                 raise SchemaDefinitionError(
                     "ClaimPolicy(evidence_freshness=...) expects ClaimEvidenceFreshness, "
@@ -1046,15 +1048,47 @@ class ClaimPolicy:
             if _is_clear(self.inverse):
                 object.__setattr__(self, "inverse", CLEAR)
             elif isinstance(self.inverse, ClaimInverse):
-                object.__setattr__(self, "inverse", self.inverse.model_dump(mode="json"))
+                fields_set = self.inverse.model_fields_set
+                dumped = self.inverse.model_dump(mode="json")
+                inv_patch = {k: dumped[k] for k in fields_set if k in dumped}
+                object.__setattr__(self, "inverse", inv_patch if inv_patch else _UNSET)
             elif isinstance(self.inverse, ClaimInverseInput):
-                object.__setattr__(self, "inverse", self.inverse.model_dump(mode="json"))
+                inv_patch = self.inverse.model_dump(mode="json")
+                object.__setattr__(self, "inverse", inv_patch if inv_patch else _UNSET)
             elif isinstance(self.inverse, Mapping):
-                try:
-                    parsed_inv = ClaimInverseInput.model_validate(dict(self.inverse))
-                except ValidationError as exc:
-                    raise SchemaDefinitionError(f"ClaimPolicy(inverse=...): {exc}") from exc
-                object.__setattr__(self, "inverse", parsed_inv.model_dump(mode="json"))
+                raw_inv: dict[str, Any] = {}
+                for k, v in self.inverse.items():
+                    if not isinstance(k, str):
+                        raise SchemaDefinitionError(
+                            f"ClaimPolicy(inverse=...) key {k!r} must be str"
+                        )
+                    if k not in {"tag", "key", "evidence_rules", "stale_after", "description"}:
+                        raise SchemaDefinitionError(
+                            f"ClaimPolicy(inverse=...): unknown field {k!r}"
+                        )
+                    if k in {"tag", "key", "evidence_rules"} and _is_clear(v):
+                        _reject_clear(f"inverse.{k}")
+                    if k == "stale_after":
+                        raw_inv[k] = (
+                            None
+                            if _is_clear(v)
+                            else _normalize_policy_duration(v, label="inverse.stale_after")
+                        )
+                    elif k == "description":
+                        raw_inv[k] = None if _is_clear(v) else v
+                    elif k == "evidence_rules" and isinstance(v, tuple):
+                        raw_inv[k] = list(v)
+                    else:
+                        raw_inv[k] = v
+                non_tag_inv = {k: v for k, v in raw_inv.items() if k != "tag"}
+                if not non_tag_inv:
+                    object.__setattr__(self, "inverse", _UNSET)
+                else:
+                    try:
+                        parsed_inv = ClaimInverseInput.model_validate(raw_inv)
+                    except ValidationError as exc:
+                        raise SchemaDefinitionError(f"ClaimPolicy(inverse=...): {exc}") from exc
+                    object.__setattr__(self, "inverse", parsed_inv.model_dump(mode="json"))
             else:
                 raise SchemaDefinitionError(
                     "ClaimPolicy(inverse=...) expects ClaimInverse, mapping, or CLEAR"
@@ -1450,18 +1484,6 @@ class SubjectFieldInfo:
         if self.spec.policy is not None:
             payload.update(self.spec.policy.to_input_patch())
 
-        if (
-            predecessor is not None
-            and "cardinality" in payload
-            and payload["cardinality"] != predecessor.cardinality
-        ):
-            res_patch = dict(payload.get("resolution_policy") or {})
-            res_patch.setdefault("cardinality", payload["cardinality"])
-            res_patch.setdefault(
-                "selector", "all" if payload["cardinality"] == "many" else "only_contender"
-            )
-            payload["resolution_policy"] = res_patch
-
         return ClaimTypeInputRecord.model_validate(payload)
 
 
@@ -1678,7 +1700,7 @@ class _SubjectKeyDescriptor:
 
 
 def _annotation_uses_field(annotation: Any) -> bool:
-    """Return True when a type annotation attaches ``Field(...)`` metadata."""
+    """Return True when a type annotation attaches ``Field(...)`` metadata anywhere inside."""
     if isinstance(annotation, FieldSpec):
         return True
     if isinstance(annotation, str):
@@ -1694,14 +1716,9 @@ def _annotation_uses_field(annotation: Any) -> bool:
                 if isinstance(func, ast.Attribute) and func.attr == "Field":
                     return True
         return False
-    origin = get_origin(annotation)
-    if origin is Annotated:
-        args = get_args(annotation)
-        if any(isinstance(meta, FieldSpec) for meta in args[1:]):
-            return True
-        return bool(args) and _annotation_uses_field(args[0])
-    if _is_union_origin(origin):
-        return any(_annotation_uses_field(member) for member in get_args(annotation))
+    args = get_args(annotation)
+    if args:
+        return any(_annotation_uses_field(arg) for arg in args)
     return False
 
 
@@ -2347,17 +2364,144 @@ def _claim_type_content_digest(claim_type: ClaimType) -> str:
     ).tagged
 
 
-def _shared_predicate_signature(info: SubjectFieldInfo) -> Any:
-    record = info.claim_type_input_record("shared")
-    try:
-        expanded = claim_type_input_defaults(record, None)
-        dumped = expanded.model_dump(mode="json")
-    except (FormatError, ValidationError):
-        dumped = record.model_dump(mode="json")
-    dumped.pop("predicate", None)
-    dumped.pop("allowed_subject_kinds", None)
-    dumped.pop("description", None)
-    return dumped
+def _explicit_policy_patch(info: SubjectFieldInfo) -> dict[str, Any]:
+    """Return only explicitly stated policy/field overrides for a ``SubjectFieldInfo``."""
+    patch: dict[str, Any] = {}
+    if info.spec.role is not None:
+        patch["default_role"] = info.spec.role
+    if info.spec.permitted_roles is not None:
+        patch["permitted_roles"] = tuple(
+            sorted(set(info.spec.permitted_roles), key=lambda r: r.encode("utf-8"))
+        )
+    if info.spec.evidence is not None:
+        patch["evidence_requirement"] = info.spec.evidence
+    if info.spec.revision_evidence is not None:
+        patch["revision_evidence"] = info.spec.revision_evidence
+    if info.spec.contracts is not None:
+        patch["evidence"] = info.spec.contracts
+    if info.spec.canonical_form is not None:
+        patch["canonical_form"] = info.spec.canonical_form
+    if info.spec.referent_sensitivity is not None:
+        patch["referent_sensitivity"] = info.spec.referent_sensitivity
+    if info.spec.policy is not None:
+        patch.update(info.spec.policy.to_input_patch())
+    return patch
+
+
+_SHARED_NESTED_POLICY_KEYS = frozenset(
+    {"resolution_policy", "precedence", "admission_policy", "inverse"}
+)
+
+
+def _merge_shared_explicit_patches(
+    predicate: str,
+    group: Sequence[tuple[str, SubjectFieldInfo]],
+) -> tuple[dict[str, Any], str | None]:
+    """Combine explicit patches across models sharing ``predicate`` order-independently."""
+    first_kind, first_info = group[0]
+    for other_kind, other_info in group[1:]:
+        if (other_info.cardinality, other_info.field_type) != (
+            first_info.cardinality,
+            first_info.field_type,
+        ):
+            raise SchemaDefinitionError(
+                f"shared predicate {predicate!r} declared with incompatible definitions on "
+                f"{first_kind!r} and {other_kind!r}"
+            )
+
+    merged: dict[str, Any] = {}
+    key_owners: dict[str, str] = {}
+    nested_owners: dict[tuple[str, str], str] = {}
+    merged_desc: str | None = None
+    desc_owner: str | None = None
+
+    for kind_name, info in group:
+        if info.spec.description is not None:
+            if merged_desc is not None and merged_desc != info.spec.description:
+                raise SchemaDefinitionError(
+                    f"shared predicate {predicate!r} declared with conflicting descriptions on "
+                    f"{desc_owner!r} and {kind_name!r}"
+                )
+            merged_desc = info.spec.description
+            desc_owner = kind_name
+
+        patch = _explicit_policy_patch(info)
+        for key, val in patch.items():
+            if key in _SHARED_NESTED_POLICY_KEYS and isinstance(val, Mapping):
+                existing_val = merged.get(key)
+                if existing_val is None and key not in merged:
+                    merged[key] = dict(val)
+                    key_owners[key] = kind_name
+                    for sub_k in val:
+                        nested_owners[(key, sub_k)] = kind_name
+                elif isinstance(existing_val, Mapping):
+                    combined = dict(existing_val)
+                    for sub_k, sub_v in val.items():
+                        if sub_k in combined and combined[sub_k] != sub_v:
+                            other = nested_owners.get((key, sub_k), key_owners.get(key, "?"))
+                            raise SchemaDefinitionError(
+                                f"shared predicate {predicate!r} declared with conflicting "
+                                f"{key}.{sub_k} on {other!r} and {kind_name!r}"
+                            )
+                        combined[sub_k] = sub_v
+                        nested_owners[(key, sub_k)] = kind_name
+                    merged[key] = combined
+                else:
+                    raise SchemaDefinitionError(
+                        f"shared predicate {predicate!r} declared with incompatible {key} on "
+                        f"{key_owners.get(key, '?')!r} and {kind_name!r}"
+                    )
+            else:
+                if key in merged and merged[key] != val:
+                    raise SchemaDefinitionError(
+                        f"shared predicate {predicate!r} declared with incompatible {key} on "
+                        f"{key_owners[key]!r} and {kind_name!r}"
+                    )
+                merged[key] = val
+                key_owners[key] = kind_name
+
+    if "evidence" in merged and "evidence_admission_policy" in merged:
+        raise SchemaDefinitionError(
+            f"shared predicate {predicate!r} cannot combine contracts and "
+            "evidence_admission_policy across models"
+        )
+    if merged.get("evidence_requirement") == "none" and "evidence" in merged:
+        raise SchemaDefinitionError(
+            f"shared predicate {predicate!r} cannot combine evidence_requirement='none' "
+            "with contracts across models"
+        )
+    return merged, merged_desc
+
+
+def _build_shared_claim_type_record(
+    predicate: str,
+    group: Sequence[tuple[str, SubjectFieldInfo]],
+    *,
+    predecessor: ClaimType | None,
+    declared_kinds: tuple[str, ...],
+) -> tuple[ClaimTypeInputRecord, bool]:
+    """Build one order-independent ``ClaimTypeInputRecord`` for a (possibly shared) predicate."""
+    ordered_group = sorted(group, key=lambda item: item[0].encode("utf-8"))
+    merged_patch, merged_desc = _merge_shared_explicit_patches(predicate, ordered_group)
+    _first_kind, first_info = ordered_group[0]
+    payload: dict[str, Any] = {"predicate": predicate}
+    if predecessor is None:
+        payload["cardinality"] = first_info.cardinality
+        payload["allowed_subject_kinds"] = declared_kinds
+        payload["value"] = first_info.field_type.model_dump(mode="json")
+        payload["description"] = merged_desc or f"{first_info.name} of {declared_kinds[0]}"
+    else:
+        if first_info.cardinality != predecessor.cardinality:
+            payload["cardinality"] = first_info.cardinality
+        if first_info.field_type != predecessor.value:
+            payload["value"] = first_info.field_type.model_dump(mode="json")
+        merged_kinds = tuple(sorted(set(predecessor.allowed_subject_kinds) | set(declared_kinds)))
+        if merged_kinds != tuple(predecessor.allowed_subject_kinds):
+            payload["allowed_subject_kinds"] = merged_kinds
+        if merged_desc is not None:
+            payload["description"] = merged_desc
+    payload.update(merged_patch)
+    return ClaimTypeInputRecord.model_validate(payload), merged_desc is not None
 
 
 @dataclass(frozen=True)
@@ -2628,29 +2772,17 @@ def compile_subject_schema(
             continue
         emitted_predicates.add(predicate)
         group = grouped_fields[predicate]
-        first_kind, first_info = group[0]
-        if len(group) > 1:
-            first_sig = _shared_predicate_signature(first_info)
-            for other_kind, other_info in group[1:]:
-                if _shared_predicate_signature(other_info) != first_sig:
-                    raise SchemaDefinitionError(
-                        f"shared predicate {predicate!r} declared with incompatible definitions on "
-                        f"{first_kind!r} and {other_kind!r}"
-                    )
+        _first_kind, first_info = group[0]
         declared_kinds = tuple(sorted({k for k, _ in group}))
-        explicit_descriptions = [
-            info.spec.description for _, info in group if info.spec.description is not None
-        ]
-        explicit_desc = bool(explicit_descriptions)
         predicate_explicit = any(info.spec.predicate is not None for _, info in group)
         existing = known_types.get(predicate)
+        record, explicit_desc = _build_shared_claim_type_record(
+            predicate,
+            group,
+            predecessor=existing,
+            declared_kinds=declared_kinds,
+        )
         if existing is None:
-            record = first_info.claim_type_input_record(
-                first_kind,
-                predecessor=None,
-                declared_kinds=declared_kinds,
-                explicit_description=explicit_descriptions[0] if explicit_descriptions else None,
-            )
             lowered, raw_attr = lower_claim_type_input_with_attribution(record, tree={})
             attr = _apply_schema_field_inferred_attribution(
                 raw_attr,
@@ -2672,14 +2804,8 @@ def compile_subject_schema(
                 )
             )
         else:
-            evolved = first_info.claim_type_input_record(
-                first_kind,
-                predecessor=existing,
-                declared_kinds=declared_kinds,
-                explicit_description=explicit_descriptions[0] if explicit_descriptions else None,
-            )
             pred_tree = {claim_type_path(existing.predicate): render_claim_type(existing)}
-            successor, raw_attr = lower_claim_type_input_with_attribution(evolved, tree=pred_tree)
+            successor, raw_attr = lower_claim_type_input_with_attribution(record, tree=pred_tree)
             attr = _apply_schema_field_inferred_attribution(
                 raw_attr,
                 info=first_info,

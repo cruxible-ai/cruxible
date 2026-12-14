@@ -42,7 +42,6 @@ from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.claim_type_inputs import (
     ClaimTypeEvidenceRulesRequired,
     ClaimTypeInputRecord,
-    default_resolution_policy,
     lower_claim_type_input,
 )
 from cruxible_client.contracts.claim_types import (
@@ -331,14 +330,6 @@ def entry_input(
     if "cardinality" not in stated and (entry.many is not None or predecessor is None):
         cardinality: Literal["one", "many"] = "many" if entry.many else "one"
         stated["cardinality"] = cardinality
-        if (
-            predecessor is not None
-            and predecessor.cardinality != cardinality
-            and "resolution_policy" not in stated
-        ):
-            # A stated change of cardinality takes the resolution policy a new
-            # field of that cardinality takes, as ``ChangeSetDraft.field`` does.
-            stated["resolution_policy"] = default_resolution_policy(cardinality)
     roles = stated.get("permitted_roles")
     if isinstance(roles, (list, tuple)) and all(isinstance(r, str) for r in roles):
         if len(set(roles)) == len(roles):

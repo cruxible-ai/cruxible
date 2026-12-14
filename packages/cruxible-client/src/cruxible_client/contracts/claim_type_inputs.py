@@ -93,14 +93,17 @@ class ClaimTypeInputValidationError(FormatError):
 
     error_code = "cruxible.claim_type.input_invalid"
 
-    def __init__(self, validation_error: ValidationError) -> None:
-        details = []
-        for error in validation_error.errors(include_url=False):
-            path = "$" + "".join(
-                f"[{part}]" if isinstance(part, int) else f".{part}" for part in error["loc"]
-            )
-            details.append(f"{path}: {error['msg']}")
-        super().__init__(f"{self.error_code}: {'; '.join(details)}")
+    def __init__(self, validation_error: ValidationError | ValueError | str) -> None:
+        if isinstance(validation_error, ValidationError):
+            details = []
+            for error in validation_error.errors(include_url=False):
+                path = "$" + "".join(
+                    f"[{part}]" if isinstance(part, int) else f".{part}" for part in error["loc"]
+                )
+                details.append(f"{path}: {error['msg']}")
+            super().__init__(f"{self.error_code}: {'; '.join(details)}")
+        else:
+            super().__init__(f"{self.error_code}: {validation_error}")
 
 
 _MERGED_INPUT_FIELDS = (
@@ -259,13 +262,11 @@ class ClaimPrecedenceInput(_StrictClaimTypeInputModel):
     def _coerce_precedence(cls, value: object) -> object:
         if isinstance(value, ClaimPrecedence):
             fields_set = value.model_fields_set
-            if fields_set:
-                return {
-                    name: getattr(value, name)
-                    for name in ("roles", "revisable_by_procedures")
-                    if name in fields_set
-                }
-            return value.model_dump(mode="python")
+            return {
+                name: getattr(value, name)
+                for name in ("roles", "revisable_by_procedures")
+                if name in fields_set
+            }
         return value
 
     @model_validator(mode="after")
@@ -381,15 +382,52 @@ class ClaimInverseInput(_StrictClaimTypeInputModel):
     admits establishes a none. ``stale_after`` takes ``P7D`` (absent: the type's
     evidence freshness applies). ``tag`` may be left out; it is accepted so a
     stored ClaimType's own inverse is also its input form.
+
+    On edits over an existing inverse, omitted fields keep their predecessor
+    values (recursive merge-patch); ``stale_after: null`` or ``description: null``
+    clears only that nested field, while ``key`` and ``evidence_rules`` cannot be
+    cleared to ``null``.
     """
 
     tag: Literal["cruxible-claim-inverse-v1"] = "cruxible-claim-inverse-v1"
-    key: ClaimInverseKey
-    evidence_rules: tuple[str, ...] = Field(min_length=1)
+    key: ClaimInverseKey | None = None
+    evidence_rules: tuple[str, ...] | None = None
     stale_after: ClaimDurationInput | None = None
     description: str | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_inverse(cls, value: object) -> object:
+        if isinstance(value, ClaimInverse):
+            fields_set = value.model_fields_set
+            dumped = value.model_dump(mode="json")
+            return {k: dumped[k] for k in fields_set if k in dumped}
+        return value
+
+    @model_validator(mode="after")
+    def _validate_stated(self) -> ClaimInverseInput:
+        if "key" in self.model_fields_set and self.key is None:
+            raise ValueError("inverse.key cannot be null: name a value or leave it out")
+        if "evidence_rules" in self.model_fields_set:
+            if self.evidence_rules is None:
+                raise ValueError(
+                    "inverse.evidence_rules cannot be null: name a value or leave it out"
+                )
+            if not self.evidence_rules:
+                raise ValueError("inverse.evidence_rules must name at least one evidence rule")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _merge_patch_wire(self, handler: Any) -> dict[str, object]:
+        payload = cast(dict[str, object], handler(self))
+        for field_name in tuple(payload):
+            if field_name not in self.model_fields_set:
+                payload.pop(field_name, None)
+        return payload
+
     def lowered(self) -> ClaimInverse:
+        if self.key is None or not self.evidence_rules:
+            raise ValueError("inverse requires both key and non-empty evidence_rules")
         return ClaimInverse(
             key=self.key,
             evidence_rules=tuple(
@@ -482,6 +520,18 @@ class ClaimTypeInputRecord(_StrictClaimTypeInputModel):
             raise ValueError(
                 "cruxible.claim_type.retired_schema: declare value with the Contract type grammar"
             )
+        if isinstance(value, dict) and "evidence_freshness" in value:
+            raw_fresh = value["evidence_freshness"]
+            if isinstance(raw_fresh, Mapping):
+                non_tag = {k for k in raw_fresh if k != "tag"}
+                if not non_tag:
+                    cleaned = dict(value)
+                    cleaned.pop("evidence_freshness", None)
+                    return cleaned
+                if "stale_after" in raw_fresh and raw_fresh["stale_after"] is None:
+                    cleaned = dict(value)
+                    cleaned["evidence_freshness"] = None
+                    return cleaned
         return value
 
     @field_validator("value", mode="before")
@@ -562,6 +612,14 @@ class ClaimTypeInputRecord(_StrictClaimTypeInputModel):
                 "state evidence (the shaped contracts) or evidence_admission_policy (the "
                 "full rules), not both"
             )
+        if self.evidence_admission_policy is not None:
+            if (
+                "rules" in self.evidence_admission_policy
+                and self.evidence_admission_policy["rules"] is None
+            ):
+                raise ValueError(
+                    "evidence_admission_policy.rules cannot be null: name a value or leave it out"
+                )
         if self.resolution_policy is not None:
             unknown_res = sorted(set(self.resolution_policy) - _RESOLUTION_POLICY_KEYS)
             if unknown_res:
@@ -910,6 +968,23 @@ def _rule_contract_names(rule: Mapping[str, object]) -> list[str]:
     return names
 
 
+def _check_captured_resolution_basis_conflict(
+    predicate: str,
+    resolution_policy: Mapping[str, object] | None,
+) -> None:
+    """Reject resolution_policy.required_basis_kinds containing 'origin_only' under captured."""
+
+    if isinstance(resolution_policy, Mapping):
+        basis_kinds = resolution_policy.get("required_basis_kinds")
+        if isinstance(basis_kinds, list | tuple) and "origin_only" in basis_kinds:
+            raise ClaimTypeEvidenceRulesRequired(
+                f"{ClaimTypeEvidenceRulesRequired.error_code}: ClaimType:{predicate} cannot use "
+                "evidence_requirement 'captured' while resolution_policy.required_basis_kinds "
+                "contains 'origin_only'. Clear or replace required_basis_kinds when using "
+                "captured evidence."
+            )
+
+
 def _check_inherited_captured_conflict(
     predicate: str,
     inherited_policy: Mapping[str, object],
@@ -955,15 +1030,7 @@ def _check_inherited_captured_conflict(
             "admits only a shaped payload under a declared contract, and this ClaimType "
             f"names none. {_EVIDENCE_RULES_REPAIR}"
         )
-    if isinstance(resolution_policy, Mapping):
-        basis_kinds = resolution_policy.get("required_basis_kinds")
-        if isinstance(basis_kinds, list | tuple) and "origin_only" in basis_kinds:
-            raise ClaimTypeEvidenceRulesRequired(
-                f"{ClaimTypeEvidenceRulesRequired.error_code}: ClaimType:{predicate} cannot switch "
-                "to evidence_requirement 'captured' while inheriting "
-                "resolution_policy.required_basis_kinds containing 'origin_only'. "
-                "Clear or replace required_basis_kinds when switching to captured evidence."
-            )
+    _check_captured_resolution_basis_conflict(predicate, resolution_policy)
 
 
 def _merge_nested_dict(
@@ -1111,6 +1178,7 @@ def claim_type_input_defaults_with_attribution(
 
         # Recursive merge-patch: resolution_policy
         prior_res = cast(Mapping[str, object], prior["resolution_policy"])
+        patch_res_keys: set[str] = set()
         if "resolution_policy" not in stated:
             data["resolution_policy"] = dict(prior_res)
             inherited_fields.add("resolution_policy")
@@ -1128,6 +1196,7 @@ def claim_type_input_defaults_with_attribution(
                     attribution[_RESOLUTION_FLAT_ALIASES[sub]] = "inherited"
         else:
             patch_res = cast(Mapping[str, object], data["resolution_policy"])
+            patch_res_keys = set(patch_res)
             merged_res, res_attr, res_explicit = _merge_nested_dict(
                 prior_res,
                 patch_res,
@@ -1142,6 +1211,25 @@ def claim_type_input_defaults_with_attribution(
             attribution["resolution_policy"] = "explicit" if res_explicit else "inherited"
             if merged_res == dict(prior_res):
                 inherited_fields.add("resolution_policy")
+
+        # Shared cardinality change reconciliation: update resolution_policy.cardinality
+        # and mandatory selector while preserving all other resolution siblings identically
+        # across SDK, YAML, and raw authoring.
+        effective_cardinality = cast(Literal["one", "many"], data["cardinality"])
+        if effective_cardinality != predecessor.cardinality:
+            res_dict = dict(cast(Mapping[str, object], data["resolution_policy"]))
+            if "cardinality" not in patch_res_keys:
+                res_dict["cardinality"] = effective_cardinality
+                attribution["resolution_policy.cardinality"] = "inferred"
+            if "selector" not in patch_res_keys:
+                expected_selector = "all" if effective_cardinality == "many" else "only_contender"
+                if res_dict.get("selector") != expected_selector:
+                    res_dict["selector"] = expected_selector
+                    attribution["resolution_policy.selector"] = "inferred"
+                    attribution["selector"] = "inferred"
+            data["resolution_policy"] = res_dict
+            if res_dict != dict(prior_res):
+                inherited_fields.discard("resolution_policy")
 
         # Recursive merge-patch: admission_policy
         prior_adm = cast(Mapping[str, object], prior["admission_policy"])
@@ -1171,6 +1259,10 @@ def claim_type_input_defaults_with_attribution(
 
         # Evidence admission policy + captured-edit conflict law
         effective_requirement = str(value.evidence_requirement or prior["evidence_requirement"])
+        prior_ev_inherited = _inherited_policy(
+            cast(dict[str, object], prior["evidence_admission_policy"])
+        )
+        rules_inherited = False
         if value.evidence is not None:
             data["evidence_admission_policy"] = default_evidence_policy(
                 active_claim_roles(
@@ -1183,30 +1275,107 @@ def claim_type_input_defaults_with_attribution(
             inherited_fields.discard("evidence_admission_policy")
             attribution["evidence_admission_policy"] = "explicit"
         elif "evidence_admission_policy" not in stated:
-            inherited_ev = _inherited_policy(
-                cast(dict[str, object], data["evidence_admission_policy"])
-            )
-            if effective_requirement == "captured" and (
+            data["evidence_admission_policy"] = prior_ev_inherited
+            inherited_fields.add("evidence_admission_policy")
+            attribution["evidence_admission_policy"] = "inherited"
+            rules_inherited = True
+        else:
+            patch_ev = cast(Mapping[str, object], data["evidence_admission_policy"])
+            if "rules" not in patch_ev:
+                # Empty / tag-only evidence_admission_policy patch preserves predecessor rules.
+                merged_ev = dict(prior_ev_inherited)
+                for k, v in patch_ev.items():
+                    if k != "tag":
+                        merged_ev[k] = v
+                data["evidence_admission_policy"] = merged_ev
+                inherited_fields.add("evidence_admission_policy")
+                attribution["evidence_admission_policy"] = "inherited"
+                rules_inherited = True
+            else:
+                if patch_ev["rules"] is None:
+                    raise ClaimTypeInputValidationError(
+                        ValueError(
+                            "evidence_admission_policy.rules cannot be null: name a value or "
+                            "leave it out"
+                        )
+                    )
+                attribution["evidence_admission_policy"] = "explicit"
+                if data.get("evidence_admission_policy") == prior_ev_inherited:
+                    inherited_fields.add("evidence_admission_policy")
+
+        if effective_requirement == "captured":
+            if rules_inherited and (
                 "evidence_requirement" in stated or prior["evidence_requirement"] != "captured"
             ):
                 _check_inherited_captured_conflict(
                     value.predicate,
-                    inherited_ev,
+                    cast(Mapping[str, object], data["evidence_admission_policy"]),
                     cast(Mapping[str, object] | None, data.get("resolution_policy")),
                 )
-            data["evidence_admission_policy"] = inherited_ev
-            inherited_fields.add("evidence_admission_policy")
-            attribution["evidence_admission_policy"] = "inherited"
-        else:
-            attribution["evidence_admission_policy"] = "explicit"
-            if "evidence_admission_policy" in prior and data.get(
-                "evidence_admission_policy"
-            ) == _inherited_policy(cast(dict[str, object], prior["evidence_admission_policy"])):
-                inherited_fields.add("evidence_admission_policy")
+            else:
+                _check_captured_resolution_basis_conflict(
+                    value.predicate,
+                    cast(Mapping[str, object] | None, data.get("resolution_policy")),
+                )
 
         # Merged description / role / freshness / evidence / canonical-form / inverse attribution
         for field in _MERGED_INPUT_FIELDS:
+            if field == "inverse":
+                continue
             attribution[field] = "explicit" if field in stated else "inherited"
+
+        # Recursive merge-patch: inverse
+        prior_inv_raw = prior.get("inverse")
+        prior_inv = (
+            cast(Mapping[str, object], prior_inv_raw)
+            if isinstance(prior_inv_raw, Mapping)
+            else None
+        )
+        if "inverse" not in stated:
+            attribution["inverse"] = "inherited"
+            if prior_inv is not None:
+                for sub in ("key", "evidence_rules", "stale_after", "description"):
+                    attribution[f"inverse.{sub}"] = "inherited"
+        elif data.get("inverse") is None:
+            attribution["inverse"] = "explicit"
+        else:
+            patch_inv = cast(Mapping[str, object], data["inverse"])
+            non_tag_inv = {k: v for k, v in patch_inv.items() if k != "tag"}
+            if not non_tag_inv:
+                # Empty inverse patch preserves predecessor inverse verbatim.
+                data.pop("inverse", None)
+                attribution["inverse"] = "inherited"
+                if prior_inv is not None:
+                    for sub in ("key", "evidence_rules", "stale_after", "description"):
+                        attribution[f"inverse.{sub}"] = "inherited"
+            elif prior_inv is not None:
+                try:
+                    merged_inv, inv_attr, inv_explicit = _merge_nested_dict(
+                        prior_inv,
+                        patch_inv,
+                        never_null=frozenset({"tag", "key", "evidence_rules"}),
+                        path="inverse",
+                        omitted_origin="inherited",
+                    )
+                except ValueError as exc:
+                    raise ClaimTypeInputValidationError(exc) from exc
+                data["inverse"] = merged_inv
+                attribution.update(inv_attr)
+                attribution["inverse"] = "explicit" if inv_explicit else "inherited"
+            else:
+                if "key" not in non_tag_inv or "evidence_rules" not in non_tag_inv:
+                    raise ClaimTypeInputValidationError(
+                        ValueError(
+                            "inverse requires both key and non-empty evidence_rules when the "
+                            "predecessor declares no inverse"
+                        )
+                    )
+                attribution["inverse"] = "explicit"
+                for sub in ("key", "evidence_rules", "stale_after", "description"):
+                    attribution[f"inverse.{sub}"] = (
+                        "explicit" if sub in non_tag_inv else "defaulted"
+                    )
+
         freshness_origin = attribution["evidence_freshness"]
         attribution["evidence_freshness.stale_after"] = freshness_origin
         attribution["evidence_stale_after"] = freshness_origin
@@ -1265,7 +1434,10 @@ def claim_type_input_defaults_with_attribution(
         attribution["revision_evidence"] = "defaulted"
     else:
         attribution["revision_evidence"] = "explicit"
-    if "evidence_admission_policy" not in stated:
+    if "evidence_admission_policy" not in stated or (
+        isinstance(data.get("evidence_admission_policy"), Mapping)
+        and "rules" not in cast(Mapping[str, object], data["evidence_admission_policy"])
+    ):
         data["evidence_admission_policy"] = default_evidence_policy(
             tuple(data["permitted_roles"]),
             requirement,
@@ -1350,8 +1522,24 @@ def claim_type_input_defaults_with_attribution(
         attribution.update(res_attr)
         attribution["resolution_policy"] = "explicit" if res_explicit else "defaulted"
 
+    if requirement == "captured":
+        _check_captured_resolution_basis_conflict(
+            value.predicate,
+            cast(Mapping[str, object] | None, data.get("resolution_policy")),
+        )
+
     if "requires_complete_input" in stated and data.get("requires_complete_input") is None:
         data["requires_complete_input"] = []
+
+    if "inverse" in stated and isinstance(data.get("inverse"), Mapping):
+        inv_raw = cast(Mapping[str, object], data["inverse"])
+        non_tag_inv = {k: v for k, v in inv_raw.items() if k != "tag"}
+        if not non_tag_inv:
+            data.pop("inverse", None)
+        elif "key" not in non_tag_inv or "evidence_rules" not in non_tag_inv:
+            raise ClaimTypeInputValidationError(
+                ValueError("inverse requires both key and non-empty evidence_rules")
+            )
 
     for field in (
         "referent_sensitivity",
@@ -1367,6 +1555,13 @@ def claim_type_input_defaults_with_attribution(
         "inverse",
     ):
         attribution[field] = "explicit" if field in stated else "defaulted"
+    if (
+        "inverse" in stated
+        and not isinstance(data.get("inverse"), Mapping)
+        and data.get("inverse") is None
+    ):
+        if value.inverse is not None:
+            attribution["inverse"] = "defaulted"
     freshness_origin = attribution["evidence_freshness"]
     attribution["evidence_freshness.stale_after"] = freshness_origin
     attribution["evidence_stale_after"] = freshness_origin
