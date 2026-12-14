@@ -56,7 +56,7 @@ if TYPE_CHECKING:
         ref,
     )
     from cruxible_client.authoring.sdk import Cruxible, NextDeltaUnavailableError, NextPage
-    from cruxible_client.authoring.sdk_types import RunSourceCapture
+    from cruxible_client.authoring.sdk_types import CaptureView, RunSourceCapture
     from cruxible_client.authoring.selectors import StaleFileSelectionError
     from cruxible_client.authoring.tx import Tx, TxReceipt, TxRefusalError, TxStatus
     from cruxible_client.contracts.gate_outcome import GateOutcome
@@ -69,6 +69,7 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
         "AffectedClaimDisposition",
     ),
     "CLEAR": ("cruxible_client.authoring.schema", "CLEAR"),
+    "CaptureView": ("cruxible_client.authoring.sdk_types", "CaptureView"),
     "CitationSpec": ("cruxible_client.authoring.cite", "CitationSpec"),
     "ClaimAttestationSigner": (
         "cruxible_client.authoring.attestations",
@@ -150,6 +151,7 @@ _SUBMODULES = frozenset({"advanced", "contracts", "errors"})
 __all__ = [
     "AffectedClaimDisposition",
     "CLEAR",
+    "CaptureView",
     "CitationSpec",
     "ClaimAttestationSigner",
     "ClaimPolicy",

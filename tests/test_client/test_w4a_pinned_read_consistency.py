@@ -947,8 +947,11 @@ def test_pinned_accepted_definition_previews_refuse_historical_and_allow_live_he
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """H4: runbook.preview, Line enable/disable/evaluate dry_run, and kits refuse stale pins."""
-    from cruxible_client.advanced import LineInput, ProcedureInput
-    from cruxible_client.contracts.authoring.inputs import RunbookInput
+    from cruxible_client.contracts.authoring.inputs import (
+        LineInput,
+        ProcedureInput,
+        RunbookInput,
+    )
     from cruxible_client.contracts.authoring.models import RunbookStepAuthoring
     from cruxible_client.contracts.procedures.authored import ProcedureSpec
 
@@ -1054,7 +1057,8 @@ def test_pinned_publish_provider_enforces_selector_before_branching(
     import importlib.metadata
     from types import SimpleNamespace
 
-    from cruxible_client.advanced import CaptureContractInput, CaptureContractInputRecord
+    from cruxible_client.contracts.authoring.inputs import CaptureContractInput
+    from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 
     gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
     test_client, instance_id, _reviewer_key = next(gen)

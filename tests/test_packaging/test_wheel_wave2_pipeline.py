@@ -82,16 +82,20 @@ from typing import Annotated, Literal
 import cruxible_client
 import cruxible_core
 from cruxible_client import Cruxible, Field, Subject
-from cruxible_client.advanced import (
-    CaptureContractInput,
-    CaptureContractInputRecord,
+from cruxible_client.authoring.procedures import Sequence as ProcedureSequence
+from cruxible_client.contracts._capture_decodings import (
     CaptureDecoding,
     CaptureDecodingLimits,
-    CaptureLayout,
+)
+from cruxible_client.contracts.authoring.inputs import (
+    CaptureContractInput,
     ContractInput,
+)
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
+from cruxible_client.contracts.procedures.extract import (
+    CaptureLayout,
     ExtractField,
     LayoutRecordSet,
-    ProcedureSequence,
 )
 from cruxible_client.authoring.procedures import item
 from cruxible_client.authoring.tx import TxRefusalError

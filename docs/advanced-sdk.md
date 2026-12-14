@@ -2006,7 +2006,7 @@ already says, and `re_author(claim)` alone is complete.
 
 ## Primary typed surface (`Cruxible`, `Subject`, `Tx`)
 
-The concise one-page guide lives in `packages/cruxible-client/README.md` (`python-sdk.md` when bundled). Low-level authoring, DAG, pipeline, kit, source, attestation, signing, and contract APIs are re-exported from `cruxible_client.advanced`.
+The concise one-page guide lives in `packages/cruxible-client/README.md` (`python-sdk.md` when bundled). Advanced escape-hatch helpers (proposal approval signers, pipeline handles/errors, `FileEvidence`, `SlotRef`, `Duration`, `AccessProfile`, `WholeValueUnavailable`, and `observe_next_workspace`) live in `cruxible_client.advanced`; low-level wire contracts live directly under `cruxible_client.contracts`.
 
 ### `Cruxible.tx`
 

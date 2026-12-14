@@ -202,44 +202,79 @@ def test_playbill_and_proposal_repr_without_io(tmp_path: Path) -> None:
 
 
 def test_read_whole_and_the_values_it_reads_are_top_level_names() -> None:
-    """``cx.read_whole(preview)`` raises WholeValueUnavailable; both come from one import."""
+    """``cx.read_whole(preview)`` raises WholeValueUnavailable; contract values are in contracts."""
 
     from cruxible_client.authoring.sdk_types import WholeValueUnavailable
     from cruxible_client.contracts.read_values import ShownObject, TruncatedText
 
     assert cruxible_client.advanced.WholeValueUnavailable is WholeValueUnavailable
-    assert cruxible_client.advanced.TruncatedText is TruncatedText
-    assert cruxible_client.advanced.ShownObject is ShownObject
-    for name in ("WholeValueUnavailable", "TruncatedText", "ShownObject"):
-        assert name in cruxible_client.advanced.__all__
+    assert "WholeValueUnavailable" in cruxible_client.advanced.__all__
+    assert TruncatedText is not None and ShownObject is not None
 
 
-def test_write_evidence_types_are_in_advanced_and_primary_surface_is_clean() -> None:
-    """Low-level write-evidence types live in ``cruxible_client.advanced``; ``cite`` is primary."""
+def test_write_evidence_types_are_in_contracts_and_primary_surface_is_clean() -> None:
+    """``cite`` and ``SnapshotEvidence`` are primary; low-level wire evidence lives in contracts."""
 
+    from cruxible_client.authoring.attestations import (
+        ClaimAttestationSigner,
+        LocalClaimAttestationKeyUnavailable,
+        LocalEd25519ClaimAttestationSigner,
+    )
     from cruxible_client.contracts import write
 
     assert "cite" in cruxible_client.__all__
+    assert "SnapshotEvidence" in cruxible_client.__all__
     assert "Subject" in cruxible_client.__all__
+    assert "CaptureView" in cruxible_client.__all__
+    assert "ClaimAttestationSigner" in cruxible_client.__all__
+    assert "LocalEd25519ClaimAttestationSigner" in cruxible_client.__all__
+    assert "LocalClaimAttestationKeyUnavailable" in cruxible_client.__all__
+    assert cruxible_client.ClaimAttestationSigner is ClaimAttestationSigner
+    assert cruxible_client.LocalEd25519ClaimAttestationSigner is LocalEd25519ClaimAttestationSigner
+    assert (
+        cruxible_client.LocalClaimAttestationKeyUnavailable is LocalClaimAttestationKeyUnavailable
+    )
     assert "World" not in cruxible_client.__all__
     assert not hasattr(cruxible_client, "World")
 
-    names = (
+    # FileEvidence remains in advanced as the typed selector factory escape hatch.
+    assert "FileEvidence" in cruxible_client.advanced.__all__
+    assert cruxible_client.advanced.FileEvidence is write.FileEvidence
+    # Wire-only evidence variants live directly in cruxible_client.contracts.write, not advanced.
+    for name in (
         "CaptureEvidence",
         "ContractEvidence",
         "Evidence",
-        "FileEvidence",
         "SectionEvidence",
         "SelfEvidence",
-    )
-    for name in names:
-        assert name in cruxible_client.advanced.__all__
-        assert name in dir(cruxible_client.advanced)
-        assert getattr(cruxible_client.advanced, name) is getattr(write, name)
+    ):
+        assert name not in cruxible_client.advanced.__all__
+        assert not hasattr(cruxible_client.advanced, name)
+        assert getattr(write, name) is not None
 
 
 def test_every_top_level_export_resolves_and_retired_drafts_are_absent() -> None:
-    """Every ``__all__`` export loads cleanly; retired Draft/WriteBatch/Intent classes are gone."""
+    """Every ``__all__`` export loads cleanly; advanced is trimmed to the 15-symbol escape hatch."""
+
+    expected_advanced = {
+        "AccessProfile",
+        "ApprovalReviewMismatch",
+        "ApprovalSigner",
+        "ClaimRef",
+        "Duration",
+        "FileEvidence",
+        "LocalEd25519ApprovalSigner",
+        "Pipeline",
+        "PipelineError",
+        "PipelineStalePreviewError",
+        "ReviewedProposal",
+        "SlotRef",
+        "SubjectRef",
+        "WholeValueUnavailable",
+        "observe_next_workspace",
+    }
+    assert set(cruxible_client.advanced.__all__) == expected_advanced
+    assert len(cruxible_client.advanced.__all__) == 15
 
     for name in cruxible_client.__all__:
         assert getattr(cruxible_client, name) is not None
@@ -270,5 +305,8 @@ def test_every_top_level_export_resolves_and_retired_drafts_are_absent() -> None
         assert not hasattr(cruxible_client, name), name
         assert not hasattr(cruxible_client.advanced, name), name
         assert not hasattr(sdk, name), name
+    # Attestation signers graduated to primary cruxible_client and are absent from advanced.
+    assert not hasattr(cruxible_client.advanced, "ClaimAttestationSigner")
+    assert not hasattr(cruxible_client.advanced, "LocalEd25519ClaimAttestationSigner")
     assert cruxible_client.advanced.Pipeline is sdk.Pipeline
     assert "Pipeline" in cruxible_client.advanced.__all__

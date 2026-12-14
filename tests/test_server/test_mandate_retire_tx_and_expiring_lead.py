@@ -11,17 +11,15 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from cruxible_client import Cruxible, Subject
-from cruxible_client.advanced import (
-    CaptureContractInput,
-    CaptureContractInputRecord,
-    PipelineError,
-)
+from cruxible_client.advanced import PipelineError
 from cruxible_client.authoring.pipeline import compile_pipeline_definitions
 from cruxible_client.contracts.authoring.inputs import (
+    CaptureContractInput,
     ProcedureMandateInput,
     lower_authoring_input,
 )
 from cruxible_client.contracts.authoring.models import ProcedureMandateAuthoringPayload
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.procedure_mandates import (
     ProcedureMandate,
     procedure_mandate_digest,

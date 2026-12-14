@@ -9,7 +9,7 @@ Typed, governed state for `cruxible python SCRIPT` (`cruxible python --check SCR
 | `cx.tx` | `cx.tx(*, because, dry_run=False, accept="if_allowed", at=...)` | Atomic write context (`because` 1 line `<= 280` chars); `tx.receipt` |
 | `tx.schema` | `tx.schema(*models)` | Register/extend `Subject` kinds and `ClaimType` fields |
 | `tx.put` | `tx.put(record, *, cite=None, based_on=None, role=None) -> Ref` | Create/replace a `Subject` and its field Claims |
-| `tx.update` | `tx.update(Model, id, patch=None, /, *, cite=None, based_on=None, role=None, keep_citations=False, **fields)` | Partial patch; `keep_citations=True` keeps live non-self Captures |
+| `tx.update` | `tx.update(Ref(Model, id) \| Model, ..., patch=None, *, cite=None, keep_citations=False, **fields)` | Partial patch; `tx.add_member` / `tx.remove_member` edit collection items |
 | `tx.rebind` | `tx.rebind(target=None, *, cite=None, file=None, section=None, snapshot=None, capture=None, citation=None)` | Rebind drifted citations (`citation=` accepts 12+ hex prefix) |
 | `tx.repin` | `tx.repin(targets=None, *, all_stale=False, from_upstream=None, allow_value_changed=False)` | Refresh stale pins (same-tx ok over pure citation `tx.rebind`) |
 | `tx.retire` | `tx.retire(Model \| "CLM-...", id=None, field=None, *, reason="was-rescinded", cite=None)` | Single-arg `"CLM-..."` or Subject/field retire |
@@ -113,4 +113,4 @@ cruxible repin ... | cruxible rebind ...               # heavy >8KiB reads auto-
 
 ## Exports
 
-Primary (`cruxible_client`, 20 exports): `Cruxible`, `CruxibleClient`, `Subject`, `Ref`, `ref`, `Field`, `Tx`, `TxReceipt`, `TxRefusalError`, `TxStatus`, `cite`, `CitationSpec`, `SnapshotEvidence`, `GateOutcome`, `RunSourceCapture`, `ContendedClaimError`, `SchemaDefinitionError`, `advanced`, `contracts`, `errors`. Low-level (`cruxible_client.advanced`, `docs/advanced-sdk.md`): includes `CaptureView`, `Pipeline`, and `ProcedureSequence`.
+Primary (`cruxible_client`): `Cruxible`, `CruxibleClient`, `Subject`, `Ref`, `ref`, `Field`, `ClaimPolicy`, `CLEAR`, `Tx`, `TxReceipt`, `TxRefusalError`, `TxStatus`, `cite`, `CitationSpec`, `SnapshotEvidence`, `CaptureView`, `GateOutcome`, `RunSourceCapture`, `ClaimAttestationSigner`, `LocalEd25519ClaimAttestationSigner`, `LocalClaimAttestationKeyUnavailable`, `ContendedClaimError`, `SchemaDefinitionError`, `Resolved*`, `PolicyAuthorityDelta`, `advanced`, `contracts`, `errors`. Escape hatch (`cruxible_client.advanced`, 15 exports, `docs/advanced-sdk.md`): approval/signing, `Pipeline` errors, `FileEvidence`, `SlotRef`, `Duration`, `AccessProfile`, `WholeValueUnavailable`, `observe_next_workspace`. Wire contracts live under `cruxible_client.contracts`.

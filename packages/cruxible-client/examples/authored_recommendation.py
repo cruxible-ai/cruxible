@@ -17,9 +17,10 @@ from dataclasses import asdict, dataclass
 from typing import Literal
 
 from cruxible_client import Tx
-from cruxible_client.advanced import ClaimTypeRef, SelfEvidence, SubjectRef
+from cruxible_client.advanced import SubjectRef
 from cruxible_client.authoring.sdk import ClaimView
-from cruxible_client.contracts.write import SetChange
+from cruxible_client.authoring.sdk_types import ClaimTypeRef
+from cruxible_client.contracts.write import SelfEvidence, SetChange
 
 Field = Literal["rule", "rationale"]
 FIELDS: tuple[Field, ...] = ("rule", "rationale")

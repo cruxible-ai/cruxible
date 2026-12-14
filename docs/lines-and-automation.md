@@ -1156,8 +1156,9 @@ proposal's review say which applied: `retains observation settle on ...;
 retains Line enablement`, or `settle -> propose:` and the reason.
 
 In Python, stage `ContractInput`, `CapabilityInput`, `CaptureContractInput`,
-`ProcedureSequence`, `LineInput`, `ProcedureMandateInput`, and `TriggerInput`
-(from `cruxible_client.advanced` / `cruxible_client.contracts.authoring.inputs`)
+`LineInput`, `ProcedureMandateInput`, and `TriggerInput` (from
+`cruxible_client.contracts.authoring.inputs`, alongside `Sequence` from
+`cruxible_client.authoring.procedures`)
 inside `with cx.tx(because=...) as tx:` in first-install order:
 
 1. Publish and register the provider first with `cruxible provider publish FILE`

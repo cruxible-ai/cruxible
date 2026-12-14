@@ -82,7 +82,8 @@ def test_static_typecheckers_reject_bare_file_evidence_and_accept_factories(
     ok_py = project / "ok.py"
     ok_py.write_text(
         "from __future__ import annotations\n"
-        "from cruxible_client.advanced import FileEvidence, SnapshotEvidence\n"
+        "from cruxible_client import SnapshotEvidence\n"
+        "from cruxible_client.advanced import FileEvidence\n"
         "\n"
         "a: FileEvidence = FileEvidence.from_lines('docs/a.md', 1, 5)\n"
         "b: FileEvidence = FileEvidence.from_lines('docs/a.md', 3)\n"

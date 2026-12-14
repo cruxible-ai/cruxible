@@ -50,14 +50,18 @@ from pathlib import Path
 import cruxible_client
 import cruxible_core
 from cruxible_client import Cruxible
-from cruxible_client.advanced import (
-    CapabilityInput,
-    CaptureContractInput,
-    CaptureContractInputRecord,
+from cruxible_client.contracts._capture_decodings import (
     CaptureDecoding,
     CaptureDecodingLimits,
-    CaptureLayout,
+)
+from cruxible_client.contracts.authoring.inputs import (
+    CapabilityInput,
+    CaptureContractInput,
     ContractInput,
+)
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
+from cruxible_client.contracts.procedures.extract import (
+    CaptureLayout,
     ExtractField,
     LayoutRecordSet,
 )

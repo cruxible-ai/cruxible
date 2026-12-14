@@ -26,14 +26,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cruxible_client import Cruxible, Field, Subject
-from cruxible_client.advanced import (
+from cruxible_client.advanced import PipelineError
+from cruxible_client.authoring.pipeline import compile_pipeline_definitions
+from cruxible_client.contracts.authoring.inputs import (
     CaptureContractInput,
-    CaptureContractInputRecord,
     LineInput,
-    PipelineError,
     ProcedureMandateInput,
 )
-from cruxible_client.authoring.pipeline import compile_pipeline_definitions
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.operational_reads import GetLineCard, GetMandateCard
 from cruxible_client.transport.http import CruxibleClient
 from cruxible_core.runtime import host_api

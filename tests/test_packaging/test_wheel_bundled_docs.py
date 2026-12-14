@@ -52,19 +52,21 @@ import sys
 import cruxible_client
 import cruxible_core
 from cruxible_client import Cruxible, Field, Subject, cite
-from cruxible_client.advanced import (
+from cruxible_client.authoring.procedures import Sequence as ProcedureSequence
+from cruxible_client.contracts.authoring.inputs import (
     CapabilityInput,
-    CaptureContractInputRecord,
-    CaptureLayout,
     ContractInput,
-    ExtractField,
-    LayoutRecordSet,
     LineInput,
     ProcedureMandateInput,
-    ProcedureSequence,
     TriggerInput,
-    item_ref,
 )
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
+from cruxible_client.contracts.procedures.extract import (
+    CaptureLayout,
+    ExtractField,
+    LayoutRecordSet,
+)
+from cruxible_client.contracts.refs import item_ref
 
 venv_prefix = Path(sys.prefix).resolve()
 client_file = Path(cruxible_client.__file__).resolve()

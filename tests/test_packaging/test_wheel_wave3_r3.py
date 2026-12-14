@@ -86,7 +86,11 @@ from typing import Annotated, Literal
 import cruxible_client
 import cruxible_core
 from cruxible_client import Cruxible, Field, Subject
-from cruxible_client.advanced import CaptureContractInput, CaptureContractInputRecord, ContractInput
+from cruxible_client.contracts.authoring.inputs import (
+    CaptureContractInput,
+    ContractInput,
+)
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.authoring.inputs import (
     QueryDefinitionInput,
@@ -268,12 +272,12 @@ _SCRIPT_4_BIND_LINES = r"""
 import json
 import sys
 from cruxible_client import Cruxible
-from cruxible_client.advanced import (
-    LineFindings,
+from cruxible_client.contracts.authoring.inputs import (
     LineInput,
     ProcedureMandateInput,
     TriggerInput,
 )
+from cruxible_client.contracts.procedures.line_specs import LineFindings
 from cruxible_client.contracts.authoring.models import CaptureLandingByNameSchedule
 
 pub_build = sys.argv[1]

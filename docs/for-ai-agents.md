@@ -613,9 +613,11 @@ low-level definitions (`tx.add_definitions(...)`), pipelines (`tx.stage(...)`),
 and value changes (`tx.put(...)`, `tx.update(...)`, `tx.put_raw(...)`) into one
 atomic change set that lands whole or not at all. Low-level definition inputs
 (`SubjectKindInput`, `ClaimTypeInput`, `ContractInput`, `CapabilityInput`,
-`CaptureContractInput`, `ProcedureInput`, `ProcedureSequence`, `LineInput`,
-`ProcedureMandateInput`, `TriggerInput`, `item_ref`, and schedule types) live
-in `cruxible_client.advanced` and `cruxible_client.contracts.authoring.inputs`:
+`CaptureContractInput`, `ProcedureInput`, `LineInput`, `ProcedureMandateInput`,
+`TriggerInput`, and schedule types) live in
+`cruxible_client.contracts.authoring.inputs` (with `Sequence` in
+`cruxible_client.authoring.procedures` and `item_ref` in
+`cruxible_client.contracts.refs`):
 
 ~~~python
 with cx.tx(because="Record a fitment finding as a note.") as tx:
@@ -724,14 +726,15 @@ Lines run Procedures on schedules and events; the [Lines and
 automation](lines-and-automation.md) guide walks through one. From the SDK:
 
 - A Procedure is authored in one typed form, the `ProcedureSpec` (JSON over
-  MCP/HTTP, YAML on the CLI). In Python, import `ProcedureSequence` (alias of
-  `cruxible_client.authoring.procedures.Sequence`), `ContractInput`,
-  `CapabilityInput`, `CaptureContractInputRecord`, `LineInput`,
-  `ProcedureMandateInput`, `TriggerInput`, and `item_ref` directly from
-  `cruxible_client.advanced`, and stage them atomically via
+  MCP/HTTP, YAML on the CLI). In Python, import `Sequence` (from
+  `cruxible_client.authoring.procedures`), `ContractInput`, `CapabilityInput`,
+  `LineInput`, `ProcedureMandateInput`, and `TriggerInput` (from
+  `cruxible_client.contracts.authoring.inputs`), `CaptureContractInputRecord`
+  (from `cruxible_client.contracts.capture_contract_inputs`), and `item_ref`
+  (from `cruxible_client.contracts.refs`), and stage them atomically via
   `with cx.tx(because=...) as tx: tx.add_definitions(...)` (or `tx.stage(pipe, ...)`
   for declarative `cx.pipeline(...)` reducers).
-  `ProcedureSequence` provides `read`, `call` (fetch, then derive), `extract`,
+  `Sequence` provides `read`, `call` (fetch, then derive), `extract`,
   `transform` (filter and dedupe), `claims` and `inbox` steps, typed references
   (`handle["field"]`) and typed predicates (`eq`, `gt`, `present`, `all_of`, ...),
   with `.preview()` before submitting. Every other step kind refuses

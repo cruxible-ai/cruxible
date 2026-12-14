@@ -13,7 +13,8 @@ from fastapi.testclient import TestClient
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from cruxible_client import Cruxible, Ref, Subject, cite
-from cruxible_client.advanced import CaptureContractInput, CaptureContractInputRecord
+from cruxible_client.contracts.authoring.inputs import CaptureContractInput
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.errors import ReadRefusalError
 from cruxible_client.transport.http import CruxibleClient
 from cruxible_core.runtime import permissions, playbill_api

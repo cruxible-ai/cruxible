@@ -12,15 +12,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cruxible_client import (
+    CaptureView,
     Cruxible,
     Field,
     Subject,
 )
-from cruxible_client.advanced import (
-    CaptureRef,
-    CaptureView,
-    ClaimRef,
-)
+from cruxible_client.advanced import ClaimRef
+from cruxible_client.authoring.sdk_types import CaptureRef
 from cruxible_client.contracts import AcceptedCoordinate
 from cruxible_client.contracts.errors import ProposalIntegrityError
 from cruxible_client.contracts.get_reads import GetSubjectEvidence

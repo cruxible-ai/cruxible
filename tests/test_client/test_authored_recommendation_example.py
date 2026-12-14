@@ -8,8 +8,9 @@ from pathlib import Path
 import pytest
 
 from cruxible_client import Cruxible
-from cruxible_client.advanced import ClaimTypeRef, SubjectRef
+from cruxible_client.advanced import SubjectRef
 from cruxible_client.authoring.sdk import ClaimView
+from cruxible_client.authoring.sdk_types import ClaimTypeRef
 from tests.test_client.test_playbill_sdk import _Client, _workspace
 
 EXAMPLE = runpy.run_path(

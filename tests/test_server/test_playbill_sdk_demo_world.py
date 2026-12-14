@@ -12,12 +12,12 @@ from fastapi.testclient import TestClient
 
 from cruxible_client import Cruxible, Field, Subject
 from cruxible_client.advanced import (
-    ClaimRole,
     Duration,
     SubjectRef,
 )
 from cruxible_client.authoring.bind import bind_working_selection_input
 from cruxible_client.authoring.examples import authoring_example
+from cruxible_client.authoring.sdk_types import ClaimRole
 from cruxible_client.contracts import ClaimViewRecord
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.attestations import ApprovalStatement

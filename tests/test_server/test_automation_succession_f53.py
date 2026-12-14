@@ -10,22 +10,22 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cruxible_client import Cruxible, Field, Subject
-from cruxible_client.advanced import (
-    CadenceSchedule,
+from cruxible_client.advanced import PipelineError
+from cruxible_client.authoring.procedures import Sequence as ProcedureSequence
+from cruxible_client.authoring.procedures import item
+from cruxible_client.contracts.authoring.inputs import (
     CaptureContractInput,
-    CaptureContractInputRecord,
     ContractInput,
     LineInput,
-    PipelineError,
     ProcedureMandateInput,
-    ProcedureSequence,
     TriggerInput,
 )
-from cruxible_client.authoring.procedures import item
 from cruxible_client.contracts.authoring.models import MandateScopeAuthoring
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.procedure_mandates import ProcedureMandate
 from cruxible_client.contracts.procedures.authored import ClaimsSubjectSpec, ClaimTemplateSpec
 from cruxible_client.contracts.procedures.line_specs import LineSpec
+from cruxible_client.contracts.triggers import CadenceSchedule
 from cruxible_client.transport.http import CruxibleClient
 from tests.test_server.conftest import _playbill_http
 

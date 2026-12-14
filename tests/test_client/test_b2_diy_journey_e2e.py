@@ -21,12 +21,12 @@ from typing import Annotated, Any, ClassVar, Literal
 import pytest
 
 from cruxible_client import (
+    CaptureView,
     Cruxible,
     Field,
     Subject,
     cite,
 )
-from cruxible_client.advanced import CaptureView
 from cruxible_client.contracts.get_reads import GetSubjectEvidence
 from cruxible_client.contracts.get_text import claim_proof_based_on
 from cruxible_client.contracts.operational_reads import GetLineCard, GetMandateCard

@@ -10,13 +10,13 @@ from typing import Annotated, Any, Literal
 import pytest
 
 from cruxible_client import Cruxible, Field, Subject
-from cruxible_client.advanced import CaptureContractInputRecord
 from cruxible_client.contracts.authoring.inputs import (
     CaptureContractInput,
     LineInput,
     ProcedureMandateInput,
     RunbookInput,
 )
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.gate_outcome import GateOutcome
 from cruxible_client.contracts.procedures.line_specs import LineFindings
 from cruxible_client.contracts.text_display import runbook_run_lines

@@ -10,34 +10,44 @@ from typing import Annotated, Literal
 import pytest
 from fastapi.testclient import TestClient
 
-from cruxible_client import Cruxible, CruxibleClient, Field, Subject, cite
-from cruxible_client.advanced import (
-    CaptureContractInputRecord,
+from cruxible_client import (
+    Cruxible,
+    CruxibleClient,
+    Field,
+    LocalEd25519ClaimAttestationSigner,
+    Subject,
+    cite,
+)
+from cruxible_client.advanced import LocalEd25519ApprovalSigner
+from cruxible_client.authoring.procedures import Sequence as ProcedureSequence
+from cruxible_client.contracts._capture_decodings import (
     CaptureDecoding,
     CaptureDecodingLimits,
-    CaptureLandingByNameSchedule,
-    CaptureLayout,
-    ClaimsSubjectSpec,
-    ClaimTemplateSpec,
-    ContractFieldInput,
-    ExtractField,
-    LayoutRecordSet,
-    LineAcquisitionRule,
-    LineFindings,
-    LocalEd25519ApprovalSigner,
-    LocalEd25519ClaimAttestationSigner,
-    ProcedureLimits,
-    ProcedureMandateInput,
-    ProcedureSequence,
-    item_ref,
 )
 from cruxible_client.contracts.authoring.inputs import (
     CapabilityInput,
     CaptureContractInput,
+    ContractFieldInput,
     ContractInput,
     LineInput,
+    ProcedureMandateInput,
     TriggerInput,
 )
+from cruxible_client.contracts.authoring.models import CaptureLandingByNameSchedule
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
+from cruxible_client.contracts.procedures.acquisition_rules import LineAcquisitionRule
+from cruxible_client.contracts.procedures.authored import (
+    ClaimsSubjectSpec,
+    ClaimTemplateSpec,
+    ProcedureLimits,
+)
+from cruxible_client.contracts.procedures.extract import (
+    CaptureLayout,
+    ExtractField,
+    LayoutRecordSet,
+)
+from cruxible_client.contracts.procedures.line_specs import LineFindings
+from cruxible_client.contracts.refs import item_ref
 
 
 class E2EAdvisory(Subject):

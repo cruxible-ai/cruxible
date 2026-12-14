@@ -12,10 +12,12 @@ import yaml
 from tests.core_support._write_support import KIND, cited_captures
 from tests.test_sources.test_source_cli_sdk_and_floor import WI1, _context, _patch_cli
 
-from cruxible_client.advanced import FileEvidence, SnapshotEvidence, SourceFileError
+from cruxible_client import SnapshotEvidence
+from cruxible_client.advanced import FileEvidence
 from cruxible_client.authoring import workspace as ws_mod
 from cruxible_client.authoring.sdk_types import SourceSelectionError
 from cruxible_client.authoring.selectors import WorkspaceFiles
+from cruxible_client.authoring.source_file import SourceFileError
 from cruxible_client.authoring.workspace import (
     observe_next_workspace_with_coverage,
     write_workspace_floor,

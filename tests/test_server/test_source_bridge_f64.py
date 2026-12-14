@@ -26,11 +26,10 @@ from typing import Annotated, Any, Literal
 import pytest
 
 from cruxible_client import Cruxible, Field, Subject
-from cruxible_client.advanced import (
-    CaptureContractInputRecord,
+from cruxible_client.advanced import PipelineError
+from cruxible_client.contracts._capture_decodings import (
     CaptureDecoding,
     CaptureDecodingLimits,
-    PipelineError,
 )
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.authoring.inputs import (
@@ -39,7 +38,10 @@ from cruxible_client.contracts.authoring.inputs import (
     QueryDefinitionInput,
     SourceInput,
 )
-from cruxible_client.contracts.capture_contract_inputs import lower_capture_contract_input
+from cruxible_client.contracts.capture_contract_inputs import (
+    CaptureContractInputRecord,
+    lower_capture_contract_input,
+)
 from cruxible_client.contracts.captures import (
     CaptureRetentionErasurePolicy,
     name_capture_contract,

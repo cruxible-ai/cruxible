@@ -293,15 +293,17 @@ def test_publish_discovers_accepted_structured_row_contracts_and_partial_declare
     """Publish discovers structured row Contracts from accepted kinds and partial --declares."""
 
     from cruxible_client import Cruxible
-    from cruxible_client.advanced import (
-        CaptureContractInputRecord,
+    from cruxible_client.contracts._capture_decodings import (
         CaptureDecoding,
         CaptureDecodingLimits,
+    )
+    from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
+    from cruxible_client.contracts.get_reads import GetRequest
+    from cruxible_client.contracts.procedures.extract import (
         CaptureLayout,
         ExtractField,
         LayoutRecordSet,
     )
-    from cruxible_client.contracts.get_reads import GetRequest
 
     _http, client, instance_id, _reviewer, runtime = publisher
     cx = Cruxible._from_client(client, instance_id=instance_id, workspace=tmp_path)
@@ -1225,7 +1227,7 @@ def bound_triage_pipeline(
     from datetime import UTC, datetime
 
     from cruxible_client import Cruxible
-    from cruxible_client.advanced import CaptureContractInputRecord
+    from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
     from cruxible_core.runtime import host_api
     from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
 
@@ -1987,7 +1989,7 @@ def test_pipeline_multi_output_plain_reducer_settles_two_targets_atomically(
     from datetime import UTC, datetime
 
     from cruxible_client import Cruxible
-    from cruxible_client.advanced import CaptureContractInputRecord
+    from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
     from cruxible_core.runtime import host_api
     from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
 
@@ -2199,7 +2201,7 @@ def test_pipeline_workspace_glob_and_optional_file_on_a_line(
     cx = Cruxible._from_client(client, instance_id=instance_id, workspace=workspace)
     for pending in client.list_proposals(instance_id, status="open").entries:
         _approve_and_activate(http, instance_id, reviewer, pending.proposal_id)
-    from cruxible_client.advanced import CaptureContractInputRecord
+    from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 
     class ScanReport(Subject):
         """Scanned workspace file report."""
@@ -2349,7 +2351,8 @@ def test_pipeline_deduplicated_holds_settle_cleanly_while_new_and_unrouted_holds
 ) -> None:
     """End-to-end 0.7.2 regression: routed ongoing holds settle after dedup; new/unrouted wake."""
     from cruxible_client import Cruxible
-    from cruxible_client.advanced import CaptureContractInputRecord, LineFindings
+    from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
+    from cruxible_client.contracts.procedures.line_specs import LineFindings
     from cruxible_core.runtime import host_api
     from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
 

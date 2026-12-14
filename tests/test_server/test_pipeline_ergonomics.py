@@ -12,11 +12,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cruxible_client import Cruxible, Field, GateOutcome, Ref, Subject
-from cruxible_client.advanced import (
-    CaptureContractInput,
-    CaptureContractInputRecord,
-    PipelineError,
-)
+from cruxible_client.advanced import PipelineError
+from cruxible_client.contracts.authoring.inputs import CaptureContractInput
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.transport.http import CruxibleClient
 
 

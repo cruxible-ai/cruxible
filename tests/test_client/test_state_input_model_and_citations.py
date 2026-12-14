@@ -22,11 +22,9 @@ from cruxible_client import (
     cite,
     ref,
 )
-from cruxible_client.advanced import (
-    CaptureContractInput,
-    CaptureContractInputRecord,
-)
 from cruxible_client.contracts.artifacts import ArtifactPin
+from cruxible_client.contracts.authoring.inputs import CaptureContractInput
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.get_reads import GetEvidence, GetRequest, GetRunEvidence
 from cruxible_client.contracts.procedures.models import ReadNode
 from cruxible_client.contracts.query.definitions import QueryDefinition
