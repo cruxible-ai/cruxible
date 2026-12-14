@@ -137,7 +137,7 @@ _PRE_PROVIDER_REFS_SCHEMA_SQL = _PRE_SUBJECTS_SCHEMA_SQL + ";" + _SUBJECTS_SCHEM
 # matching candidate builds/locks in O(1) without enumerating unrelated open
 # proposals. A row exists only while its proposal is open (just like
 # `proposal_subjects`); `ref_kind='incomplete'` signals fail-closed inspection.
-_PROVIDER_REFS_SCHEMA = """
+_PRE_CAS_PROVIDER_REFS_SCHEMA = """
 CREATE INDEX IF NOT EXISTS proposals_by_incomplete_evaluation
  ON proposals(proposal_id)
  WHERE (evaluation_status='missing'
@@ -152,6 +152,24 @@ CREATE TABLE IF NOT EXISTS proposal_provider_refs (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS proposal_provider_refs_by_proposal
  ON proposal_provider_refs(proposal_id);"""
+_PROVIDER_REFS_SCHEMA = """
+CREATE INDEX IF NOT EXISTS proposals_by_incomplete_evaluation
+ ON proposals(proposal_id)
+ WHERE (evaluation_status='missing'
+        OR (evaluation_status='candidate' AND admission_path IS NULL))
+ AND withdrawal_path IS NULL;
+CREATE TABLE IF NOT EXISTS proposal_provider_refs (
+ proposal_id TEXT NOT NULL,
+ ref_kind TEXT NOT NULL CHECK(ref_kind IN ('build','lock','cas','incomplete')),
+ ref_key TEXT NOT NULL,
+ provider_path TEXT NOT NULL,
+ PRIMARY KEY(ref_kind,ref_key,proposal_id,provider_path)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS proposal_provider_refs_by_proposal
+ ON proposal_provider_refs(proposal_id);"""
+_PRE_CAS_PROVIDER_REFS_SCHEMA_SQL = (
+    _PRE_PROVIDER_REFS_SCHEMA_SQL + ";" + _PRE_CAS_PROVIDER_REFS_SCHEMA
+)
 _SCHEMA = _PRE_PROVIDER_REFS_SCHEMA_SQL + ";" + _PROVIDER_REFS_SCHEMA
 # The schema before acceptance was carried. Its rows are derived, so a working
 # file still holding it drops the table and reconstructs from evidence.
@@ -197,11 +215,13 @@ _EXPECTED_SCHEMA = _expected_schema(_SCHEMA)
 _PRE_ACCEPTANCE_SCHEMA = _expected_schema(_PRE_ACCEPTANCE_SCHEMA_SQL)
 _PRE_SUBJECTS_SCHEMA = _expected_schema(_PRE_SUBJECTS_SCHEMA_SQL)
 _PRE_PROVIDER_REFS_SCHEMA = _expected_schema(_PRE_PROVIDER_REFS_SCHEMA_SQL)
+_PRE_CAS_PROVIDER_REFS_SCHEMA_ROWS = _expected_schema(_PRE_CAS_PROVIDER_REFS_SCHEMA_SQL)
 #: Earlier schemas of these derived rows: the writer drops and reconstructs them.
 _OLDER_SCHEMAS = (
     _PRE_ACCEPTANCE_SCHEMA,
     _PRE_SUBJECTS_SCHEMA,
     _PRE_PROVIDER_REFS_SCHEMA,
+    _PRE_CAS_PROVIDER_REFS_SCHEMA_ROWS,
 )
 
 
@@ -1195,6 +1215,8 @@ def _provider_ref_rows(
                 if raw is None:
                     return {("incomplete", proposal_id, "")}
                 provider_blobs[path] = raw
+        from cruxible_core.providers.cas_code import provider_cas_digests
+
         refs: set[tuple[str, str, str]] = set()
         for path, raw in provider_blobs.items():
             provider = parse_provider(raw, path=path)
@@ -1206,6 +1228,14 @@ def _provider_ref_rows(
                 if lock_sha:
                     normalized = f"sha256:{lock_sha.removeprefix('sha256:')}"
                     refs.add(("lock", normalized, path))
+            else:
+                dist = getattr(runtime, "distribution", None)
+                dist_lock = getattr(dist, "lock_sha256", None)
+                if isinstance(dist_lock, str) and dist_lock:
+                    normalized = f"sha256:{dist_lock.removeprefix('sha256:')}"
+                    refs.add(("lock", normalized, path))
+            for cas_digest in provider_cas_digests(provider):
+                refs.add(("cas", cas_digest, path))
         return refs
     except (ProposalIntegrityError, CruxibleError, ValueError, KeyError, OSError):
         return {("incomplete", proposal_id, "")}

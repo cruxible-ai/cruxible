@@ -1332,90 +1332,98 @@ def _activate_candidate(
     _reconcile_proposal_notes(instance, proposal=proposal, candidate=candidate)
     if _before_activate is not None:
         _before_activate(base, candidate, candidate_tree)
+    from contextlib import ExitStack
+
     provider_member_paths = tuple(
         member.path
         for member in candidate.members
         if member.path.startswith("providers/") and member.path.endswith(".json")
     )
-    if provider_member_paths:
-        from cruxible_core.providers.cas_code import (
-            candidate_executable_provider_changes,
-            prepare_candidate_providers_for_activation,
-        )
-
-        base_provider_blobs = instance.blobs_at(base.git_oid, provider_member_paths)
-        executable_changes = candidate_executable_provider_changes(
-            candidate_tree,
-            base_provider_blobs,
-            member_paths=provider_member_paths,
-        )
-        if executable_changes:
-            from cruxible_core.runtime.permissions import check_permission, get_current_mode
-
-            check_permission(
-                "cruxible_provider_install",
-                instance_id=instance.descriptor.instance_id,
+    with ExitStack() as activation_stack:
+        staged_providers: Any = None
+        if provider_member_paths:
+            from cruxible_core.providers.cas_code import (
+                candidate_executable_provider_changes,
+                staged_provider_activation,
             )
-            if not may_activate_provider_code:
-                raise PermissionDeniedError(
-                    "cruxible_provider_install",
-                    get_current_mode().name,
-                    "ADMIN",
-                )
-            prepare_candidate_providers_for_activation(
-                instance,
-                operator=operator,
-                candidate_tree=candidate_tree,
-                parent_tree=base_provider_blobs,
+
+            base_provider_blobs = instance.blobs_at(base.git_oid, provider_member_paths)
+            executable_changes = candidate_executable_provider_changes(
+                candidate_tree,
+                base_provider_blobs,
                 member_paths=provider_member_paths,
             )
-    from cruxible_core.service.authoring.repin import (
-        inherited_backing_members_for_proposal,
-        validate_repin_settlement_eligibility,
-    )
+            if executable_changes:
+                from cruxible_core.runtime.permissions import check_permission, get_current_mode
 
-    inherited_members = inherited_backing_members_for_proposal(instance, proposal)
-    commit_guard: Callable[[AcceptedProjectionCoordinate], AbstractContextManager[None]] | None = (
-        None
-    )
-    if inherited_members:
-
-        @contextmanager
-        def _guard_repin_eligibility(coord: AcceptedProjectionCoordinate) -> Iterator[None]:
-            with instance.claim_attestation_evidence_store().serialization_lock():
-                validate_repin_settlement_eligibility(
-                    instance,
-                    proposal=proposal,
-                    base=coord,
-                    candidate_tree=candidate_tree,
-                    inherited_members=inherited_members,
-                    workspace_observation=workspace_observation,
-                    allow_same_request_token=_same_request_observation_receipt,
-                    request_id=_same_request_id,
+                check_permission(
+                    "cruxible_provider_install",
+                    instance_id=instance.descriptor.instance_id,
                 )
-                yield
+                if not may_activate_provider_code:
+                    raise PermissionDeniedError(
+                        "cruxible_provider_install",
+                        get_current_mode().name,
+                        "ADMIN",
+                    )
+                staged_providers = activation_stack.enter_context(
+                    staged_provider_activation(
+                        instance,
+                        operator=operator,
+                        candidate_tree=candidate_tree,
+                        parent_tree=base_provider_blobs,
+                        member_paths=provider_member_paths,
+                    )
+                )
+        from cruxible_core.service.authoring.repin import (
+            inherited_backing_members_for_proposal,
+            validate_repin_settlement_eligibility,
+        )
 
-        commit_guard = _guard_repin_eligibility
-    activation = instance.settle_and_activate(
-        base=base,
-        candidate_tree=candidate_tree,
-        candidate_tree_oid=evaluation.evaluated_tree_oid,
-        candidate=candidate,
-        approvals=approvals,
-        actor_binding=ChangeActorBinding(
-            actor_id=proposal.admission.actor_id,
-            source_compilation_digest=proposal.admission.source_compilation_digest,
-        ),
-        proposal_actor_id=proposal.admission.actor_id,
-        accepting_admission=AcceptingAdmission.of(proposal.admission),
-        mandate_digest=mandate_digest,
-        admitted=None if submitted is None else submitted.evaluation,
-        commit_guard=commit_guard,
-    )
-    if activation.status not in {"accepted", "lost_cas"}:
-        raise SettlementIntegrityError("activation returned an unsupported terminal status")
-    if activation.status == "accepted" and activation.accepted is None:
-        raise SettlementIntegrityError("accepted activation omitted its coordinate")
+        inherited_members = inherited_backing_members_for_proposal(instance, proposal)
+        commit_guard: (
+            Callable[[AcceptedProjectionCoordinate], AbstractContextManager[None]] | None
+        ) = None
+        if inherited_members:
+
+            @contextmanager
+            def _guard_repin_eligibility(coord: AcceptedProjectionCoordinate) -> Iterator[None]:
+                with instance.claim_attestation_evidence_store().serialization_lock():
+                    validate_repin_settlement_eligibility(
+                        instance,
+                        proposal=proposal,
+                        base=coord,
+                        candidate_tree=candidate_tree,
+                        inherited_members=inherited_members,
+                        workspace_observation=workspace_observation,
+                        allow_same_request_token=_same_request_observation_receipt,
+                        request_id=_same_request_id,
+                    )
+                    yield
+
+            commit_guard = _guard_repin_eligibility
+        activation = instance.settle_and_activate(
+            base=base,
+            candidate_tree=candidate_tree,
+            candidate_tree_oid=evaluation.evaluated_tree_oid,
+            candidate=candidate,
+            approvals=approvals,
+            actor_binding=ChangeActorBinding(
+                actor_id=proposal.admission.actor_id,
+                source_compilation_digest=proposal.admission.source_compilation_digest,
+            ),
+            proposal_actor_id=proposal.admission.actor_id,
+            accepting_admission=AcceptingAdmission.of(proposal.admission),
+            mandate_digest=mandate_digest,
+            admitted=None if submitted is None else submitted.evaluation,
+            commit_guard=commit_guard,
+        )
+        if activation.status not in {"accepted", "lost_cas"}:
+            raise SettlementIntegrityError("activation returned an unsupported terminal status")
+        if activation.status == "accepted" and activation.accepted is None:
+            raise SettlementIntegrityError("accepted activation omitted its coordinate")
+        if activation.status == "accepted" and staged_providers is not None:
+            staged_providers.mark_accepted()
     status = cast(Literal["accepted", "lost_cas"], activation.status)
     # Accepted state moved. Every per-process read memo keyed on a coordinate is
     # keyed on the old one and would simply miss, but a memo that outlives the

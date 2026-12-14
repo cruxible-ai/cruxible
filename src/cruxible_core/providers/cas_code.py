@@ -29,9 +29,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import weakref
 from collections import deque
-from collections.abc import Callable, Collection, Mapping, Sequence
-from contextlib import ExitStack
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -106,7 +109,7 @@ from cruxible_core.providers.package_materialization import (
     prepare_provider_package,
     uv_executable,
 )
-from cruxible_core.providers.package_metadata import read_wheel_registration
+from cruxible_core.providers.package_metadata import read_wheel_registration_bytes
 from cruxible_core.providers.package_registration import PackageRegistrationDocumentV1
 from cruxible_core.providers.provider_local_runtime import (
     AllowedProviderBuildKey,
@@ -419,21 +422,18 @@ def validate_cas_wheel_bytes(
                 repair="Re-upload the dependency wheel bytes to CAS.",
             )
 
-    with tempfile.TemporaryDirectory(prefix="cruxible-wheel-inspect-") as tmpdir:
-        wheel_path = Path(tmpdir) / filename
-        wheel_path.write_bytes(wheel_bytes)
-        try:
-            document = read_wheel_registration(wheel_path)
-        except Exception as exc:
-            raise _refuse(
-                "cruxible.provider.wheel_registration_invalid",
-                f"CAS wheel {filename!r} failed metadata-only registration inspection: {exc}.",
-                target=filename,
-                repair=(
-                    "Build a valid schema-3 provider wheel containing registration.json and "
-                    "manifest.json."
-                ),
-            ) from exc
+    try:
+        document = read_wheel_registration_bytes(wheel_bytes)
+    except Exception as exc:
+        raise _refuse(
+            "cruxible.provider.wheel_registration_invalid",
+            f"CAS wheel {filename!r} failed metadata-only registration inspection: {exc}.",
+            target=filename,
+            repair=(
+                "Build a valid schema-3 provider wheel containing registration.json and "
+                "manifest.json."
+            ),
+        ) from exc
 
     if canonicalize_name(str(dist_name)) != canonicalize_name(document.manifest.distribution.name):
         raise _refuse(
@@ -541,8 +541,8 @@ def collect_declares_from_tree(
         for nested in all_field_refs(contract):
             if (nested.name, nested.version) not in contracts:
                 pending.append(nested)
-        for field in contract.fields.values():
-            for kind_name in capture_kinds_of(field.type):
+        for contract_field in contract.fields.values():
+            for kind_name in capture_kinds_of(contract_field.type):
                 _reach_kind(kind_name)
 
     sorted_contracts = tuple(
@@ -750,12 +750,25 @@ def build_cas_provider(
 # -- shared cruxible-provider-runtime execution for cas_python -------------------------------
 
 
+def _preserve_venv_interpreter_path(raw: str | Path) -> Path:
+    """Return an absolute interpreter path preserving any virtual-environment symlink leaf.
+
+    Python discovers ``pyvenv.cfg`` and venv ``site-packages`` from ``argv[0]``
+    before symlink resolution; resolving the leaf symlink discards the venv and
+    drops back to the base interpreter.
+    """
+
+    lexical = Path(os.path.abspath(os.fspath(raw)))
+    parent = lexical.parent.resolve(strict=False)
+    return parent / lexical.name
+
+
 def resolve_shared_cas_runtime_interpreter() -> tuple[Path, str]:
     """Return ``(interpreter_path, cruxible_provider_runtime_version)`` for shared CAS Python."""
 
     configured = os.environ.get(CAS_RUNTIME_PYTHON_ENV)
     if configured:
-        candidate = Path(configured)
+        candidate = _preserve_venv_interpreter_path(configured)
         if not candidate.is_file():
             raise ProviderLocalRuntimeRefused(
                 "provider_runtime_not_in_materialization",
@@ -779,7 +792,7 @@ def resolve_shared_cas_runtime_interpreter() -> tuple[Path, str]:
                 f"{CAS_RUNTIME_PYTHON_ENV}={configured!r} cannot import "
                 "cruxible_provider_runtime.child",
             )
-        return candidate.resolve(), probe.stdout.strip()
+        return candidate, probe.stdout.strip()
 
     if importlib.util.find_spec("cruxible_provider_runtime.child") is None:
         raise ProviderLocalRuntimeRefused(
@@ -792,7 +805,7 @@ def resolve_shared_cas_runtime_interpreter() -> tuple[Path, str]:
         version = importlib.metadata.version("cruxible-provider-runtime")
     except importlib.metadata.PackageNotFoundError:
         version = "0.0.0"
-    return Path(sys.executable), version
+    return _preserve_venv_interpreter_path(sys.executable), version
 
 
 def render_cas_python_shim(
@@ -1193,13 +1206,18 @@ def _generate_cas_wheel_lock(
     return out_lock
 
 
-def materialize_cas_wheel_provider(
+def prepare_cas_wheel_deployment(
     instance: PlaybillInstance,
     *,
     operator: ProviderRuntimeOperator,
     provider: NamedProviderBuild,
-) -> LocalProviderDeploymentV1:
-    """Materialize, verify, and register a ``cas_wheel`` Provider atomically at activation."""
+    env_pins: ExitStack,
+) -> tuple[Any, LocalProviderDeploymentV1]:
+    """Prepare and verify a ``cas_wheel`` deployment without registering it yet.
+
+    Holds any materialization environment pins inside ``env_pins`` so the caller
+    retains them across multi-provider batch preparation and ledger settlement.
+    """
 
     from cruxible_core.runtime.provider_runtime import ProviderDeploymentConfigV1
 
@@ -1217,7 +1235,7 @@ def materialize_cas_wheel_provider(
         (dep, _read_cas_bytes(bodies, dep.sha256, label=dep.filename))
         for dep in dist.dependency_wheels
     )
-    # Re-validate metadata & SHA-256 defensively before materializing.
+    # Re-validate metadata & SHA-256 defensively in memory before materializing.
     validate_cas_wheel_bytes(
         wheel_bytes,
         expected_digest=dist.sha256,
@@ -1265,75 +1283,98 @@ def materialize_cas_wheel_provider(
     shared_runtime_dir = cache_root / "runtimes" if sys.platform == "darwin" else None
     pin_key = cas_wheel_environment_pin_key(dist.extras, sha256=dist.sha256)
 
-    with ExitStack() as env_pins:
-        with package_preparation_errors():
-            prepared = prepare_provider_package(
-                wheel=wheel_path,
-                lock_path=lock_path,
-                dependency_wheels=tuple(dep_paths),
-                cache_root=cache_root,
-                extras=dist.extras,
-                control_domain=provider.control_domain,
-                index_urls=cfg.provider_index_urls,
-                offline=dist.offline,
-                env_pins=env_pins,
-            )
-        deployment_digest = "sha256:" + canonical_digest(
-            "cruxible-cas-wheel-deployment-v1",
-            {
-                "provider_name": provider.identity.name,
-                "wheel_sha256": dist.sha256,
-                "lock_sha256": _sha256_bytes(lock_path.read_bytes()),
-                "environment_pin_key": pin_key,
-                "base_deployment_digest": prepared.deployment.deployment_digest,
-            },
+    with package_preparation_errors():
+        prepared = prepare_provider_package(
+            wheel=wheel_path,
+            lock_path=lock_path,
+            dependency_wheels=tuple(dep_paths),
+            cache_root=cache_root,
+            extras=dist.extras,
+            control_domain=provider.control_domain,
+            index_urls=cfg.provider_index_urls,
+            offline=dist.offline,
+            env_pins=env_pins,
         )
-        cas_deployment = LocalProviderDeploymentV1(
-            deployment_digest=deployment_digest,
-            distribution_path=prepared.deployment.distribution_path,
-            lock_path=prepared.deployment.lock_path,
-            environment_path=prepared.deployment.environment_path,
-            environment_manifest_path=prepared.deployment.environment_manifest_path,
-            environment_pin_key=pin_key,
-            interpreter_path=prepared.deployment.interpreter_path,
-            provider_runtime_version=prepared.deployment.provider_runtime_version,
-            installation_verification=None,
-        )
-        verification = verify_provider_installation(
-            provider,
-            cas_deployment,
-            shared_runtime_dir=shared_runtime_dir,
-        )
-        verified_deployment = LocalProviderDeploymentV1(
-            deployment_digest=deployment_digest,
-            distribution_path=cas_deployment.distribution_path,
-            lock_path=cas_deployment.lock_path,
-            environment_path=cas_deployment.environment_path,
-            environment_manifest_path=cas_deployment.environment_manifest_path,
-            environment_pin_key=pin_key,
-            interpreter_path=cas_deployment.interpreter_path,
-            provider_runtime_version=cas_deployment.provider_runtime_version,
-            installation_verification=verification,
-        )
+    deployment_digest = "sha256:" + canonical_digest(
+        "cruxible-cas-wheel-deployment-v1",
+        {
+            "provider_name": provider.identity.name,
+            "wheel_sha256": dist.sha256,
+            "lock_sha256": _sha256_bytes(lock_path.read_bytes()),
+            "environment_pin_key": pin_key,
+            "base_deployment_digest": prepared.deployment.deployment_digest,
+        },
+    )
+    cas_deployment = LocalProviderDeploymentV1(
+        deployment_digest=deployment_digest,
+        distribution_path=prepared.deployment.distribution_path,
+        lock_path=prepared.deployment.lock_path,
+        environment_path=prepared.deployment.environment_path,
+        environment_manifest_path=prepared.deployment.environment_manifest_path,
+        environment_pin_key=pin_key,
+        interpreter_path=prepared.deployment.interpreter_path,
+        provider_runtime_version=prepared.deployment.provider_runtime_version,
+        installation_verification=None,
+    )
+    verification = verify_provider_installation(
+        provider,
+        cas_deployment,
+        shared_runtime_dir=shared_runtime_dir,
+    )
+    verified_deployment = LocalProviderDeploymentV1(
+        deployment_digest=deployment_digest,
+        distribution_path=cas_deployment.distribution_path,
+        lock_path=cas_deployment.lock_path,
+        environment_path=cas_deployment.environment_path,
+        environment_manifest_path=cas_deployment.environment_manifest_path,
+        environment_pin_key=pin_key,
+        interpreter_path=cas_deployment.interpreter_path,
+        provider_runtime_version=cas_deployment.provider_runtime_version,
+        installation_verification=verification,
+    )
 
-        def _rel(path: Path) -> str:
-            resolved_root = operator.state_root.resolve()
-            lexical = Path(os.path.normpath(path))
+    def _rel(path: Path, *, preserve_leaf: bool = False) -> str:
+        resolved_root = operator.state_root.resolve()
+        lexical = Path(os.path.normpath(os.path.abspath(os.fspath(path))))
+        if preserve_leaf:
+            preserved = lexical.parent.resolve(strict=False) / lexical.name
             try:
-                return lexical.relative_to(resolved_root).as_posix()
+                return preserved.relative_to(resolved_root).as_posix()
             except ValueError:
-                return path.resolve().relative_to(resolved_root).as_posix()
+                pass
+        try:
+            return lexical.relative_to(resolved_root).as_posix()
+        except ValueError:
+            return path.resolve().relative_to(resolved_root).as_posix()
 
-        config_entry = ProviderDeploymentConfigV1(
-            deployment_digest=deployment_digest,
-            distribution_path=_rel(verified_deployment.distribution_path),
-            lock_path=_rel(verified_deployment.lock_path),
-            environment_path=_rel(verified_deployment.environment_path),
-            environment_manifest_path=_rel(verified_deployment.environment_manifest_path),
-            environment_pin_key=pin_key,
-            interpreter_path=_rel(verified_deployment.interpreter_path),
-            provider_runtime_version=verified_deployment.provider_runtime_version,
-            installation_verification=verification,
+    config_entry = ProviderDeploymentConfigV1(
+        deployment_digest=deployment_digest,
+        distribution_path=_rel(verified_deployment.distribution_path),
+        lock_path=_rel(verified_deployment.lock_path),
+        environment_path=_rel(verified_deployment.environment_path),
+        environment_manifest_path=_rel(verified_deployment.environment_manifest_path),
+        environment_pin_key=pin_key,
+        interpreter_path=_rel(verified_deployment.interpreter_path, preserve_leaf=True),
+        provider_runtime_version=verified_deployment.provider_runtime_version,
+        installation_verification=verification,
+    )
+    return config_entry, verified_deployment
+
+
+def materialize_cas_wheel_provider(
+    instance: PlaybillInstance,
+    *,
+    operator: ProviderRuntimeOperator,
+    provider: NamedProviderBuild,
+) -> LocalProviderDeploymentV1:
+    """Materialize, verify, and register one ``cas_wheel`` Provider deployment."""
+
+    with ExitStack() as env_pins:
+        config_entry, verified_deployment = prepare_cas_wheel_deployment(
+            instance,
+            operator=operator,
+            provider=provider,
+            env_pins=env_pins,
         )
         operator.register_deployment(config_entry, provider=provider)
         return verified_deployment
@@ -1365,6 +1406,110 @@ def candidate_executable_provider_changes(
     return tuple(found)
 
 
+@dataclass
+class StagedProviderActivation:
+    """Handle for atomically staged Provider activation with rollback on settlement failure."""
+
+    registered_digests: tuple[str, ...] = ()
+    accepted: bool = False
+
+    def mark_accepted(self) -> None:
+        self.accepted = True
+
+
+@contextmanager
+def staged_provider_activation(
+    instance: PlaybillInstance,
+    *,
+    operator: ProviderRuntimeOperator | Callable[[], ProviderRuntimeOperator] | None,
+    candidate_tree: Mapping[str, bytes],
+    parent_tree: Mapping[str, bytes] | None,
+    member_paths: Sequence[str],
+) -> Iterator[StagedProviderActivation]:
+    """Prepare all CAS Providers atomically, retain pins through settlement, and roll back on fail.
+
+    Phase 1 validates every ``cas_python`` member and prepares+verifies every ``cas_wheel``
+    member BEFORE registering any deployment. Phase 2 registers the prepared deployments and
+    tracks only newly inserted digests. Phase 3 yields control to proposal settlement while
+    keeping environment pins held; if settlement returns ``lost_cas`` or raises before
+    :meth:`StagedProviderActivation.mark_accepted`, every newly inserted registration is
+    rolled back atomically before environment pins are released.
+    """
+
+    changed = candidate_executable_provider_changes(
+        candidate_tree, parent_tree, member_paths=member_paths
+    )
+    if not changed:
+        handle = StagedProviderActivation()
+        yield handle
+        return
+    enforce_customer_code_execution_supported()
+    resolved_operator: ProviderRuntimeOperator | None = None
+    prepared_wheels: list[tuple[ProviderRuntimeOperator, Any, NamedProviderBuild]] = []
+
+    with ExitStack() as env_pins:
+        # Phase 1: validate and prepare EVERY executable provider member first.
+        for _path, provider in changed:
+            dist = provider.runtime_artifact.distribution
+            if isinstance(dist, ProviderCasSourcePin):
+                raw = _read_cas_bytes(instance.body_store(), dist.sha256, label=dist.filename)
+                validate_cas_python_source(
+                    raw,
+                    expected_digest=dist.sha256,
+                    filename=dist.filename,
+                    function_name=dist.binding.function_name,
+                    step_functions=tuple(fn for _step_id, fn in dist.binding.steps),
+                )
+                resolve_shared_cas_runtime_interpreter()
+            elif isinstance(dist, ProviderCasWheelPin):
+                if resolved_operator is None and operator is not None:
+                    resolved_operator = operator() if callable(operator) else operator
+                if resolved_operator is None:
+                    raise ProviderLocalRuntimeRefused(
+                        "provider_unavailable",
+                        "Activating a CAS wheel Provider requires the daemon Provider runtime "
+                        "operator.",
+                    )
+                config_entry, _verified = prepare_cas_wheel_deployment(
+                    instance,
+                    operator=resolved_operator,
+                    provider=provider,
+                    env_pins=env_pins,
+                )
+                prepared_wheels.append((resolved_operator, config_entry, provider))
+
+        # Phase 2: register prepared wheel deployments and track ONLY newly added digests.
+        newly_registered: list[tuple[ProviderRuntimeOperator, str]] = []
+
+        def _rollback() -> None:
+            by_op: dict[int, tuple[ProviderRuntimeOperator, list[str]]] = {}
+            for op, digest in newly_registered:
+                entry = by_op.get(id(op))
+                if entry is None:
+                    by_op[id(op)] = (op, [digest])
+                else:
+                    entry[1].append(digest)
+            for op, digests in by_op.values():
+                op.unregister_deployments(digests)
+
+        try:
+            for op, config_entry, provider in prepared_wheels:
+                if op.register_deployment(config_entry, provider=provider):
+                    newly_registered.append((op, config_entry.deployment_digest))
+        except Exception:
+            _rollback()
+            raise
+
+        handle = StagedProviderActivation(
+            registered_digests=tuple(digest for _op, digest in newly_registered)
+        )
+        try:
+            yield handle
+        finally:
+            if not handle.accepted and newly_registered:
+                _rollback()
+
+
 def prepare_candidate_providers_for_activation(
     instance: PlaybillInstance,
     *,
@@ -1373,37 +1518,16 @@ def prepare_candidate_providers_for_activation(
     parent_tree: Mapping[str, bytes] | None,
     member_paths: Sequence[str],
 ) -> None:
-    """Enforce execution policy and atomically prepare CAS Providers before activation."""
+    """Validate and materialize candidate CAS Providers (convenience wrapper)."""
 
-    changed = candidate_executable_provider_changes(
-        candidate_tree, parent_tree, member_paths=member_paths
-    )
-    if not changed:
-        return
-    enforce_customer_code_execution_supported()
-    resolved_operator: ProviderRuntimeOperator | None = None
-    for _path, provider in changed:
-        dist = provider.runtime_artifact.distribution
-        if isinstance(dist, ProviderCasSourcePin):
-            raw = _read_cas_bytes(instance.body_store(), dist.sha256, label=dist.filename)
-            validate_cas_python_source(
-                raw,
-                expected_digest=dist.sha256,
-                filename=dist.filename,
-                function_name=dist.binding.function_name,
-                step_functions=tuple(fn for _step_id, fn in dist.binding.steps),
-            )
-            resolve_shared_cas_runtime_interpreter()
-        elif isinstance(dist, ProviderCasWheelPin):
-            if resolved_operator is None and operator is not None:
-                resolved_operator = operator() if callable(operator) else operator
-            if resolved_operator is None:
-                raise ProviderLocalRuntimeRefused(
-                    "provider_unavailable",
-                    "Activating a CAS wheel Provider requires the daemon Provider runtime "
-                    "operator.",
-                )
-            materialize_cas_wheel_provider(instance, operator=resolved_operator, provider=provider)
+    with staged_provider_activation(
+        instance,
+        operator=operator,
+        candidate_tree=candidate_tree,
+        parent_tree=parent_tree,
+        member_paths=member_paths,
+    ) as staged:
+        staged.mark_accepted()
 
 
 # -- proposal review source & unified diff builder -------------------------------------------
@@ -1680,6 +1804,92 @@ def candidate_provider_cas_digests(
     return frozenset(digests)
 
 
+@dataclass
+class _AcceptedProviderCasIndex:
+    """Incrementally maintained digest -> provider-path index over accepted ``providers/``."""
+
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    initialized: bool = False
+    providers_tree_oid: str | None = None
+    by_digest: dict[str, set[str]] = field(default_factory=dict)
+    by_path: dict[str, frozenset[str]] = field(default_factory=dict)
+
+
+_ACCEPTED_PROVIDER_CAS_INDEXES_LOCK = threading.Lock()
+_ACCEPTED_PROVIDER_CAS_INDEXES: weakref.WeakKeyDictionary[Any, _AcceptedProviderCasIndex] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _sync_accepted_provider_cas_index(
+    instance: PlaybillInstance,
+    head: Any,
+) -> _AcceptedProviderCasIndex:
+    """Advance the per-instance digest index using only ``providers/`` tree diffs."""
+
+    with _ACCEPTED_PROVIDER_CAS_INDEXES_LOCK:
+        index = _ACCEPTED_PROVIDER_CAS_INDEXES.get(instance)
+        if index is None:
+            index = _AcceptedProviderCasIndex()
+            _ACCEPTED_PROVIDER_CAS_INDEXES[instance] = index
+    ledger = instance._ledger  # noqa: SLF001
+    with index.lock:
+        cur_tree_oid = ledger.directory_tree_oid(head.git_oid, "providers")
+        if index.initialized and cur_tree_oid == index.providers_tree_oid:
+            return index
+        if cur_tree_oid is None:
+            index.by_digest.clear()
+            index.by_path.clear()
+            index.providers_tree_oid = None
+            index.initialized = True
+            return index
+        prev_tree_oid = index.providers_tree_oid if index.initialized else None
+        changes = ledger.directory_changes("providers", prev_tree_oid, cur_tree_oid)
+        for change in changes:
+            old_digests = index.by_path.pop(change.path, None)
+            if old_digests:
+                for old_d in old_digests:
+                    holders = index.by_digest.get(old_d)
+                    if holders is not None:
+                        holders.discard(change.path)
+                        if not holders:
+                            del index.by_digest[old_d]
+            if change.status == "D" or not change.path.endswith(".json") or change.oid is None:
+                continue
+            raw = ledger.read_blob(change.oid)
+            try:
+                provider = parse_provider(raw, path=change.path)
+            except Exception:
+                continue
+            digests = provider_cas_digests(provider)
+            if digests:
+                index.by_path[change.path] = digests
+                for digest in digests:
+                    index.by_digest.setdefault(digest, set()).add(change.path)
+        index.providers_tree_oid = cur_tree_oid
+        index.initialized = True
+        return index
+
+
+def accepted_provider_paths_for_cas_digests(
+    instance: PlaybillInstance,
+    head: Any,
+    digests: Collection[str],
+) -> dict[str, frozenset[str]]:
+    """Return ``{cas_digest: frozenset(provider_paths)}`` via O(|digests|) index lookup."""
+
+    wanted = tuple(dict.fromkeys(digests))
+    if not wanted:
+        return {}
+    index = _sync_accepted_provider_cas_index(instance, head)
+    with index.lock:
+        return {
+            digest: frozenset(index.by_digest[digest])
+            for digest in wanted
+            if digest in index.by_digest
+        }
+
+
 def protected_provider_cas_digests(
     instance: PlaybillInstance,
     *,
@@ -1687,8 +1897,10 @@ def protected_provider_cas_digests(
 ) -> frozenset[str] | None:
     """Every CAS digest protected from sweep across accepted state and open proposals.
 
-    Returns ``None`` (fail closed — erase nothing) when proposal inventory inspection is
-    unavailable or mid-evaluation.
+    Uses digest-indexed lookups (``providers/`` incremental index + ``proposal_provider_refs``
+    ``ref_kind='cas'`` PK seeks + accepted Document/Source/Capture indexes) instead of
+    scanning the accepted tree or unrelated open proposals. Returns ``None`` (fail closed —
+    erase nothing) when proposal inventory inspection is unavailable or mid-evaluation.
     """
 
     from cruxible_client.contracts.projection import AcceptedCoordinate
@@ -1696,13 +1908,23 @@ def protected_provider_cas_digests(
 
     protected: set[str] = set()
     head = instance.accepted_coordinate()
-    head_tree = instance.immutable_tree_at(head.git_oid)
-    protected.update(candidate_provider_cas_digests(head_tree))
+    wanted = tuple(sorted(set(candidate_digests), key=str.encode)) if candidate_digests else ()
 
-    # Protect every open (unsettled, unwithdrawn) proposal's provider code blobs via the
-    # maintained proposal_provider_refs inventory. Fail closed if any evaluation is incomplete.
+    # 1. Accepted Providers via incremental digest-indexed providers/ lookup (zero full-tree scan).
+    try:
+        index = _sync_accepted_provider_cas_index(instance, head)
+        with index.lock:
+            if wanted:
+                for digest in wanted:
+                    if digest in index.by_digest:
+                        protected.add(digest)
+            else:
+                protected.update(index.by_digest.keys())
+    except Exception:
+        return None
+
+    # 2. Open (unsettled, unwithdrawn) proposals via PK seek on proposal_provider_refs('cas').
     coord_public = AcceptedCoordinate.from_internal(head)
-    proposal_provider_paths: dict[tuple[str, str], set[str]] = {}
     try:
         with _bound_inventory(instance, coord_public) as bound:
             if bound is None:
@@ -1721,55 +1943,55 @@ def protected_provider_cas_digests(
             ).fetchone()
             if incomplete_refs is not None:
                 return None
-            rows = pconn.execute(
-                "SELECT DISTINCT r.proposal_id, p.evaluated_tree_oid, r.provider_path "
-                "FROM proposal_provider_refs r "
-                "JOIN proposals p ON p.proposal_id=r.proposal_id "
-                "WHERE r.ref_kind='build' AND p.withdrawal_path IS NULL"
-            ).fetchall()
-            for proposal_id, evaluated_tree_oid, provider_member_path in rows:
-                if evaluated_tree_oid is None:
-                    return None
-                proposal_provider_paths.setdefault(
-                    (str(proposal_id), str(evaluated_tree_oid)), set()
-                ).add(str(provider_member_path))
-        for (proposal_id_str, tree_oid_str), member_paths in proposal_provider_paths.items():
-            proposal_blobs = instance.proposal_blobs(
-                tree_oid_str,
-                tuple(sorted(member_paths)),
-                proposal_id=proposal_id_str,
-            )
-            for path in sorted(member_paths):
-                raw_blob = proposal_blobs.get(path)
-                if raw_blob is None:
-                    return None
-                protected.update(provider_cas_digests(parse_provider(raw_blob, path=path)))
+            if wanted:
+                remaining = tuple(d for d in wanted if d not in protected)
+                if remaining:
+                    marks = ",".join("?" for _ in remaining)
+                    for (digest,) in pconn.execute(
+                        "SELECT DISTINCT r.ref_key "
+                        "FROM proposal_provider_refs r "
+                        "JOIN proposals p ON p.proposal_id=r.proposal_id "
+                        f"WHERE r.ref_kind='cas' AND r.ref_key IN ({marks}) "
+                        "AND p.withdrawal_path IS NULL",
+                        remaining,
+                    ):
+                        if isinstance(digest, str):
+                            protected.add(digest)
+            else:
+                for (digest,) in pconn.execute(
+                    "SELECT DISTINCT r.ref_key "
+                    "FROM proposal_provider_refs r "
+                    "JOIN proposals p ON p.proposal_id=r.proposal_id "
+                    "WHERE r.ref_kind='cas' AND p.withdrawal_path IS NULL"
+                ):
+                    if isinstance(digest, str):
+                        protected.add(digest)
     except Exception:
         return None
 
-    # Protect any blob that also backs an accepted Document, Source, or Capture.
-    wanted = tuple(sorted(set(candidate_digests), key=str.encode)) if candidate_digests else ()
-    if wanted:
-        marks = ",".join("?" for _ in wanted)
+    # 3. Protect any remaining candidate blob that backs an accepted Document, Source, or Capture.
+    remaining_for_accepted = tuple(d for d in wanted if d not in protected)
+    if remaining_for_accepted:
+        marks = ",".join("?" for _ in remaining_for_accepted)
         try:
             with instance.bind_accepted_projection(head) as projection:
                 conn = projection.typed.connection
                 for (digest,) in conn.execute(
                     f"SELECT body_digest FROM main.documents WHERE body_digest IN ({marks})",
-                    wanted,
+                    remaining_for_accepted,
                 ):
                     if isinstance(digest, str):
                         protected.add(digest)
                 for (digest,) in conn.execute(
                     f"SELECT snapshot_digest FROM main.sources WHERE snapshot_digest IN ({marks})",
-                    wanted,
+                    remaining_for_accepted,
                 ):
                     if isinstance(digest, str):
                         protected.add(digest)
                 for (digest,) in conn.execute(
                     "SELECT capture_digest FROM main.claim_evidence_uses "
                     f"WHERE capture_digest IN ({marks})",
-                    wanted,
+                    remaining_for_accepted,
                 ):
                     if isinstance(digest, str):
                         protected.add(digest)
@@ -1777,7 +1999,7 @@ def protected_provider_cas_digests(
                 for row in citations._rows(
                     "SELECT evidence_commitment_digest FROM captures "
                     f"WHERE evidence_commitment_digest IN ({marks})",
-                    wanted,
+                    remaining_for_accepted,
                 ):
                     digest = row["evidence_commitment_digest"]
                     if isinstance(digest, str):
@@ -1785,7 +2007,7 @@ def protected_provider_cas_digests(
                 for row in citations._rows(
                     "SELECT observed_content_digest FROM captures "
                     f"WHERE observed_content_digest IN ({marks})",
-                    wanted,
+                    remaining_for_accepted,
                 ):
                     digest = row["observed_content_digest"]
                     if isinstance(digest, str):
@@ -1800,22 +2022,42 @@ def sweep_unreferenced_proposal_code_blobs(
     instance: PlaybillInstance,
     *,
     candidate_digests: Collection[str],
+    _before_final_recheck: Callable[[], None] | None = None,
 ) -> tuple[str, ...]:
-    """Erase unreferenced proposal code blobs while protecting accepted & pending pins."""
+    """Erase unreferenced proposal code blobs under serialized final retention recheck.
+
+    Holds ``review_projection_lock()`` then ``holding_accepted_head()`` (matching the
+    canonical lock order across proposal admission and ledger activation) through both
+    the final indexed retention check and CAS erasure so concurrently staged or
+    activated code blobs are never deleted.
+    """
 
     candidates = tuple(sorted(set(candidate_digests), key=str.encode))
     if not candidates:
         return ()
-    protected = protected_provider_cas_digests(instance, candidate_digests=candidates)
-    if protected is None:
+    # Quick unlocked pre-filter to avoid taking writer locks when everything is retained.
+    precheck = protected_provider_cas_digests(instance, candidate_digests=candidates)
+    if precheck is None:
         return ()
+    prospective = tuple(d for d in candidates if d not in precheck)
+    if not prospective:
+        return ()
+    if _before_final_recheck is not None:
+        _before_final_recheck()
+
     bodies = instance.body_store()
     erased: list[str] = []
-    for digest in candidates:
-        if digest in protected:
-            continue
-        if bodies.erase(digest):
-            erased.append(digest)
+    with instance.review_projection_lock(), instance.holding_accepted_head() as head_oid:
+        if instance.accepted_coordinate().git_oid != head_oid:
+            return ()
+        final_protected = protected_provider_cas_digests(instance, candidate_digests=prospective)
+        if final_protected is None:
+            return ()
+        for digest in prospective:
+            if digest in final_protected:
+                continue
+            if bodies.erase(digest):
+                erased.append(digest)
     return tuple(erased)
 
 
@@ -1825,6 +2067,8 @@ __all__ = [
     "CAS_PYTHON_MAX_BYTES",
     "CAS_RUNTIME_PYTHON_ENV",
     "CAS_WHEEL_MAX_BYTES",
+    "StagedProviderActivation",
+    "accepted_provider_paths_for_cas_digests",
     "bind_cas_python_provider",
     "build_cas_provider",
     "build_cas_python_provider",
@@ -1838,10 +2082,12 @@ __all__ = [
     "collect_declares_from_tree",
     "materialize_cas_wheel_provider",
     "prepare_candidate_providers_for_activation",
+    "prepare_cas_wheel_deployment",
     "protected_provider_cas_digests",
     "provider_cas_digests",
     "render_cas_python_shim",
     "resolve_shared_cas_runtime_interpreter",
+    "staged_provider_activation",
     "sweep_unreferenced_proposal_code_blobs",
     "validate_cas_python_source",
     "validate_cas_wheel_bytes",

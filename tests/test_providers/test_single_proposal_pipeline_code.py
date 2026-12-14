@@ -484,6 +484,17 @@ def test_cas_python_single_proposal_split_trust_review_execute_and_revision(
         assert len(tickets) == 1
         assert tickets[0].status == "closed"
 
+        # 6b. R2 live replay/recovery certification: cold refresh from ledger + second live run!
+        instance.refresh()
+        (workspace / "feed.json").write_text(
+            json.dumps({"id": "t-2", "status": "open"}),
+            encoding="utf-8",
+        )
+        replay_run = cx.line("w3c.ticket_line").run()
+        assert replay_run.succeeded, replay_run
+        tickets_after_replay = {t.id: t.status for t in cx.list(W3CTicket)}
+        assert tickets_after_replay == {"t-1": "closed", "t-2": "open"}
+
         # 7. Revision produces a unified diff (-old / +new) against predecessor source_digest.
         source_v2 = (
             "from __future__ import annotations\n"
@@ -640,31 +651,43 @@ def test_cas_wheel_single_proposal_deferred_materialization_and_run(
     envs_dir = state_root / "provider-environments"
     envs_before = sorted(envs_dir.iterdir()) if envs_dir.exists() else []
 
-    # Propose under GOVERNED_WRITE -> awaiting_approval, ZERO venv materialized!
-    with request_permission_scope(PermissionMode.GOVERNED_WRITE):
-        outcome = playbill_api.playbill_write(
-            instance_id,
-            request=WriteRequest(
-                definitions=all_defs,
-                because="Propose single-proposal cas_wheel pipeline",
-            ),
-        )
-    assert outcome.status == "awaiting_approval", outcome
-    assert outcome.proposal is not None
-    assert outcome.approval is not None
-    assert outcome.approval.reason == "activation_not_permitted"
-    proposal_id = outcome.proposal.proposal_id
+    # Finding #1: prove ZERO wheel extraction to disk occurs during propose & review!
+    from cruxible_core.providers import cas_code as _cas_code_mod
+    from cruxible_core.providers import package_metadata as _pkg_meta_mod
 
-    envs_after_propose = sorted(envs_dir.iterdir()) if envs_dir.exists() else []
-    assert envs_after_propose == envs_before
+    def _forbid_extraction(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("wheel extraction must never occur before approval/activation")
 
-    # Review shows requires_admin=True and staged source diff.
-    summary = playbill_api.playbill_review_proposal(instance_id, proposal_id, detail=False)
-    assert summary.requires_admin is True
-    assert len(summary.code_diffs) == 1
-    assert summary.code_diffs[0].artifact_kind == "cas_wheel"
-    assert summary.code_diffs[0].diff is not None
-    assert "+def reduce_wheel(feed):" in summary.code_diffs[0].diff
+    with monkeypatch.context() as no_extract_patch:
+        no_extract_patch.setattr(_pkg_meta_mod, "_unpacked", _forbid_extraction)
+        no_extract_patch.setattr(_pkg_meta_mod, "TemporaryDirectory", _forbid_extraction)
+        no_extract_patch.setattr(_cas_code_mod.tempfile, "TemporaryDirectory", _forbid_extraction)
+
+        # Propose under GOVERNED_WRITE -> awaiting_approval, ZERO extraction & ZERO venv!
+        with request_permission_scope(PermissionMode.GOVERNED_WRITE):
+            outcome = playbill_api.playbill_write(
+                instance_id,
+                request=WriteRequest(
+                    definitions=all_defs,
+                    because="Propose single-proposal cas_wheel pipeline",
+                ),
+            )
+        assert outcome.status == "awaiting_approval", outcome
+        assert outcome.proposal is not None
+        assert outcome.approval is not None
+        assert outcome.approval.reason == "activation_not_permitted"
+        proposal_id = outcome.proposal.proposal_id
+
+        envs_after_propose = sorted(envs_dir.iterdir()) if envs_dir.exists() else []
+        assert envs_after_propose == envs_before
+
+        # Review shows requires_admin=True and staged source diff — still ZERO extraction!
+        summary = playbill_api.playbill_review_proposal(instance_id, proposal_id, detail=False)
+        assert summary.requires_admin is True
+        assert len(summary.code_diffs) == 1
+        assert summary.code_diffs[0].artifact_kind == "cas_wheel"
+        assert summary.code_diffs[0].diff is not None
+        assert "+def reduce_wheel(feed):" in summary.code_diffs[0].diff
 
     # GRAPH_WRITE activation is refused.
     with request_permission_scope(PermissionMode.GRAPH_WRITE):
@@ -683,6 +706,44 @@ def test_cas_wheel_single_proposal_deferred_materialization_and_run(
     tickets = cx.list(W3CTicket)
     assert len(tickets) == 1
     assert tickets[0].status == "closed"
+
+    # Finding #6: accepted CAS wheel venv is RETAINED across both full and bounded custody GC!
+    from cruxible_core.service.procedures.provider_installation import service_gc_provider_custody
+
+    instance = get_playbill_manager().get(instance_id)
+    cas_deployments = [
+        dep
+        for dep in operator.deployments.values()
+        if dep.environment_pin_key.startswith("cas-wheel-")
+    ]
+    assert len(cas_deployments) >= 1
+    wheel_dep = cas_deployments[0]
+    assert wheel_dep.environment_path.is_dir()
+    assert wheel_dep.installation_verification is not None
+    wheel_lock_hex = wheel_dep.installation_verification.lock_digest.removeprefix("sha256:")
+
+    full_gc = service_gc_provider_custody(instance, operator=operator)
+    assert full_gc.skipped_reason is None
+    assert wheel_dep.environment_path.is_dir()
+
+    bounded_gc = service_gc_provider_custody(
+        instance,
+        operator=operator,
+        candidate_lock_hashes=(wheel_lock_hex,),
+    )
+    assert bounded_gc.skipped_reason is None
+    assert wheel_dep.environment_path.is_dir()
+
+    # R2 live replay/recovery certification: cold refresh from ledger + second live wheel run!
+    instance.refresh()
+    (workspace / "feed.json").write_text(
+        json.dumps({"id": "w-2", "status": "open"}),
+        encoding="utf-8",
+    )
+    replay_run = cx.line("w3c.wheel_line").run()
+    assert replay_run.succeeded, replay_run
+    tickets_after_replay = {t.id: t.status for t in cx.list(W3CTicket)}
+    assert tickets_after_replay == {"w-1": "closed", "w-2": "open"}
 
 
 def test_cas_gc_protects_open_and_accepted_and_sweeps_withdrawn(
@@ -747,12 +808,19 @@ def test_cas_gc_protects_open_and_accepted_and_sweeps_withdrawn(
         assert prop_keep.proposal is not None and prop_drop.proposal is not None
 
         instance = get_playbill_manager().get(instance_id)
-        protected = protected_provider_cas_digests(
-            instance, candidate_digests=(digest_keep, digest_drop)
-        )
-        assert protected is not None
-        assert digest_keep in protected
-        assert digest_drop in protected
+
+        # Finding #6: prove digest-indexed lookup NEVER performs a full accepted-tree scan!
+        def _forbid_full_tree(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("protected_provider_cas_digests must not scan full accepted tree")
+
+        with monkeypatch.context() as idx_patch:
+            idx_patch.setattr(instance, "immutable_tree_at", _forbid_full_tree)
+            protected = protected_provider_cas_digests(
+                instance, candidate_digests=(digest_keep, digest_drop)
+            )
+            assert protected is not None
+            assert digest_keep in protected
+            assert digest_drop in protected
 
         # Withdraw prop_drop -> its unreferenced code blob is swept immediately!
         playbill_api.playbill_withdraw_proposal(
@@ -761,10 +829,46 @@ def test_cas_gc_protects_open_and_accepted_and_sweeps_withdrawn(
         assert instance.body_store().availability(digest_drop) == "missing"
         assert instance.body_store().availability(digest_keep) == "present"
 
+        # Finding #6: serialized final retention recheck protects concurrently staged blob!
+        from cruxible_core.providers.cas_code import sweep_unreferenced_proposal_code_blobs
+
+        src_race = b"def reduce_tickets(feed):\n    return [{'id': 'r1', 'status': 'open'}]\n"
+        digest_race = _sha256(src_race)
+        cx._client.store_body(instance_id, src_race)
+
+        def _concurrently_stage_race_proposal() -> None:
+            with request_permission_scope(PermissionMode.GOVERNED_WRITE):
+                raced = playbill_api.playbill_write(
+                    instance_id,
+                    request=WriteRequest(
+                        definitions=_build_cas_python_bundle(
+                            cx,
+                            provider_name="w3c_gc_race",
+                            proc_name="w3c.gc_race_pipe",
+                            line_name="w3c.gc_race_line",
+                            source_bytes=src_race,
+                        ),
+                        because="Concurrently staged proposal reusing digest_race",
+                    ),
+                )
+            assert raced.status == "awaiting_approval"
+
+        erased = sweep_unreferenced_proposal_code_blobs(
+            instance,
+            candidate_digests=(digest_race,),
+            _before_final_recheck=_concurrently_stage_race_proposal,
+        )
+        assert erased == ()
+        assert instance.body_store().availability(digest_race) == "present"
+
         # Activate prop_keep under ADMIN -> accepted provider blob stays protected!
         with request_permission_scope(PermissionMode.ADMIN):
             playbill_api.playbill_activate(instance_id, prop_keep.proposal.proposal_id)
-        protected_after = protected_provider_cas_digests(instance, candidate_digests=(digest_keep,))
+        with monkeypatch.context() as idx_patch2:
+            idx_patch2.setattr(instance, "immutable_tree_at", _forbid_full_tree)
+            protected_after = protected_provider_cas_digests(
+                instance, candidate_digests=(digest_keep,)
+            )
         assert protected_after is not None
         assert digest_keep in protected_after
         assert instance.body_store().availability(digest_keep) == "present"
@@ -857,3 +961,221 @@ def test_compiler_rev78_refuses_provider_code_until_upgraded_to_rev79(
         assert accepted.status == "accepted", accepted
     finally:
         gen.close()
+
+
+def test_cas_wheel_atomic_activation_rolls_back_on_batch_failure_and_lost_cas(
+    publisher: tuple[Any, Any, str, Any, Path],  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #2: mid-batch provider failure and lost_cas leave ZERO orphaned registrations."""
+    from packaging.utils import parse_wheel_filename
+
+    from cruxible_core.providers import cas_code as _cas_code_mod
+    from cruxible_core.providers.cas_code import staged_provider_activation
+    from cruxible_core.runtime.provider_runtime import PROVIDER_RUNTIME_CONFIG_PATH
+
+    _http, client, instance_id, _reviewer, runtime_wheel = publisher
+    workspace = tmp_path / "ws"
+    workspace.mkdir(parents=True)
+    host_api.attach_workspace(instance_id, str(workspace))
+    operator = get_playbill_manager().provider_runtime_operator()
+    monkeypatch.setattr(
+        operator,
+        "config",
+        operator.config.model_copy(update={"workspace_allowed_roots": (str(workspace.resolve()),)}),
+    )
+    (workspace / "feed.json").write_text(json.dumps({"id": "w-rb", "status": "open"}))
+
+    cx = Cruxible._from_client(client, instance_id=instance_id, workspace=workspace)  # noqa: SLF001
+    with cx.tx(because="Seed W3CTicket schema and feed contract for rollback test") as seed:
+        seed.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="w3c.wheel_feed",
+                    shape="http_response",
+                    grade="observed",
+                ),
+            )
+        )
+        seed.schema(W3CTicket)
+
+    source_bytes = (
+        b"import json\ndef reduce_wheel(feed):\n    return [{'id': 'w-rb', 'status': 'open'}]\n"
+    )
+    pipe = cx.pipeline(
+        "w3c.rollback_pipe",
+        inputs=cx.file_input(
+            "feed",
+            path="feed.json",
+            capture_contract="w3c.wheel_feed",
+            logical_source="w3c.wheel_src",
+        ),
+        outputs=W3CTicket.emit(cx, role="observation"),
+        fn=lambda feed: [],
+    )
+    _proc_name, full_defs = compile_pipeline_definitions(
+        cx,
+        pipe,
+        bindings={"reduce": "w3c-rb-prov#reduce"},
+        line_name="w3c.rollback_line",
+        mandate="settle",
+        expires="P14D",
+    )
+    built_wheel, lock_path = _build_schema3_pipeline_wheel(
+        cx=cx,
+        pipe=pipe,
+        compiled_defs=list(full_defs),
+        provider_name="w3c-rb-prov",
+        version="0.1.0",
+        source_bytes=source_bytes,
+        function_name="reduce_wheel",
+        runtime_wheel=runtime_wheel,
+        work_dir=tmp_path / "rb_wheel_build",
+    )
+    wheel_bytes = built_wheel.read_bytes()
+    wheel_digest = _sha256(wheel_bytes)
+    lock_bytes = lock_path.read_bytes()
+    lock_digest = _sha256(lock_bytes)
+    runtime_bytes = runtime_wheel.read_bytes()
+    runtime_digest = _sha256(runtime_bytes)
+
+    client.store_body(instance_id, wheel_bytes)
+    client.store_body(instance_id, lock_bytes)
+    client.store_body(instance_id, runtime_bytes)
+    client.store_body(instance_id, source_bytes)
+
+    rt_name, rt_version, _rt_build, _rt_tags = parse_wheel_filename(runtime_wheel.name)
+    provider_code_def = ProviderCodeInput(
+        kind="provider_code",
+        provider_name="w3c-rb-prov",
+        artifact_kind="cas_wheel",
+        source_digest=wheel_digest,
+        filename=built_wheel.name,
+        lock_digest=lock_digest,
+        dependency_wheels=(
+            ProviderCasWheelDependencyPin(
+                name=str(rt_name),
+                version=str(rt_version),
+                filename=runtime_wheel.name,
+                sha256=runtime_digest,
+            ),
+        ),
+        offline=False,
+        source_sha256=_sha256(source_bytes),
+    )
+
+    with request_permission_scope(PermissionMode.GOVERNED_WRITE):
+        proposed = playbill_api.playbill_write(
+            instance_id,
+            request=WriteRequest(
+                definitions=[*full_defs, provider_code_def],
+                because="Propose cas_wheel for atomic rollback verification",
+            ),
+        )
+    assert proposed.status == "awaiting_approval"
+    assert proposed.proposal is not None
+    proposal_id = proposed.proposal.proposal_id
+
+    deployments_before = set(operator.deployments.keys())
+    runtime_cfg_path = operator.state_root / PROVIDER_RUNTIME_CONFIG_PATH
+    persisted_before = (
+        {
+            d["deployment_digest"]
+            for d in json.loads(runtime_cfg_path.read_text(encoding="utf-8")).get("deployments", [])
+        }
+        if runtime_cfg_path.is_file()
+        else set()
+    )
+
+    # Case A: simulated lost_cas during settle_and_activate MUST roll back the new registration!
+    instance = get_playbill_manager().get(instance_id)
+    orig_settle = instance.settle_and_activate
+
+    def _simulate_lost_cas(*args: Any, **kwargs: Any) -> Any:
+        # Prove the deployment WAS registered right before settlement (atomicity precondition).
+        assert set(operator.deployments.keys()) > deployments_before
+        from types import SimpleNamespace
+
+        return SimpleNamespace(status="lost_cas", accepted=None)
+
+    with monkeypatch.context() as lost_cas_patch:
+        lost_cas_patch.setattr(instance, "settle_and_activate", _simulate_lost_cas)
+        with request_permission_scope(PermissionMode.ADMIN):
+            lost = playbill_api.playbill_activate(instance_id, proposal_id)
+        assert lost.status == "lost_cas"
+
+    # Verify ZERO orphaned registrations remain in memory OR persisted provider-runtime.json!
+    assert set(operator.deployments.keys()) == deployments_before
+    persisted_after_lost = (
+        {
+            d["deployment_digest"]
+            for d in json.loads(runtime_cfg_path.read_text(encoding="utf-8")).get("deployments", [])
+        }
+        if runtime_cfg_path.is_file()
+        else set()
+    )
+    assert persisted_after_lost == persisted_before
+    assert orig_settle is not None
+
+    # Case B: mid-batch failure on provider #2 of 2 leaves ZERO registrations from provider #1!
+    ev = instance.proposal_evidence()
+    evaluation = ev.read_evaluation(proposal_id)
+    assert evaluation.evaluated_tree_oid is not None
+    assert evaluation.candidate_digest is not None
+    candidate = ev.read_candidate(evaluation.candidate_digest)
+    prov_paths = [
+        m.path
+        for m in candidate.members
+        if m.path.startswith("providers/") and m.path.endswith(".json")
+    ]
+    assert len(prov_paths) == 1
+    first_path = prov_paths[0]
+    first_raw = instance.proposal_blobs(
+        evaluation.evaluated_tree_oid, (first_path,), proposal_id=proposal_id
+    )[first_path]
+    second_path = "providers/w3c-rb-second/failing.json"
+    fake_tree = {first_path: first_raw, second_path: first_raw}
+
+    real_prepare = _cas_code_mod.prepare_cas_wheel_deployment
+    calls = 0
+
+    def _fail_second_member(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("simulated second-provider preparation failure")
+        return real_prepare(*args, **kwargs)
+
+    with monkeypatch.context() as batch_patch:
+        batch_patch.setattr(_cas_code_mod, "prepare_cas_wheel_deployment", _fail_second_member)
+        # Stub candidate_executable_provider_changes to return 2 wheel providers.
+        from cruxible_client.contracts.providers import parse_provider
+
+        prov_obj = parse_provider(first_raw, path=first_path)
+        batch_patch.setattr(
+            _cas_code_mod,
+            "candidate_executable_provider_changes",
+            lambda *_a, **_k: ((first_path, prov_obj), (second_path, prov_obj)),
+        )
+        with pytest.raises(RuntimeError, match="simulated second-provider preparation failure"):
+            with staged_provider_activation(
+                instance,
+                operator=operator,
+                candidate_tree=fake_tree,
+                parent_tree={},
+                member_paths=(first_path, second_path),
+            ):
+                pass
+    assert calls == 2
+    assert set(operator.deployments.keys()) == deployments_before
+    persisted_after_batch = (
+        {
+            d["deployment_digest"]
+            for d in json.loads(runtime_cfg_path.read_text(encoding="utf-8")).get("deployments", [])
+        }
+        if runtime_cfg_path.is_file()
+        else set()
+    )
+    assert persisted_after_batch == persisted_before

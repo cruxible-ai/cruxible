@@ -981,7 +981,13 @@ def owner_values(owner: OwnerCodec, source: Any) -> dict[str, SQLValue]:
         runtime = getattr(source, "runtime_artifact", None)
         result["distribution_version"] = None if runtime is None else runtime.distribution.version
         local_env = None if runtime is None else getattr(runtime, "local_env", None)
-        result["lock_sha256"] = None if local_env is None else str(local_env.lock_sha256)
+        dist = None if runtime is None else getattr(runtime, "distribution", None)
+        dist_lock = None if dist is None else getattr(dist, "lock_sha256", None)
+        result["lock_sha256"] = (
+            str(local_env.lock_sha256)
+            if local_env is not None
+            else (str(dist_lock) if isinstance(dist_lock, str) and dist_lock else None)
+        )
         result["registration_sequence"] = 0
     if owner.kind == "capture-contract":
         from cruxible_client.contracts.captures import capture_body_access, capture_components

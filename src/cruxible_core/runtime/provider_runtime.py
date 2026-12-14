@@ -1061,8 +1061,13 @@ class ProviderRuntimeOperator:
         deployment: ProviderDeploymentConfigV1,
         *,
         provider: PackageRuntimeProvider | None = None,
-    ) -> None:
-        """Publish prepared custody without replacing any older admitted deployment."""
+    ) -> bool:
+        """Publish prepared custody without replacing any older admitted deployment.
+
+        Returns ``True`` when ``deployment.deployment_digest`` was newly inserted into
+        ``provider-runtime.json`` (so a caller may roll it back if atomic activation
+        fails), and ``False`` if it was already registered.
+        """
         refuse_write_while_previewing("provider runtime configuration")
         path = self.state_root / PROVIDER_RUNTIME_CONFIG_PATH
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1072,6 +1077,7 @@ class ProviderRuntimeOperator:
                 current = self._load_config()
                 deployments = {item.deployment_digest: item for item in current.deployments}
                 prior = deployments.get(deployment.deployment_digest)
+                was_new = prior is None
                 upgrade = prior is not None and (
                     prior.model_dump(exclude={"installation_verification"})
                     == deployment.model_dump(exclude={"installation_verification"})
@@ -1129,6 +1135,53 @@ class ProviderRuntimeOperator:
                         os.unlink(temporary)
                 self.config = updated
                 self.deployments[deployment.deployment_digest] = self._deployment(deployment)
+                return was_new
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def unregister_deployments(
+        self, deployment_digests: Sequence[str] | set[str]
+    ) -> tuple[str, ...]:
+        """Atomically remove newly registered deployments during failed activation rollback."""
+        targets = frozenset(deployment_digests)
+        if not targets:
+            return ()
+        refuse_write_while_previewing("provider runtime configuration")
+        path = self.state_root / PROVIDER_RUNTIME_CONFIG_PATH
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with self._lock, (path.parent / "provider-runtime.lock").open("a+b") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                current = self._load_config()
+                deployments = {item.deployment_digest: item for item in current.deployments}
+                removed: list[str] = []
+                for digest in sorted(targets):
+                    if digest in deployments:
+                        del deployments[digest]
+                        removed.append(digest)
+                    self.deployments.pop(digest, None)
+                if not removed:
+                    return ()
+                updated = current.model_copy(
+                    update={"deployments": tuple(deployments[key] for key in sorted(deployments))}
+                )
+                fd, temporary = tempfile.mkstemp(prefix=".provider-runtime-", dir=path.parent)
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(updated.model_dump_json().encode())
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(temporary, path)
+                    directory = os.open(path.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
+                finally:
+                    if os.path.exists(temporary):
+                        os.unlink(temporary)
+                self.config = updated
+                return tuple(removed)
             finally:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 

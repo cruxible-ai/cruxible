@@ -733,3 +733,93 @@ def test_shared_ast_validator_resolves_type_checking_and_refuses_dynamic_loading
         assert ".whl" in str(daemon_exc.value.repair)
         with pytest.raises(PipelineError, match=r"\.whl"):
             validate_client_cas_python_source(src, filename="dyn.py", function_name="reduce_rows")
+
+
+def test_in_memory_wheel_inspection_performs_zero_disk_extraction_and_enforces_bounds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #1: wheel metadata inspection reads strictly in memory with zero disk writes."""
+
+    import io
+    import zipfile
+
+    from cruxible_core.providers import cas_code, package_metadata
+
+    # Fail loudly if ANY code attempts disk unpacking or TemporaryDirectory during inspection.
+    def _forbid(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("disk extraction/TemporaryDirectory must never run before approval")
+
+    monkeypatch.setattr(package_metadata, "_unpacked", _forbid)
+    monkeypatch.setattr(package_metadata, "TemporaryDirectory", _forbid)
+    monkeypatch.setattr(cas_code.tempfile, "TemporaryDirectory", _forbid)
+
+    # 1. Path traversal / unsafe member is refused purely in memory.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("../escape.txt", b"bad")
+    with pytest.raises(ValueError, match="unsafe or duplicate"):
+        package_metadata.read_wheel_registration_bytes(buf.getvalue())
+
+    # 2. Entry count flood beyond MAX_WHEEL_ZIP_ENTRIES is refused purely in memory.
+    monkeypatch.setattr(package_metadata, "MAX_WHEEL_ZIP_ENTRIES", 3)
+    buf2 = io.BytesIO()
+    with zipfile.ZipFile(buf2, "w") as zf:
+        for i in range(5):
+            zf.writestr(f"pkg/f{i}.txt", b"x")
+    with pytest.raises(ValueError, match="exceeding"):
+        package_metadata.read_wheel_registration_bytes(buf2.getvalue())
+
+    # 3. Compression-ratio zip-bomb on metadata member is refused purely in memory.
+    monkeypatch.setattr(package_metadata, "MAX_WHEEL_ZIP_ENTRIES", 4096)
+    buf3 = io.BytesIO()
+    with zipfile.ZipFile(buf3, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("demo-0.1.0.dist-info/METADATA", b"Name: demo\nVersion: 0.1.0\n")
+        zf.writestr("demo/registration.json", b" " * (512 * 1024))
+    with pytest.raises(ValueError, match="compression ratio"):
+        package_metadata.read_wheel_registration_bytes(buf3.getvalue())
+
+
+def test_configured_symlinked_venv_interpreter_path_is_preserved_for_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #4: resolve_shared_cas_runtime_interpreter preserves symlinked venv python path."""
+
+    import os
+    import sys
+
+    from cruxible_core.providers import cas_code
+    from cruxible_core.providers.cas_code import (
+        CAS_RUNTIME_PYTHON_ENV,
+        resolve_shared_cas_runtime_interpreter,
+    )
+
+    # Create a fake venv directory whose bin/python is a symlink to the real sys.executable.
+    venv_bin = tmp_path / "custom-venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    symlink_python = venv_bin / "python"
+    real_target = Path(sys.executable).resolve()
+    os.symlink(real_target, symlink_python)
+
+    probed_argv0: list[str] = []
+
+    class _FakeCompleted:
+        returncode = 0
+        stdout = "0.7.0\n"
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> _FakeCompleted:
+        probed_argv0.append(cmd[0])
+        return _FakeCompleted()
+
+    monkeypatch.setenv(CAS_RUNTIME_PYTHON_ENV, str(symlink_python))
+    monkeypatch.setattr(cas_code.subprocess, "run", _fake_run)
+
+    resolved_path, runtime_ver = resolve_shared_cas_runtime_interpreter()
+    assert runtime_ver == "0.7.0"
+    expected_preserved = venv_bin.resolve() / "python"
+    # MUST keep the symlinked venv path, NOT dereference to real_target!
+    assert resolved_path == expected_preserved
+    assert resolved_path.is_symlink()
+    assert resolved_path != real_target
+    assert probed_argv0 == [str(expected_preserved)]
