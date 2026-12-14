@@ -12,6 +12,7 @@ import re
 from collections.abc import Mapping
 from copy import deepcopy
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from pydantic import TypeAdapter
@@ -65,6 +66,32 @@ def _inline_json_schema_refs(
     return out
 
 
+_NUMERIC_CONSTRAINT_KEYS = frozenset(
+    {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"}
+)
+_IGNORED_SCHEMA_METADATA_KEYS = frozenset({"default", "title", "description", "examples"})
+
+
+def _canonicalize_compiled_schema(node: Any) -> Any:
+    """Make compiled schema strictly Canonical-JSON safe (no IEEE floats)."""
+    if isinstance(node, list):
+        return [_canonicalize_compiled_schema(item) for item in node]
+    if isinstance(node, dict):
+        out: dict[str, Any] = {}
+        for k, v in node.items():
+            key = str(k)
+            if key in _IGNORED_SCHEMA_METADATA_KEYS:
+                continue
+            if key in _NUMERIC_CONSTRAINT_KEYS and isinstance(v, float) and not isinstance(v, bool):
+                out[key] = str(Decimal(str(v)))
+            else:
+                out[key] = _canonicalize_compiled_schema(v)
+        return out
+    if isinstance(node, float) and not isinstance(node, bool):
+        return str(Decimal(str(node)))
+    return node
+
+
 def compile_file_input_model_schema(model: Any, *, label: str = "file_input") -> dict[str, Any]:
     """Compile a Pydantic model, TypedDict, dataclass, type hint, or JSON schema dict."""
     if isinstance(model, Mapping):
@@ -82,8 +109,20 @@ def compile_file_input_model_schema(model: Any, *, label: str = "file_input") ->
     inlined = _inline_json_schema_refs(raw_schema, defs, seen=frozenset(), label=label)
     if not isinstance(inlined, dict):
         raise ValueError(f"{label}: compiled file-input schema must be a JSON object")
-    # Ensure canonical JSON-serializable dict.
-    return dict(json.loads(json.dumps(inlined, allow_nan=False)))
+    canonical = _canonicalize_compiled_schema(json.loads(json.dumps(inlined, allow_nan=False)))
+    assert isinstance(canonical, dict)
+    return canonical
+
+
+def _as_decimal_bound(raw: Any) -> Decimal | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float, str)):
+        try:
+            return Decimal(str(raw))
+        except (InvalidOperation, ValueError):
+            return None
+    return None
 
 
 def _check_type_tag(value: Any, expected: str) -> bool:
@@ -180,18 +219,27 @@ def validate_json_against_schema(
                 errors.append(f"{path}: invalid ISO date-time {value!r}")
 
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        minimum = schema.get("minimum")
-        if isinstance(minimum, (int, float)) and value < minimum:
-            errors.append(f"{path}: value {value} < minimum {minimum}")
-        maximum = schema.get("maximum")
-        if isinstance(maximum, (int, float)) and value > maximum:
-            errors.append(f"{path}: value {value} > maximum {maximum}")
-        exc_min = schema.get("exclusiveMinimum")
-        if isinstance(exc_min, (int, float)) and value <= exc_min:
-            errors.append(f"{path}: value {value} <= exclusiveMinimum {exc_min}")
-        exc_max = schema.get("exclusiveMaximum")
-        if isinstance(exc_max, (int, float)) and value >= exc_max:
-            errors.append(f"{path}: value {value} >= exclusiveMaximum {exc_max}")
+        val_dec = _as_decimal_bound(value)
+        minimum = _as_decimal_bound(schema.get("minimum"))
+        if val_dec is not None and minimum is not None and val_dec < minimum:
+            errors.append(f"{path}: value {value} < minimum {schema['minimum']}")
+        maximum = _as_decimal_bound(schema.get("maximum"))
+        if val_dec is not None and maximum is not None and val_dec > maximum:
+            errors.append(f"{path}: value {value} > maximum {schema['maximum']}")
+        exc_min = _as_decimal_bound(schema.get("exclusiveMinimum"))
+        if val_dec is not None and exc_min is not None and val_dec <= exc_min:
+            errors.append(f"{path}: value {value} <= exclusiveMinimum {schema['exclusiveMinimum']}")
+        exc_max = _as_decimal_bound(schema.get("exclusiveMaximum"))
+        if val_dec is not None and exc_max is not None and val_dec >= exc_max:
+            errors.append(f"{path}: value {value} >= exclusiveMaximum {schema['exclusiveMaximum']}")
+        multiple_of = _as_decimal_bound(schema.get("multipleOf"))
+        if val_dec is not None and multiple_of is not None and multiple_of > 0:
+            try:
+                rem = val_dec % multiple_of
+            except (InvalidOperation, ValueError, ZeroDivisionError):
+                rem = Decimal(1)
+            if rem != 0:
+                errors.append(f"{path}: value {value} is not a multiple of {schema['multipleOf']}")
 
     if isinstance(value, list):
         min_items = schema.get("minItems")
@@ -265,6 +313,18 @@ FILE_MODEL_VALIDATOR_RUNTIME_SOURCE = """
 import json as _cruxible_json
 import re as _cruxible_re
 from datetime import date as _cruxible_date
+from decimal import Decimal as _cruxible_Decimal
+from decimal import InvalidOperation as _cruxible_InvalidOperation
+
+def __cruxible_as_decimal__(_raw):
+    if isinstance(_raw, bool):
+        return None
+    if isinstance(_raw, (int, float, str)):
+        try:
+            return _cruxible_Decimal(str(_raw))
+        except (_cruxible_InvalidOperation, ValueError):
+            return None
+    return None
 
 def __cruxible_check_type__(_val, _exp):
     if _exp == 'null':
@@ -343,18 +403,27 @@ def __cruxible_validate_json_schema__(_val, _sch, _path='$'):
             except ValueError:
                 _errs.append(f'{_path}: invalid ISO date-time {_val!r}')
     if isinstance(_val, (int, float)) and not isinstance(_val, bool):
-        _mn = _sch.get('minimum')
-        if isinstance(_mn, (int, float)) and _val < _mn:
-            _errs.append(f'{_path}: value {_val} < minimum {_mn}')
-        _mx = _sch.get('maximum')
-        if isinstance(_mx, (int, float)) and _val > _mx:
-            _errs.append(f'{_path}: value {_val} > maximum {_mx}')
-        _emn = _sch.get('exclusiveMinimum')
-        if isinstance(_emn, (int, float)) and _val <= _emn:
-            _errs.append(f'{_path}: value {_val} <= exclusiveMinimum {_emn}')
-        _emx = _sch.get('exclusiveMaximum')
-        if isinstance(_emx, (int, float)) and _val >= _emx:
-            _errs.append(f'{_path}: value {_val} >= exclusiveMaximum {_emx}')
+        _vdec = __cruxible_as_decimal__(_val)
+        _mn = __cruxible_as_decimal__(_sch.get('minimum'))
+        if _vdec is not None and _mn is not None and _vdec < _mn:
+            _errs.append(f'{_path}: value {_val} < minimum {_sch["minimum"]}')
+        _mx = __cruxible_as_decimal__(_sch.get('maximum'))
+        if _vdec is not None and _mx is not None and _vdec > _mx:
+            _errs.append(f'{_path}: value {_val} > maximum {_sch["maximum"]}')
+        _emn = __cruxible_as_decimal__(_sch.get('exclusiveMinimum'))
+        if _vdec is not None and _emn is not None and _vdec <= _emn:
+            _errs.append(f'{_path}: value {_val} <= exclusiveMinimum {_sch["exclusiveMinimum"]}')
+        _emx = __cruxible_as_decimal__(_sch.get('exclusiveMaximum'))
+        if _vdec is not None and _emx is not None and _vdec >= _emx:
+            _errs.append(f'{_path}: value {_val} >= exclusiveMaximum {_sch["exclusiveMaximum"]}')
+        _mof = __cruxible_as_decimal__(_sch.get('multipleOf'))
+        if _vdec is not None and _mof is not None and _mof > 0:
+            try:
+                _rem = _vdec % _mof
+            except (_cruxible_InvalidOperation, ValueError, ZeroDivisionError):
+                _rem = _cruxible_Decimal(1)
+            if _rem != 0:
+                _errs.append(f'{_path}: value {_val} is not a multiple of {_sch["multipleOf"]}')
     if isinstance(_val, list):
         _mi = _sch.get('minItems')
         if isinstance(_mi, int) and len(_val) < _mi:

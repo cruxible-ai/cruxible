@@ -386,3 +386,161 @@ def test_unused_stale_generated_types_permitted_cleanly(
         assert tx_stage.receipt is not None and tx_stage.receipt.status == "accepted"
     finally:
         sys.modules.pop(mod_name, None)
+
+
+def test_transitive_nested_enum_drift_relative_imports_and_zero_pagination_short_circuit(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Findings #9 & #10: nested multi-target enum drift, relative import alias, zero pagination."""
+    from cruxible_client.authoring.pipeline_types import check_pipeline_types_drift
+
+    client, instance_id, _ = playbill_http
+    workspace = tmp_path / "ws_nested_rel"
+    workspace.mkdir()
+    cx = _connect(client, instance_id, workspace)
+
+    with cx.tx(because="Seed TicketV1 and ServiceV1") as tx:
+        tx.schema(TicketV1, ServiceV1)
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+    cx.refresh()
+
+    pkg_dir = tmp_path / "relpkg"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+
+    mod_multi = "relpkg.multi_gate"
+    mod_rel = "relpkg.rel_gate"
+    mod_unann = "w3c2c_unannotated_shortcircuit_mod"
+    try:
+        # Finding #10: Unannotated reducer MUST make ZERO ClaimType pagination calls!
+        unann_file = tmp_path / "unannotated_gate.py"
+        unann_file.write_text(
+            "def reduce(feed):\n"
+            "    data = feed.json()\n"
+            "    return [{'slug': data['slug'], 'status': 'open'}]\n",
+            encoding="utf-8",
+        )
+        m_unann = _load_module(unann_file, mod_unann)
+        unann_pipe = Pipeline(
+            "w3c2c.unann_gate",
+            inputs={"feed": Read.file("feed.json")},
+            output=Emit(TicketV1),
+            fn=m_unann.reduce,
+        )
+        orient_sections: list[str] = []
+        orig_orient = cx._client.orient  # noqa: SLF001
+
+        def _spy_orient(*args: Any, **kwargs: Any) -> Any:
+            if "section" in kwargs and kwargs["section"] is not None:
+                orient_sections.append(str(kwargs["section"]))
+            return orig_orient(*args, **kwargs)
+
+        monkeypatch.setattr(cx._client, "orient", _spy_orient)  # noqa: SLF001
+        drift_unann = check_pipeline_types_drift(cx, unann_pipe)
+        assert drift_unann.status == "not_referenced"
+        assert "claim_types" not in orient_sections, orient_sections
+        plan_unann = unann_pipe.plan(cx)
+        assert plan_unann.type_drift is not None
+        assert plan_unann.type_drift.status == "not_referenced"
+        assert "claim_types" not in orient_sections, orient_sections
+        monkeypatch.setattr(cx._client, "orient", orig_orient)  # noqa: SLF001
+
+        # Finding #9A: Multi-target output TypedDict (only top-level MultiOutput annotated)
+        # catches stale nested row enum on TicketRow!
+        multi_file = pkg_dir / "multi_gate.py"
+        multi_file.write_text(
+            "from __future__ import annotations\n"
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    from .multi_gate_types import W3c2cMultiGateOutput\n\n"
+            "def reduce(feed) -> W3c2cMultiGateOutput:\n"
+            "    data = feed.json()\n"
+            "    return {\n"
+            "        'tickets': [{'slug': data['slug'], 'status': 'open'}],\n"
+            "        'services': [{'slug': data['slug'], 'tier': 'gold'}],\n"
+            "    }\n",
+            encoding="utf-8",
+        )
+        # Finding #9B: Relative module alias import `from . import rel_gate_types as gt`!
+        rel_file = pkg_dir / "rel_gate.py"
+        rel_file.write_text(
+            "from __future__ import annotations\n"
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    from . import rel_gate_types as gt\n\n"
+            "def reduce(feed) -> list[gt.TicketRow]:\n"
+            "    data = feed.json()\n"
+            "    return [{'slug': data['slug'], 'status': 'open'}]\n",
+            encoding="utf-8",
+        )
+        m_multi = _load_module(multi_file, mod_multi)
+        m_rel = _load_module(rel_file, mod_rel)
+
+        multi_pipe = Pipeline(
+            "w3c2c.multi_gate",
+            inputs={"feed": Read.file("feed.json")},
+            outputs={
+                "tickets": Emit("w3c2c.ticket"),
+                "services": Emit("w3c2c.service"),
+            },
+            fn=m_multi.reduce,
+        )
+        rel_pipe = Pipeline(
+            "w3c2c.rel_gate",
+            inputs={"feed": Read.file("feed.json")},
+            output=Emit("w3c2c.ticket"),
+            fn=m_rel.reduce,
+        )
+
+        # Generate current types for both pipelines -> both report 'current'!
+        multi_gen = multi_pipe.write_types(cx)
+        assert multi_gen.written is True
+        assert "W3c2cMultiGateOutput" in multi_gen.symbols
+        assert "TicketsRow" in multi_gen.symbols or "TicketRow" in multi_gen.symbols
+        rel_gen = rel_pipe.write_types(cx)
+        assert rel_gen.written is True
+
+        assert multi_pipe.plan(cx).type_drift.status == "current"  # type: ignore[union-attr]
+        assert rel_pipe.plan(cx).type_drift.status == "current"  # type: ignore[union-attr]
+
+        # Evolve TicketV1 -> TicketV2 (adds 'escalated' enum member)!
+        with cx.tx(because="Add escalated enum member to w3c2c.ticket.status") as tx2:
+            tx2.schema(TicketV2)
+        assert tx2.receipt is not None and tx2.receipt.status == "accepted"
+        cx.refresh()
+
+        # Multi-target output MUST detect stale nested row enum (NOT 'current')!
+        multi_drift = multi_pipe.plan(cx).type_drift
+        assert multi_drift is not None
+        assert multi_drift.status == "stale", multi_drift
+        assert any(
+            d.kind == "enum_mismatch" and d.field == "status" and "escalated" in d.detail
+            for d in multi_drift.diffs
+        ), multi_drift.diffs
+        with pytest.raises(PipelineError, match="escalated"):
+            with cx.tx(because="Must refuse stale nested multi-target output") as tx_bad_m:
+                tx_bad_m.stage(multi_pipe)
+
+        # Relative alias import `from . import rel_gate_types as gt` MUST detect stale enum!
+        rel_drift = rel_pipe.plan(cx).type_drift
+        assert rel_drift is not None
+        assert rel_drift.status == "stale", rel_drift
+        assert any(
+            d.kind == "enum_mismatch" and d.field == "status" and "escalated" in d.detail
+            for d in rel_drift.diffs
+        ), rel_drift.diffs
+        with pytest.raises(PipelineError, match="escalated"):
+            with cx.tx(because="Must refuse stale relative-import types") as tx_bad_r:
+                tx_bad_r.stage(rel_pipe)
+
+        # Regenerating restores 'current' for both!
+        multi_pipe.write_types(cx)
+        rel_pipe.write_types(cx)
+        assert multi_pipe.plan(cx).type_drift.status == "current"  # type: ignore[union-attr]
+        assert rel_pipe.plan(cx).type_drift.status == "current"  # type: ignore[union-attr]
+    finally:
+        sys.modules.pop(mod_multi, None)
+        sys.modules.pop(mod_rel, None)
+        sys.modules.pop(mod_unann, None)

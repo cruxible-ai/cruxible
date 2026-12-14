@@ -663,6 +663,7 @@ class _ParsedTypedDictField:
     type_expr: str
     required: bool
     enum_members: tuple[str, ...] | None
+    referenced_names: frozenset[str] = frozenset()
 
 
 def _is_generated_types_file(path: Path) -> bool:
@@ -683,8 +684,10 @@ def _resolve_import_module_path(
         for _ in range(level - 1):
             base = base.parent
         parts = [p for p in module_name.split(".") if p] if module_name else []
+        if not parts:
+            return None
         cand = base.joinpath(*parts).with_suffix(".py")
-        return cand if cand.is_file() else None
+        return cand.resolve() if cand.is_file() else None
 
     parts = [p for p in module_name.split(".") if p]
     if not parts:
@@ -728,14 +731,28 @@ def _extract_literal_members(node: ast.AST) -> tuple[str, ...] | None:
     return tuple(members)
 
 
-def _normalize_annotation_ast(node: ast.AST) -> str:
+def _normalize_annotation_ast(
+    node: ast.AST,
+    *,
+    aliases: Mapping[str, ast.AST] | None = None,
+    _seen_aliases: frozenset[str] = frozenset(),
+) -> str:
     """Produce a canonical comparable type expression string from an AST annotation node."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         try:
             parsed = ast.parse(node.value, mode="eval").body
-            return _normalize_annotation_ast(parsed)
+            return _normalize_annotation_ast(parsed, aliases=aliases, _seen_aliases=_seen_aliases)
         except SyntaxError:
             return node.value.strip()
+    if (
+        isinstance(node, ast.Name)
+        and aliases is not None
+        and node.id in aliases
+        and node.id not in _seen_aliases
+    ):
+        return _normalize_annotation_ast(
+            aliases[node.id], aliases=aliases, _seen_aliases=_seen_aliases | {node.id}
+        )
     members = _extract_literal_members(node)
     if members is not None:
         rendered = ", ".join(json.dumps(m) for m in members)
@@ -750,19 +767,64 @@ def _normalize_annotation_ast(node: ast.AST) -> str:
             else ast.unparse(base)
         )
         if base_name in ("list", "List", "Sequence"):
-            return f"list[{_normalize_annotation_ast(node.slice)}]"
+            inner_s = _normalize_annotation_ast(
+                node.slice, aliases=aliases, _seen_aliases=_seen_aliases
+            )
+            return f"list[{inner_s}]"
         if base_name in ("dict", "Dict", "Mapping") and isinstance(node.slice, ast.Tuple):
-            parts = ", ".join(_normalize_annotation_ast(e) for e in node.slice.elts)
+            parts = ", ".join(
+                _normalize_annotation_ast(e, aliases=aliases, _seen_aliases=_seen_aliases)
+                for e in node.slice.elts
+            )
             return f"dict[{parts}]"
         if base_name == "Optional":
-            return f"{_normalize_annotation_ast(node.slice)} | None"
+            inner_s = _normalize_annotation_ast(
+                node.slice, aliases=aliases, _seen_aliases=_seen_aliases
+            )
+            return f"{inner_s} | None"
         if base_name == "Union" and isinstance(node.slice, ast.Tuple):
-            return " | ".join(_normalize_annotation_ast(e) for e in node.slice.elts)
+            return " | ".join(
+                _normalize_annotation_ast(e, aliases=aliases, _seen_aliases=_seen_aliases)
+                for e in node.slice.elts
+            )
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        return f"{_normalize_annotation_ast(node.left)} | {_normalize_annotation_ast(node.right)}"
+        left_s = _normalize_annotation_ast(node.left, aliases=aliases, _seen_aliases=_seen_aliases)
+        right_s = _normalize_annotation_ast(
+            node.right, aliases=aliases, _seen_aliases=_seen_aliases
+        )
+        return f"{left_s} | {right_s}"
     if isinstance(node, ast.Attribute):
         return node.attr
     return ast.unparse(node)
+
+
+def _resolve_alias_node(node: ast.AST, aliases: Mapping[str, ast.AST]) -> ast.AST:
+    cur = node
+    seen: set[str] = set()
+    while isinstance(cur, ast.Name) and cur.id in aliases and cur.id not in seen:
+        seen.add(cur.id)
+        cur = aliases[cur.id]
+    return cur
+
+
+def _collect_nested_symbol_refs(
+    node: ast.AST,
+    aliases: Mapping[str, ast.AST],
+    *,
+    _seen_aliases: frozenset[str] = frozenset(),
+) -> set[str]:
+    names: set[str] = set()
+    attrs: set[tuple[str, str]] = set()
+    _collect_annotation_name_refs(node, names_out=names, attrs_out=attrs)
+    out = set(names) | {attr for _, attr in attrs}
+    for nm in list(names):
+        if nm in aliases and nm not in _seen_aliases:
+            out.update(
+                _collect_nested_symbol_refs(
+                    aliases[nm], aliases, _seen_aliases=_seen_aliases | {nm}
+                )
+            )
+    return out
 
 
 def _parse_generated_typeddicts(path: Path) -> dict[str, dict[str, _ParsedTypedDictField]]:
@@ -821,17 +883,17 @@ def _parse_generated_typeddicts(path: Path) -> dict[str, dict[str, _ParsedTypedD
                 elif bname == "Required":
                     required = True
                     inner = ann.slice
-            # Resolve module-level Literal alias if present
-            inner_node: ast.AST = inner
-            if isinstance(inner, ast.Name) and inner.id in aliases:
-                inner_node = aliases[inner.id]
+            # Resolve module-level Literal / TypeAlias references transitively
+            inner_node = _resolve_alias_node(inner, aliases)
             e_members = _extract_literal_members(inner_node)
-            t_expr = _normalize_annotation_ast(inner_node)
+            t_expr = _normalize_annotation_ast(inner_node, aliases=aliases)
+            nested_refs = frozenset(_collect_nested_symbol_refs(inner, aliases))
             fields[fname] = _ParsedTypedDictField(
                 name=fname,
                 type_expr=t_expr,
                 required=required,
                 enum_members=e_members,
+                referenced_names=nested_refs,
             )
         classes[stmt.name] = fields
     return classes
@@ -1031,13 +1093,8 @@ def check_pipeline_types_drift(
             repair=None,
         )
 
-    _bound, expected_specs, _digest = _expected_pipeline_type_specs(
-        cx,
-        pipe,
-        pending_definitions=pending_definitions,
-    )
-
-    # Collect referenced generated type bindings across reducer source files.
+    # 1. Run local AST reference scan FIRST so pipelines that do NOT reference generated
+    #    types short-circuit immediately with ZERO ClaimType schema pagination!
     # Each entry: (original_symbol, module_name, resolved_path_or_None)
     referenced: list[tuple[str, str, Path | None]] = []
     seen_ref_keys: set[tuple[str, str, Path | None]] = set()
@@ -1048,7 +1105,8 @@ def check_pipeline_types_drift(
         except (OSError, SyntaxError):
             continue
 
-        # 1. Collect candidate imports (top-level and inside `if TYPE_CHECKING:`)
+        # Collect candidate imports (top-level and inside `if TYPE_CHECKING:`), including
+        # relative module imports such as `from . import gate_types as gt`.
         # local_name -> (orig_symbol, mod_name, resolved_path_or_None)
         from_imports: dict[str, tuple[str, str, Path | None]] = {}
         # local_mod_alias -> (mod_name, resolved_path_or_None)
@@ -1058,11 +1116,13 @@ def check_pipeline_types_drift(
             for stmt in stmts:
                 if isinstance(stmt, ast.ImportFrom):
                     mod = stmt.module or ""
-                    resolved = _resolve_import_module_path(_rfile, mod, stmt.level)
+                    resolved = _resolve_import_module_path(_rfile, mod, stmt.level) if mod else None
                     mod_leaf = mod.rsplit(".", 1)[-1] if mod else ""
                     is_gen_existing = resolved is not None and _is_generated_types_file(resolved)
-                    is_gen_missing = resolved is None and (
-                        mod_leaf.endswith("_types") or mod_leaf == "schema_types"
+                    is_gen_missing = (
+                        bool(mod)
+                        and resolved is None
+                        and (mod_leaf.endswith("_types") or mod_leaf == "schema_types")
                     )
                     if is_gen_existing or is_gen_missing:
                         for alias in stmt.names:
@@ -1070,6 +1130,23 @@ def check_pipeline_types_drift(
                                 continue
                             local = alias.asname or alias.name
                             from_imports[local] = (alias.name, mod or mod_leaf, resolved)
+                    else:
+                        # Handle `from . import gate_types as gt` / `from pkg import gate_types`
+                        for alias in stmt.names:
+                            if alias.name == "*":
+                                continue
+                            sub_mod = f"{mod}.{alias.name}" if mod else alias.name
+                            sub_resolved = _resolve_import_module_path(_rfile, sub_mod, stmt.level)
+                            sub_leaf = alias.name
+                            sub_existing = sub_resolved is not None and _is_generated_types_file(
+                                sub_resolved
+                            )
+                            sub_missing = sub_resolved is None and (
+                                sub_leaf.endswith("_types") or sub_leaf == "schema_types"
+                            )
+                            if sub_existing or sub_missing:
+                                local = alias.asname or alias.name
+                                mod_imports[local] = (sub_mod, sub_resolved)
                 elif isinstance(stmt, ast.Import):
                     for alias in stmt.names:
                         mod = alias.name
@@ -1092,7 +1169,7 @@ def check_pipeline_types_drift(
         if not from_imports and not mod_imports:
             continue
 
-        # 2. Keep ONLY symbols actually referenced in reducer function annotations!
+        # Keep ONLY symbols actually referenced in reducer function annotations!
         ann_names, ann_attrs = _collect_reducer_annotation_refs(tree, target_fn_names=fn_names)
         for name in sorted(ann_names):
             entry = from_imports.get(name)
@@ -1116,6 +1193,13 @@ def check_pipeline_types_drift(
             repair=None,
         )
 
+    # 2. Only resolve schemas when the reducer ACTUALLY references generated types!
+    _bound, expected_specs, _digest = _expected_pipeline_type_specs(
+        cx,
+        pipe,
+        pending_definitions=pending_definitions,
+    )
+
     target_hint = cli_target or "<target>"
     repair_msg = (
         f"Regenerate pipeline types with pipe.write_types(cx) or "
@@ -1127,7 +1211,20 @@ def check_pipeline_types_drift(
     has_missing = False
     types_file_label: str | None = None
 
-    for orig_sym, mod_name, resolved_path in referenced:
+    # 3. Traverse referenced symbols AND transitively referenced nested TypedDicts
+    #    (e.g. MultiTargetOutput -> TicketRow with a stale nested enum!).
+    worklist: list[tuple[str, str, Path | None]] = list(referenced)
+    visited_checks: set[tuple[str, Path | None]] = set()
+    checked_symbols: set[str] = set()
+
+    while worklist:
+        orig_sym, mod_name, resolved_path = worklist.pop(0)
+        check_key = (orig_sym, resolved_path)
+        if check_key in visited_checks:
+            continue
+        visited_checks.add(check_key)
+        checked_symbols.add(orig_sym)
+
         if resolved_path is None or not resolved_path.is_file():
             has_missing = True
             if types_file_label is None:
@@ -1194,7 +1291,22 @@ def check_pipeline_types_drift(
 
         diffs.extend(_compare_typeddict_specs(orig_sym, expected_spec, actual_fields))
 
-    ref_symbols = tuple(sorted({sym for sym, _, _ in referenced}))
+        # Enqueue any nested TypedDict symbols referenced inside this TypedDict's fields!
+        nested_candidates: set[str] = set()
+        for f_parsed in actual_fields.values():
+            nested_candidates.update(f_parsed.referenced_names)
+        for f_exp in expected_spec.fields:
+            for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", f_exp.type_expr):
+                if tok in expected_specs:
+                    nested_candidates.add(tok)
+        for nested_sym in sorted(nested_candidates):
+            if nested_sym == orig_sym:
+                continue
+            if nested_sym in classes or nested_sym in expected_specs:
+                if (nested_sym, resolved_path) not in visited_checks:
+                    worklist.append((nested_sym, mod_name, resolved_path))
+
+    ref_symbols = tuple(sorted(checked_symbols))
     if not diffs:
         return PipelineTypeDriftReport(
             status="current",

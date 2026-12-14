@@ -2006,20 +2006,36 @@ def _hydrate_query_state_input(
     evaluation_time: datetime | str | None = None,
 ) -> list[dict[str, Any]]:
     """Read accepted query rows for a named ``query=`` state_input matching live line run."""
+    from cruxible_client.contracts._read_limits import QUERY_MAX_LIMIT
+
     assert inp.query is not None
     read_at: AcceptedCoordinate | str | None = cx._read_at(None) if cx._pinned else None
     eff_eval_time: datetime | str | None = (
         evaluation_time if evaluation_time is not None else cx._clock()
     )
-    limit = inp.all if inp.all is not None else default_limit
-    res = cx.query(
-        name=inp.query.removeprefix("QueryDefinition:"),
-        params=dict(inp.params) or None,
-        limit=limit,
-        at=read_at,
-        evaluation_time=eff_eval_time,
-    )
-    return [dict(row) for row in res.rows]
+    target_total = inp.all if inp.all is not None else default_limit
+    query_name = inp.query.removeprefix("QueryDefinition:")
+    params = dict(inp.params) or None
+    rows: list[dict[str, Any]] = []
+    cursor: str | None = None
+    while len(rows) < target_total:
+        page_limit = min(QUERY_MAX_LIMIT, target_total - len(rows))
+        res = cx.query(
+            name=query_name,
+            params=params,
+            limit=page_limit,
+            cursor=cursor,
+            at=read_at,
+            evaluation_time=eff_eval_time,
+        )
+        for row in res.rows:
+            rows.append(dict(row))
+            if len(rows) >= target_total:
+                break
+        if not res.truncated or not res.next_cursor or not res.rows:
+            break
+        cursor = res.next_cursor
+    return rows
 
 
 def _hydrate_source_input(
@@ -4464,7 +4480,6 @@ class Pipeline:
                         settled=False,
                         isolated=isolated,
                     )
-                step_outputs[step_name] = step_returned
                 if step_name not in outputs_by_step:
                     try:
                         json.dumps({"value": step_returned}, allow_nan=False)
@@ -4473,6 +4488,7 @@ class Pipeline:
                             f"pipeline {self.name!r}: intermediate step {step_name!r} must "
                             f"return strictly JSON-serializable plain values: {exc}"
                         ) from exc
+                    step_outputs[step_name] = step_returned
                     continue
 
                 step_targets = outputs_by_step[step_name]
@@ -4487,6 +4503,7 @@ class Pipeline:
                         "mapping (or list of rows when emitting a single target), "
                         f"got {type(step_returned).__name__}"
                     )
+                had_holds_key = isinstance(step_returned, Mapping) and "holds" in step_returned
                 try:
                     step_holds = PIPELINE_HOLDS.validate_python(
                         step_doc.pop("holds", []), strict=True
@@ -4510,6 +4527,18 @@ class Pipeline:
                         f"{', '.join(missing_s)}; expected: "
                         f"{', '.join(sorted(step_expected))}"
                     )
+                # Match live CAS shim (cas_code.py) unwrapping for emitting steps consumed by
+                # downstream steps: single-target emitting steps whose Capture JSON has only
+                # `{rs_name}` unwrap to the row list; otherwise pass the full Capture mapping.
+                canonical_step_doc: dict[str, Any] = dict(step_doc)
+                if had_holds_key:
+                    canonical_step_doc["holds"] = [h.model_dump() for h in step_holds]
+                if len(step_targets) == 1 and set(canonical_step_doc.keys()) == {
+                    step_targets[0][0]
+                }:
+                    step_outputs[step_name] = canonical_step_doc[step_targets[0][0]]
+                else:
+                    step_outputs[step_name] = canonical_step_doc
                 raw_doc.update(step_doc)
         else:
             reducer = self._fn if fn_override is None else fn_override
@@ -5194,10 +5223,13 @@ def _fetch_kind_and_types(
     *,
     coordinate: AcceptedCoordinate,
     pending_definitions: Sequence[WriteDefinitionInput] = (),
+    known_predicates: Sequence[str] | set[str] | frozenset[str] | None = None,
 ) -> tuple[OrientSubjectKind | None, dict[str, ClaimType]]:
     from cruxible_client.contracts import ORIENT_MAX_LIMIT
+    from cruxible_client.contracts.errors import ReadRefusalError
     from cruxible_client.contracts.get_reads import GetRequest
     from cruxible_client.contracts.orient import OrientSubjectKind
+    from cruxible_client.contracts.subject_kinds import SubjectKind
 
     sk_info: OrientSubjectKind | None = None
     sk_retired = False
@@ -5232,56 +5264,71 @@ def _fetch_kind_and_types(
                 claim_types.pop(ct.predicate, None)
 
     if sk_info is None and not sk_retired:
+        try:
+            got_sk = cx._client.get(
+                cx._instance_id,
+                request=GetRequest(
+                    ref=f"SubjectKind:{kind}",
+                    detail="proof",
+                    at=coordinate.git_oid,
+                    surface="sdk",
+                ),
+            )
+            sk_proof = got_sk.proof
+            if isinstance(sk_proof, Mapping) and isinstance(sk_proof.get("envelope"), Mapping):
+                sk_obj = SubjectKind.model_validate(sk_proof["envelope"])
+                if sk_obj.lifecycle.state == "live":
+                    sk_info = OrientSubjectKind(
+                        kind=kind,
+                        rule=sk_obj.identity_rule.rule,
+                        keys=tuple(getattr(sk_obj.identity_rule, "keys", ())),
+                    )
+        except ReadRefusalError:
+            sk_info = None
+
+    predicates_to_read: list[str] = []
+    if known_predicates is not None:
+        candidate_preds = set(known_predicates)
+        if sk_info is not None and sk_info.keys:
+            candidate_preds.update(sk_info.keys)
+        for pred in sorted(candidate_preds):
+            if pred not in claim_types and pred not in shadowed_preds:
+                predicates_to_read.append(pred)
+    else:
         cursor: str | None = None
         while True:
             page = cx._client.orient(
                 cx._instance_id,
-                section="subject_kinds",
+                section="claim_types",
                 limit=ORIENT_MAX_LIMIT,
                 cursor=cursor,
                 at=coordinate,
                 surface="sdk",
             )
-            for row in page.subject_kinds or ():
-                if row.kind == kind:
-                    sk_info = row
-                    break
-            if sk_info is not None or not page.truncated or page.next_cursor is None:
+            for ct_row in page.claim_types or ():
+                if ct_row.predicate in claim_types or ct_row.predicate in shadowed_preds:
+                    continue
+                if ct_row.predicate.startswith(f"{kind}.") or (
+                    sk_info is not None and ct_row.predicate in sk_info.keys
+                ):
+                    predicates_to_read.append(ct_row.predicate)
+            if not page.truncated or page.next_cursor is None:
                 break
             cursor = page.next_cursor
 
-    predicates_to_read: list[str] = []
-    cursor = None
-    while True:
-        page = cx._client.orient(
-            cx._instance_id,
-            section="claim_types",
-            limit=ORIENT_MAX_LIMIT,
-            cursor=cursor,
-            at=coordinate,
-            surface="sdk",
-        )
-        for ct_row in page.claim_types or ():
-            if ct_row.predicate in claim_types or ct_row.predicate in shadowed_preds:
-                continue
-            if ct_row.predicate.startswith(f"{kind}.") or (
-                sk_info is not None and ct_row.predicate in sk_info.keys
-            ):
-                predicates_to_read.append(ct_row.predicate)
-        if not page.truncated or page.next_cursor is None:
-            break
-        cursor = page.next_cursor
-
     for pred in sorted(set(predicates_to_read)):
-        got = cx._client.get(
-            cx._instance_id,
-            request=GetRequest(
-                ref=f"ClaimType:{pred}",
-                detail="proof",
-                at=coordinate.git_oid,
-                surface="sdk",
-            ),
-        )
+        try:
+            got = cx._client.get(
+                cx._instance_id,
+                request=GetRequest(
+                    ref=f"ClaimType:{pred}",
+                    detail="proof",
+                    at=coordinate.git_oid,
+                    surface="sdk",
+                ),
+            )
+        except ReadRefusalError:
+            continue
         proof = got.proof
         if isinstance(proof, Mapping) and isinstance(proof.get("envelope"), Mapping):
             ct = ClaimType.model_validate(proof["envelope"])
@@ -5335,8 +5382,32 @@ def build_subject_pipeline_target(
     else:
         raise TypeError(f"target expects a Subject subclass or kind string, got {model_or_kind!r}")
 
+    known_preds: set[str] | None = None
+    if model is not None:
+        known_preds = {info.predicate for info in schema_fields.values()}
+        if not model.key_fields() and not model.minted:
+            known_preds.add(f"{kind}.id")
+        if fields is not None:
+            raw_field_targets = fields.values() if isinstance(fields, Mapping) else fields
+            for entry in raw_field_targets:
+                tf = str(entry)
+                known_preds.add(
+                    tf
+                    if "." in tf
+                    else (schema_fields[tf].predicate if tf in schema_fields else f"{kind}.{tf}")
+                )
+    elif fields is not None:
+        raw_field_targets = fields.values() if isinstance(fields, Mapping) else fields
+        known_preds = {
+            (str(entry) if "." in str(entry) else f"{kind}.{entry}") for entry in raw_field_targets
+        }
+
     sk_info, claim_types = _fetch_kind_and_types(
-        cx, kind, coordinate=coord, pending_definitions=eff_pending
+        cx,
+        kind,
+        coordinate=coord,
+        pending_definitions=eff_pending,
+        known_predicates=known_preds,
     )
 
     if sk_info is None:

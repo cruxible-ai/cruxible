@@ -772,3 +772,213 @@ def test_local_to_live_parity_authored_keys_canonical_ids_and_t32_attestation_ex
         reset_runtime_credential_store()
         reset_registry()
         reset_permissions()
+
+
+class EvenBatchModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    count: Annotated[int, PydanticField(multiple_of=2)]
+    step: Annotated[float, PydanticField(multiple_of=0.1)] = 0.3
+
+
+def test_file_model_multiple_of_local_and_live_and_query_pagination(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Findings #7B & #8: multipleOf validation local+live AND Read.query pagination <= 500."""
+    import cruxible_client.contracts._read_limits as read_limits
+    from cruxible_client.contracts.artifacts import ArtifactIdentity
+    from cruxible_client.contracts.authoring.inputs import (
+        ContractFieldInput,
+        ContractInput,
+        QueryDefinitionInput,
+    )
+    from cruxible_client.contracts.query.definitions import (
+        QueryDefinitionSpec,
+        QueryEvaluationPolicy,
+    )
+    from cruxible_client.contracts.query.grammar import (
+        QueryBudgets,
+        QueryClaimValueRef,
+        QueryEntry,
+        QueryOrdering,
+        QueryProjection,
+        QueryProjectionField,
+        QuerySubjectFieldRef,
+    )
+
+    client, instance_id, _key = playbill_http
+    workspace = tmp_path / "ws_mof_qpage"
+    workspace.mkdir(parents=True, exist_ok=True)
+    host_api.attach_workspace(instance_id, str(workspace))
+    manager = get_playbill_manager()
+    operator = manager.provider_runtime_operator()
+    monkeypatch.setattr(
+        operator,
+        "config",
+        operator.config.model_copy(update={"workspace_allowed_roots": (str(workspace.resolve()),)}),
+    )
+
+    cx = _make_sdk(client, instance_id, workspace)
+    row_contract_name = "w3c2b.approved_release_row"
+    query_name = "w3c2b.approved_releases"
+    query_spec = QueryDefinitionSpec(
+        identity=ArtifactIdentity(kind="QueryDefinition", name=query_name),
+        description="Approved releases for paginated Read.query test",
+        entry=QueryEntry(
+            binding="s",
+            subject_kinds=(ReleaseArtifact.subject_kind(),),
+            live_subjects_only=True,
+        ),
+        result_binding="s",
+        result_shape="subject",
+        result_cardinality="many",
+        dedupe="subject",
+        projection=QueryProjection(
+            fields=(
+                QueryProjectionField(
+                    name="slug",
+                    value=QueryClaimValueRef(
+                        binding="s", predicate=f"{ReleaseArtifact.subject_kind()}.slug"
+                    ),
+                ),
+                QueryProjectionField(
+                    name="subject_id",
+                    value=QuerySubjectFieldRef(binding="s", field="subject_id"),
+                ),
+            )
+        ),
+        orderings=(
+            QueryOrdering(
+                key=QuerySubjectFieldRef(binding="s", field="subject_id"),
+                direction="ascending",
+                value_type="string",
+            ),
+        ),
+        row_contract=f"{row_contract_name}@1",  # type: ignore[arg-type]
+        evaluation_policy=QueryEvaluationPolicy(
+            visible_verdicts=("supported",),
+            visible_currency=("current",),
+            conflict_behavior="surface_conflicts",
+        ),
+        default_budgets=QueryBudgets(max_results=500, max_traversal_depth=0),
+        maximum_budgets=QueryBudgets(max_results=500, max_traversal_depth=0),
+    )
+    with cx.tx(because="Seed ReleaseArtifact, AuditResult, and named query") as tx:
+        tx.schema(ReleaseArtifact, AuditResult)
+        tx.add_definitions(
+            ContractInput(
+                kind="contract",
+                name=row_contract_name,
+                version=1,
+                fields={
+                    "subject_id": ContractFieldInput(type="string"),
+                    "slug": ContractFieldInput(type="string?"),
+                },
+            ),
+            QueryDefinitionInput(
+                kind="query_definition",
+                query_definition=query_spec,
+            ),
+        )
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+    cx.refresh()
+    with cx.tx(because="Seed 5 approved ReleaseArtifact subjects") as tx_seed:
+        for i in range(5):
+            tx_seed.put(ReleaseArtifact(slug=f"svc-{i:02d}", status="approved"))
+    assert tx_seed.receipt is not None and tx_seed.receipt.status == "accepted"
+    cx.refresh()
+
+    mod_name = "w3c2b_mof_query_mod"
+    try:
+        reducer_file = tmp_path / "mof_query_reducer.py"
+        reducer_file.write_text(
+            "import json\n\n"
+            "def reduce(batch, approved):\n"
+            "    doc = batch.json()\n"
+            "    slugs = sorted(str(r.get('slug', '')) for r in approved)\n"
+            "    payload = {'count': doc['count'], 'slugs': slugs}\n"
+            "    return [{\n"
+            "        'id': 'mof-1',\n"
+            "        'verdict': 'clear',\n"
+            "        'seen_json': json.dumps(payload, sort_keys=True),\n"
+            "    }]\n",
+            encoding="utf-8",
+        )
+        mod = _load_module(reducer_file, mod_name)
+        pipe = Pipeline(
+            "w3c2b.mof_query_gate",
+            inputs={
+                "batch": Read.file("batch.json", model=EvenBatchModel),
+                "approved": Read.query("w3c2b.approved_releases"),
+            },
+            output=Emit(AuditResult),
+            fn=mod.reduce,
+        )
+
+        # Finding #7B: multiple_of=2 rejects count=3, accepts count=4 & step=0.3 locally!
+        bad_local = pipe.test(
+            isolated=True,
+            inputs={"batch": {"count": 3, "step": 0.3}, "approved": []},
+        )
+        assert bad_local.status == "refused" and bad_local.refusal is not None
+        assert bad_local.refusal.code == "file_input_validation_failed"
+        assert "multiple of 2" in bad_local.refusal.message
+
+        # Finding #8: Default pipe.test(cx) on Read.query respects QUERY_MAX_LIMIT & paginates!
+        (workspace / "batch.json").write_text(
+            json.dumps({"count": 4, "step": 0.3}), encoding="utf-8"
+        )
+        # First test default QUERY_MAX_LIMIT == 500 (never sends limit=10_000!)
+        res_default = pipe.test(cx)
+        assert res_default.status == "would_write" and res_default.settled is False
+        seen_default = json.loads(res_default.writes["audit_result"][0]["seen_json"])
+        assert seen_default["count"] == 4
+        assert seen_default["slugs"] == [f"svc-{i:02d}" for i in range(5)]
+
+        # Now force multi-page pagination with page size 2 across 5 rows (3 pages via next_cursor)!
+        observed_limits: list[int] = []
+        orig_query = cx.query
+
+        def _spy_query(*args: Any, **kwargs: Any) -> Any:
+            if "limit" in kwargs:
+                observed_limits.append(int(kwargs["limit"]))
+            return orig_query(*args, **kwargs)
+
+        monkeypatch.setattr(read_limits, "QUERY_MAX_LIMIT", 2)
+        monkeypatch.setattr(cx, "query", _spy_query)
+        res_paged = pipe.test(cx)
+        assert res_paged.status == "would_write" and res_paged.settled is False
+        seen_paged = json.loads(res_paged.writes["audit_result"][0]["seen_json"])
+        assert seen_paged["slugs"] == [f"svc-{i:02d}" for i in range(5)]
+        assert len(observed_limits) >= 3
+        assert all(lim <= 2 for lim in observed_limits)
+        monkeypatch.setattr(cx, "query", orig_query)
+        monkeypatch.setattr(read_limits, "QUERY_MAX_LIMIT", 500)
+
+        # Stage and verify live multiple_of=2 parity (count=4 succeeds, count=3 refuses)!
+        with cx.tx(because="Stage multiple_of + query pipeline") as tx_p:
+            tx_p.stage(
+                pipe,
+                line_name="w3c2b.mof_query_gate",
+                mandate="settle",
+                expires="P7D",
+            )
+        assert tx_p.receipt is not None and tx_p.receipt.status == "accepted"
+        cx.refresh()
+        cx.line("w3c2b.mof_query_gate").enable()
+
+        live_ok = cx.line("w3c2b.mof_query_gate").run()
+        assert live_ok.status == "succeeded", (live_ok.status, live_ok.outcome.terminal)
+        cx.refresh()
+        assert json.loads(cx.get(AuditResult, "mof-1").seen_json) == seen_default
+
+        (workspace / "batch.json").write_text(
+            json.dumps({"count": 3, "step": 0.3}), encoding="utf-8"
+        )
+        live_bad = cx.line("w3c2b.mof_query_gate").run()
+        assert live_bad.status == "node_refused", (live_bad.status, live_bad.outcome.terminal)
+        assert live_bad.gate_outcome is not None
+        assert live_bad.gate_outcome.code == "file_input_validation_failed"
+    finally:
+        sys.modules.pop(mod_name, None)

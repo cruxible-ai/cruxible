@@ -524,3 +524,93 @@ def test_steps_code_inference_refusals_lambda_closure_multifile_and_explicit_cod
         assert plan.grant is not None and plan.grant.code_source == "combined_override.py"
     finally:
         sys.modules.pop("w3c2a_combined_override", None)
+
+
+def test_non_leaf_emitting_step_mapping_return_matches_local_and_live(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #7A: non-leaf emitting step returning {'report': [...]} matches locally and live."""
+    client, instance_id, _key = playbill_http
+    workspace = tmp_path / "ws_nonleaf_emit"
+    workspace.mkdir(parents=True, exist_ok=True)
+    host_api.attach_workspace(instance_id, str(workspace))
+    manager = get_playbill_manager()
+    operator = manager.provider_runtime_operator()
+    monkeypatch.setattr(
+        operator,
+        "config",
+        operator.config.model_copy(update={"workspace_allowed_roots": (str(workspace.resolve()),)}),
+    )
+
+    cx = _make_sdk(client, instance_id, workspace)
+    with cx.tx(because="Register Ticket and Summary schemas") as tx:
+        tx.schema(Ticket, Summary)
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+    cx.refresh()
+
+    (workspace / "items.json").write_text(
+        json.dumps([{"id": "t1", "score": 3}, {"id": "t2", "score": 9}]),
+        encoding="utf-8",
+    )
+
+    # Step 1 emits single target 'report' by returning a MAPPING `{'report': [...]}`!
+    # Step 2 consumes 's1' and inspects `len(s1)` -> MUST be 2 both locally AND live!
+    mod_file = tmp_path / "nonleaf_emit_mod.py"
+    mod_file.write_text(
+        "def emit_tickets(items):\n"
+        "    rows = [\n"
+        "        {\n"
+        "            'id': r['id'],\n"
+        "            'severity': 'high' if r['score'] > 5 else 'low',\n"
+        "            'score': r['score'],\n"
+        "        }\n"
+        "        for r in items.json()\n"
+        "    ]\n"
+        "    return {'report': rows}\n\n"
+        "def summarize(s1):\n"
+        "    assert isinstance(s1, list), f'expected unwrapped row list, got {type(s1).__name__}'\n"
+        "    verdict = 'escalate' if len(s1) == 2 else 'ok'\n"
+        "    return [{'id': 'sum-1', 'verdict': verdict}]\n",
+        encoding="utf-8",
+    )
+    mod_name = "w3c2a_nonleaf_emit_mod"
+    mod = _load_module(mod_file, mod_name)
+    try:
+        pipe = Pipeline(
+            "w3c2a.nonleaf_emit_parity",
+            inputs={"items": Read.file("items.json")},
+            steps={
+                "s1": Derive(mod.emit_tickets, inputs=["items"]),
+                "s2": Derive(mod.summarize, inputs=["s1"]),
+            },
+            outputs={
+                "report": Emit(Ticket, from_step="s1"),
+                "summary": Emit(Summary, from_step="s2"),
+            },
+        )
+        local_res = pipe.test(cx)
+        assert local_res.status == "would_write" and local_res.settled is False
+        assert local_res.writes["summary"] == [{"id": "sum-1", "verdict": "escalate"}]
+        assert len(local_res.writes["report"]) == 2
+
+        with cx.tx(because="Stage non-leaf emitting parity pipeline") as tx_p:
+            tx_p.stage(
+                pipe,
+                line_name="w3c2a.nonleaf_emit_parity",
+                mandate="settle",
+                expires="P7D",
+            )
+        assert tx_p.receipt is not None and tx_p.receipt.status == "accepted"
+        cx.refresh()
+        cx.line("w3c2a.nonleaf_emit_parity").enable()
+
+        live_res = cx.line("w3c2a.nonleaf_emit_parity").run()
+        assert live_res.status == "succeeded", (live_res.status, live_res.outcome.terminal)
+        cx.refresh()
+        assert cx.get(Summary, "sum-1").verdict == local_res.writes["summary"][0]["verdict"]
+        assert cx.get(Ticket, "t1").score == 3
+        assert cx.get(Ticket, "t2").score == 9
+    finally:
+        sys.modules.pop(mod_name, None)
