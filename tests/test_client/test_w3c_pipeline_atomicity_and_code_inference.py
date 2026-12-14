@@ -1147,3 +1147,235 @@ def test_staticmethod_and_non_literal_assign_edits_on_steps_refuse_certification
         ):
             sys.modules.pop(m, None)
         gen.close()
+
+
+def test_mro_base_swap_class_attr_override_add_remove_and_unevaluable_defaults_refuse_certification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 High #3: Certifier verifies declared MRO bases (order), added/removed overriding
+    class attributes, and fails closed on unevaluable defaults.
+    """
+    from cruxible_client import Derive, Emit, Pipeline, Read
+    from cruxible_client.authoring.pipeline import PipelineError
+
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer_key = next(gen)
+    loaded_mods: list[str] = []
+    try:
+        cx = _make_sdk(test_client, instance_id, tmp_path / "ws")
+        with cx.tx(because="Seed TicketV2 schema for R2 High #3.") as tx:
+            tx.schema(TicketV2)
+        cx.refresh()
+
+        # (a) MRO base swap: class Rule(A, B) -> class Rule(B, A)
+        mro_file = tmp_path / "mro_swap.py"
+        mro_file.write_text(
+            "class A:\n"
+            "    STATUS = 'open'\n\n"
+            "class B:\n"
+            "    STATUS = 'closed'\n\n"
+            "class Rule(A, B):\n"
+            "    pass\n\n"
+            "def reduce_mro(feed):\n"
+            "    return [{'id': feed.json()['id'], 'status': Rule.STATUS}]\n",
+            encoding="utf-8",
+        )
+        loaded_mods.append("_w3c_r2_mro_v1")
+        stale_mro_fn = _load_fn_from_file(mro_file, "reduce_mro", "_w3c_r2_mro_v1")
+
+        # Swap bases (A, B) -> (B, A) BEFORE Pipeline(...) construction!
+        mro_file.write_text(
+            "class A:\n"
+            "    STATUS = 'open'\n\n"
+            "class B:\n"
+            "    STATUS = 'closed'\n\n"
+            "class Rule(B, A):\n"
+            "    pass\n\n"
+            "def reduce_mro(feed):\n"
+            "    return [{'id': feed.json()['id'], 'status': Rule.STATUS}]\n",
+            encoding="utf-8",
+        )
+        pipe_mro_stale = Pipeline(
+            "demo.r2_mro_swap",
+            inputs={"feed": Read.file("feed.json")},
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+            fn=stale_mro_fn,
+        )
+        with pytest.raises(PipelineError, match="MRO order|base class"):
+            pipe_mro_stale.test(feed=b'{"id": "t1"}')
+        with pytest.raises(PipelineError, match="MRO order|base class|modified on disk"):
+            with cx.tx(because="Must refuse stale MRO order", dry_run=True) as tx_mro_bad:
+                tx_mro_bad.stage(pipe_mro_stale, line_name="demo.r2_mro_swap", expires="7d")
+
+        # Reload + rebind + re-test certifies cleanly!
+        loaded_mods.append("_w3c_r2_mro_v2")
+        fresh_mro_fn = _load_fn_from_file(mro_file, "reduce_mro", "_w3c_r2_mro_v2")
+        pipe_mro_ok = Pipeline(
+            "demo.r2_mro_swap",
+            inputs={"feed": Read.file("feed.json")},
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+            fn=fresh_mro_fn,
+        )
+        res_mro = pipe_mro_ok.test(feed=b'{"id": "t1"}')
+        assert res_mro.writes["ticket"] == [{"id": "t1", "status": "closed"}]
+        with cx.tx(because="Reloaded MRO certifies cleanly", dry_run=True) as tx_mro_ok:
+            tx_mro_ok.stage(pipe_mro_ok, line_name="demo.r2_mro_swap", expires="7d")
+        assert tx_mro_ok.receipt is not None and tx_mro_ok.receipt.status == "would_accept"
+
+        # (b1) Adding an overriding class attribute on disk (Child inherits -> overrides STATUS)
+        attr_add_file = tmp_path / "attr_add.py"
+        attr_add_file.write_text(
+            "class Base:\n"
+            "    STATUS = 'open'\n\n"
+            "class Child(Base):\n"
+            "    pass\n\n"
+            "def reduce_attr(feed):\n"
+            "    return [{'id': feed.json()['id'], 'status': Child.STATUS}]\n",
+            encoding="utf-8",
+        )
+        loaded_mods.append("_w3c_r2_attr_v1")
+        stale_add_fn = _load_fn_from_file(attr_add_file, "reduce_attr", "_w3c_r2_attr_v1")
+
+        # Add overriding Child.STATUS = 'closed' on disk BEFORE Pipeline(...) construction!
+        attr_add_file.write_text(
+            "class Base:\n"
+            "    STATUS = 'open'\n\n"
+            "class Child(Base):\n"
+            "    STATUS = 'closed'\n\n"
+            "def reduce_attr(feed):\n"
+            "    return [{'id': feed.json()['id'], 'status': Child.STATUS}]\n",
+            encoding="utf-8",
+        )
+        pipe_add_stale = Pipeline(
+            "demo.r2_attr_override",
+            inputs={"feed": Read.file("feed.json")},
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+            fn=stale_add_fn,
+        )
+        with pytest.raises(PipelineError, match="class attribute Child.STATUS was added"):
+            pipe_add_stale.test(feed=b'{"id": "t1"}')
+        with pytest.raises(PipelineError, match="class attribute Child.STATUS|modified on disk"):
+            with cx.tx(because="Must refuse newly added override attr", dry_run=True) as tx_add_bad:
+                tx_add_bad.stage(pipe_add_stale, line_name="demo.r2_attr_override", expires="7d")
+
+        # Reload + rebind + re-test certifies with Child.STATUS == 'closed'!
+        loaded_mods.append("_w3c_r2_attr_v2")
+        fresh_add_fn = _load_fn_from_file(attr_add_file, "reduce_attr", "_w3c_r2_attr_v2")
+        pipe_add_ok = Pipeline(
+            "demo.r2_attr_override",
+            inputs={"feed": Read.file("feed.json")},
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+            fn=fresh_add_fn,
+        )
+        res_add = pipe_add_ok.test(feed=b'{"id": "t1"}')
+        assert res_add.writes["ticket"] == [{"id": "t1", "status": "closed"}]
+        with cx.tx(because="Reloaded added override certifies", dry_run=True) as tx_add_ok:
+            tx_add_ok.stage(pipe_add_ok, line_name="demo.r2_attr_override", expires="7d")
+        assert tx_add_ok.receipt is not None and tx_add_ok.receipt.status == "would_accept"
+
+        # (b2) Removing overriding Child.STATUS on disk (falls back to Base.STATUS = 'open')!
+        attr_add_file.write_text(
+            "class Base:\n"
+            "    STATUS = 'open'\n\n"
+            "class Child(Base):\n"
+            "    pass\n\n"
+            "def reduce_attr(feed):\n"
+            "    return [{'id': feed.json()['id'], 'status': Child.STATUS}]\n",
+            encoding="utf-8",
+        )
+        pipe_rem_stale = Pipeline(
+            "demo.r2_attr_override",
+            inputs={"feed": Read.file("feed.json")},
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+            fn=fresh_add_fn,
+        )
+        with pytest.raises(PipelineError, match="class attribute Child.STATUS was removed"):
+            pipe_rem_stale.test(feed=b'{"id": "t1"}')
+        with pytest.raises(PipelineError, match="class attribute Child.STATUS|modified on disk"):
+            with cx.tx(because="Must refuse removed override attr", dry_run=True) as tx_rem_bad:
+                tx_rem_bad.stage(pipe_rem_stale, line_name="demo.r2_attr_override", expires="7d")
+
+        # Reload + rebind + re-test certifies with Base.STATUS == 'open'!
+        loaded_mods.append("_w3c_r2_attr_v3")
+        fresh_rem_fn = _load_fn_from_file(attr_add_file, "reduce_attr", "_w3c_r2_attr_v3")
+        pipe_rem_ok = Pipeline(
+            "demo.r2_attr_override",
+            inputs={"feed": Read.file("feed.json")},
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+            fn=fresh_rem_fn,
+        )
+        res_rem = pipe_rem_ok.test(feed=b'{"id": "t1"}')
+        assert res_rem.writes["ticket"] == [{"id": "t1", "status": "open"}]
+        with cx.tx(because="Reloaded removed override certifies", dry_run=True) as tx_rem_ok:
+            tx_rem_ok.stage(pipe_rem_ok, line_name="demo.r2_attr_override", expires="7d")
+        assert tx_rem_ok.receipt is not None and tx_rem_ok.receipt.status == "would_accept"
+
+        # (c) Unevaluable default: int("2".strip()) -> int("3".strip()) MUST fail closed!
+        dflt_file = tmp_path / "uneval_default.py"
+        dflt_file.write_text(
+            "def parse(feed):\n"
+            "    return {'n': int(feed.json()['n'])}\n\n"
+            'def decide(parsed, limit=int("2".strip())):\n'
+            "    status = 'open' if parsed['n'] < limit else 'closed'\n"
+            "    return [{'id': 't1', 'status': status}]\n",
+            encoding="utf-8",
+        )
+        loaded_mods.append("_w3c_r2_dflt_v1")
+        stale_d_parse = _load_fn_from_file(dflt_file, "parse", "_w3c_r2_dflt_v1")
+        stale_d_decide = getattr(sys.modules["_w3c_r2_dflt_v1"], "decide")
+
+        # Edit unevaluable default BEFORE Pipeline(...) construction!
+        dflt_file.write_text(
+            "def parse(feed):\n"
+            "    return {'n': int(feed.json()['n'])}\n\n"
+            'def decide(parsed, limit=int("3".strip())):\n'
+            "    status = 'open' if parsed['n'] < limit else 'closed'\n"
+            "    return [{'id': 't1', 'status': status}]\n",
+            encoding="utf-8",
+        )
+        pipe_dflt_stale = Pipeline(
+            "demo.r2_uneval_dflt",
+            inputs={"feed": Read.file("feed.json")},
+            steps={
+                "parsed": Derive(stale_d_parse, inputs=["feed"]),
+                "decision": Derive(stale_d_decide, inputs=["parsed"]),
+            },
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+        )
+        with pytest.raises(PipelineError, match="non-static expression"):
+            pipe_dflt_stale.test(feed=b'{"n": 2}')
+        with pytest.raises(PipelineError, match="non-static expression|modified on disk"):
+            with cx.tx(because="Must refuse unevaluable default", dry_run=True) as tx_dflt_bad:
+                tx_dflt_bad.stage(pipe_dflt_stale, line_name="demo.r2_uneval_dflt", expires="7d")
+
+        # Switching to static default + reload + rebind + re-test certifies cleanly!
+        dflt_file.write_text(
+            "def parse(feed):\n"
+            "    return {'n': int(feed.json()['n'])}\n\n"
+            'def decide(parsed, limit=int("3")):\n'
+            "    status = 'open' if parsed['n'] < limit else 'closed'\n"
+            "    return [{'id': 't1', 'status': status}]\n",
+            encoding="utf-8",
+        )
+        loaded_mods.append("_w3c_r2_dflt_v2")
+        fresh_d_parse = _load_fn_from_file(dflt_file, "parse", "_w3c_r2_dflt_v2")
+        fresh_d_decide = getattr(sys.modules["_w3c_r2_dflt_v2"], "decide")
+        pipe_dflt_ok = Pipeline(
+            "demo.r2_uneval_dflt",
+            inputs={"feed": Read.file("feed.json")},
+            steps={
+                "parsed": Derive(fresh_d_parse, inputs=["feed"]),
+                "decision": Derive(fresh_d_decide, inputs=["parsed"]),
+            },
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+        )
+        res_dflt = pipe_dflt_ok.test(feed=b'{"n": 2}')
+        assert res_dflt.writes["ticket"] == [{"id": "t1", "status": "open"}]
+        with cx.tx(because="Reloaded static default certifies", dry_run=True) as tx_dflt_ok:
+            tx_dflt_ok.stage(pipe_dflt_ok, line_name="demo.r2_uneval_dflt", expires="7d")
+        assert tx_dflt_ok.receipt is not None and tx_dflt_ok.receipt.status == "would_accept"
+    finally:
+        for m in loaded_mods:
+            sys.modules.pop(m, None)
+        gen.close()

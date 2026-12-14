@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import ast
 import base64
+import builtins
+import enum
 import hashlib
 import inspect
 import json
@@ -30,7 +32,7 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, is_typeddict
 
 from cruxible_client.contracts._cas_python_ast import (
     ALLOWED_CAS_PYTHON_ROOT_MODULES,
@@ -1030,6 +1032,87 @@ def _eval_static_expr(
     return _eval_pure_expr(node, literal_assigns)
 
 
+_MISSING_SENTINEL = object()
+
+_SYNTHESIZED_CLASS_ATTRS: frozenset[str] = frozenset(
+    {
+        "__module__",
+        "__doc__",
+        "__dict__",
+        "__weakref__",
+        "__annotations__",
+        "__firstlineno__",
+        "__static_attributes__",
+        "__qualname__",
+        "__orig_bases__",
+        "__parameters__",
+        "__type_params__",
+        "__abstractmethods__",
+        "_abc_impl",
+        "__dataclass_fields__",
+        "__dataclass_params__",
+        "__match_args__",
+        "__replace__",
+        "__mutable_keys__",
+        "__optional_keys__",
+        "__readonly_keys__",
+        "__required_keys__",
+        "__total__",
+        "__class_vars__",
+        "__private_attributes__",
+        "__signature__",
+        "model_config",
+        "_generate_next_value_",
+        "_hashable_values_",
+        "_member_map_",
+        "_member_names_",
+        "_member_type_",
+        "_new_member_",
+        "_unhashable_values_",
+        "_unhashable_values_map_",
+        "_use_args_",
+        "_value2member_map_",
+        "_value_repr_",
+    }
+)
+
+
+def _resolve_ast_base_object(
+    node: ast.AST,
+    ns: Mapping[str, Any],
+) -> tuple[bool, Any]:
+    """Resolve a class base AST node against loaded module globals/builtins without executing."""
+    if isinstance(node, ast.Name):
+        if node.id in ns:
+            return True, ns[node.id]
+        bval = getattr(builtins, node.id, _MISSING_SENTINEL)
+        if bval is not _MISSING_SENTINEL:
+            return True, bval
+        return False, None
+    if isinstance(node, ast.Attribute):
+        ok, parent = _resolve_ast_base_object(node.value, ns)
+        if not ok:
+            return False, None
+        val = getattr(parent, node.attr, _MISSING_SENTINEL)
+        if val is _MISSING_SENTINEL:
+            return False, None
+        return True, val
+    if isinstance(node, ast.Subscript):
+        return _resolve_ast_base_object(node.value, ns)
+    return False, None
+
+
+def _collect_ast_base_root_names(bases: Sequence[ast.AST]) -> list[str]:
+    names: list[str] = []
+    for base in bases:
+        cur: ast.AST = base
+        while isinstance(cur, (ast.Subscript, ast.Attribute)):
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            names.append(cur.id)
+    return names
+
+
 def _verify_function_defaults_match_ast(
     func: Callable[..., Any],
     func_node: ast.FunctionDef | ast.AsyncFunctionDef,
@@ -1044,7 +1127,12 @@ def _verify_function_defaults_match_ast(
     for default_node, runtime_val in zip(func_node.args.defaults, runtime_defaults, strict=True):
         ok, disk_val = _eval_static_expr(default_node, literal_assigns)
         if not ok:
-            continue
+            return (
+                False,
+                f"default argument of {label} uses a non-static expression that cannot be "
+                "certified against current source on disk; use a static expression or pass "
+                "code=Path(...) explicitly",
+            )
         if not _same_typed_value(disk_val, runtime_val):
             return False, f"default argument value of {label} changed on disk"
 
@@ -1061,7 +1149,12 @@ def _verify_function_defaults_match_ast(
             continue
         ok, disk_val = _eval_static_expr(dflt, literal_assigns)
         if not ok:
-            continue
+            return (
+                False,
+                f"keyword-only default {arg.arg!r} of {label} uses a non-static expression "
+                "that cannot be certified against current source on disk; use a static "
+                "expression or pass code=Path(...) explicitly",
+            )
         if not _same_typed_value(disk_val, runtime_kwdefaults[arg.arg]):
             return False, f"keyword-only default {arg.arg!r} of {label} changed on disk"
     return True, None
@@ -1141,7 +1234,13 @@ def _verify_closure_helper_matches_ast(
                 if fv_name not in bound_ast:
                     continue
                 ok, disk_val = _eval_static_expr(bound_ast[fv_name], literal_assigns)
-                if ok and not _same_typed_value(disk_val, cell_val):
+                if not ok:
+                    return (
+                        False,
+                        f"closure cell {fv_name!r} of helper {helper_name!r} uses a non-static "
+                        "expression that cannot be certified against current source on disk",
+                    )
+                if not _same_typed_value(disk_val, cell_val):
                     return (
                         False,
                         f"closure cell {fv_name!r} of helper {helper_name!r} changed on disk",
@@ -1336,6 +1435,12 @@ def _verify_callable_matches_disk_bytes(
                     if base_cls.__name__ not in referenced_names:
                         referenced_names.add(base_cls.__name__)
                         queue.append(base_cls.__name__)
+            cls_ast_for_walk = top_classes.get(sym)
+            if cls_ast_for_walk is not None:
+                for base_name in _collect_ast_base_root_names(cls_ast_for_walk.bases):
+                    if base_name not in referenced_names:
+                        referenced_names.add(base_name)
+                        queue.append(base_name)
             for _m_name, m_fn, _m_kind in _class_member_functions(cls_obj):
                 for nested_sym in _collect_all_code_names(m_fn.__code__):
                     if nested_sym not in referenced_names:
@@ -1391,7 +1496,7 @@ def _verify_callable_matches_disk_bytes(
         if not ok_hd:
             return False, hd_reason
 
-    # Check every same-file class helper (methods, @staticmethod, @classmethod, class attrs).
+    # Check every same-file class helper (bases/MRO, methods, @staticmethod/@classmethod, attrs).
     for cls_name, cls_obj in same_file_classes.items():
         cls_node = top_classes.get(cls_name)
         if cls_node is None:
@@ -1401,12 +1506,62 @@ def _verify_callable_matches_disk_bytes(
                     f"referenced helper class {cls_name!r} was removed from disk",
                 )
             continue
+
+        # Verify declared AST base classes (names and exact order) against cls_obj.__bases__.
+        if cls_name in referenced_names:
+            if cls_node.bases:
+                resolved_bases: list[Any] = []
+                for base_node in cls_node.bases:
+                    ok_base, base_obj = _resolve_ast_base_object(base_node, fn_globals)
+                    if not ok_base:
+                        return (
+                            False,
+                            f"base class of helper class {cls_name!r} cannot be certified "
+                            "against current source on disk",
+                        )
+                    resolved_bases.append(base_obj)
+                is_td_bases = any(
+                    b is TypedDict or (isinstance(b, type) and is_typeddict(b))
+                    for b in resolved_bases
+                )
+                if is_td_bases:
+                    if not is_typeddict(cls_obj):
+                        return (
+                            False,
+                            f"base classes of helper class {cls_name!r} changed on disk",
+                        )
+                elif tuple(resolved_bases) != cls_obj.__bases__:
+                    return (
+                        False,
+                        f"base class list or MRO order of helper class {cls_name!r} "
+                        "changed on disk",
+                    )
+            elif not cls_node.decorator_list and cls_obj.__bases__ != (object,):
+                return (
+                    False,
+                    f"base classes of helper class {cls_name!r} changed on disk",
+                )
+            for kw in cls_node.keywords:
+                if kw.arg == "metaclass":
+                    ok_meta, meta_obj = _resolve_ast_base_object(kw.value, fn_globals)
+                    if not ok_meta or meta_obj is not type(cls_obj):
+                        return (
+                            False,
+                            f"metaclass of helper class {cls_name!r} changed on disk",
+                        )
+
         disk_methods: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+        disk_method_counts: dict[str, int] = {}
+        disk_nested_classes: set[str] = set()
         cls_assigns: dict[str, tuple[bool, Any]] = {}
         cls_env = dict(literal_assigns)
+        has_dynamic_body_stmt = False
         for c_stmt in cls_node.body:
             if isinstance(c_stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 disk_methods[c_stmt.name] = c_stmt
+                disk_method_counts[c_stmt.name] = disk_method_counts.get(c_stmt.name, 0) + 1
+            elif isinstance(c_stmt, ast.ClassDef):
+                disk_nested_classes.add(c_stmt.name)
             elif isinstance(c_stmt, ast.Assign):
                 for tgt in c_stmt.targets:
                     if isinstance(tgt, ast.Name):
@@ -1417,6 +1572,8 @@ def _verify_callable_matches_disk_bytes(
                         )
                         cls_assigns[tgt.id] = res
                         cls_env[tgt.id] = res
+                    else:
+                        has_dynamic_body_stmt = True
             elif isinstance(c_stmt, ast.AnnAssign) and isinstance(c_stmt.target, ast.Name):
                 if c_stmt.value is not None:
                     res = (
@@ -1426,6 +1583,17 @@ def _verify_callable_matches_disk_bytes(
                     )
                     cls_assigns[c_stmt.target.id] = res
                     cls_env[c_stmt.target.id] = res
+            elif isinstance(c_stmt, ast.Pass):
+                continue
+            elif (
+                isinstance(c_stmt, ast.Expr)
+                and isinstance(c_stmt.value, ast.Constant)
+                and (isinstance(c_stmt.value.value, str) or c_stmt.value.value is Ellipsis)
+            ):
+                continue
+            else:
+                has_dynamic_body_stmt = True
+
         for m_label, m_fn, m_kind in _class_member_functions(cls_obj):
             try:
                 m_file = inspect.getsourcefile(m_fn)
@@ -1484,19 +1652,60 @@ def _verify_callable_matches_disk_bytes(
                 return False, md_reason
 
         if cls_name in referenced_names and "@py_builtins" not in fn_globals:
+            if has_dynamic_body_stmt:
+                return (
+                    False,
+                    f"helper class {cls_name!r} contains dynamic body statements that cannot "
+                    "be certified against current source on disk",
+                )
             pydantic_fields = getattr(cls_obj, "__pydantic_fields__", None)
+            is_enum_cls = isinstance(cls_obj, type) and issubclass(cls_obj, enum.Enum)
+
+            # Check for newly added methods/properties on disk (not in loaded cls_obj.__dict__).
+            for m_name, m_count in disk_method_counts.items():
+                if m_name not in cls_obj.__dict__:
+                    return (
+                        False,
+                        f"class method {cls_name}.{m_name} was added on disk since module "
+                        "was loaded",
+                    )
+                loaded_member = cls_obj.__dict__[m_name]
+                if isinstance(loaded_member, property):
+                    loaded_slots = sum(
+                        1
+                        for slot_fn in (loaded_member.fget, loaded_member.fset, loaded_member.fdel)
+                        if slot_fn is not None
+                    )
+                    if loaded_slots != m_count:
+                        return (
+                            False,
+                            f"property accessors on {cls_name}.{m_name} changed on disk",
+                        )
+
+            # Check all AST-assigned class attributes (catches added AND modified attributes!).
             for attr_name, (is_static, disk_val) in cls_assigns.items():
                 if isinstance(pydantic_fields, Mapping) and attr_name in pydantic_fields:
                     continue
                 if attr_name not in cls_obj.__dict__:
-                    continue
+                    return (
+                        False,
+                        f"class attribute {cls_name}.{attr_name} was added on disk since "
+                        "module was loaded",
+                    )
                 runtime_attr = cls_obj.__dict__[attr_name]
-                if inspect.isfunction(runtime_attr) or isinstance(
+                if is_enum_cls and isinstance(runtime_attr, cls_obj):
+                    runtime_val = runtime_attr.value
+                elif inspect.isfunction(runtime_attr) or isinstance(
                     runtime_attr, (staticmethod, classmethod, property, type)
                 ):
-                    continue
+                    return (
+                        False,
+                        f"class member {cls_name}.{attr_name} kind changed on disk",
+                    )
+                else:
+                    runtime_val = runtime_attr
                 if is_static:
-                    if not _same_typed_value(runtime_attr, disk_val):
+                    if not _same_typed_value(runtime_val, disk_val):
                         return (
                             False,
                             f"class attribute {cls_name}.{attr_name} in memory differs from "
@@ -1507,6 +1716,31 @@ def _verify_callable_matches_disk_bytes(
                         False,
                         f"class attribute {cls_name}.{attr_name} uses a non-static expression "
                         "that cannot be certified against current source on disk",
+                    )
+
+            # Check for removed class attributes (present in cls_obj.__dict__, absent from AST).
+            for attr_name, runtime_attr in cls_obj.__dict__.items():
+                if attr_name in _SYNTHESIZED_CLASS_ATTRS or attr_name.startswith("__pydantic_"):
+                    continue
+                if inspect.isfunction(runtime_attr) or isinstance(
+                    runtime_attr, (staticmethod, classmethod, property)
+                ):
+                    continue
+                if isinstance(runtime_attr, type):
+                    if attr_name not in disk_nested_classes:
+                        return (
+                            False,
+                            f"nested class {cls_name}.{attr_name} was removed from disk "
+                            "since module was loaded",
+                        )
+                    continue
+                if isinstance(pydantic_fields, Mapping) and attr_name in pydantic_fields:
+                    continue
+                if attr_name not in cls_assigns:
+                    return (
+                        False,
+                        f"class attribute {cls_name}.{attr_name} was removed from disk "
+                        "since module was loaded",
                     )
 
     # Check referenced top-level assignments (both literal AND non-literal) on non-pytest modules.
