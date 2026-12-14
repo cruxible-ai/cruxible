@@ -195,13 +195,29 @@ class RowContext:
 
     # -- facts --------------------------------------------------------------
 
-    def facts(self, claim_ids: Iterable[str]) -> dict[str, dict[str, Any] | None]:
+    def facts(
+        self, claim_ids: Iterable[str], *, include_lineage: bool = False
+    ) -> dict[str, dict[str, Any] | None]:
         from cruxible_core.consumers.next import facts as next_facts
 
         claim_ids = tuple(claim_ids)
-        wanted = sorted({claim_id for claim_id in claim_ids if claim_id not in self._facts})
+        wanted = sorted(
+            {
+                claim_id
+                for claim_id in claim_ids
+                if claim_id not in self._facts
+                or (
+                    include_lineage
+                    and (cached := self._facts[claim_id]) is not None
+                    and cached["lineage_complete"] is not None
+                    and cached["lineage_digests"] is None
+                )
+            }
+        )
         if wanted:
-            found = next_facts._stored_facts(self.connection, wanted)
+            found = next_facts._stored_facts(
+                self.connection, wanted, include_lineage=include_lineage
+            )
             for claim_id in wanted:
                 self._facts[claim_id] = found.get(claim_id)
         return {claim_id: self._facts[claim_id] for claim_id in claim_ids}
@@ -798,6 +814,7 @@ def source_keys(context: RowContext, keys: Iterable[str]) -> dict[str, KeyRows |
     if not by_source:
         return found
     facts = context.facts(needed_ids)
+    facts.update(context.facts(by_source.keys(), include_lineage=True))
     for source_id, items in sorted(by_source.items()):
         source_fact = facts.get(source_id)
         if source_fact is None or source_fact["lineage_digests"] is None:
@@ -1154,11 +1171,13 @@ def snapshot_source_keys(context: RowContext, keys: Iterable[str]) -> dict[str, 
                 "c.section, c.source_kind, c.selector_json, c.whole, "
                 "f.subject_path, f.predicate "
                 "FROM claim_facts f "
-                "JOIN citation_commitments c ON c.claim_rowid = f.id "
+                "CROSS JOIN citation_commitments c "
+                "INDEXED BY citation_commitments_by_snapshot_source "
+                "ON c.source_id = ? AND c.claim_rowid = f.id AND c.source_kind = 'snapshot' "
                 "LEFT JOIN intern_digests sd ON sd.id = c.source_digest_id "
-                f"WHERE f.claim_id IN ({marks}) AND c.source_id = ? AND c.source_kind = 'snapshot' "
+                f"WHERE f.claim_id IN ({marks}) "
                 "ORDER BY f.claim_id, c.citation_id",
-                (*chunk, source_id),
+                (source_id, *chunk),
             ):
                 commitment = _build_commitment(row)
                 commitments_by_claim.setdefault(commitment.claim_identity, []).append(commitment)

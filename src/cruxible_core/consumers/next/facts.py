@@ -65,6 +65,7 @@ from cruxible_client.contracts.claims import (
     claim_artifact_digest,
     claim_citation_references,
     claim_path,
+    claim_polarity,
 )
 from cruxible_client.contracts.errors import CruxibleError
 from cruxible_client.contracts.primitives import canonical_json
@@ -144,7 +145,12 @@ if TYPE_CHECKING:
 #: 34: ``claim_facts_intern_updated`` trigger enabling in-place ``claim_facts``
 #: updates on Claim revisions without ``claim_lineage``/``fact_reads`` churn,
 #: and partial index ``door_events_examined_by_claim`` for O(1) ``_served_holds``.
-FORMAT = 34
+#: 35: covering partial index ``claim_facts_by_key_subject`` for O(1) subject-end
+#: key lookup over non-key siblings, ``claim_lineage_counts`` and
+#: ``source_dependents`` for O(1) revision/door lineage tracking, and
+#: ``door_events_unsure_holds`` + ``accepted_unsure_holds`` for hold-scoped
+#: ``_served_holds`` discovery under unrelated attestations.
+FORMAT = 35
 #: (<TEXT>, <CLAIM_ID>), and a due dispatch names its Line. A state built at 15 stores
 #: rows with the old commands and ids, so it must rebuild once. (15: subject-end entries
 #: per (end, pair) key; live key-object index.)
@@ -194,6 +200,8 @@ CREATE TABLE claim_facts (
 ) STRICT;
 CREATE INDEX claim_facts_by_slot ON claim_facts(res_slot_id,id);
 CREATE INDEX claim_facts_by_subject ON claim_facts(subject_path,lifecycle,id);
+CREATE INDEX claim_facts_by_key_subject ON claim_facts(subject_path,lifecycle,object_path)
+ WHERE is_key=1 AND object_path IS NOT NULL;
 CREATE INDEX claim_facts_by_key_object ON claim_facts(object_path,lifecycle,subject_path)
  WHERE is_key=1 AND object_path IS NOT NULL;
 CREATE INDEX claim_facts_by_support_expiry ON claim_facts(max_support_expiry_us)
@@ -207,6 +215,14 @@ CREATE TABLE claim_lineage (
  digest_id INTEGER NOT NULL, claim_rowid INTEGER NOT NULL, PRIMARY KEY(digest_id,claim_rowid)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX claim_lineage_by_claim ON claim_lineage(claim_rowid);
+CREATE TABLE claim_lineage_counts (
+ claim_rowid INTEGER PRIMARY KEY, count INTEGER NOT NULL CHECK(count>0)
+) STRICT;
+CREATE TABLE source_dependents (
+ source_rowid INTEGER NOT NULL, digest_id INTEGER NOT NULL, dep_rowid INTEGER NOT NULL,
+ PRIMARY KEY(source_rowid,digest_id,dep_rowid)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX source_dependents_by_dep ON source_dependents(dep_rowid,digest_id,source_rowid);
 CREATE TABLE claim_pins (
  target TEXT NOT NULL, claim_rowid INTEGER NOT NULL, PRIMARY KEY(target,claim_rowid)
 ) STRICT, WITHOUT ROWID;
@@ -256,6 +272,16 @@ CREATE INDEX door_events_by_claim ON door_events(claim_identity,chain_pos);
 CREATE INDEX door_events_examined_by_claim
  ON door_events(claim_identity,claim_artifact_digest,chain_pos)
  WHERE basis='examined_existing';
+CREATE INDEX door_events_unsure_holds
+ ON door_events(claim_identity,claim_artifact_digest,chain_pos)
+ WHERE basis='examined_existing' AND stance='unsure' AND current_at_append=1;
+CREATE TABLE accepted_unsure_holds (
+ path TEXT PRIMARY KEY,
+ claim_identity TEXT NOT NULL,
+ claim_artifact_digest TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE INDEX accepted_unsure_holds_by_claim
+ ON accepted_unsure_holds(claim_identity,claim_artifact_digest);
 CREATE TABLE citation_commitments (
  claim_rowid INTEGER NOT NULL, citation_id TEXT NOT NULL, commitment_digest BLOB NOT NULL,
  byte_length INTEGER NOT NULL, source_id TEXT, source_digest_id INTEGER, original_start INTEGER,
@@ -384,6 +410,28 @@ CREATE TRIGGER claim_lineage_intern_added AFTER INSERT ON claim_lineage BEGIN
 CREATE TRIGGER claim_lineage_intern_removed AFTER DELETE ON claim_lineage BEGIN
  UPDATE intern_digests SET ref_count=ref_count-1 WHERE id=old.digest_id;
  DELETE FROM intern_digests WHERE id=old.digest_id AND ref_count<=0; END;
+CREATE TRIGGER claim_lineage_count_added AFTER INSERT ON claim_lineage BEGIN
+ INSERT INTO claim_lineage_counts VALUES (new.claim_rowid,1)
+  ON CONFLICT(claim_rowid) DO UPDATE SET count=count+1; END;
+CREATE TRIGGER claim_lineage_count_removed AFTER DELETE ON claim_lineage BEGIN
+ DELETE FROM claim_lineage_counts WHERE claim_rowid=old.claim_rowid AND count<=1;
+ UPDATE claim_lineage_counts SET count=count-1 WHERE claim_rowid=old.claim_rowid AND count>1; END;
+CREATE TRIGGER source_dependents_lineage_added AFTER INSERT ON claim_lineage BEGIN
+ INSERT OR IGNORE INTO source_dependents(source_rowid,digest_id,dep_rowid)
+  SELECT new.claim_rowid,new.digest_id,ci.claim_rowid
+  FROM claim_inputs ci
+  WHERE ci.digest_id=new.digest_id AND ci.claim_rowid!=new.claim_rowid; END;
+CREATE TRIGGER source_dependents_lineage_removed AFTER DELETE ON claim_lineage BEGIN
+ DELETE FROM source_dependents
+  WHERE source_rowid=old.claim_rowid AND digest_id=old.digest_id; END;
+CREATE TRIGGER source_dependents_input_added AFTER INSERT ON claim_inputs BEGIN
+ INSERT OR IGNORE INTO source_dependents(source_rowid,digest_id,dep_rowid)
+  SELECT cl.claim_rowid,new.digest_id,new.claim_rowid
+  FROM claim_lineage cl
+  WHERE cl.digest_id=new.digest_id AND cl.claim_rowid!=new.claim_rowid; END;
+CREATE TRIGGER source_dependents_input_removed AFTER DELETE ON claim_inputs BEGIN
+ DELETE FROM source_dependents
+  WHERE dep_rowid=old.claim_rowid AND digest_id=old.digest_id; END;
 CREATE TRIGGER capture_bodies_intern_added AFTER INSERT ON capture_bodies BEGIN
  UPDATE intern_digests SET ref_count=ref_count+1 WHERE id=new.body_id;
  UPDATE intern_digests SET ref_count=ref_count+1 WHERE id=new.capture_id; END;
@@ -427,6 +475,7 @@ LAYER1_TABLES = (
     "capture_bodies",
     "claim_freshness",
     "door_events",
+    "accepted_unsure_holds",
     "citation_commitments",
     "citation_unavailable",
     "cited_source_counts",
@@ -1974,7 +2023,6 @@ def _try_incremental_revision_facts(
         or stored["verdict"] != "supported"
         or stored["currency"] != "current"
         or stored["lineage_complete"] != 1
-        or stored["lineage_digests"] is None
     ):
         return None
     at_us = utc_microseconds(at)
@@ -1997,8 +2045,8 @@ def _try_incremental_revision_facts(
     ):
         return None
 
-    prev_lineage = _json_list(stored["lineage_digests"])
-    if digest in prev_lineage or len(prev_lineage) > MAX_DEPENDENCY_LINEAGE_NODES:
+    prev_lineage_count = int(stored.get("lineage_count") or 0)
+    if not (1 <= prev_lineage_count <= MAX_DEPENDENCY_LINEAGE_NODES):
         return None
 
     summary = json.loads(str(stored["verdict_json"]))
@@ -2107,10 +2155,23 @@ def _try_incremental_revision_facts(
     )
     if predecessor is None:
         return None
+    prev_sm = predecessor.backing.source_mappings
+    curr_sm = claim.backing.source_mappings
     if (
-        statement.role != predecessor.statement.role
+        predecessor.statement.effective_from is not None
+        or predecessor.statement.effective_until is not None
+        or statement.role != predecessor.statement.role
+        or statement.subject != predecessor.statement.subject
+        or claim_polarity(statement) != claim_polarity(predecessor.statement)
+        or len(curr_sm) < len(prev_sm)
+        or (curr_sm[: len(prev_sm)] != prev_sm and not set(prev_sm).issubset(curr_sm))
+        or claim.backing.reducer_digest != predecessor.backing.reducer_digest
         or claim.backing.input_claim_digests != predecessor.backing.input_claim_digests
+        or claim.backing.procedure_evidence != predecessor.backing.procedure_evidence
+        or claim.backing.attestation_digests != predecessor.backing.attestation_digests
+        or bool(law_evidence.verified_attestations)
         or claim.pins != predecessor.pins
+        or (bool(stored.get("is_key")) and predecessor.lifecycle.predecessor_digest is None)
     ):
         return None
 
@@ -2131,6 +2192,8 @@ def _try_incremental_revision_facts(
     with instance.bind_accepted_projection(coordinate) as projection:
         proj_conn = projection.typed.connection
         if projection.typed.claim_attestations(identity, digest):
+            return None
+        if projection.typed.claim_attestations(identity, str(stored["artifact_digest"])):
             return None
         if (
             proj_conn.execute(
@@ -2295,6 +2358,22 @@ def _try_incremental_revision_facts(
     sorted_basis = tuple(sorted(basis_kinds))
     sorted_prov = tuple(sorted(provenance_grades))
     sorted_epist = tuple(sorted(epistemic_grades))
+    supporting_total = sum(sup for sup, _cur in domain_counts.values())
+    law_verdict = law_evidence.verdict_result
+    if law_verdict is not None and (
+        law_verdict.verdict != "supported"
+        or law_verdict.currency != "current"
+        or law_verdict.basis_kinds != sorted_basis
+        or law_verdict.authority_basis != ()
+        or law_verdict.provenance_grades != sorted_prov
+        or law_verdict.epistemic_grades != sorted_epist
+        or law_verdict.refusal_codes != ()
+        or len(law_verdict.control_components) != supporting_components
+        or len(law_verdict.supporting_evidence_digests) != supporting_total
+        or law_verdict.contradicting_evidence_digests != ()
+        or law_verdict.unsure_evidence_digests != ()
+    ):
+        return None
     new_verdict_json = _encode_verdict_summary_fields(
         statement_digest=new_statement_digest,
         rule_digest=law_evidence.adjudication_rule_digest,
@@ -2327,7 +2406,8 @@ def _try_incremental_revision_facts(
 
     row = dict(stored)
     row["artifact_digest"] = digest
-    row["lineage_digests"] = _json(sorted((*prev_lineage, digest)))
+    row["lineage_digests"] = None
+    row["lineage_count"] = prev_lineage_count + 1
     row["lineage_complete"] = 1
     row["verdict_json"] = new_verdict_json
     row["verdict"] = "supported"
@@ -2605,20 +2685,28 @@ def _claim_facts(
     lineage_digests: str | None = None
     lineage_complete: int | None = None
     lineage_extended_digest: str | None = None
-    if stored is not None and stored["artifact_digest"] == digest:
-        lineage_digests, lineage_complete = stored["lineage_digests"], stored["lineage_complete"]
+    lineage_count: int | None = None
+    if (
+        stored is not None
+        and stored["artifact_digest"] == digest
+        and stored["lineage_complete"] is not None
+        and int(stored.get("lineage_count") or 0) > 0
+    ):
+        lineage_digests = stored["lineage_digests"]
+        lineage_complete = stored["lineage_complete"]
+        lineage_count = int(stored["lineage_count"])
     elif (
         stored is not None
         and stored["lineage_complete"] == 1
-        and stored["lineage_digests"] is not None
         and claim.lifecycle.predecessor_digest == stored["artifact_digest"]
+        and digest != stored["artifact_digest"]
     ):
-        prev_lineage = _json_list(stored["lineage_digests"])
-        if digest not in prev_lineage and len(prev_lineage) <= MAX_DEPENDENCY_LINEAGE_NODES:
-            lineage_digests = _json(sorted((*prev_lineage, digest)))
+        prev_count = int(stored.get("lineage_count") or 0)
+        if 1 <= prev_count <= MAX_DEPENDENCY_LINEAGE_NODES:
             lineage_complete = 1
             lineage_extended_digest = digest
-    if lineage_digests is None:
+            lineage_count = prev_count + 1
+    if lineage_complete is None:
         try:
             lineages, incomplete = _bounded_claim_lineages(
                 instance,
@@ -2626,8 +2714,10 @@ def _claim_facts(
                 current_claims={path: claim},
                 history_reader=history_reader,
             )
-            lineage_digests = _json(sorted(set(lineages[path])))
+            lineage_list = sorted(set(lineages[path]))
+            lineage_digests = _json(lineage_list)
             lineage_complete = int(path not in incomplete)
+            lineage_count = len(lineage_list)
         except CruxibleError as exc:
             errors.append((_error_code(exc), str(exc)))
             raised.append(exc)
@@ -2707,6 +2797,7 @@ def _claim_facts(
         "claim_type_digest": type_digest,
         "input_digests": _json(sorted(claim.backing.input_claim_digests)),
         "lineage_digests": lineage_digests,
+        "lineage_count": 0 if lineage_count is None else lineage_count,
         "lineage_complete": lineage_complete,
         "verdict_json": verdict_json,
         "verdict": None if verdict is None else verdict.verdict,
@@ -2967,6 +3058,14 @@ class _Delta:
     mandates: dict[str, tuple[str, int] | None] = field(default_factory=dict)
     #: Claims whose ``claim_freshness`` rows changed in ``_apply_facts``.
     freshness_changed: set[str] = field(default_factory=set)
+    #: Accepted ``examined_existing`` ``unsure`` holds by attestation path (None = removed).
+    accepted_holds: dict[str, tuple[str, str] | None] = field(default_factory=dict)
+    #: Claims whose ``claim_lineage`` rows changed in ``_apply_facts``.
+    lineage_changed: set[str] = field(default_factory=set)
+    #: Pre-apply ``source -> {dep}`` edges from ``source_dependents`` for replaced Claims.
+    old_source_dependents: dict[str, set[str]] = field(default_factory=dict)
+    #: Pre-apply ``dep -> {source}`` edges from ``source_dependents`` for replaced Claims.
+    old_dep_sources: dict[str, set[str]] = field(default_factory=dict)
 
 
 def _rows(connection: sqlite3.Connection, sql: str, keys: Sequence[str]) -> list[tuple[Any, ...]]:
@@ -2982,7 +3081,10 @@ def _rows(connection: sqlite3.Connection, sql: str, keys: Sequence[str]) -> list
 
 
 def _stored_facts(
-    connection: sqlite3.Connection, claim_ids: Iterable[str]
+    connection: sqlite3.Connection,
+    claim_ids: Iterable[str],
+    *,
+    include_lineage: bool = True,
 ) -> dict[str, dict[str, Any]]:
     wanted = tuple(sorted(set(claim_ids)))
     if not wanted:
@@ -2993,12 +3095,13 @@ def _stored_facts(
         "f.subject_path,f.object_path,rs.slot,ct.digest,f.lineage_complete,"
         "f.verdict_json,f.verdict,f.currency,f.status,f.visible,f.max_support_expiry_us,"
         "f.set_args_json,f.lower_us,f.upper_us,f.error_code,f.error_detail,"
-        "f.citation_error,f.account_captures,f.is_key,ctc.cardinality "
+        "f.citation_error,f.account_captures,f.is_key,ctc.cardinality,clc.count "
         "FROM claim_facts f "
         "JOIN intern_digests ad ON ad.id=f.artifact_digest_id "
         "JOIN intern_slots rs ON rs.id=f.res_slot_id "
         "LEFT JOIN intern_digests ct ON ct.id=f.claim_type_id "
         "LEFT JOIN claim_type_cardinality ctc ON ctc.claim_type_id=f.claim_type_id "
+        "LEFT JOIN claim_lineage_counts clc ON clc.claim_rowid=f.id "
         "WHERE f.claim_id IN ({marks})",
         wanted,
     )
@@ -3014,13 +3117,14 @@ def _stored_facts(
     ):
         inputs_by_rowid[int(rowid)].append(_unpack_digest(raw_digest))
     lineage_by_rowid: dict[int, list[str]] = defaultdict(list)
-    for rowid, raw_digest in _int_rows(
-        connection,
-        "SELECT cl.claim_rowid,d.digest FROM claim_lineage cl "
-        "JOIN intern_digests d ON d.id=cl.digest_id WHERE cl.claim_rowid IN ({marks})",
-        rowids,
-    ):
-        lineage_by_rowid[int(rowid)].append(_unpack_digest(raw_digest))
+    if include_lineage:
+        for rowid, raw_digest in _int_rows(
+            connection,
+            "SELECT cl.claim_rowid,d.digest FROM claim_lineage cl "
+            "JOIN intern_digests d ON d.id=cl.digest_id WHERE cl.claim_rowid IN ({marks})",
+            rowids,
+        ):
+            lineage_by_rowid[int(rowid)].append(_unpack_digest(raw_digest))
     pins_by_rowid: dict[int, list[str]] = defaultdict(list)
     for rowid, target in _int_rows(
         connection,
@@ -3049,8 +3153,11 @@ def _stored_facts(
             "claim_type_digest": None if row[10] is None else _unpack_digest(row[10]),
             "input_digests": _json(sorted(inputs_by_rowid.get(rowid, ()))),
             "lineage_digests": (
-                None if lineage_complete is None else _json(sorted(lineage_by_rowid.get(rowid, ())))
+                None
+                if (not include_lineage or lineage_complete is None)
+                else _json(sorted(lineage_by_rowid.get(rowid, ())))
             ),
+            "lineage_count": 0 if row[27] is None else int(row[27]),
             "lineage_complete": lineage_complete,
             "verdict_json": row[12],
             "verdict": row[13],
@@ -3193,29 +3300,65 @@ def _claim_of_path(path: str) -> str | None:
     return None if match is None else f"Claim:{match.group(1)}"
 
 
-def _attestation_members(
-    instance: Any, paths: Iterable[str], oids: Iterable[str]
-) -> set[tuple[str, str, str]]:
-    """(Claim, basis, Claim artifact digest) of each accepted attestation member at these
-    paths, read from either end of the range."""
+def _attestation_changes(
+    instance: Any,
+    paths: Iterable[str],
+    *,
+    head_oid: str,
+    prev_oid: str,
+) -> tuple[set[tuple[str, str, str]], dict[str, tuple[str, str] | None]]:
+    """Accepted attestation members and ``examined_existing`` ``unsure`` holds at ``paths``."""
 
     from cruxible_client.contracts.accepted_attestations import parse_accepted_attestation
 
     members: set[tuple[str, str, str]] = set()
+    accepted_holds: dict[str, tuple[str, str] | None] = {}
     for path in paths:
-        for oid in oids:
-            content = instance.blob_at(oid, path)
-            if content is not None:
-                statement = parse_accepted_attestation(content, path=path).statement
-                members.add(
-                    (
-                        statement.claim_identity.qualified,
-                        statement.attestation_basis,
-                        statement.claim_artifact_digest,
-                    )
+        head_raw = instance.blob_at(head_oid, path)
+        prev_raw = instance.blob_at(prev_oid, path) if prev_oid else None
+        if head_raw is not None:
+            head_stmt = parse_accepted_attestation(head_raw, path=path).statement
+            members.add(
+                (
+                    head_stmt.claim_identity.qualified,
+                    head_stmt.attestation_basis,
+                    head_stmt.claim_artifact_digest,
                 )
-                break
-    return members
+            )
+            if head_stmt.attestation_basis == "examined_existing" and head_stmt.stance == "unsure":
+                accepted_holds[path] = (
+                    head_stmt.claim_identity.qualified,
+                    head_stmt.claim_artifact_digest,
+                )
+            else:
+                accepted_holds[path] = None
+        else:
+            accepted_holds[path] = None
+        if prev_raw is not None and prev_raw != head_raw:
+            prev_stmt = parse_accepted_attestation(prev_raw, path=path).statement
+            members.add(
+                (
+                    prev_stmt.claim_identity.qualified,
+                    prev_stmt.attestation_basis,
+                    prev_stmt.claim_artifact_digest,
+                )
+            )
+    return members, accepted_holds
+
+
+def _accepted_unsure_holds(
+    instance: Any, coordinate: AcceptedProjectionCoordinate
+) -> dict[str, tuple[str, str] | None]:
+    """Every accepted ``examined_existing`` ``unsure`` attestation at ``coordinate`` (rebuild)."""
+
+    holds: dict[str, tuple[str, str] | None] = {}
+    with instance.bind_accepted_projection(coordinate) as projection:
+        for path, claim_id, artifact_digest in projection.typed.connection.execute(
+            "SELECT path,claim_identity,claim_artifact_digest FROM attestations "
+            "WHERE basis='examined_existing' AND stance='unsure'"
+        ):
+            holds[str(path)] = (str(claim_id), str(artifact_digest))
+    return holds
 
 
 def _door_captures(
@@ -3449,6 +3592,8 @@ class _Touched:
     shells: set[str] = field(default_factory=set)
     #: Accepted attestation members the generations added or removed.
     members: set[tuple[str, str, str]] = field(default_factory=set)
+    #: Accepted ``examined_existing`` ``unsure`` hold updates by attestation path.
+    accepted_holds: dict[str, tuple[str, str] | None] = field(default_factory=dict)
     #: Subject and ClaimType member paths the generations changed.
     referents: set[str] = field(default_factory=set)
     #: Governed SourceRegistration source_ids the generations changed.
@@ -3496,6 +3641,7 @@ def _touched(
     keys: set[str] = set()
     shells: set[str] = set()
     members: set[tuple[str, str, str]] = set()
+    accepted_holds: dict[str, tuple[str, str] | None] = {}
     referents: set[str] = set()
     sources: set[str] = set()
     eval_row = connection.execute("SELECT evaluated_at FROM cursors").fetchone()
@@ -3572,8 +3718,11 @@ def _touched(
                 sources.add(path.removeprefix("sources/")[:-5])
             elif path.startswith("attestations/"):
                 attested.append(path)
-        members = _attestation_members(
-            instance, attested, (heads.generation_oid, cursors.generation_oid)
+        members, accepted_holds = _attestation_changes(
+            instance,
+            attested,
+            head_oid=heads.generation_oid,
+            prev_oid=cursors.generation_oid,
         )
         # A member is a verdict input of its Claim's version.
         for claim_id, _basis, _digest in members:
@@ -3725,6 +3874,7 @@ def _touched(
         landed=landed,
         shells=shells,
         members=members,
+        accepted_holds=accepted_holds,
         referents=referents,
         sources=sources,
         attachment_changes=attachment_changes,
@@ -3987,6 +4137,7 @@ def _rebuild(instance: Any, heads: ReadHeads, *, at: datetime) -> _Delta:
     delta.reobs = heads.reobs
     delta.subjects, delta.mandates = _shells(instance, heads.coordinate, None)
     delta.non_workspace_sources = _non_workspace_sources(instance, heads.coordinate, None)
+    delta.accepted_holds = _accepted_unsure_holds(instance, heads.coordinate)
     return delta
 
 
@@ -4040,7 +4191,12 @@ def _apply_facts(
     """
 
     def _maybe_dirty_snapshot(
-        claim_id: str, source_id: Any, source_digest: str | None, source_kind: Any
+        claim_id: str,
+        source_id: Any,
+        source_digest: str | None,
+        source_kind: Any,
+        *,
+        removed: bool = False,
     ) -> None:
         if source_id is None or source_kind != "snapshot":
             return
@@ -4049,10 +4205,24 @@ def _apply_facts(
             snapshot_digest is None
             or source_digest is None
             or snapshot_digest(sid) != source_digest
+            or (
+                removed
+                and (
+                    sid in delta.sources
+                    or connection.execute(
+                        "SELECT 1 FROM row_keys WHERE family=? AND key=?",
+                        (rows.SNAPSHOT_SOURCE, rows.snapshot_source_claim_key(sid, claim_id)),
+                    ).fetchone()
+                    is not None
+                )
+            )
         ):
             delta.snapshot_source_claims.add((sid, claim_id))
 
     moved: set[str] = set()
+    delta.lineage_changed.clear()
+    delta.old_source_dependents.clear()
+    delta.old_dep_sources.clear()
     replaced = sorted(delta.removed | set(delta.facts))
     stored_meta = {
         str(row[0]): (int(row[1]), row[2], int(row[3]), int(row[4]), row[5], row[6], row[7], row[8])
@@ -4086,6 +4256,44 @@ def _apply_facts(
             continue
         diff_ids.append(identity)
 
+    # Snapshot pre-apply source-dependent edges for any existing Claim whose
+    # lineage/inputs/facts may actually change (skipping pure skip_fact_update patches).
+    mutating_rowids = sorted(
+        {
+            *full_delete_rowids,
+            *(stored_meta[identity][0] for identity in diff_ids),
+            *(
+                stored_meta[identity][0]
+                for identity in patch_ids
+                if not (
+                    (p := delta.facts[identity].incremental_patch) is not None
+                    and p.skip_fact_update
+                )
+            ),
+        }
+    )
+    if mutating_rowids:
+        for src_id, dep_id in _int_rows(
+            connection,
+            "SELECT DISTINCT sf.claim_id,df.claim_id "
+            "FROM source_dependents sd "
+            "JOIN claim_facts sf ON sf.id=sd.source_rowid "
+            "JOIN claim_facts df ON df.id=sd.dep_rowid "
+            "WHERE sd.source_rowid IN ({marks})",
+            mutating_rowids,
+        ):
+            delta.old_source_dependents.setdefault(str(src_id), set()).add(str(dep_id))
+        for src_id, dep_id in _int_rows(
+            connection,
+            "SELECT DISTINCT sf.claim_id,df.claim_id "
+            "FROM source_dependents sd INDEXED BY source_dependents_by_dep "
+            "JOIN claim_facts sf ON sf.id=sd.source_rowid "
+            "JOIN claim_facts df ON df.id=sd.dep_rowid "
+            "WHERE sd.dep_rowid IN ({marks})",
+            mutating_rowids,
+        ):
+            delta.old_dep_sources.setdefault(str(dep_id), set()).add(str(src_id))
+
     # Run all deletes BEFORE interning new keys/digests so zero-ref reclamation triggers
     # never invalidate an intern cache entry used by a subsequent insert.
     full_delete_rowids.sort()
@@ -4104,6 +4312,7 @@ def _apply_facts(
                 snap_row[1],
                 None if snap_row[2] is None else _unpack_digest(snap_row[2]),
                 "snapshot",
+                removed=True,
             )
         for table in (
             "fact_reads",
@@ -4145,6 +4354,7 @@ def _apply_facts(
                     snap_row[0],
                     None if snap_row[1] is None else _unpack_digest(snap_row[1]),
                     "snapshot",
+                    removed=True,
                 )
             connection.execute(
                 "DELETE FROM citation_commitments WHERE claim_rowid=? AND citation_id=?",
@@ -4215,12 +4425,8 @@ def _apply_facts(
         same_artifact = new_art_id_lookup == old_art_id
         if facts.lineage_extended_digest is not None:
             diff_add_lineage.append((claim_rowid, facts.lineage_extended_digest))
-        elif not (
-            same_artifact
-            and old_lc == row["lineage_complete"]
-            and old_err is None
-            and row["error_code"] is None
-        ):
+            delta.lineage_changed.add(identity)
+        elif row["lineage_digests"] is not None:
             existing_lineage = {
                 _unpack_digest(l_row[0]): int(l_row[1])
                 for l_row in connection.execute(
@@ -4238,9 +4444,16 @@ def _apply_facts(
                     "DELETE FROM claim_lineage WHERE digest_id=? AND claim_rowid=?",
                     ((d_id, claim_rowid) for d_id in sorted(remove_lin_ids)),
                 )
+                delta.lineage_changed.add(identity)
             for d_str in sorted(desired_lineage):
                 if d_str not in existing_lineage:
                     diff_add_lineage.append((claim_rowid, d_str))
+                    delta.lineage_changed.add(identity)
+        elif row["lineage_complete"] is None and old_lc is not None:
+            if connection.execute(
+                "DELETE FROM claim_lineage WHERE claim_rowid=?", (claim_rowid,)
+            ).rowcount:
+                delta.lineage_changed.add(identity)
         if not (same_artifact and old_err is None and row["error_code"] is None):
             existing_inputs = {
                 _unpack_digest(i_row[0]): int(i_row[1])
@@ -4310,6 +4523,7 @@ def _apply_facts(
                     old_cit[3],
                     None if old_cit[4] is None else str(old_cit[4]),
                     old_cit[10],
+                    removed=True,
                 )
                 connection.execute(
                     "DELETE FROM citation_commitments WHERE claim_rowid=? AND citation_id=?",
@@ -4656,10 +4870,12 @@ def _apply_facts(
             )
         for f_item in patch.add_freshness:
             _stage_freshness(claim_rowid, f_item)
-        for lin_digest in patch.add_lineage_digests:
-            claim_lineage_rows.append(
-                (_intern_digest(connection, lin_digest, digest_cache), claim_rowid)
-            )
+        if patch.add_lineage_digests:
+            delta.lineage_changed.add(identity)
+            for lin_digest in patch.add_lineage_digests:
+                claim_lineage_rows.append(
+                    (_intern_digest(connection, lin_digest, digest_cache), claim_rowid)
+                )
 
     # Path 2 staged inserts.
     for claim_rowid, key in diff_add_reads:
@@ -4922,6 +5138,12 @@ def _apply_facts(
         connection.execute("DELETE FROM mandate_expiries WHERE path=?", (path,))
         if mandate is not None:
             connection.execute("INSERT INTO mandate_expiries VALUES (?,?,?)", (path, *mandate))
+    for path, hold in sorted(delta.accepted_holds.items()):
+        connection.execute("DELETE FROM accepted_unsure_holds WHERE path=?", (path,))
+        if hold is not None:
+            connection.execute(
+                "INSERT INTO accepted_unsure_holds VALUES (?,?,?)", (path, hold[0], hold[1])
+            )
     return moved
 
 
@@ -4963,6 +5185,8 @@ def _clear(connection: sqlite3.Connection) -> None:
     for table in (
         *TABLES,
         *_INTERN_TABLES,
+        "claim_lineage_counts",
+        "source_dependents",
         "claim_reobs_sync",
         "claim_type_cardinality",
         "cursors",
@@ -4998,7 +5222,7 @@ _SOURCE_READS = (
     "path",
     "artifact_digest",
     "lifecycle",
-    "lineage_digests",
+    "lineage_count",
     "lineage_complete",
     "visible",
     "verdict",
@@ -5047,14 +5271,11 @@ def _dirty_keys(
 
     keys: set[tuple[str, str]] = set()
     replaced = set(delta.facts) | delta.removed
-    after = _stored_facts(connection, replaced)
+    after = _stored_facts(connection, replaced, include_lineage=False)
     res_slots: set[str] = set()
     conflict_slots: set[str] = set()
-    source_digests: dict[str, set[str]] = defaultdict(set)
     source_ids: set[str] = set()
-    dep_digests: dict[str, set[str]] = defaultdict(set)
-    old_source_digests: dict[str, set[str]] = defaultdict(set)
-    old_dep_digests: dict[str, set[str]] = defaultdict(set)
+    dep_ids: set[str] = set()
     for identity in replaced:
         old, new = delta.before.get(identity), after.get(identity)
         if _moved(old, new, _THRESHOLD_READS) or (
@@ -5065,15 +5286,8 @@ def _dirty_keys(
             keys.add((rows.THRESHOLD, identity))
         if _moved(old, new, _DOOR_READS):
             keys.add((rows.DOOR, identity))
-        if _moved(old, new, _SOURCE_READS):
+        if _moved(old, new, _SOURCE_READS) or identity in delta.lineage_changed:
             source_ids.add(identity)
-            for side in (old, new):
-                if side is not None:
-                    for digest in _json_list(side["lineage_digests"]):
-                        source_digests[digest].add(identity)
-            if old is not None:
-                for digest in _json_list(old["lineage_digests"]):
-                    old_source_digests[digest].add(identity)
         if _moved(old, new, _SLOT_READS) or identity in delta.freshness_changed:
             for side in (old, new):
                 if side is not None and side["lifecycle"] == "live":
@@ -5083,17 +5297,13 @@ def _dirty_keys(
                         res_slots.add(str(side["res_slot"]))
                         conflict_slots.add(str(side["conflict_slot"]))
         if _moved(old, new, _DEPENDENT_READS):
+            dep_ids.add(identity)
             for side in (old, new):
                 if side is not None:
-                    for digest in _json_list(side["input_digests"]):
-                        dep_digests[digest].add(identity)
                     for target in _json_list(side["pin_targets"]):
                         if target.startswith("Claim:") and target != identity:
                             keys.add((rows.SOURCE, rows.source_edge_key(target, identity)))
-            if old is not None:
-                for digest in _json_list(old["input_digests"]):
-                    old_dep_digests[digest].add(identity)
-    for row in _stored_facts(connection, moved - replaced).values():
+    for row in _stored_facts(connection, moved - replaced, include_lineage=False).values():
         if row["lifecycle"] == "live":
             if row.get("cardinality") == "many":
                 keys.add((rows.SLOT_CLAIM, str(row["claim_id"])))
@@ -5144,22 +5354,25 @@ def _dirty_keys(
             tuple(sorted(f"capture:{digest}" for digest in delta.landed)),
         )
     )
-    if source_digests:
-        sd_map = _lookup_digest_ids(connection, tuple(sorted(source_digests)))
-        if sd_map:
-            id_to_digest = {ident: digest for digest, ident in sd_map.items()}
-            for digest_id, dep_id in _int_rows(
-                connection,
-                "SELECT ci.digest_id,f.claim_id FROM claim_inputs ci "
-                "JOIN claim_facts f ON f.id=ci.claim_rowid "
-                "WHERE ci.digest_id IN ({marks})",
-                tuple(sorted(id_to_digest)),
-            ):
-                dep = str(dep_id)
-                for src in source_digests[id_to_digest[int(digest_id)]]:
-                    if src != dep:
-                        keys.add((rows.SOURCE, rows.source_edge_key(src, dep)))
     if source_ids:
+        for src in source_ids:
+            for dep in delta.old_source_dependents.get(src, ()):
+                if src != dep:
+                    keys.add((rows.SOURCE, rows.source_edge_key(src, dep)))
+        post_source_rowids = sorted(int(after[src]["_rowid"]) for src in source_ids if src in after)
+        if post_source_rowids:
+            for src_id, dep_id in _int_rows(
+                connection,
+                "SELECT DISTINCT sf.claim_id,df.claim_id "
+                "FROM source_dependents sd "
+                "JOIN claim_facts sf ON sf.id=sd.source_rowid "
+                "JOIN claim_facts df ON df.id=sd.dep_rowid "
+                "WHERE sd.source_rowid IN ({marks})",
+                post_source_rowids,
+            ):
+                src, dep = str(src_id), str(dep_id)
+                if src != dep:
+                    keys.add((rows.SOURCE, rows.source_edge_key(src, dep)))
         for target, dep_id in _rows(
             connection,
             "SELECT cp.target,f.claim_id FROM claim_pins cp "
@@ -5170,24 +5383,23 @@ def _dirty_keys(
             src, dep = str(target), str(dep_id)
             if src != dep:
                 keys.add((rows.SOURCE, rows.source_edge_key(src, dep)))
-    if dep_digests:
-        dd_map = _lookup_digest_ids(connection, tuple(sorted(dep_digests)))
-        if dd_map:
-            id_to_digest = {ident: digest for digest, ident in dd_map.items()}
-            for digest_id, src_id in _int_rows(
+    if dep_ids:
+        for dep in dep_ids:
+            for src in delta.old_dep_sources.get(dep, ()):
+                if src != dep:
+                    keys.add((rows.SOURCE, rows.source_edge_key(src, dep)))
+        post_dep_rowids = sorted(int(after[dep]["_rowid"]) for dep in dep_ids if dep in after)
+        if post_dep_rowids:
+            for src_id, dep_id in _int_rows(
                 connection,
-                "SELECT cl.digest_id,f.claim_id FROM claim_lineage cl "
-                "JOIN claim_facts f ON f.id=cl.claim_rowid "
-                "WHERE cl.digest_id IN ({marks})",
-                tuple(sorted(id_to_digest)),
+                "SELECT DISTINCT sf.claim_id,df.claim_id "
+                "FROM source_dependents sd INDEXED BY source_dependents_by_dep "
+                "JOIN claim_facts sf ON sf.id=sd.source_rowid "
+                "JOIN claim_facts df ON df.id=sd.dep_rowid "
+                "WHERE sd.dep_rowid IN ({marks})",
+                post_dep_rowids,
             ):
-                src = str(src_id)
-                for dep in dep_digests[id_to_digest[int(digest_id)]]:
-                    if src != dep:
-                        keys.add((rows.SOURCE, rows.source_edge_key(src, dep)))
-    for digest in set(old_source_digests) & set(old_dep_digests):
-        for src in old_source_digests[digest]:
-            for dep in old_dep_digests[digest]:
+                src, dep = str(src_id), str(dep_id)
                 if src != dep:
                     keys.add((rows.SOURCE, rows.source_edge_key(src, dep)))
     keys.update(
@@ -5254,7 +5466,9 @@ def _subject_end_keys(
         (str(row[0]), str(row[1]))
         for row in _rows(
             connection,
-            "SELECT object_path,subject_path FROM claim_facts WHERE is_key=1 AND lifecycle='live' "
+            "SELECT object_path,subject_path FROM claim_facts "
+            "INDEXED BY claim_facts_by_key_subject "
+            "WHERE is_key=1 AND lifecycle='live' "
             "AND object_path IS NOT NULL AND subject_path IN ({marks})",
             subjects,
         )
@@ -5426,10 +5640,10 @@ def _settle(
             instance,
             ClaimVerdictReadContext(instance, coordinate),
             again,
-            _stored_facts(connection, again),
+            _stored_facts(connection, again, include_lineage=False),
             at=at,
             every_slot=False,
-            load=lambda claim_ids: _stored_facts(connection, claim_ids),
+            load=lambda claim_ids: _stored_facts(connection, claim_ids, include_lineage=False),
             door=_door_captures((), lambda claim_ids: _stored_door_captures(connection, claim_ids)),
         )
         keys |= _dirty_keys(
@@ -5526,7 +5740,7 @@ def _load_facts(instance: Any, claim_ids: Sequence[str]) -> dict[str, dict[str, 
     with _STATE.open(instance, create=False) as connection:
         if connection is None:
             raise _StateGone
-        return _stored_facts(connection, claim_ids)
+        return _stored_facts(connection, claim_ids, include_lineage=False)
 
 
 @dataclass(frozen=True)
@@ -5572,19 +5786,19 @@ def _changes(
     door_stored: Callable[[Sequence[str]], dict[str, set[str]]]
     if connection is not None:
         touched = _touched(instance, connection, original, heads, door_rows, now=now)
-        stored = _stored_facts(connection, touched.claims)
+        stored = _stored_facts(connection, touched.claims, include_lineage=False)
         attachment_changes = _prefetch_attachment_state(
             connection, stored, touched.attachment_changes
         )
         revision_states = _prefetch_revision_state(connection, stored, touched.revision_only_claims)
-        load = partial(_stored_facts, connection)
+        load = partial(_stored_facts, connection, include_lineage=False)
         door_stored = partial(_stored_door_captures, connection)
     else:
         with _STATE.open(instance, create=False) as opened:
             if opened is None or _read_cursors(opened) != original:
                 raise _StateGone
             touched = _touched(instance, opened, original, heads, door_rows, now=now, swept=swept)
-            stored = _stored_facts(opened, touched.claims)
+            stored = _stored_facts(opened, touched.claims, include_lineage=False)
             attachment_changes = _prefetch_attachment_state(
                 opened, stored, touched.attachment_changes
             )
@@ -5611,6 +5825,7 @@ def _changes(
     delta.reobs = touched.reobs
     delta.landed = touched.landed
     delta.members = touched.members
+    delta.accepted_holds = touched.accepted_holds
     delta.referents = touched.referents
     delta.sources = touched.sources
     if touched.shells:
@@ -6544,129 +6759,98 @@ def _served_holds(
         )
 
     limit = len(named_claims) + 1
+    candidate_ids: set[str] = set()
     door_scan = connection.execute(
-        "SELECT claim_identity,claim_artifact_digest,chain_pos,event_digest "
-        "FROM door_events WHERE basis='examined_existing' LIMIT ?",
+        "SELECT DISTINCT claim_identity FROM door_events INDEXED BY door_events_unsure_holds "
+        "WHERE basis='examined_existing' AND stance='unsure' AND current_at_append=1 LIMIT ?",
         (limit,),
     ).fetchall()
-    door_overflow = len(door_scan) >= limit
-    door_candidates: list[tuple[str, str, int, str]] = (
-        []
-        if door_overflow
-        else [
-            (str(r[0]), str(r[1]), int(r[2]), str(r[3]))
-            for r in door_scan
-            if str(r[0]) in named_claims
-        ]
-    )
+    if len(door_scan) >= limit:
+        candidate_ids.update(
+            str(r[0])
+            for r in _rows(
+                connection,
+                "SELECT DISTINCT claim_identity FROM door_events "
+                "INDEXED BY door_events_unsure_holds "
+                "WHERE basis='examined_existing' AND stance='unsure' AND current_at_append=1 "
+                "AND claim_identity IN ({marks})",
+                tuple(sorted(named_claims)),
+            )
+        )
+    else:
+        candidate_ids.update(str(r[0]) for r in door_scan if str(r[0]) in named_claims)
+
+    att_scan = connection.execute(
+        "SELECT DISTINCT claim_identity FROM accepted_unsure_holds "
+        "INDEXED BY accepted_unsure_holds_by_claim LIMIT ?",
+        (limit,),
+    ).fetchall()
+    if len(att_scan) >= limit:
+        candidate_ids.update(
+            str(r[0])
+            for r in _rows(
+                connection,
+                "SELECT DISTINCT claim_identity FROM accepted_unsure_holds "
+                "INDEXED BY accepted_unsure_holds_by_claim "
+                "WHERE claim_identity IN ({marks})",
+                tuple(sorted(named_claims)),
+            )
+        )
+    else:
+        candidate_ids.update(str(r[0]) for r in att_scan if str(r[0]) in named_claims)
+
+    if not candidate_ids:
+        return _Holds(
+            instance,
+            coordinate=coordinate,
+            claims=(),
+            claim_versions={},
+            door_events=(),
+            evaluation_time=evaluation_time,
+            accepted=(),
+        )
+
+    claim_versions: dict[str, tuple[str, str]] = {}
+    for row in _rows(
+        connection,
+        "SELECT f.claim_id,ad.digest,f.predicate FROM claim_facts f "
+        "JOIN intern_digests ad ON ad.id=f.artifact_digest_id "
+        "WHERE f.lifecycle='live' AND f.claim_id IN ({marks})",
+        tuple(sorted(candidate_ids)),
+    ):
+        claim_versions[str(row[0])] = (_unpack_digest(row[1]), str(row[2]))
+
+    if not claim_versions:
+        return _Holds(
+            instance,
+            coordinate=coordinate,
+            claims=(),
+            claim_versions={},
+            door_events=(),
+            evaluation_time=evaluation_time,
+            accepted=(),
+        )
+
+    digests: list[tuple[int, str]] = []
+    version_pairs = tuple((cid, art_d) for cid, (art_d, _pred) in sorted(claim_versions.items()))
+    for cid, art_d in version_pairs:
+        for pos, ev_d in connection.execute(
+            "SELECT chain_pos,event_digest FROM door_events "
+            "INDEXED BY door_events_examined_by_claim "
+            "WHERE basis='examined_existing' AND claim_identity=? AND claim_artifact_digest=?",
+            (cid, art_d),
+        ):
+            digests.append((int(pos), str(ev_d)))
 
     accepted: list[Any] = []
-    digests: list[tuple[int, str]] = []
     with instance.bind_accepted_projection(coordinate) as projection:
-        proj_conn = projection.typed.connection
-        has_any_att = proj_conn.execute("SELECT 1 FROM attestations LIMIT 1").fetchone() is not None
-        att_overflow = False
-        att_candidates: set[tuple[str, str]] = set()
-        if has_any_att:
-            att_scan = proj_conn.execute(
-                "SELECT claim_identity,claim_artifact_digest,basis FROM attestations LIMIT ?",
-                (limit,),
-            ).fetchall()
-            att_overflow = len(att_scan) >= limit
-            if not att_overflow:
-                att_candidates = {
-                    (str(r[0]), str(r[1]))
-                    for r in att_scan
-                    if str(r[2]) == "examined_existing" and str(r[0]) in named_claims
-                }
-
-        if not door_overflow and not att_overflow and not door_candidates and not att_candidates:
-            return _Holds(
-                instance,
-                coordinate=coordinate,
-                claims=(),
-                claim_versions={},
-                door_events=(),
-                evaluation_time=evaluation_time,
-                accepted=(),
-            )
-
-        target_ids = (
-            sorted(named_claims)
-            if (door_overflow or att_overflow)
-            else sorted({r[0] for r in door_candidates} | {pair[0] for pair in att_candidates})
-        )
-        claim_versions: dict[str, tuple[str, str]] = {}
-        for row in _rows(
-            connection,
-            "SELECT f.claim_id,ad.digest,f.predicate FROM claim_facts f "
-            "JOIN intern_digests ad ON ad.id=f.artifact_digest_id "
-            "WHERE f.lifecycle='live' AND f.claim_id IN ({marks})",
-            tuple(target_ids),
-        ):
-            claim_versions[str(row[0])] = (_unpack_digest(row[1]), str(row[2]))
-
-        if not claim_versions:
-            return _Holds(
-                instance,
-                coordinate=coordinate,
-                claims=(),
-                claim_versions={},
-                door_events=(),
-                evaluation_time=evaluation_time,
-                accepted=(),
-            )
-
-        if not door_overflow:
-            digests = [
-                (pos, ev_d)
-                for cid, art_d, pos, ev_d in door_candidates
-                if (cv := claim_versions.get(cid)) is not None and cv[0] == art_d
-            ]
-        else:
-            version_pairs = tuple(
-                (cid, art_d) for cid, (art_d, _pred) in sorted(claim_versions.items())
-            )
-            for start in range(0, len(version_pairs), 400):
-                chunk = version_pairs[start : start + 400]
-                digests.extend(
-                    (int(r[0]), str(r[1]))
-                    for r in connection.execute(
-                        "SELECT chain_pos,event_digest FROM door_events "
-                        "WHERE basis='examined_existing' "
-                        "AND (claim_identity,claim_artifact_digest) "
-                        "IN (VALUES " + ",".join("(?,?)" for _ in chunk) + ")",
-                        tuple(value for pair in chunk for value in pair),
-                    )
-                )
-
-        if not att_overflow:
-            matched_att_versions = tuple(
-                sorted(
-                    pair
-                    for pair in att_candidates
-                    if (cv := claim_versions.get(pair[0])) is not None and cv[0] == pair[1]
+        for start in range(0, len(version_pairs), 400):
+            accepted.extend(
+                projection.typed.claim_attestations(
+                    basis="examined_existing",
+                    claim_versions=version_pairs[start : start + 400],
                 )
             )
-            if matched_att_versions:
-                for start in range(0, len(matched_att_versions), 400):
-                    accepted.extend(
-                        projection.typed.claim_attestations(
-                            basis="examined_existing",
-                            claim_versions=matched_att_versions[start : start + 400],
-                        )
-                    )
-        else:
-            version_pairs = tuple(
-                (cid, art_d) for cid, (art_d, _pred) in sorted(claim_versions.items())
-            )
-            for start in range(0, len(version_pairs), 400):
-                accepted.extend(
-                    projection.typed.claim_attestations(
-                        basis="examined_existing",
-                        claim_versions=version_pairs[start : start + 400],
-                    )
-                )
 
     events = (
         instance.claim_attestation_evidence_store().event_pairs(
