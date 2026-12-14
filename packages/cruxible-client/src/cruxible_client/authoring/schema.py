@@ -2440,6 +2440,20 @@ def from_wire_claim_value(info: SubjectFieldInfo, value: Any) -> Any:
     """Convert a decoded Claim literal/subject value into its typed Python runtime value."""
     if value is None:
         return None
+    if isinstance(info.field_type, ListType) and isinstance(value, list):
+        item_info = SubjectFieldInfo(
+            name=info.name,
+            predicate=info.predicate,
+            annotation=info.annotation,
+            field_type=info.field_type.item,
+            cardinality="one",
+            optional=False,
+            is_ref=info.is_ref,
+            ref_kinds=info.ref_kinds,
+            spec=FieldSpec(),
+            ref_models=info.ref_models,
+        )
+        return [from_wire_claim_value(item_info, item) for item in value]
     if info.is_ref:
         if isinstance(value, Ref):
             if value._model is None:

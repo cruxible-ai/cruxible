@@ -633,14 +633,45 @@ def list_kind_rows(
     if not subject_ids:
         return []
     paths = [f"subjects/{clean_kind}/{sid}.json" for sid in subject_ids]
-    claims_map, _coord = _fetch_live_claims_for_subjects(
+    claims_map, coord = _fetch_live_claims_for_subjects(
         cx, paths, at=read_at, evaluation_time=read_eval_time
     )
     prefix = f"{clean_kind}."
+    orient_at: AcceptedCoordinate | str | None = (
+        coord
+        if coord is not None
+        else (
+            read_at
+            if isinstance(read_at, (AcceptedCoordinate, str)) or read_at is None
+            else getattr(read_at, "git_oid", None)
+        )
+    )
+    many_field_names: set[str] = set()
+    predicate_cardinality: dict[str, Literal["one", "many"]] = {}
+    try:
+        orient_page = cx._client.orient(
+            cx._instance_id,
+            kind=clean_kind,
+            at=orient_at,
+            surface="sdk",
+        )
+    except (ReadRefusalError, CruxibleError):
+        orient_page = None
+    if orient_page is not None and orient_page.kind_detail is not None:
+        for pred_info in orient_page.kind_detail.predicates:
+            predicate_cardinality[pred_info.predicate] = pred_info.cardinality
+            if pred_info.cardinality == "many":
+                fname = (
+                    pred_info.predicate.removeprefix(prefix)
+                    if pred_info.predicate.startswith(prefix)
+                    else pred_info.predicate
+                )
+                many_field_names.add(fname)
     rows: list[dict[str, Any]] = []
     for sid in subject_ids:
         views = claims_map.get(f"subjects/{clean_kind}/{sid}.json", ())
         grouped: dict[str, list[ClaimView]] = {}
+        field_predicates: dict[str, str] = {}
         for view in views:
             if view.lifecycle_state != "live":
                 continue
@@ -650,11 +681,17 @@ def list_kind_rows(
                 else view.predicate
             )
             grouped.setdefault(field_name, []).append(view)
+            field_predicates.setdefault(field_name, view.predicate)
         row: dict[str, Any] = {"subject_id": sid}
+        for field_name in sorted(many_field_names):
+            row[field_name] = []
         for field_name in sorted(grouped):
             items = sorted(grouped[field_name], key=lambda v: v.claim_id)
             non_null = [item.value for item in items if item.object_kind != "none"]
-            if len(items) == 1:
+            cardinality = predicate_cardinality.get(field_predicates[field_name])
+            if cardinality == "many" or field_name in many_field_names:
+                row[field_name] = non_null
+            elif len(items) == 1:
                 if non_null:
                     row[field_name] = non_null[0]
             elif non_null:
