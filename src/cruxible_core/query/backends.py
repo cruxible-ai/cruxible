@@ -149,6 +149,7 @@ class ClaimQueryFactsV1(_StrictQueryBackendModel):
     subjects: tuple[AcceptedSubject, ...] = ()
     claims: tuple[ClaimFactRowV1, ...] = ()
     providers: tuple[ProviderAny, ...] = ()
+    many_predicates: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
 
     @field_validator("subjects")
     @classmethod
@@ -172,6 +173,13 @@ class ClaimQueryFactsV1(_StrictQueryBackendModel):
         names = tuple(item.identity.qualified for item in value)
         if names != byte_sorted(names):
             raise ValueError("accepted query Provider facts must be sorted and unique by identity")
+        return value
+
+    @field_validator("many_predicates")
+    @classmethod
+    def _many_predicates(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if value != byte_sorted(value):
+            raise ValueError("accepted query many_predicates must be sorted and unique")
         return value
 
 

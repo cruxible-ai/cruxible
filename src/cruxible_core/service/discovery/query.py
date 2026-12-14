@@ -429,6 +429,7 @@ class _AcceptedQueryFactsRead:
             usable_shared.rows if usable_shared is not None else {}
         )
         self._results: dict[bool, ClaimQueryFactsV1] = {}
+        self._many_predicates: tuple[str, ...] = ()
 
     def _reachable_subject_paths(self, rows: list[ClaimFactRowV1]) -> tuple[str, ...]:
         """The Subjects this evaluation can read: all of them, or a served query's reach.
@@ -646,6 +647,29 @@ class _AcceptedQueryFactsRead:
                             row[0]
                             for row in projection.typed.connection.execute(type_sql, type_values)
                         )
+                    if self._predicates is not None:
+                        if self._predicates:
+                            many_found = tuple(
+                                str(row[0])
+                                for row in select_in(
+                                    projection.typed.connection,
+                                    "SELECT predicate FROM claim_types "
+                                    "WHERE identity IN ({}) AND cardinality='many'",
+                                    tuple(f"ClaimType:{p}" for p in self._predicates),
+                                )
+                            )
+                        else:
+                            many_found = ()
+                    else:
+                        many_found = tuple(
+                            str(row[0])
+                            for row in projection.typed.connection.execute(
+                                "SELECT predicate FROM claim_types WHERE cardinality='many'"
+                            )
+                        )
+                    self._many_predicates = tuple(
+                        sorted(set(many_found), key=lambda item: item.encode("utf-8"))
+                    )
                 if self._source_tree is None:
                     context.prefetch(
                         self._claim_paths
@@ -659,6 +683,7 @@ class _AcceptedQueryFactsRead:
                 self._subject_paths = tuple(
                     p for p in self._tree if p.startswith(SUBJECT_PATH_PREFIX)
                 )
+                many_cold: set[str] = set()
                 for path, content in self._tree.items():
                     if path.startswith("attestations/"):
                         value = parse_accepted_attestation(content, path=path)
@@ -669,6 +694,18 @@ class _AcceptedQueryFactsRead:
                             ),
                             [],
                         ).append(value)
+                    elif path.startswith("claim-types/"):
+                        claim_type = self._claim_types.get(path)
+                        if claim_type is None:
+                            claim_type = parse_claim_type(content, path=path)
+                            self._claim_types[path] = claim_type
+                        if claim_type.cardinality == "many" and (
+                            self._predicates is None or claim_type.predicate in self._predicates
+                        ):
+                            many_cold.add(claim_type.predicate)
+                self._many_predicates = tuple(
+                    sorted(many_cold, key=lambda item: item.encode("utf-8"))
+                )
         elif include_retired and self._claim_paths_live_only:
             # The first build read live Claims only; this one needs the retired.
             assert isinstance(self._instance, PlaybillInstance)
@@ -889,6 +926,7 @@ class _AcceptedQueryFactsRead:
             subjects=subjects,
             claims=tuple(rows),
             providers=ordered_providers,
+            many_predicates=self._many_predicates,
         )
         self._results[include_retired] = result
         return result
@@ -1234,7 +1272,6 @@ def evaluate_accepted_query(
     canonical_forms = None
     key_normalizers: dict[str, KeyNormalizer] | None = None
     enum_types: dict[str, EnumType] | None = None
-    many_predicates: frozenset[str] = frozenset()
     if facts is None:
         with instance.bind_accepted_projection(coordinate) as projection:
             connection = projection.typed.connection
@@ -1264,11 +1301,6 @@ def evaluate_accepted_query(
                     value = parsed[predicate].value
                     if isinstance(value, EnumType):
                         enum_types[predicate] = value
-            many_predicates = frozenset(
-                predicate
-                for predicate, claim_type in parsed.items()
-                if claim_type.cardinality == "many"
-            )
             for predicate in definition.query.referenced_predicates:
                 if (
                     connection.execute(
@@ -1305,18 +1337,6 @@ def evaluate_accepted_query(
             if selection is not None:
                 canonical_forms = forms
                 key_normalizers = normalizers
-    else:
-        tree_for_many = instance.immutable_tree_at(coordinate.git_oid)
-        many_found: list[str] = []
-        for predicate in definition.query.referenced_predicates:
-            path = claim_type_path(predicate)
-            type_bytes = tree_for_many.get(path)
-            if (
-                type_bytes is not None
-                and parse_claim_type(type_bytes, path=path).cardinality == "many"
-            ):
-                many_found.append(predicate)
-        many_predicates = frozenset(many_found)
     accepted_facts = (
         facts()
         if facts
@@ -1347,7 +1367,6 @@ def evaluate_accepted_query(
         procedure_read=procedure_read,
         key_normalizers=key_normalizers,
         enum_types=enum_types,
-        many_predicates=many_predicates,
         live_subjects_only=entry_live_only,
     )
 

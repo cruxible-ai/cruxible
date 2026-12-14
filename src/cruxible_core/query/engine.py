@@ -24,7 +24,6 @@ verdict computation reproduces these results byte for byte.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import cmp_to_key
@@ -563,9 +562,12 @@ class _Evaluator:
         claims = self._backend.claims_on(subject_path, predicate)
         if not claims:
             return _ABSENT
+        is_many = any(claim.row.cardinality == "many" for claim in claims)
         distinct: dict[bytes, object] = {}
         for claim in claims:
             row.record(claim.visibility)
+            if is_many and _is_none(claim):
+                continue
             item = claim.row.accepted.claim.statement.object
             if isinstance(item, SubjectClaimObject):
                 target = self._backend.subject(item.address.artifact_path)
@@ -580,9 +582,10 @@ class _Evaluator:
                 value = item.model_dump(mode="json").get("value")
             identity = value
             distinct[canonical_bytes(identity)] = value
-        if any(claim.row.cardinality == "many" for claim in claims):
+        if is_many:
             # A many-valued field's Claims are its values: the field projects
-            # as their list, in canonical order, and never conflicts.
+            # as their list, in canonical order, and never conflicts. Inverse
+            # (none) Claims record absence of a unit rather than a member value.
             values = tuple(distinct[key] for key in sorted(distinct))
             return _Value(state="present", value=list(values), many=values)
         if len(distinct) == 1:
@@ -1309,7 +1312,6 @@ def evaluate_claim_query(
     procedure_read: ProcedureReadCeiling | None = None,
     key_normalizers: Mapping[str, KeyNormalizer] | None = None,
     enum_types: Mapping[str, EnumType] | None = None,
-    many_predicates: AbstractSet[str] = frozenset(),
     live_subjects_only: bool = False,
 ) -> ClaimQueryResult:
     """Evaluate one accepted QueryDefinition against accepted Claim facts.
@@ -1358,7 +1360,6 @@ def evaluate_claim_query(
             canonical_forms=canonical_forms,
             key_normalizers=key_normalizers,
             enum_types=enum_types,
-            many_predicates=many_predicates,
             live_subjects_only=live_subjects_only,
         )
     except _RefusalSignal as signal:
@@ -1634,10 +1635,12 @@ def _evaluate(
     canonical_forms: Mapping[str, tuple[str, ...]] | None = None,
     key_normalizers: Mapping[str, KeyNormalizer] | None = None,
     enum_types: Mapping[str, EnumType] | None = None,
-    many_predicates: AbstractSet[str] = frozenset(),
     live_subjects_only: bool = False,
 ) -> ClaimQueryResult:
     query = definition.query
+    many_predicates = frozenset(facts.many_predicates) | frozenset(
+        row.accepted.claim.statement.predicate for row in facts.claims if row.cardinality == "many"
+    )
     if enum_types is None:
         enum_types = {
             row.accepted.claim.statement.predicate: row.value_enum
