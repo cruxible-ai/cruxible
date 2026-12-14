@@ -985,6 +985,15 @@ def service_review_summary(
             ),
         )
     summary = withhold_summary_values(instance, summary, cited_captures, access)
+    summary = _with_provider_code_diffs(
+        instance,
+        summary=summary,
+        candidate=evidence.read_candidate(digest),
+        base_oid=evaluation.evaluated_base_oid,
+        tree_oid=evaluation.evaluated_tree_oid,
+        proposal_id=admission.proposal_id,
+        access=access,
+    )
     return _with_changes(
         instance,
         summary,
@@ -992,6 +1001,72 @@ def service_review_summary(
         [json.loads(data) for _, data in change_records[:changes_limit]],
         access,
     )
+
+
+def _with_provider_code_diffs(
+    instance: PlaybillInstance,
+    *,
+    summary: ProposalReviewSummary,
+    candidate: CandidateRecord,
+    base_oid: str,
+    tree_oid: str,
+    proposal_id: str,
+    access: BodyAccessContext | None,
+) -> ProposalReviewSummary:
+    """Attach ``requires_admin`` and staged Provider source/unified diffs (O(provider members))."""
+
+    provider_paths = tuple(
+        member.path
+        for member in candidate.members
+        if member.path.startswith("providers/") and member.path.endswith(".json")
+    )
+    if not provider_paths:
+        return summary
+    from cruxible_client.contracts.proposal_summary import ReviewProviderDefinition
+    from cruxible_core.providers.cas_code import build_reviewed_provider_code_diffs
+
+    base = instance.coordinate_for_oid(base_oid)
+    base_blobs = instance.blobs_at(base_oid, provider_paths)
+    candidate_blobs = instance.proposal_blobs(tree_oid, provider_paths, proposal_id=proposal_id)
+    can_read_body = (True if access is None else access.can_read_body) and summary.withheld is None
+    requires_admin, code_diffs, diff_by_path = build_reviewed_provider_code_diffs(
+        instance,
+        base=base,
+        member_paths=provider_paths,
+        base_blobs=base_blobs,
+        candidate_blobs=candidate_blobs,
+        can_read_body=can_read_body,
+    )
+    if not requires_admin and not code_diffs:
+        return summary
+    diff_by_provider_build = {(item.provider, item.build): item for item in code_diffs}
+    updated_defs = []
+    defs_changed = False
+    for definition in summary.definitions:
+        if isinstance(definition.detail, ReviewProviderDefinition):
+            matched = diff_by_provider_build.get(
+                (definition.detail.provider, definition.detail.build)
+            )
+            if matched is None:
+                matched = diff_by_path.get(f"providers/{definition.detail.provider}.json")
+            if matched is not None:
+                detail = definition.detail.model_copy(
+                    update={
+                        "source_digest": matched.source_digest or definition.detail.source_digest,
+                        "code_diff": matched.diff,
+                    }
+                )
+                updated_defs.append(definition.model_copy(update={"detail": detail}))
+                defs_changed = True
+                continue
+        updated_defs.append(definition)
+    updates: dict[str, Any] = {
+        "requires_admin": requires_admin,
+        "code_diffs": code_diffs,
+    }
+    if defs_changed:
+        updates["definitions"] = tuple(updated_defs)
+    return summary.model_copy(update=updates)
 
 
 def _with_changes(

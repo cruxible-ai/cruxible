@@ -20,6 +20,7 @@ Two executable artifact paths share one governed ``cruxible-provider-v8`` build 
 from __future__ import annotations
 
 import ast
+import difflib
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -29,10 +30,10 @@ import subprocess
 import sys
 import tempfile
 from collections import deque
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import ExitStack
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel_filename
 
@@ -55,6 +56,7 @@ from cruxible_client.contracts.procedures.extract import (
     layout_rule_types,
 )
 from cruxible_client.contracts.procedures.line_specs import declared_kind
+from cruxible_client.contracts.proposal_summary import ReviewedProviderCodeDiff
 from cruxible_client.contracts.provider_execution import VerifiedProviderBinding
 from cruxible_client.contracts.provider_operations import (
     OperationRefusal,
@@ -673,7 +675,7 @@ def build_cas_python_provider(
 
     manifest = ProviderRuntimeManifest(
         provider_id=payload.provider_name,
-        supported_protocol_majors=(1,),
+        supported_protocol_majors=(2,),
         distribution=ProviderDistributionRef(name=dist_name, version=payload.version),
         implementations=(
             ProviderImplementationManifest(
@@ -1409,7 +1411,7 @@ def candidate_executable_provider_changes(
 def prepare_candidate_providers_for_activation(
     instance: PlaybillInstance,
     *,
-    operator: ProviderRuntimeOperator | None,
+    operator: ProviderRuntimeOperator | Callable[[], ProviderRuntimeOperator] | None,
     candidate_tree: Mapping[str, bytes],
     parent_tree: Mapping[str, bytes] | None,
     member_paths: Sequence[str],
@@ -1422,6 +1424,7 @@ def prepare_candidate_providers_for_activation(
     if not changed:
         return
     enforce_customer_code_execution_supported()
+    resolved_operator: ProviderRuntimeOperator | None = None
     for _path, provider in changed:
         dist = provider.runtime_artifact.distribution
         if isinstance(dist, ProviderCasSourcePin):
@@ -1435,13 +1438,239 @@ def prepare_candidate_providers_for_activation(
             )
             resolve_shared_cas_runtime_interpreter()
         elif isinstance(dist, ProviderCasWheelPin):
-            if operator is None:
+            if resolved_operator is None and operator is not None:
+                resolved_operator = operator() if callable(operator) else operator
+            if resolved_operator is None:
                 raise ProviderLocalRuntimeRefused(
                     "provider_unavailable",
                     "Activating a CAS wheel Provider requires the daemon Provider runtime "
                     "operator.",
                 )
-            materialize_cas_wheel_provider(instance, operator=operator, provider=provider)
+            materialize_cas_wheel_provider(instance, operator=resolved_operator, provider=provider)
+
+
+# -- proposal review source & unified diff builder -------------------------------------------
+
+REVIEW_CODE_DIFF_MAX_CHARS = 64 * 1024
+
+
+def _predecessor_provider_build(
+    instance: PlaybillInstance,
+    *,
+    base: Any,
+    provider_name: str,
+    exclude_path: str,
+) -> NamedProviderBuild | None:
+    """Find the most recent accepted live build of ``provider_name`` via O(1) index lookup."""
+
+    try:
+        with instance.bind_accepted_projection(base) as projection:
+            conn = projection.typed.connection
+            head = conn.execute(
+                "SELECT identity,ambiguous FROM main.provider_heads WHERE provider_name=?",
+                (provider_name,),
+            ).fetchone()
+            row_path: str | None = None
+            if head is not None and head[0] is not None and not head[1]:
+                row = conn.execute(
+                    "SELECT path FROM main.providers WHERE identity=? AND lifecycle='live'",
+                    (str(head[0]),),
+                ).fetchone()
+                if row is not None and str(row[0]) != exclude_path:
+                    row_path = str(row[0])
+            if row_path is None:
+                row = conn.execute(
+                    "SELECT path FROM main.providers "
+                    "WHERE identity LIKE ? AND lifecycle='live' AND path != ? "
+                    "ORDER BY registration_sequence DESC, path DESC LIMIT 1",
+                    (f"Provider:{provider_name}/%", exclude_path),
+                ).fetchone()
+                if row is not None:
+                    row_path = str(row[0])
+    except Exception:
+        return None
+    if row_path is None:
+        return None
+    raw = instance.blob_at(base.git_oid, row_path)
+    if raw is None:
+        return None
+    parsed = parse_provider(raw, path=row_path)
+    return parsed if isinstance(parsed, NamedProviderBuild) else None
+
+
+def _provider_source_text(
+    instance: PlaybillInstance,
+    provider: NamedProviderBuild,
+) -> tuple[str | None, str | None, str | None]:
+    """Return ``(filename, source_digest, source_text)`` for a CAS-backed build, if available."""
+
+    dist = provider.runtime_artifact.distribution
+    if isinstance(dist, ProviderCasSourcePin):
+        try:
+            raw = instance.body_store().read(dist.sha256, access=_CAS_CODE_ACCESS)
+            text = raw.decode("utf-8", errors="replace")
+        except Exception:
+            text = None
+        return dist.filename, dist.sha256, text
+    if isinstance(dist, ProviderCasWheelPin):
+        if dist.source_sha256 is not None:
+            try:
+                raw = instance.body_store().read(dist.source_sha256, access=_CAS_CODE_ACCESS)
+                text = raw.decode("utf-8", errors="replace")
+            except Exception:
+                text = None
+            return dist.filename, dist.source_sha256, text
+        summary_lines = [
+            f"wheel: {dist.filename} ({dist.name}=={dist.version})",
+            f"sha256: {dist.sha256}",
+        ]
+        if dist.lock_sha256 is not None:
+            summary_lines.append(f"lock_sha256: {dist.lock_sha256}")
+        if dist.extras:
+            summary_lines.append(f"extras: {', '.join(dist.extras)}")
+        if dist.dependency_wheels:
+            deps = ", ".join(f"{d.filename} ({d.sha256[:19]}...)" for d in dist.dependency_wheels)
+            summary_lines.append(f"dependency_wheels: {deps}")
+        return dist.filename, dist.sha256, "\n".join(summary_lines)
+    return None, provider.source_digest, None
+
+
+def _bounded_code_diff(text: str) -> tuple[str, bool]:
+    if len(text) <= REVIEW_CODE_DIFF_MAX_CHARS:
+        return text, False
+    return text[:REVIEW_CODE_DIFF_MAX_CHARS] + "\n... [truncated]", True
+
+
+def build_reviewed_provider_code_diffs(
+    instance: PlaybillInstance,
+    *,
+    base: Any,
+    member_paths: Sequence[str],
+    base_blobs: Mapping[str, bytes],
+    candidate_blobs: Mapping[str, bytes],
+    can_read_body: bool = True,
+) -> tuple[bool, tuple[ReviewedProviderCodeDiff, ...], dict[str, ReviewedProviderCodeDiff]]:
+    """Build ``(requires_admin, code_diffs, diff_by_path)`` for Provider members in a proposal.
+
+    Reads ONLY the candidate's ``providers/`` paths and O(1) predecessor rows —
+    never scans the instance tree.
+    """
+
+    provider_paths = tuple(
+        path for path in member_paths if path.startswith("providers/") and path.endswith(".json")
+    )
+    if not provider_paths:
+        return False, (), {}
+
+    requires_admin = False
+    diffs: list[ReviewedProviderCodeDiff] = []
+    by_path: dict[str, ReviewedProviderCodeDiff] = {}
+
+    for path in provider_paths:
+        cand_raw = candidate_blobs.get(path)
+        if cand_raw is None:
+            continue
+        base_raw = base_blobs.get(path)
+        if base_raw == cand_raw:
+            continue
+        parsed = parse_provider(cand_raw, path=path)
+        if not isinstance(parsed, NamedProviderBuild):
+            continue
+        dist = parsed.runtime_artifact.distribution
+        artifact_kind: Literal["cas_python", "cas_wheel", "package"] = (
+            "cas_python"
+            if isinstance(dist, ProviderCasSourcePin)
+            else ("cas_wheel" if isinstance(dist, ProviderCasWheelPin) else "package")
+        )
+        if parsed.lifecycle.state == "retired":
+            entry = ReviewedProviderCodeDiff(
+                provider=parsed.provider_name,
+                build=parsed.build_key,
+                action="retired",
+                artifact_kind=artifact_kind,
+                source_digest=parsed.source_digest,
+                filename=getattr(dist, "filename", None),
+            )
+            diffs.append(entry)
+            by_path[path] = entry
+            continue
+
+        requires_admin = True
+        predecessor: NamedProviderBuild | None = None
+        if base_raw is not None:
+            prev_parsed = parse_provider(base_raw, path=path)
+            if isinstance(prev_parsed, NamedProviderBuild):
+                predecessor = prev_parsed
+        if predecessor is None:
+            predecessor = _predecessor_provider_build(
+                instance,
+                base=base,
+                provider_name=parsed.provider_name,
+                exclude_path=path,
+            )
+
+        action: Literal["created", "revised"] = "revised" if predecessor is not None else "created"
+        filename, source_digest, new_text = (
+            _provider_source_text(instance, parsed)
+            if can_read_body
+            else (getattr(dist, "filename", None), parsed.source_digest, None)
+        )
+        pred_filename: str | None = None
+        pred_source_digest: str | None = None
+        old_text: str | None = None
+        if predecessor is not None:
+            if can_read_body:
+                pred_filename, pred_source_digest, old_text = _provider_source_text(
+                    instance, predecessor
+                )
+            else:
+                pred_filename = getattr(predecessor.runtime_artifact.distribution, "filename", None)
+                pred_source_digest = predecessor.source_digest
+
+        diff_text: str | None = None
+        diff_truncated = False
+        if can_read_body and new_text is not None:
+            new_lines = new_text.splitlines()
+            if old_text is not None:
+                old_lines = old_text.splitlines()
+                rendered = "\n".join(
+                    difflib.unified_diff(
+                        old_lines,
+                        new_lines,
+                        fromfile=f"a/{pred_filename or filename or parsed.provider_name}",
+                        tofile=f"b/{filename or parsed.provider_name}",
+                        lineterm="",
+                    )
+                )
+                if not rendered:
+                    rendered = "(identical source bytes)"
+            else:
+                rendered = "\n".join(
+                    difflib.unified_diff(
+                        [],
+                        new_lines,
+                        fromfile="/dev/null",
+                        tofile=f"b/{filename or parsed.provider_name}",
+                        lineterm="",
+                    )
+                )
+            diff_text, diff_truncated = _bounded_code_diff(rendered)
+
+        entry = ReviewedProviderCodeDiff(
+            provider=parsed.provider_name,
+            build=parsed.build_key,
+            action=action,
+            artifact_kind=artifact_kind,
+            source_digest=source_digest or parsed.source_digest,
+            predecessor_source_digest=pred_source_digest,
+            filename=filename,
+            diff=diff_text,
+            diff_truncated=diff_truncated,
+        )
+        diffs.append(entry)
+        by_path[path] = entry
+
+    return requires_admin, tuple(diffs), by_path
 
 
 # -- CAS GC protection and sweep -------------------------------------------------------------
@@ -1643,6 +1872,7 @@ __all__ = [
     "build_cas_provider",
     "build_cas_python_provider",
     "build_cas_wheel_provider",
+    "build_reviewed_provider_code_diffs",
     "candidate_executable_provider_changes",
     "candidate_provider_cas_digests",
     "cas_python_entrypoint",
