@@ -374,13 +374,22 @@ CAS_PYTHON_ENVIRONMENT_PIN_KEY = "cas-python-v1"
 CAS_WHEEL_ENVIRONMENT_PIN_KEY = "cas-wheel-v1"
 
 
-def cas_wheel_environment_pin_key(extras: tuple[str, ...] = ()) -> str:
+def cas_wheel_environment_pin_key(
+    extras: tuple[str, ...] = (),
+    *,
+    sha256: str | None = None,
+) -> str:
     """Deterministic environment pin key for a CAS-staged wheel build."""
 
+    base = (
+        f"cas-wheel-{sha256.removeprefix('sha256:')[:16]}"
+        if sha256 is not None
+        else CAS_WHEEL_ENVIRONMENT_PIN_KEY
+    )
     cleaned = tuple(sorted(set(extras), key=lambda item: item.encode("utf-8")))
     if not cleaned:
-        return CAS_WHEEL_ENVIRONMENT_PIN_KEY
-    return f"{CAS_WHEEL_ENVIRONMENT_PIN_KEY}+" + "+".join(cleaned)
+        return base
+    return f"{base}+" + "+".join(cleaned)
 
 
 def cas_wheel_materialization_pin_digest(
@@ -684,7 +693,10 @@ def provider_expected_implementation_records(
         ):
             references.append(
                 ProviderLocalMaterializationReference(
-                    environment_pin_key=cas_wheel_environment_pin_key(manifest.requires_extras),
+                    environment_pin_key=cas_wheel_environment_pin_key(
+                        manifest.requires_extras,
+                        sha256=payload.distribution.sha256,
+                    ),
                     materialization_digest=cas_wheel_materialization_pin_digest(
                         payload.distribution,
                         extras=manifest.requires_extras,

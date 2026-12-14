@@ -914,6 +914,8 @@ class ProviderRuntimeOperator:
             process_leases=self.process_leases,
             driver=self.driver,
             allowed_provider_builds=allowed_builds,
+            bodies=instance.body_store(),
+            state_root=self.state_root,
         )
         return BuiltinDispatchingInvoker(_OperatorBoundProviderRuntimeInvoker(self, invoker))
 
@@ -940,6 +942,17 @@ class ProviderRuntimeOperator:
                 raise self.lane_refusal()
             allowed_builds = self.config.allowed_provider_build_keys()
             require_provider_build_allowed_for_runtime(accepted_provider.provider, allowed_builds)
+        from cruxible_core.providers.cas_code import cas_python_provider_binding
+
+        cas_binding = cas_python_provider_binding(
+            accepted_provider,
+            operation,
+            implementation_digest,
+            allowed_provider_builds=allowed_builds,
+        )
+        if cas_binding is not None:
+            return cas_binding
+        with self._lock:
             candidates = tuple(
                 deployment
                 for _digest, deployment in sorted(self.deployments.items())

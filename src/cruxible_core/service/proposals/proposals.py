@@ -2462,6 +2462,39 @@ def _close_once(
             # The index row precedes the record (a crash between them leaves a
             # row a read ignores until a record says rejected) ...
             instance.refusal_index().record_rejection(instance, record)
+        # Collect any CAS provider code digests referenced by this proposal before closing so
+        # rejected/withdrawn proposals sweep unreferenced code blobs without scanning the CAS.
+        closed_cas_digests: frozenset[str] = frozenset()
+        if record.kind in {"rejected", "withdrawn"}:
+            try:
+                pre_eval = instance.proposal_evidence().read_evaluation(record.proposal_id)
+                if (
+                    pre_eval.candidate_digest is not None
+                    and pre_eval.evaluated_tree_oid is not None
+                ):
+                    pre_candidate = instance.proposal_evidence().read_candidate(
+                        pre_eval.candidate_digest
+                    )
+                    provider_paths = tuple(
+                        m.path
+                        for m in pre_candidate.members
+                        if m.path.startswith("providers/") and m.path.endswith(".json")
+                    )
+                    if provider_paths:
+                        from cruxible_core.providers.cas_code import (
+                            candidate_provider_cas_digests,
+                        )
+
+                        blobs = instance.proposal_blobs(
+                            pre_eval.evaluated_tree_oid,
+                            provider_paths,
+                            proposal_id=record.proposal_id,
+                        )
+                        closed_cas_digests = candidate_provider_cas_digests(
+                            blobs, paths=provider_paths
+                        )
+            except Exception:
+                closed_cas_digests = frozenset()
         # A pinned close confirms the live accepted head and records while
         # holding it still (R12).
         with mode.committing():
@@ -2489,6 +2522,10 @@ def _close_once(
                 else "withdrawn"
             ),
         )
+    if closed_cas_digests and record.kind in {"rejected", "withdrawn"}:
+        from cruxible_core.providers.cas_code import sweep_unreferenced_proposal_code_blobs
+
+        sweep_unreferenced_proposal_code_blobs(instance, candidate_digests=closed_cas_digests)
     _end_closed_intent(instance, record.proposal_id)
     from cruxible_core.service.procedures.line_dispatch import reconcile_proposal_obligations
 

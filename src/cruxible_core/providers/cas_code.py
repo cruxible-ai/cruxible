@@ -1,0 +1,1661 @@
+"""Single-proposal CAS executable Provider staging, validation, execution, and GC.
+
+Two executable artifact paths share one governed ``cruxible-provider-v8`` build format:
+
+1. **Pure-Python stdlib fast path (``cas_python``):** a single ``.py`` file stored in
+   the instance CAS and pinned by ``source_digest`` on the Provider JSON in
+   ``ledger.git``. At propose time only deterministic static checks run (size,
+   SHA-256, strict UTF-8, AST parse, ``TYPE_CHECKING``-aware stdlib import check,
+   and top-level sync function verification — ZERO execution, ZERO import, ZERO
+   subprocess). Once activated by ADMIN, runs execute inside the daemon's shared
+   ``cruxible-provider-runtime`` interpreter through the existing process-fenced
+   child harness (``_run_child``) with zero wheel build and zero ``--wheelhouse``.
+2. **Wheel staging path (``cas_wheel``):** inert ``.whl`` bytes (plus optional lock
+   and dependency wheels) staged in the instance CAS at propose time with metadata-only
+   inspection (``read_wheel_registration`` — ZERO execution, ZERO install). The
+   isolated venv is built, verified, and registered ONLY atomically at ADMIN
+   activation before ``main`` advances.
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import importlib.metadata
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import deque
+from collections.abc import Collection, Mapping, Sequence
+from contextlib import ExitStack
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel_filename
+
+from cruxible_client.contracts._provider_shared import (
+    CAS_PYTHON_ENVIRONMENT_PIN_KEY,
+    PipelineCasBindingMeta,
+    ProviderCasSourcePin,
+    ProviderCasWheelDependencyPin,
+    ProviderCasWheelPin,
+    cas_wheel_environment_pin_key,
+)
+from cruxible_client.contracts.artifacts import ArtifactIdentity
+from cruxible_client.contracts.authoring.models import ProviderCodeAuthoringPayload
+from cruxible_client.contracts.canonical import canonical_digest
+from cruxible_client.contracts.captures import capture_contract_path, parse_capture_contract
+from cruxible_client.contracts.errors import CasError
+from cruxible_client.contracts.procedures.extract import (
+    DeclaredCaptureKind,
+    capture_kinds_of,
+    layout_rule_types,
+)
+from cruxible_client.contracts.procedures.line_specs import declared_kind
+from cruxible_client.contracts.provider_execution import VerifiedProviderBinding
+from cruxible_client.contracts.provider_operations import (
+    OperationRefusal,
+    operation_signature_digest,
+)
+from cruxible_client.contracts.provider_registration import (
+    DeclaredOperation,
+    OperationSource,
+    ProviderDeclares,
+    evaluate_declared_operations,
+)
+from cruxible_client.contracts.providers import (
+    AcceptedProvider,
+    NamedProviderBuild,
+    ProviderAny,
+    ProviderDistributionRef,
+    ProviderImplementationManifest,
+    ProviderRuntimeArtifactPayload,
+    ProviderRuntimeManifest,
+    normalized_distribution_name,
+    parse_provider,
+    provider_build_key,
+    provider_expected_implementation_records,
+    provider_manifest_digest,
+)
+from cruxible_client.contracts.repairs import HandEditInstruction, HandEditRepair
+from cruxible_client.contracts.shapes import (
+    Contract,
+    ContractRef,
+    all_field_refs,
+    contract_digest,
+    contract_path,
+    parse_contract,
+    parse_contract_ref,
+    type_refs,
+)
+from cruxible_core.errors import RequestRefusedError
+from cruxible_core.providers.package_materialization import (
+    package_preparation_errors,
+    prepare_provider_package,
+    uv_executable,
+)
+from cruxible_core.providers.package_metadata import read_wheel_registration
+from cruxible_core.providers.package_registration import PackageRegistrationDocumentV1
+from cruxible_core.providers.provider_local_runtime import (
+    AllowedProviderBuildKey,
+    BoundLocalProviderV1,
+    LocalProviderDeploymentV1,
+    require_provider_build_allowed_for_runtime,
+    verify_provider_installation,
+)
+from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
+from cruxible_core.runtime.execution_policy import enforce_customer_code_execution_supported
+from cruxible_core.storage.cas import BodyAccessContext
+
+if TYPE_CHECKING:
+    from cruxible_core.runtime.instance import PlaybillInstance
+    from cruxible_core.runtime.provider_runtime import ProviderRuntimeOperator
+
+#: Maximum raw size of one single-file CAS Python reducer (1 MiB).
+CAS_PYTHON_MAX_BYTES = 1 * 1024 * 1024
+#: Maximum raw size of one staged wheel or dependency wheel (64 MiB).
+CAS_WHEEL_MAX_BYTES = 64 * 1024 * 1024
+#: Maximum raw size of one staged lockfile (8 MiB).
+CAS_LOCK_MAX_BYTES = 8 * 1024 * 1024
+#: Environment variable selecting the shared cruxible-provider-runtime interpreter.
+CAS_RUNTIME_PYTHON_ENV = "CRUXIBLE_PROVIDER_RUNTIME_PYTHON"
+#: Allowed top-level runtime imports for the single-file stdlib fast path.
+ALLOWED_CAS_PYTHON_ROOT_MODULES: frozenset[str] = frozenset(sys.stdlib_module_names) | {
+    "__future__",
+    "cruxible_provider_runtime",
+}
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def _refuse(code: str, message: str, *, target: str, repair: str) -> RequestRefusedError:
+    return RequestRefusedError(
+        code,
+        message,
+        repair=HandEditRepair(hand_edit=HandEditInstruction(target=target, required_change=repair)),
+    )
+
+
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    """True for ``if TYPE_CHECKING:`` or ``if typing.TYPE_CHECKING:`` (or aliased attr)."""
+
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
+        return True
+    return False
+
+
+def _is_derive_decorator(dec: ast.expr) -> bool:
+    if isinstance(dec, ast.Call):
+        return _is_derive_decorator(dec.func)
+    if isinstance(dec, ast.Name):
+        return dec.id == "derive"
+    if isinstance(dec, ast.Attribute):
+        return dec.attr == "derive"
+    return False
+
+
+def _contains_direct_yield(func: ast.FunctionDef) -> bool:
+    """True when ``func`` directly yields (ignoring nested functions/classes)."""
+
+    def _walk(nodes: Sequence[ast.stmt]) -> bool:
+        for stmt in nodes:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            for child in ast.iter_child_nodes(stmt):
+                if isinstance(child, (ast.Yield, ast.YieldFrom)):
+                    return True
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                if isinstance(child, ast.stmt) and _walk([child]):
+                    return True
+                # Walk nested expressions/blocks except inner defs
+                stack = [child]
+                while stack:
+                    cur = stack.pop()
+                    if isinstance(cur, (ast.Yield, ast.YieldFrom)):
+                        return True
+                    if isinstance(
+                        cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+                    ):
+                        continue
+                    stack.extend(ast.iter_child_nodes(cur))
+        return False
+
+    return _walk(func.body)
+
+
+def _collect_disallowed_runtime_imports(
+    tree: ast.Module,
+) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+    """Return ``(relative_imports, non_stdlib_imports)`` outside ``if TYPE_CHECKING:``."""
+
+    relative: list[tuple[int, str]] = []
+    disallowed: list[tuple[int, str]] = []
+
+    def _visit(node: ast.AST, *, in_type_checking: bool) -> None:
+        if isinstance(node, ast.If):
+            guard = _is_type_checking_guard(node.test)
+            for stmt in node.body:
+                _visit(stmt, in_type_checking=in_type_checking or guard)
+            for stmt in node.orelse:
+                _visit(stmt, in_type_checking=in_type_checking)
+            return
+        if not in_type_checking:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".", 1)[0]
+                    if root not in ALLOWED_CAS_PYTHON_ROOT_MODULES:
+                        disallowed.append((node.lineno, alias.name))
+                return
+            if isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    mod = ("." * node.level) + (node.module or "")
+                    relative.append((node.lineno, mod))
+                    return
+                if node.module:
+                    root = node.module.split(".", 1)[0]
+                    if root not in ALLOWED_CAS_PYTHON_ROOT_MODULES:
+                        disallowed.append((node.lineno, node.module))
+                return
+        for child in ast.iter_child_nodes(node):
+            _visit(child, in_type_checking=in_type_checking)
+
+    _visit(tree, in_type_checking=False)
+    return relative, disallowed
+
+
+def validate_cas_python_source(
+    content: bytes,
+    *,
+    expected_digest: str,
+    filename: str,
+    function_name: str,
+    step_functions: Sequence[str] = (),
+) -> None:
+    """Deterministically validate a single-file stdlib CAS Python reducer.
+
+    Performs static size, SHA-256, UTF-8, and AST checks ONLY — ZERO code
+    execution, ZERO module import, and ZERO subprocess invocation.
+    """
+
+    if not filename or not filename.endswith(".py") or "/" in filename or "\\" in filename:
+        raise _refuse(
+            "cruxible.provider.invalid_source_filename",
+            f"CAS Python provider filename {filename!r} must be a plain '.py' filename.",
+            target="provider_code.filename",
+            repair="Provide a plain '.py' filename such as 'reducer.py'.",
+        )
+    if not content:
+        raise _refuse(
+            "cruxible.provider.source_empty",
+            f"CAS Python source {filename!r} is empty.",
+            target=filename,
+            repair="Provide a non-empty Python source file defining the pipeline reducer.",
+        )
+    if len(content) > CAS_PYTHON_MAX_BYTES:
+        raise _refuse(
+            "cruxible.provider.source_too_large",
+            f"CAS Python source {filename!r} is {len(content)} bytes, exceeding the "
+            f"{CAS_PYTHON_MAX_BYTES}-byte limit.",
+            target=filename,
+            repair="Reduce the single-file source below 1 MiB or package it as a '.whl'.",
+        )
+    actual_digest = _sha256_bytes(content)
+    if actual_digest != expected_digest:
+        raise _refuse(
+            "cruxible.provider.source_digest_mismatch",
+            f"CAS Python source {filename!r} digest {actual_digest} does not match pinned "
+            f"source_digest {expected_digest}.",
+            target=filename,
+            repair="Re-upload the exact file bytes to CAS and re-stage with the matching digest.",
+        )
+    try:
+        source_text = content.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _refuse(
+            "cruxible.provider.source_not_utf8",
+            f"CAS Python source {filename!r} is not valid UTF-8: {exc}.",
+            target=filename,
+            repair="Save the reducer source as UTF-8 encoded Python.",
+        ) from exc
+    try:
+        parsed = ast.parse(source_text, filename=filename)
+    except SyntaxError as exc:
+        raise _refuse(
+            "cruxible.provider.source_syntax_error",
+            f"CAS Python source {filename!r} failed syntax check at line {exc.lineno}: {exc.msg}.",
+            target=filename,
+            repair="Fix the Python syntax error and re-stage the pipeline.",
+        ) from exc
+
+    relative_imports, disallowed_imports = _collect_disallowed_runtime_imports(parsed)
+    if relative_imports:
+        rendered = ", ".join(f"{mod!r} (line {line})" for line, mod in relative_imports[:5])
+        raise _refuse(
+            "cruxible.provider.relative_import_disallowed",
+            f"CAS single-file Python source {filename!r} uses relative import(s) {rendered}; "
+            "multi-file local helper imports are not permitted on the single-file fast path.",
+            target=filename,
+            repair=(
+                "Inline pure-Python helpers into this single file, guard type-only imports under "
+                "'if TYPE_CHECKING:', or package the modules into a '.whl' and pass "
+                "code=Path('...whl')."
+            ),
+        )
+    if disallowed_imports:
+        rendered = ", ".join(f"{mod!r} (line {line})" for line, mod in disallowed_imports[:5])
+        raise _refuse(
+            "cruxible.provider.non_stdlib_import",
+            f"CAS single-file Python source {filename!r} imports non-stdlib runtime module(s) "
+            f"{rendered}; the single-file fast path allows only Python stdlib and "
+            "cruxible_provider_runtime (plus type-only imports inside 'if TYPE_CHECKING:').",
+            target=filename,
+            repair=(
+                "Remove non-stdlib runtime imports, guard type-only imports under "
+                "'if TYPE_CHECKING:', or package third-party dependencies into a '.whl' and pass "
+                "code=Path('...whl')."
+            ),
+        )
+
+    top_funcs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for stmt in parsed.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            top_funcs[stmt.name] = stmt
+
+    required_names = tuple(dict.fromkeys((function_name, *step_functions)))
+    for fn_name in required_names:
+        node = top_funcs.get(fn_name)
+        if node is None:
+            raise _refuse(
+                "cruxible.provider.reducer_function_missing",
+                f"CAS Python source {filename!r} does not define top-level function {fn_name!r}.",
+                target=filename,
+                repair=f"Define top-level `def {fn_name}(...):` in {filename}.",
+            )
+        if isinstance(node, ast.AsyncFunctionDef):
+            raise _refuse(
+                "cruxible.provider.reducer_async_disallowed",
+                f"CAS Python reducer {fn_name!r} in {filename!r} must be a synchronous function.",
+                target=filename,
+                repair=f"Change `async def {fn_name}` to synchronous `def {fn_name}`.",
+            )
+        if any(_is_derive_decorator(dec) for dec in node.decorator_list):
+            raise _refuse(
+                "cruxible.provider.reducer_already_decorated",
+                f"{filename!r} function {fn_name!r} already carries an explicit @derive decorator; "
+                "remove @derive to stage it via tx.stage(pipe, code=...).",
+                target=filename,
+                repair=f"Remove @derive from {fn_name!r} or install it as a wheel package.",
+            )
+        if _contains_direct_yield(node):
+            raise _refuse(
+                "cruxible.provider.reducer_generator_disallowed",
+                f"CAS Python reducer {fn_name!r} in {filename!r} must return a value, not yield.",
+                target=filename,
+                repair=f"Return a list or dict directly from {fn_name!r} instead of yielding.",
+            )
+
+
+def validate_cas_wheel_bytes(
+    wheel_bytes: bytes,
+    *,
+    expected_digest: str,
+    filename: str,
+    provider_name: str,
+    lock_bytes: bytes | None = None,
+    expected_lock_digest: str | None = None,
+    dependency_wheels: Sequence[tuple[ProviderCasWheelDependencyPin, bytes]] = (),
+) -> PackageRegistrationDocumentV1:
+    """Statically validate an inert CAS wheel and read its registration metadata.
+
+    Inspects ZIP metadata ONLY via ``read_wheel_registration`` — ZERO code
+    execution, ZERO wheel installation, ZERO subprocess.
+    """
+
+    if not filename or not filename.endswith(".whl") or "/" in filename or "\\" in filename:
+        raise _refuse(
+            "cruxible.provider.invalid_wheel_filename",
+            f"CAS wheel filename {filename!r} must be a plain '.whl' filename.",
+            target="provider_code.filename",
+            repair="Provide a valid wheel filename ending with '.whl'.",
+        )
+    if not wheel_bytes:
+        raise _refuse(
+            "cruxible.provider.wheel_empty",
+            f"CAS wheel {filename!r} is empty.",
+            target=filename,
+            repair="Build and upload a non-empty provider wheel to CAS.",
+        )
+    if len(wheel_bytes) > CAS_WHEEL_MAX_BYTES:
+        raise _refuse(
+            "cruxible.provider.wheel_too_large",
+            f"CAS wheel {filename!r} is {len(wheel_bytes)} bytes, exceeding the "
+            f"{CAS_WHEEL_MAX_BYTES}-byte limit.",
+            target=filename,
+            repair="Reduce the provider wheel below 64 MiB.",
+        )
+    actual_digest = _sha256_bytes(wheel_bytes)
+    if actual_digest != expected_digest:
+        raise _refuse(
+            "cruxible.provider.wheel_digest_mismatch",
+            f"CAS wheel {filename!r} digest {actual_digest} differs from pinned "
+            f"source_digest {expected_digest}.",
+            target=filename,
+            repair="Re-upload the wheel bytes to CAS and re-stage with the exact digest.",
+        )
+    try:
+        dist_name, dist_version, _build, _tags = parse_wheel_filename(filename)
+    except InvalidWheelFilename as exc:
+        raise _refuse(
+            "cruxible.provider.invalid_wheel_filename",
+            f"CAS wheel filename {filename!r} is not a valid wheel name: {exc}.",
+            target=filename,
+            repair="Use a standard PEP 427 wheel filename.",
+        ) from exc
+
+    if expected_lock_digest is not None:
+        if lock_bytes is None:
+            raise _refuse(
+                "cruxible.provider.lock_missing_from_cas",
+                f"Pinned lockfile {expected_lock_digest} is missing from CAS.",
+                target="provider_code.lock_digest",
+                repair="Upload the lockfile bytes to CAS before proposing.",
+            )
+        if len(lock_bytes) > CAS_LOCK_MAX_BYTES:
+            raise _refuse(
+                "cruxible.provider.lock_too_large",
+                f"Pinned lockfile exceeds the {CAS_LOCK_MAX_BYTES}-byte limit.",
+                target="provider_code.lock_digest",
+                repair="Provide a smaller lockfile.",
+            )
+        if _sha256_bytes(lock_bytes) != expected_lock_digest:
+            raise _refuse(
+                "cruxible.provider.lock_digest_mismatch",
+                f"CAS lockfile bytes do not match pinned lock_digest {expected_lock_digest}.",
+                target="provider_code.lock_digest",
+                repair="Re-upload the lockfile bytes to CAS.",
+            )
+
+    for dep_pin, dep_bytes in dependency_wheels:
+        if not dep_bytes or len(dep_bytes) > CAS_WHEEL_MAX_BYTES:
+            raise _refuse(
+                "cruxible.provider.dependency_wheel_invalid",
+                f"Dependency wheel {dep_pin.filename!r} has invalid size ({len(dep_bytes)} bytes).",
+                target=dep_pin.filename,
+                repair="Upload a valid dependency wheel to CAS.",
+            )
+        if _sha256_bytes(dep_bytes) != dep_pin.sha256:
+            raise _refuse(
+                "cruxible.provider.dependency_wheel_digest_mismatch",
+                f"Dependency wheel {dep_pin.filename!r} does not match pinned digest "
+                f"{dep_pin.sha256}.",
+                target=dep_pin.filename,
+                repair="Re-upload the dependency wheel bytes to CAS.",
+            )
+
+    with tempfile.TemporaryDirectory(prefix="cruxible-wheel-inspect-") as tmpdir:
+        wheel_path = Path(tmpdir) / filename
+        wheel_path.write_bytes(wheel_bytes)
+        try:
+            document = read_wheel_registration(wheel_path)
+        except Exception as exc:
+            raise _refuse(
+                "cruxible.provider.wheel_registration_invalid",
+                f"CAS wheel {filename!r} failed metadata-only registration inspection: {exc}.",
+                target=filename,
+                repair=(
+                    "Build a valid schema-3 provider wheel containing registration.json and "
+                    "manifest.json."
+                ),
+            ) from exc
+
+    if canonicalize_name(str(dist_name)) != canonicalize_name(document.manifest.distribution.name):
+        raise _refuse(
+            "cruxible.provider.wheel_name_mismatch",
+            f"Wheel filename distribution {str(dist_name)!r} differs from manifest "
+            f"{document.manifest.distribution.name!r}.",
+            target=filename,
+            repair="Ensure the wheel filename matches its manifest distribution name.",
+        )
+    if str(dist_version) != document.manifest.distribution.version:
+        raise _refuse(
+            "cruxible.provider.wheel_version_mismatch",
+            f"Wheel filename version {str(dist_version)!r} differs from manifest "
+            f"{document.manifest.distribution.version!r}.",
+            target=filename,
+            repair="Ensure the wheel filename version matches its manifest distribution version.",
+        )
+    if document.manifest.provider_id != provider_name:
+        raise _refuse(
+            "cruxible.provider.wheel_provider_id_mismatch",
+            f"Wheel manifest provider_id {document.manifest.provider_id!r} differs from "
+            f"staged provider_name {provider_name!r}.",
+            target=filename,
+            repair=(
+                f"Set provider_name={document.manifest.provider_id!r} or rebuild the wheel "
+                f"for provider_id={provider_name!r}."
+            ),
+        )
+    # Validate operation registration laws statically (no execution).
+    document.pinned_operations()
+    return document
+
+
+_CAS_CODE_ACCESS = BodyAccessContext(principal_id="cruxible-provider-cas", can_read_body=True)
+
+
+def _read_cas_bytes(bodies: Any, digest: str, *, label: str) -> bytes:
+    try:
+        return bytes(bodies.read(digest, access=_CAS_CODE_ACCESS))
+    except (CasError, KeyError, FileNotFoundError, OSError) as exc:
+        raise _refuse(
+            "cruxible.provider.cas_blob_missing",
+            f"{label} ({digest}) is absent or unreadable in instance CAS.",
+            target=label,
+            repair="Upload the artifact bytes to instance CAS before proposing.",
+        ) from exc
+
+
+def collect_declares_from_tree(
+    tree: Mapping[str, bytes],
+    *,
+    contract_refs: Sequence[str],
+) -> tuple[ProviderDeclares, dict[tuple[str, int], str]]:
+    """Collect the exact transitive ``ProviderDeclares`` closure from ``tree``.
+
+    Reads Contracts and CaptureContracts directly from ``tree`` (which includes
+    both accepted state and definitions lowered earlier in the same change set).
+    """
+
+    contracts: dict[tuple[str, int], Contract] = {}
+    capture_kinds: dict[str, DeclaredCaptureKind] = {}
+    pending: deque[ContractRef] = deque(parse_contract_ref(spec) for spec in contract_refs)
+
+    def _reach_kind(kind_name: str) -> None:
+        if kind_name in capture_kinds:
+            return
+        path = capture_contract_path(kind_name)
+        raw = tree.get(path)
+        if raw is None:
+            raise _refuse(
+                "cruxible.provider.declared_capture_kind_missing",
+                f"Staged provider references CaptureContract {kind_name!r}, which is absent "
+                "from accepted state and this change set.",
+                target=path,
+                repair="Include the CaptureContract in the same transaction or accept it first.",
+            )
+        kind = declared_kind(parse_capture_contract(raw, path=path))
+        if kind is None:
+            return
+        capture_kinds[kind_name] = kind
+        if kind.layout is not None:
+            pending.extend(kind.layout.row_refs())
+            for _entry, field_type in layout_rule_types(kind.layout):
+                pending.extend(type_refs(field_type))
+                for nested_kind in capture_kinds_of(field_type):
+                    _reach_kind(nested_kind)
+
+    while pending:
+        ref = pending.popleft()
+        key = (ref.name, ref.version)
+        if key in contracts:
+            continue
+        path = contract_path(ref.name, ref.version)
+        raw = tree.get(path)
+        if raw is None:
+            raise _refuse(
+                "cruxible.provider.declared_contract_missing",
+                f"Staged provider references Contract {ref.spelling!r}, which is absent from "
+                "accepted state and this change set.",
+                target=path,
+                repair="Include the Contract in the same transaction or accept it first.",
+            )
+        contract = parse_contract(raw, path=path)
+        contracts[key] = contract
+        for nested in all_field_refs(contract):
+            if (nested.name, nested.version) not in contracts:
+                pending.append(nested)
+        for field in contract.fields.values():
+            for kind_name in capture_kinds_of(field.type):
+                _reach_kind(kind_name)
+
+    sorted_contracts = tuple(
+        contracts[key] for key in sorted(contracts, key=lambda item: (item[0].encode(), item[1]))
+    )
+    sorted_kinds = tuple(
+        capture_kinds[name] for name in sorted(capture_kinds, key=lambda item: item.encode())
+    )
+    digests = {(item.name, item.version): contract_digest(item).tagged for item in sorted_contracts}
+    return ProviderDeclares(contracts=sorted_contracts, capture_kinds=sorted_kinds), digests
+
+
+def cas_python_module_name(source_digest: str) -> str:
+    """Deterministic Python module identifier for one CAS Python source digest."""
+
+    return f"cruxible_cas_{source_digest.removeprefix('sha256:')[:24]}"
+
+
+def cas_python_entrypoint(source_digest: str) -> str:
+    """Deterministic entrypoint string for one CAS Python source digest."""
+
+    return f"{cas_python_module_name(source_digest)}:__cruxible_pipeline_op__"
+
+
+def build_cas_python_provider(
+    payload: ProviderCodeAuthoringPayload,
+    *,
+    bodies: Any,
+    tree: Mapping[str, bytes],
+) -> NamedProviderBuild:
+    """Statically lower a ``cas_python`` authoring payload into ``cruxible-provider-v8``."""
+
+    assert payload.pipeline_binding is not None
+    binding = payload.pipeline_binding
+    source_bytes = _read_cas_bytes(bodies, payload.source_digest, label=payload.filename)
+    validate_cas_python_source(
+        source_bytes,
+        expected_digest=payload.source_digest,
+        filename=payload.filename,
+        function_name=binding.function_name,
+        step_functions=tuple(fn for _step_id, fn in binding.steps),
+    )
+
+    refusal_contract_specs = tuple(binding.refusals.values())
+    declares, digests = collect_declares_from_tree(
+        tree,
+        contract_refs=(binding.input_contract, binding.output_contract, *refusal_contract_specs),
+    )
+
+    def _pin(spec: str) -> ContractRef:
+        parsed = parse_contract_ref(spec)
+        return parsed.model_copy(update={"digest": digests[(parsed.name, parsed.version)]})
+
+    in_ref = _pin(binding.input_contract)
+    out_ref = _pin(binding.output_contract)
+    refusals = {
+        code: OperationRefusal(contract=_pin(spec))
+        for code, spec in sorted(binding.refusals.items())
+    }
+    entrypoint = cas_python_entrypoint(payload.source_digest)
+    dist_name = normalized_distribution_name(payload.provider_name)
+    operation = DeclaredOperation.model_validate(
+        {
+            "name": binding.operation_name,
+            "description": (
+                binding.description.strip() or f"Pipeline reducer {binding.function_name}"
+            ),
+            "source": OperationSource(path=payload.filename),
+            "serves": tuple(sorted(set(binding.serves), key=str.encode)),
+            "in": in_ref,
+            "out": out_ref,
+            "effect": "pure",
+            "refusals": refusals,
+            "entrypoint": entrypoint,
+        }
+    )
+    problems = evaluate_declared_operations((operation,), declares)
+    if problems:
+        first = problems[0]
+        raise _refuse(
+            first.code,
+            f"CAS Python provider {payload.provider_name!r} failed operation registration law: "
+            f"{first.message}",
+            target=payload.filename,
+            repair="Check that the pipeline Contracts and CaptureContracts match the reducer.",
+        )
+
+    manifest = ProviderRuntimeManifest(
+        provider_id=payload.provider_name,
+        supported_protocol_majors=(1,),
+        distribution=ProviderDistributionRef(name=dist_name, version=payload.version),
+        implementations=(
+            ProviderImplementationManifest(
+                entrypoint=entrypoint,
+                deterministic=True,
+                backends=("local_env",),
+            ),
+        ),
+    )
+    pin = ProviderCasSourcePin(
+        name=dist_name,
+        version=payload.version,
+        filename=payload.filename,
+        sha256=payload.source_digest,
+        binding=binding,
+    )
+    runtime_artifact = ProviderRuntimeArtifactPayload(
+        provider_id=payload.provider_name,
+        status="accepted",
+        manifest=manifest,
+        manifest_digest=provider_manifest_digest(manifest),
+        distribution=pin,
+        local_env=None,
+        container=None,
+    )
+    build_key = provider_build_key(runtime_artifact).value
+    return NamedProviderBuild(
+        artifact_format="cruxible-provider-v8",
+        identity=ArtifactIdentity(kind="Provider", name=f"{payload.provider_name}/{build_key}"),
+        control_domain=payload.control_domain or payload.provider_name,
+        signing_keys=(),
+        source_digest=payload.source_digest,
+        runtime_artifact=runtime_artifact,
+        implementations=provider_expected_implementation_records(runtime_artifact),
+        operations=(operation,),
+        declares=declares,
+    )
+
+
+def build_cas_wheel_provider(
+    payload: ProviderCodeAuthoringPayload,
+    *,
+    bodies: Any,
+) -> NamedProviderBuild:
+    """Statically lower a ``cas_wheel`` authoring payload into ``cruxible-provider-v8``."""
+
+    wheel_bytes = _read_cas_bytes(bodies, payload.source_digest, label=payload.filename)
+    lock_bytes = (
+        None
+        if payload.lock_digest is None
+        else _read_cas_bytes(bodies, payload.lock_digest, label="provider lockfile")
+    )
+    dep_pairs = tuple(
+        (dep, _read_cas_bytes(bodies, dep.sha256, label=dep.filename))
+        for dep in payload.dependency_wheels
+    )
+    document = validate_cas_wheel_bytes(
+        wheel_bytes,
+        expected_digest=payload.source_digest,
+        filename=payload.filename,
+        provider_name=payload.provider_name,
+        lock_bytes=lock_bytes,
+        expected_lock_digest=payload.lock_digest,
+        dependency_wheels=dep_pairs,
+    )
+    pinned_ops = document.pinned_operations()
+    dist_ref = document.manifest.distribution
+    pin = ProviderCasWheelPin(
+        name=dist_ref.name,
+        version=dist_ref.version,
+        filename=payload.filename,
+        sha256=payload.source_digest,
+        lock_sha256=payload.lock_digest,
+        dependency_wheels=payload.dependency_wheels,
+        offline=payload.offline,
+        extras=payload.extras,
+        source_sha256=payload.source_sha256,
+    )
+    runtime_artifact = ProviderRuntimeArtifactPayload(
+        provider_id=payload.provider_name,
+        status="accepted",
+        manifest=document.manifest,
+        manifest_digest=provider_manifest_digest(document.manifest),
+        distribution=pin,
+        local_env=None,
+        container=None,
+    )
+    build_key = provider_build_key(runtime_artifact).value
+    return NamedProviderBuild(
+        artifact_format="cruxible-provider-v8",
+        identity=ArtifactIdentity(kind="Provider", name=f"{payload.provider_name}/{build_key}"),
+        control_domain=payload.control_domain or payload.provider_name,
+        signing_keys=(),
+        source_digest=payload.source_sha256 or payload.source_digest,
+        runtime_artifact=runtime_artifact,
+        implementations=provider_expected_implementation_records(runtime_artifact),
+        operations=pinned_ops,
+        declares=document.declares,
+    )
+
+
+def build_cas_provider(
+    payload: ProviderCodeAuthoringPayload,
+    *,
+    bodies: Any,
+    tree: Mapping[str, bytes],
+) -> NamedProviderBuild:
+    """Statically build a ``cruxible-provider-v8`` artifact from a staged code payload."""
+
+    if payload.artifact_kind == "cas_python":
+        return build_cas_python_provider(payload, bodies=bodies, tree=tree)
+    return build_cas_wheel_provider(payload, bodies=bodies)
+
+
+# -- shared cruxible-provider-runtime execution for cas_python -------------------------------
+
+
+def resolve_shared_cas_runtime_interpreter() -> tuple[Path, str]:
+    """Return ``(interpreter_path, cruxible_provider_runtime_version)`` for shared CAS Python."""
+
+    configured = os.environ.get(CAS_RUNTIME_PYTHON_ENV)
+    if configured:
+        candidate = Path(configured)
+        if not candidate.is_file():
+            raise ProviderLocalRuntimeRefused(
+                "provider_runtime_not_in_materialization",
+                f"{CAS_RUNTIME_PYTHON_ENV}={configured!r} is not a file",
+            )
+        probe = subprocess.run(
+            [
+                str(candidate),
+                "-c",
+                "import importlib.metadata, cruxible_provider_runtime.child; "
+                "print(importlib.metadata.version('cruxible-provider-runtime'))",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if probe.returncode != 0 or not probe.stdout.strip():
+            raise ProviderLocalRuntimeRefused(
+                "provider_runtime_not_in_materialization",
+                f"{CAS_RUNTIME_PYTHON_ENV}={configured!r} cannot import "
+                "cruxible_provider_runtime.child",
+            )
+        return candidate.resolve(), probe.stdout.strip()
+
+    if importlib.util.find_spec("cruxible_provider_runtime.child") is None:
+        raise ProviderLocalRuntimeRefused(
+            "provider_runtime_not_in_materialization",
+            "Daemon environment lacks cruxible-provider-runtime for shared CAS Python execution; "
+            "install cruxible-provider-runtime in the daemon environment or set "
+            f"{CAS_RUNTIME_PYTHON_ENV}.",
+        )
+    try:
+        version = importlib.metadata.version("cruxible-provider-runtime")
+    except importlib.metadata.PackageNotFoundError:
+        version = "0.0.0"
+    return Path(sys.executable), version
+
+
+def render_cas_python_shim(
+    authored_source: bytes,
+    *,
+    binding: PipelineCasBindingMeta,
+) -> bytes:
+    """Append the deterministic ``__CruxiblePipelineDeriveOperation__`` wrapper."""
+
+    base_bytes = authored_source if authored_source.endswith(b"\n") else authored_source + b"\n"
+    refusals_literal = repr(dict(binding.refusals)) if binding.refusals else "None"
+    footer = (
+        "\n\n# --- cruxible cas-python pipeline binding (generated) ---\n"
+        "import inspect as _cruxible_inspect\n"
+        "from collections.abc import Mapping as _cruxible_Mapping\n"
+        "from datetime import datetime as _cruxible_datetime, timezone as _cruxible_timezone\n"
+        "from cruxible_provider_runtime import (\n"
+        "    CaptureView as _cruxible_CaptureView,\n"
+        "    DeriveOperation as _cruxible_DeriveOperation,\n"
+        "    ProviderResult as _cruxible_ProviderResult,\n"
+        "    derived_capture as _cruxible_derived_capture,\n"
+        ")\n\n"
+        "def __cruxible_pipeline_collect_captures__(_value):\n"
+        "    if isinstance(_value, _cruxible_CaptureView):\n"
+        "        return [_value]\n"
+        "    if isinstance(_value, (list, tuple)):\n"
+        "        _out = []\n"
+        "        for _item in _value:\n"
+        "            _out.extend(__cruxible_pipeline_collect_captures__(_item))\n"
+        "        return _out\n"
+        "    return []\n\n"
+        "def __cruxible_pipeline_entry__(**kwargs):\n"
+        f"    _fn = {binding.function_name}\n"
+        f"    _obs_field = {binding.observed_at_field!r}\n"
+        "    _user_kwargs = (\n"
+        "        {_k: _v for _k, _v in kwargs.items() if _k != _obs_field}\n"
+        "        if _obs_field is not None\n"
+        "        else kwargs\n"
+        "    )\n"
+        "    _user_kwargs = dict(_user_kwargs)\n"
+        f"    for _name in {binding.optional_files!r}:\n"
+        "        _files = _user_kwargs[_name]\n"
+        "        if len(_files) > 1:\n"
+        "            raise ValueError(f'optional file {_name!r} has multiple matches')\n"
+        "        _user_kwargs[_name] = _files[0] if _files else None\n"
+        "    _sig = _cruxible_inspect.signature(_fn)\n"
+        "    _has_var_kw = any(\n"
+        "        _p.kind is _cruxible_inspect.Parameter.VAR_KEYWORD\n"
+        "        for _p in _sig.parameters.values()\n"
+        "    )\n"
+        "    _call_args = (\n"
+        "        _user_kwargs\n"
+        "        if _has_var_kw\n"
+        "        else {_k: _v for _k, _v in _user_kwargs.items() if _k in _sig.parameters}\n"
+        "    )\n"
+        "    _returned = _fn(**_call_args)\n"
+        "    if isinstance(_returned, _cruxible_ProviderResult):\n"
+        "        return _returned\n"
+        f"    _out_field = {binding.out_capture_field!r}\n"
+        f"    _record_sets = {binding.record_sets!r}\n"
+        "    if (\n"
+        "        _out_field is not None\n"
+        "        and isinstance(_returned, _cruxible_Mapping)\n"
+        "        and _out_field in _returned\n"
+        "        and isinstance(_returned[_out_field], _cruxible_Mapping)\n"
+        "        and 'body_base64' in _returned[_out_field]\n"
+        "    ):\n"
+        "        return dict(_returned)\n"
+        "    if _out_field is None:\n"
+        "        return _returned\n"
+        "    if isinstance(_returned, list) and len(_record_sets) == 1:\n"
+        "        _doc = {_record_sets[0]: _returned}\n"
+        "    elif isinstance(_returned, _cruxible_Mapping):\n"
+        "        _doc = dict(_returned)\n"
+        "    else:\n"
+        "        raise TypeError(\n"
+        "            f'pipeline reducer {_fn.__name__!r} must return a mapping '\n"
+        "            f'(or list of rows for a single-target pipeline), not '\n"
+        "            f'{type(_returned).__name__}'\n"
+        "        )\n"
+        f"    _extra = {{'holds': _doc.get('holds', [])}} if {binding.item_holds!r} else {{}}\n"
+        "    _sources = []\n"
+        f"    for _cap_name in {binding.capture_inputs!r}:\n"
+        "        if _cap_name in kwargs:\n"
+        "            _sources.extend(__cruxible_pipeline_collect_captures__(kwargs[_cap_name]))\n"
+        "    if _sources:\n"
+        "        _capture = _cruxible_derived_capture(_doc, derived_from=_sources)\n"
+        "        return {**_extra, _out_field: _capture}\n"
+        "    _obs_raw = kwargs.get(_obs_field) if _obs_field is not None else None\n"
+        "    if not isinstance(_obs_raw, str) or not _obs_raw:\n"
+        "        raise ValueError(\n"
+        "            'state-only pipeline reducer requires a canonical observation timestamp'\n"
+        "        )\n"
+        "    _obs_dt = _cruxible_datetime.fromisoformat(_obs_raw.replace('Z', '+00:00'))\n"
+        "    if _obs_dt.tzinfo is None or _obs_dt.utcoffset() is None:\n"
+        "        raise ValueError(\n"
+        "            'state-only pipeline observation timestamp must be timezone-aware'\n"
+        "        )\n"
+        "    _obs_dt = _obs_dt.astimezone(_cruxible_timezone.utc)\n"
+        "    _capture = _cruxible_derived_capture(_doc, observed_at=_obs_dt)\n"
+        "    return {**_extra, _out_field: _capture}\n\n"
+        "class __CruxiblePipelineDeriveOperation__(_cruxible_DeriveOperation):\n"
+        "    def __call__(self, context):\n"
+        "        _payload = dict(context.input)\n"
+        f"        _obs_field = {binding.observed_at_field!r}\n"
+        "        if _obs_field is not None and not _payload.get(_obs_field):\n"
+        "            _coords = getattr(context, 'coordinates', None)\n"
+        "            _eval_time = (\n"
+        "                _coords.get('evaluation_time')\n"
+        "                if isinstance(_coords, _cruxible_Mapping)\n"
+        "                else None\n"
+        "            )\n"
+        "            if isinstance(_eval_time, str) and _eval_time:\n"
+        "                _payload[_obs_field] = _eval_time\n"
+        "        return self.run(_payload)\n\n"
+        "__cruxible_pipeline_op__ = __CruxiblePipelineDeriveOperation__(\n"
+        "    __cruxible_pipeline_entry__,\n"
+        f"    name={binding.operation_name!r},\n"
+        f"    serves={binding.serves!r},\n"
+        f"    input_contract={binding.input_contract!r},\n"
+        f"    output_contract={binding.output_contract!r},\n"
+        f"    description={(binding.description.strip() or binding.function_name)!r},\n"
+        f"    refusals={refusals_literal},\n"
+        f"    capture_inputs={binding.capture_inputs!r},\n"
+        ")\n"
+    ).encode("utf-8")
+    return base_bytes + footer
+
+
+def _cas_python_digests(
+    dist: ProviderCasSourcePin,
+    *,
+    runtime_version: str,
+) -> tuple[str, str]:
+    """Deterministic ``(deployment_digest, environment_manifest_digest)`` for CAS Python."""
+
+    deployment_digest = "sha256:" + canonical_digest(
+        "cruxible-cas-python-deployment-v1",
+        {
+            "source_sha256": dist.sha256,
+            "binding": dist.binding.model_dump(mode="json"),
+            "runtime_version": runtime_version,
+        },
+    )
+    env_manifest_digest = "sha256:" + canonical_digest(
+        "cruxible-cas-python-env-v1",
+        {
+            "source_sha256": dist.sha256,
+            "runtime_version": runtime_version,
+        },
+    )
+    return deployment_digest, env_manifest_digest
+
+
+def cas_python_provider_binding(
+    accepted_provider: AcceptedProvider,
+    operation: DeclaredOperation,
+    implementation_digest: str,
+    *,
+    allowed_provider_builds: frozenset[AllowedProviderBuildKey] | None = None,
+) -> VerifiedProviderBinding | None:
+    """Return the verified binding for a ``cas_python`` Provider, or None for others."""
+
+    provider = accepted_provider.provider
+    if not isinstance(provider, NamedProviderBuild):
+        return None
+    dist = provider.runtime_artifact.distribution
+    if not isinstance(dist, ProviderCasSourcePin):
+        return None
+    enforce_customer_code_execution_supported()
+    require_provider_build_allowed_for_runtime(provider, allowed_provider_builds)
+    if provider.runtime_artifact.status != "accepted":
+        raise ProviderLocalRuntimeRefused(
+            "acceptance_divergence", "Provider runtime artifact is not accepted"
+        )
+    if operation not in provider.operations:
+        raise ProviderLocalRuntimeRefused(
+            "undeclared_operation", "the bound operation is not declared by this build"
+        )
+    record = next(
+        (
+            item
+            for item in provider.implementations
+            if item.implementation_digest == implementation_digest
+        ),
+        None,
+    )
+    if record is None or record.entrypoint != operation.entrypoint:
+        raise ProviderLocalRuntimeRefused(
+            "acceptance_divergence", "CAS Python implementation record does not match operation"
+        )
+    local_ref = next(
+        (
+            item
+            for item in record.materialization_references
+            if item.kind == "local_env"
+            and item.environment_pin_key == CAS_PYTHON_ENVIRONMENT_PIN_KEY
+            and item.materialization_digest == dist.sha256
+        ),
+        None,
+    )
+    if local_ref is None:
+        raise ProviderLocalRuntimeRefused(
+            "no_compatible_artifact", "CAS Python Provider has no matching cas-python-v1 pin"
+        )
+    _interp, runtime_version = resolve_shared_cas_runtime_interpreter()
+    deployment_digest, env_manifest_digest = _cas_python_digests(
+        dist, runtime_version=runtime_version
+    )
+    return VerifiedProviderBinding(
+        provider_artifact_digest=accepted_provider.artifact_digest,
+        operation=operation.name,
+        operation_signature_digest=operation_signature_digest(operation.signature()),
+        implementation_digest=implementation_digest,
+        deployment_digest=deployment_digest,
+        materialization_digest=dist.sha256,
+        environment_manifest_digest=env_manifest_digest,
+        entrypoint=operation.entrypoint,
+        declared_endpoints=(),
+        fence_scope="process_group+descendant_sweep",
+    )
+
+
+def bind_cas_python_provider(
+    accepted_provider: AcceptedProvider,
+    operation: DeclaredOperation,
+    implementation_digest: str,
+    *,
+    bodies: Any,
+    state_root: Path,
+    allowed_provider_builds: frozenset[AllowedProviderBuildKey] | None = None,
+) -> BoundLocalProviderV1:
+    """Verify CAS source bytes, materialize read-only shim dir, and return bound runner."""
+
+    binding = cas_python_provider_binding(
+        accepted_provider,
+        operation,
+        implementation_digest,
+        allowed_provider_builds=allowed_provider_builds,
+    )
+    if binding is None:
+        raise ProviderLocalRuntimeRefused(
+            "no_compatible_artifact", "Provider is not a CAS Python build"
+        )
+    provider = accepted_provider.provider
+    assert isinstance(provider, NamedProviderBuild)
+    dist = provider.runtime_artifact.distribution
+    assert isinstance(dist, ProviderCasSourcePin)
+
+    if bodies is None:
+        raise ProviderLocalRuntimeRefused(
+            "environment_divergence", "CAS body store is unavailable for CAS Python execution"
+        )
+    try:
+        raw = bytes(bodies.read(dist.sha256, access=_CAS_CODE_ACCESS))
+    except Exception as exc:
+        raise ProviderLocalRuntimeRefused(
+            "artifact_hash_mismatch",
+            f"CAS Python source {dist.sha256} is missing or corrupt in CAS",
+        ) from exc
+    try:
+        validate_cas_python_source(
+            raw,
+            expected_digest=dist.sha256,
+            filename=dist.filename,
+            function_name=dist.binding.function_name,
+            step_functions=tuple(fn for _step_id, fn in dist.binding.steps),
+        )
+    except RequestRefusedError as exc:
+        raise ProviderLocalRuntimeRefused(
+            "artifact_hash_mismatch", f"CAS Python source failed verification: {exc}"
+        ) from exc
+
+    interpreter, _runtime_version = resolve_shared_cas_runtime_interpreter()
+    staged_bytes = render_cas_python_shim(raw, binding=dist.binding)
+    staged_digest = _sha256_bytes(staged_bytes)
+    staged_hex = staged_digest.removeprefix("sha256:")
+    module_name = cas_python_module_name(dist.sha256)
+    cache_root = state_root / "daemon" / "cas-python-cache"
+    cache_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    target_dir = cache_root / staged_hex
+    module_path = target_dir / f"{module_name}.py"
+
+    if module_path.is_file():
+        if _sha256_bytes(module_path.read_bytes()) != staged_digest:
+            raise ProviderLocalRuntimeRefused(
+                "cache_integrity", "cached CAS Python shim digest does not reproduce"
+            )
+    else:
+        tmp_dir = Path(tempfile.mkdtemp(prefix=f".cas-{staged_hex[:12]}-", dir=cache_root))
+        try:
+            tmp_file = tmp_dir / f"{module_name}.py"
+            tmp_file.write_bytes(staged_bytes)
+            os.chmod(tmp_file, 0o400)
+            os.chmod(tmp_dir, 0o500)
+            try:
+                os.replace(tmp_dir, target_dir)
+            except OSError:
+                # Another worker populated target_dir concurrently.
+                os.chmod(tmp_dir, 0o700)
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                if not module_path.is_file() or _sha256_bytes(module_path.read_bytes()) != (
+                    staged_digest
+                ):
+                    raise ProviderLocalRuntimeRefused(
+                        "cache_integrity", "failed to materialize CAS Python shim"
+                    ) from None
+        except Exception:
+            if tmp_dir.exists():
+                os.chmod(tmp_dir, 0o700)
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+
+    return BoundLocalProviderV1(
+        binding=binding,
+        interpreter_path=interpreter,
+        extra_pythonpath=target_dir,
+    )
+
+
+# -- atomic ADMIN activation preparation (cas_wheel materialization + cas_python verify) -----
+
+
+def _generate_cas_wheel_lock(
+    *,
+    staging_dir: Path,
+    wheel_path: Path,
+    dist: ProviderCasWheelPin,
+    dep_wheel_paths: Sequence[Path],
+    index_urls: tuple[str, ...],
+) -> Path:
+    """Generate a deterministic ``uv.lock`` for a wheel staged without an explicit lockfile."""
+
+    wheels_dir = staging_dir / "wheels"
+    wheels_dir.mkdir(parents=True, exist_ok=True)
+    local_wheel = wheels_dir / wheel_path.name
+    if not local_wheel.exists():
+        shutil.copy2(wheel_path, local_wheel)
+    for dep in dep_wheel_paths:
+        target = wheels_dir / dep.name
+        if not target.exists():
+            shutil.copy2(dep, target)
+
+    # Build a minimal wrapper project depending on the staged wheel so uv lock resolves it
+    # cleanly (using local find-links when offline or dependency wheels are provided).
+    project_dir = staging_dir / "lock-project"
+    project_dir.mkdir(parents=True, exist_ok=True)
+    dep_spec = f"{dist.name}=={dist.version}"
+    if dist.extras:
+        dep_spec = f"{dist.name}[{','.join(dist.extras)}]=={dist.version}"
+    pyproject = (
+        "[project]\n"
+        'name = "cruxible-cas-wheel-lock"\n'
+        'version = "0.0.0"\n'
+        f'requires-python = ">={sys.version_info.major}.{sys.version_info.minor}"\n'
+        f"dependencies = [{dep_spec!r}]\n\n"
+        "[tool.uv.sources]\n"
+        f"{dist.name} = {{ path = {str(local_wheel)!r} }}\n"
+    )
+    (project_dir / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    cmd = [
+        uv_executable(),
+        "lock",
+        "--project",
+        str(project_dir),
+        "--python",
+        sys.executable,
+        "--find-links",
+        str(wheels_dir),
+    ]
+    if dist.offline:
+        cmd.extend(["--offline", "--no-index"])
+    else:
+        for url in index_urls:
+            cmd.extend(["--extra-index-url", url])
+    proc = subprocess.run(
+        cmd,
+        cwd=project_dir,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    lock_file = project_dir / "uv.lock"
+    if proc.returncode != 0 or not lock_file.is_file():
+        stderr = (proc.stderr or proc.stdout or "").strip()[:1024]
+        raise _refuse(
+            "cruxible.provider.wheel_lock_failed",
+            f"Failed to lock CAS wheel {dist.filename!r} during activation: {stderr}",
+            target=dist.filename,
+            repair=(
+                "Supply a pinned lockfile (lock=Path('uv.lock')) and/or dependency wheels "
+                "(wheelhouse=...) when staging the wheel."
+            ),
+        )
+    out_lock = staging_dir / "uv.lock"
+    shutil.copy2(lock_file, out_lock)
+    return out_lock
+
+
+def materialize_cas_wheel_provider(
+    instance: PlaybillInstance,
+    *,
+    operator: ProviderRuntimeOperator,
+    provider: NamedProviderBuild,
+) -> LocalProviderDeploymentV1:
+    """Materialize, verify, and register a ``cas_wheel`` Provider atomically at activation."""
+
+    from cruxible_core.runtime.provider_runtime import ProviderDeploymentConfigV1
+
+    enforce_customer_code_execution_supported()
+    dist = provider.runtime_artifact.distribution
+    assert isinstance(dist, ProviderCasWheelPin)
+    bodies = instance.body_store()
+    wheel_bytes = _read_cas_bytes(bodies, dist.sha256, label=dist.filename)
+    lock_bytes = (
+        None
+        if dist.lock_sha256 is None
+        else _read_cas_bytes(bodies, dist.lock_sha256, label="provider lockfile")
+    )
+    dep_pairs = tuple(
+        (dep, _read_cas_bytes(bodies, dep.sha256, label=dep.filename))
+        for dep in dist.dependency_wheels
+    )
+    # Re-validate metadata & SHA-256 defensively before materializing.
+    validate_cas_wheel_bytes(
+        wheel_bytes,
+        expected_digest=dist.sha256,
+        filename=dist.filename,
+        provider_name=provider.provider_name,
+        lock_bytes=lock_bytes,
+        expected_lock_digest=dist.lock_sha256,
+        dependency_wheels=dep_pairs,
+    )
+
+    cfg = operator.require_operational_config()
+    build_key = provider.build_key or dist.sha256.removeprefix("sha256:")
+    custody_dir = (
+        operator.state_root / "daemon" / "cas-wheel-custody" / provider.provider_name / build_key
+    )
+    wheels_dir = custody_dir / "wheels"
+    wheels_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    wheel_path = wheels_dir / dist.filename
+    if not wheel_path.exists() or _sha256_bytes(wheel_path.read_bytes()) != dist.sha256:
+        wheel_path.write_bytes(wheel_bytes)
+    dep_paths: list[Path] = []
+    for dep_pin, dep_bytes in dep_pairs:
+        dep_path = wheels_dir / dep_pin.filename
+        if not dep_path.exists() or _sha256_bytes(dep_path.read_bytes()) != dep_pin.sha256:
+            dep_path.write_bytes(dep_bytes)
+        dep_paths.append(dep_path)
+
+    lock_path = custody_dir / "uv.lock"
+    if lock_bytes is not None:
+        if not lock_path.exists() or _sha256_bytes(lock_path.read_bytes()) != dist.lock_sha256:
+            lock_path.write_bytes(lock_bytes)
+    else:
+        with tempfile.TemporaryDirectory(prefix="cruxible-cas-lock-", dir=custody_dir) as tmp:
+            generated = _generate_cas_wheel_lock(
+                staging_dir=Path(tmp),
+                wheel_path=wheel_path,
+                dist=dist,
+                dep_wheel_paths=dep_paths,
+                index_urls=cfg.provider_index_urls,
+            )
+            shutil.copy2(generated, lock_path)
+
+    cache_root = operator.state_root / "provider-environments"
+    cache_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    shared_runtime_dir = cache_root / "runtimes" if sys.platform == "darwin" else None
+    pin_key = cas_wheel_environment_pin_key(dist.extras, sha256=dist.sha256)
+
+    with ExitStack() as env_pins:
+        with package_preparation_errors():
+            prepared = prepare_provider_package(
+                wheel=wheel_path,
+                lock_path=lock_path,
+                dependency_wheels=tuple(dep_paths),
+                cache_root=cache_root,
+                extras=dist.extras,
+                control_domain=provider.control_domain,
+                index_urls=cfg.provider_index_urls,
+                offline=dist.offline,
+                env_pins=env_pins,
+            )
+        deployment_digest = "sha256:" + canonical_digest(
+            "cruxible-cas-wheel-deployment-v1",
+            {
+                "provider_name": provider.identity.name,
+                "wheel_sha256": dist.sha256,
+                "lock_sha256": _sha256_bytes(lock_path.read_bytes()),
+                "environment_pin_key": pin_key,
+                "base_deployment_digest": prepared.deployment.deployment_digest,
+            },
+        )
+        cas_deployment = LocalProviderDeploymentV1(
+            deployment_digest=deployment_digest,
+            distribution_path=prepared.deployment.distribution_path,
+            lock_path=prepared.deployment.lock_path,
+            environment_path=prepared.deployment.environment_path,
+            environment_manifest_path=prepared.deployment.environment_manifest_path,
+            environment_pin_key=pin_key,
+            interpreter_path=prepared.deployment.interpreter_path,
+            provider_runtime_version=prepared.deployment.provider_runtime_version,
+            installation_verification=None,
+        )
+        verification = verify_provider_installation(
+            provider,
+            cas_deployment,
+            shared_runtime_dir=shared_runtime_dir,
+        )
+        verified_deployment = LocalProviderDeploymentV1(
+            deployment_digest=deployment_digest,
+            distribution_path=cas_deployment.distribution_path,
+            lock_path=cas_deployment.lock_path,
+            environment_path=cas_deployment.environment_path,
+            environment_manifest_path=cas_deployment.environment_manifest_path,
+            environment_pin_key=pin_key,
+            interpreter_path=cas_deployment.interpreter_path,
+            provider_runtime_version=cas_deployment.provider_runtime_version,
+            installation_verification=verification,
+        )
+
+        def _rel(path: Path) -> str:
+            resolved_root = operator.state_root.resolve()
+            lexical = Path(os.path.normpath(path))
+            try:
+                return lexical.relative_to(resolved_root).as_posix()
+            except ValueError:
+                return path.resolve().relative_to(resolved_root).as_posix()
+
+        config_entry = ProviderDeploymentConfigV1(
+            deployment_digest=deployment_digest,
+            distribution_path=_rel(verified_deployment.distribution_path),
+            lock_path=_rel(verified_deployment.lock_path),
+            environment_path=_rel(verified_deployment.environment_path),
+            environment_manifest_path=_rel(verified_deployment.environment_manifest_path),
+            environment_pin_key=pin_key,
+            interpreter_path=_rel(verified_deployment.interpreter_path),
+            provider_runtime_version=verified_deployment.provider_runtime_version,
+            installation_verification=verification,
+        )
+        operator.register_deployment(config_entry, provider=provider)
+        return verified_deployment
+
+
+def candidate_executable_provider_changes(
+    candidate_tree: Mapping[str, bytes],
+    parent_tree: Mapping[str, bytes] | None,
+    *,
+    member_paths: Sequence[str],
+) -> tuple[tuple[str, NamedProviderBuild], ...]:
+    """Return ``(path, provider)`` for every non-retired runtime Provider added/changed."""
+
+    found: list[tuple[str, NamedProviderBuild]] = []
+    for path in member_paths:
+        if not path.startswith("providers/") or not path.endswith(".json"):
+            continue
+        raw = candidate_tree.get(path)
+        if raw is None:
+            continue
+        provider = parse_provider(raw, path=path)
+        if not isinstance(provider, NamedProviderBuild):
+            continue
+        if provider.lifecycle.state == "retired":
+            continue
+        if parent_tree is not None and parent_tree.get(path) == raw:
+            continue
+        found.append((path, provider))
+    return tuple(found)
+
+
+def prepare_candidate_providers_for_activation(
+    instance: PlaybillInstance,
+    *,
+    operator: ProviderRuntimeOperator | None,
+    candidate_tree: Mapping[str, bytes],
+    parent_tree: Mapping[str, bytes] | None,
+    member_paths: Sequence[str],
+) -> None:
+    """Enforce execution policy and atomically prepare CAS Providers before activation."""
+
+    changed = candidate_executable_provider_changes(
+        candidate_tree, parent_tree, member_paths=member_paths
+    )
+    if not changed:
+        return
+    enforce_customer_code_execution_supported()
+    for _path, provider in changed:
+        dist = provider.runtime_artifact.distribution
+        if isinstance(dist, ProviderCasSourcePin):
+            raw = _read_cas_bytes(instance.body_store(), dist.sha256, label=dist.filename)
+            validate_cas_python_source(
+                raw,
+                expected_digest=dist.sha256,
+                filename=dist.filename,
+                function_name=dist.binding.function_name,
+                step_functions=tuple(fn for _step_id, fn in dist.binding.steps),
+            )
+            resolve_shared_cas_runtime_interpreter()
+        elif isinstance(dist, ProviderCasWheelPin):
+            if operator is None:
+                raise ProviderLocalRuntimeRefused(
+                    "provider_unavailable",
+                    "Activating a CAS wheel Provider requires the daemon Provider runtime "
+                    "operator.",
+                )
+            materialize_cas_wheel_provider(instance, operator=operator, provider=provider)
+
+
+# -- CAS GC protection and sweep -------------------------------------------------------------
+
+
+def provider_cas_digests(provider: ProviderAny) -> frozenset[str]:
+    """Every CAS digest pinned by a CAS-backed Provider build."""
+
+    if not isinstance(provider, NamedProviderBuild):
+        return frozenset()
+    dist = provider.runtime_artifact.distribution
+    digests: set[str] = set()
+    if provider.source_digest is not None:
+        digests.add(provider.source_digest)
+    if isinstance(dist, ProviderCasSourcePin):
+        digests.add(dist.sha256)
+    elif isinstance(dist, ProviderCasWheelPin):
+        digests.add(dist.sha256)
+        if dist.lock_sha256 is not None:
+            digests.add(dist.lock_sha256)
+        if dist.source_sha256 is not None:
+            digests.add(dist.source_sha256)
+        for dep in dist.dependency_wheels:
+            digests.add(dep.sha256)
+    return frozenset(digests)
+
+
+def candidate_provider_cas_digests(
+    tree: Mapping[str, bytes],
+    *,
+    paths: Sequence[str] | None = None,
+) -> frozenset[str]:
+    """Every CAS digest referenced by ``providers/`` artifacts in ``tree``."""
+
+    selected = (
+        tuple(p for p in paths if p.startswith("providers/") and p.endswith(".json"))
+        if paths is not None
+        else tuple(p for p in tree if p.startswith("providers/") and p.endswith(".json"))
+    )
+    digests: set[str] = set()
+    for path in selected:
+        raw = tree.get(path)
+        if raw is None:
+            continue
+        try:
+            provider = parse_provider(raw, path=path)
+        except Exception:
+            continue
+        digests.update(provider_cas_digests(provider))
+    return frozenset(digests)
+
+
+def protected_provider_cas_digests(
+    instance: PlaybillInstance,
+    *,
+    candidate_digests: Collection[str] | None = None,
+) -> frozenset[str] | None:
+    """Every CAS digest protected from sweep across accepted state and open proposals.
+
+    Returns ``None`` (fail closed — erase nothing) when proposal inventory inspection is
+    unavailable or mid-evaluation.
+    """
+
+    from cruxible_client.contracts.projection import AcceptedCoordinate
+    from cruxible_core.service.proposals.proposals import _bound_inventory
+
+    protected: set[str] = set()
+    head = instance.accepted_coordinate()
+    head_tree = instance.immutable_tree_at(head.git_oid)
+    protected.update(candidate_provider_cas_digests(head_tree))
+
+    # Protect every open (unsettled, unwithdrawn) proposal's provider code blobs via the
+    # maintained proposal_provider_refs inventory. Fail closed if any evaluation is incomplete.
+    coord_public = AcceptedCoordinate.from_internal(head)
+    proposal_provider_paths: dict[tuple[str, str], set[str]] = {}
+    try:
+        with _bound_inventory(instance, coord_public) as bound:
+            if bound is None:
+                return None
+            pconn, _sequence = bound
+            incomplete_eval = pconn.execute(
+                "SELECT 1 FROM proposals INDEXED BY proposals_by_incomplete_evaluation "
+                "WHERE (evaluation_status='missing' "
+                "OR (evaluation_status='candidate' AND admission_path IS NULL)) "
+                "AND withdrawal_path IS NULL LIMIT 1"
+            ).fetchone()
+            if incomplete_eval is not None:
+                return None
+            incomplete_refs = pconn.execute(
+                "SELECT 1 FROM proposal_provider_refs WHERE ref_kind='incomplete' LIMIT 1"
+            ).fetchone()
+            if incomplete_refs is not None:
+                return None
+            rows = pconn.execute(
+                "SELECT DISTINCT r.proposal_id, p.evaluated_tree_oid, r.provider_path "
+                "FROM proposal_provider_refs r "
+                "JOIN proposals p ON p.proposal_id=r.proposal_id "
+                "WHERE r.ref_kind='build' AND p.withdrawal_path IS NULL"
+            ).fetchall()
+            for proposal_id, evaluated_tree_oid, provider_member_path in rows:
+                if evaluated_tree_oid is None:
+                    return None
+                proposal_provider_paths.setdefault(
+                    (str(proposal_id), str(evaluated_tree_oid)), set()
+                ).add(str(provider_member_path))
+        for (proposal_id_str, tree_oid_str), member_paths in proposal_provider_paths.items():
+            proposal_blobs = instance.proposal_blobs(
+                tree_oid_str,
+                tuple(sorted(member_paths)),
+                proposal_id=proposal_id_str,
+            )
+            for path in sorted(member_paths):
+                raw_blob = proposal_blobs.get(path)
+                if raw_blob is None:
+                    return None
+                protected.update(provider_cas_digests(parse_provider(raw_blob, path=path)))
+    except Exception:
+        return None
+
+    # Protect any blob that also backs an accepted Document, Source, or Capture.
+    wanted = tuple(sorted(set(candidate_digests), key=str.encode)) if candidate_digests else ()
+    if wanted:
+        marks = ",".join("?" for _ in wanted)
+        try:
+            with instance.bind_accepted_projection(head) as projection:
+                conn = projection.typed.connection
+                for (digest,) in conn.execute(
+                    f"SELECT body_digest FROM main.documents WHERE body_digest IN ({marks})",
+                    wanted,
+                ):
+                    if isinstance(digest, str):
+                        protected.add(digest)
+                for (digest,) in conn.execute(
+                    f"SELECT snapshot_digest FROM main.sources WHERE snapshot_digest IN ({marks})",
+                    wanted,
+                ):
+                    if isinstance(digest, str):
+                        protected.add(digest)
+                for (digest,) in conn.execute(
+                    "SELECT capture_digest FROM main.claim_evidence_uses "
+                    f"WHERE capture_digest IN ({marks})",
+                    wanted,
+                ):
+                    if isinstance(digest, str):
+                        protected.add(digest)
+                citations = projection.citations
+                for row in citations._rows(
+                    "SELECT evidence_commitment_digest FROM captures "
+                    f"WHERE evidence_commitment_digest IN ({marks})",
+                    wanted,
+                ):
+                    digest = row["evidence_commitment_digest"]
+                    if isinstance(digest, str):
+                        protected.add(digest)
+                for row in citations._rows(
+                    "SELECT observed_content_digest FROM captures "
+                    f"WHERE observed_content_digest IN ({marks})",
+                    wanted,
+                ):
+                    digest = row["observed_content_digest"]
+                    if isinstance(digest, str):
+                        protected.add(digest)
+        except Exception:
+            return None
+
+    return frozenset(protected)
+
+
+def sweep_unreferenced_proposal_code_blobs(
+    instance: PlaybillInstance,
+    *,
+    candidate_digests: Collection[str],
+) -> tuple[str, ...]:
+    """Erase unreferenced proposal code blobs while protecting accepted & pending pins."""
+
+    candidates = tuple(sorted(set(candidate_digests), key=str.encode))
+    if not candidates:
+        return ()
+    protected = protected_provider_cas_digests(instance, candidate_digests=candidates)
+    if protected is None:
+        return ()
+    bodies = instance.body_store()
+    erased: list[str] = []
+    for digest in candidates:
+        if digest in protected:
+            continue
+        if bodies.erase(digest):
+            erased.append(digest)
+    return tuple(erased)
+
+
+__all__ = [
+    "ALLOWED_CAS_PYTHON_ROOT_MODULES",
+    "CAS_LOCK_MAX_BYTES",
+    "CAS_PYTHON_MAX_BYTES",
+    "CAS_RUNTIME_PYTHON_ENV",
+    "CAS_WHEEL_MAX_BYTES",
+    "bind_cas_python_provider",
+    "build_cas_provider",
+    "build_cas_python_provider",
+    "build_cas_wheel_provider",
+    "candidate_executable_provider_changes",
+    "candidate_provider_cas_digests",
+    "cas_python_entrypoint",
+    "cas_python_module_name",
+    "cas_python_provider_binding",
+    "collect_declares_from_tree",
+    "materialize_cas_wheel_provider",
+    "prepare_candidate_providers_for_activation",
+    "protected_provider_cas_digests",
+    "provider_cas_digests",
+    "render_cas_python_shim",
+    "resolve_shared_cas_runtime_interpreter",
+    "sweep_unreferenced_proposal_code_blobs",
+    "validate_cas_python_source",
+    "validate_cas_wheel_bytes",
+]
