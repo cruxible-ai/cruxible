@@ -9,11 +9,17 @@ Covers:
   ``_activation_items`` in one ``service_playbill_next`` pass (``overlap_calls == 1``).
 - H8: ``unenabled_lines`` single dispatch-store open + ``settled_refusals_with_coverage``
   empty-table short-circuit across live unenabled Lines (``L=10`` vs ``L=100``).
+- H4: ``_source_citation_item`` pre-indexed per observed source so ``C=20`` vs ``C=200``
+  citations on 1 modified workspace source scales linearly (not quadratically).
+- H11: ``_projection_items`` resolves registered block declarations only for observed
+  sources (``B=10`` vs ``B=100`` unrelated declared blocks, flat ``file_opens``).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -23,13 +29,23 @@ from typing import Any
 
 import pytest
 
+from cruxible_client.authoring.write_evidence import observe_evidence
 from cruxible_client.contracts.artifacts import ArtifactIdentity
+from cruxible_client.contracts.captures import foreign_source_capture_contract
+from cruxible_client.contracts.declared_blocks import (
+    ProjectionBlockStampV1,
+    ProjectionClaimBacking,
+)
 from cruxible_client.contracts.documents import (
     DocumentAuthority,
     DocumentLifecycle,
     DocumentShell,
 )
 from cruxible_client.contracts.line_dispatch import LineEvaluateRequest
+from cruxible_client.contracts.policies import (
+    ClaimEvidenceAdmissionPolicy,
+    ClaimEvidenceAdmissionRule,
+)
 from cruxible_client.contracts.procedures.line_specs import (
     line_spec_path,
     render_line_spec,
@@ -37,10 +53,20 @@ from cruxible_client.contracts.procedures.line_specs import (
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.temporal import parse_datetime
 from cruxible_client.contracts.triggers import CaptureLandingSchedule, GenerationAcceptedSchedule
-from cruxible_client.contracts.write import WriteRequest
+from cruxible_client.contracts.write import FileEvidence, WriteRequest
+from cruxible_core.authoring.registrations import _declaration_root
 from cruxible_core.consumers.next import NEXT_QUEUE
+from cruxible_core.consumers.next.facts import served_claim_rows
 from cruxible_core.consumers.next.line_upgrades import unenabled_lines
-from cruxible_core.coverage.contracts import CoverageAccessProfile
+from cruxible_core.coverage.contracts import (
+    CitationWindowObservation,
+    CoverageAccessProfile,
+    CoverageCommitmentScanProof,
+    CoverageLineOverlay,
+    LogicalSourceIdentity,
+    occurrence_identity_digest,
+)
+from cruxible_core.coverage.indexes import WorkingOccurrence
 from cruxible_core.exhaust.line_dispatch import LineDispatchStore, dispatch_root
 from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.service.authoring.documents import (
@@ -54,7 +80,15 @@ from cruxible_core.service.discovery import next as next_module
 from cruxible_core.service.discovery.next import (
     NEXT_MAX_LIMIT,
     NextRequest,
+    NextSourceObservation,
+    NextWorkspaceObservation,
+    ProjectionMarkerSummary,
+    _citation_commitments,
+    _citation_request,
     _line_settled_refusal_items,
+    _projection_items,
+    _source_citation_item,
+    _workspace_items,
     service_playbill_next,
 )
 from cruxible_core.service.procedures.line_dispatch import (
@@ -74,12 +108,24 @@ from cruxible_core.service.proposals.proposals import (
     service_readmit_playbill_proposal,
     stale_unreadmitted_proposals,
 )
+from cruxible_core.service.proposals.publications import (
+    registered_projection_blocks,
+    service_declare_playbill_block,
+)
 from tests.core_support._support import (
     client_material,
     every_moved_base_overlaps,
     initialize_local,
 )
-from tests.core_support._write_support import KIND, caller, seed_write_surface
+from tests.core_support._write_support import (
+    CLAIM_TYPES,
+    KIND,
+    SELF_SOURCE,
+    caller,
+    seed_write_surface,
+    seed_write_vocabulary,
+)
+from tests.support.claim_types import claim_type as build_claim_type
 from tests.test_indexes.test_resolution_contracts import _accept_tree
 from tests.test_ledger.test_activation import _sign
 from tests.test_procedures.test_line_arming import LOCAL
@@ -783,3 +829,585 @@ def test_h8_unenabled_lines_and_empty_settled_refusals_scale(
         f"_line_settled_refusal_items sql_statements grew ({tag}): "
         f"{c_ref_small.counts} -> {c_ref_large.counts}"
     )
+
+
+# -- H4: _source_citation_item linear scaling across C citations on 1 source ---------
+
+
+_H4_SOURCE_ID = "workspace.spec"
+_H4_REL_PATH = "docs/spec.md"
+
+
+def _build_single_source_citations_world(
+    root: Path, citation_count: int
+) -> tuple[PlaybillInstance, NextWorkspaceObservation, datetime]:
+    """Create 1 workspace source with ``citation_count`` exact-byte citations & mixed drift."""
+
+    root.mkdir(parents=True, exist_ok=True)
+    instance, _owner = initialize_local(root)
+    workspace = root / "workspace"
+    (workspace / "docs").mkdir(parents=True, exist_ok=True)
+    (workspace / ".cruxible").mkdir(parents=True, exist_ok=True)
+    (workspace / ".cruxible" / "files.yaml").write_text(
+        "\n".join(
+            [
+                "tag: playbill-source-catalog-v1",
+                "catalog_kind: portable",
+                "entries:",
+                f"  - name: {_H4_SOURCE_ID}",
+                f"    locator: {_H4_REL_PATH}",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    lines = [
+        f"clause-{idx:04d}: original verified text for citation {idx:04d}\n"
+        for idx in range(citation_count)
+    ]
+    (workspace / _H4_REL_PATH).write_text("".join(lines), encoding="utf-8")
+
+    contract = foreign_source_capture_contract(_H4_SOURCE_ID)
+    evidence_field = build_claim_type(
+        f"{KIND}.evidence_note",
+        allowed_subject_kinds=(KIND,),
+        value_type={"type": "string"},
+        cardinality="many",
+        permitted_roles=("observation",),
+        evidence_admission_policy=ClaimEvidenceAdmissionPolicy(
+            rules=(
+                ClaimEvidenceAdmissionRule(
+                    rule_id="workspace-citations",
+                    claim_roles=("observation",),
+                    capture_contracts=(SELF_SOURCE.identity.name, contract.identity.name),
+                    admission="direct",
+                    subject_binding="exact_claim_subject",
+                ),
+            )
+        ),
+    )
+    seed_write_vocabulary(
+        instance,
+        claim_types=(*CLAIM_TYPES, evidence_field),
+        capture_contracts=(contract,),
+    )
+
+    changes: list[dict[str, Any]] = []
+    for idx in range(citation_count):
+        subj = f"{KIND}/cit-{idx:04d}"
+        ev = observe_evidence(
+            FileEvidence(file=f"{_H4_REL_PATH}#clause-{idx:04d}"),
+            workspace=workspace,
+        )
+        assert ev is not None
+        changes.append({"op": "set", "subject": subj, "field": "title", "value": f"Item {idx}"})
+        changes.append(
+            {
+                "op": "add",
+                "subject": subj,
+                "field": "evidence_note",
+                "value": f"note-{idx:04d}",
+                "evidence": ev.model_dump(mode="json"),
+            }
+        )
+    outcome = service_playbill_write(
+        instance,
+        request=WriteRequest(changes=tuple(changes), because="seed-citations", accept="if_allowed"),
+        caller=caller(),
+    )
+    assert outcome.status == "accepted", outcome
+
+    read_at = datetime(2026, 9, 20, 12, 0, 0, tzinfo=UTC)
+    _drain_next_worker(instance, now=read_at)
+
+    coord = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+    inventory = _citation_commitments(instance, coordinate=coord, evaluation_time=read_at)
+    logical_source = LogicalSourceIdentity(plane="external", identity=_H4_SOURCE_ID)
+
+    proofs: list[CoverageCommitmentScanProof] = []
+    occurrences: list[WorkingOccurrence] = []
+    windows: list[CitationWindowObservation] = []
+    sorted_ids = sorted(
+        (
+            cid
+            for cid, commitment in inventory.by_id.items()
+            if commitment.source_id == _H4_SOURCE_ID
+        ),
+        key=lambda cid: cid.encode("ascii"),
+    )
+    assert len(sorted_ids) == citation_count
+
+    for pos, citation_id in enumerate(sorted_ids):
+        c = inventory.by_id[citation_id]
+        assert c.commitment_digest is not None and c.byte_length is not None
+        assert c.original_start is not None and c.original_end is not None
+        proofs.append(
+            CoverageCommitmentScanProof(
+                source=logical_source,
+                commitment_digest=c.commitment_digest,
+                byte_length=c.byte_length,
+            )
+        )
+        bucket = pos % 10
+        if bucket < 5:
+            # Intact (single occurrence, shifted offset).
+            occurrences.append(
+                WorkingOccurrence(
+                    source=logical_source,
+                    observed_commitment_digest=c.commitment_digest,
+                    byte_length=c.byte_length,
+                    ordinal=0,
+                    identity_digest=occurrence_identity_digest(
+                        source=logical_source,
+                        observed_commitment_digest=c.commitment_digest,
+                        ordinal=0,
+                    ),
+                    line_overlay=CoverageLineOverlay(
+                        start_byte=c.original_start + 16,
+                        end_byte=c.original_end + 16,
+                        start_line=pos + 2,
+                        end_line=pos + 2,
+                    ),
+                )
+            )
+        elif bucket == 5:
+            # Ambiguous (two occurrences).
+            for ordinal in (0, 1):
+                occurrences.append(
+                    WorkingOccurrence(
+                        source=logical_source,
+                        observed_commitment_digest=c.commitment_digest,
+                        byte_length=c.byte_length,
+                        ordinal=ordinal,
+                        identity_digest=occurrence_identity_digest(
+                            source=logical_source,
+                            observed_commitment_digest=c.commitment_digest,
+                            ordinal=ordinal,
+                        ),
+                        line_overlay=CoverageLineOverlay(
+                            start_byte=c.original_start + ordinal * 64,
+                            end_byte=c.original_end + ordinal * 64,
+                            start_line=pos + 1 + ordinal,
+                            end_line=pos + 1 + ordinal,
+                        ),
+                    )
+                )
+        elif bucket < 8:
+            # Changed (zero occurrences, addressable window with different digest).
+            changed_digest = "sha256:" + hashlib.sha256(f"mutated-{pos}".encode()).hexdigest()
+            windows.append(
+                CitationWindowObservation(
+                    source=logical_source,
+                    citation_id=citation_id,
+                    commitment_digest=c.commitment_digest,
+                    original_start=c.original_start,
+                    original_end=c.original_end,
+                    addressable=True,
+                    observed_window_digest=changed_digest,
+                )
+            )
+        else:
+            # Gone (zero occurrences, unaddressable window).
+            windows.append(
+                CitationWindowObservation(
+                    source=logical_source,
+                    citation_id=citation_id,
+                    commitment_digest=c.commitment_digest,
+                    original_start=c.original_start,
+                    original_end=c.original_end,
+                    addressable=False,
+                    observed_window_digest=None,
+                )
+            )
+
+    max_end = max(
+        [
+            citation_count * 64,
+            *(occ.line_overlay.end_byte for occ in occurrences),
+            *(win.original_end for win in windows if win.addressable),
+        ]
+    )
+    modified_digest = "sha256:" + hashlib.sha256(f"modified-{citation_count}".encode()).hexdigest()
+    src_obs = NextSourceObservation(
+        source_id=_H4_SOURCE_ID,
+        observed_source_digest=modified_digest,
+        byte_length=max_end,
+        marker_summaries=(),
+        occurrences=tuple(sorted(occurrences, key=lambda item: item.sort_key)),
+        commitment_scan_proofs=tuple(sorted(proofs, key=lambda item: item.sort_key)),
+        citation_window_observations=tuple(
+            sorted(
+                windows,
+                key=lambda item: (
+                    item.source.sort_key,
+                    item.citation_id.encode("ascii"),
+                    item.original_start,
+                    item.original_end,
+                ),
+            )
+        ),
+        scan_notes=(),
+        marker_notes=(),
+    )
+    obs = NextWorkspaceObservation(
+        floor_status="not_configured",
+        source_observations=(src_obs,),
+    )
+    return instance, obs, read_at
+
+
+def _oracle_workspace_citation_items(
+    instance: PlaybillInstance, observation: NextWorkspaceObservation, *, read_at: datetime
+) -> tuple[Any, ...]:
+    """Reference oracle calling unindexed ``_source_citation_item`` per citation."""
+
+    coord = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+    inventory = _citation_commitments(instance, coordinate=coord, evaluation_time=read_at)
+    assert observation.source_observations is not None
+    by_source = {src.source_id: src for src in observation.source_observations}
+    items = []
+    for citation_id in sorted(inventory.by_id, key=lambda cid: cid.encode("ascii")):
+        commitment = inventory.by_id[citation_id]
+        if commitment.source_id is None or commitment.source_digest is None:
+            continue
+        item = _source_citation_item(
+            citation_id=citation_id,
+            commitment=commitment,
+            observed=by_source.get(commitment.source_id),
+            coordinate=coord,
+        )
+        if item is not None:
+            items.append(item)
+    return tuple(items)
+
+
+def test_h4_source_citation_item_linear_in_citations(tmp_path: Path) -> None:
+    """H4: ``C=20`` vs ``C=200`` citations on 1 modified source scales linearly (not O(C^2))."""
+
+    with trace_sqlite(tmp_path):
+        small_inst, small_obs, small_at = _build_single_source_citations_world(tmp_path / "c20", 20)
+        large_inst, large_obs, large_at = _build_single_source_citations_world(
+            tmp_path / "c200", 200
+        )
+
+        # Warm one served `next` pass before measuring.
+        small_req = NextRequest(
+            evaluation_time=small_at,
+            access_profile=_PROFILE,
+            workspace_observation=small_obs,
+            limit=NEXT_MAX_LIMIT,
+        )
+        large_req = NextRequest(
+            evaluation_time=large_at,
+            access_profile=_PROFILE,
+            workspace_observation=large_obs,
+            limit=NEXT_MAX_LIMIT,
+        )
+        service_playbill_next(small_inst, request=small_req)
+        service_playbill_next(large_inst, request=large_req)
+
+        small_stored = served_claim_rows(
+            small_inst,
+            coordinate=None,
+            door_head=None,
+            evaluation_time=small_at,
+            expiring_within=small_req.expiring_within,
+            citations=_citation_request(small_obs),
+            backed=(),
+        )
+        large_stored = served_claim_rows(
+            large_inst,
+            coordinate=None,
+            door_head=None,
+            evaluation_time=large_at,
+            expiring_within=large_req.expiring_within,
+            citations=_citation_request(large_obs),
+            backed=(),
+        )
+        small_internal = small_inst.accepted_coordinate()
+        large_internal = large_inst.accepted_coordinate()
+        small_pub = AcceptedCoordinate.from_internal(small_internal)
+        large_pub = AcceptedCoordinate.from_internal(large_internal)
+
+        with counting(small_inst.root, count_python_calls=True) as c_ws_small:
+            _, small_ws_items, _, _, _ = _workspace_items(
+                small_inst,
+                coordinate=small_pub,
+                internal_coordinate=small_internal,
+                evaluation_time=small_at,
+                access_profile=_PROFILE,
+                observation=small_obs,
+                served=small_stored,
+            )
+        with counting(large_inst.root, count_python_calls=True) as c_ws_large:
+            _, large_ws_items, _, _, _ = _workspace_items(
+                large_inst,
+                coordinate=large_pub,
+                internal_coordinate=large_internal,
+                evaluation_time=large_at,
+                access_profile=_PROFILE,
+                observation=large_obs,
+                served=large_stored,
+            )
+
+        with counting(small_inst.root, count_python_calls=True) as c_small:
+            small_res = service_playbill_next(small_inst, request=small_req)
+        with counting(large_inst.root, count_python_calls=True) as c_large:
+            large_res = service_playbill_next(large_inst, request=large_req)
+
+    small_items = tuple(i for i in small_res.items if i.reason == "citation_drifted")
+    large_items = tuple(i for i in large_res.items if i.reason == "citation_drifted")
+
+    # Exact output parity against unindexed oracle: exact tuple order & items on
+    # `_workspace_items`, plus drift signatures on served `service_playbill_next`.
+    def _drift_sig(item: Any) -> tuple[Any, ...]:
+        d = item.detail
+        return (
+            d["citation_id"],
+            d["drift_state"],
+            d["exact_occurrence_count"],
+            d["exact_occurrence_spans"],
+            d.get("observed_window_digest"),
+        )
+
+    small_oracle = _oracle_workspace_citation_items(small_inst, small_obs, read_at=small_at)
+    large_oracle = _oracle_workspace_citation_items(large_inst, large_obs, read_at=large_at)
+    assert small_ws_items == small_oracle
+    assert large_ws_items == large_oracle
+    assert sorted(_drift_sig(i) for i in small_items) == sorted(_drift_sig(i) for i in small_oracle)
+    assert sorted(_drift_sig(i) for i in large_items) == sorted(_drift_sig(i) for i in large_oracle)
+    # 50% of citations have drift (10% ambiguous + 20% changed + 20% gone).
+    assert len(small_items) == 10
+    assert len(large_items) == 100
+
+    # 10x citations must scale linearly (< 12x on _workspace_items, < 15x on full next),
+    # not quadratically.
+    ws_small_calls = c_ws_small.counts["python_calls"]
+    ws_large_calls = c_ws_large.counts["python_calls"]
+    assert ws_large_calls <= ws_small_calls * 12.0 + 1024, (
+        f"_workspace_items python_calls grew super-linearly: "
+        f"C=20 -> {ws_small_calls}, C=200 -> {ws_large_calls} "
+        f"({ws_large_calls / max(ws_small_calls, 1):.2f}x)"
+    )
+    small_calls = c_small.counts["python_calls"]
+    large_calls = c_large.counts["python_calls"]
+    assert large_calls <= small_calls * 15.0 + 2048, (
+        f"service_playbill_next python_calls grew super-linearly: "
+        f"C=20 -> {small_calls}, C=200 -> {large_calls} ({large_calls / max(small_calls, 1):.2f}x)"
+    )
+
+
+# -- H11: _projection_items scoped to observed sources --------------------------------
+
+
+_H11_OBSERVED_SOURCE = "observed.page"
+_H11_DECLARED_AT = "2026-09-20T12:00:00+00:00"
+
+
+def _make_stamp(
+    instance: PlaybillInstance, *, source_id: str, block_id: str
+) -> ProjectionBlockStampV1:
+    coord = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+    return ProjectionBlockStampV1(
+        source_id=source_id,
+        block_id=block_id,
+        declared_generation=0,
+        declared_coordinate=coord,
+        backing=(
+            ProjectionClaimBacking(
+                identity=ArtifactIdentity(kind="Claim", name="CLM-" + "0" * 32),
+                statement_digest="sha256:" + "a" * 64,
+            ),
+        ),
+        body_digest="sha256:" + "b" * 64,
+    )
+
+
+def _build_declared_blocks_world(
+    root: Path, unrelated_blocks: int
+) -> tuple[PlaybillInstance, NextWorkspaceObservation, datetime]:
+    """Declare ``unrelated_blocks`` on other sources + 2 blocks on 1 observed source."""
+
+    root.mkdir(parents=True, exist_ok=True)
+    instance, _owner = initialize_local(root)
+    # 2 declared blocks on the observed source: one present, one missing from page.
+    present_stamp = _make_stamp(instance, source_id=_H11_OBSERVED_SOURCE, block_id="kept-block")
+    missing_stamp = _make_stamp(instance, source_id=_H11_OBSERVED_SOURCE, block_id="missing-block")
+    service_declare_playbill_block(
+        instance, actor_id="owner", stamp=present_stamp, declared_at=_H11_DECLARED_AT
+    )
+    service_declare_playbill_block(
+        instance, actor_id="owner", stamp=missing_stamp, declared_at=_H11_DECLARED_AT
+    )
+    # Unrelated declared blocks across B other sources.
+    for idx in range(unrelated_blocks):
+        stamp = _make_stamp(
+            instance, source_id=f"unrelated.page-{idx:03d}", block_id=f"block-{idx:03d}"
+        )
+        service_declare_playbill_block(
+            instance, actor_id="owner", stamp=stamp, declared_at=_H11_DECLARED_AT
+        )
+
+    # Observed page carries ``kept-block`` (registered) and ``rogue-block`` (unregistered);
+    # ``missing-block`` is omitted so missing-marker detection is exercised too.
+    rogue_stamp = _make_stamp(instance, source_id=_H11_OBSERVED_SOURCE, block_id="rogue-block")
+    src_obs = NextSourceObservation(
+        source_id=_H11_OBSERVED_SOURCE,
+        observed_source_digest="sha256:" + "c" * 64,
+        byte_length=256,
+        marker_summaries=(
+            ProjectionMarkerSummary(
+                stamp=present_stamp,
+                start_byte=0,
+                end_byte=120,
+                observed_body_digest=present_stamp.body_digest,
+            ),
+            ProjectionMarkerSummary(
+                stamp=rogue_stamp,
+                start_byte=128,
+                end_byte=240,
+                observed_body_digest=rogue_stamp.body_digest,
+            ),
+        ),
+        occurrences=(),
+        commitment_scan_proofs=(),
+        citation_window_observations=(),
+        scan_notes=(),
+        marker_notes=(),
+    )
+    obs = NextWorkspaceObservation(
+        floor_status="not_configured",
+        source_observations=(src_obs,),
+    )
+    read_at = datetime(2026, 9, 20, 12, 5, 0, tzinfo=UTC)
+    _drain_next_worker(instance, now=read_at)
+    return instance, obs, read_at
+
+
+def test_h11_projection_items_scoped_to_observed_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H11: 1 observed source vs B=10 vs B=100 unrelated declared blocks keeps file_opens flat."""
+
+    with trace_sqlite(tmp_path):
+        small_inst, small_obs, small_at = _build_declared_blocks_world(tmp_path / "b10", 10)
+        large_inst, large_obs, large_at = _build_declared_blocks_world(tmp_path / "b100", 100)
+
+        # Warm one call so caches are settled.
+        _projection_items(
+            small_inst,
+            coordinate=small_inst.accepted_coordinate(),
+            evaluation_time=small_at,
+            access_profile=_PROFILE,
+            observation=small_obs,
+        )
+        _projection_items(
+            large_inst,
+            coordinate=large_inst.accepted_coordinate(),
+            evaluation_time=large_at,
+            access_profile=_PROFILE,
+            observation=large_obs,
+        )
+
+        with counting(small_inst.root) as c_small:
+            small_items = _projection_items(
+                small_inst,
+                coordinate=small_inst.accepted_coordinate(),
+                evaluation_time=small_at,
+                access_profile=_PROFILE,
+                observation=small_obs,
+            )
+        with counting(large_inst.root) as c_large:
+            large_items = _projection_items(
+                large_inst,
+                coordinate=large_inst.accepted_coordinate(),
+                evaluation_time=large_at,
+                access_profile=_PROFILE,
+                observation=large_obs,
+            )
+
+        # Oracle parity against full registered_projection_blocks scan.
+        full_small = registered_projection_blocks(small_inst)
+        full_large = registered_projection_blocks(large_inst)
+        monkeypatch.setattr(next_module, "_registered_blocks", lambda _inst: full_small)
+        oracle_small = _projection_items(
+            small_inst,
+            coordinate=small_inst.accepted_coordinate(),
+            evaluation_time=small_at,
+            access_profile=_PROFILE,
+            observation=small_obs,
+        )
+        monkeypatch.setattr(next_module, "_registered_blocks", lambda _inst: full_large)
+        oracle_large = _projection_items(
+            large_inst,
+            coordinate=large_inst.accepted_coordinate(),
+            evaluation_time=large_at,
+            access_profile=_PROFILE,
+            observation=large_obs,
+        )
+        monkeypatch.undo()
+
+    assert small_items == oracle_small
+    assert large_items == oracle_large
+    assert any(
+        i.reason == "projection_marker_invalid"
+        and i.subject_identity == f"{_H11_OBSERVED_SOURCE}#missing-block"
+        for i in small_items
+    )
+    assert any(
+        i.reason == "unregistered_projection_block"
+        and i.subject_identity == f"{_H11_OBSERVED_SOURCE}#rogue-block"
+        for i in small_items
+    )
+
+    assert c_large.counts["file_opens"] <= (
+        c_small.counts["file_opens"] * RATIO + SLACK["file_opens"]
+    ), (
+        f"_projection_items file_opens grew with unrelated blocks: "
+        f"{c_small.counts} -> {c_large.counts}"
+    )
+
+
+def test_h11_fail_closed_when_declaration_root_or_file_unreadable(tmp_path: Path) -> None:
+    """Unreadable declaration root or corrupt source declaration fails closed (``None``)."""
+
+    inst, obs, read_at = _build_declared_blocks_world(tmp_path / "fail-closed", 5)
+    decl_root = _declaration_root(inst)
+
+    # Case 1: unreadable declaration root directory (chmod 0o000) -> fail-closed None:
+    # with an empty-markers observation on the observed source, neither declared block
+    # is falsely reported as ``registered_marker_missing`` when declarations cannot be read.
+    assert obs.source_observations is not None
+    markerless_obs = obs.model_copy(
+        update={
+            "source_observations": (
+                obs.source_observations[0].model_copy(update={"marker_summaries": ()}),
+            )
+        }
+    )
+    os.chmod(decl_root, 0o000)
+    try:
+        items_unreadable = _projection_items(
+            inst,
+            coordinate=inst.accepted_coordinate(),
+            evaluation_time=read_at,
+            access_profile=_PROFILE,
+            observation=markerless_obs,
+        )
+    finally:
+        os.chmod(decl_root, 0o700)
+    assert items_unreadable == ()
+
+    # Case 2: corrupt declaration JSON inside the observed source -> fail-closed None.
+    (decl_root / _H11_OBSERVED_SOURCE / "kept-block.json").write_text("{corrupt", encoding="utf-8")
+    items_corrupt = _projection_items(
+        inst,
+        coordinate=inst.accepted_coordinate(),
+        evaluation_time=read_at,
+        access_profile=_PROFILE,
+        observation=obs,
+    )
+    reasons_corrupt = {i.reason for i in items_corrupt}
+    assert "unregistered_projection_block" not in reasons_corrupt
+    assert "projection_marker_invalid" not in reasons_corrupt

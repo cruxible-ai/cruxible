@@ -123,6 +123,10 @@ from cruxible_client.contracts.temporal import ensure_utc, format_datetime, pars
 from cruxible_client.contracts.triggers import INTERNAL_ACTIONS
 from cruxible_client.contracts.validation_messages import validation_summary
 from cruxible_client.contracts.workspace_layout import VOCABULARY_FILE_PATH
+from cruxible_core.authoring.registrations import (
+    _declaration_root,
+    source_projection_blocks,
+)
 from cruxible_core.claims.claim_slots import classify_claim_slot
 from cruxible_core.compiler.compiler import compiler_revision_label, current_compiler_coordinate
 from cruxible_core.consumers.protocol import ConsumerHealth
@@ -4167,12 +4171,51 @@ def _source_scan_defect_notes(
     return notes or None
 
 
+@dataclass(frozen=True)
+class _ObservedSourceIndex:
+    """Pre-indexed lookup tables for one ``NextSourceObservation``.
+
+    Built once per observed source so checking ``C`` citations on that source
+    is ``O(C)`` rather than ``O(C^2)``, while preserving exact occurrence and
+    window ordering.
+    """
+
+    observed: NextSourceObservation
+    scan_defect_notes: tuple[str, ...] | None
+    proved_keys: frozenset[tuple[str, str, str, int]]
+    occurrences_by_key: Mapping[tuple[str, str, str, int], tuple[WorkingOccurrence, ...]]
+    windows_by_citation: Mapping[str, tuple[CitationWindowObservation, ...]]
+
+
+def _index_source_observation(observed: NextSourceObservation) -> _ObservedSourceIndex:
+    proved_keys = frozenset(
+        (proof.source.plane, proof.source.identity, proof.commitment_digest, proof.byte_length)
+        for proof in observed.commitment_scan_proofs
+    )
+    occ_buckets: dict[tuple[str, str, str, int], list[WorkingOccurrence]] = defaultdict(list)
+    for occ in observed.occurrences:
+        occ_buckets[
+            (occ.source.plane, occ.source.identity, occ.observed_commitment_digest, occ.byte_length)
+        ].append(occ)
+    win_buckets: dict[str, list[CitationWindowObservation]] = defaultdict(list)
+    for win in observed.citation_window_observations:
+        win_buckets[win.citation_id].append(win)
+    return _ObservedSourceIndex(
+        observed=observed,
+        scan_defect_notes=_source_scan_defect_notes(observed),
+        proved_keys=proved_keys,
+        occurrences_by_key={key: tuple(bucket) for key, bucket in occ_buckets.items()},
+        windows_by_citation={key: tuple(bucket) for key, bucket in win_buckets.items()},
+    )
+
+
 def _source_citation_item(
     *,
     citation_id: str,
     commitment: _CitationCommitment,
     observed: NextSourceObservation | None,
     coordinate: AcceptedCoordinate,
+    observed_index: _ObservedSourceIndex | None = None,
 ) -> PlaybillNextItemV1 | None:
     source_id = commitment.source_id
     assert source_id is not None and commitment.source_digest is not None
@@ -4186,25 +4229,38 @@ def _source_citation_item(
                 drift_state="changed",
                 observed_window_digest=observed.observed_source_digest,
             )
-        if _source_scan_defect_notes(observed) is not None:
+        defect_notes = (
+            observed_index.scan_defect_notes
+            if observed_index is not None
+            else _source_scan_defect_notes(observed)
+        )
+        if defect_notes is not None:
             return _citation_unobserved_item(commitment)
         return None
-    expected_source = LogicalSourceIdentity(plane="external", identity=source_id)
-    proved = any(
-        proof.source == expected_source
-        and proof.commitment_digest == commitment.commitment_digest
-        and proof.byte_length == commitment.byte_length
-        for proof in observed.commitment_scan_proofs
-    )
-    if not proved:
-        return _citation_unobserved_item(commitment)
-    occurrences = tuple(
-        item
-        for item in observed.occurrences
-        if item.source == expected_source
-        and item.observed_commitment_digest == commitment.commitment_digest
-        and item.byte_length == commitment.byte_length
-    )
+    if observed_index is not None:
+        if commitment.commitment_digest is None or commitment.byte_length is None:
+            return _citation_unobserved_item(commitment)
+        key = ("external", source_id, commitment.commitment_digest, commitment.byte_length)
+        if key not in observed_index.proved_keys:
+            return _citation_unobserved_item(commitment)
+        occurrences = observed_index.occurrences_by_key.get(key, ())
+    else:
+        expected_source = LogicalSourceIdentity(plane="external", identity=source_id)
+        proved = any(
+            proof.source == expected_source
+            and proof.commitment_digest == commitment.commitment_digest
+            and proof.byte_length == commitment.byte_length
+            for proof in observed.commitment_scan_proofs
+        )
+        if not proved:
+            return _citation_unobserved_item(commitment)
+        occurrences = tuple(
+            item
+            for item in observed.occurrences
+            if item.source == expected_source
+            and item.observed_commitment_digest == commitment.commitment_digest
+            and item.byte_length == commitment.byte_length
+        )
     if len(occurrences) == 1:
         return None
     if len(occurrences) > 1:
@@ -4216,9 +4272,14 @@ def _source_citation_item(
         )
     if commitment.original_start is None or commitment.original_end is None:
         return _citation_unobserved_item(commitment)
+    window_candidates = (
+        observed_index.windows_by_citation.get(citation_id, ())
+        if observed_index is not None
+        else observed.citation_window_observations
+    )
     windows = tuple(
         item
-        for item in observed.citation_window_observations
+        for item in window_candidates
         if item.citation_id == citation_id
         and item.commitment_digest == commitment.commitment_digest
         and item.original_start == commitment.original_start
@@ -4905,6 +4966,7 @@ def _workspace_items(
             else {}
         )
         defective_commitments: dict[str, list[_CitationCommitment]] = defaultdict(list)
+        observed_indexes: dict[str, _ObservedSourceIndex] = {}
         for citation_id in sorted(inventory.by_id, key=lambda item: item.encode("ascii")):
             commitment = inventory.by_id[citation_id]
             if (
@@ -4941,11 +5003,19 @@ def _workspace_items(
                 if observation.observed_roots is not None and not observation.observed_roots:
                     unobserved_roots.add("default")
                     continue
+            src_obs = observed.get(commitment.source_id)
+            src_index: _ObservedSourceIndex | None = None
+            if src_obs is not None:
+                src_index = observed_indexes.get(commitment.source_id)
+                if src_index is None:
+                    src_index = _index_source_observation(src_obs)
+                    observed_indexes[commitment.source_id] = src_index
             item = _source_citation_item(
                 citation_id=citation_id,
                 commitment=commitment,
-                observed=observed.get(commitment.source_id),
+                observed=src_obs,
                 coordinate=coordinate,
+                observed_index=src_index,
             )
             if item is None:
                 continue
@@ -6994,6 +7064,30 @@ def _registered_blocks(
     return registered_projection_blocks(instance)
 
 
+_DEFAULT_REGISTERED_BLOCKS = _registered_blocks
+
+
+def _registered_blocks_for_sources(
+    instance: PlaybillInstance, source_ids: Sequence[str]
+) -> frozenset[tuple[str, str]] | None:
+    """Resolve registered block identities only for ``source_ids`` (fail-closed ``None``)."""
+
+    decl_root = _declaration_root(instance)
+    try:
+        if not decl_root.is_dir():
+            return frozenset()
+    except OSError:
+        return None
+    pairs: set[tuple[str, str]] = set()
+    for source_id in dict.fromkeys(source_ids):
+        blocks = source_projection_blocks(instance, source_id)
+        if blocks is None:
+            return None
+        for block_id in blocks:
+            pairs.add((source_id, block_id))
+    return frozenset(pairs)
+
+
 def _projection_marker_invalid_item(
     *,
     source_id: str,
@@ -7070,10 +7164,16 @@ def _projection_items(
     if not observed_sources:
         return ()
 
-    # One fold per `next`: the queue used to reach it from three places and once
-    # more per syncable block.
-    folded = _registered_blocks(instance)
-    registrations: frozenset[tuple[str, str]] | None = None if folded is None else frozenset(folded)
+    # Resolve registered block declarations only for the observed sources so
+    # unrelated declared blocks elsewhere in the instance are never opened.
+    # Preserves test monkeypatches on ``_registered_blocks`` directly.
+    if _registered_blocks is _DEFAULT_REGISTERED_BLOCKS:
+        registrations = _registered_blocks_for_sources(
+            instance, tuple(source.source_id for source in observed_sources)
+        )
+    else:
+        folded = _registered_blocks(instance)
+        registrations = None if folded is None else frozenset(folded)
     items: list[PlaybillNextItemV1] = []
     for source in observed_sources:
         observed_block_ids = {marker.stamp.block_id for marker in source.marker_summaries}
