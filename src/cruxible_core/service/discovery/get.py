@@ -915,9 +915,15 @@ def _tree_key_reader(
 
     def read() -> KeyReader:
         from cruxible_core.indexes.subject_identity import tree_key_reader
+        from cruxible_core.runtime.direct_ledger import active_direct_ledger_handle
 
         if not cached:
-            cached.append(tree_key_reader(instance.immutable_tree_at(coordinate.git_oid)))
+            direct = active_direct_ledger_handle(instance, coordinate)
+            direct_sources = getattr(direct, "_direct_ledger_sources", None)
+            if isinstance(direct_sources, Mapping):
+                cached.append(tree_key_reader(direct_sources))
+            else:
+                cached.append(tree_key_reader(instance.immutable_tree_at(coordinate.git_oid)))
         return cached[0]
 
     return read

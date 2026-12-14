@@ -372,7 +372,9 @@ def load_query_vocabulary(
     predicates: dict[str, PredicateInfo] = {}
     kinds: set[str] = set()
     weight = 0
+    partial_projection = False
     with instance.bind_accepted_projection(coordinate) as projection:
+        partial_projection = bool(getattr(projection, "_partial_subjects", False))
         typed = projection.typed
         claim_type_rows = [
             (str(row[0]), str(row[1]))
@@ -446,7 +448,7 @@ def load_query_vocabulary(
         kinds=tuple(sorted(kinds)),
         kind_keys=MappingProxyType({}),
     )
-    if memo is not None:
+    if memo is not None and not partial_projection:
         memo.put(key, vocabulary, weight=max(1, weight), expected_generation=generation)
     return vocabulary
 

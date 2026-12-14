@@ -727,12 +727,24 @@ def _require_refs(
             )
     if not wanted:
         return list(checked)
-    from cruxible_core.indexes.subject_identity import tree_key_reader
+    from cruxible_core.indexes.subject_identity import KeyReader, KeyTuple, tree_key_reader
 
-    key_reader = tree_key_reader(instance.immutable_tree_at(coordinate.git_oid))
     rewritten: dict[tuple[int, str], str] = {}
     with instance.bind_accepted_projection(coordinate) as projection:
         connection = projection.typed.connection
+        cached_key_reader: list[KeyReader] = []
+
+        def key_reader(kind: str, text: str) -> KeyTuple | None:
+            if not cached_key_reader:
+                direct_sources = getattr(projection, "_direct_ledger_sources", None)
+                if isinstance(direct_sources, Mapping):
+                    cached_key_reader.append(tree_key_reader(direct_sources))
+                else:
+                    cached_key_reader.append(
+                        tree_key_reader(instance.immutable_tree_at(coordinate.git_oid))
+                    )
+            return cached_key_reader[0](kind, text)
+
         for value, kinds, form, index in wanted:
             subject_id = value.split("/", 1)[1] if form == "ref" else value
             found: list[str] = []

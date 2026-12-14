@@ -2904,11 +2904,20 @@ class PlaybillInstance:
             return tuple(row for row in parsed.envelopes if row.path in selected)
 
         def links(sequence: int) -> tuple[tuple[str, str, str], ...]:
+            import hashlib
+
             from cruxible_client.contracts.accepted_attestations import parse_accepted_attestation
             from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
-            from cruxible_client.contracts.claims import SubjectClaimObject, parse_claim
+            from cruxible_client.contracts.claims import (
+                LiteralClaimObject,
+                SubjectClaimObject,
+                parse_claim,
+            )
+            from cruxible_client.contracts.discovery import normalize_discovery_term
             from cruxible_client.contracts.documents import parse_document
             from cruxible_client.contracts.notes import parse_note
+            from cruxible_client.contracts.semantic import SemanticAddress
+            from cruxible_core.indexes.evidence.backlinks import section_target
 
             sources = blobs_by_seq.pop(sequence, None)
             if sources is None:
@@ -2928,10 +2937,13 @@ class PlaybillInstance:
                     claim = parse_claim(raw, path=path)
                     subj_path = claim.statement.subject.artifact_path
                     rows.append((subj_path, path, "claim_subject"))
-                    if subj_path.startswith("subjects/"):
-                        subj_kind = subj_path[len("subjects/") :].split("/", 1)[0]
-                        if subj_kind:
-                            rows.append((subj_kind, path, "claim_subject_kind"))
+                    subj_kind = (
+                        subj_path[len("subjects/") :].split("/", 1)[0]
+                        if subj_path.startswith("subjects/")
+                        else ""
+                    )
+                    if subj_kind:
+                        rows.append((subj_kind, path, "claim_subject_kind"))
                     obj = claim.statement.object
                     if isinstance(obj, SubjectClaimObject):
                         rows.append((obj.address.artifact_path, path, "claim_object"))
@@ -2939,20 +2951,50 @@ class PlaybillInstance:
                         obj_of = getattr(obj, "of", None)
                         if isinstance(obj_of, SubjectClaimObject):
                             rows.append((obj_of.address.artifact_path, path, "claim_object"))
+                    if (
+                        subj_kind
+                        and isinstance(obj, LiteralClaimObject)
+                        and isinstance(obj.value, str)
+                        and claim.statement.subject == SemanticAddress.whole_artifact(subj_path)
+                    ):
+                        if claim.statement.predicate == "semantic.alias":
+                            rows.append(
+                                (
+                                    f"{subj_kind}\x00{normalize_discovery_term(obj.value)}",
+                                    path,
+                                    "subject_alias",
+                                )
+                            )
+                        if claim.statement.qualifier is None:
+                            val_hash = hashlib.sha256(obj.value.encode("utf-8")).hexdigest()[:32]
+                            rows.append(
+                                (
+                                    f"{subj_kind}\x00{claim.statement.predicate}\x00{val_hash}",
+                                    path,
+                                    "claim_key_literal",
+                                )
+                            )
                     for pin in claim.pins:
                         if pin.target.kind == "Claim":
                             rows.append((pin.target.qualified, path, "claim_pin"))
                     if claim.backing is not None:
                         for digest in getattr(claim.backing, "input_claim_digests", ()) or ():
                             rows.append((str(digest), path, "claim_input_digest"))
+                        for cap_digest in getattr(claim.backing, "capture_digests", ()) or ():
+                            rows.append((str(cap_digest), path, "claim_capture"))
                 elif path.startswith("attestations/"):
                     att = parse_accepted_attestation(raw, path=path)
                     rows.append((att.statement.claim_identity.qualified, path, "attestation_claim"))
                 elif path.startswith("claim-evidence/"):
                     ce = parse_claim_evidence(raw, path=path)
                     rows.append((ce.claim.qualified, path, "claim_evidence_claim"))
+                    for cap_digest in getattr(ce.backing, "capture_digests", ()) or ():
+                        rows.append((str(cap_digest), path, "claim_evidence_capture"))
                 elif path.startswith("notes/"):
                     note = parse_note(raw, path=path)
+                    rows.append(
+                        (section_target(note.source_id, note.section), path, "note_section")
+                    )
                     for target in note.about:
                         if target.kind == "Subject":
                             rows.append((f"subjects/{target.name}.json", path, "note_about"))

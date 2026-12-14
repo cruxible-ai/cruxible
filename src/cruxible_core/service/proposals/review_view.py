@@ -349,24 +349,49 @@ def claim_type_cardinality(read: Callable[[str], bytes | None]) -> Callable[[str
 class CitedText:
     """Reads the text shown changes cite: one verified body read per Capture body, per page."""
 
-    def __init__(self, instance: Any, access: BodyAccessContext, *, withheld: bool) -> None:
+    def __init__(
+        self,
+        instance: Any,
+        access: BodyAccessContext,
+        *,
+        withheld: bool,
+        budget_guard: Any = None,
+    ) -> None:
+        from cruxible_core.runtime.direct_ledger import active_direct_ledger_guard
+
         self._instance = instance
         self._bodies = instance.body_store()
         self._access = access
         self._withheld = withheld
+        self._budget_guard = (
+            budget_guard if budget_guard is not None else active_direct_ledger_guard()
+        )
         self._read: dict[str, bytes | None] = {}
 
-    def _body(self, digest: str) -> bytes | None:
+    def _body(self, digest: str, *, declared_byte_length: int | None = None) -> bytes | None:
         if digest not in self._read:
+            from cruxible_client.contracts.errors import ReadRefusalError
             from cruxible_core.storage.read_positions import read_body
 
+            if self._budget_guard is not None:
+                self._budget_guard.before_mapped_body(
+                    digest,
+                    self._bodies,
+                    declared_byte_length=declared_byte_length,
+                )
             try:
-                self._read[digest] = read_body(self._bodies, digest, access=_SERVICE_ACCESS)
+                raw = read_body(self._bodies, digest, access=_SERVICE_ACCESS)
+            except ReadRefusalError:
+                raise
             except Exception:  # noqa: BLE001 - a missing or damaged body is unavailable here
-                self._read[digest] = None
+                raw = None
+            if raw is not None and self._budget_guard is not None:
+                self._budget_guard.record_mapped_body(digest, len(raw))
+            self._read[digest] = raw
         return self._read[digest]
 
     def citation(self, raw: Mapping[str, Any], spans: list[list[Any]]) -> ReviewCitation:
+        from cruxible_client.contracts.errors import ReadRefusalError
         from cruxible_core.storage.capture_metadata import capture_envelope
 
         digest = str(raw["capture"])
@@ -376,6 +401,8 @@ class CitedText:
             return ReviewCitation(capture=handle, origin=origin, text_withheld=True)
         try:
             envelope = capture_envelope(self._bodies, digest, access=_SERVICE_ACCESS)
+        except ReadRefusalError:
+            raise
         except Exception:  # noqa: BLE001 - an unavailable Capture shows only its handle
             return ReviewCitation(capture=handle, origin=origin, unavailable=True)
         source_ref = envelope.source
@@ -391,7 +418,9 @@ class CitedText:
                 section = tuple(str(part) for part in label["path"])
             if isinstance(window.get("anchor"), str):
                 anchor = window["anchor"]
-        commitment = getattr(getattr(envelope, "commitment", None), "digest", None)
+        commitment_obj = getattr(envelope, "commitment", None)
+        commitment = getattr(commitment_obj, "digest", None)
+        declared_length = getattr(commitment_obj, "byte_length", None)
         ranges = [(int(span[1]), int(span[2])) for span in spans if span[0] == commitment]
         common: dict[str, Any] = {
             "capture": handle,
@@ -421,7 +450,12 @@ class CitedText:
             return ReviewCitation(**common)
         if not self._access.can_read_body:
             return ReviewCitation(**common, text_withheld=True)
-        body = self._body(str(commitment))
+        body = self._body(
+            str(commitment),
+            declared_byte_length=(
+                int(declared_length) if isinstance(declared_length, int) else None
+            ),
+        )
         if body is None:
             return ReviewCitation(**common, unavailable=True)
         text = " ... ".join(

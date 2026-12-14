@@ -31,7 +31,7 @@ import re
 import sqlite3
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -136,6 +136,16 @@ _ACTIVE_DIRECT_LEDGER_NOTICES: contextvars.ContextVar[list[str] | None] = contex
     "cruxible_direct_ledger_notices", default=None
 )
 
+#: Active direct-ledger budget guard on the current execution context so
+#: downstream mapped-body readers (``CitedText``) enforce memory caps before read.
+_ACTIVE_DIRECT_LEDGER_GUARD: contextvars.ContextVar[DirectLedgerBudgetGuard | None] = (
+    contextvars.ContextVar("cruxible_direct_ledger_guard", default=None)
+)
+
+
+class _NeedsCompleteBacklinksError(Exception):
+    """Internal signal when a file has too many captures for bounded exact backlink resolution."""
+
 
 def estimate_direct_ledger_memory_bytes(
     *,
@@ -143,6 +153,7 @@ def estimate_direct_ledger_memory_bytes(
     claim_count: int = 0,
     history_generations: int = 0,
     retained_citation_bytes: int = 0,
+    mapped_body_bytes: int = 0,
     extra_sqlite_memory_bytes: int = 0,
     narrow: bool = False,
 ) -> int:
@@ -151,7 +162,7 @@ def estimate_direct_ledger_memory_bytes(
     Narrow point reads read O(1) exact blobs without scanning ``claims/`` or
     allocating an in-memory SQLite index. General scans account for the base
     in-memory evaluator, amplified raw bytes, per-Claim evaluation working set,
-    history metadata, and retained citations.
+    history metadata, retained citations, and mapped CAS body buffers.
     """
 
     base = 0 if narrow else _DIRECT_LEDGER_SCAN_BASE_BYTES
@@ -164,6 +175,7 @@ def estimate_direct_ledger_memory_bytes(
         + per_claim
         + history
         + max(0, retained_citation_bytes)
+        + max(0, mapped_body_bytes)
         + sqlite_mem
     )
 
@@ -189,6 +201,12 @@ def active_direct_ledger_handle(
     if not handles:
         return None
     return handles.get(_coordinate_key(instance, coordinate))
+
+
+def active_direct_ledger_guard() -> DirectLedgerBudgetGuard | None:
+    """Return the active request's direct-ledger budget guard, if any."""
+
+    return _ACTIVE_DIRECT_LEDGER_GUARD.get()
 
 
 @contextlib.contextmanager
@@ -317,8 +335,10 @@ class DirectLedgerBudgetGuard:
         self._scanned_bytes = 0
         self._claim_count = 0
         self._retained_citation_bytes = 0
+        self._mapped_body_bytes = 0
         self._extra_sqlite_memory_bytes = 0
         self._seen_citation_digests: set[str] = set()
+        self._seen_mapped_body_digests: set[str] = set()
         self._peak_estimated_memory_bytes = 0
 
     @property
@@ -343,6 +363,7 @@ class DirectLedgerBudgetGuard:
         scanned_bytes: int | None = None,
         claim_count: int | None = None,
         retained_citation_bytes: int | None = None,
+        mapped_body_bytes: int | None = None,
         extra_sqlite_memory_bytes: int | None = None,
         transient_bytes: int = 0,
     ) -> int:
@@ -354,6 +375,9 @@ class DirectLedgerBudgetGuard:
                 self._retained_citation_bytes
                 if retained_citation_bytes is None
                 else retained_citation_bytes
+            ),
+            mapped_body_bytes=(
+                self._mapped_body_bytes if mapped_body_bytes is None else mapped_body_bytes
             ),
             extra_sqlite_memory_bytes=(
                 self._extra_sqlite_memory_bytes
@@ -562,6 +586,56 @@ class DirectLedgerBudgetGuard:
                 detail=(
                     f"retained citation data ({self._retained_citation_bytes} bytes) pushes "
                     "working memory over cap"
+                ),
+            )
+
+    def before_mapped_body(
+        self,
+        digest: str,
+        bodies: Any,
+        *,
+        declared_byte_length: int | None = None,
+    ) -> None:
+        """Check and bound a mapped CAS body BEFORE full in-memory allocation."""
+        if digest in self._seen_mapped_body_digests:
+            return
+        stat_size = _stat_cas_size(digest, bodies)
+        byte_length = max(
+            0,
+            int(declared_byte_length or 0),
+            int(stat_size or 0),
+        )
+        if byte_length <= 0:
+            return
+        projected_mapped = self._mapped_body_bytes + byte_length
+        # Account for retained cached bytes plus transient decode/slice buffer.
+        est = self._estimate(mapped_body_bytes=projected_mapped, transient_bytes=byte_length)
+        if est > self._budget.max_build_memory_bytes:
+            self._refuse(
+                observed_bytes=est,
+                limit_bytes=self._budget.max_build_memory_bytes,
+                limit_kind="max_build_memory_bytes",
+                detail=(
+                    f"mapped CAS body {digest[:19]} ({byte_length} bytes) pushes "
+                    "working memory over cap"
+                ),
+            )
+
+    def record_mapped_body(self, digest: str, byte_length: int) -> None:
+        """Record actual bytes retained for one mapped CAS body."""
+        size = max(0, int(byte_length))
+        if digest not in self._seen_mapped_body_digests:
+            self._seen_mapped_body_digests.add(digest)
+            self._mapped_body_bytes += size
+        est = self._estimate(transient_bytes=size)
+        if est > self._budget.max_build_memory_bytes:
+            self._refuse(
+                observed_bytes=est,
+                limit_bytes=self._budget.max_build_memory_bytes,
+                limit_kind="max_build_memory_bytes",
+                detail=(
+                    f"mapped CAS body {digest[:19]} ({self._mapped_body_bytes} retained bytes) "
+                    "pushes working memory over cap"
                 ),
             )
 
@@ -880,11 +954,12 @@ def _direct_ledger_claim_evidence_attachments(
     coordinate: AcceptedProjectionCoordinate,
     claim: ClaimArtifact,
     guard: DirectLedgerBudgetGuard,
-) -> ClaimArtifact:
-    """Merge any active live ClaimEvidenceAttachments for ``claim`` directly from ledger.
+) -> tuple[ClaimArtifact, tuple[str, ...]]:
+    """Merge active live ClaimEvidenceAttachments for ``claim`` directly from ledger.
 
     Uses the coordinate-bounded ``artifact_links`` index so Claims without
-    attachments incur zero extra Git blob reads.
+    attachments incur zero extra Git blob reads. Returns ``(effective_claim,
+    active_attachment_paths)`` in canonical path order.
     """
     from cruxible_client.contracts.claim_evidence_attachments import (
         ClaimEvidenceAttachment,
@@ -899,13 +974,14 @@ def _direct_ledger_claim_evidence_attachments(
             link_kinds=("claim_evidence_claim",),
         )
     if not candidate_paths:
-        return claim
+        return claim, ()
     entries = instance._ledger.list_tree_with_sizes(coordinate.git_oid, paths=candidate_paths)
     if not entries:
-        return claim
+        return claim, ()
     total = sum(max(0, int(entry.size or 0)) for entry in entries)
     guard.charge_tree_bytes(total, detail="claim-evidence indexed lookup")
     live_attachments: list[ClaimEvidenceAttachment] = []
+    live_paths: list[str] = []
     for start in range(0, len(entries), _DIRECT_LEDGER_BLOB_BATCH):
         chunk = entries[start : start + _DIRECT_LEDGER_BLOB_BATCH]
         blobs = instance.blobs_at(coordinate.git_oid, tuple(entry.path for entry in chunk))
@@ -913,9 +989,33 @@ def _direct_ledger_claim_evidence_attachments(
             parsed = parse_claim_evidence(blobs[path], path=path)
             if parsed.claim.qualified == target_identity and parsed.lifecycle.state == "live":
                 live_attachments.append(parsed)
+                live_paths.append(path)
     if not live_attachments:
-        return claim
-    return merge_claim_with_attachments(claim, tuple(live_attachments))
+        return claim, ()
+    return merge_claim_with_attachments(claim, tuple(live_attachments)), tuple(live_paths)
+
+
+def _direct_ledger_attachment_verdict_captures(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    attachment_paths: Sequence[str],
+) -> tuple[Any, ...]:
+    """Read and verify cutoff-bound law evidence for active live attachments."""
+    from cruxible_core.service.evidence.attachments import _read_attachment_law_evidence_at
+
+    if not attachment_paths:
+        return ()
+    ordered = tuple(sorted(set(attachment_paths)))
+    records = instance.retained_record_reader()
+    with instance.accepted_history_reader(at=AcceptedCoordinate.from_internal(coordinate)) as hist:
+        locs_by_path = hist.member_locations(ordered)
+        captures: list[Any] = []
+        for att_path in ordered:
+            locs = locs_by_path.get(att_path, ())
+            latest = locs[-1] if locs else None
+            parsed_law = _read_attachment_law_evidence_at(instance, hist, records, att_path, latest)
+            captures.extend(parsed_law.verdict_captures)
+    return tuple(captures)
 
 
 def direct_ledger_claim_evidence(
@@ -932,10 +1032,16 @@ def direct_ledger_claim_evidence(
     """Compute exact ``GetEvidence`` for one Claim directly from ledger + CAS + history.
 
     Builds zero SQLite projection pieces and never scans unrelated claims or
-    changesets. Preserves ClaimType admission rules, law evidence verification,
-    C14 restricted capture withholding, attestations, citations, erasure status,
-    and rationale identically to projected reads.
+    changesets. Preserves ClaimType admission rules, cutoff-bound Claim and
+    attachment law evidence verification, live freshness evaluation, C14
+    restricted capture withholding (access resolved before envelope reads),
+    attestations, citations, erasure status, and rationale identically to
+    projected reads.
     """
+    from cruxible_client.contracts.captures import observed_content
+    from cruxible_client.contracts.claim_evidence import AbsenceWitness, ExtractedBasis
+    from cruxible_client.contracts.claim_verdicts import evaluate_claim_verdict
+    from cruxible_client.contracts.claims import claim_artifact_digest, claim_statement_digest
     from cruxible_client.contracts.get_reads import (
         GetAttestationEvidence,
         GetCaptureErasure,
@@ -943,7 +1049,9 @@ def direct_ledger_claim_evidence(
         GetEvidence,
     )
     from cruxible_client.contracts.operational_reads import capture_handle
+    from cruxible_client.contracts.providers import parse_provider, provider_path
     from cruxible_core.evidence.capture_erasures import erased_body
+    from cruxible_core.evidence.claim_reobservations import ReobservationKey, ReobservationReader
     from cruxible_core.service.claims.claims import (
         _claim_admission_accounts,
         claim_attestation_accounts,
@@ -954,8 +1062,10 @@ def direct_ledger_claim_evidence(
         _artifact_value,
         _claim_rationale,
     )
+    from cruxible_core.service.evidence.attachments import merge_verdict_captures
     from cruxible_core.service.evidence.evidence import (
         _claim_read_history_index,
+        _current_replay_available,
         _referent_digests,
         _reproduced_claim_adjudication_rule,
         accepted_claim_attestations,
@@ -991,7 +1101,11 @@ def direct_ledger_claim_evidence(
 
     # Verify referent shells parse cleanly and law evidence reproduces identically.
     small_tree: dict[str, bytes] = {path: raw_claim, **dep_blobs}
-    _referent_digests(small_tree, claim)
+    subject_content_digest, object_content_digest = _referent_digests(small_tree, claim)
+    referent_current = (
+        claim.backing.referent_context.subject_content_digest == subject_content_digest
+        and claim.backing.referent_context.object_content_digest == object_content_digest
+    )
 
     history_index = _claim_read_history_index(instance, coordinate=coordinate)
     law = history_index.law_evidence.get(path)
@@ -1012,16 +1126,39 @@ def direct_ledger_claim_evidence(
 
     # Merge any active live ClaimEvidenceAttachments for citations/captures/spans while
     # keeping unmerged ``claim`` for attestation ``claim_artifact_digest`` matching.
-    effective_claim = _direct_ledger_claim_evidence_attachments(instance, coordinate, claim, guard)
+    effective_claim, active_attachment_paths = _direct_ledger_claim_evidence_attachments(
+        instance, coordinate, claim, guard
+    )
+    # Verify cutoff-bound attachment law evidence identically to MVCC and merge
+    # attachment verdict captures for live freshness evaluation.
+    attached_verdict_captures = _direct_ledger_attachment_verdict_captures(
+        instance, coordinate, active_attachment_paths
+    )
+    all_verdict_captures = merge_verdict_captures(
+        law.verdict_captures,
+        attached_verdict_captures,
+    )
 
-    # Bound and read cited Capture envelopes and resolve their CaptureContracts.
+    # C14 access-order: resolve access from maintained metadata (capture_envelopes
+    # + ledger CaptureContracts) BEFORE reading any Capture envelope from CAS.
     bodies = instance.body_store()
     cited_digests = tuple(
         dict.fromkeys(c.capture_digest for c in claim_citation_references(effective_claim))
     )
+    resolver = DirectLedgerCaptureAccessResolver(instance, coordinate, guard)
+    withheld, _notice = resolver.withheld(cited_digests, access)
+
+    # Bound and read cited Capture envelopes and resolve their CaptureContracts.
+    # A withheld Capture whose kind/contract is unindexed fails closed without
+    # reading its envelope.
     envelopes_by_digest: dict[str, Any] = {}
     contract_digests: list[str] = []
     for digest in cited_digests:
+        if digest in withheld:
+            access_info = resolver.capture(digest)
+            if access_info.contract_digest is None or access_info.kind is None:
+                envelopes_by_digest[digest] = None
+                continue
         guard.before_citation_envelope(digest, bodies)
         try:
             env = capture_envelope(bodies, digest, access=_SERVICE_ACCESS)
@@ -1053,14 +1190,7 @@ def direct_ledger_claim_evidence(
         envelopes=envelopes_by_digest,
     )
 
-    # C14 withholding over cited captures (zero projection).
-    resolver = DirectLedgerCaptureAccessResolver(instance, coordinate, guard)
-    withheld, _notice = resolver.withheld(
-        [account.capture_digest for account in admission_accounts],
-        access,
-    )
-
-    # Accepted attestations + door events.
+    # Accepted attestations + door events (matched against unmerged Claim digest).
     raw_attestations = _direct_ledger_claim_attestations(instance, coordinate, claim, guard)
     exact_attestations = accepted_claim_attestations(
         instance,
@@ -1069,6 +1199,127 @@ def direct_ledger_claim_evidence(
         claim=claim,
         envelopes=raw_attestations,
     )
+
+    # Live verdict & freshness evaluation over merged Claim + attachment captures
+    # (mirrors evaluate_claim_verdict_context + service_explain_playbill_claim).
+    verdict_captures = tuple(
+        item.model_copy(
+            update={
+                "current_replay_available": _current_replay_available(
+                    instance,
+                    item.capture_digest,
+                    readers={},
+                    store=bodies,
+                )
+            }
+        )
+        for item in all_verdict_captures
+    )
+    # Resolve re-observations directly from already-loaded Capture envelopes +
+    # ReobservationReader without calling `reobservations_at` (which binds a
+    # full accepted projection whenever any content re-observation exists).
+    reobs_reader = ReobservationReader.of(instance)
+    if reobs_reader.sequence(claim.identity.name) or reobs_reader.content_observed():
+        claim_version = claim_artifact_digest(claim).tagged
+        content_keys = tuple(
+            ReobservationKey(
+                item.capture_digest,
+                reobs_env.capture_contract_digest,
+                observed_content(reobs_env).digest,
+                version=claim_version,
+            )
+            for item in verdict_captures
+            if (reobs_env := envelopes_by_digest.get(item.capture_digest)) is not None
+        )
+        proc_ev = getattr(getattr(claim, "backing", None), "procedure_evidence", None)
+        witness = getattr(proc_ev, "absence", None)
+        if isinstance(witness, AbsenceWitness):
+            by_cap = {k.cited_capture_digest: k for k in content_keys}
+            root_key = by_cap.get(witness.capture)
+            reobs_keys: tuple[ReobservationKey, ...] = (
+                (replace(root_key, shared=False),) if root_key is not None else ()
+            )
+        else:
+            reobs_key_list = list(content_keys)
+            proc_val = getattr(proc_ev, "value", None)
+            if isinstance(proc_val, ExtractedBasis):
+                record = (
+                    proc_val.capture_digest,
+                    proc_val.extract_spec_digest,
+                    proc_val.record_locator,
+                )
+                row = reobs_reader.row_of(*record)
+                reobs_key_list.append(
+                    ReobservationKey(
+                        proc_val.capture_digest,
+                        *(row or ("", "")),
+                        version=claim_version,
+                        row_record=record,
+                    )
+                )
+                rechecked = reobs_reader.rechecked(claim.identity.name, claim_version)
+                if rechecked is not None and rechecked[0] != proc_val.capture_digest:
+                    reobs_key_list.append(
+                        ReobservationKey(
+                            proc_val.capture_digest,
+                            rechecked[1],
+                            rechecked[2],
+                            version=claim_version,
+                            recheck_version=claim_version,
+                        )
+                    )
+            reobs_keys = tuple(reobs_key_list)
+        reobservations = reobs_reader.latest(
+            claim.identity.name, reobs_keys, evaluation_time
+        ).evidence
+    else:
+        reobservations = ()
+    providers: dict[str, Any] = {}
+    provider_names = sorted(
+        {
+            ident.name
+            for item in verdict_captures
+            for ident in (item.producer, *item.upstream_provenance)
+            if ident.kind == "Provider"
+        }
+    )
+    if provider_names:
+        prov_paths = tuple(provider_path(name) for name in provider_names)
+        prov_entries = instance._ledger.list_tree_with_sizes(coordinate.git_oid, paths=prov_paths)
+        if prov_entries:
+            guard.charge_tree_bytes(
+                sum(max(0, int(e.size or 0)) for e in prov_entries),
+                detail=f"Provider dependencies for {claim_id}",
+            )
+            prov_blobs = instance.blobs_at(
+                coordinate.git_oid, tuple(entry.path for entry in prov_entries)
+            )
+            for p_path, p_raw in prov_blobs.items():
+                parsed_provider = parse_provider(p_raw, path=p_path)
+                providers[parsed_provider.identity.qualified] = parsed_provider
+    live_verdict = evaluate_claim_verdict(
+        claim_statement_digest=claim_statement_digest(claim.statement).tagged,
+        rule=rule,
+        evaluation_time=evaluation_time,
+        captures=verdict_captures,
+        attestations=exact_attestations,
+        providers=providers,
+        claim_effective_from=claim.statement.effective_from,
+        claim_effective_until=claim.statement.effective_until,
+        referent_current=referent_current,
+        resolved_authority_basis=(),
+        reobservations=reobservations,
+    )
+    cited_digest_set = set(cited_digests)
+    for expiration in live_verdict.freshness_expirations:
+        if (
+            expiration.capture_digest not in cited_digest_set
+            or envelopes_by_digest.get(expiration.capture_digest) is None
+        ):
+            raise ProposalIntegrityError(
+                "cruxible.claim.evidence_freshness_invalid: expiration has no Claim citation"
+            )
+
     attestation_accounts = claim_attestation_accounts(
         instance,
         claim=claim,
@@ -1086,22 +1337,24 @@ def direct_ledger_claim_evidence(
             for span in mapping.spans
         }
     )
-    cited = CitedText(instance, access, withheld=False)
+    cited = CitedText(instance, access, withheld=False, budget_guard=guard)
     captures: list[GetCaptureEvidence] = []
     for account in admission_accounts:
         version = names.version_of(account.capture_contract_digest)
         erasure = None
         byte_length: int | None = None
         envelope = envelopes_by_digest.get(account.capture_digest)
-        if envelope is None:
-            guard.before_citation_envelope(account.capture_digest, bodies)
-            envelope = capture_envelope(bodies, account.capture_digest, access=_SERVICE_ACCESS)
         if account.capture_digest in withheld:
+            if envelope is None:
+                continue
             source = getattr(envelope.source, "source_identity", None)
             if source is None and version is not None:
                 source = envelope.producer.qualified
             observed_at = envelope.observed_at
         else:
+            if envelope is None:
+                guard.before_citation_envelope(account.capture_digest, bodies)
+                envelope = capture_envelope(bodies, account.capture_digest, access=_SERVICE_ACCESS)
             erasure = erased_body(instance, envelope)
             source = getattr(envelope.source, "source_identity", None)
             if source is None and version is not None:
@@ -1164,6 +1417,15 @@ def direct_ledger_claim_evidence(
     )
 
 
+def _looks_like_narrow_claim_ref(raw_ref: str) -> bool:
+    value = raw_ref.strip()
+    return (
+        value.startswith("Claim:")
+        or value.startswith("CLM-")
+        or (value.startswith("claims/") and value.endswith(".json"))
+    )
+
+
 def try_narrow_direct_ledger_get(
     instance: PlaybillInstance,
     coordinate: AcceptedProjectionCoordinate,
@@ -1175,15 +1437,18 @@ def try_narrow_direct_ledger_get(
 ) -> tuple[Any, str | None] | None:
     """Serve narrow point reads on an evicted coordinate directly from the ledger tree.
 
-    Returns ``(GetResult, consumed_path)`` when handled directly without
-    building a projection piece, or ``None`` if the request requires general
-    resolution / fallback handling.
+    Admitted through the shared coordinator direct-ledger slot and bounded by
+    ``DirectLedgerBudgetGuard``. Returns ``(GetResult, consumed_path)`` when
+    handled directly without building a projection piece, or ``None`` if the
+    request requires general resolution / fallback handling.
     """
     from cruxible_client.contracts import AcceptedCoordinate as ClientCoordinate
     from cruxible_client.contracts.get_reads import GetCoordinate, GetResult
     from cruxible_core.service.claims.shorten_payloads import shorten_get_result
 
     if request.detail not in {"evidence"}:
+        return None
+    if not _looks_like_narrow_claim_ref(request.ref):
         return None
     budget = instance.historical_projections.budget
     if not budget.prefer_direct_ledger and not budget.direct_ledger_exact_lookups:
@@ -1192,65 +1457,75 @@ def try_narrow_direct_ledger_get(
         return None
 
     started = time.monotonic()
-    verified = verify_direct_ledger_coordinate(instance, coordinate)
-    guard = DirectLedgerBudgetGuard(
-        instance,
-        verified,
-        budget=budget,
-        narrow=True,
+    directory = _projection_directory(instance)
+    with instance.historical_projections.acquire_direct_ledger_slot(
+        directory=directory,
+        coordinate=coordinate,
         reason="narrow_direct_ledger_get",
-    )
-    resolved_claim = resolve_narrow_claim_ref_direct(
-        instance,
-        verified,
-        request.ref,
-        surface=request.surface,
-        guard=guard,
-    )
-    if resolved_claim is None:
-        return None
-    claim_id, path = resolved_claim
-    evidence = direct_ledger_claim_evidence(
-        instance,
-        verified,
-        claim_id=claim_id,
-        path=path,
-        evaluation_time=evaluation_time,
-        access=access,
-        include_citation_id=extended,
-        guard=guard,
-    )
-    served = AcceptedCoordinate.from_internal(verified)
-    with instance.accepted_history_reader(at=served) as history:
-        generation = int(history.sequence)
-    fields: dict[str, Any] = {"evidence": evidence}
-    if request.full_coordinate:
-        fields["accepted_coordinate"] = ClientCoordinate.model_validate(
-            served.model_dump(mode="json")
+    ):
+        verified = verify_direct_ledger_coordinate(instance, coordinate)
+        guard = DirectLedgerBudgetGuard(
+            instance,
+            verified,
+            budget=budget,
+            narrow=True,
+            reason="narrow_direct_ledger_get",
         )
-    wall_ms = (time.monotonic() - started) * 1000.0
-    instance.historical_projections.record_direct_ledger_event(
-        directory=_projection_directory(instance),
-        coordinate=verified,
-        reason="narrow_direct_ledger_get",
-        outcome="direct_ledger",
-        wall_ms=wall_ms,
-        scanned_bytes=guard.scanned_bytes,
-        estimated_memory_bytes=guard.peak_estimated_memory_bytes,
-        retained_citation_bytes=guard.retained_citation_bytes,
-        detail=f"claim={claim_id} detail={request.detail}",
-    )
-    result = GetResult(
-        ref=claim_id,
-        kind="claim",
-        detail=request.detail,
-        coordinate=GetCoordinate(git_oid=served.git_oid[:12], generation=generation),
-        evaluation_time=evaluation_time,
-        **fields,
-    )
-    if not request.full_ids:
-        result = shorten_get_result(result)
-    return result, path
+        guard_token = _ACTIVE_DIRECT_LEDGER_GUARD.set(guard)
+        try:
+            resolved_claim = resolve_narrow_claim_ref_direct(
+                instance,
+                verified,
+                request.ref,
+                surface=request.surface,
+                guard=guard,
+            )
+            if resolved_claim is None:
+                return None
+            claim_id, path = resolved_claim
+            evidence = direct_ledger_claim_evidence(
+                instance,
+                verified,
+                claim_id=claim_id,
+                path=path,
+                evaluation_time=evaluation_time,
+                access=access,
+                include_citation_id=extended,
+                guard=guard,
+            )
+        finally:
+            _ACTIVE_DIRECT_LEDGER_GUARD.reset(guard_token)
+        served = AcceptedCoordinate.from_internal(verified)
+        with instance.accepted_history_reader(at=served) as history:
+            generation = int(history.sequence)
+        fields: dict[str, Any] = {"evidence": evidence}
+        if request.full_coordinate:
+            fields["accepted_coordinate"] = ClientCoordinate.model_validate(
+                served.model_dump(mode="json")
+            )
+        wall_ms = (time.monotonic() - started) * 1000.0
+        instance.historical_projections.record_direct_ledger_event(
+            directory=directory,
+            coordinate=verified,
+            reason="narrow_direct_ledger_get",
+            outcome="direct_ledger",
+            wall_ms=wall_ms,
+            scanned_bytes=guard.scanned_bytes,
+            estimated_memory_bytes=guard.peak_estimated_memory_bytes,
+            retained_citation_bytes=guard.retained_citation_bytes,
+            detail=f"claim={claim_id} detail={request.detail}",
+        )
+        result = GetResult(
+            ref=claim_id,
+            kind="claim",
+            detail=request.detail,
+            coordinate=GetCoordinate(git_oid=served.git_oid[:12], generation=generation),
+            evaluation_time=evaluation_time,
+            **fields,
+        )
+        if not request.full_ids:
+            result = shorten_get_result(result)
+        return result, path
 
 
 # -- General bounded direct-ledger scoped handle (zero disk files/pieces) ------
@@ -1264,14 +1539,20 @@ class DirectLedgerReadScope:
     #: Exact canonical Subject paths targeted by a point read (resolved via
     #: coordinate-bounded ``artifact_links`` instead of scanning all Claims).
     target_subject_paths: frozenset[str] = field(default_factory=frozenset)
+    #: Additional Subject paths validated by filters (e.g. ``subject_id ne``)
+    #: that need identity/alias/key resolution without full Claim/pair expansion.
+    validation_subject_paths: frozenset[str] = field(default_factory=frozenset)
     #: Raw Claim refs (bare, ``Claim:``-qualified, or ``CLM-`` prefixes) targeted
     #: by a point or batch read.
     target_claim_ids: frozenset[str] = field(default_factory=frozenset)
     #: Subject kinds targeted by a kind-scoped query or alias fallback.
     target_subject_kinds: frozenset[str] = field(default_factory=frozenset)
-    #: When True and none of ``target_subject_paths`` exist at the coordinate,
-    #: fall back to ``target_subject_kinds`` for alias/key lookup parity.
+    #: When True, shorthand ``<kind>/<id>`` resolves through cutoff-bound MVCC
+    #: precedence (live ID -> live alias -> live single key -> retired ID).
     allow_alias_fallback: bool = False
+    #: When set, an untyped ``<kind>/<id>.json`` ref whose raw path may be a
+    #: non-Subject artifact path in the ledger tree (checked before exact routing).
+    raw_artifact_path_candidate: str | None = None
     include_citations: bool = True
     include_backlinks: bool = True
     query_only: bool = True
@@ -1401,6 +1682,7 @@ def scope_for_query(request: Any) -> DirectLedgerReadScope:
     )
     if not needs_cross_kind and contains is None and where:
         exact_subject_ids: list[str] = []
+        validation_subject_ids: list[str] = []
         has_other_slash_ref = False
         for item in where:
             field_name = getattr(item, "field", None)
@@ -1408,6 +1690,10 @@ def scope_for_query(request: Any) -> DirectLedgerReadScope:
             value = getattr(item, "value", None)
             if field_name == "subject_id" and operator == "eq" and isinstance(value, str) and value:
                 exact_subject_ids.append(value)
+            elif (
+                field_name == "subject_id" and operator == "ne" and isinstance(value, str) and value
+            ):
+                validation_subject_ids.append(value)
             elif (
                 field_name == "subject_id"
                 and operator == "in"
@@ -1421,11 +1707,19 @@ def scope_for_query(request: Any) -> DirectLedgerReadScope:
                 if any(isinstance(v, str) and "/" in v for v in vals):
                     has_other_slash_ref = True
         if exact_subject_ids and not has_other_slash_ref:
+            target_paths = frozenset(
+                f"subjects/{kind}/{sid}.json" for sid in dict.fromkeys(exact_subject_ids)
+            )
+            validation_paths = (
+                frozenset(
+                    f"subjects/{kind}/{sid}.json" for sid in dict.fromkeys(validation_subject_ids)
+                )
+                - target_paths
+            )
             return DirectLedgerReadScope(
                 tree_prefixes=prefixes,
-                target_subject_paths=frozenset(
-                    f"subjects/{kind}/{sid}.json" for sid in dict.fromkeys(exact_subject_ids)
-                ),
+                target_subject_paths=target_paths,
+                validation_subject_paths=validation_paths,
                 target_subject_kinds=frozenset({str(kind)}),
                 allow_alias_fallback=True,
                 include_backlinks=False,
@@ -1477,21 +1771,27 @@ def scope_for_get(request: Any) -> DirectLedgerReadScope:
             label=f"get_claim_{detail}",
         )
     # Exact Subject ref: canonical artifact path (`subjects/<kind>/<id>.json`),
-    # or shorthand `<kind>/<id>` / `<kind>/<id>#<field>` (including `.json`-suffixed IDs).
-    base_ref = ref.split("#", 1)[0].removeprefix("Subject:").removeprefix("@")
-    subject_scope: tuple[str, str, bool] | None = None
+    # or shorthand `<kind>/<id>` / `<kind>/<id>#<field>` (including `.json`-suffixed
+    # IDs under both dotted and undotted declared SubjectKinds).
+    ref_without_slot = ref.split("#", 1)[0]
+    explicit_subject_prefix = ref_without_slot.startswith(("Subject:", "@"))
+    base_ref = ref_without_slot.removeprefix("Subject:").removeprefix("@")
+    subject_scope: tuple[str, str, bool, str | None] | None = None
     if base_ref.startswith("subjects/") and base_ref.endswith(".json"):
         inner = base_ref[len("subjects/") : -len(".json")]
         if "/" in inner:
             kind, _sep, sid = inner.partition("/")
             if kind and sid and ":" not in kind:
-                subject_scope = (kind, base_ref, False)
+                subject_scope = (kind, base_ref, False, None)
     elif "/" in base_ref and not base_ref.startswith(("claims/", "subjects/", "refs/", "sha256:")):
         kind, _sep, sid = base_ref.partition("/")
-        if kind and sid and ":" not in kind and ("." in kind or not base_ref.endswith(".json")):
-            subject_scope = (kind, f"subjects/{kind}/{sid}.json", True)
+        if kind and sid and ":" not in kind:
+            raw_candidate = (
+                base_ref if (not explicit_subject_prefix and base_ref.endswith(".json")) else None
+            )
+            subject_scope = (kind, f"subjects/{kind}/{sid}.json", True, raw_candidate)
     if subject_scope is not None:
-        kind, subject_artifact_path, allow_alias = subject_scope
+        kind, subject_artifact_path, allow_alias, raw_candidate = subject_scope
         prefixes = (
             *_BASE_VOCABULARY_PREFIXES,
             _ARTIFACT_KIND_PREFIXES["subject"],
@@ -1512,6 +1812,7 @@ def scope_for_get(request: Any) -> DirectLedgerReadScope:
             ),
             target_subject_kinds=frozenset() if full_claim_graph else frozenset({kind}),
             allow_alias_fallback=allow_alias and not full_claim_graph,
+            raw_artifact_path_candidate=raw_candidate if not full_claim_graph else None,
             include_backlinks=detail in {"summary", "backlinks", "notes"},
             exact_lookup=is_exact_subject,
             label=f"get_subject_{detail}",
@@ -1647,7 +1948,14 @@ def _build_scoped_in_memory_handle(
     sources: dict[str, bytes] = {}
     checked_missing: set[str] = set()
 
+    notice: str | None = None
+    notice_emitted = False
+
     def _emit_fallback_notice(*, scanned_bytes: int, claim_entries: int) -> str | None:
+        nonlocal notice, notice_emitted
+        if notice_emitted:
+            return notice
+        notice_emitted = True
         if not emit_notice:
             return None
         msg = format_direct_ledger_fallback_notice(verified, reason=fallback_reason)
@@ -1663,11 +1971,17 @@ def _build_scoped_in_memory_handle(
             claim_entries=claim_entries,
             estimated_memory_bytes=guard.peak_estimated_memory_bytes,
         )
+        notice = msg
         return msg
 
     def _read_entries(entries_to_read: Sequence[Any]) -> dict[str, bytes]:
         loaded: dict[str, bytes] = {}
         ordered = [e for e in entries_to_read if e.path not in sources]
+        if ordered and not notice_emitted:
+            _emit_fallback_notice(
+                scanned_bytes=guard.scanned_bytes,
+                claim_entries=sum(1 for e in ordered if e.path.startswith("claims/")),
+            )
         for start in range(0, len(ordered), _DIRECT_LEDGER_BLOB_BATCH):
             chunk = ordered[start : start + _DIRECT_LEDGER_BLOB_BATCH]
             blobs = instance.blobs_at(verified.git_oid, tuple(e.path for e in chunk))
@@ -1692,8 +2006,12 @@ def _build_scoped_in_memory_handle(
         return _read_entries(extra_entries)
 
     has_narrow_targets = bool(
-        scope.target_subject_paths or scope.target_claim_ids or scope.target_subject_kinds
+        scope.target_subject_paths
+        or scope.validation_subject_paths
+        or scope.target_claim_ids
+        or scope.target_subject_kinds
     )
+    partial_subjects = has_narrow_targets or ("subjects" not in scope.tree_prefixes)
 
     with instance.accepted_history_reader(at=at) as history:
         if not has_narrow_targets:
@@ -1707,9 +2025,22 @@ def _build_scoped_in_memory_handle(
                 claim_count=claim_count,
                 detail=f"{scope.label} subtree scan",
             )
-            notice = _emit_fallback_notice(scanned_bytes=scanned_bytes, claim_entries=claim_count)
+            _emit_fallback_notice(scanned_bytes=scanned_bytes, claim_entries=claim_count)
             _read_entries(entries)
         else:
+            import hashlib
+
+            from cruxible_client.contracts.claims import LiteralClaimObject
+            from cruxible_client.contracts.discovery import normalize_discovery_term
+            from cruxible_client.contracts.semantic import SemanticAddress
+            from cruxible_client.contracts.subject_kinds import subject_kind_path
+            from cruxible_client.contracts.subjects import parse_subject
+            from cruxible_core.indexes.subject_identity import (
+                single_key,
+                single_key_value,
+                subject_kind_of,
+            )
+
             # Coordinate-bounded indexed lookup: never scan all claims/ or attestations/.
             vocab_prefixes = tuple(
                 p for p in scope.tree_prefixes if p not in _BULK_INDEXED_PREFIXES
@@ -1720,22 +2051,226 @@ def _build_scoped_in_memory_handle(
                     initial_entries[entry.path] = entry
 
             def _stage_paths(paths: Sequence[str]) -> None:
-                pending = tuple(dict.fromkeys(p for p in paths if p and p not in initial_entries))
+                pending = tuple(
+                    dict.fromkeys(
+                        p for p in paths if p and p not in initial_entries and p not in sources
+                    )
+                )
                 if not pending:
                     return
                 for entry in ledger.list_tree_with_sizes(verified.git_oid, paths=pending):
                     initial_entries[entry.path] = entry
 
-            exact_subject_paths = scope.target_subject_paths
-            if exact_subject_paths:
-                subj_entries = ledger.list_tree_with_sizes(
-                    verified.git_oid, paths=tuple(sorted(exact_subject_paths))
-                )
-                for entry in subj_entries:
-                    initial_entries[entry.path] = entry
-                if len(subj_entries) < len(exact_subject_paths) and scope.allow_alias_fallback:
-                    exact_subject_paths = frozenset()
+            resolved_subject_paths: set[str] = set()
+            unknown_suggestion_kinds: set[str] = set()
+            all_requested_subjects = tuple(
+                sorted(scope.target_subject_paths | scope.validation_subject_paths)
+            )
+            if all_requested_subjects:
+                if not scope.allow_alias_fallback:
+                    _stage_paths(all_requested_subjects)
+                    resolved_subject_paths.update(scope.target_subject_paths)
+                else:
+                    # Resolve shorthand `<kind>/<id>` using exact MVCC precedence:
+                    # 1) live exact Subject ID
+                    # 2) live semantic.alias on a live Subject of that kind
+                    # 3) live single-key holder on a live Subject of that kind
+                    # 4) retired exact Subject ID (when no live alias/key supersedes it)
+                    _fetch_extra_paths(
+                        all_requested_subjects,
+                        detail=f"{scope.label} target subject probe",
+                    )
 
+                    def _resolve_shorthand_one(req_path: str) -> str | None:
+                        kind, sid = subject_kind_of(req_path)
+                        raw_exact = sources.get(req_path)
+                        exact_retired = False
+                        if raw_exact is not None:
+                            exact_subj = parse_subject(raw_exact, path=req_path)
+                            if exact_subj.lifecycle.state == "live":
+                                return req_path
+                            exact_retired = True
+
+                        # 2) Live semantic.alias lookup (O(1) via artifact_links).
+                        norm_term = normalize_discovery_term(sid)
+                        alias_claim_paths = history.linked_paths(
+                            target_keys=(f"{kind}\x00{norm_term}",),
+                            link_kinds=("subject_alias",),
+                        )
+                        if alias_claim_paths:
+                            _fetch_extra_paths(
+                                alias_claim_paths,
+                                detail=f"{scope.label} alias candidates for {kind}/{sid}",
+                            )
+                            alias_subj_candidates: set[str] = set()
+                            for c_path in alias_claim_paths:
+                                c_raw = sources.get(c_path)
+                                if c_raw is None:
+                                    continue
+                                parsed_c = parse_claim(c_raw, path=c_path)
+                                if (
+                                    parsed_c.lifecycle.state == "live"
+                                    and parsed_c.statement.predicate == "semantic.alias"
+                                    and isinstance(parsed_c.statement.object, LiteralClaimObject)
+                                    and isinstance(parsed_c.statement.object.value, str)
+                                    and normalize_discovery_term(parsed_c.statement.object.value)
+                                    == norm_term
+                                    and parsed_c.statement.subject
+                                    == SemanticAddress.whole_artifact(
+                                        parsed_c.statement.subject.artifact_path
+                                    )
+                                    and parsed_c.statement.subject.artifact_path.startswith(
+                                        f"subjects/{kind}/"
+                                    )
+                                ):
+                                    alias_subj_candidates.add(
+                                        parsed_c.statement.subject.artifact_path
+                                    )
+                            if alias_subj_candidates:
+                                _fetch_extra_paths(
+                                    alias_subj_candidates,
+                                    detail=f"{scope.label} alias target subjects",
+                                )
+                                live_alias_targets = sorted(
+                                    sp
+                                    for sp in alias_subj_candidates
+                                    if sp in sources
+                                    and parse_subject(sources[sp], path=sp).lifecycle.state
+                                    == "live"
+                                )
+                                if len(live_alias_targets) == 1:
+                                    return live_alias_targets[0]
+                                if len(live_alias_targets) > 1:
+                                    # Ambiguous alias: candidates are staged in `sources` so
+                                    # IdentityView produces the exact MVCC ambiguity refusal.
+                                    return None
+
+                        # 3) Live single-key lookup (O(1) via artifact_links).
+                        sk_path = subject_kind_path(kind)
+                        _fetch_extra_paths((sk_path,), detail=f"{scope.label} subject-kind {kind}")
+                        if sk_path in sources:
+                            try:
+                                parsed_sk = parse_subject_kind(sources[sk_path], path=sk_path)
+                            except Exception:
+                                parsed_sk = None
+                            if (
+                                parsed_sk is not None
+                                and parsed_sk.lifecycle.state == "live"
+                                and len(parsed_sk.keys) == 1
+                            ):
+                                key_pred = parsed_sk.keys[0]
+                                _fetch_extra_paths(
+                                    (claim_type_path(key_pred),),
+                                    detail=f"{scope.label} key claim-type {key_pred}",
+                                )
+                        sk = single_key(sources, kind)
+                        key_val = None if sk is None else single_key_value(sk, sid)
+                        if sk is not None and isinstance(key_val, str) and key_val:
+                            val_hash = hashlib.sha256(key_val.encode("utf-8")).hexdigest()[:32]
+                            key_claim_paths = history.linked_paths(
+                                target_keys=(f"{kind}\x00{sk.predicate}\x00{val_hash}",),
+                                link_kinds=("claim_key_literal",),
+                            )
+                            if key_claim_paths:
+                                _fetch_extra_paths(
+                                    key_claim_paths,
+                                    detail=f"{scope.label} single-key candidates",
+                                )
+                                key_subj_candidates: set[str] = set()
+                                for c_path in key_claim_paths:
+                                    c_raw = sources.get(c_path)
+                                    if c_raw is None:
+                                        continue
+                                    parsed_c = parse_claim(c_raw, path=c_path)
+                                    if (
+                                        parsed_c.lifecycle.state == "live"
+                                        and parsed_c.statement.qualifier is None
+                                        and parsed_c.statement.predicate == sk.predicate
+                                        and isinstance(
+                                            parsed_c.statement.object, LiteralClaimObject
+                                        )
+                                        and parsed_c.statement.object.value == key_val
+                                        and parsed_c.statement.subject
+                                        == SemanticAddress.whole_artifact(
+                                            parsed_c.statement.subject.artifact_path
+                                        )
+                                        and parsed_c.statement.subject.artifact_path.startswith(
+                                            f"subjects/{kind}/"
+                                        )
+                                    ):
+                                        key_subj_candidates.add(
+                                            parsed_c.statement.subject.artifact_path
+                                        )
+                                if key_subj_candidates:
+                                    _fetch_extra_paths(
+                                        key_subj_candidates,
+                                        detail=f"{scope.label} key target subjects",
+                                    )
+                                    live_key_cands = sorted(
+                                        sp
+                                        for sp in key_subj_candidates
+                                        if sp in sources
+                                        and parse_subject(sources[sp], path=sp).lifecycle.state
+                                        == "live"
+                                    )
+                                    if live_key_cands:
+                                        # Load candidate Subjects' own claims so conflicting key
+                                        # claims disqualify a holder identically to subject_key_of.
+                                        cand_claims = history.linked_paths(
+                                            target_keys=live_key_cands,
+                                            link_kinds=("claim_subject",),
+                                        )
+                                        _fetch_extra_paths(
+                                            cand_claims,
+                                            detail=f"{scope.label} key holder conflict check",
+                                        )
+                                        live_key_targets: list[str] = []
+                                        for sp in live_key_cands:
+                                            sp_vals: list[object] = []
+                                            for cp in cand_claims:
+                                                c_raw = sources.get(cp)
+                                                if c_raw is None:
+                                                    continue
+                                                pc = parse_claim(c_raw, path=cp)
+                                                if (
+                                                    pc.lifecycle.state == "live"
+                                                    and pc.statement.qualifier is None
+                                                    and pc.statement.predicate == sk.predicate
+                                                    and pc.statement.subject
+                                                    == SemanticAddress.whole_artifact(sp)
+                                                ):
+                                                    if isinstance(
+                                                        pc.statement.object, LiteralClaimObject
+                                                    ):
+                                                        sp_vals.append(pc.statement.object.value)
+                                                    else:
+                                                        sp_vals.append(None)
+                                            if len(sp_vals) == 1 and sp_vals[0] == key_val:
+                                                live_key_targets.append(sp)
+                                        if len(live_key_targets) == 1:
+                                            return live_key_targets[0]
+                                        if len(live_key_targets) > 1:
+                                            return None
+
+                        # 4) Exact retired Subject wins if no live alias or single key matched.
+                        if exact_retired:
+                            return req_path
+                        unknown_suggestion_kinds.add(kind)
+                        return None
+
+                    for req_path in sorted(scope.target_subject_paths):
+                        resolved = _resolve_shorthand_one(req_path)
+                        if resolved is not None:
+                            resolved_subject_paths.add(resolved)
+                    for req_path in sorted(scope.validation_subject_paths):
+                        _resolve_shorthand_one(req_path)
+
+            if unknown_suggestion_kinds:
+                # Stage Subject shells only (no Claims) so unknown-ref nearest
+                # suggestions match MVCC exactly.
+                _stage_paths(tuple(f"subjects/{k}" for k in sorted(unknown_suggestion_kinds)))
+
+            exact_subject_paths = frozenset(resolved_subject_paths)
             if exact_subject_paths:
                 hop1_claims = history.linked_paths(
                     target_keys=exact_subject_paths,
@@ -1766,7 +2301,8 @@ def _build_scoped_in_memory_handle(
                     initial_entries[entry.path] = entry
 
             kind_scoped_mode = bool(
-                not exact_subject_paths
+                not scope.target_subject_paths
+                and not scope.validation_subject_paths
                 and not scope.target_claim_ids
                 and scope.target_subject_kinds
             )
@@ -1780,7 +2316,7 @@ def _build_scoped_in_memory_handle(
                     )
                 )
 
-            staged_list = list(initial_entries.values())
+            staged_list = [e for e in initial_entries.values() if e.path not in sources]
             initial_bytes = sum(max(0, int(e.size or 0)) for e in staged_list)
             initial_claims = sum(1 for e in staged_list if e.path.startswith("claims/"))
             guard.charge_tree_bytes(
@@ -1788,9 +2324,7 @@ def _build_scoped_in_memory_handle(
                 claim_count=initial_claims,
                 detail=f"{scope.label} bounded lookup",
             )
-            notice = _emit_fallback_notice(
-                scanned_bytes=initial_bytes, claim_entries=initial_claims
-            )
+            _emit_fallback_notice(scanned_bytes=initial_bytes, claim_entries=initial_claims)
             _read_entries(staged_list)
 
             # Follow-up 1: For targeted Claim reads, fetch slot contenders on the same
@@ -1947,6 +2481,137 @@ def _build_scoped_in_memory_handle(
                         detail=f"{scope.label} claim attestations and evidence attachments",
                     )
 
+            # Follow-up 5: For Subject summaries displaying Notes, load bounded latest
+            # observations for those displayed `(source_id, section)` pairs so
+            # `changed_since_cited` matches MVCC even when an unrelated Subject holds
+            # the newer observation (zero work when the Subject has no Notes).
+            if scope.include_backlinks and exact_subject_paths:
+                from cruxible_client.contracts.captures import (
+                    FOREIGN_SOURCE_SELECTOR_TYPE,
+                    foreign_source_capture_contract,
+                )
+                from cruxible_client.contracts.claim_evidence_attachments import (
+                    parse_claim_evidence,
+                )
+                from cruxible_client.contracts.get_reads import GET_CARD_LINKS
+                from cruxible_client.contracts.notes import capture_section, parse_note
+                from cruxible_core.indexes.evidence.backlinks import _section_text, section_target
+                from cruxible_core.service.discovery.get import _SERVICE_ACCESS
+                from cruxible_core.storage.capture_metadata import capture_envelope
+
+                target_identities = {
+                    "Subject:" + p.removeprefix("subjects/").removesuffix(".json")
+                    for p in exact_subject_paths
+                }
+                live_target_notes = []
+                for path, raw in sorted(sources.items()):
+                    if not path.startswith("notes/"):
+                        continue
+                    parsed_note = parse_note(raw, path=path)
+                    if parsed_note.lifecycle.state == "live" and any(
+                        t.qualified in target_identities for t in parsed_note.about
+                    ):
+                        live_target_notes.append(parsed_note)
+                if live_target_notes:
+                    live_target_notes.sort(key=lambda n: n.identity.qualified)
+                    displayed_notes = live_target_notes[:GET_CARD_LINKS]
+                    displayed_section_targets = tuple(
+                        dict.fromkeys(
+                            section_target(n.source_id, n.section) for n in displayed_notes
+                        )
+                    )
+                    displayed_section_keys = {
+                        (n.source_id, _section_text(n.section)) for n in displayed_notes
+                    }
+                    displayed_source_ids = sorted({n.source_id for n in displayed_notes})
+                    # 5a: Other Notes on the same `(source_id, section)` via `note_section`.
+                    peer_notes = history.linked_paths(
+                        target_keys=displayed_section_targets,
+                        link_kinds=("note_section",),
+                    )
+                    if peer_notes:
+                        _fetch_extra_paths(peer_notes, detail=f"{scope.label} peer section notes")
+                    # 5b: Other Claims/Attachments citing a section Capture of those files.
+                    bodies = instance._disk_body_store()
+                    expected_contract_ids = {
+                        foreign_source_capture_contract(src_id).identity.qualified
+                        for src_id in displayed_source_ids
+                    }
+                    section_contract_digests: set[str] = set()
+                    for path, raw in sources.items():
+                        if not path.startswith("capture-contracts/"):
+                            continue
+                        try:
+                            cc = parse_capture_contract(raw, path=path)
+                        except Exception:
+                            continue
+                        is_matching_foreign = cc.identity.qualified in expected_contract_ids
+                        has_foreign_selector = any(
+                            getattr(pin, "target_kind", None) == "selector-schema"
+                            and getattr(pin, "target_id", None) == FOREIGN_SOURCE_SELECTOR_TYPE
+                            for pin in getattr(cc, "component_pins", ()) or ()
+                        )
+                        is_generic_foreign = (
+                            has_foreign_selector
+                            and not cc.identity.name.startswith("foreign-source.")
+                        )
+                        if is_matching_foreign or is_generic_foreign:
+                            section_contract_digests.add(capture_contract_digest(cc).tagged)
+                            for occ in history.occurrences(cc.identity.qualified):
+                                section_contract_digests.add(occ.artifact_digest)
+                    for ident in expected_contract_ids:
+                        for occ in history.occurrences(ident):
+                            section_contract_digests.add(occ.artifact_digest)
+                    if section_contract_digests:
+                        cand_caps, complete = bodies.capture_envelopes.captures(
+                            section_contract_digests, limit=4096
+                        )
+                        if not complete and fallback_reason == "direct_ledger_exact":
+                            raise _NeedsCompleteBacklinksError()
+                        if cand_caps:
+                            cap_pairs = history.linked_pairs(
+                                target_keys=cand_caps,
+                                link_kinds=("claim_capture", "claim_evidence_capture"),
+                            )
+                            paths_by_cap: dict[str, list[str]] = {}
+                            for cap_dig, src_path in cap_pairs:
+                                paths_by_cap.setdefault(cap_dig, []).append(src_path)
+                            citing_paths: set[str] = set()
+                            for cap_dig, linked in paths_by_cap.items():
+                                if all(p in sources for p in linked):
+                                    continue
+                                guard.before_citation_envelope(cap_dig, bodies)
+                                try:
+                                    env = capture_envelope(bodies, cap_dig, access=_SERVICE_ACCESS)
+                                except CasError:
+                                    continue
+                                cap_size = _stat_cas_size(cap_dig, bodies)
+                                if cap_size is not None:
+                                    guard.record_retained_citation_envelope(cap_dig, cap_size)
+                                found_sec = capture_section(env)
+                                if (
+                                    found_sec is not None
+                                    and (found_sec[0], _section_text(found_sec[1]))
+                                    in displayed_section_keys
+                                ):
+                                    citing_paths.update(linked)
+                            if citing_paths:
+                                loaded_citing = _fetch_extra_paths(
+                                    citing_paths,
+                                    detail=f"{scope.label} peer section citations",
+                                )
+                                parent_claims: set[str] = set()
+                                for c_path, c_raw in loaded_citing.items():
+                                    if c_path.startswith("claim-evidence/"):
+                                        ce = parse_claim_evidence(c_raw, path=c_path)
+                                        if ce.lifecycle.state == "live":
+                                            parent_claims.add(claim_path(ce.claim.name))
+                                if parent_claims:
+                                    _fetch_extra_paths(
+                                        parent_claims,
+                                        detail=f"{scope.label} peer attachment parent claims",
+                                    )
+
         # 5. Populate a throwaway in-memory SQLite connection (ZERO files on disk!).
         conn = sqlite3.connect(":memory:")
         conn.execute("PRAGMA temp_store = MEMORY")
@@ -2061,6 +2726,8 @@ def _build_scoped_in_memory_handle(
         accepted=verified,
     )
     handle._direct_ledger = True
+    setattr(handle, "_partial_subjects", partial_subjects)
+    setattr(handle, "_direct_ledger_sources", sources)
     # Prevent nested ``with instance.bind_accepted_projection(coordinate):`` blocks
     # from closing the shared in-memory handle while the outer scope is active.
     handle._release = lambda _h: True
@@ -2096,18 +2763,6 @@ def direct_ledger_projection_context(
         history_generations=history_generations,
         reason=scope.label,
     )
-    has_narrow_targets = bool(
-        scope.target_subject_paths or scope.target_claim_ids or scope.target_subject_kinds
-    )
-    partial_subjects = has_narrow_targets or ("subjects" not in scope.tree_prefixes)
-    vocab_memo = getattr(instance, "query_vocabulary_memo", None)
-    vocab_key = (
-        coordinate.git_oid,
-        coordinate.semantic_root,
-        coordinate.generation_root,
-        coordinate.compiler.rule_digest,
-    )
-    had_vocab_before = vocab_memo is not None and vocab_memo.get(vocab_key) is not None
     with instance.historical_projections.acquire_direct_ledger_slot(
         directory=directory,
         coordinate=coordinate,
@@ -2126,12 +2781,12 @@ def direct_ledger_projection_context(
         key = _coordinate_key(instance, coordinate)
         updated[key] = handle
         token = _ACTIVE_DIRECT_LEDGER_HANDLES.set(updated)
+        guard_token = _ACTIVE_DIRECT_LEDGER_GUARD.set(guard)
         try:
             yield notice
         finally:
+            _ACTIVE_DIRECT_LEDGER_GUARD.reset(guard_token)
             _ACTIVE_DIRECT_LEDGER_HANDLES.reset(token)
-            if partial_subjects and not had_vocab_before and vocab_memo is not None:
-                vocab_memo.pop(vocab_key)
             handle._release = None
             handle.close()
             wall_ms = (time.monotonic() - started) * 1000.0
@@ -2165,6 +2820,15 @@ def _is_eligible_exact_lookup(
 
     if not scope.exact_lookup:
         return False
+    if scope.raw_artifact_path_candidate is not None:
+        # Mirror ``get.py:635`` precedence: an actual ledger artifact at the
+        # raw path (e.g. ``documents/guide.json``) is resolved as that artifact,
+        # not as a Subject under an undotted SubjectKind.
+        raw_hits = instance._ledger.list_tree_with_sizes(
+            coordinate.git_oid, paths=(scope.raw_artifact_path_candidate,)
+        )
+        if raw_hits:
+            return False
     if scope.allow_alias_fallback and scope.target_subject_paths:
         # Shorthand `<kind>/<id>` (or exact `query` on `subject_id`): confirm
         # either an exact Subject path exists or its SubjectKind is declared at
@@ -2224,14 +2888,17 @@ def run_with_direct_ledger_fallback(
         if budget.direct_ledger_exact_lookups and _is_eligible_exact_lookup(
             instance, coordinate, scope
         ):
-            with direct_ledger_projection_context(
-                instance,
-                coordinate,
-                scope=scope,
-                fallback_reason="direct_ledger_exact",
-                emit_notice=False,
-            ):
-                return operation(), tuple(notices)
+            try:
+                with direct_ledger_projection_context(
+                    instance,
+                    coordinate,
+                    scope=scope,
+                    fallback_reason="direct_ledger_exact",
+                    emit_notice=False,
+                ):
+                    return operation(), tuple(notices)
+            except _NeedsCompleteBacklinksError:
+                pass
         try:
             return operation(), tuple(notices)
         except ReadRefusalError as exc:
@@ -2253,6 +2920,7 @@ __all__ = [
     "DirectLedgerCaptureAccessResolver",
     "DirectLedgerReadScope",
     "FALLBACK_ELIGIBLE_ERROR_CODES",
+    "active_direct_ledger_guard",
     "active_direct_ledger_handle",
     "collect_direct_ledger_notices",
     "direct_ledger_claim_evidence",

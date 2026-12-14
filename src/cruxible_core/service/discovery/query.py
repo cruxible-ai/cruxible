@@ -1092,12 +1092,24 @@ def parameters_through_aliases(
             field_path=f"params.{name}",
         )
 
-    from cruxible_core.indexes.subject_identity import tree_key_reader
+    from cruxible_core.indexes.subject_identity import KeyReader, KeyTuple, tree_key_reader
 
-    key_reader = tree_key_reader(instance.immutable_tree_at(coordinate.git_oid))
     resolved = dict(parameters)
     with instance.bind_accepted_projection(coordinate) as projection:
         connection = projection.typed.connection
+        cached_key_reader: list[KeyReader] = []
+
+        def key_reader(kind: str, text: str) -> KeyTuple | None:
+            if not cached_key_reader:
+                direct_sources = getattr(projection, "_direct_ledger_sources", None)
+                if isinstance(direct_sources, Mapping):
+                    cached_key_reader.append(tree_key_reader(direct_sources))
+                else:
+                    cached_key_reader.append(
+                        tree_key_reader(instance.immutable_tree_at(coordinate.git_oid))
+                    )
+            return cached_key_reader[0](kind, text)
+
         for name in wanted:
             value = str(parameters[name])
             if name == entry_parameter and not isinstance(entry, QueryArtifactsEntry):
@@ -1225,7 +1237,12 @@ def evaluate_accepted_query(
     if facts is None:
         with instance.bind_accepted_projection(coordinate) as projection:
             connection = projection.typed.connection
-            tree = instance.immutable_tree_at(coordinate.git_oid)
+            direct_sources = getattr(projection, "_direct_ledger_sources", None)
+            tree: Mapping[str, bytes] = (
+                direct_sources
+                if isinstance(direct_sources, Mapping)
+                else instance.immutable_tree_at(coordinate.git_oid)
+            )
             # Operand normalization historically comes from every live
             # predicate row, even if this entry has no Claim of that type.
             # Preserve that metadata with one indexed existence seek per

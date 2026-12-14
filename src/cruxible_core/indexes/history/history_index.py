@@ -1278,13 +1278,48 @@ class HistoryReader:
                 found.add(str(source_path))
         return tuple(sorted(found))
 
+    def linked_pairs(
+        self,
+        *,
+        target_keys: Iterable[str],
+        link_kinds: Sequence[str],
+    ) -> tuple[tuple[str, str], ...]:
+        """Return distinct ``(target_key, source_path)`` pairs at ``sequence <= self.sequence``."""
+        keys = tuple(dict.fromkeys(str(k) for k in target_keys if k))
+        kinds = tuple(dict.fromkeys(str(k) for k in link_kinds if k))
+        if not keys or not kinds:
+            return ()
+        kind_placeholders = ",".join("?" for _ in kinds)
+        found: set[tuple[str, str]] = set()
+        for start in range(0, len(keys), 400):
+            chunk = keys[start : start + 400]
+            key_placeholders = ",".join("?" for _ in chunk)
+            for target_key, source_path in self._connection.execute(
+                "SELECT DISTINCT target_key, source_path FROM artifact_links "
+                f"WHERE target_key IN ({key_placeholders}) "
+                f"AND link_kind IN ({kind_placeholders}) "
+                "AND sequence<=?",
+                (*chunk, *kinds, self.sequence),
+            ):
+                found.add((str(target_key), str(source_path)))
+        return tuple(sorted(found))
+
 
 ArtifactLinkRow = tuple[str, str, str]
 EnvelopeLoader = Callable[[int, Callable[[str, str], int]], Sequence[ArtifactEnvelopeRow]]
 LinkLoader = Callable[[int], Sequence[ArtifactLinkRow]]
 
 
-_HISTORY_CHAIN_SEED = "sha256:" + "0" * 64
+#: Derivation version folded into the history verification chain seed.
+#: Bump whenever ``artifact_links`` or any chained table adds/changes derived rows
+#: so existing ``.verified.json`` checkpoints rebuild cleanly on reopen.
+_HISTORY_CHAIN_VERSION = 2
+_HISTORY_CHAIN_SEED = (
+    "sha256:"
+    + hashlib.sha256(
+        f"cruxible-history-chain-v{_HISTORY_CHAIN_VERSION}".encode("ascii")
+    ).hexdigest()
+)
 _UNANNOUNCED_COMMIT_LIMIT = 256
 
 
