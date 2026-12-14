@@ -678,6 +678,27 @@ def _existing_main_tables(conn: sqlite3.Connection, names: Sequence[str]) -> fro
     return frozenset(str(row[0]) for row in rows)
 
 
+_SQLITE_INT64_MIN = -(1 << 63)
+_SQLITE_INT64_MAX = (1 << 63) - 1
+
+
+def _validate_sql_params(params: Sequence[SqlParam]) -> None:
+    for idx, value in enumerate(params):
+        if isinstance(value, int) and not isinstance(value, bool):
+            if not (_SQLITE_INT64_MIN <= value <= _SQLITE_INT64_MAX):
+                raise ReadRefusalError(
+                    "cruxible.sql.invalid",
+                    (
+                        f"SQL parameter {idx} ({value}) is outside SQLite's signed 64-bit "
+                        f"integer range [{_SQLITE_INT64_MIN}, {_SQLITE_INT64_MAX}]."
+                    ),
+                    repair_line=(
+                        "Pass an integer within [-9223372036854775808, 9223372036854775807], "
+                        "or quote it as a string (for example `--param '\"9223372036854775808\"'`)."
+                    ),
+                )
+
+
 def execute_bounded_sql(
     conn: sqlite3.Connection,
     *,
@@ -691,6 +712,7 @@ def execute_bounded_sql(
 ) -> tuple[tuple[str, ...], tuple[dict[str, Any], ...], bool]:
     """Execute one CTE-safe, authorizer-confined read-only SQL query."""
     statement = _normalize_single_sql(sql)
+    _validate_sql_params(params)
     tokens = _extract_sql_identifiers(statement)
     if _NONCE_SENTINEL in statement.lower() or any(t.startswith(_NONCE_SENTINEL) for t in tokens):
         raise ReadRefusalError(
@@ -1004,6 +1026,18 @@ def execute_bounded_sql(
                 "cruxible.sql.invalid",
                 f"SQL query failed: {msg}",
                 repair_line="Fix the SQL syntax, table/column names, or bound parameters.",
+            ) from exc
+        except OverflowError as exc:
+            raise ReadRefusalError(
+                "cruxible.sql.invalid",
+                (
+                    f"SQL parameter is outside SQLite's signed 64-bit integer range "
+                    f"[{_SQLITE_INT64_MIN}, {_SQLITE_INT64_MAX}]: {exc}"
+                ),
+                repair_line=(
+                    "Pass an integer within [-9223372036854775808, 9223372036854775807], "
+                    "or quote it as a string (for example `--param '\"9223372036854775808\"'`)."
+                ),
             ) from exc
         except (sqlite3.ProgrammingError, sqlite3.DatabaseError, ValueError, TypeError) as exc:
             msg = str(exc)

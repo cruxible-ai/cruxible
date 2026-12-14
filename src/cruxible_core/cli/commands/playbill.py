@@ -2534,51 +2534,58 @@ def install_provider(
     _ensure("ProviderInstallRequest", "install_provider_wheel")
     if only and not move:
         raise click.UsageError("--only names Lines to move; it requires --move")
-    if package_or_wheel.endswith(".whl"):
-        if lock_path is None:
-            raise click.UsageError("a local wheel requires --lock")
-        if dry_run:
-            raise click.UsageError(
-                "--dry-run previews an install by name; a local wheel is transferred to the "
-                "daemon before anything can be evaluated"
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.provider.install_refused",
+        default_repair="Inspect the provider package/wheel and policy requirements, then retry.",
+        invalid_code="cruxible.provider.install_invalid",
+        invalid_prefix="Invalid provider install request",
+    ):
+        if package_or_wheel.endswith(".whl"):
+            if lock_path is None:
+                raise click.UsageError("a local wheel requires --lock")
+            if dry_run:
+                raise click.UsageError(
+                    "--dry-run previews an install by name; a local wheel is transferred to the "
+                    "daemon before anything can be evaluated"
+                )
+            result = _server_call(
+                lambda client, instance_id: install_provider_wheel(
+                    client,
+                    instance_id,
+                    wheel=Path(package_or_wheel),
+                    lock=lock_path,
+                    dependency_wheels=dependencies,
+                    extras=extras,
+                    control_domain=control_domain,
+                    reverify=reverify,
+                    move=move,
+                    move_only=only,
+                    offline=offline,
+                    at=at,
+                ),
+                command_name="cruxible provider install",
             )
-        result = _server_call(
-            lambda client, instance_id: install_provider_wheel(
-                client,
-                instance_id,
-                wheel=Path(package_or_wheel),
-                lock=lock_path,
-                dependency_wheels=dependencies,
-                extras=extras,
+        else:
+            if lock_path is not None or dependencies:
+                raise click.UsageError("--lock and --dependency apply to a local wheel")
+            package, pinned, version = package_or_wheel.partition("==")
+            request = ProviderInstallRequest(
+                package=package,
+                version=version if pinned else None,
+                extras=tuple(sorted(set(extras))),
                 control_domain=control_domain,
                 reverify=reverify,
                 move=move,
-                move_only=only,
+                move_only=tuple(sorted(set(only))),
                 offline=offline,
+                dry_run=dry_run,
                 at=at,
-            ),
-            command_name="cruxible provider install",
-        )
-    else:
-        if lock_path is not None or dependencies:
-            raise click.UsageError("--lock and --dependency apply to a local wheel")
-        package, pinned, version = package_or_wheel.partition("==")
-        request = ProviderInstallRequest(
-            package=package,
-            version=version if pinned else None,
-            extras=tuple(sorted(set(extras))),
-            control_domain=control_domain,
-            reverify=reverify,
-            move=move,
-            move_only=tuple(sorted(set(only))),
-            offline=offline,
-            dry_run=dry_run,
-            at=at,
-        )
-        result = _server_call(
-            lambda client, instance_id: client.install_provider(instance_id, request),
-            command_name="cruxible provider install",
-        )
+            )
+            result = _server_call(
+                lambda client, instance_id: client.install_provider(instance_id, request),
+                command_name="cruxible provider install",
+            )
     if output_json:
         _emit_json(result.model_dump(mode="json"))
     else:
@@ -2729,30 +2736,39 @@ def publish_provider(  # noqa: PLR0913
         raise click.UsageError("--capability requires --pipeline")
     if fn is not None and pipeline is None:
         raise click.UsageError("--fn selects a reducer function; it requires --pipeline")
-    result = _server_call(
-        lambda client, instance_id: publish_provider_file(
-            client,
-            instance_id,
-            file,
-            name=name,
-            version=version,
-            move=move,
-            only=tuple(sorted(set(only))),
-            control_domain=control_domain,
-            runtime_wheel=runtime_wheel,
-            wheelhouse=wheelhouse,
-            dependency_wheels=dependencies,
-            build_dependency_wheels=build_dependencies,
-            declares=declares,
-            offline=offline,
-            dry_run=dry_run,
-            at=at,
-            pipeline=pipeline,
-            capability=capability,
-            fn=fn,
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.provider.publish_refused",
+        default_repair=(
+            "Fix the provider source or packaging options and retry `cruxible provider publish`."
         ),
-        command_name="cruxible provider publish",
-    )
+        invalid_code="cruxible.provider.publish_invalid",
+        invalid_prefix="Invalid provider publish request",
+    ):
+        result = _server_call(
+            lambda client, instance_id: publish_provider_file(
+                client,
+                instance_id,
+                file,
+                name=name,
+                version=version,
+                move=move,
+                only=tuple(sorted(set(only))),
+                control_domain=control_domain,
+                runtime_wheel=runtime_wheel,
+                wheelhouse=wheelhouse,
+                dependency_wheels=dependencies,
+                build_dependency_wheels=build_dependencies,
+                declares=declares,
+                offline=offline,
+                dry_run=dry_run,
+                at=at,
+                pipeline=pipeline,
+                capability=capability,
+                fn=fn,
+            ),
+            command_name="cruxible provider publish",
+        )
     if output_json:
         _emit_json(result.as_json())
         if result.install.status == "blocked":
@@ -2776,11 +2792,20 @@ def publish_provider(  # noqa: PLR0913
 def retire_provider(build: str, dry_run: bool | None, at: str | None, output_json: bool) -> None:
     """Retire NAME/BUILD when no live definition pins it; keep its runtime environment."""
     _ensure("ProviderRetireRequest", "printable")
-    request = ProviderRetireRequest(build=build, dry_run=dry_run, at=at)
-    result = _server_call(
-        lambda client, instance_id: client.retire_provider(instance_id, request),
-        command_name="cruxible provider retire",
-    )
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.provider.retire_refused",
+        default_repair=(
+            "List registered provider builds with `cruxible orient --section providers`."
+        ),
+        invalid_code="cruxible.provider.retire_invalid",
+        invalid_prefix="Invalid provider retire request",
+    ):
+        request = ProviderRetireRequest(build=build, dry_run=dry_run, at=at)
+        result = _server_call(
+            lambda client, instance_id: client.retire_provider(instance_id, request),
+            command_name="cruxible provider retire",
+        )
     if output_json:
         _emit_json(result.model_dump(mode="json"))
     else:
@@ -2826,13 +2851,22 @@ def move_provider(
     pure and non-widening keeps settle, and its enabled Line stays enabled.
     """
     _ensure("ProviderMoveRequest")
-    request = ProviderMoveRequest(
-        provider=provider, to=to, only=tuple(sorted(set(only))), dry_run=dry_run, at=at
-    )
-    result = _server_call(
-        lambda client, instance_id: client.move_provider(instance_id, request),
-        command_name="cruxible provider move",
-    )
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.provider.move_refused",
+        default_repair=(
+            "Inspect provider builds and Lines with `cruxible orient --section providers`."
+        ),
+        invalid_code="cruxible.provider.move_invalid",
+        invalid_prefix="Invalid provider move request",
+    ):
+        request = ProviderMoveRequest(
+            provider=provider, to=to, only=tuple(sorted(set(only))), dry_run=dry_run, at=at
+        )
+        result = _server_call(
+            lambda client, instance_id: client.move_provider(instance_id, request),
+            command_name="cruxible provider move",
+        )
     if output_json:
         _emit_json(result.model_dump(mode="json"))
     else:
@@ -4255,18 +4289,27 @@ def propose_document(
     if proposal_name is None:
         raise click.UsageError("--name is required with --envelope")
     assert envelope is not None
-    shell = _read_model(envelope, DocumentShell)
-    result = _server_call(
-        lambda client, instance_id: client.propose_document(
-            instance_id,
-            shell=shell.model_dump(mode="json"),
-            proposal_name=proposal_name,
-            dry_run=dry_run,
-            at=at,
-            accept="never" if no_accept else "if_allowed",
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.document.propose_refused",
+        default_repair=(
+            "Fix the Document envelope or target name and retry `cruxible document propose`."
         ),
-        command_name="cruxible document propose",
-    )
+        invalid_code="cruxible.document.propose_invalid",
+        invalid_prefix="Invalid Document proposal",
+    ):
+        shell = _read_model(envelope, DocumentShell)
+        result = _server_call(
+            lambda client, instance_id: client.propose_document(
+                instance_id,
+                shell=shell.model_dump(mode="json"),
+                proposal_name=proposal_name,
+                dry_run=dry_run,
+                at=at,
+                accept="never" if no_accept else "if_allowed",
+            ),
+            command_name="cruxible document propose",
+        )
     if output_json:
         _emit_json(result.model_dump(mode="json"))
     else:
@@ -4595,15 +4638,23 @@ def readmit_proposal(
     ``--full`` with ``--json`` for the complete wire result.
     """
 
-    result = _server_call(
-        lambda client, instance_id: client.readmit_proposal(
-            instance_id,
-            client.resolve_proposal_selector(instance_id, proposal_id).proposal_id,
-            dry_run=dry_run,
-            at=at,
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.proposal.readmit_refused",
+        default_repair=(
+            "Inspect the source proposal with `cruxible get <PROPOSAL_ID>` or list "
+            "proposals with `cruxible proposal list`."
         ),
-        command_name="cruxible proposal readmit",
-    )
+    ):
+        result = _server_call(
+            lambda client, instance_id: client.readmit_proposal(
+                instance_id,
+                client.resolve_proposal_selector(instance_id, proposal_id).proposal_id,
+                dry_run=dry_run,
+                at=at,
+            ),
+            command_name="cruxible proposal readmit",
+        )
     refused = result.proposal is not None and _proposal_inspection_refused(result.proposal)
     if output_json:
         if full_output or result.proposal is None:
@@ -6145,51 +6196,58 @@ def propose_files(
         portable_catalog or local_catalog or root_alias or repository_root
     ):
         raise click.UsageError("a --bundle is proposed as written; it takes no catalog options")
-    frozen = None if bundle_path is None else _read_model(bundle_path, FileCompilationBundle)
-    catalog_and_root = (
-        None
-        if frozen is not None
-        else _file_catalog_and_root(portable_catalog, local_catalog, repository_root)
-    )
     resolved_target: list[str] = []
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.files.propose_refused",
+        default_repair="Check catalogued files with `cruxible files check` and retry.",
+        invalid_code="cruxible.files.propose_invalid",
+        invalid_prefix="Invalid file proposal",
+    ):
+        frozen = None if bundle_path is None else _read_model(bundle_path, FileCompilationBundle)
+        catalog_and_root = (
+            None
+            if frozen is not None
+            else _file_catalog_and_root(portable_catalog, local_catalog, repository_root)
+        )
 
-    def call(client: CruxibleClient, instance_id: str) -> contracts.ProposalInspection:
-        bundle = frozen
-        catalog: FileCatalog | None = None
-        root: Path | None = None
-        aliases: dict[str, Path] = {}
-        if bundle is None:
-            assert catalog_and_root is not None
-            catalog, root = catalog_and_root
-            aliases = _root_aliases(root_alias)
-            bundle = _compile_remote_context(
-                client,
-                instance_id,
+        def call(client: CruxibleClient, instance_id: str) -> contracts.ProposalInspection:
+            bundle = frozen
+            catalog: FileCatalog | None = None
+            root: Path | None = None
+            aliases: dict[str, Path] = {}
+            if bundle is None:
+                assert catalog_and_root is not None
+                catalog, root = catalog_and_root
+                aliases = _root_aliases(root_alias)
+                bundle = _compile_remote_context(
+                    client,
+                    instance_id,
+                    catalog=catalog,
+                    repository_root=root,
+                    aliases=aliases,
+                )
+            target = resolve_propose_file(
+                file,
+                bundle=bundle,
                 catalog=catalog,
                 repository_root=root,
                 aliases=aliases,
+                client=client,
+                instance_id=instance_id,
             )
-        target = resolve_propose_file(
-            file,
-            bundle=bundle,
-            catalog=catalog,
-            repository_root=root,
-            aliases=aliases,
-            client=client,
-            instance_id=instance_id,
-        )
-        resolved_target.append(target)
-        return client.propose_file_bundle(
-            instance_id,
-            bundle=bundle.model_dump(mode="json"),
-            file=target,
-            proposal_name=proposal_name,
-            dry_run=dry_run,
-            at=at,
-            accept="never" if no_accept else "if_allowed",
-        )
+            resolved_target.append(target)
+            return client.propose_file_bundle(
+                instance_id,
+                bundle=bundle.model_dump(mode="json"),
+                file=target,
+                proposal_name=proposal_name,
+                dry_run=dry_run,
+                at=at,
+                accept="never" if no_accept else "if_allowed",
+            )
 
-    result = _server_call(call, command_name="cruxible files propose")
+        result = _server_call(call, command_name="cruxible files propose")
     refused = _proposal_inspection_refused(result)
     if output_json:
         _emit_json(result.model_dump(mode="json"))
@@ -6431,35 +6489,44 @@ def add_principal(
         assert rp_id is not None
         assert origin is not None
         assert credential_id is not None
-        try:
-            webauthn_record = PrincipalRecord(
-                principal_id=principal_id,
-                algorithm="webauthn-es256-v1",
-                public_key=public_key_hex,
-                kind=principal_kind,
-                webauthn=WebAuthnCredentialBinding(
-                    rp_id=rp_id,
-                    origin=origin,
-                    credential_id=credential_id,
-                    require_user_verification=not no_user_verification,
-                ),
-            )
-        except Exception as exc:
-            raise click.ClickException(str(exc)) from exc
+        with _json_refusals(
+            output_json,
+            default_code="cruxible.principal.add_refused",
+            default_repair=(
+                "Verify the WebAuthn principal parameters and retry `cruxible principal add`."
+            ),
+            invalid_code="cruxible.principal.add_invalid",
+            invalid_prefix="Invalid principal registration",
+        ):
+            try:
+                webauthn_record = PrincipalRecord(
+                    principal_id=principal_id,
+                    algorithm="webauthn-es256-v1",
+                    public_key=public_key_hex,
+                    kind=principal_kind,
+                    webauthn=WebAuthnCredentialBinding(
+                        rp_id=rp_id,
+                        origin=origin,
+                        credential_id=credential_id,
+                        require_user_verification=not no_user_verification,
+                    ),
+                )
+            except Exception as exc:
+                raise click.ClickException(str(exc)) from exc
 
-        def _call_webauthn(
-            client: CruxibleClient, instance_id: str
-        ) -> contracts.ProposalInspection:
-            require_authoring_compatibility(client)
-            return client.propose_principal_change(
-                instance_id,
-                principal=webauthn_record.model_dump(mode="json"),
-                proposal_name=ref_name,
-                dry_run=dry_run,
-                at=at,
-            )
+            def _call_webauthn(
+                client: CruxibleClient, instance_id: str
+            ) -> contracts.ProposalInspection:
+                require_authoring_compatibility(client)
+                return client.propose_principal_change(
+                    instance_id,
+                    principal=webauthn_record.model_dump(mode="json"),
+                    proposal_name=ref_name,
+                    dry_run=dry_run,
+                    at=at,
+                )
 
-        webauthn_result = _server_call(_call_webauthn, command_name="cruxible principal add")
+            webauthn_result = _server_call(_call_webauthn, command_name="cruxible principal add")
         if output_json:
             _emit_json(webauthn_result.model_dump(mode="json"))
         elif dry_run:
@@ -6484,15 +6551,20 @@ def add_principal(
     signer_key_path = None if signer_key is None else Path(signer_key).expanduser()
     mode = cast(contracts.RuntimeCredentialPermissionMode, permission_mode)
     if dry_run:
-        preview = _preview_principal_change(
-            principal_id=principal_id,
-            kind=principal_kind,
-            key_dir=custody,
-            proposal_name=ref_name,
-            at=at,
-            refuse_existing=True,
-            signer_key_path=signer_key_path,
-        )
+        with _json_refusals(
+            output_json,
+            default_code="cruxible.principal.add_refused",
+            default_repair="List registered principals with `cruxible principal list`.",
+        ):
+            preview = _preview_principal_change(
+                principal_id=principal_id,
+                kind=principal_kind,
+                key_dir=custody,
+                proposal_name=ref_name,
+                at=at,
+                refuse_existing=True,
+                signer_key_path=signer_key_path,
+            )
         _emit_principal_preview(preview, output_json=output_json)
         return
 
@@ -6535,6 +6607,8 @@ def add_principal(
             proposal=proposed,
             proposal_id=_admitted_proposal_id(proposed),
         )
+        if _proposal_inspection_refused(proposed):
+            return outcome
         if signer_key_path is None or outcome.proposal_id is None:
             return outcome
         if identity is None:
@@ -6574,7 +6648,47 @@ def add_principal(
             outcome.credential = minted
         return outcome
 
-    outcome = _server_call(call, command_name="cruxible principal add")
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.principal.add_refused",
+        default_repair=(
+            "List registered principals with `cruxible principal list` and check custody."
+        ),
+    ):
+        outcome = _server_call(call, command_name="cruxible principal add")
+    refused = _proposal_inspection_refused(outcome.proposal)
+    if refused:
+        refused_next = (
+            [f"inspect the refused proposal with `cruxible get {outcome.proposal_id}`"]
+            if outcome.proposal_id is not None
+            else ["fix the refusal diagnostics above and retry `cruxible principal add`"]
+        )
+        if output_json:
+            _emit_json(
+                {
+                    "principal_id": principal_id,
+                    "status": "refused",
+                    "refused": True,
+                    "proposal_id": outcome.proposal_id,
+                    "private_key_path": str(outcome.material.private_key_path),
+                    "settings_path": None,
+                    "credential": None,
+                    "next_steps": refused_next,
+                    "proposal": outcome.proposal.model_dump(mode="json"),
+                }
+            )
+            raise SystemExit(1)
+        click.echo(f"Principal {principal_id}: refused", err=True)
+        if outcome.proposal_id is not None:
+            click.echo(f"Proposal: {outcome.proposal_id}", err=True)
+        _echo_proposal_diagnostics(outcome.proposal)
+        click.echo(
+            f"Private key retained locally at: {outcome.material.private_key_path}",
+            err=True,
+        )
+        for step in refused_next:
+            click.echo(f"Next: {step}", err=True)
+        raise SystemExit(1)
     token = None if outcome.credential is None else outcome.credential.token
     settings = write_principal_settings(
         custody,
@@ -6588,12 +6702,11 @@ def add_principal(
     # Known to this CLI's context, not acted as: `context use --principal` switches.
     _remember_principal_settings(outcome.instance_id, principal_id, settings, activate=False)
     next_steps = _principal_add_next_steps(outcome, principal_id, custody, permission_mode)
-    refused = _proposal_inspection_refused(outcome.proposal)
     if output_json:
         _emit_json(
             {
                 "principal_id": principal_id,
-                "status": "refused" if refused else ("active" if outcome.activated else "proposed"),
+                "status": "active" if outcome.activated else "proposed",
                 "proposal_id": outcome.proposal_id,
                 "private_key_path": str(outcome.material.private_key_path),
                 "settings_path": str(settings),
@@ -6606,20 +6719,11 @@ def add_principal(
                 "proposal": outcome.proposal.model_dump(mode="json"),
             }
         )
-        if refused:
-            raise SystemExit(1)
         return
-    state = (
-        "refused"
-        if refused
-        else ("registered and active" if outcome.activated else "proposed, not yet active")
-    )
+    state = "registered and active" if outcome.activated else "proposed, not yet active"
     click.echo(f"Principal {principal_id}: {state}")
     if outcome.proposal_id is not None:
         click.echo(f"Proposal: {outcome.proposal_id}")
-    if refused:
-        _echo_proposal_diagnostics(outcome.proposal)
-        raise SystemExit(1)
     click.echo(f"Private key retained locally at: {outcome.material.private_key_path}")
     if outcome.credential is not None:
         credential = outcome.credential.credential
@@ -7441,24 +7545,31 @@ def _principal_successor(
                 at=at,
             )
 
-    result = (
-        _preview_principal_change(
-            principal_id=target_id,
-            kind=None,
-            key_dir=Path(key_dir).expanduser(),
-            proposal_name=proposal_name,
-            at=at,
-            refuse_existing=False,
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.principal.change_refused",
+        default_repair=(
+            "List registered principals with `cruxible principal list` and check custody."
+        ),
+    ):
+        result = (
+            _preview_principal_change(
+                principal_id=target_id,
+                kind=None,
+                key_dir=Path(key_dir).expanduser(),
+                proposal_name=proposal_name,
+                at=at,
+                refuse_existing=False,
+            )
+            if dry_run
+            else _server_call(call, command_name="cruxible principal change")
         )
-        if dry_run
-        else _server_call(call, command_name="cruxible principal change")
-    )
+    refused = _proposal_inspection_refused(result)
     settings = (
         _successor_settings(target_id, Path(key_dir).expanduser(), *generated[0], command=command)
-        if generated
+        if generated and not refused
         else None
     )
-    refused = _proposal_inspection_refused(result)
     if output_json:
         payload = result.model_dump(mode="json")
         if settings is not None:
@@ -7559,7 +7670,12 @@ def rotate_principal(
                 at=at,
             )
 
-        result = _server_call(_rotate_daemon, command_name="cruxible principal rotate")
+        with _json_refusals(
+            output_json,
+            default_code="cruxible.principal.rotate_refused",
+            default_repair="Inspect the daemon principal with `cruxible principal list`.",
+        ):
+            result = _server_call(_rotate_daemon, command_name="cruxible principal rotate")
         if output_json:
             _emit_json(result.model_dump(mode="json"))
         elif dry_run:
@@ -7644,7 +7760,12 @@ def revoke_principal(
             at=at,
         )
 
-    result = _server_call(call, command_name="cruxible principal revoke")
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.principal.revoke_refused",
+        default_repair="List registered principals with `cruxible principal list`.",
+    ):
+        result = _server_call(call, command_name="cruxible principal revoke")
     if output_json:
         _emit_json(result.model_dump(mode="json"))
     else:
@@ -7762,6 +7883,55 @@ def _echo_proposal_diagnostics(inspection: contracts.ProposalInspection) -> None
             click.echo(f"    repair: {printable(repair.strip())}", err=True)
 
 
+@contextmanager
+def _json_refusals(
+    output_json: bool,
+    *,
+    default_code: str,
+    default_repair: str | None = None,
+    invalid_code: str | None = None,
+    invalid_prefix: str = "Invalid request",
+    invalid_repair: str | None = None,
+) -> Iterator[None]:
+    """Convert raised CoreError/ValidationError/ClickException to JSON refusal under --json."""
+    if not output_json:
+        yield
+        return
+    _ensure("ValidationError", "validation_summary")
+    from cruxible_client.errors import CoreError as ClientCoreError
+    from cruxible_core.errors import CoreError as LocalCoreError
+
+    try:
+        yield
+    except (ClientCoreError, LocalCoreError) as exc:
+        _emit_json_refusal_error(
+            exc,
+            default_code=default_code,
+            default_repair=default_repair,
+        )
+    except ValidationError as exc:
+        summary = validation_summary(exc)
+        _emit_json_refusal(
+            code=invalid_code or default_code,
+            message=f"{invalid_prefix}: {summary}",
+            errors=_model_field_errors(exc),
+            repair=invalid_repair or default_repair,
+        )
+    except click.ClickException as exc:
+        _emit_json_refusal(
+            code=invalid_code or default_code,
+            message=exc.format_message(),
+            repair=invalid_repair or default_repair,
+        )
+
+
+def _format_repair_replacement(replacement: object) -> str:
+    """Format a RepairAlternative replacement value cleanly for stderr diagnostics."""
+    if isinstance(replacement, str):
+        return replacement
+    return json.dumps(replacement, sort_keys=True, ensure_ascii=False)
+
+
 def _echo_frontier_repairs(
     frontier: Any,
     *,
@@ -7784,9 +7954,11 @@ def _echo_frontier_repairs(
                 if cleaned and cleaned not in seen:
                     seen.add(cleaned)
                     click.echo(f"  repair: {printable(cleaned)}", err=True)
-            example = getattr(alt, "example", None)
-            if isinstance(example, str) and example.strip():
-                click.echo(f"    example: {printable(example.strip())}", err=True)
+            replacement = getattr(alt, "replacement", None)
+            if replacement is not None:
+                rendered = _format_repair_replacement(replacement).strip()
+                if rendered:
+                    click.echo(f"    replacement: {printable(rendered)}", err=True)
 
 
 def _echo_write_refusal_details(result: Any) -> None:
@@ -7802,8 +7974,10 @@ def _echo_write_refusal_details(result: Any) -> None:
             for alt in item.repairs:
                 if alt.description:
                     click.echo(f"    repair: {printable(alt.description)}", err=True)
-                if alt.example:
-                    click.echo(f"    example: {printable(alt.example)}", err=True)
+                if alt.replacement is not None:
+                    rendered = _format_repair_replacement(alt.replacement).strip()
+                    if rendered:
+                        click.echo(f"      replacement: {printable(rendered)}", err=True)
     elif result.refusal is not None:
         where = "" if result.refusal.change is None else f" (change {result.refusal.change})"
         click.echo(
@@ -7851,7 +8025,6 @@ def retire_claim_type(
     from cruxible_client.contracts.errors import ReadRefusalError
     from cruxible_client.contracts.get_reads import GetRequest
     from cruxible_client.contracts.write import WriteRequest
-    from cruxible_client.errors import CoreError as ClientCoreError
 
     def call(client: CruxibleClient, instance_id: str) -> Any:
         members = []
@@ -7884,16 +8057,15 @@ def retire_claim_type(
             ),
         )
 
-    try:
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.claim_type.retire_refused",
+        default_repair="Check live ClaimTypes with `cruxible query ClaimType`.",
+        invalid_code="cruxible.claim_type.retire_invalid",
+        invalid_prefix="Invalid ClaimType retirement",
+        invalid_repair="Provide a non-empty --because rationale and valid ClaimType predicates.",
+    ):
         result = _server_call(call, command_name="cruxible claim-type retire")
-    except ClientCoreError as exc:
-        if output_json:
-            _emit_json_refusal_error(
-                exc,
-                default_code="cruxible.claim_type.retire_refused",
-                default_repair="Check live ClaimTypes with `cruxible query ClaimType`.",
-            )
-        raise
 
     if output_json:
         _emit_json(result.model_dump(mode="json"))
@@ -7901,10 +8073,11 @@ def retire_claim_type(
             raise SystemExit(1)
         return
     if dry_run:
-        click.echo(f"would {'refuse' if result.refused else 'pass'}")
         if result.refused:
+            click.echo("would refuse", err=True)
             _echo_write_refusal_details(result)
             raise SystemExit(1)
+        click.echo("would pass")
         return
     if result.refused:
         click.echo("refused", err=True)
@@ -10307,7 +10480,14 @@ def propose_compiler_upgrade(
             signer_id=signer_id,
         )
 
-    result = _server_call(call, command_name="cruxible compiler upgrade")
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.compiler_upgrade.refused",
+        default_repair=(
+            "Check the current compiler coordinate with `cruxible orient` or pass `--to <DIGEST>`."
+        ),
+    ):
+        result = _server_call(call, command_name="cruxible compiler upgrade")
     refused = _proposal_inspection_refused(result.proposal) or (
         result.outcome is not None and getattr(result.outcome, "reason", None) == "refused"
     )
@@ -12718,6 +12898,25 @@ def export_vocabulary(force: bool, output_json: bool) -> None:
     click.echo(str(result))
 
 
+def _vocabulary_error_default_repair(exc: Exception, *, for_apply: bool) -> str:
+    """Select an actionable, edit-preserving repair hint for vocabulary CLI errors."""
+    if getattr(exc, "error_code", None) == "cruxible.vocabulary.mapping_required":
+        return (
+            "Add an explicit mapping or retirement for each dropped enum member in the "
+            "vocabulary file (for example `member: {becomes: <new>}` or "
+            "`member: {retire: superseded}`), then rerun `cruxible vocabulary plan`."
+        )
+    if for_apply:
+        return (
+            "Fix the vocabulary file, check it with `cruxible vocabulary plan`, "
+            "then retry `cruxible vocabulary apply`."
+        )
+    return (
+        "Fix the vocabulary file and rerun `cruxible vocabulary plan` "
+        "(save pending edits before running `cruxible vocabulary export --force`)."
+    )
+
+
 @vocabulary_group.command("plan")
 @click.argument("file", required=False)
 @json_option
@@ -12732,8 +12931,8 @@ def plan_vocabulary(file: str | None, output_json: bool) -> None:
     _ensure("vocabulary_plan_for")
     from cruxible_client.errors import CoreError as ClientCoreError
 
-    workspace = _vocabulary_workspace("cruxible vocabulary plan")
     try:
+        workspace = _vocabulary_workspace("cruxible vocabulary plan")
         plan = _server_call(
             lambda client, instance_id: vocabulary_plan_for(
                 client, instance_id, workspace=workspace, path=_vocabulary_path(file)
@@ -12745,10 +12944,7 @@ def plan_vocabulary(file: str | None, output_json: bool) -> None:
             _emit_json_refusal_error(
                 exc,
                 default_code="cruxible.vocabulary.refused",
-                default_repair=(
-                    "Fix the vocabulary file or refresh it with "
-                    "`cruxible vocabulary export --force`."
-                ),
+                default_repair=_vocabulary_error_default_repair(exc, for_apply=False),
             )
         raise
     refused = plan.preflight.verdict == "refused"
@@ -12757,10 +12953,11 @@ def plan_vocabulary(file: str | None, output_json: bool) -> None:
         if refused:
             raise SystemExit(1)
         return
-    click.echo(str(plan))
     if refused:
+        click.echo(str(plan), err=True)
         _echo_frontier_repairs(plan.preflight.frontier)
         raise SystemExit(1)
+    click.echo(str(plan))
 
 
 @vocabulary_group.command("apply")
@@ -12776,8 +12973,8 @@ def apply_vocabulary(
     _ensure("vocabulary_apply_for")
     from cruxible_client.errors import CoreError as ClientCoreError
 
-    workspace = _vocabulary_workspace("cruxible vocabulary apply")
     try:
+        workspace = _vocabulary_workspace("cruxible vocabulary apply")
         result = _server_call(
             lambda client, instance_id: vocabulary_apply_for(
                 client,
@@ -12794,10 +12991,7 @@ def apply_vocabulary(
             _emit_json_refusal_error(
                 exc,
                 default_code="cruxible.vocabulary.refused",
-                default_repair=(
-                    "Fix the vocabulary file, check it with `cruxible vocabulary plan`, "
-                    "then retry `cruxible vocabulary apply`."
-                ),
+                default_repair=_vocabulary_error_default_repair(exc, for_apply=True),
             )
         raise
     refused = result.status == "refused"
@@ -12806,13 +13000,14 @@ def apply_vocabulary(
         if refused:
             raise SystemExit(1)
         return
-    click.echo(str(result))
     if refused:
+        click.echo(str(result), err=True)
         _echo_frontier_repairs(
             result.frontier or result.plan.preflight.frontier,
             already_shown_next=result.next,
         )
         raise SystemExit(1)
+    click.echo(str(result))
 
 
 @playbill_group.group("floor")

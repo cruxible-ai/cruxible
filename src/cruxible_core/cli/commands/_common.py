@@ -596,7 +596,11 @@ def _refusal_error_payload(
 ) -> dict[str, Any]:
     """Build a structured, actionable JSON refusal envelope from a client/core exception."""
 
-    from cruxible_client.contracts.repairs import HandEditRepair, RepairOperation
+    from cruxible_client.contracts.repairs import (
+        UNDECLARED_HAND_EDIT_CHANGE,
+        HandEditRepair,
+        RepairOperation,
+    )
     from cruxible_core.cli.main import cli_repair_line
 
     raw_message = str(exc)
@@ -620,7 +624,7 @@ def _refusal_error_payload(
     def _add_repair(text: str | None) -> None:
         if isinstance(text, str):
             cleaned = text.strip()
-            if cleaned and cleaned not in repairs:
+            if cleaned and cleaned != UNDECLARED_HAND_EDIT_CHANGE and cleaned not in repairs:
                 repairs.append(cleaned)
 
     for cmd in getattr(exc, "repair_commands", ()):
@@ -635,9 +639,7 @@ def _refusal_error_payload(
         _add_repair(served_line)
 
     if isinstance(served, HandEditRepair):
-        hand_change = served.hand_edit.required_change
-        if hand_change != "read_the_refusal_details_and_revise_the_named_artifact" or not repairs:
-            _add_repair(hand_change)
+        _add_repair(served.hand_edit.required_change)
 
     if not repairs:
         _add_repair(default_repair)

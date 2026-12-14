@@ -2099,6 +2099,13 @@ def backlinks(
 # -- sql ----------------------------------------------------------------------
 
 _SQL_CELL_WIDTH = 60
+_SQL_MAX_PAD_WIDTH = 48
+_SQLITE_INT64_MIN = -(1 << 63)
+_SQLITE_INT64_MAX = (1 << 63) - 1
+_SQL_INT64_REPAIR = (
+    "Pass an integer within [-9223372036854775808, 9223372036854775807], "
+    "or quote it as a string (for example `--param '\"9223372036854775808\"'`)."
+)
 _SQL_WHOLE_COLUMNS = frozenset(
     {
         "subject_id",
@@ -2118,17 +2125,25 @@ _SQL_WHOLE_COLUMNS = frozenset(
 def _sql_param_value(raw: str) -> str | int | float | bool | None:
     """Parse one CLI ``--param`` scalar value for read-only SQL binding.
 
-    JSON scalar literals (integers, finite floats, booleans, null, or
-    double-quoted strings) decode to typed SQLite bindings; any other text
-    binds verbatim as a string (e.g. ``--param waiver.status`` -> ``"waiver.status"``).
-    Pass a JSON-quoted string like ``'"42"'`` or ``'"null"'`` to force a string
-    binding when the text would otherwise parse as a number, boolean, or null.
+    JSON scalar literals (integers within SQLite's signed 64-bit range, finite
+    floats, booleans, null, or double-quoted strings) decode to typed SQLite
+    bindings; any other text binds verbatim as a string (e.g.
+    ``--param waiver.status`` -> ``"waiver.status"``). Pass a JSON-quoted
+    string like ``--param '"true"'`` or ``--param '"42"'`` to force a string
+    binding when the text would otherwise parse as a boolean, number, or null.
     """
     try:
         decoded = json.loads(raw)
     except ValueError:
         return raw
-    if decoded is None or isinstance(decoded, str | int | bool):
+    if isinstance(decoded, int) and not isinstance(decoded, bool):
+        if not (_SQLITE_INT64_MIN <= decoded <= _SQLITE_INT64_MAX):
+            raise ValueError(
+                f"--param {raw!r} is outside SQLite's signed 64-bit integer range "
+                f"[{_SQLITE_INT64_MIN}, {_SQLITE_INT64_MAX}]."
+            )
+        return decoded
+    if decoded is None or isinstance(decoded, str | bool):
         return decoded
     if isinstance(decoded, float) and math.isfinite(decoded):
         return decoded
@@ -2176,12 +2191,27 @@ def _render_sql_table(result: contracts.SqlReadResponse, *, truncate: bool = Tru
             ]
             for row in rows
         ]
+        # Cap alignment padding width independently of content truncation so one
+        # wide untruncated value (e.g. a long `path`) never multiplies whitespace
+        # across all other rows.
         widths = [
-            max([len(col), *(len(line[idx]) for line in cells)]) for idx, col in enumerate(columns)
+            max(
+                len(col),
+                min(_SQL_MAX_PAD_WIDTH, max([len(col), *(len(line[idx]) for line in cells)])),
+            )
+            for idx, col in enumerate(columns)
         ]
-        lines.append("  ".join(col.ljust(widths[i]) for i, col in enumerate(columns)).rstrip())
+        last_col = len(columns) - 1
+        lines.append(
+            "  ".join(
+                col if i == last_col else col.ljust(widths[i]) for i, col in enumerate(columns)
+            ).rstrip()
+        )
         lines.extend(
-            "  ".join(val.ljust(widths[i]) for i, val in enumerate(line)).rstrip() for line in cells
+            "  ".join(
+                val if i == last_col else val.ljust(widths[i]) for i, val in enumerate(line)
+            ).rstrip()
+            for line in cells
         )
     if not rows:
         lines.append("(no rows)")
@@ -2211,8 +2241,10 @@ def _render_sql_table(result: contracts.SqlReadResponse, *, truncate: bool = Tru
     multiple=True,
     help=(
         "Positional parameter bound to '?' (repeatable). JSON scalar literals "
-        "(numbers, true, false, null, or quoted strings) bind as typed values; "
-        "other values bind as strings."
+        "(signed 64-bit integers, finite numbers, true, false, null, or quoted "
+        "strings) bind as typed values; other text binds as strings. Quote a "
+        "value as JSON to force string binding (for example --param '\"true\"' "
+        "or --param '\"42\"')."
     ),
 )
 @click.option(
@@ -2315,7 +2347,20 @@ def sql(
             )
         raise
 
-    params = tuple(_sql_param_value(raw) for raw in raw_params)
+    try:
+        params = tuple(_sql_param_value(raw) for raw in raw_params)
+    except ValueError as exc:
+        message = str(exc)
+        if output_json:
+            _emit_json_refusal(
+                code="cruxible.sql.invalid",
+                message=message,
+                repair=_SQL_INT64_REPAIR,
+            )
+        click.echo(f"Error: cruxible.sql.invalid: {message}", err=True)
+        click.echo(f"Repair: {_SQL_INT64_REPAIR}", err=True)
+        raise SystemExit(1) from None
+
     try:
         if not sql_text.strip():
             raise ValueError("sql: SQL query must be a non-empty single SELECT statement")

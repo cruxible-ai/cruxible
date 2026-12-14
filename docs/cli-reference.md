@@ -5981,8 +5981,11 @@ governed pipeline inputs.
 `cruxible sql` shares the exact endpoint, authorizer, redaction, row/byte
 limits, and historical `--at` resolution of SDK `cx.sql(...)` and MCP
 `cruxible_sql`. Repeat `--param` for positional `?` placeholders; JSON scalar
-literals bind as typed values and other text binds as strings. Pass `-` as
-`QUERY` or `--file PATH` to read SQL from stdin or a file. Any refusal (syntax
-error, write/DDL/PRAGMA attempt, disallowed view, timeout, invalid `--at`, or
-oversized result) exits non-zero with structured JSON diagnostics under
-`--json`.
+literals (signed 64-bit integers, finite floats, `true`, `false`, `null`, or
+double-quoted strings) bind as typed values and other text binds as strings.
+Pass a JSON-quoted string (for example `--param '"true"'` or `--param '"42"'`)
+to force literal string binding when text would otherwise parse as a boolean,
+number, or `null`. Pass `-` as `QUERY` or `--file PATH` to read SQL from stdin
+or a file. Any refusal (syntax error, write/DDL/PRAGMA attempt, disallowed
+view, out-of-range integer parameter, timeout, invalid `--at`, or oversized
+result) exits non-zero with structured JSON diagnostics under `--json`.
