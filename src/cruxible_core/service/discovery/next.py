@@ -1654,24 +1654,40 @@ class _Holds:
         | None = None,
         evaluation_time: datetime,
         accepted: tuple[ClaimAttestation, ...] | None = None,
+        claim_versions: Mapping[str, tuple[str, str]] | None = None,
     ) -> None:
         """``accepted`` replaces reading every current Claim's accepted examined attestations.
 
         A caller that holds the rows of a few Claims (the stored rows) passes
         those Claims' own, with every door examined event of their current
-        versions instead of the folded events.
+        versions instead of the folded events. When ``claim_versions`` is given
+        (``claim_id -> (artifact_digest, predicate)`` from Layer 1 ``claim_facts``),
+        holds are decided without parsing ``ClaimArtifact`` payloads or recomputing
+        ``claim_artifact_digest``.
         """
 
         self._instance = instance
         self._coordinate = coordinate
         self._evaluation_time = evaluation_time
-        live = {
-            claim.identity.qualified: claim for claim in claims if claim.lifecycle.state == "live"
-        }
-        self._current = {
-            identity: claim_artifact_digest(claim).tagged for identity, claim in live.items()
-        }
-        self._claims = live
+        if claim_versions is not None:
+            self._current = {
+                identity: digest for identity, (digest, _predicate) in claim_versions.items()
+            }
+            self._predicates = {
+                identity: predicate for identity, (_digest, predicate) in claim_versions.items()
+            }
+        else:
+            live = {
+                claim.identity.qualified: claim
+                for claim in claims
+                if claim.lifecycle.state == "live"
+            }
+            self._current = {
+                identity: claim_artifact_digest(claim).tagged for identity, claim in live.items()
+            }
+            self._predicates = {
+                identity: claim.statement.predicate for identity, claim in live.items()
+            }
         self._hold_for: dict[str, timedelta] = {}
         self._seen: dict[tuple[str, tuple[tuple[str, str], ...]], bool] = {}
 
@@ -1822,8 +1838,7 @@ class _Holds:
     def _lapses(self, identity: str, hold: _UnsureHold) -> datetime:
         if hold.valid_until is not None:
             return hold.valid_until
-        claim = self._claims[identity]
-        predicate = claim.statement.predicate
+        predicate = self._predicates[identity]
         if predicate not in self._hold_for:
             raw = self._instance.blob_at(self._coordinate.git_oid, claim_type_path(predicate))
             declared = (
@@ -2969,6 +2984,7 @@ def _citation_commitment_for_use(
     lineage_note: CitationLineageNote | None,
     store: Any,
     get_set_arguments: Callable[[], tuple[tuple[str, object], ...] | None],
+    source_ref_kind: str | None = None,
 ) -> tuple[_CitationCommitment | None, _UnavailableCitation | None]:
     """Build one citation commitment (or unavailable record) reusing immutable Capture metadata."""
 
@@ -2979,6 +2995,29 @@ def _citation_commitment_for_use(
     location_copy = citation_role == "copy"
     if cap_digest not in effective_captures and not location_copy:
         return None, None
+    if (
+        cap_digest not in effective_captures
+        and location_copy
+        and source_ref_kind is not None
+        and source_ref_kind != "external"
+    ):
+        # Non-external copy captures (e.g. unlocated own-words CAS captures) can never
+        # carry an ExternalSourceReference section label. Check presence via the landing
+        # index without reading or parsing Capture envelope bytes from CAS.
+        from cruxible_core.storage.read_positions import body_present
+
+        present = body_present(store, cap_digest)
+        if present is False:
+            return (
+                None,
+                _UnavailableCitation(
+                    citation_id=citation_id,
+                    capture_digest=cap_digest,
+                    claim_identity=claim.identity.qualified,
+                ),
+            )
+        if present is True:
+            return None, None
     # Present as of the read's landing position, or missing to it.
     try:
         envelope = capture_envelope(store, cap_digest, access=_CITATION_READER)
@@ -3130,7 +3169,7 @@ def claim_citation_commitments(
         )
         if excluded_predecessor:
             effective_captures.difference_update(excluded_predecessor)
-    citation_rows: list[tuple[str, str, str | None]]
+    citation_rows: list[tuple[str, str, str | None, str | None]]
     use_accepted_inline = (
         effective_captures_override is None
         if include_accepted_inline is None
@@ -3139,10 +3178,18 @@ def claim_citation_commitments(
     if use_accepted_inline and isinstance(instance, PlaybillInstance):
         with instance.bind_accepted_projection(coordinate) as projection:
             citation_rows = [
-                (str(use_key), str(cap_digest), None if role is None else str(role))
-                for use_key, cap_digest, role in projection.typed.connection.execute(
-                    "SELECT use_key, capture_digest, role FROM citation_uses "
-                    "WHERE owner_kind='Claim' AND owner_key=? ORDER BY use_key",
+                (
+                    str(use_key),
+                    str(cap_digest),
+                    None if role is None else str(role),
+                    None if src_kind is None else str(src_kind),
+                )
+                for use_key, cap_digest, role, src_kind in projection.typed.connection.execute(
+                    "SELECT u.use_key, u.capture_digest, u.role, s.kind "
+                    "FROM citation_uses u "
+                    "LEFT JOIN captures c ON c.capture_digest = u.capture_digest "
+                    "LEFT JOIN source_references s ON s.source_ref_key = c.source_ref_key "
+                    "WHERE u.owner_kind='Claim' AND u.owner_key=? ORDER BY u.use_key",
                     (claim.identity.qualified,),
                 )
             ]
@@ -3150,11 +3197,11 @@ def claim_citation_commitments(
         for ref in claim_citation_references(claim):
             if ref.citation_id not in seen_ids:
                 citation_rows.append(
-                    (ref.citation_id, ref.capture_digest, getattr(ref, "role", None))
+                    (ref.citation_id, ref.capture_digest, getattr(ref, "role", None), None)
                 )
     else:
         citation_rows = [
-            (ref.citation_id, ref.capture_digest, getattr(ref, "role", None))
+            (ref.citation_id, ref.capture_digest, getattr(ref, "role", None), None)
             for ref in claim_citation_references(claim)
         ]
         seen_ids = {row[0] for row in citation_rows}
@@ -3163,7 +3210,7 @@ def claim_citation_commitments(
                 for cit in att.backing.citations:
                     if cit.citation_id not in seen_ids:
                         seen_ids.add(cit.citation_id)
-                        citation_rows.append((cit.citation_id, cit.capture_digest, cit.role))
+                        citation_rows.append((cit.citation_id, cit.capture_digest, cit.role, None))
         elif isinstance(instance, PlaybillInstance):
             with instance.bind_accepted_projection(coordinate) as projection:
                 for use_key, cap_digest, role in projection.typed.connection.execute(
@@ -3178,7 +3225,7 @@ def claim_citation_commitments(
                     if use_id not in seen_ids:
                         seen_ids.add(use_id)
                         citation_rows.append(
-                            (use_id, str(cap_digest), None if role is None else str(role))
+                            (use_id, str(cap_digest), None if role is None else str(role), None)
                         )
     # Prepare Claim-level repair arguments once per Claim, never once per citation.
     set_args_loaded = set_arguments is not _UNSET_SET_ARGUMENTS
@@ -3204,7 +3251,7 @@ def claim_citation_commitments(
 
     commitments: list[_CitationCommitment] = []
     unavailable: list[_UnavailableCitation] = []
-    for citation_id, cap_digest, citation_role in citation_rows:
+    for citation_id, cap_digest, citation_role, source_ref_kind in citation_rows:
         commitment, missing = _citation_commitment_for_use(
             claim,
             citation_id=citation_id,
@@ -3214,6 +3261,7 @@ def claim_citation_commitments(
             lineage_note=lineage_note,
             store=store,
             get_set_arguments=_get_set_arguments,
+            source_ref_kind=source_ref_kind,
         )
         if commitment is not None:
             commitments.append(commitment)

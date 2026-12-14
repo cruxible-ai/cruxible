@@ -141,7 +141,10 @@ if TYPE_CHECKING:
 #: keys isolating ``cardinality == "many"`` Claims from siblings, and per-
 #: ``(source_id, claim_id)`` ``SNAPSHOT_SOURCE`` keys isolating single-Claim
 #: snapshot drift repairs from sibling drifted Claims.
-FORMAT = 33
+#: 34: ``claim_facts_intern_updated`` trigger enabling in-place ``claim_facts``
+#: updates on Claim revisions without ``claim_lineage``/``fact_reads`` churn,
+#: and partial index ``door_events_examined_by_claim`` for O(1) ``_served_holds``.
+FORMAT = 34
 #: (<TEXT>, <CLAIM_ID>), and a due dispatch names its Line. A state built at 15 stores
 #: rows with the old commands and ids, so it must rebuild once. (15: subject-end entries
 #: per (end, pair) key; live key-object index.)
@@ -250,6 +253,9 @@ CREATE TABLE door_events (
  current_at_append INTEGER NOT NULL, referent_json TEXT NOT NULL, cited_captures TEXT NOT NULL
 ) STRICT;
 CREATE INDEX door_events_by_claim ON door_events(claim_identity,chain_pos);
+CREATE INDEX door_events_examined_by_claim
+ ON door_events(claim_identity,claim_artifact_digest,chain_pos)
+ WHERE basis='examined_existing';
 CREATE TABLE citation_commitments (
  claim_rowid INTEGER NOT NULL, citation_id TEXT NOT NULL, commitment_digest BLOB NOT NULL,
  byte_length INTEGER NOT NULL, source_id TEXT, source_digest_id INTEGER, original_start INTEGER,
@@ -329,6 +335,27 @@ CREATE TRIGGER claim_facts_intern_removed AFTER DELETE ON claim_facts BEGIN
  UPDATE intern_digests SET ref_count=ref_count-1 WHERE id=old.claim_type_id;
  DELETE FROM intern_digests WHERE id=old.artifact_digest_id AND ref_count<=0;
  DELETE FROM intern_digests WHERE id=old.claim_type_id AND ref_count<=0; END;
+CREATE TRIGGER claim_facts_intern_updated
+ AFTER UPDATE OF artifact_digest_id,res_slot_id,claim_type_id ON claim_facts BEGIN
+ UPDATE intern_slots SET ref_count=ref_count-1
+  WHERE old.res_slot_id IS NOT new.res_slot_id AND id=old.res_slot_id;
+ UPDATE intern_slots SET ref_count=ref_count+1
+  WHERE old.res_slot_id IS NOT new.res_slot_id AND id=new.res_slot_id;
+ DELETE FROM intern_slots
+  WHERE old.res_slot_id IS NOT new.res_slot_id AND id=old.res_slot_id AND ref_count<=0;
+ UPDATE intern_digests SET ref_count=ref_count-1
+  WHERE old.artifact_digest_id IS NOT new.artifact_digest_id AND id=old.artifact_digest_id;
+ UPDATE intern_digests SET ref_count=ref_count+1
+  WHERE old.artifact_digest_id IS NOT new.artifact_digest_id AND id=new.artifact_digest_id;
+ DELETE FROM intern_digests
+  WHERE old.artifact_digest_id IS NOT new.artifact_digest_id AND id=old.artifact_digest_id
+   AND ref_count<=0;
+ UPDATE intern_digests SET ref_count=ref_count-1
+  WHERE old.claim_type_id IS NOT new.claim_type_id AND id=old.claim_type_id;
+ UPDATE intern_digests SET ref_count=ref_count+1
+  WHERE old.claim_type_id IS NOT new.claim_type_id AND id=new.claim_type_id;
+ DELETE FROM intern_digests
+  WHERE old.claim_type_id IS NOT new.claim_type_id AND id=old.claim_type_id AND ref_count<=0; END;
 CREATE TRIGGER slot_status_intern_added AFTER INSERT ON slot_status BEGIN
  UPDATE intern_slots SET ref_count=ref_count+1 WHERE id=new.res_slot_id;
  UPDATE intern_digests SET ref_count=ref_count+1 WHERE id=new.claim_type_id; END;
@@ -1087,8 +1114,22 @@ class _AttachmentChange:
 
 
 @dataclass(frozen=True)
+class _RevisionState:
+    """O(1) prefetched state for a single-Claim revision fast path."""
+
+    #: Up to 4 existing citation_commitments entries: (citation_id, section, source_id).
+    existing_citations: tuple[tuple[str, str | None, str | None], ...] = ()
+    #: True when the Claim has more than 4 stored citation_commitments rows.
+    has_more_citations: bool = False
+    #: True when the Claim has any stored citation_unavailable row.
+    has_unavailable: bool = False
+    #: Per-Claim ``(reobs_seq, evaluated_at_us)`` watermark from ``claim_reobs_sync``.
+    reobs_sync: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
 class _IncrementalPatch:
-    """O(1) Layer 1 row-level delta for one unchanged Claim's citations and reads."""
+    """O(1) Layer 1 row-level delta for one Claim's citations, reads, and lineage."""
 
     add_reads: tuple[str, ...] = ()
     remove_reads: tuple[str, ...] = ()
@@ -1100,6 +1141,9 @@ class _IncrementalPatch:
     remove_capture_digests: tuple[str, ...] = ()
     add_freshness: tuple[_FreshnessRow, ...] = ()
     remove_freshness_captures: tuple[str, ...] = ()
+    add_lineage_digests: tuple[str, ...] = ()
+    skip_fact_update: bool = False
+    update_artifact_and_set_args: bool = False
 
 
 @dataclass
@@ -1122,6 +1166,8 @@ class _Facts:
     #: When set, ``_apply_facts`` applies this surgical O(1) patch in place instead
     #: of deleting and rewriting all citation/read/capture-body/freshness rows.
     incremental_patch: _IncrementalPatch | None = None
+    #: When set, ``claim_lineage`` extended ``stored`` by this one new digest in O(1).
+    lineage_extended_digest: str | None = None
 
     @property
     def claim_id(self) -> str:
@@ -1168,6 +1214,27 @@ def _citation_row(claim_id: str, commitment: Any) -> tuple[Any, ...]:
         commitment.selector_json,
         1 if commitment.whole else 0,
     )
+
+
+_SUBJECT_KIND_UNPARSEABLE = object()
+
+
+def _subject_kind_semantic_state(raw: bytes | None, *, path: str) -> object:
+    """The fields of a ``SubjectKind`` that ``facts.py`` reads: lifecycle + identity_rule.
+
+    Cosmetic-only edits (such as changing ``description``) leave this value equal,
+    avoiding O(N) Claim dirtying across every Claim of that SubjectKind.
+    """
+
+    from cruxible_client.contracts.subject_kinds import SubjectKindFormatError, parse_subject_kind
+
+    if raw is None:
+        return None
+    try:
+        declared = parse_subject_kind(raw, path=path)
+    except SubjectKindFormatError:
+        return _SUBJECT_KIND_UNPARSEABLE
+    return (declared.lifecycle.state, declared.identity_rule)
 
 
 def _key_part(
@@ -1839,6 +1906,472 @@ def _try_incremental_attachment_facts(
     )
 
 
+def _try_incremental_revision_facts(
+    instance: Any,
+    context: ClaimVerdictReadContext,
+    claim: ClaimArtifact,
+    *,
+    at: datetime,
+    stored: Mapping[str, Any] | None,
+    revision_state: _RevisionState,
+    door_captures: Iterable[str] = (),
+    history_reader: Any = None,
+    new_capture_attestations: Mapping[str, tuple[str, ...]] | None = None,
+) -> _Facts | None:
+    """Apply an O(1) incremental revision delta onto a healthy stored Claim fact row.
+
+    For a direct revision (``predecessor_digest == stored['artifact_digest']``) of a
+    healthy ``revision_evidence == 'accumulate'`` horizon-free Claim without live
+    attachments, evaluates ONLY the newly added backing Capture(s) and citation(s) and
+    extends ``claim_lineage`` by the single new artifact digest — avoiding O(H)
+    ``body_identity`` stats, O(H) citation scans, and O(H) predecessor walks. Falls
+    back cleanly to full ``_claim_facts`` whenever any invariant requires full derivation.
+    """
+
+    from cruxible_client.contracts.claim_types import claim_type_digest, claim_type_path
+    from cruxible_client.contracts.claim_verdicts import _admitted_kinds, _capture_current
+    from cruxible_client.contracts.claims import (
+        _statement_with_claim_type_digest,
+        claim_statement_digest,
+    )
+    from cruxible_core.evidence.claim_reobservations import (
+        ReobservationReader,
+        ReobservationReading,
+        reobservations_at,
+    )
+    from cruxible_core.runtime.instance import PlaybillInstance
+    from cruxible_core.service.claims.verdict_memo import invariance_interval
+    from cruxible_core.service.discovery.next import (
+        MAX_DEPENDENCY_LINEAGE_NODES,
+        _citation_commitment_for_use,
+        _claim_set_arguments,
+        _historical_claim_artifact,
+    )
+    from cruxible_core.service.evidence.evidence import (
+        _UNKNOWN_BODIES,
+        _current_replay_available,
+        _record_verdict_time_boundaries,
+        _referent_digests,
+        _reproduced_claim_adjudication_rule,
+    )
+
+    if not isinstance(instance, PlaybillInstance) or stored is None:
+        return None
+    if claim.lifecycle.state != "live" or stored["lifecycle"] != "live":
+        return None
+    if revision_state.has_unavailable:
+        return None
+    if claim.lifecycle.predecessor_digest != stored["artifact_digest"]:
+        return None
+    digest = claim_artifact_digest(claim).tagged
+    if digest == stored["artifact_digest"]:
+        return None
+    if (
+        stored["error_code"] is not None
+        or stored["citation_error"] is not None
+        or stored["visible"] != 1
+        or stored["verdict_json"] is None
+        or stored["verdict"] != "supported"
+        or stored["currency"] != "current"
+        or stored["lineage_complete"] != 1
+        or stored["lineage_digests"] is None
+    ):
+        return None
+    at_us = utc_microseconds(at)
+    if at_us is None or not _holds_at(stored, at_us):
+        return None
+
+    statement = claim.statement
+    object_path = (
+        statement.object.address.artifact_path
+        if isinstance(statement.object, SubjectClaimObject)
+        else None
+    )
+    if (
+        statement.predicate != stored["predicate"]
+        or statement.subject.artifact_path != stored["subject_path"]
+        or statement.qualifier != stored["qualifier"]
+        or object_path != stored["object_path"]
+        or statement.effective_from is not None
+        or statement.effective_until is not None
+    ):
+        return None
+
+    prev_lineage = _json_list(stored["lineage_digests"])
+    if digest in prev_lineage or len(prev_lineage) > MAX_DEPENDENCY_LINEAGE_NODES:
+        return None
+
+    summary = json.loads(str(stored["verdict_json"]))
+    dc_raw = summary.get("dc")
+    if (
+        summary.get("fmt") != _VERDICT_SUMMARY_FORMAT
+        or summary.get("v") != "supported"
+        or summary.get("c") != "current"
+        or summary.get("co")
+        or summary.get("un")
+        or summary.get("a")
+        or summary.get("rc")
+        or summary.get("fe")
+        or not isinstance(dc_raw, dict)
+        or not (1 <= len(dc_raw) <= _MAX_SUMMARY_DOMAINS)
+    ):
+        return None
+    domain_counts: dict[str, list[int]] = {}
+    for dom, counts in dc_raw.items():
+        if (
+            not isinstance(dom, str)
+            or not isinstance(counts, list)
+            or len(counts) != 2
+            or not isinstance(counts[0], int)
+            or not isinstance(counts[1], int)
+            or counts[0] < 0
+            or counts[1] < 1
+            or counts[0] > counts[1]
+        ):
+            return None
+        domain_counts[dom] = [counts[0], counts[1]]
+
+    identity = claim.identity.qualified
+    path = claim_path(claim.identity.name)
+    coordinate = context.coordinate
+    type_path = claim_type_path(statement.predicate)
+    try:
+        claim_type = context.claim_type(type_path)
+        type_digest = claim_type_digest(claim_type).tagged
+        if stored["claim_type_digest"] != type_digest:
+            return None
+        if claim_type.revision_evidence != "accumulate":
+            return None
+        history = context.history()
+        law_evidence = history.law_evidence.get(path)
+        if law_evidence is None:
+            return None
+        rule = _reproduced_claim_adjudication_rule(
+            claim_type=claim_type,
+            evidence_digest=law_evidence.adjudication_rule_digest,
+            history=history,
+            law_digest=law_evidence.law_digest,
+        )
+    except CruxibleError:
+        return None
+
+    if rule.max_evidence_age is not None:
+        return None
+    if law_evidence.adjudication_rule_digest != _restore_sha256(str(summary["r"])):
+        return None
+    if (
+        law_evidence.verdict_result is not None
+        and law_evidence.verdict_result.freshness_expirations
+    ):
+        return None
+    if rule.shell_sensitive:
+        try:
+            subj_d, obj_d = _referent_digests(context.tree, claim)
+        except CruxibleError:
+            return None
+        if (
+            claim.backing.referent_context.subject_content_digest != subj_d
+            or claim.backing.referent_context.object_content_digest != obj_d
+        ):
+            return None
+
+    reobs_reader = ReobservationReader.of(instance)
+    has_reobs = bool(reobs_reader.sequence(claim.identity.name) or reobs_reader.content_observed())
+    positions = current_positions()
+    if has_reobs and (
+        positions is None
+        or revision_state.reobs_sync is None
+        or revision_state.reobs_sync[0] != positions.reobs
+        or at_us < revision_state.reobs_sync[1]
+    ):
+        return None
+
+    door_reads, _account_captures = _door_reads(
+        instance,
+        context,
+        claim,
+        door_captures=door_captures,
+        stored=stored,
+        digest=digest,
+        new_capture_attestations=new_capture_attestations,
+    )
+    if door_reads:
+        return None
+
+    predecessor = _historical_claim_artifact(
+        instance,
+        coordinate=coordinate,
+        identity=identity,
+        digest=str(stored["artifact_digest"]),
+        history_reader=history_reader,
+    )
+    if predecessor is None:
+        return None
+    if (
+        statement.role != predecessor.statement.role
+        or claim.backing.input_claim_digests != predecessor.backing.input_claim_digests
+        or claim.pins != predecessor.pins
+    ):
+        return None
+
+    prev_caps = set(predecessor.backing.capture_digests)
+    curr_caps = set(claim.backing.capture_digests)
+    if not prev_caps.issubset(curr_caps):
+        return None
+    added_caps = curr_caps - prev_caps
+    if not (1 <= len(added_caps) <= 4):
+        return None
+    prev_current_total = sum(cur for _sup, cur in domain_counts.values())
+    if len(law_evidence.verdict_captures) != len(curr_caps) or prev_current_total != len(prev_caps):
+        return None
+    added_vcs = [vc for vc in law_evidence.verdict_captures if vc.capture_digest in added_caps]
+    if len(added_vcs) != len(added_caps) or any(vc.upstream_provenance for vc in added_vcs):
+        return None
+
+    with instance.bind_accepted_projection(coordinate) as projection:
+        proj_conn = projection.typed.connection
+        if projection.typed.claim_attestations(identity, digest):
+            return None
+        if (
+            proj_conn.execute(
+                "SELECT 1 FROM claim_evidence WHERE claim_identity=? AND lifecycle='live' LIMIT 1",
+                (identity,),
+            ).fetchone()
+            is not None
+        ):
+            return None
+
+    statement_changed = statement != _statement_with_claim_type_digest(
+        predecessor.statement, statement.claim_type_digest
+    )
+    prev_cit_refs = claim_citation_references(predecessor)
+    prev_cit_ids = {ref.citation_id for ref in prev_cit_refs}
+    curr_cit_refs = claim_citation_references(claim)
+    curr_cit_ids = {ref.citation_id for ref in curr_cit_refs}
+    if not prev_cit_ids.issubset(curr_cit_ids):
+        return None
+    added_cit_refs = [ref for ref in curr_cit_refs if ref.citation_id not in prev_cit_ids]
+    if any(ref.capture_digest not in added_caps for ref in added_cit_refs):
+        return None
+
+    remove_citation_ids: list[str] = []
+    if statement_changed:
+        if (
+            revision_state.has_more_citations
+            or any(ref.capture_digest not in prev_caps for ref in prev_cit_refs)
+            or any(sec is not None for _cid, sec, _sid in revision_state.existing_citations)
+        ):
+            return None
+        remove_citation_ids = [cid for cid, _sec, _sid in revision_state.existing_citations]
+    elif predecessor.lifecycle.predecessor_digest is not None:
+        # When the statement is unchanged, excluded_predecessor drops to empty; only
+        # reuse existing citations unchanged if predecessor itself had no excluded
+        # predecessor captures (i.e., grandparent resolved with the same statement).
+        grandparent = _historical_claim_artifact(
+            instance,
+            coordinate=coordinate,
+            identity=identity,
+            digest=predecessor.lifecycle.predecessor_digest,
+            history_reader=history_reader,
+        )
+        if grandparent is None or predecessor.statement != _statement_with_claim_type_digest(
+            grandparent.statement, predecessor.statement.claim_type_digest
+        ):
+            return None
+
+    try:
+        restated = _claim_set_arguments(claim, claim_type)
+    except CruxibleError:
+        return None
+    set_args_json = None if restated is None else _json(restated)
+    claim_set_arguments = None if restated is None else tuple(sorted(restated.items()))
+
+    store = context.body_store()
+    add_reads: set[str] = {f"backing:{cap_d}" for cap_d in added_caps} | {
+        f"attestations:{identity}|{digest}"
+    }
+    remove_reads = (f"attestations:{identity}|{stored['artifact_digest']}",)
+    add_capture_bodies: list[tuple[str, str, tuple[int, ...] | None]] = []
+    added_vcs_with_avail: list[Any] = []
+    for vc in added_vcs:
+        used: dict[str, Any] = {}
+        available = _current_replay_available(
+            instance,
+            vc.capture_digest,
+            readers={},
+            store=store,
+            bodies=used,
+        )
+        if not available or _UNKNOWN_BODIES in used:
+            return None
+        add_reads.add(f"capture:{vc.capture_digest}")
+        for body_d, found_ident in sorted(used.items()):
+            add_capture_bodies.append((body_d, vc.capture_digest, found_ident))
+        added_vcs_with_avail.append(vc.model_copy(update={"current_replay_available": available}))
+
+    added_reobs_reading = (
+        reobservations_at(
+            instance,
+            coordinate=coordinate,
+            claim=claim,
+            captures=added_vcs_with_avail,
+            at=at,
+        )
+        if has_reobs
+        else ReobservationReading()
+    )
+    added_reobs = added_reobs_reading.evidence
+    added_boundaries: set[datetime] = set(added_reobs_reading.boundaries)
+    _record_verdict_time_boundaries(
+        added_boundaries,
+        rule=rule,
+        claim=claim,
+        captures=tuple(added_vcs_with_avail),
+        attestations=(),
+        reobservations=added_reobs,
+    )
+
+    admitted_kinds = _admitted_kinds(rule)
+    basis_kinds: set[str] = set(summary.get("b", ()))
+    provenance_grades: set[str] = set(summary.get("p", ()))
+    epistemic_grades: set[str] = set(summary.get("e", ()))
+    for vc in added_vcs_with_avail:
+        if not _capture_current(vc, rule=rule, evaluation_time=at, reobservations=added_reobs):
+            return None
+        is_admitted = vc.admission in admitted_kinds
+        dom_pair = domain_counts.get(vc.control_domain)
+        if dom_pair is None:
+            if len(domain_counts) >= _MAX_SUMMARY_DOMAINS:
+                return None
+            domain_counts[vc.control_domain] = [1 if is_admitted else 0, 1]
+        else:
+            dom_pair[1] += 1
+            if is_admitted:
+                dom_pair[0] += 1
+        if is_admitted:
+            basis_kinds.add(vc.basis_kind)
+            provenance_grades.add(vc.provenance_grade)
+            epistemic_grades.add(vc.epistemic_grade)
+
+    supporting_components = sum(1 for sup, _cur in domain_counts.values() if sup > 0)
+    if supporting_components < max(1, rule.minimum_supporting_control_domains):
+        return None
+
+    lower_us: int | None = stored["lower_us"]
+    upper_us: int | None = stored["upper_us"]
+    add_lower, add_upper = invariance_interval(added_boundaries, evaluation_time=at)
+    add_lower_us = utc_microseconds(add_lower)
+    add_upper_us = utc_microseconds(add_upper)
+    if add_lower_us is not None and (lower_us is None or add_lower_us > lower_us):
+        lower_us = add_lower_us
+    if add_upper_us is not None and (upper_us is None or add_upper_us < upper_us):
+        upper_us = add_upper_us
+
+    def _get_set_args() -> tuple[tuple[str, object], ...] | None:
+        return claim_set_arguments
+
+    add_citations: list[tuple[Any, ...]] = []
+    add_unavailable: list[tuple[str, str]] = []
+    for ref in added_cit_refs:
+        try:
+            commitment, missing = _citation_commitment_for_use(
+                claim,
+                citation_id=ref.citation_id,
+                cap_digest=ref.capture_digest,
+                citation_role=getattr(ref, "role", None),
+                effective_captures=added_caps,
+                lineage_note=None,
+                store=store,
+                get_set_arguments=_get_set_args,
+            )
+        except Exception:  # noqa: BLE001 - fall back to full path for identical error handling
+            return None
+        if commitment is not None:
+            add_citations.append(_citation_row(identity, commitment))
+        elif missing is not None:
+            add_unavailable.append((missing.citation_id, missing.capture_digest))
+
+    new_statement_digest = claim_statement_digest(statement).tagged
+    sorted_basis = tuple(sorted(basis_kinds))
+    sorted_prov = tuple(sorted(provenance_grades))
+    sorted_epist = tuple(sorted(epistemic_grades))
+    new_verdict_json = _encode_verdict_summary_fields(
+        statement_digest=new_statement_digest,
+        rule_digest=law_evidence.adjudication_rule_digest,
+        verdict="supported",
+        currency="current",
+        basis_kinds=sorted_basis,
+        authority_basis=(),
+        provenance_grades=sorted_prov,
+        epistemic_grades=sorted_epist,
+        refusal_codes=(),
+        contradicting_count=0,
+        unsure_count=0,
+        supporting_components=supporting_components,
+        domain_counts={dom: (pair[0], pair[1]) for dom, pair in domain_counts.items()},
+        has_freshness=False,
+    )
+    new_summary = _summary_to_verdict(
+        {
+            "s": _strip_sha256(new_statement_digest),
+            "r": _strip_sha256(law_evidence.adjudication_rule_digest),
+            "v": "supported",
+            "c": "current",
+            "b": sorted_basis,
+            "p": sorted_prov,
+            "e": sorted_epist,
+            "rc": (),
+        },
+        evaluation_time=at,
+    )
+
+    row = dict(stored)
+    row["artifact_digest"] = digest
+    row["lineage_digests"] = _json(sorted((*prev_lineage, digest)))
+    row["lineage_complete"] = 1
+    row["verdict_json"] = new_verdict_json
+    row["verdict"] = "supported"
+    row["currency"] = "current"
+    row["cardinality"] = claim_type.cardinality
+    row["status"] = (
+        _many_claim_status(claim_type, new_summary) if claim_type.cardinality == "many" else None
+    )
+    row["visible"] = 1
+    row["max_support_expiry_us"] = None
+    row["set_args_json"] = set_args_json
+    row["lower_us"] = lower_us
+    row["upper_us"] = upper_us
+    row["error_code"] = None
+    row["error_detail"] = None
+    row["citation_error"] = None
+
+    new_reobs_sync = (
+        (positions.reobs, at_us) if positions is not None and positions.reobs > 0 else None
+    )
+    patch = _IncrementalPatch(
+        add_reads=tuple(sorted(add_reads)),
+        remove_reads=remove_reads,
+        add_citations=tuple(add_citations),
+        remove_citation_ids=tuple(sorted(set(remove_citation_ids))),
+        add_unavailable=tuple(add_unavailable),
+        add_capture_bodies=tuple(add_capture_bodies),
+        add_lineage_digests=(digest,),
+        update_artifact_and_set_args=True,
+    )
+    return _Facts(
+        claim=claim,
+        row=row,
+        reads=frozenset(),
+        capture_bodies={},
+        citations=(),
+        unavailable_citations=(),
+        verdict=new_summary,
+        reobs_sync=new_reobs_sync,
+        incremental_patch=patch,
+        lineage_extended_digest=digest,
+    )
+
+
 def _claim_facts(
     instance: Any,
     context: ClaimVerdictReadContext,
@@ -1852,6 +2385,8 @@ def _claim_facts(
     history_reader: Any = None,
     new_capture_attestations: Mapping[str, tuple[str, ...]] | None = None,
     attachment_change: _AttachmentChange | None = None,
+    revision_state: _RevisionState | None = None,
+    examined_door_only: bool = False,
     prev_generation: int | None = None,
     prev_evaluated_at: datetime | None = None,
 ) -> _Facts:
@@ -1865,6 +2400,47 @@ def _claim_facts(
     ``strict`` raises the first error instead of recording it, as a read
     refusing like the fold does.
     """
+
+    if examined_door_only and not strict and stored is not None:
+        at_us_fast = utc_microseconds(at)
+        if (
+            stored["lifecycle"] == claim.lifecycle.state
+            and stored["artifact_digest"] == claim_artifact_digest(claim).tagged
+            and stored["error_code"] is None
+            and stored["citation_error"] is None
+            and at_us_fast is not None
+            and _holds_at(stored, at_us_fast)
+        ):
+            return _Facts(
+                claim=claim,
+                row=dict(stored),
+                reads=frozenset(),
+                capture_bodies={},
+                citations=(),
+                unavailable_citations=(),
+                verdict=(
+                    None
+                    if stored["verdict_json"] is None
+                    else decode_verdict(str(stored["verdict_json"]), evaluation_time=at)
+                ),
+                reobs_sync=None,
+                incremental_patch=_IncrementalPatch(skip_fact_update=True),
+            )
+
+    if revision_state is not None and not strict:
+        incremental_rev = _try_incremental_revision_facts(
+            instance,
+            context,
+            claim,
+            at=at,
+            stored=stored,
+            revision_state=revision_state,
+            door_captures=door_captures,
+            history_reader=history_reader,
+            new_capture_attestations=new_capture_attestations,
+        )
+        if incremental_rev is not None:
+            return incremental_rev
 
     if attachment_change is not None and not strict:
         incremental = _try_incremental_attachment_facts(
@@ -1887,6 +2463,7 @@ def _claim_facts(
     from cruxible_core.service.authoring.projection_sync import PROJECTION_VISIBILITY_POLICY
     from cruxible_core.service.claims.verdict_memo import invariance_interval
     from cruxible_core.service.discovery.next import (
+        MAX_DEPENDENCY_LINEAGE_NODES,
         _bounded_claim_lineages,
         _claim_set_arguments,
         _claim_type_at,
@@ -2027,9 +2604,21 @@ def _claim_facts(
         )
     lineage_digests: str | None = None
     lineage_complete: int | None = None
+    lineage_extended_digest: str | None = None
     if stored is not None and stored["artifact_digest"] == digest:
         lineage_digests, lineage_complete = stored["lineage_digests"], stored["lineage_complete"]
-    else:
+    elif (
+        stored is not None
+        and stored["lineage_complete"] == 1
+        and stored["lineage_digests"] is not None
+        and claim.lifecycle.predecessor_digest == stored["artifact_digest"]
+    ):
+        prev_lineage = _json_list(stored["lineage_digests"])
+        if digest not in prev_lineage and len(prev_lineage) <= MAX_DEPENDENCY_LINEAGE_NODES:
+            lineage_digests = _json(sorted((*prev_lineage, digest)))
+            lineage_complete = 1
+            lineage_extended_digest = digest
+    if lineage_digests is None:
         try:
             lineages, incomplete = _bounded_claim_lineages(
                 instance,
@@ -2153,6 +2742,7 @@ def _claim_facts(
         verdict=verdict,
         freshness=freshness,
         reobs_sync=reobs_sync,
+        lineage_extended_digest=lineage_extended_digest,
     )
 
 
@@ -2550,6 +3140,54 @@ def _prefetch_attachment_state(
     return enriched
 
 
+def _prefetch_revision_state(
+    connection: sqlite3.Connection,
+    stored: Mapping[str, Mapping[str, Any]],
+    revision_claims: Iterable[str],
+) -> dict[str, _RevisionState]:
+    """Attach O(1) citation and reobs-sync probes for direct single-Claim revisions."""
+
+    states: dict[str, _RevisionState] = {}
+    for claim_id in sorted(revision_claims):
+        fact = stored.get(claim_id)
+        if fact is None or fact.get("_rowid") is None:
+            continue
+        claim_rowid = int(fact["_rowid"])
+        cit_rows = connection.execute(
+            "SELECT citation_id,section,source_id FROM citation_commitments "
+            "WHERE claim_rowid=? LIMIT 5",
+            (claim_rowid,),
+        ).fetchall()
+        has_more = len(cit_rows) > 4
+        existing_citations = tuple(
+            (
+                str(r[0]),
+                None if r[1] is None else str(r[1]),
+                None if r[2] is None else str(r[2]),
+            )
+            for r in cit_rows[:4]
+        )
+        has_unavailable = (
+            connection.execute(
+                "SELECT 1 FROM citation_unavailable WHERE claim_rowid=? LIMIT 1",
+                (claim_rowid,),
+            ).fetchone()
+            is not None
+        )
+        sync_row = connection.execute(
+            "SELECT reobs_seq,evaluated_at_us FROM claim_reobs_sync WHERE claim_rowid=?",
+            (claim_rowid,),
+        ).fetchone()
+        reobs_sync = None if sync_row is None else (int(sync_row[0]), int(sync_row[1]))
+        states[claim_id] = _RevisionState(
+            existing_citations=existing_citations,
+            has_more_citations=has_more,
+            has_unavailable=has_unavailable,
+            reobs_sync=reobs_sync,
+        )
+    return states
+
+
 def _claim_of_path(path: str) -> str | None:
     match = _CLAIM_PATH.fullmatch(path)
     return None if match is None else f"Claim:{match.group(1)}"
@@ -2817,6 +3455,10 @@ class _Touched:
     sources: set[str] = field(default_factory=set)
     #: Claims whose only trigger in this pass is live ClaimEvidenceAttachment add/retire.
     attachment_changes: dict[str, _AttachmentChange] = field(default_factory=dict)
+    #: Claims whose only trigger in this pass is their own Claim path changing.
+    revision_only_claims: set[str] = field(default_factory=set)
+    #: Claims whose only trigger in this pass is examined_existing door event(s).
+    examined_door_claims: set[str] = field(default_factory=set)
     #: Previous pass's evaluated_at timestamp from ``cursors``.
     prev_evaluated_at: datetime | None = None
 
@@ -2846,6 +3488,9 @@ def _touched(
 
     claims: set[str] = set()
     full_claims: set[str] = set()
+    claim_path_claims: set[str] = set()
+    other_full_claims: set[str] = set()
+    examined_door_claims: set[str] = set()
     att_added: dict[str, list[tuple[str, Any]]] = defaultdict(list)
     att_retired: dict[str, list[tuple[str, Any]]] = defaultdict(list)
     keys: set[str] = set()
@@ -2892,6 +3537,23 @@ def _touched(
                 elif was_live and is_live and prev_raw != head_raw:
                     claims.add(target_claim)
                     full_claims.add(target_claim)
+                    other_full_claims.add(target_claim)
+                continue
+            if path.startswith("subject-kinds/") and path.endswith(".json"):
+                head_sk_raw = instance.blob_at(heads.generation_oid, path)
+                prev_sk_raw = (
+                    instance.blob_at(cursors.generation_oid, path)
+                    if cursors.generation_oid
+                    else None
+                )
+                prev_sem = _subject_kind_semantic_state(prev_sk_raw, path=path)
+                head_sem = _subject_kind_semantic_state(head_sk_raw, path=path)
+                if (
+                    prev_sem is _SUBJECT_KIND_UNPARSEABLE
+                    or head_sem is _SUBJECT_KIND_UNPARSEABLE
+                    or prev_sem != head_sem
+                ):
+                    keys.add(f"path:{path}")
                 continue
             keys.add(f"path:{path}")
             if path.startswith(_SHELL_PREFIXES):
@@ -2902,6 +3564,7 @@ def _touched(
             if claim is not None:
                 claims.add(claim)
                 full_claims.add(claim)
+                claim_path_claims.add(claim)
                 keys.add(f"law:{path}")
             elif path.startswith("providers/") and path.endswith(".json"):
                 keys.add(f"provider:Provider:{path.removeprefix('providers/')[:-5]}")
@@ -2916,6 +3579,7 @@ def _touched(
         for claim_id, _basis, _digest in members:
             claims.add(claim_id)
             full_claims.add(claim_id)
+            other_full_claims.add(claim_id)
     landed: set[str] = set()
     if heads.landing != cursors.landing:
         landed = _landing_rows(instance, cursors.landing, heads.landing)
@@ -2947,6 +3611,7 @@ def _touched(
             qualified = f"Claim:{claim_id}"
             claims.add(qualified)
             full_claims.add(qualified)
+            other_full_claims.add(qualified)
         # A new row map of a Capture changes which row its extracted records
         # are (none, when its maps disagree): it can withdraw the row evidence
         # of a supported, current Claim, which keeps no ``observed:`` edge. An
@@ -2984,6 +3649,7 @@ def _touched(
                 reached_id = str(row[0])
                 claims.add(reached_id)
                 full_claims.add(reached_id)
+                other_full_claims.add(reached_id)
     fired_at: datetime | None = None
     if heads.expire != cursors.expire:
         after = cursors.expire
@@ -3004,15 +3670,18 @@ def _touched(
             rewritten_claims, rewritten, _bodies = _rewritten(instance, connection)
         claims |= rewritten_claims
         full_claims |= rewritten_claims
+        other_full_claims |= rewritten_claims
         landed |= rewritten
         # A derivation that failed may have read nothing to compare: retry it.
         broken = {str(row[0]) for row in connection.execute(_BROKEN_FACTS)}
         claims |= broken
         full_claims |= broken
+        other_full_claims |= broken
     at = now if fired_at is None else fired_at
     expired = _expired_facts(connection, at)
     claims |= expired
     full_claims |= expired
+    other_full_claims |= expired
     read_key_ids = tuple(
         sorted(
             _lookup_ids(connection, "intern_read_keys", "read_key", tuple(sorted(keys))).values()
@@ -3030,17 +3699,25 @@ def _touched(
             reached_id = str(row[0])
             claims.add(reached_id)
             full_claims.add(reached_id)
+            other_full_claims.add(reached_id)
     for row in door_rows:
         door_claim = str(row[2])
         claims.add(door_claim)
         full_claims.add(door_claim)
+        if row[6] == "examined_existing":
+            examined_door_claims.add(door_claim)
+        else:
+            other_full_claims.add(door_claim)
+    att_claims = set(att_added) | set(att_retired)
     attachment_changes = {
         cid: _AttachmentChange(
             added=tuple(sorted(att_added.get(cid, ()), key=lambda item: item[0])),
             retired=tuple(sorted(att_retired.get(cid, ()), key=lambda item: item[0])),
         )
-        for cid in (set(att_added) | set(att_retired)) - full_claims
+        for cid in att_claims - full_claims
     }
+    examined_only = examined_door_claims - other_full_claims - claim_path_claims - att_claims
+    revision_only = claim_path_claims - other_full_claims - att_claims - examined_door_claims
     return _Touched(
         claims=claims,
         reobs=reobs,
@@ -3051,6 +3728,8 @@ def _touched(
         referents=referents,
         sources=sources,
         attachment_changes=attachment_changes,
+        revision_only_claims=revision_only,
+        examined_door_claims=examined_only,
         prev_evaluated_at=prev_evaluated_at,
     )
 
@@ -3158,6 +3837,8 @@ def _derive(
     load: Callable[[Sequence[str]], dict[str, dict[str, Any]]],
     door: Callable[[Sequence[str]], dict[str, tuple[str, ...]]],
     attachment_changes: Mapping[str, _AttachmentChange] | None = None,
+    revision_states: Mapping[str, _RevisionState] | None = None,
+    examined_door_claims: Iterable[str] = (),
     prev_generation: int | None = None,
     prev_evaluated_at: datetime | None = None,
 ) -> _Delta:
@@ -3212,10 +3893,12 @@ def _derive(
             new_capture_attestations = {
                 cid: tuple(sorted(digests)) for cid, digests in grouped_atts.items()
             }
+        examined_set = frozenset(examined_door_claims)
         for claim in present:
             identity = claim.identity.qualified
             delta.before[identity] = stored.get(identity)
             att_change = None if attachment_changes is None else attachment_changes.get(identity)
+            rev_state = None if revision_states is None else revision_states.get(identity)
             delta.facts[identity] = _claim_facts(
                 instance,
                 context,
@@ -3227,6 +3910,8 @@ def _derive(
                 history_reader=history_reader,
                 new_capture_attestations=new_capture_attestations,
                 attachment_change=att_change,
+                revision_state=rev_state,
+                examined_door_only=identity in examined_set,
                 prev_generation=prev_generation,
                 prev_evaluated_at=prev_evaluated_at,
             )
@@ -3382,9 +4067,9 @@ def _apply_facts(
 
     # Classify each Claim in ``delta.facts`` into:
     # - Path 1 (incremental patch): O(1) surgical update in place with zero scans of unchanged rows.
-    # - Path 2 (in-place diff): full recompute on an unchanged Claim artifact; updates claim_facts
-    #   and diffs citation/read/capture-body rows in place without churning intern entries.
-    # - Path 3 (full replace): removed, newly added, revised, or error-recovery Claims.
+    # - Path 2 (in-place diff): full recompute on any existing Claim row; updates claim_facts
+    #   in place preserving claim_rowid and diffs secondary tables without 2H churn.
+    # - Path 3 (full replace): removed or newly added Claims.
     patch_ids: list[str] = []
     diff_ids: list[str] = []
     full_delete_rowids: list[int] = [
@@ -3396,33 +4081,10 @@ def _apply_facts(
         if meta is None:
             full_insert_ids.append(identity)
             continue
-        rowid, _old_status, old_art_id, old_slot_id, old_ct_id, old_err, old_lc, old_life = meta
         if facts.incremental_patch is not None:
             patch_ids.append(identity)
             continue
-        row = facts.row
-        if (
-            old_err is None
-            and row["error_code"] is None
-            and old_lc == row["lineage_complete"]
-            and old_life == row["lifecycle"]
-        ):
-            new_art_id = _lookup_digest_ids(connection, (str(row["artifact_digest"]),)).get(
-                str(row["artifact_digest"])
-            )
-            new_slot_id = _lookup_id(connection, "intern_slots", "slot", str(row["res_slot"]))
-            new_ct_id = (
-                None
-                if row["claim_type_digest"] is None
-                else _lookup_digest_ids(connection, (str(row["claim_type_digest"]),)).get(
-                    str(row["claim_type_digest"])
-                )
-            )
-            if new_art_id == old_art_id and new_slot_id == old_slot_id and new_ct_id == old_ct_id:
-                diff_ids.append(identity)
-                continue
-        full_delete_rowids.append(rowid)
-        full_insert_ids.append(identity)
+        diff_ids.append(identity)
 
     # Run all deletes BEFORE interning new keys/digests so zero-ref reclamation triggers
     # never invalidate an intern cache entry used by a subsequent insert.
@@ -3538,9 +4200,83 @@ def _apply_facts(
     diff_add_unavailable: list[tuple[int, str, str]] = []
     diff_add_capture_bodies: list[tuple[int, str, str, str | None]] = []
     diff_add_freshness: list[tuple[int, _FreshnessRow]] = []
+    diff_add_lineage: list[tuple[int, str]] = []
+    diff_add_inputs: list[tuple[int, str]] = []
+    diff_add_pins: list[tuple[str, int]] = []
     for identity in diff_ids:
-        claim_rowid = stored_meta[identity][0]
+        claim_rowid, _old_st, old_art_id, _old_sl, _old_ct, old_err, old_lc, _old_lf = stored_meta[
+            identity
+        ]
         facts = delta.facts[identity]
+        row = facts.row
+        new_art_id_lookup = _lookup_digest_ids(connection, (str(row["artifact_digest"]),)).get(
+            str(row["artifact_digest"])
+        )
+        same_artifact = new_art_id_lookup == old_art_id
+        if facts.lineage_extended_digest is not None:
+            diff_add_lineage.append((claim_rowid, facts.lineage_extended_digest))
+        elif not (
+            same_artifact
+            and old_lc == row["lineage_complete"]
+            and old_err is None
+            and row["error_code"] is None
+        ):
+            existing_lineage = {
+                _unpack_digest(l_row[0]): int(l_row[1])
+                for l_row in connection.execute(
+                    "SELECT d.digest,cl.digest_id FROM claim_lineage cl "
+                    "JOIN intern_digests d ON d.id=cl.digest_id WHERE cl.claim_rowid=?",
+                    (claim_rowid,),
+                )
+            }
+            desired_lineage = set(_json_list(row["lineage_digests"]))
+            remove_lin_ids = [
+                d_id for d_str, d_id in existing_lineage.items() if d_str not in desired_lineage
+            ]
+            if remove_lin_ids:
+                connection.executemany(
+                    "DELETE FROM claim_lineage WHERE digest_id=? AND claim_rowid=?",
+                    ((d_id, claim_rowid) for d_id in sorted(remove_lin_ids)),
+                )
+            for d_str in sorted(desired_lineage):
+                if d_str not in existing_lineage:
+                    diff_add_lineage.append((claim_rowid, d_str))
+        if not (same_artifact and old_err is None and row["error_code"] is None):
+            existing_inputs = {
+                _unpack_digest(i_row[0]): int(i_row[1])
+                for i_row in connection.execute(
+                    "SELECT d.digest,ci.digest_id FROM claim_inputs ci "
+                    "JOIN intern_digests d ON d.id=ci.digest_id WHERE ci.claim_rowid=?",
+                    (claim_rowid,),
+                )
+            }
+            desired_inputs = set(_json_list(row["input_digests"]))
+            remove_in_ids = [
+                d_id for d_str, d_id in existing_inputs.items() if d_str not in desired_inputs
+            ]
+            if remove_in_ids:
+                connection.executemany(
+                    "DELETE FROM claim_inputs WHERE digest_id=? AND claim_rowid=?",
+                    ((d_id, claim_rowid) for d_id in sorted(remove_in_ids)),
+                )
+            for d_str in sorted(desired_inputs):
+                if d_str not in existing_inputs:
+                    diff_add_inputs.append((claim_rowid, d_str))
+            existing_pins = {
+                str(p_row[0])
+                for p_row in connection.execute(
+                    "SELECT target FROM claim_pins WHERE claim_rowid=?", (claim_rowid,)
+                )
+            }
+            desired_pins = set(_json_list(row["pin_targets"]))
+            remove_pins = sorted(existing_pins - desired_pins)
+            if remove_pins:
+                connection.executemany(
+                    "DELETE FROM claim_pins WHERE target=? AND claim_rowid=?",
+                    ((target, claim_rowid) for target in remove_pins),
+                )
+            for target in sorted(desired_pins - existing_pins):
+                diff_add_pins.append((target, claim_rowid))
         existing_cits: dict[str, tuple[Any, ...]] = {}
         for c_row in connection.execute(
             "SELECT c.citation_id,c.commitment_digest,c.byte_length,c.source_id,sd.digest,"
@@ -3701,6 +4437,136 @@ def _apply_facts(
             )
         else:
             connection.execute("DELETE FROM non_workspace_sources WHERE source_id=?", (source_id,))
+    # Run all claim_facts UPDATEs (Path 1 & Path 2) BEFORE creating intern caches, so
+    # claim_facts_intern_updated's zero-ref reclamation never invalidates a cached id.
+    reobs_sync_upserts: list[tuple[int, int, int]] = []
+    reobs_sync_deletes: list[tuple[int]] = []
+    claim_type_cardinalities: dict[int, str] = {}
+
+    def _new_status(identity: str, row: dict[str, Any]) -> Any:
+        if row["lifecycle"] == "live":
+            row["status"] = (
+                delta.statuses[identity]
+                if identity in delta.statuses
+                else stored_statuses.get(identity)
+            )
+        if identity not in stored_statuses or stored_statuses[identity] != row["status"]:
+            moved.add(identity)
+        return row["status"]
+
+    for identity in patch_ids:
+        claim_rowid = stored_meta[identity][0]
+        facts = delta.facts[identity]
+        patch = facts.incremental_patch
+        assert patch is not None
+        row = dict(facts.row)
+        _new_status(identity, row)
+        if not (
+            patch.skip_fact_update
+            and stored_statuses.get(identity) == row["status"]
+            and facts.reobs_sync is None
+        ):
+            if patch.update_artifact_and_set_args:
+                new_art_id = _intern_digest(connection, str(row["artifact_digest"]))
+                connection.execute(
+                    "UPDATE claim_facts SET artifact_digest_id=?,set_args_json=?,"
+                    "verdict_json=?,verdict=?,currency=?,status=?,visible=?,"
+                    "max_support_expiry_us=?,lower_us=?,upper_us=?,error_code=?,"
+                    "error_detail=?,citation_error=? WHERE id=?",
+                    (
+                        new_art_id,
+                        row["set_args_json"],
+                        row["verdict_json"],
+                        row["verdict"],
+                        row["currency"],
+                        row["status"],
+                        row["visible"],
+                        row["max_support_expiry_us"],
+                        row["lower_us"],
+                        row["upper_us"],
+                        row["error_code"],
+                        row["error_detail"],
+                        row["citation_error"],
+                        claim_rowid,
+                    ),
+                )
+            else:
+                connection.execute(
+                    "UPDATE claim_facts SET verdict_json=?,verdict=?,currency=?,status=?,visible=?,"
+                    "max_support_expiry_us=?,lower_us=?,upper_us=?,error_code=?,error_detail=?,"
+                    "citation_error=? WHERE id=?",
+                    (
+                        row["verdict_json"],
+                        row["verdict"],
+                        row["currency"],
+                        row["status"],
+                        row["visible"],
+                        row["max_support_expiry_us"],
+                        row["lower_us"],
+                        row["upper_us"],
+                        row["error_code"],
+                        row["error_detail"],
+                        row["citation_error"],
+                        claim_rowid,
+                    ),
+                )
+        if stored_meta[identity][4] is not None and row.get("cardinality") is not None:
+            claim_type_cardinalities[int(stored_meta[identity][4])] = str(row["cardinality"])
+        if facts.reobs_sync is not None:
+            reobs_sync_upserts.append((claim_rowid, facts.reobs_sync[0], facts.reobs_sync[1]))
+
+    for identity in diff_ids:
+        claim_rowid = stored_meta[identity][0]
+        facts = delta.facts[identity]
+        row = dict(facts.row)
+        _new_status(identity, row)
+        new_art_id = _intern_digest(connection, str(row["artifact_digest"]))
+        new_slot_id = _intern(connection, "intern_slots", "slot", str(row["res_slot"]))
+        new_ct_id = (
+            None
+            if row["claim_type_digest"] is None
+            else _intern_digest(connection, str(row["claim_type_digest"]))
+        )
+        connection.execute(
+            "UPDATE claim_facts SET artifact_digest_id=?,res_slot_id=?,claim_type_id=?,"
+            "lifecycle=?,predicate=?,qualifier=?,subject_path=?,object_path=?,"
+            "lineage_complete=?,verdict_json=?,verdict=?,currency=?,status=?,"
+            "visible=?,max_support_expiry_us=?,set_args_json=?,lower_us=?,upper_us=?,"
+            "error_code=?,error_detail=?,citation_error=?,account_captures=?,is_key=? WHERE id=?",
+            (
+                new_art_id,
+                new_slot_id,
+                new_ct_id,
+                row["lifecycle"],
+                row["predicate"],
+                row["qualifier"],
+                row["subject_path"],
+                row["object_path"],
+                row["lineage_complete"],
+                row["verdict_json"],
+                row["verdict"],
+                row["currency"],
+                row["status"],
+                row["visible"],
+                row["max_support_expiry_us"],
+                row["set_args_json"],
+                row["lower_us"],
+                row["upper_us"],
+                row["error_code"],
+                row["error_detail"],
+                row["citation_error"],
+                row["account_captures"],
+                row["is_key"],
+                claim_rowid,
+            ),
+        )
+        if new_ct_id is not None and row.get("cardinality") is not None:
+            claim_type_cardinalities[new_ct_id] = str(row["cardinality"])
+        if facts.reobs_sync is None:
+            reobs_sync_deletes.append((claim_rowid,))
+        else:
+            reobs_sync_upserts.append((claim_rowid, facts.reobs_sync[0], facts.reobs_sync[1]))
+
     slot_cache: dict[str, int] = {}
     read_key_cache: dict[str, int] = {}
     digest_cache: dict[str, int] = {}
@@ -3718,9 +4584,6 @@ def _apply_facts(
     freshness_rows: list[
         tuple[int, int, int, int, int, int | None, int | None, int | None, int | None]
     ] = []
-    reobs_sync_upserts: list[tuple[int, int, int]] = []
-    reobs_sync_deletes: list[tuple[int]] = []
-    claim_type_cardinalities: dict[int, str] = {}
 
     def _stage_freshness(claim_rowid: int, item: _FreshnessRow) -> None:
         cap_d, obs_us, exp_us, lead_us, reobs_by, reobs_at_us, obs_tz_s, reobs_tz_s = item
@@ -3738,46 +4601,12 @@ def _apply_facts(
             )
         )
 
-    def _new_status(identity: str, row: dict[str, Any]) -> Any:
-        if row["lifecycle"] == "live":
-            row["status"] = (
-                delta.statuses[identity]
-                if identity in delta.statuses
-                else stored_statuses.get(identity)
-            )
-        if identity not in stored_statuses or stored_statuses[identity] != row["status"]:
-            moved.add(identity)
-        return row["status"]
-
-    # Path 1 updates + inserts (O(1)).
+    # Path 1 staged inserts (O(1)).
     for identity in patch_ids:
         claim_rowid = stored_meta[identity][0]
         facts = delta.facts[identity]
         patch = facts.incremental_patch
         assert patch is not None
-        row = dict(facts.row)
-        _new_status(identity, row)
-        connection.execute(
-            "UPDATE claim_facts SET verdict_json=?,verdict=?,currency=?,status=?,visible=?,"
-            "max_support_expiry_us=?,lower_us=?,upper_us=?,error_code=?,error_detail=?,"
-            "citation_error=? WHERE id=?",
-            (
-                row["verdict_json"],
-                row["verdict"],
-                row["currency"],
-                row["status"],
-                row["visible"],
-                row["max_support_expiry_us"],
-                row["lower_us"],
-                row["upper_us"],
-                row["error_code"],
-                row["error_detail"],
-                row["citation_error"],
-                claim_rowid,
-            ),
-        )
-        if stored_meta[identity][4] is not None and row.get("cardinality") is not None:
-            claim_type_cardinalities[int(stored_meta[identity][4])] = str(row["cardinality"])
         for key in patch.add_reads:
             fact_read_rows.append(
                 (
@@ -3827,54 +4656,23 @@ def _apply_facts(
             )
         for f_item in patch.add_freshness:
             _stage_freshness(claim_rowid, f_item)
-        if facts.reobs_sync is not None:
-            reobs_sync_upserts.append((claim_rowid, facts.reobs_sync[0], facts.reobs_sync[1]))
+        for lin_digest in patch.add_lineage_digests:
+            claim_lineage_rows.append(
+                (_intern_digest(connection, lin_digest, digest_cache), claim_rowid)
+            )
 
-    # Path 2 updates + staged inserts.
-    for identity in diff_ids:
-        claim_rowid = stored_meta[identity][0]
-        facts = delta.facts[identity]
-        row = dict(facts.row)
-        _new_status(identity, row)
-        connection.execute(
-            "UPDATE claim_facts SET lifecycle=?,predicate=?,qualifier=?,subject_path=?,"
-            "object_path=?,lineage_complete=?,verdict_json=?,verdict=?,currency=?,status=?,"
-            "visible=?,max_support_expiry_us=?,set_args_json=?,lower_us=?,upper_us=?,"
-            "error_code=?,error_detail=?,citation_error=?,account_captures=?,is_key=? WHERE id=?",
-            (
-                row["lifecycle"],
-                row["predicate"],
-                row["qualifier"],
-                row["subject_path"],
-                row["object_path"],
-                row["lineage_complete"],
-                row["verdict_json"],
-                row["verdict"],
-                row["currency"],
-                row["status"],
-                row["visible"],
-                row["max_support_expiry_us"],
-                row["set_args_json"],
-                row["lower_us"],
-                row["upper_us"],
-                row["error_code"],
-                row["error_detail"],
-                row["citation_error"],
-                row["account_captures"],
-                row["is_key"],
-                claim_rowid,
-            ),
-        )
-        if stored_meta[identity][4] is not None and row.get("cardinality") is not None:
-            claim_type_cardinalities[int(stored_meta[identity][4])] = str(row["cardinality"])
-        if facts.reobs_sync is None:
-            reobs_sync_deletes.append((claim_rowid,))
-        else:
-            reobs_sync_upserts.append((claim_rowid, facts.reobs_sync[0], facts.reobs_sync[1]))
+    # Path 2 staged inserts.
     for claim_rowid, key in diff_add_reads:
         fact_read_rows.append(
             (_intern(connection, "intern_read_keys", "read_key", key, read_key_cache), claim_rowid)
         )
+    for claim_rowid, lin_digest in diff_add_lineage:
+        claim_lineage_rows.append(
+            (_intern_digest(connection, lin_digest, digest_cache), claim_rowid)
+        )
+    for claim_rowid, in_digest in diff_add_inputs:
+        claim_input_rows.append((_intern_digest(connection, in_digest, digest_cache), claim_rowid))
+    claim_pin_rows.extend(diff_add_pins)
     for claim_rowid, citation in diff_add_citations:
         citation_rows.append(
             (
@@ -4778,6 +5576,7 @@ def _changes(
         attachment_changes = _prefetch_attachment_state(
             connection, stored, touched.attachment_changes
         )
+        revision_states = _prefetch_revision_state(connection, stored, touched.revision_only_claims)
         load = partial(_stored_facts, connection)
         door_stored = partial(_stored_door_captures, connection)
     else:
@@ -4789,6 +5588,7 @@ def _changes(
             attachment_changes = _prefetch_attachment_state(
                 opened, stored, touched.attachment_changes
             )
+            revision_states = _prefetch_revision_state(opened, stored, touched.revision_only_claims)
         load = partial(_load_facts, instance)
         door_stored = partial(_load_door_captures, instance)
     delta = _derive(
@@ -4801,6 +5601,8 @@ def _changes(
         load=load,
         door=_door_captures(door_rows, door_stored),
         attachment_changes=attachment_changes,
+        revision_states=revision_states,
+        examined_door_claims=touched.examined_door_claims,
         prev_generation=original.generation,
         prev_evaluated_at=touched.prev_evaluated_at,
     )
@@ -5722,52 +6524,162 @@ def _served_holds(
 
     A hold covers a row through the row's subject and its conflict's
     contenders, so only those Claims' accepted examined attestations and door
-    examined events of their current versions are read. Reading every such
-    door event decides each principal's latest statement exactly as the fold
-    does from its folded events plus, when one postdates the instant, the
-    whole chain.
+    examined events of their current versions are read. Work is bounded by
+    ``min(len(named), holds)`` with zero ``ClaimArtifact`` parses: current
+    artifact digests and predicates come directly from Layer 1 ``claim_facts``.
     """
 
     from cruxible_core.service.discovery.next import _Holds
-    from cruxible_core.service.evidence.evidence import ClaimVerdictReadContext
 
-    live = sorted(
-        str(row[0])
-        for row in _rows(
-            connection,
-            "SELECT claim_id FROM claim_facts WHERE lifecycle='live' AND claim_id IN ({marks})",
-            tuple(sorted(name for name in named if name.startswith("Claim:"))),
+    named_claims = {name for name in named if name.startswith("Claim:")}
+    if not named_claims:
+        return _Holds(
+            instance,
+            coordinate=coordinate,
+            claims=(),
+            claim_versions={},
+            door_events=(),
+            evaluation_time=evaluation_time,
+            accepted=(),
         )
+
+    limit = len(named_claims) + 1
+    door_scan = connection.execute(
+        "SELECT claim_identity,claim_artifact_digest,chain_pos,event_digest "
+        "FROM door_events WHERE basis='examined_existing' LIMIT ?",
+        (limit,),
+    ).fetchall()
+    door_overflow = len(door_scan) >= limit
+    door_candidates: list[tuple[str, str, int, str]] = (
+        []
+        if door_overflow
+        else [
+            (str(r[0]), str(r[1]), int(r[2]), str(r[3]))
+            for r in door_scan
+            if str(r[0]) in named_claims
+        ]
     )
-    context = ClaimVerdictReadContext(instance, coordinate)
-    claims = tuple(context.claim(identity) for identity in live)
-    versions = tuple(
-        (claim.identity.qualified, claim_artifact_digest(claim).tagged) for claim in claims
-    )
+
     accepted: list[Any] = []
     digests: list[tuple[int, str]] = []
     with instance.bind_accepted_projection(coordinate) as projection:
-        for start in range(0, len(versions), 400):
-            chunk = versions[start : start + 400]
-            accepted.extend(
-                projection.typed.claim_attestations(basis="examined_existing", claim_versions=chunk)
+        proj_conn = projection.typed.connection
+        has_any_att = proj_conn.execute("SELECT 1 FROM attestations LIMIT 1").fetchone() is not None
+        att_overflow = False
+        att_candidates: set[tuple[str, str]] = set()
+        if has_any_att:
+            att_scan = proj_conn.execute(
+                "SELECT claim_identity,claim_artifact_digest,basis FROM attestations LIMIT ?",
+                (limit,),
+            ).fetchall()
+            att_overflow = len(att_scan) >= limit
+            if not att_overflow:
+                att_candidates = {
+                    (str(r[0]), str(r[1]))
+                    for r in att_scan
+                    if str(r[2]) == "examined_existing" and str(r[0]) in named_claims
+                }
+
+        if not door_overflow and not att_overflow and not door_candidates and not att_candidates:
+            return _Holds(
+                instance,
+                coordinate=coordinate,
+                claims=(),
+                claim_versions={},
+                door_events=(),
+                evaluation_time=evaluation_time,
+                accepted=(),
             )
-            digests.extend(
-                (int(row[0]), str(row[1]))
-                for row in connection.execute(
-                    "SELECT chain_pos,event_digest FROM door_events "
-                    "WHERE basis='examined_existing' AND (claim_identity,claim_artifact_digest) "
-                    "IN (VALUES " + ",".join("(?,?)" for _ in chunk) + ")",
-                    tuple(value for pair in chunk for value in pair),
+
+        target_ids = (
+            sorted(named_claims)
+            if (door_overflow or att_overflow)
+            else sorted({r[0] for r in door_candidates} | {pair[0] for pair in att_candidates})
+        )
+        claim_versions: dict[str, tuple[str, str]] = {}
+        for row in _rows(
+            connection,
+            "SELECT f.claim_id,ad.digest,f.predicate FROM claim_facts f "
+            "JOIN intern_digests ad ON ad.id=f.artifact_digest_id "
+            "WHERE f.lifecycle='live' AND f.claim_id IN ({marks})",
+            tuple(target_ids),
+        ):
+            claim_versions[str(row[0])] = (_unpack_digest(row[1]), str(row[2]))
+
+        if not claim_versions:
+            return _Holds(
+                instance,
+                coordinate=coordinate,
+                claims=(),
+                claim_versions={},
+                door_events=(),
+                evaluation_time=evaluation_time,
+                accepted=(),
+            )
+
+        if not door_overflow:
+            digests = [
+                (pos, ev_d)
+                for cid, art_d, pos, ev_d in door_candidates
+                if (cv := claim_versions.get(cid)) is not None and cv[0] == art_d
+            ]
+        else:
+            version_pairs = tuple(
+                (cid, art_d) for cid, (art_d, _pred) in sorted(claim_versions.items())
+            )
+            for start in range(0, len(version_pairs), 400):
+                chunk = version_pairs[start : start + 400]
+                digests.extend(
+                    (int(r[0]), str(r[1]))
+                    for r in connection.execute(
+                        "SELECT chain_pos,event_digest FROM door_events "
+                        "WHERE basis='examined_existing' "
+                        "AND (claim_identity,claim_artifact_digest) "
+                        "IN (VALUES " + ",".join("(?,?)" for _ in chunk) + ")",
+                        tuple(value for pair in chunk for value in pair),
+                    )
+                )
+
+        if not att_overflow:
+            matched_att_versions = tuple(
+                sorted(
+                    pair
+                    for pair in att_candidates
+                    if (cv := claim_versions.get(pair[0])) is not None and cv[0] == pair[1]
                 )
             )
-    events = instance.claim_attestation_evidence_store().event_pairs(
-        digest for _position, digest in sorted(digests)
+            if matched_att_versions:
+                for start in range(0, len(matched_att_versions), 400):
+                    accepted.extend(
+                        projection.typed.claim_attestations(
+                            basis="examined_existing",
+                            claim_versions=matched_att_versions[start : start + 400],
+                        )
+                    )
+        else:
+            version_pairs = tuple(
+                (cid, art_d) for cid, (art_d, _pred) in sorted(claim_versions.items())
+            )
+            for start in range(0, len(version_pairs), 400):
+                accepted.extend(
+                    projection.typed.claim_attestations(
+                        basis="examined_existing",
+                        claim_versions=version_pairs[start : start + 400],
+                    )
+                )
+
+    events = (
+        instance.claim_attestation_evidence_store().event_pairs(
+            digest for _position, digest in sorted(digests)
+        )
+        if digests
+        else ()
     )
     return _Holds(
         instance,
         coordinate=coordinate,
-        claims=claims,
+        claims=(),
+        claim_versions=claim_versions,
         door_events=tuple(events),
         evaluation_time=evaluation_time,
         accepted=tuple(accepted),
