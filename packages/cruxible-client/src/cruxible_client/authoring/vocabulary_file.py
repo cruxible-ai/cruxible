@@ -1298,6 +1298,8 @@ def _pending_edits(
         return [f"the file cannot be read: {exc}"]
     if file.instance != cx._instance_id:
         return [f"the file was exported from instance {file.instance}"]
+    if cx._pinned:
+        cx._assert_coordinate(file.based_on.coordinate, source="reference")
     try:
         exported: AcceptedVocabulary | None = read_accepted_vocabulary(
             cx._client,

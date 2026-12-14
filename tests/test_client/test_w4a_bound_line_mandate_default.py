@@ -781,6 +781,29 @@ def test_invalid_mandate_spellings_and_carried_line_mandate_guards(
         # M5c: Existing propose Mandate refuses explicit mandate="settle" (with or without
         # renew_mandate=True and scope=), naming replace_mandate= instead of silently staying
         # propose or emitting a misleading "requires mandate='settle'" error.
+        # R2 observation: explicit valid_from on a carried propose Mandate with omitted expires=
+        # is preserved (never silently overwritten by the previous valid_from).
+        from datetime import datetime, timedelta
+
+        new_valid_from = datetime.now(UTC) + timedelta(days=1)
+        _, carried_vf_defs = compile_pipeline_definitions(
+            cx,
+            carried_pipe_v3,
+            bindings={"reduce": "triage_prov/2.0.0#reduce"},
+            valid_from=new_valid_from,
+        )
+        vf_mandates = [m for m in carried_vf_defs if isinstance(m, ProcedureMandateInput)]
+        assert len(vf_mandates) == 1
+        assert vf_mandates[0].grants == "propose"
+        assert vf_mandates[0].valid_from == new_valid_from
+        with pytest.raises(PipelineError, match="must be earlier than expires_at"):
+            compile_pipeline_definitions(
+                cx,
+                carried_pipe_v3,
+                bindings={"reduce": "triage_prov/2.0.0#reduce"},
+                valid_from=datetime.now(UTC) + timedelta(days=365),
+            )
+
         with pytest.raises(PipelineError, match="replace_mandate='sec.ingest.mandate'"):
             compile_pipeline_definitions(
                 cx,

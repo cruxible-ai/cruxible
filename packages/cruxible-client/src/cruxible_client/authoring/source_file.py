@@ -556,6 +556,20 @@ def load_local_workspace_sources(
     return resolved
 
 
+def _assert_source_page_at(page: Any, at_arg: str | None) -> None:
+    if at_arg is None:
+        return
+    page_oid = getattr(page, "git_oid", None)
+    if not isinstance(page_oid, str) or not page_oid:
+        return
+    matches = page_oid == at_arg if len(at_arg) == 40 else page_oid.startswith(at_arg)
+    if not matches:
+        raise SourceFileError(
+            "cruxible.source_file.coordinate_skew",
+            f"Governed source listing shifted coordinate from {at_arg} to {page_oid!r}.",
+        )
+
+
 def resolve_workspace_sources_with_known(
     workspace: Path,
     *,
@@ -578,7 +592,6 @@ def resolve_workspace_sources_with_known(
     result: dict[str, tuple[str, Path]] = {}
     ledger_known: set[str] = set()
     at_arg = _at_oid_text(at)
-    daemon_answered = False
     if client is not None and instance_id is not None and hasattr(client, "list_sources"):
         try:
             _coord, governed = read_governed_sources(
@@ -589,7 +602,10 @@ def resolve_workspace_sources_with_known(
                 at=at_arg,
                 need_coordinate=False,
             )
-            daemon_answered = True
+        except CoreError:
+            if at_arg is not None:
+                raise
+            governed = {}
         except Exception:  # noqa: BLE001 - fall back to local metadata when daemon unreachable
             governed = {}
         ledger_known.update(governed)
@@ -606,9 +622,7 @@ def resolve_workspace_sources_with_known(
                     else str(local_p)
                 )
                 result[sid] = (display, local_p)
-    local_map = load_local_workspace_sources(
-        root, legacy_only=(at_arg is not None and daemon_answered)
-    )
+    local_map = load_local_workspace_sources(root, legacy_only=(at_arg is not None))
     for sid, item in local_map.items():
         if sid not in ledger_known:
             result.setdefault(sid, item)
@@ -647,7 +661,6 @@ def resolve_workspace_sources_for_ids(
     result: dict[str, tuple[str, Path]] = {}
     ledger_known: set[str] = set()
     at_arg = _at_oid_text(at)
-    daemon_answered = False
     if client is not None and instance_id is not None and hasattr(client, "list_sources"):
         for sid in ids:
             try:
@@ -659,7 +672,11 @@ def resolve_workspace_sources_for_ids(
                 if at_arg is not None:
                     kwargs["at"] = at_arg
                 page = client.list_sources(instance_id, **kwargs)
-                daemon_answered = True
+                _assert_source_page_at(page, at_arg)
+            except CoreError:
+                if at_arg is not None:
+                    raise
+                continue
             except Exception:  # noqa: BLE001 - fall back to local metadata when daemon unreachable
                 continue
             if not page.items:
@@ -680,9 +697,7 @@ def resolve_workspace_sources_for_ids(
                 result[sid] = (display, local_p)
     missing = [sid for sid in ids if sid not in ledger_known]
     if missing:
-        local_map = load_local_workspace_sources(
-            root, legacy_only=(at_arg is not None and daemon_answered)
-        )
+        local_map = load_local_workspace_sources(root, legacy_only=(at_arg is not None))
         for sid in missing:
             if sid in local_map:
                 result[sid] = local_map[sid]
@@ -724,8 +739,12 @@ def resolve_workspace_source_ref(
                 if at_arg is not None:
                     kwargs["at"] = at_arg
                 page = client.list_sources(instance_id, **kwargs)
+                _assert_source_page_at(page, at_arg)
                 if page.items:
                     return file
+            except CoreError:
+                if at_arg is not None:
+                    raise
             except Exception:  # noqa: BLE001
                 pass
 
@@ -754,6 +773,11 @@ def resolve_workspace_source_ref(
                 if at_arg is not None:
                     loc_kwargs["at"] = at_arg
                 page = client.list_sources(instance_id, **loc_kwargs)
+                _assert_source_page_at(page, at_arg)
+            except CoreError:
+                if at_arg is not None:
+                    raise
+                continue
             except Exception:  # noqa: BLE001
                 continue
             if len(page.items) == 1:
@@ -769,7 +793,7 @@ def resolve_workspace_source_ref(
     else:
         default_rel = None
 
-    local_map = load_local_workspace_sources(root, legacy_only=(at_arg is not None and has_daemon))
+    local_map = load_local_workspace_sources(root, legacy_only=(at_arg is not None))
     if file in local_map:
         return file
     raw_p = Path(file).expanduser()

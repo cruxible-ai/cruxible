@@ -5233,6 +5233,18 @@ def compile_pipeline_definitions(
                             )
                         )
                     else:
+                        carried_valid_from = (
+                            parsed_valid_from
+                            if is_target_mandate and parsed_valid_from is not None
+                            else m_spec.valid_from
+                        )
+                        if carried_valid_from >= m_spec.expires_at:
+                            raise PipelineError(
+                                f"Mandate {m_summary.name!r} valid_from "
+                                f"({carried_valid_from.isoformat()}) must be earlier than "
+                                f"expires_at ({m_spec.expires_at.isoformat()}); pass expires= "
+                                "explicitly to extend the Mandate window."
+                            )
                         members.append(
                             ProcedureMandateInput(
                                 kind="procedure_mandate",
@@ -5240,7 +5252,7 @@ def compile_pipeline_definitions(
                                 line_name=m_summary.line,
                                 grants="propose",
                                 namespace=propose_ns,
-                                valid_from=m_spec.valid_from,
+                                valid_from=carried_valid_from,
                                 expires_at=m_spec.expires_at,
                                 suspended=m_spec.suspended,
                             )

@@ -1244,3 +1244,129 @@ def test_pinned_foreign_field_ref_compact_gen_prefix_digests_and_mixed_whole_rea
     with pytest.raises(ValueError) as exc_mixed:
         snap.read_whole_many([preview_a, same_claim_at_b])
     _assert_pinned_conflict(exc_mixed.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)
+
+
+def test_r2_pinned_source_fail_closed_modern_document_and_vocab_export_baseline(
+    two_gen_world: _TwoGenWorld,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """R2 H2a/H2b/H1: pinned source resolution fails closed, modern Document mappings cannot
+    fabricate historical Source cards, and non-forced pinned vocabulary export refuses foreign
+    baselines without reading them."""
+    from types import SimpleNamespace
+    from typing import Any
+
+    from cruxible_client.authoring.source_file import (
+        SourceFileError,
+        resolve_workspace_source_ref,
+        resolve_workspace_sources_for_ids,
+        resolve_workspace_sources_with_known,
+    )
+
+    w = two_gen_world
+    ws = tmp_path / "r2_ws"
+    (ws / ".cruxible").mkdir(parents=True)
+    (ws / "docs").mkdir(parents=True)
+    (ws / "docs" / "only_b.md").write_text("only registered at B\n", encoding="utf-8")
+
+    # Modern cruxible-sources-v1 catalog exported at B mapping `only_b` (including a Document id)
+    modern_catalog = (
+        "tag: cruxible-sources-v1\n"
+        f"based_on_git_oid: {w.coord_b.git_oid}\n"
+        "sources:\n"
+        "  only_b:\n"
+        "    kind: workspace\n"
+        "    root: default\n"
+        "    path: docs/only_b.md\n"
+        "    document_id: shared_doc\n"
+        "    document_kind: guide\n"
+        "    title: Shared Doc\n"
+        "    media_type: text/markdown\n"
+        "    governance_scope: [waiver.status]\n"
+    )
+    (ws / ".cruxible" / "files.yaml").write_text(modern_catalog, encoding="utf-8")
+
+    # H2a (1): Registry exception on explicit `at=A` never falls back to modern local catalog
+    class _FailingListClient:
+        def list_sources(self, *_a: Any, **_kw: Any) -> Any:
+            raise RuntimeError("daemon unreachable")
+
+    resolved_map, _known = resolve_workspace_sources_with_known(
+        ws, client=_FailingListClient(), instance_id=w.cx._instance_id, at=w.coord_a
+    )
+    assert "only_b" not in resolved_map
+    assert (
+        resolve_workspace_sources_for_ids(
+            ws,
+            ["only_b"],
+            client=_FailingListClient(),
+            instance_id=w.cx._instance_id,
+            at=w.coord_a,
+        )
+        == {}
+    )
+
+    # H2a (2): Keyed lookups validate returned page git_oid against `at=A` and reject B skew
+    class _SkewedPageClient:
+        def list_sources(self, *_a: Any, **_kw: Any) -> Any:
+            return SimpleNamespace(git_oid=w.coord_b.git_oid, items=[], next_cursor=None)
+
+    with pytest.raises(SourceFileError) as exc_skew_ids:
+        resolve_workspace_sources_for_ids(
+            ws, ["only_b"], client=_SkewedPageClient(), instance_id=w.cx._instance_id, at=w.coord_a
+        )
+    assert exc_skew_ids.value.error_code == "cruxible.source_file.coordinate_skew"
+
+    with pytest.raises(SourceFileError) as exc_skew_ref:
+        resolve_workspace_source_ref(
+            ws, "only_b", client=_SkewedPageClient(), instance_id=w.cx._instance_id, at=w.coord_a
+        )
+    assert exc_skew_ref.value.error_code == "cruxible.source_file.coordinate_skew"
+
+    with pytest.raises(SourceFileError) as exc_skew_all:
+        resolve_workspace_sources_with_known(
+            ws, client=_SkewedPageClient(), instance_id=w.cx._instance_id, at=w.coord_a
+        )
+    assert exc_skew_all.value.error_code == "cruxible.source_file.coordinate_skew"
+
+    # H2b: Modern catalog mapping `only_b` -> Document must NOT bypass Source:only_b at A
+    cx_ws = Cruxible(
+        client=w.cx._client,
+        instance_id=w.cx._instance_id,
+        workspace=ws,
+        access_profile=w.cx._access_profile,
+        clock=w.cx._clock,
+    )
+    snap_a = cx_ws.at(w.coord_a)
+    get_targets: list[str] = []
+    real_get = snap_a._get
+
+    def _recording_get(target: str, *a: Any, **kw: Any) -> Any:
+        get_targets.append(target)
+        return real_get(target, *a, **kw)
+
+    monkeypatch.setattr(snap_a, "_get", _recording_get)
+    with pytest.raises(CoreError):
+        snap_a.get(SourceRef("only_b", w.coord_a))
+    assert get_targets == ["Source:only_b"]
+
+    # H1: Non-forced pinned `snap_a.vocabulary.export()` refuses a B-exported vocabulary.yaml
+    # BEFORE issuing any accepted-state read at B
+    cx_ws.vocabulary.export(force=True)  # writes .cruxible/vocabulary.yaml based on live head B
+    orient_ats: list[Any] = []
+    real_orient = w.cx._client.orient
+
+    def _recording_orient(instance_id: str, *a: Any, **kw: Any) -> Any:
+        orient_ats.append(kw.get("at"))
+        return real_orient(instance_id, *a, **kw)
+
+    monkeypatch.setattr(w.cx._client, "orient", _recording_orient)
+    with pytest.raises(ValueError) as exc_vocab:
+        snap_a.vocabulary.export(force=False)
+    _assert_pinned_conflict(exc_vocab.value, pinned=w.coord_a, target_token=w.coord_b.git_oid)
+    # Every orient call made before refusal stayed strictly at A (zero reads at B)
+    assert orient_ats
+    assert all(getattr(seen, "git_oid", seen) == w.coord_a.git_oid for seen in orient_ats), (
+        orient_ats
+    )

@@ -4250,22 +4250,22 @@ class Cruxible:
                     except Exception:  # noqa: BLE001
                         entry = None
                     break
-        if entry is not None and entry.document_id is not None:
-            result = self._get(
-                f"Document:{entry.document_id}",
-                "summary",
-                None,
-                resolved_coord,
-                at_text=at_text,
-            )
-            return KnowledgeCard(
-                RefKind.SOURCE,
-                ref.address,
-                _get_coordinate(result),
-                result.card if result.card is not None else result.proof,
-                result,
-            )
         if entry is not None and is_legacy_catalog:
+            if entry.document_id is not None:
+                result = self._get(
+                    f"Document:{entry.document_id}",
+                    "summary",
+                    None,
+                    resolved_coord,
+                    at_text=at_text,
+                )
+                return KnowledgeCard(
+                    RefKind.SOURCE,
+                    ref.address,
+                    _get_coordinate(result),
+                    result.card if result.card is not None else result.proof,
+                    result,
+                )
             return KnowledgeCard(
                 RefKind.SOURCE, ref.address, resolved_coord, entry.model_dump(mode="json")
             )
@@ -4276,6 +4276,26 @@ class Cruxible:
             resolved_coord,
             at_text=at_text,
         )
+        governed_doc_id = getattr(result.card, "document_id", None)
+        if governed_doc_id is None and isinstance(result.proof, dict):
+            raw_doc_id = result.proof.get("document_id")
+            if isinstance(raw_doc_id, str) and raw_doc_id:
+                governed_doc_id = raw_doc_id
+        if isinstance(governed_doc_id, str) and governed_doc_id:
+            doc_result = self._get(
+                f"Document:{governed_doc_id}",
+                "summary",
+                None,
+                resolved_coord,
+                at_text=at_text,
+            )
+            return KnowledgeCard(
+                RefKind.SOURCE,
+                ref.address,
+                _get_coordinate(doc_result),
+                doc_result.card if doc_result.card is not None else doc_result.proof,
+                doc_result,
+            )
         return KnowledgeCard(
             RefKind.SOURCE,
             ref.address,
